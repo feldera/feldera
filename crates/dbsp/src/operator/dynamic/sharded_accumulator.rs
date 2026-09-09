@@ -726,6 +726,7 @@ where
                 .get_fbuf_slab_allocator(offset, ThreadType::Background);
             let this = self.clone();
             let spill = merger_runtime.spawn(scope_tokio_merger_locals(
+                self.runtime.clone(),
                 receiver,
                 buffer_cache,
                 slab_allocator,

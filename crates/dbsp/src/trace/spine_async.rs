@@ -27,7 +27,7 @@ use crate::{
         metrics::COMPACTION_STALL_TIME_NANOSECONDS,
         negative_weight_multiplier,
         operator_traits::OperatorCheckpoint,
-        runtime::{TOKIO_BUFFER_CACHE, TOKIO_WORKER_INDEX},
+        runtime::{TOKIO_BUFFER_CACHE, TOKIO_RUNTIME, TOKIO_WORKER_INDEX},
         top_level_negative_weight_fraction,
     },
     dynamic::{DynVec, Factory},
@@ -127,14 +127,14 @@ pub(crate) const MIN_LEVEL0_MERGE_BATCHES: usize = 8;
 
 /// Sets the task-local variables of a merger task around `future`.
 ///
-/// The variables give the task the worker index, buffer cache, and `FBuf`
-/// slab set of the foreground worker that it works for.  The rest of a merger
-/// task's context, the DBSP runtime and the background thread type, belongs to
-/// the thread.  Only the threads of the merger runtime have it, so the
-/// returned future must run on the merger runtime.
+/// The variables give the task the DBSP runtime, worker index, buffer cache,
+/// and `FBuf` slab set of the foreground worker that it works for.  The
+/// background thread type belongs to the thread, so the returned future must
+/// run on the merger runtime.
 ///
 /// # Arguments
 ///
+/// * `runtime` - the DBSP runtime that the task works for.
 /// * `worker_index` - the foreground worker that the task works for.
 /// * `buffer_cache` - that worker's background buffer cache.
 /// * `slab_allocator` - that worker's background `FBuf` slab set.
@@ -144,6 +144,7 @@ pub(crate) const MIN_LEVEL0_MERGE_BATCHES: usize = 8;
 ///
 /// A future that runs `future` with the variables set.
 pub(crate) fn scope_tokio_merger_locals<F>(
+    runtime: Runtime,
     worker_index: usize,
     buffer_cache: Arc<BufferCache>,
     slab_allocator: Arc<FBufSlabs>,
@@ -152,9 +153,12 @@ pub(crate) fn scope_tokio_merger_locals<F>(
 where
     F: Future,
 {
-    TOKIO_WORKER_INDEX.scope(
-        worker_index,
-        TOKIO_BUFFER_CACHE.scope(buffer_cache, TOKIO_FBUF_SLABS.scope(slab_allocator, future)),
+    TOKIO_RUNTIME.scope(
+        std::cell::RefCell::new(Some(runtime)),
+        TOKIO_WORKER_INDEX.scope(
+            worker_index,
+            TOKIO_BUFFER_CACHE.scope(buffer_cache, TOKIO_FBUF_SLABS.scope(slab_allocator, future)),
+        ),
     )
 }
 
@@ -1519,7 +1523,9 @@ where
             trace!(level, "merger spawn skipped: runtime torn down");
             return;
         };
+        let task_guard = self.runtime.track_merger();
         handle.spawn(async move {
+            let _task_guard = task_guard;
             let buffer_cache = self
                 .runtime
                 .get_buffer_cache(local_worker_offset, ThreadType::Background);
@@ -1530,6 +1536,7 @@ where
 
             // Setup task-local variables for the tokio merger runtime.
             scope_tokio_merger_locals(
+                self.runtime.clone(),
                 self.worker_index,
                 buffer_cache,
                 slab_allocator,
@@ -3795,5 +3802,115 @@ mod merge_threshold_test {
             .unwrap()
             .expect("the circuit did not report the spine's size");
         assert_eq!(records, 1, "only the key of epoch 3 should remain");
+    }
+}
+
+#[cfg(test)]
+mod runtime_pool_tests {
+    use super::*;
+    use crate::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
+    use crate::{PoolConfig, RuntimePool};
+
+    #[test]
+    fn merger_tasks_keep_circuit_context_across_yields() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = RuntimePool::start(
+            PoolConfig::with_threads(1)
+                .with_merger_threads(1)
+                .with_cache_mib(4),
+        )
+        .unwrap();
+        let mut circuits = Vec::new();
+        let mut tasks = Vec::new();
+        for id in 0..2 {
+            let path = directory.path().join(id.to_string());
+            std::fs::create_dir(&path).unwrap();
+            let storage = CircuitStorageConfig::for_config(
+                StorageConfig {
+                    path: path.to_string_lossy().into_owned(),
+                    cache: Default::default(),
+                },
+                StorageOptions {
+                    min_spill_size: Some(feldera_types::size::ConfigSize::from_bytes(
+                        (id + 1) as u64,
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (circuit, _) = Runtime::init_circuit(
+                CircuitConfig::with_workers(1)
+                    .with_runtime_pool(pool.clone())
+                    .with_storage(Some(storage)),
+                |_| Ok(()),
+            )
+            .unwrap();
+            let runtime = circuit.runtime().clone();
+            let cache = runtime.get_buffer_cache(0, ThreadType::Background);
+            let slabs = runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
+            let executor = runtime.tokio_merger_runtime().unwrap();
+            tasks.push(executor.spawn(scope_tokio_merger_locals(
+                runtime,
+                0,
+                cache,
+                slabs,
+                async move {
+                    for _ in 0..20 {
+                        assert_eq!(Runtime::worker_index(), 0);
+                        assert_eq!(Runtime::num_workers(), 1);
+                        assert_eq!(
+                            Runtime::runtime().unwrap().storage_path(),
+                            Some(path.as_path())
+                        );
+                        assert_eq!(Runtime::min_merge_storage_bytes(), Some(id + 1));
+                        tokio::task::yield_now().await;
+                    }
+                },
+            )));
+            circuits.push(circuit);
+        }
+        assert!(Arc::ptr_eq(
+            &circuits[0]
+                .runtime()
+                .get_buffer_cache(0, ThreadType::Foreground),
+            &circuits[1]
+                .runtime()
+                .get_buffer_cache(0, ThreadType::Foreground)
+        ));
+        assert!(Arc::ptr_eq(
+            &circuits[0]
+                .runtime()
+                .get_fbuf_slab_allocator(0, ThreadType::Foreground),
+            &circuits[1]
+                .runtime()
+                .get_fbuf_slab_allocator(0, ThreadType::Foreground)
+        ));
+        futures::executor::block_on(async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+        drop(circuits);
+        pool.shutdown().unwrap();
+    }
+
+    #[test]
+    fn merger_panic_cancels_every_circuit() {
+        let pool = RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
+        let (mut circuit, _) = Runtime::init_circuit(
+            CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let runtime = circuit.runtime().clone();
+        let executor = runtime.tokio_merger_runtime().unwrap();
+        let cache = runtime.get_buffer_cache(0, ThreadType::Background);
+        let slabs = runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
+        let task = executor.spawn(scope_tokio_merger_locals(runtime, 0, cache, slabs, async {
+            panic!("injected merger panic");
+        }));
+        assert!(futures::executor::block_on(task).unwrap_err().is_panic());
+        assert!(futures::executor::block_on(circuit.transaction_async()).is_err());
+        pool.shutdown().unwrap();
     }
 }
