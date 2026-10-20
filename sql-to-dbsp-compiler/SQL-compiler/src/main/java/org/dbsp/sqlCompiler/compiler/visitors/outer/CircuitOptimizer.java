@@ -30,6 +30,7 @@ import org.dbsp.sqlCompiler.compiler.AnalyzedSet;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.ProgramMetadata;
+import org.dbsp.sqlCompiler.compiler.backend.ExpressionOracleHarvest;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.CanonicalForm;
@@ -255,11 +256,16 @@ public class CircuitOptimizer extends Passes {
         this.add(new CanonicalForm(compiler).getCircuitRewriter(false));
         this.add(new ConstantViews(compiler));
         // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads.  Before the
-        // statics, because no pass can change a static: its name is the hash of its value.
-        this.add(new Conditional(compiler, new Gen2Passes(compiler), () -> options.ioOptions.gen2));
+        // statics, because no pass can change a static: its name is the hash of its value.  A
+        // harvest renders the circuit as Rust and applies these passes to its own copy of the IR.
+        this.add(new Conditional(compiler, new Gen2Passes(compiler),
+                () -> options.ioOptions.gen2 && !ExpressionOracleHarvest.isEnabled()));
         // The Gen-2 circuit is one document, whatever the number of crates for the Rust code
         boolean declareStatics = options.ioOptions.gen2 || !options.ioOptions.multiCrates();
-        this.add(new StaticDeclarations(compiler, new ImplementStatics(compiler, declareStatics)));
+        // The closures that a harvest records hold their constants
+        this.add(new Conditional(compiler,
+                new StaticDeclarations(compiler, new ImplementStatics(compiler, declareStatics)),
+                () -> !ExpressionOracleHarvest.isEnabled()));
         // From now on we cannot really change the graph anymore.
 
         // this.add(new TestSerialize(compiler));
