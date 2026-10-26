@@ -31,7 +31,7 @@ use datafusion::common::Constraints;
 use datafusion::common::arrow::array::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::tree_node::{TransformedResult, TreeNode};
-use datafusion::common::{DFSchema, DataFusionError, ScalarValue};
+use datafusion::common::{Column, DFSchema, DataFusionError, ScalarValue};
 use datafusion::config::ConfigNonZeroUsize;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{
@@ -47,6 +47,7 @@ use datafusion::logical_expr::{ScalarUDF, Volatility};
 use datafusion::logical_expr::{TableProviderFilterPushDown, TableType};
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_optimizer::pruning::PruningStatistics;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, SendableRecordBatchStream,
@@ -2796,7 +2797,8 @@ impl DeltaTableInputEndpointInner {
 
     /// The min and max of the timestamp column, as `start_ts` and `end_ts`, from the Delta log's
     /// per-file statistics, so that no data file is read. No rows when no file has a non-NULL
-    /// value. `None` when a filter is set or a file has no statistics for the column.
+    /// value. `None` when the connector has a filter, or when a file has no statistics for the
+    /// column.
     fn timestamp_bounds_from_log(
         &self,
         table: &DeltaTable,
@@ -2813,75 +2815,52 @@ impl DeltaTableInputEndpointInner {
         let Some(field) = schema.fields().find(|f| name.contains(f.name())) else {
             return Ok(None);
         };
-        // The add actions name a partition column's value by its logical name, and its statistics
-        // by its physical name.
-        let physical = match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
-            Some(MetadataValue::String(physical)) => physical.clone(),
-            _ => field.name().to_string(),
-        };
         let partitioned = snapshot
             .metadata()
             .partition_columns()
             .contains(field.name());
-        let (lo, hi) = if partitioned {
-            let partition = format!("partition.{}", field.name());
-            (partition.clone(), partition)
-        } else {
-            (format!("min.{physical}"), format!("max.{physical}"))
+        // Read the statistics of this column only.
+        let log = snapshot.log_data();
+        if log.num_files() == 0 {
+            // Without loaded files, `log_data` is also empty. This call then returns an error.
+            snapshot.add_actions_batches(false)?;
+            return Ok(Some(self.empty_bounds()?));
+        }
+        let column = Column::from_name(field.name());
+        // The log can truncate timestamps to milliseconds, so `max_values` adds 1 ms to such a
+        // max. A truncated min is still a lower bound. If delta-rs cannot read the statistics, the
+        // caller computes the bounds with a query.
+        let (Some(lo), Some(hi)) = (log.min_values(&column), log.max_values(&column)) else {
+            return Ok(self.warn_no_statistics(field.name()));
         };
-
-        let mut stats = Vec::new();
-        for batch in snapshot.add_actions_batches(true)? {
-            let (Some(lo), Some(hi)) = (batch.column_by_name(&lo), batch.column_by_name(&hi))
-            else {
-                return Ok(self.warn_no_statistics(field.name()));
-            };
-            // A file whose column is all NULL has a NULL min and max, and no range reads it.
-            let all_null = match (
-                batch.column_by_name(&format!("null_count.{physical}")),
-                batch.column_by_name("num_records"),
-            ) {
-                _ if partitioned => is_null(lo)?,
-                (Some(nulls), Some(records)) => {
-                    // An unknown count keeps the file; `prep_null_mask_filter` needs a NULL.
-                    let all_null = eq(nulls, records)?;
-                    match all_null.null_count() {
-                        0 => all_null,
-                        _ => prep_null_mask_filter(&all_null),
-                    }
-                }
-                _ => BooleanArray::from(vec![false; batch.num_rows()]),
-            };
-            let file_stats = filter_record_batch(
-                &RecordBatch::try_from_iter([("lo", lo.clone()), ("hi", hi.clone())])?,
-                &not(&all_null)?,
-            )?;
-            if file_stats.column(0).null_count() + file_stats.column(1).null_count() > 0 {
-                return Ok(self.warn_no_statistics(field.name()));
+        // Drop files with only NULL values: their bounds are NULL and no range covers them.
+        let all_null = if partitioned {
+            is_null(&lo)?
+        } else if let (Some(nulls), Some(records)) = (log.null_counts(&column), log.row_counts()) {
+            // An unknown count gives NULL. `prep_null_mask_filter` makes it false: keep the file.
+            let all_null = eq(&nulls, &records)?;
+            match all_null.null_count() {
+                0 => all_null,
+                _ => prep_null_mask_filter(&all_null),
             }
-            stats.push(file_stats);
+        } else {
+            BooleanArray::from(vec![false; lo.len()])
+        };
+        let stats = filter_record_batch(
+            &RecordBatch::try_from_iter([("lo", lo), ("hi", hi)])?,
+            &not(&all_null)?,
+        )?;
+        if stats.column(0).null_count() + stats.column(1).null_count() > 0 {
+            return Ok(self.warn_no_statistics(field.name()));
         }
         // No file has a non-NULL value, so the snapshot is empty.
-        if stats.iter().all(|b| b.num_rows() == 0) {
-            let schema = ArrowSchema::new(vec![
-                ArrowField::new("start_ts", ArrowDataType::Utf8, true),
-                ArrowField::new("end_ts", ArrowDataType::Utf8, true),
-            ]);
-            let empty = RecordBatch::new_empty(Arc::new(schema));
-            return Ok(Some(self.datafusion.read_batch(empty)?));
+        if stats.num_rows() == 0 {
+            return Ok(Some(self.empty_bounds()?));
         }
 
-        // The log truncates a timestamp's max to milliseconds; round it up so that the ranges, each
-        // as wide as the column's `LATENESS`, reach past the true max.
-        let hi = match stats[0].schema().field(1).data_type() {
-            ArrowDataType::Timestamp(..) => {
-                ident("hi") + lit(ScalarValue::new_interval_mdn(0, 0, 1_000_000))
-            }
-            _ => ident("hi"),
-        };
         let bounds = self
             .datafusion
-            .read_batches(stats)?
+            .read_batch(stats)?
             .aggregate(
                 vec![],
                 vec![
@@ -2891,15 +2870,25 @@ impl DeltaTableInputEndpointInner {
             )?
             .select(vec![
                 cast(ident("lo"), ArrowDataType::Utf8).alias("start_ts"),
-                cast(hi, ArrowDataType::Utf8).alias("end_ts"),
+                cast(ident("hi"), ArrowDataType::Utf8).alias("end_ts"),
             ])?;
         Ok(Some(bounds))
     }
 
-    /// Warns that some files have no statistics for `column`, and returns `None`.
+    /// Returns bounds with no rows, for a snapshot with no non-NULL value.
+    fn empty_bounds(&self) -> AnyResult<DataFrame> {
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("start_ts", ArrowDataType::Utf8, true),
+            ArrowField::new("end_ts", ArrowDataType::Utf8, true),
+        ]);
+        let empty = RecordBatch::new_empty(Arc::new(schema));
+        Ok(self.datafusion.read_batch(empty)?)
+    }
+
+    /// Warns that the connector cannot read the statistics of `column`, and returns `None`.
     fn warn_no_statistics(&self, column: &str) -> Option<DataFrame> {
         warn!(
-            "delta_table {}: the Delta log has no statistics for column '{column}' in some data files, so the connector cannot skip those files when it finds the column's range or reads one range of it; to read faster, collect statistics for the column (table property 'delta.dataSkippingStatsColumns') and recompute them for the existing files",
+            "delta_table {}: the connector cannot read the statistics of column '{column}' from the Delta log, so it reads all data files to find the range of the column. We recommend keeping statistics for this column.",
             &self.endpoint_name,
         );
         None
@@ -8983,7 +8972,15 @@ mod timestamp_bounds_tests {
         filter: Option<&str>,
     ) -> Option<Option<(String, String)>> {
         let (_dir, table) = log_only_table(fields, partitions, configuration, files).await;
+        table_bounds(&table, column, filter).await
+    }
 
+    /// Returns the bounds of `column` from the log of `table`.
+    async fn table_bounds(
+        table: &deltalake::DeltaTable,
+        column: &str,
+        filter: Option<&str>,
+    ) -> Option<Option<(String, String)>> {
         let mut config =
             json!({"uri": "/tmp/unused", "mode": "snapshot", "timestamp_column": column});
         if let Some(filter) = filter {
@@ -9009,7 +9006,7 @@ mod timestamp_bounds_tests {
             Default::default(),
         );
         let field = endpoint.schema.field(column).unwrap();
-        let bounds = endpoint.timestamp_bounds_from_log(&table, field).unwrap()?;
+        let bounds = endpoint.timestamp_bounds_from_log(table, field).unwrap()?;
         let bounds = bounds.collect().await.unwrap();
         Some(bounds.iter().find(|b| b.num_rows() > 0).map(|b| {
             (
@@ -9102,7 +9099,30 @@ mod timestamp_bounds_tests {
             some("2024-01-05T10:00:00Z", "2024-01-05T10:00:00.001Z")
         );
 
-        // Only a timestamp's max is rounded up, and partition values compare as numbers.
+        // A partition value is exact, and so is a max finer than a millisecond.
+        let partitions = vec![
+            (json!({"ts": "2024-01-05 10:00:00.123456"}), None),
+            (json!({"ts": "2024-01-03 10:00:00"}), None),
+        ];
+        assert_eq!(
+            bounds(ts(), json!(["ts"]), json!({}), partitions, "ts", None).await,
+            some("2024-01-03T10:00:00Z", "2024-01-05T10:00:00.123456Z")
+        );
+        let fine = one_row(json!({"ts": "2024-01-05T10:00:00.123456Z"}));
+        assert_eq!(
+            bounds(
+                ts(),
+                json!([]),
+                json!({}),
+                vec![(json!({}), fine)],
+                "ts",
+                None
+            )
+            .await,
+            some("2024-01-05T10:00:00.123456Z", "2024-01-05T10:00:00.123456Z")
+        );
+
+        // delta-rs adds 1 ms only to a timestamp max. Values compare by type, not as text.
         let n = vec![field("n", "long", json!({}))];
         let files = ["9", "10", "-2"]
             .map(|n| (json!({ "n": n }), None))
@@ -9111,7 +9131,38 @@ mod timestamp_bounds_tests {
             bounds(n, json!(["n"]), json!({}), files, "n", None).await,
             some("-2", "10")
         );
+        for (typ, values, expected) in [
+            (
+                "date",
+                ["2024-01-05", "2023-12-31"].map(Value::from).to_vec(),
+                some("2023-12-31", "2024-01-05"),
+            ),
+            (
+                "long",
+                [7, -3, 100].map(Value::from).to_vec(),
+                some("-3", "100"),
+            ),
+        ] {
+            let files = values
+                .into_iter()
+                .map(|v| (json!({}), one_row(json!({ "v": v }))))
+                .collect();
+            let v = vec![field("v", typ, json!({}))];
+            assert_eq!(
+                bounds(v, json!([]), json!({}), files, "v", None).await,
+                expected
+            );
+        }
 
+        // This file has statistics for another column only.
+        let with_c = || {
+            vec![
+                field("ts", "timestamp", json!({})),
+                field("c", "long", json!({})),
+            ]
+        };
+        let other = json!({"numRecords": 2, "nullCount": {"ts": 1, "c": 0},
+            "minValues": {"c": 1}, "maxValues": {"c": 1}});
         let mut wide: Vec<Value> = (0..32)
             .map(|i| field(&format!("p{i}"), "long", json!({})))
             .collect();
@@ -9121,6 +9172,7 @@ mod timestamp_bounds_tests {
             (wide, vec![stats()], None),
             (ts(), vec![stats(), (json!({}), None)], None),
             (ts(), vec![stats(), nulls(1)], None),
+            (with_c(), vec![(json!({}), Some(other))], None),
         ] {
             assert_eq!(
                 bounds(fields, json!([]), json!({}), files, "ts", filter).await,
@@ -9133,6 +9185,259 @@ mod timestamp_bounds_tests {
                 Some(None)
             );
         }
+    }
+
+    /// Statistics from a struct-only checkpoint and from a later JSON commit combine.
+    #[tokio::test]
+    async fn bounds_from_checkpoint_and_commit() {
+        let ts = vec![field("ts", "timestamp", json!({}))];
+        let config = json!({"delta.checkpoint.writeStatsAsStruct": "true",
+            "delta.checkpoint.writeStatsAsJson": "false"});
+        let files = vec![
+            (
+                json!({}),
+                one_row(json!({"ts": "2024-01-05T10:00:00.123456Z"})),
+            ),
+            (
+                json!({}),
+                one_row(json!({"ts": "2024-01-03T08:00:00.000Z"})),
+            ),
+        ];
+        let (dir, table) = log_only_table(ts, json!([]), config, files).await;
+        deltalake::checkpoints::create_checkpoint(&table)
+            .await
+            .unwrap();
+        let stats = one_row(json!({"ts": "2024-01-06T00:00:00.000Z"})).unwrap();
+        let add = json!({"add": {"path": "2.parquet", "size": 1, "partitionValues": {},
+            "modificationTime": 0, "dataChange": true, "stats": stats.to_string()}});
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000001.json"),
+            add.to_string(),
+        )
+        .unwrap();
+        let table = deltalake::open_table(url::Url::from_directory_path(dir.path()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(table.snapshot().unwrap().log_data().num_files(), 3);
+        assert_eq!(
+            table_bounds(&table, "ts", None).await,
+            some("2024-01-03T08:00:00Z", "2024-01-06T00:00:00.001Z")
+        );
+    }
+
+    /// A `timestamp_ntz` column has the same bounds as a `timestamp` one.
+    #[tokio::test]
+    async fn bounds_from_log_timestamp_ntz() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = json!({"type": "struct", "fields": [field("ts", "timestamp_ntz", json!({}))]});
+        let mut log = vec![
+            json!({"protocol": {"minReaderVersion": 3, "minWriterVersion": 7,
+                "readerFeatures": ["timestampNtz"], "writerFeatures": ["timestampNtz"]}}),
+            json!({"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema.to_string(), "partitionColumns": [],
+                "configuration": {}, "createdTime": 0}}),
+        ];
+        for (i, ts) in ["2024-01-05T10:00:00.000", "2024-01-03T08:00:00.000"]
+            .into_iter()
+            .enumerate()
+        {
+            let stats = one_row(json!({ "ts": ts })).unwrap();
+            log.push(json!({"add": {"path": format!("{i}.parquet"), "size": 1,
+                "partitionValues": {}, "modificationTime": 0, "dataChange": true,
+                "stats": stats.to_string()}}));
+        }
+        let log: Vec<String> = log.iter().map(Value::to_string).collect();
+        std::fs::create_dir(dir.path().join("_delta_log")).unwrap();
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000000.json"),
+            log.join("\n"),
+        )
+        .unwrap();
+        let table = deltalake::open_table(url::Url::from_directory_path(dir.path()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            table_bounds(&table, "ts", None).await,
+            some("2024-01-03T08:00:00", "2024-01-05T10:00:00.001")
+        );
+    }
+
+    /// A removed file does not widen the bounds, and a table with all files removed is empty.
+    #[tokio::test]
+    async fn bounds_skip_removed_files() {
+        let ts = vec![field("ts", "timestamp", json!({}))];
+        let files = vec![
+            (
+                json!({}),
+                one_row(json!({"ts": "2024-01-03T08:00:00.000Z"})),
+            ),
+            (
+                json!({}),
+                one_row(json!({"ts": "2024-01-09T08:00:00.000Z"})),
+            ),
+        ];
+        let (dir, _) = log_only_table(ts, json!([]), json!({}), files).await;
+        let remove = |i: usize| {
+            json!({"remove": {"path": format!("{i}.parquet"), "deletionTimestamp": 0,
+                "dataChange": true}})
+            .to_string()
+        };
+        let open = || async {
+            deltalake::open_table(url::Url::from_directory_path(dir.path()).unwrap())
+                .await
+                .unwrap()
+        };
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000001.json"),
+            remove(1),
+        )
+        .unwrap();
+        assert_eq!(
+            table_bounds(&open().await, "ts", None).await,
+            some("2024-01-03T08:00:00Z", "2024-01-03T08:00:00.001Z")
+        );
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000002.json"),
+            remove(0),
+        )
+        .unwrap();
+        assert_eq!(table_bounds(&open().await, "ts", None).await, Some(None));
+    }
+
+    /// Reads a column with a dot in its name, and a column under mapping mode `id`.
+    #[tokio::test]
+    async fn bounds_dotted_name_and_id_mapping() {
+        let dotted = vec![field("a.b", "timestamp", json!({}))];
+        let files = vec![
+            (
+                json!({}),
+                one_row(json!({"a.b": "2024-01-05T10:00:00.000Z"})),
+            ),
+            (
+                json!({}),
+                one_row(json!({"a.b": "2024-01-03T08:00:00.000Z"})),
+            ),
+        ];
+        assert_eq!(
+            bounds(dotted, json!([]), json!({}), files, "a.b", None).await,
+            some("2024-01-03T08:00:00Z", "2024-01-05T10:00:00.001Z")
+        );
+
+        let mapped = vec![field(
+            "ts",
+            "timestamp",
+            json!({"delta.columnMapping.id": 1, "delta.columnMapping.physicalName": "col-x"}),
+        )];
+        let mapping =
+            json!({"delta.columnMapping.mode": "id", "delta.columnMapping.maxColumnId": "1"});
+        let files = vec![
+            (
+                json!({}),
+                one_row(json!({"col-x": "2024-01-05T10:00:00.000Z"})),
+            ),
+            (
+                json!({}),
+                one_row(json!({"col-x": "2024-01-03T08:00:00.000Z"})),
+            ),
+        ];
+        assert_eq!(
+            bounds(mapped, json!([]), mapping, files, "ts", None).await,
+            some("2024-01-03T08:00:00Z", "2024-01-05T10:00:00.001Z")
+        );
+    }
+
+    /// Reads a partition column under column mapping, and skips NULL partition values.
+    #[tokio::test]
+    async fn bounds_partition_mapping_and_null() {
+        for mode in ["name", "id"] {
+            let mapped = vec![field(
+                "ts",
+                "timestamp",
+                json!({"delta.columnMapping.id": 1, "delta.columnMapping.physicalName": "col-x"}),
+            )];
+            let mapping =
+                json!({"delta.columnMapping.mode": mode, "delta.columnMapping.maxColumnId": "1"});
+            let files = vec![
+                (json!({"col-x": "2024-01-05 10:00:00"}), None),
+                (json!({"col-x": "2024-01-03 08:00:00"}), None),
+                (json!({"col-x": null}), None),
+            ];
+            assert_eq!(
+                bounds(mapped, json!(["ts"]), mapping, files, "ts", None).await,
+                some("2024-01-03T08:00:00Z", "2024-01-05T10:00:00Z"),
+                "{mode}"
+            );
+        }
+        let ts = vec![field("ts", "timestamp", json!({}))];
+        let files = vec![(json!({"ts": null}), None), (json!({"ts": null}), None)];
+        assert_eq!(
+            bounds(ts, json!(["ts"]), json!({}), files, "ts", None).await,
+            Some(None)
+        );
+    }
+
+    /// A millisecond-aligned max gets 1 ms added, even when another file has a finer max.
+    #[tokio::test]
+    async fn bounds_mixed_precision_max() {
+        let ts = vec![field("ts", "timestamp", json!({}))];
+        let files = vec![
+            (
+                json!({}),
+                one_row(json!({"ts": "2024-01-05T10:00:00.000500Z"})),
+            ),
+            (
+                json!({}),
+                one_row(json!({"ts": "2024-01-05T10:00:00.000Z"})),
+            ),
+        ];
+        assert_eq!(
+            bounds(ts, json!([]), json!({}), files, "ts", None).await,
+            some("2024-01-05T10:00:00Z", "2024-01-05T10:00:00.001Z")
+        );
+    }
+
+    /// Reads each integer type from statistics and from partition values.
+    #[tokio::test]
+    async fn bounds_integer_types() {
+        for typ in ["byte", "short", "integer", "long"] {
+            let v = || vec![field("v", typ, json!({}))];
+            let files = [7, -3, 100]
+                .map(|n| (json!({}), one_row(json!({ "v": n }))))
+                .to_vec();
+            assert_eq!(
+                bounds(v(), json!([]), json!({}), files, "v", None).await,
+                some("-3", "100"),
+                "{typ} stats"
+            );
+            let parts = ["7", "-3", "100"]
+                .map(|n| (json!({ "v": n }), None))
+                .to_vec();
+            assert_eq!(
+                bounds(v(), json!(["v"]), json!({}), parts, "v", None).await,
+                some("-3", "100"),
+                "{typ} partition"
+            );
+        }
+    }
+
+    /// A timestamp before 1970 is negative. A sub-millisecond min stays exact.
+    #[tokio::test]
+    async fn bounds_before_1970() {
+        let ts = vec![field("ts", "timestamp", json!({}))];
+        let files = vec![
+            (
+                json!({}),
+                one_row(json!({"ts": "1960-01-05T10:00:00.000Z"})),
+            ),
+            (
+                json!({}),
+                one_row(json!({"ts": "1960-01-03T08:00:00.000500Z"})),
+            ),
+        ];
+        assert_eq!(
+            bounds(ts, json!([]), json!({}), files, "ts", None).await,
+            some("1960-01-03T08:00:00.000500Z", "1960-01-05T10:00:00.001Z")
+        );
     }
 }
 
