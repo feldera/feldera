@@ -1,8 +1,5 @@
 # Shared runtime pool
 
-This document uses ASD-STE100 Simplified Technical English. Code names (for
-example, `RuntimePool`) are technical names.
-
 ## Summary
 
 The runtime pool lets many single-worker DBSP circuits use one fixed set of
