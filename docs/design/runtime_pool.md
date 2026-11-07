@@ -1,9 +1,179 @@
 # Shared runtime pool
 
-A runtime pool runs independent single-worker DBSP circuits on a fixed set of
-foreground threads. Each circuit is built, stepped, and destroyed on its assigned
-thread. It keeps its own graph, local Tokio executor, logical clock, storage
-namespace, and operator configuration.
+This document uses ASD-STE100 Simplified Technical English. Code names (for
+example, `RuntimePool`) are technical names.
+
+## Summary
+
+The runtime pool lets many single-worker DBSP circuits use one fixed set of
+threads. A circuit does not start its own threads. The pool has N foreground
+threads and M merger threads. All circuits share these threads.
+
+Each circuit keeps its own state. This state is the circuit graph, the logical
+clock, the storage namespace and the operator configuration. The pool does not
+move a circuit to a different thread after registration.
+
+## Background
+
+Without a pool, each circuit has a dedicated `Runtime`. This runtime starts one
+foreground thread for each worker. It also starts a Tokio runtime for the
+background mergers. It makes its own buffer caches, slab allocators and RSS
+monitor.
+
+This is correct for a small number of large circuits. It is not efficient for a
+large number of small circuits. For example, 10,000 single-worker circuits make
+at least 10,000 foreground threads and more merger threads. Most of these
+threads wait for most of the time. Each set of caches also uses memory.
+
+The pool removes this cost. The number of threads and caches is a function of
+the pool configuration. It is not a function of the number of circuits.
+
+## Design
+
+The pool is one parent `Runtime` with N foreground threads. Each foreground
+thread is one physical worker. Each worker runs a loop that serves many
+circuits.
+
+![Each circuit runs on one fixed worker. All circuits share the mergers.](runtime_pool.svg)
+
+A circuit stays on one worker. All circuits send their merge tasks to one shared
+Tokio runtime.
+
+### Placement
+
+Registration selects the worker with the fewest registered circuits. The
+circuit stays on that worker until removal. For each circuit, the logical worker
+index is always 0 and the worker count is always 1. These values do not change
+with the physical pool size.
+
+### Scheduling
+
+Each worker has a message channel and a FIFO ready queue. In each loop, the
+worker reads a maximum of 64 messages. Then it runs one turn of the circuit at
+the front of the queue. This limit prevents a high message rate from stopping
+the steps.
+
+The scheduling is cooperative. The worker does not interrupt a step. A slow step
+holds the worker until the step is complete, also when it waits for I/O. Two
+circuits on different workers can run at the same time. One circuit never runs
+two commands at the same time.
+
+### Context switch
+
+Before each turn, the worker installs the context of the circuit on its thread.
+The context is the circuit `Runtime`, worker index 0, the foreground buffer
+cache and the slab pool. After the turn, the worker restores the previous
+values.
+
+### Mergers
+
+The pool has one Tokio runtime with M merger threads. All circuits send merge
+tasks to this runtime. A Tokio task can move between threads, thus a merge task
+cannot use the thread-local context. Each merge task uses task-local values
+instead: the circuit `Runtime`, the worker index, the background buffer cache
+and the slab pool.
+
+Each circuit counts its active merge tasks. At removal, the worker waits until
+this count is zero.
+
+### Resources
+
+| Resource | Owner |
+| --- | --- |
+| Foreground threads | Pool |
+| Merger threads (one Tokio runtime) | Pool |
+| Buffer caches | Pool, one foreground and background pair for each worker. The circuits on a worker share its pair. |
+| Slab allocator | Pool, one for each worker |
+| RSS monitor and memory pressure | Pool |
+| Kill signal | Pool, with one child signal for each circuit |
+| Circuit graph, logical clock and local executor | Circuit |
+| Storage backend, namespace and directory lock | Circuit |
+| Operator configuration | Circuit |
+
+## Life cycle
+
+### Registration
+
+1. The caller calls `Runtime::init_circuit` with a `CircuitConfig` that contains
+   the pool.
+2. The pool validates the configuration. It rejects a configuration that is not
+   supported (refer to [Limits](#limits-of-the-first-version)).
+3. The pool selects the physical worker that has the fewest circuits. If two
+   workers have the same count, the pool selects the lower index.
+4. The pool makes a child `Runtime` for the circuit. This runtime points to the
+   pool runtime and to the selected worker.
+5. The pool sends a `Create` message to the worker. The worker builds the
+   circuit graph on its own thread.
+6. The caller gets a `DBSPHandle` and the input handles.
+
+### Transactions
+
+The handle sends a command to the circuit. Then it sends a `Wake` message to the
+worker. The worker puts the circuit at the back of its ready queue. When the
+circuit gets to the front, the worker runs one turn.
+
+In one turn, the worker does one complete step or one administrative command. If
+the transaction needs more steps, the worker puts the circuit at the back of the
+queue again. When the commit is complete, the worker sends the response to the
+handle.
+
+Use `transaction_async()` to wait without a blocked thread. The synchronous
+`transaction()` method is also available. Use `accumulate_output()` to read the
+full delta of a transaction. One transaction can contain more than one step.
+
+If the caller drops a transaction future, the work continues. The handle gets
+the result of that transaction before it sends the next command.
+
+### Removal
+
+1. The caller drops the `DBSPHandle` or calls `kill()`.
+2. The handle sends a `Remove` message to the worker.
+3. The worker stops the circuit and drops its graph on the same thread.
+4. The worker waits until all merger tasks of that circuit are complete. Then it
+   clears the local store of the circuit.
+5. The other circuits on the pool continue without interruption.
+
+If the caller releases a handle on a pool thread, the pool does not wait for the
+removal. A worker must not wait for its own queue.
+
+### Shutdown
+
+A call to `pool.shutdown()` stops all circuits and joins all threads. When the
+last handle to the pool is released, the pool also shuts down. Each circuit
+handle keeps a reference to the pool.
+
+Shutdown is cooperative. An operator that does not return can prevent the
+shutdown.
+
+## Limits and failures
+
+### Limits of the first version
+
+- The pool accepts only single-host circuits with exactly one worker.
+- Storage supports disk spill and compaction only. The pool rejects checkpoint,
+  restore and bootstrap before it changes the circuit state.
+- Set physical resources on `PoolConfig` only. The pool rejects per-circuit CPU
+  pins, RSS limits, merger counts, cache budgets and allocator settings.
+- Do not register a circuit or send a command from a thread of the same pool.
+  The pool rejects this operation, because a worker must not wait for its own
+  queue. Input handles are permitted.
+- The low-level `Runtime::run` API cannot use a pool.
+- The pool does not move circuits between workers. It has no priorities. It does
+  not interrupt a step.
+
+### Failures
+
+| Failure | Result |
+| --- | --- |
+| Operator or scheduler returns an error | Only that circuit stops. The handle gets the original error. |
+| Panic in a constructor | The whole pool stops. All callers that wait get an error. |
+| Panic in a foreground operator | The whole pool stops. All callers that wait get an error. |
+| Panic in a merger task | The whole pool stops. All callers that wait get an error. |
+| Operator does not return | The worker stays blocked. Shutdown cannot complete. |
+
+The pool does not try to recover from a panic. Make a new pool after a panic.
+
+## API and configuration
 
 ```rust
 use dbsp::{PoolConfig, Runtime, RuntimePool};
@@ -24,88 +194,18 @@ input.push(42, 1);
 query.transaction_async().await?;
 ```
 
-The existing synchronous `transaction()` method remains available. Omitting the
-pool retains dedicated runtime construction. The low-level `Runtime::run` API
-cannot be attached to a pool.
+| `PoolConfig` method | Sets | Default |
+| --- | --- | --- |
+| `with_threads(n)` | Number of foreground threads (physical workers) | Required, must be more than 0 |
+| `with_merger_threads(m)` | Number of shared merger threads | Same as `n`. Must be more than 0 and not more than 65,535 |
+| `with_cache_mib(mib)` | Total buffer-cache budget for all workers, in MiB | 256 |
+| `with_max_rss_bytes(bytes)` | RSS limit for the shared memory-pressure monitor | No limit |
+| `with_pin_cpus(cpus)` | CPU pins for the foreground and merger threads | No pins |
 
-## Scheduling and outputs
+The cache budget does not limit operator state, queued input or spill files.
+Storage location, compression and spill thresholds stay in
+`CircuitStorageConfig` for each circuit.
 
-Registration chooses the physical worker with the fewest registered circuits,
-with ties resolved by worker index. Placement remains fixed. A worker serves a
-FIFO queue of ready circuits. A transaction that needs another step goes to the
-back of that queue after its current step finishes. A slow step, including time
-waiting for I/O, holds its worker until completion. Construction and administrative
-commands also execute to completion.
-
-The logical worker index and worker count are always 0 and 1, regardless of the
-physical pool size. Circuits on different physical workers can execute
-concurrently. A circuit never has two commands executing concurrently.
-
-Use `accumulate_output()` when consuming complete transaction deltas after
-`transaction()` or `transaction_async()`. The existing `output()` API exposes the
-most recent *step*; a transaction can contain multiple steps. Pooling does not
-change these output semantics.
-
-Dropping a transaction future leaves its submitted work running. Before a later
-command executes, the handle resolves that pending transaction. Read its output
-before starting another transaction if that output is needed. Killing or dropping
-the circuit cancels outstanding work.
-
-## Resources and lifecycle
-
-Foreground workers, merger threads, cache budgets, slab allocators, and the RSS
-monitor belong to the pool. The default merger thread count equals the foreground
-thread count. The default **total** buffer-cache budget is 256 MiB, shared across
-foreground/background worker pairs. This budget does not cap operator state,
-queued input, or spill files.
-
-Storage backends and directory locks remain circuit-specific. Existing
-`CircuitStorageConfig` configures disk spill, including compression and spill
-thresholds. Sharing merger threads uses task-local circuit context; switching
-foreground circuits installs context for the complete operation.
-
-Circuit handles keep the pool alive. Dropping one circuit removes its
-registration and drains its merger work without stopping its peers. Explicit
-`pool.shutdown()` cancels all circuits and joins the workers. Dropping the last
-owner also initiates shutdown. Cleanup is deferred when an owner is released
-inside its own pool worker so a worker never joins itself.
-
-Ordinary circuit execution errors terminate that circuit and preserve the error
-returned by its operator or scheduler. A constructor, foreground operator, or
-merger panic makes the entire pool fail. Callers waiting for work receive an
-error. Shutdown is cooperative: an operator that never returns can prevent it
-from completing.
-
-## First-version boundaries
-
-- Only single-host, single-worker circuits are accepted.
-- Storage supports disk spill and compaction. Checkpoint, restore, and bootstrap
-  operations are rejected before changing circuit state.
-- Configure physical resources on `PoolConfig`. Per-circuit CPU pinning, RSS
-  limits, merger counts, cache budgets, and cache/allocator policies are rejected.
-- Registration and command submission from workers of the same pool are rejected
-  to prevent blocking a worker on its own queue. Input handles remain usable.
-- No circuit migration, priorities, or scheduling within a step.
-- No Triplox changes are included.
-
-## Runnable evaluation
-
-The example validates every transaction's output, including retractions, and
-prints a JSON report with initialization time, sampled RSS, process thread and
-file-descriptor counts, throughput, latency percentiles, queue time, execution
-time, and teardown resource counts. Its caller polls asynchronous completions on
-one thread. It does not allocate one waiting thread per circuit.
-
-```sh
-cargo run -p dbsp --example runtime_pool -- --circuits 10000 --rounds 4 --spill
-cargo run -p dbsp --example runtime_pool -- --circuits 1000 --rounds 4 --spill --heavy-every 100
-cargo run -p dbsp --example runtime_pool -- --circuits 100 --rounds 4 --spill --dedicated
-```
-
-`--heavy-every N` makes every Nth circuit a join that generates multiple steps.
-Use `--storage-dir PATH` to select the parent for disposable spill directories.
-The example attempts to raise its file-descriptor limit and reports the result.
-Storage contents are removed when the evaluation exits normally.
-
-Use the same build profile when comparing runs. These workloads establish a
-runtime-overhead baseline; they are not a Triplox throughput or latency guarantee.
+`RuntimePool::stats()` gives the number of circuits and the thread counts. It
+also gives the number of completed steps, the total queue time and the total
+execution time.
