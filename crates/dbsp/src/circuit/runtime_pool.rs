@@ -378,9 +378,11 @@ impl RuntimePool {
 fn invalid(message: &str) -> Error {
     Error::Runtime(RuntimeError::InvalidPoolConfig(message.into()))
 }
+
 pub(super) fn unsupported(message: &str) -> Error {
     Error::Runtime(RuntimeError::UnsupportedPoolOperation(message.into()))
 }
+
 fn terminated() -> Error {
     Error::Runtime(RuntimeError::Terminated)
 }
