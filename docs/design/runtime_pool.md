@@ -59,8 +59,15 @@ two commands at the same time.
 
 Before each turn, the worker installs the context of the circuit on its thread.
 The context is the circuit `Runtime`, worker index 0, the foreground buffer
-cache and the slab pool. After the turn, the worker restores the previous
-values.
+cache and the slab pool. The worker keeps its own pool context: the parent
+`Runtime` and its physical worker index. After the turn, the worker restores
+this pool context.
+
+The restore is necessary because the worker also does work between turns. It
+reads messages, creates and removes circuits, and selects the next circuit.
+This work does not belong to a circuit, thus it must use the pool context. The
+restore also releases the reference to the circuit `Runtime`. The build and
+the drop of a circuit use the same install and restore steps.
 
 ### Mergers
 
