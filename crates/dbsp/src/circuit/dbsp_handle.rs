@@ -1672,6 +1672,81 @@ impl DBSPHandle {
         error.map_or(Ok(()), Err)
     }
 
+    /// Like [`Self::broadcast_command`], but waits for the responses without
+    /// blocking the calling thread.
+    async fn broadcast_command_async<F>(
+        &mut self,
+        command: Command,
+        mut handler: F,
+    ) -> Result<(), DbspError>
+    where
+        F: FnMut(usize, Response),
+    {
+        self.check_pool_command(&command)?;
+        if self.pending_transaction.is_some() {
+            self.finish_transaction_async().await?;
+        }
+        if self.runtime.is_none() {
+            return Err(DbspError::Runtime(RuntimeError::Terminated));
+        }
+
+        for (worker, sender) in self.command_senders.iter().enumerate() {
+            if sender.send(command.clone()).is_err() {
+                let error = self.channel_error();
+                self.kill_async();
+                return Err(error);
+            }
+            self.runtime.as_ref().unwrap().unpark_worker(worker);
+        }
+
+        // A worker blocked on a panicked merger never replies and never sees
+        // a kill, so wake on a panic as well as on a kill.
+        let runtime = self.runtime.as_ref().unwrap().runtime();
+        let (cancellation, panic) = (runtime.cancellation_token(), runtime.panic_token());
+        let abandoned = futures::future::select(
+            Box::pin(cancellation.cancelled()),
+            Box::pin(panic.cancelled()),
+        );
+        let mut remaining = vec![true; self.status_receivers.len()];
+        let receive = futures::future::poll_fn(|cx| {
+            self.status_waker.register(cx.waker());
+            for (worker, remaining) in remaining.iter_mut().enumerate() {
+                if !*remaining {
+                    continue;
+                }
+                match self.status_receivers[worker].try_recv() {
+                    Ok(Ok(response)) => {
+                        *remaining = false;
+                        handler(worker, response);
+                    }
+                    Ok(Err(error)) => return Poll::Ready(Err(error)),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        return Poll::Ready(Err(self.channel_error()));
+                    }
+                }
+            }
+            if remaining.iter().any(|remaining| *remaining) {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        });
+        let result = match futures::future::select(Box::pin(receive), abandoned).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => Err(self.channel_error()),
+        };
+        let result = if self.panicked() {
+            Err(self.channel_error())
+        } else {
+            result
+        };
+        if result.is_err() {
+            self.kill_async();
+        }
+        result
+    }
+
     fn unicast_command(&mut self, worker: usize, command: Command) -> Result<Response, DbspError> {
         self.check_pool_command(&command)?;
         self.finish_pending_transaction()?;
@@ -2609,6 +2684,37 @@ impl DBSPHandle {
                 graphs[worker] = graph;
             }
         })?;
+
+        Ok(DbspProfile {
+            hosts: vec![HostProfile::local(self.runtime().layout())],
+            ..DbspProfile::new(profiles, graphs.pop())
+        })
+    }
+
+    /// Like [`Self::retrieve_profile`], but does not block the calling thread.
+    pub async fn retrieve_profile_async(&mut self) -> Result<DbspProfile, DbspError> {
+        let mut profiles = vec![Default::default(); self.status_receivers.len()];
+        let mut graphs = vec![Default::default(); self.status_receivers.len()];
+
+        self.broadcast_command_async(
+            Command::RetrieveProfile {
+                runtime_elapsed: self.runtime_elapsed(),
+            },
+            |worker, resp| {
+                if let Response::Profile(prof) = resp {
+                    profiles[worker] = prof;
+                }
+            },
+        )
+        .await?;
+
+        self.broadcast_command_async(Command::RetrieveGraph, |worker, resp| {
+            // They are all identical, but the command returns one per worker.
+            if let Response::Graph(graph) = resp {
+                graphs[worker] = graph;
+            }
+        })
+        .await?;
 
         Ok(DbspProfile {
             hosts: vec![HostProfile::local(self.runtime().layout())],

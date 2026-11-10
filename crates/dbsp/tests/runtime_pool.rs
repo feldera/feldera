@@ -427,6 +427,36 @@ fn synchronous_transactions_can_run_inside_an_executor() {
 }
 
 #[test]
+fn async_profile_matches_blocking_profile() {
+    use dbsp::circuit::metadata::STATE_RECORDS_COUNT;
+
+    let pool = pool(1);
+    let (mut query, (input, _output)) =
+        circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    input.append(&mut vec![Tup2(1, 1), Tup2(2, 1), Tup2(3, 1)]);
+    query.transaction().unwrap();
+    let blocking = query.retrieve_profile().unwrap();
+    let pooled = futures::executor::block_on(query.retrieve_profile_async()).unwrap();
+    assert_eq!(
+        pooled
+            .attribute_total_as_count(&STATE_RECORDS_COUNT)
+            .unwrap(),
+        blocking
+            .attribute_total_as_count(&STATE_RECORDS_COUNT)
+            .unwrap()
+    );
+    assert!(
+        pooled
+            .attribute_total_as_count(&STATE_RECORDS_COUNT)
+            .unwrap()
+            > 0
+    );
+    assert!(pooled.total_used_bytes().unwrap().bytes > 0);
+    drop(query);
+    pool.shutdown().unwrap();
+}
+
+#[test]
 fn constructor_panic_and_repeated_registration_release_resources() {
     let pool = pool(1);
     for _ in 0..20 {
