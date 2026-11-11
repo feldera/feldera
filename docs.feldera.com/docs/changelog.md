@@ -10,6 +10,11 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change: `GET /v0/pipelines/{name}/samply_profile?latest=true`
+  returns 204 No Content without a `Retry-After` header when no Samply
+  profile was collected. Before, it returned 400 with `NoSamplyProfile`.
+  Without `latest`, the response is unchanged.
+
 - Incompatible change (connectors): a distributed input connector that
   feeds a table with `LATENESS` now fails to start, unless it synchronizes
   its hosts, because a host that reads ahead of the others could make

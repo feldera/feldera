@@ -6,7 +6,7 @@
  * the UI expects all API errors to be Error instances so that instanceof checks
  * and error.cause inspection work correctly.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ErrorResponse } from '#lib/services/manager/index.ts'
 
 vi.mock('#lib/services/manager/index.ts', async (importOriginal) => {
@@ -27,6 +27,7 @@ import {
   getExtendedPipeline,
   getPipelines,
   getPipelineThumb,
+  getSamplyProfile,
   patchPipeline,
   putPipeline
 } from '#lib/services/pipelineManager.ts'
@@ -159,5 +160,60 @@ describe('consolidatePipelineStatus compilation cause', () => {
     expect(statusFor('Running')).toEqual({ [label]: { cause: 'start' } })
     expect(statusFor('Paused')).toEqual({ [label]: { cause: 'start' } })
     expect(statusFor('Standby')).toEqual({ [label]: { cause: 'start' } })
+  })
+})
+
+describe('getSamplyProfile', () => {
+  // getAuthenticatedFetch copies `preconnect` from the global fetch, so the stub needs one.
+  const stubFetch = (response: Response) =>
+    vi.stubGlobal(
+      'fetch',
+      Object.assign(vi.fn().mockResolvedValue(response), { preconnect: () => {} })
+    )
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('returns null on 204 without Retry-After (no profile)', async () => {
+    stubFetch(new Response(null, { status: 204 }))
+    expect(await getSamplyProfile('p', true)).toBeNull()
+  })
+
+  it('returns expectedInSeconds on 204 with Retry-After (profile in progress)', async () => {
+    stubFetch(new Response(null, { status: 204, headers: { 'Retry-After': '7' } }))
+    expect(await getSamplyProfile('p', true)).toEqual({ expectedInSeconds: 7 })
+  })
+
+  it('returns expectedInSeconds 0 on 204 with Retry-After: 0', async () => {
+    stubFetch(new Response(null, { status: 204, headers: { 'Retry-After': '0' } }))
+    expect(await getSamplyProfile('p', true)).toEqual({ expectedInSeconds: 0 })
+  })
+
+  it('throws on 204 with a malformed Retry-After', async () => {
+    stubFetch(new Response(null, { status: 204, headers: { 'Retry-After': 'soon' } }))
+    await expect(getSamplyProfile('p', true)).rejects.toThrow(/estimated time is not known/)
+  })
+
+  it('returns a download handle on 200', async () => {
+    stubFetch(
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/gzip',
+          'Content-Disposition': 'attachment; filename="p.json.gz"'
+        }
+      })
+    )
+    const result = await getSamplyProfile('p', true)
+    expect(result !== null && 'downloadPromise' in result).toBe(true)
+  })
+
+  it('throws on 400 NoSamplyProfile', async () => {
+    stubFetch(
+      new Response(
+        JSON.stringify({ message: 'no profile', error_code: 'NoSamplyProfile', details: null }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+    await expect(getSamplyProfile('p', false)).rejects.toThrow(/no profile/)
   })
 })
