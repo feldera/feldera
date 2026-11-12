@@ -218,11 +218,15 @@ pub use stats::{
     ProcessedRecords,
 };
 
-/// Maximal number of concurrent HTTP egress connections per pipeline.
+/// Maximal number of API connection slots per pipeline.
 ///
-/// HTTP ingress does not count. It keeps one input endpoint per (table,
-/// format) until the pipeline stops, so a limit would cap the number of
-/// tables that a client can push to.
+/// Only `/egress` takes a slot, and it gives the slot back when its handler
+/// returns, before the response stream starts. So the limit does not cap the
+/// number of open `/egress` streams.
+///
+/// HTTP ingress takes no slot. It keeps one input endpoint per (table, format)
+/// until the pipeline stops, so a slot would cap the number of tables that a
+/// client can push to.
 // TODO: make this configurable.
 pub(crate) const MAX_API_CONNECTIONS: u64 = 100;
 
