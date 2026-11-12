@@ -53,6 +53,13 @@ Source edition can be found on github.
   An older Feldera instance ignores the option. `fda` and the Python SDK then
   stop with an error and do not save the bundle.
 
+- HTTP ingress no longer stops at 100 tables. Before, the first push to a
+  table, for each format, took one of the pipeline's 100 API connection slots
+  and kept it until the pipeline stopped. The first push to the 101st table
+  then failed with `429 ApiConnectionLimit`, and so did each new `/egress`
+  request. The limit of 100 now applies only to concurrent `/egress`
+  connections.
+
 ## v0.398.0
 
 - Behavior change (output connectors): when a pipeline with the

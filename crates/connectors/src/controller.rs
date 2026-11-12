@@ -213,8 +213,11 @@ pub use stats::{
     ProcessedRecords,
 };
 
-/// Maximal number of concurrent API connections per circuit
-/// (including both input and output connections).
+/// Maximal number of concurrent HTTP egress connections per pipeline.
+///
+/// HTTP ingress does not count. It keeps one input endpoint per (table,
+/// format) until the pipeline stops, so a limit would cap the number of
+/// tables that a client can push to.
 // TODO: make this configurable.
 pub(crate) const MAX_API_CONNECTIONS: u64 = 100;
 
