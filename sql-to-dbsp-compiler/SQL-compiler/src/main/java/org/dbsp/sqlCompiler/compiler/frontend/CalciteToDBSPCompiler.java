@@ -64,6 +64,7 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexOver;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlInsert;
@@ -71,7 +72,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlUserDefinedTypeNameSpec;
-import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.annotation.Annotations;
@@ -224,6 +225,8 @@ import org.dbsp.util.Shuffle;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -2424,29 +2427,39 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
     /**
      * Helper function for isLimit.  Check to see if an expression is a comparison with a constant.
-     * @param compared  Expression that is compared.  Check if it is a RexInputRef with the expectedIndex.
-     * @param limit     Expression compared against.  Check if it is a RexLiteral with an integer value.
-     * @param eq        True if comparison is for equality.
-     * @return          -1 if the operands don't have the expected shape.  The limit value otherwise.
+     * @param compared  Expression that is compared.  Check if it is a RexInputRef with the expectedIndex,
+     *                  possibly under lossless casts, as in CAST(rn AS DECIMAL(20, 1)) = 1.0.
+     * @param limit     Expression compared against.  Check if it is an exact numeric RexLiteral.
+     * @param comparison The comparison 'compared comparison limit': EQUALS, LESS_THAN, or LESS_THAN_OR_EQUAL.
+     * @return          -1 if the operands don't have the expected shape, or if the limit is negative
+     *                  or does not fit in an int.
+     *                  The largest value of 'compared' that satisfies the comparison otherwise.
      */
-    int limitValue(RexNode compared, int expectedIndex, RexNode limit, boolean eq) {
+    int limitValue(RexNode compared, int expectedIndex, RexNode limit, SqlKind comparison) {
+        while (RexUtil.isLosslessCast(compared))
+            compared = ((RexCall) compared).getOperands().get(0);
         if (compared instanceof RexInputRef ri) {
             if (ri.getIndex() != expectedIndex)
                 return -1;
         } else {
             return -1;
         }
-        if (limit instanceof RexLiteral literal) {
-            SqlTypeName type = literal.getType().getSqlTypeName();
-            if (SqlTypeName.INT_TYPES.contains(type)) {
-                Integer value = literal.getValueAs(Integer.class);
-                Objects.requireNonNull(value);
-                if (!eq)
-                    value--;
-                return value;
-            }
-        }
-        return -1;
+        if (!(limit instanceof RexLiteral literal) || !SqlTypeUtil.isExactNumeric(literal.getType()))
+            return -1;
+        BigDecimal value = Objects.requireNonNull(literal.getValueAs(BigDecimal.class));
+        // 'compared' is an integer: rn <= 1.5 is rn <= 1, rn < 1.5 is rn <= 1, rn < 2 is rn <= 1
+        BigDecimal largest = switch (comparison) {
+            case EQUALS -> value;
+            case LESS_THAN_OR_EQUAL -> value.setScale(0, RoundingMode.FLOOR);
+            case LESS_THAN -> value.setScale(0, RoundingMode.CEILING).subtract(BigDecimal.ONE);
+            default -> throw new InternalCompilerError("Unexpected comparison " + comparison);
+        };
+        // rn = 1.5 never holds
+        boolean isInteger = largest.stripTrailingZeros().scale() <= 0;
+        boolean inRange = largest.signum() >= 0 && largest.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) <= 0;
+        if (!isInteger || !inRange)
+            return -1;
+        return largest.intValueExact();
     }
 
     /**
@@ -2466,20 +2479,20 @@ public class CalciteToDBSPCompiler extends RelVisitor
             case EQUALS: {
                 // Treat 'a == 1' and '1 == a' like 'a <= 1'.
                 // This works because the smallest legal limit is 1.
-                int leftLimit = limitValue(left, variableIndex, right, true);
-                int rightLimit = limitValue(right, variableIndex, left, true);
+                int leftLimit = limitValue(left, variableIndex, right, SqlKind.EQUALS);
+                int rightLimit = limitValue(right, variableIndex, left, SqlKind.EQUALS);
                 if (leftLimit == 1 || rightLimit == 1)
                     return 1;
                 return -1;
             }
             case LESS_THAN:
-                return limitValue(left, variableIndex, right, false);
+                return limitValue(left, variableIndex, right, SqlKind.LESS_THAN);
             case LESS_THAN_OR_EQUAL:
-                return limitValue(left, variableIndex, right, true);
+                return limitValue(left, variableIndex, right, SqlKind.LESS_THAN_OR_EQUAL);
             case GREATER_THAN:
-                return limitValue(right, variableIndex, left, false);
+                return limitValue(right, variableIndex, left, SqlKind.LESS_THAN);
             case GREATER_THAN_OR_EQUAL:
-                return limitValue(right, variableIndex, left, true);
+                return limitValue(right, variableIndex, left, SqlKind.LESS_THAN_OR_EQUAL);
             default:
                 return -1;
         }

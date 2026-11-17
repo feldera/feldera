@@ -4,11 +4,16 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.junit.Assert;
 import org.junit.Test;
 
+import javax.annotation.Nullable;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 public class TopKTests extends SqlIoTest {
@@ -347,6 +352,44 @@ public class TopKTests extends SqlIoTest {
                 WHERE ?;""";
         this.checkTopKShape(query.replace("?", "rn = 1"), 1, 3);
         this.checkTopKShape(query.replace("?", "1 = rn"), 1, 3);
+    }
+
+    /** Compile a query and check that it has one TopK operator with the given limit,
+     * or no TopK operator when the limit is null. */
+    void checkTopKLimit(String query, @Nullable Integer limit) {
+        var cc = this.getCC("CREATE VIEW V AS " + query);
+        List<BigInteger> limits = new ArrayList<>();
+        cc.visit(new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPIndexedTopKOperator node) {
+                limits.add(node.limit.to(DBSPUSizeLiteral.class).value);
+            }
+        });
+        List<BigInteger> expected = limit == null ? List.of() : List.of(BigInteger.valueOf(limit));
+        Assert.assertEquals(expected, limits);
+    }
+
+    /** A comparison of the rank with a DECIMAL literal casts the rank to DECIMAL.
+     * The rank is an integer, so the limit is the largest integer that satisfies the comparison. */
+    @Test
+    public void topKDecimalLimit() {
+        String query = """
+                SELECT ID, DocumentId, Status, DateCreated FROM (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY DocumentId ORDER BY DateCreated) AS rn
+                    FROM DocumentStatusLog)
+                WHERE ?;""";
+        this.checkTopKLimit(query.replace("?", "rn = 1.0"), 1);
+        this.checkTopKLimit(query.replace("?", "1.0 = rn"), 1);
+        this.checkTopKLimit(query.replace("?", "rn <= 2.0"), 2);
+        this.checkTopKLimit(query.replace("?", "rn < 3.00"), 2);
+        this.checkTopKLimit(query.replace("?", "rn < 1.5"), 1);
+        this.checkTopKLimit(query.replace("?", "rn <= 1.5"), 1);
+        this.checkTopKLimit(query.replace("?", "2.5 > rn"), 2);
+        // rn = 1.5 never holds
+        this.checkTopKLimit(query.replace("?", "rn = 1.5"), null);
+        // A value that does not fit in an int is not a limit
+        this.checkTopKLimit(query.replace("?", "rn <= 5000000000"), null);
+        this.checkTopKLimit(query.replace("?", "rn <= -5000000000"), null);
     }
 
     /** NULL partition keys form one partition and come back as NULL once the fields are reassembled. */
