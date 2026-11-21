@@ -372,6 +372,13 @@ public class CircuitOptimizer extends Passes {
             new TestSerialize(this.compiler).apply(circuit);
     }
 
+    @Override
+    public DBSPCircuit apply(DBSPCircuit input) {
+        if (this.compiler.options.ioOptions.rustOptimizerPasses)
+            return RustCircuitPass.withLiveSnapshots(() -> super.apply(input));
+        return super.apply(input);
+    }
+
     /** Optimize the circuit in {@code input}.  Takes the circuit out of {@code input} and keeps
      * no other reference, so the input circuit can be freed while the passes run. */
     public DBSPCircuit optimize(AtomicReference<DBSPCircuit> input) {
