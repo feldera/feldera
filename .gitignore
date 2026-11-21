@@ -113,3 +113,9 @@ js-packages/support-bundle-triage/
 
 # Local scratch files
 /.tmp/
+
+# Local compiler benchmark archives
+.bench-results/
+
+# Local Phase 0 evidence archives
+.p0-artifacts/

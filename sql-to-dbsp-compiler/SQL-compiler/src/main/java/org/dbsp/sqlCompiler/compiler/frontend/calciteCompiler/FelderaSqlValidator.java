@@ -4,6 +4,8 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlCallBinding;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
@@ -26,6 +28,8 @@ import org.dbsp.util.Utilities;
 
 import java.util.Locale;
 import java.util.function.UnaryOperator;
+
+import static org.apache.calcite.util.Static.RESOURCE;
 
 /** Extension of Calcite's validator. 
  * Rejects these comparisons with a ROW value:
@@ -150,6 +154,19 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
 
     @Override
     public RelDataType deriveType(SqlValidatorScope scope, SqlNode expr) {
+        if (expr instanceof SqlCall call && call.getKind() == SqlKind.ITEM) {
+            RelDataType collection = this.deriveType(scope, call.operand(0));
+            if (SqlTypeUtil.isRow(collection)) {
+                RelDataType index = this.deriveType(scope, call.operand(1));
+                if (SqlTypeUtil.isString(index)
+                        && new SqlCallBinding(this, scope, call)
+                        .getOperandLiteralValue(1, String.class) == null) {
+                    // SqlItemOperator already diagnoses nonliteral integer indices,
+                    // but dereferences string indices before reporting that error.
+                    throw this.newValidationError(call.operand(1), RESOURCE.illegalRowIndex());
+                }
+            }
+        }
         this.checkRowComparison(scope, expr);
         RelDataType type = super.deriveType(scope, expr);
         // After the derivation, which resolves the functions named in the call

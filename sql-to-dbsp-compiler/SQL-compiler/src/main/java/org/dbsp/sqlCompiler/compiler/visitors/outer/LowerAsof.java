@@ -61,17 +61,17 @@ public class LowerAsof implements CircuitTransform {
         Map<IGCOperator, IGCOperator> original = new LinkedHashMap<>();
 
         Graph graph = new Graph(this.compiler);
-        graph.apply(circuit);
+        this.compiler.applyObservedPass(this.getName(), 0, 0, graph, circuit);
 
         // First scan the circuit, populate the maps, and replace asof operators
         var lower = new LowerAsofInner(compiler, graph.graphs, leftGces, rightGces, original);
-        circuit = lower.apply(circuit);
+        circuit = this.compiler.applyObservedPass(this.getName(), 1, 0, lower, circuit);
         if (leftGces.isEmpty() && rightGces.isEmpty()) {
             return circuit;
         }
 
         graph = new Graph(this.compiler);
-        graph.apply(circuit);
+        this.compiler.applyObservedPass(this.getName(), 2, 0, graph, circuit);
         // Add dependency edges to the circuit to enforce the processing of integrate trace operators
         // after the corresponding joins
         var cg = graph.graphs.getGraph(circuit);
@@ -86,10 +86,11 @@ public class LowerAsof implements CircuitTransform {
                 cg.addEdge(newJoin, newIntegrate.asOperator(), 0);
         }
         circuit.resort(cg);
+        this.compiler.observeCircuit(this.getName(), 3, "OrderGcDependencies", circuit);
 
         // Scan the circuit a second time and fix the integrate nodes.
         var moveGc = new MoveGC(compiler, leftGces, rightGces, original);
-        circuit = moveGc.apply(circuit);
+        circuit = this.compiler.applyObservedPass(this.getName(), 4, 0, moveGc, circuit);
         return circuit;
     }
 

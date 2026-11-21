@@ -123,6 +123,8 @@ pub(crate) use filter::{
     TouchedWindowCounter, collect_roaring_metadata, modules_for_rate, target_modules,
 };
 pub use format::{RuntimeVersion, TouchedWindowCount};
+#[cfg(feature = "native-abi")]
+pub use item::RefTup2;
 pub use item::{ArchivedItem, Item, ItemFactory, WithItemFactory};
 
 /// Default false-positive rate for Bloom filters in newly created files.
@@ -672,3 +674,5 @@ where
 
 #[cfg(test)]
 mod test;
+#[cfg(all(test, feature = "native-abi"))]
+mod test_native_abi;

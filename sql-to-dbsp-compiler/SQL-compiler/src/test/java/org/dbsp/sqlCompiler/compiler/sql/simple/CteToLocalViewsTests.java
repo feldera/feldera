@@ -25,7 +25,7 @@ public class CteToLocalViewsTests extends SqlIoTest {
     @Test
     public void testRewriteShape() throws SqlParseException {
         DBSPCompiler compiler = this.testCompiler();
-        SqlToRelCompiler sqlToRel = compiler.sqlToRelCompiler;
+        SqlToRelCompiler sqlToRel = compiler.getSqlToRelCompiler();
         List<ParsedStatement> statements = sqlToRel.parseStatements("""
                 CREATE TABLE data(x INT);
                 CREATE VIEW v AS

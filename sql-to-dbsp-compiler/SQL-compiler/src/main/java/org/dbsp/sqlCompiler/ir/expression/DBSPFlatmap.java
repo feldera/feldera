@@ -384,7 +384,7 @@ public final class DBSPFlatmap extends DBSPExpression {
             postProcess = fromJsonInnerList(node, "postProcess", decoder, DBSPClosureExpression.class);
         // Written only when true
         boolean isOuter = node.has("isOuter") && Utilities.getBooleanProperty(node, "isOuter");
-        Shuffle shuffle = Shuffle.fromJson(Utilities.getProperty(node, "shuffle"));
+        Shuffle shuffle = decoder.decodeShuffle(node);
         return new DBSPFlatmap(CalciteObject.EMPTY, inputRowType,
                 collectionExpression, passthroughIndexes, postProcess, ordinalityIndexType, isOuter, shuffle);
     }
