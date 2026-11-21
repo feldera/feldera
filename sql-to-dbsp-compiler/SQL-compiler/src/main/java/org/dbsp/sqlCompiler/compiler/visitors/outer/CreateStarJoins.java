@@ -330,6 +330,28 @@ public class CreateStarJoins extends Passes {
             return Objects.requireNonNull(this.joinTrees.nativeReplacements);
         }
 
+        private void replaceJoinTree(DBSPJoinBaseOperator operator) {
+            JoinTree tree = this.joinTrees.get(operator);
+            if (tree == null || tree.size() <= 1 || !this.joinTrees.isMaximal(operator)) {
+                this.replace(operator);
+                return;
+            }
+
+            // Star joins consume and produce deltas. The join tree carries whole collections.
+            var node = operator.getRelNode();
+            List<OutputPort> deltas = new ArrayList<>();
+            for (var input: tree.inputs) {
+                var diff = new DBSPDifferentiateOperator(node, this.mapped(input));
+                this.addOperator(diff);
+                deltas.add(diff.outputPort());
+            }
+            var star = operator.is(DBSPStreamJoinIndexOperator.class)
+                    ? new DBSPStarJoinIndexOperator(node, operator.outputType, tree.closure, deltas)
+                    : new DBSPStarJoinOperator(node, operator.outputType, tree.closure, deltas);
+            this.addOperator(star);
+            this.map(operator, new DBSPIntegrateOperator(node, star.outputPort()));
+        }
+
         @Override
         public void postorder(DBSPStreamJoinOperator operator) {
             this.replaceJoinTree(operator);
