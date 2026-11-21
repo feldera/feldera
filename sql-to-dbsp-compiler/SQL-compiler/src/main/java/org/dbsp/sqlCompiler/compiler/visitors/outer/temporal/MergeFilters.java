@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.temporal;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.backend.RustCircuitPass;
 import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitCloneVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
@@ -67,6 +68,14 @@ public class MergeFilters extends CircuitCloneVisitor {
             return;
         }
 
+        DBSPExpression combined = this.compiler.options.ioOptions.rustOptimizerPasses
+                ? RustCircuitPass.mergeTemporalPredicates(this.compiler, sourceFunction, function)
+                : this.mergePredicates(sourceFunction, function);
+        DBSPFilterOperator newFilter = new DBSPFilterOperator(filter.getRelNode(), combined, source.input());
+        this.map(filter, newFilter);
+    }
+
+    private DBSPExpression mergePredicates(DBSPClosureExpression sourceFunction, DBSPClosureExpression function) {
         Utilities.enforce(sourceFunction.parameters.length == 1);
         Utilities.enforce(function.parameters.length == 1);
         DBSPVariablePath var = sourceFunction.parameters[0].getType().var();
@@ -74,12 +83,10 @@ public class MergeFilters extends CircuitCloneVisitor {
         // both are comparisons of the same column, so if 'a' is NULL, 'b' is NULL and cannot fail.
         DBSPExpression left = sourceFunction.call(var).reduce(this.compiler).stripWrapBool();
         DBSPExpression right = function.call(var).reduce(this.compiler).stripWrapBool();
-        DBSPExpression combined = ExpressionCompiler.makeBinaryExpression(
+        return ExpressionCompiler.makeBinaryExpression(
                 sourceFunction.getNode(),
                 DBSPTypeBool.create(left.getType().mayBeNull || right.getType().mayBeNull),
                 DBSPOpcode.AND,
                 left, right).wrapBoolIfNeeded().closure(var).reduce(this.compiler);
-        DBSPFilterOperator newFilter = new DBSPFilterOperator(filter.getRelNode(), combined, source.input());
-        this.map(filter, newFilter);
     }
 }
