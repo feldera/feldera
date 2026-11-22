@@ -127,11 +127,15 @@ public class LineageTests extends BaseSQLTests {
                 CREATE TABLE S(X INT, Y INT);
                 CREATE LOCAL VIEW W AS SELECT T.X AS X, S.Y AS Y FROM T JOIN S ON T.X = S.X;
                 CREATE VIEW V AS SELECT X+1, Y, 2 FROM W WHERE X - 2 < Y AND x > 0;""";
-        Assert.assertEquals("""
-                  [Correlated:] [s.x, t.x]
-                  [Compared:] [ s.x > 0 ]
-                  [Compared:] [ t.x > 0 ]
-                  """, correlatedColumns(sql));
+        File file = createInputScript(sql);
+        String expected = """
+                [Correlated:] [s.x, t.x]
+                [Compared:] [ s.x > 0 ]
+                [Compared:] [ t.x > 0 ]
+                """;
+        Assert.assertEquals(expected, report(file, false));
+        if (Boolean.getBoolean("feldera.optimizer.compareRustLineage"))
+            Assert.assertEquals(expected, report(file, true));
     }
 
     @Test
@@ -141,19 +145,22 @@ public class LineageTests extends BaseSQLTests {
                 CREATE TABLE r(k INT NOT NULL);
                 CREATE LOCAL VIEW d AS SELECT k FROM l EXCEPT ALL SELECT k FROM l WHERE flag;
                 CREATE VIEW v AS SELECT d.k FROM d JOIN r ON d.k = r.k;""";
-        Assert.assertEquals("[Correlated:] [l.k, r.k]\n", correlatedColumns(sql));
+        Assert.assertEquals("[Correlated:] [l.k, r.k]\n", report(createInputScript(sql), false));
     }
 
-    private static String correlatedColumns(String sql) throws IOException, SQLException {
-        File input = createInputScript(sql);
-        PrintStream saved = System.out;
+    private static String report(File input, boolean rust) throws SQLException {
+        List<String> options = new ArrayList<>(List.of("--noRust", "--correlatedColumns"));
+        if (rust)
+            options.add("--rust-optimizer-passes");
+        options.add(input.getPath());
+        PrintStream save = System.out;
         var capture = new ByteArrayOutputStream();
         try (var stream = new PrintStream(capture)) {
             System.setOut(stream);
-            var messages = CompilerMain.execute("--noRust", "--correlatedColumns", input.getPath());
+            var messages = CompilerMain.execute(options.toArray(String[]::new));
             Assert.assertEquals(messages.toString(), 0, messages.exitCode);
         } finally {
-            System.setOut(saved);
+            System.setOut(save);
         }
         return capture.toString();
     }
