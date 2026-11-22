@@ -140,12 +140,15 @@ public class LineageTests extends BaseSQLTests {
 
     @Test
     public void correlateColumnsAfterExceptAll() throws IOException, SQLException {
-        String sql = """
+        File input = createInputScript("""
                 CREATE TABLE l(k INT NOT NULL, flag BOOLEAN NOT NULL);
                 CREATE TABLE r(k INT NOT NULL);
                 CREATE LOCAL VIEW d AS SELECT k FROM l EXCEPT ALL SELECT k FROM l WHERE flag;
-                CREATE VIEW v AS SELECT d.k FROM d JOIN r ON d.k = r.k;""";
-        Assert.assertEquals("[Correlated:] [l.k, r.k]\n", report(createInputScript(sql), false));
+                CREATE VIEW v AS SELECT d.k FROM d JOIN r ON d.k = r.k;""");
+        String expected = "[Correlated:] [l.k, r.k]\n";
+        Assert.assertEquals(expected, report(input, false));
+        if (Boolean.getBoolean("feldera.optimizer.compareRustLineage"))
+            Assert.assertEquals(expected, report(input, true));
     }
 
     private static String report(File input, boolean rust) throws SQLException {
