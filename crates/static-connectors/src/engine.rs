@@ -342,11 +342,13 @@ impl CircuitDriver for StaticCircuitDriver {
         let DbspProfile {
             metrics,
             worker_profiles,
+            hosts,
             graph,
         } = profile;
         Ok(Box::new(ProfileChunks::new(
             metrics,
             worker_profiles,
+            hosts,
             graph,
         )))
     }
@@ -500,7 +502,7 @@ impl EngineRuntime for StaticRuntime {
 
 #[cfg(test)]
 mod test {
-    use dbsp::profile::{DbspProfile, WorkerProfile};
+    use dbsp::profile::{DbspProfile, HostProfile, WorkerProfile};
     use dbsp_connectors::engine::Engine;
 
     use super::{StaticEngine, StaticEngineArgs};
@@ -525,14 +527,21 @@ mod test {
     #[test]
     fn json_profile_chunks_concatenate_to_as_json() {
         for workers in [0, 1, 3] {
-            let profile = DbspProfile::new(vec![WorkerProfile::default(); workers], None);
+            let profile = DbspProfile {
+                hosts: vec![HostProfile {
+                    workers: 0..workers,
+                    ..HostProfile::default()
+                }],
+                ..DbspProfile::new(vec![WorkerProfile::default(); workers], None)
+            };
             let expected = profile.as_json();
             let DbspProfile {
                 metrics,
                 worker_profiles,
+                hosts,
                 graph,
             } = profile;
-            let chunks: Vec<Vec<u8>> = ProfileChunks::new(metrics, worker_profiles, graph)
+            let chunks: Vec<Vec<u8>> = ProfileChunks::new(metrics, worker_profiles, hosts, graph)
                 .collect::<Result<_, _>>()
                 .unwrap();
             let expected_chunks = if workers == 0 { 1 } else { workers + 1 };
