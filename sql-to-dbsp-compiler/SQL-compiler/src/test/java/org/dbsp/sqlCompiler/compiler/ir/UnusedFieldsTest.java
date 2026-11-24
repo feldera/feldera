@@ -26,6 +26,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPIsNullExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPReturnExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
+import org.dbsp.sqlCompiler.ir.statement.DBSPExpressionStatement;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
@@ -48,6 +49,7 @@ public class UnusedFieldsTest {
         compiler.submitStatementsForCompilation("CREATE TABLE t(a INT, unused INT, b INT); CREATE VIEW v AS SELECT * FROM t;");
         var source = compiler.getFinalCircuit(true).getInput(new ProgramIdentifier("t", false)).asOperator();
         var input = source.getOutput(0).getOutputRowType();
+        compiler.options.ioOptions.rustOptimizerPasses = Boolean.getBoolean("feldera.optimizer.compareRustFieldUses");
         var narrowed = b.tup(b.i32n(), b.i32n());
         var projection = b.closure(input, row -> b.tuple(b.field(row, 0), b.field(row, 2)));
 
