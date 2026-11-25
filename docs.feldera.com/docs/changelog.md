@@ -20,6 +20,8 @@ Source edition can be found on github.
   and the first restart after the upgrade writes all of the index to the
   topic again.
 
+- DBSP startup storage accounting now includes checkpoint files in nested directories and continues past unreadable child directories.
+
 ## v0.394.0
 
 - Behavior change (Delta Lake input connector): the default
