@@ -29,6 +29,9 @@ Source edition can be found on github.
   time budget plus one pass. The new `sync` settings `gc_pass_new_files`,
   `gc_files_per_delete` and `gc_time_budget` set the limits; see [Garbage
   collection](/pipelines/checkpoint-sync#garbage-collection).
+- Added the [Iceberg output connector](/connectors/sinks/iceberg), in preview.
+  It appends the changes of a view to an Iceberg table as CDC rows, through
+  a REST, AWS Glue, or Amazon S3 Tables catalog.
 
 ## v0.391.0
 
