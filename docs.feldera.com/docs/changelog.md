@@ -48,6 +48,17 @@ Source edition can be found on github.
 
 - DBSP startup storage accounting now includes checkpoint files in nested directories and continues past unreadable child directories.
 
+- The PostgreSQL output connector has a new option, `max_retries`. By
+  default, the connector now writes a batch again until it succeeds, for each
+  failure that can go away, and reports itself as unhealthy in the meantime.
+  Before, it dropped the batch after 10 attempts. A failure that comes back
+  each time, such as a role that is configured as read-only, now stops the
+  output of the connector until the cause is corrected. Its output buffer
+  then fills, and the whole pipeline stops taking input, so its other output
+  connectors stop too. Set `max_retries` to `9` for the behavior of before.
+  See [connection loss and connection
+  poolers](/connectors/sinks/postgresql#connection-loss-and-connection-poolers).
+
 ## v0.394.0
 
 - Behavior change (Delta Lake input connector): the default
