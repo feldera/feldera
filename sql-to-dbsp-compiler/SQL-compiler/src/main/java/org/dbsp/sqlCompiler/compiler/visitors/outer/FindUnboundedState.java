@@ -12,6 +12,7 @@ import org.apache.calcite.rel.core.Window;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.ICircuit;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
+import org.dbsp.sqlCompiler.circuit.annotation.NullsFirstPreventsGC;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessRetainKeysOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperatorBase;
@@ -31,6 +32,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLagWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinOperator;
@@ -597,6 +599,13 @@ public class FindUnboundedState extends Passes {
                 super.postorder(node);
         }
 
+        /** The waterline prunes the traces of the operator, as a GC operator would */
+        @Override
+        public void postorder(DBSPLagWithWaterlineOperator node) {
+            if (this.insideRecursive())
+                super.postorder(node);
+        }
+
         @Override
         public void postorder(DBSPWindowOperator node) {
             if (node.lowerUnbounded || this.insideRecursive())
@@ -715,7 +724,8 @@ public class FindUnboundedState extends Passes {
                     || operator.is(DBSPPartitionedRollingAggregateWithWaterlineOperator.class)
                     || operator.is(DBSPRankOperator.class)
                     || operator.is(DBSPRowNumberOperator.class)
-                    || operator.is(DBSPLagOperator.class))
+                    || operator.is(DBSPLagOperator.class)
+                    || operator.is(DBSPLagWithWaterlineOperator.class))
                 return "a window function";
             if (operator.is(ILinearAggregate.class)
                     || operator.is(INonLinearAggregate.class)
@@ -791,6 +801,9 @@ public class FindUnboundedState extends Passes {
                 String where = view == null ? "" :
                         " in the code implementing view " + view.view().singleQuote();
                 message = "The state of " + sqlName(operator) + where + " may grow without bound";
+                if (operator.hasAnnotation(NullsFirstPreventsGC.class))
+                    message += ", because the first ORDER BY column is nullable and NULL values sort first; " +
+                            "with NULLS LAST or a NOT NULL column the state is bounded";
             }
             return position.isValid() ? message : message + "; " + internalDescription(ub);
         }
