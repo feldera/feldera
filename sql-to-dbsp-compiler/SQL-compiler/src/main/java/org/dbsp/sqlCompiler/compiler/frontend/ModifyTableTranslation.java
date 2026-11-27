@@ -23,12 +23,8 @@
 
 package org.dbsp.sqlCompiler.compiler.frontend;
 
-import org.apache.calcite.sql.SqlIdentifier;
-import org.apache.calcite.sql.SqlNode;
-import org.apache.calcite.sql.SqlNodeList;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
-import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.TableModifyStatement;
@@ -43,7 +39,7 @@ import javax.annotation.Nullable;
 import java.util.HashMap;
 import java.util.Objects;
 
-/** Information used to translate INSERT or DELETE SQL statements */
+/** Information used to translate INSERT or REMOVE statements. */
 class ModifyTableTranslation {
     private final TableModifyStatement statement;
     /** Result of the VALUES expression. */
@@ -61,12 +57,12 @@ class ModifyTableTranslation {
 
     public ModifyTableTranslation(TableModifyStatement statement,
                                   CreateTableStatement tableDefinition,
-                                  @Nullable SqlNodeList columnList,
                                   TypeCompiler compiler) {
         this.statement = statement;
         this.valuesTranslation = null;
         this.columnPermutation = null;
         DBSPTypeTuple sourceType = tableDefinition.getRowTypeAsTuple(compiler);
+        var columnList = statement.targetColumns;
         if (columnList != null) {
             // The column list specifies an order for the columns that are assigned,
             // which may not be the order of the columns in the table.  We need to
@@ -74,14 +70,11 @@ class ModifyTableTranslation {
             this.columnPermutation = new HashMap<>();
             int index = 0;
             DBSPType[] columnTypes = new DBSPType[columnList.size()];
-            for (SqlNode node : columnList) {
-                if (!(node instanceof SqlIdentifier id)) {
-                    throw new UnsupportedException(statement.getCalciteObject());
-                }
-                int actualIndex = tableDefinition.getColumnIndex(id);
+            for (var column : columnList) {
+                int actualIndex = tableDefinition.getColumnIndex(column.name());
                 if (actualIndex < 0) {
-                    throw new CompilationError("Column " + id + " not found in table " +
-                            tableDefinition, CalciteObject.create(id.getParserPosition()));
+                    throw new CompilationError("Column " + column.displayName() + " not found in table " +
+                            tableDefinition, column.position());
                 }
                 // This must be a permutation
                 for (int value : this.columnPermutation.values())
