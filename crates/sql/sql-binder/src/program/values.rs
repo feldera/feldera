@@ -47,6 +47,7 @@ pub(super) fn query(program: &mut Program, values: &Values) -> Result<BoundQuery
     let BoundValues { relation, fields } = bind_literals(program, &cells)?;
     let text = |quoted| render(&rows, quoted, |cell| cell.text.render(quoted));
     Ok(BoundQuery {
+        rewritten_project: false,
         warnings: Vec::new(),
         kind: "VALUES",
         fields,

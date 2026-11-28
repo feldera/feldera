@@ -4,6 +4,7 @@ mod aggregate;
 mod attributes;
 mod compute;
 mod constants;
+pub(super) mod cte;
 mod declarations;
 pub(super) mod derived;
 mod filter;
@@ -11,6 +12,7 @@ mod grouping;
 pub(super) mod properties;
 use constants::apply_filtered_projection;
 pub(super) mod sets;
+pub(super) mod subquery;
 mod types;
 mod wildcard;
 
@@ -45,6 +47,31 @@ use sqlparser_064::ast::{
     ColumnOption, GroupByExpr, Ident, SelectItemQualifiedWildcardKind, TableConstraint,
 };
 use std::collections::HashSet;
+
+/// Calcite numbers anonymous FROM items in validation order across a SQL program.
+#[derive(Default)]
+pub(super) struct QueryNames {
+    pub(super) types: Aliases,
+    next_anonymous: usize,
+}
+
+impl QueryNames {
+    fn derived_alias(
+        &mut self,
+        alias: Option<&sqlparser_064::ast::TableAlias>,
+    ) -> (Name, TypeSpelling) {
+        if let Some(alias) = alias {
+            return identifier(&alias.name);
+        }
+        let name = format!("EXPR${}", self.next_anonymous);
+        self.next_anonymous += 1;
+        let spelling = TypeSpelling {
+            quoted: format!("`{name}`"),
+            diagnostic: name.clone(),
+        };
+        (Name { name, quoted: true }, spelling)
+    }
+}
 
 struct DeclaredColumn {
     name: Name,
@@ -92,7 +119,10 @@ pub(super) fn bind_parsed_table(
         ));
     }
     set_source(&mut program, id, sql, many);
-    let aliases = declarations::register(&mut program, parsed, &declarations)?;
+    let mut names = QueryNames {
+        types: declarations::register(&mut program, parsed, &declarations)?,
+        next_anonymous: 0,
+    };
     let policy = super::settings::register(&mut program, parsed, &declarations)?;
     let mut defaults = attributes::DefaultLiterals::new();
     for (parsed_statement, tokens) in parsed.iter().zip(&declarations) {
@@ -123,9 +153,9 @@ pub(super) fn bind_parsed_table(
         let bound = match statement.as_ref() {
             Upstream::Set(_) => continue,
             Upstream::CreateTable(table) => {
-                declare_table(&mut program, table, tokens, &aliases, &mut defaults)
+                declare_table(&mut program, table, tokens, &names.types, &mut defaults)
             }
-            Upstream::CreateView(view) => super::bind_view(&mut program, view, tokens, &aliases),
+            Upstream::CreateView(view) => super::bind_view(&mut program, view, tokens, &mut names),
             Upstream::Insert(insert) => super::insert::bind(&mut program, insert, tokens),
             _ => {
                 return Err(unsupported(
@@ -427,13 +457,13 @@ fn bind_select(
     } else {
         None
     };
-    if aggregate.is_none() && grouping.is_none() {
-        apply_filtered_projection(
+    let rewritten_project = aggregate.is_none()
+        && grouping.is_none()
+        && apply_filtered_projection(
             &mut program.table.type_table,
             projection.iter_mut().map(|p| &mut p.value),
             predicate.as_ref(),
         );
-    }
     let scan_row = insert_row_fields(
         program,
         columns
@@ -514,6 +544,7 @@ fn bind_select(
         warnings.extend(aggregate.warnings);
     }
     Ok(BoundQuery {
+        rewritten_project,
         warnings,
         kind: "SELECT",
         text: view_source,

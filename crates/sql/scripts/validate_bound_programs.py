@@ -178,6 +178,28 @@ WARNING_SETTING_CASES = {
         + CONNECTOR_CASES["connectors_skip_unused"],
 }
 
+SUBQUERY_CASES = {
+    name: "CREATE TABLE t(x INT NOT NULL, y INT); CREATE VIEW v AS " + query + ";"
+    for name, query in {
+        "cte_rename": "WITH c(a) AS (SELECT x FROM t) SELECT a AS value FROM c",
+        "cte_chain": "WITH c AS (SELECT y AS z,x FROM t), d AS (SELECT z,x FROM c AS q)"
+                     " SELECT * FROM d AS r",
+        "cte_project_filter": "WITH c AS (SELECT * FROM t WHERE y > 0) SELECT x FROM c",
+        "cte_fixed_column": "WITH c AS (SELECT * FROM t WHERE x=1), d AS (SELECT * FROM c)"
+                            " SELECT * FROM d",
+        "cte_values": "WITH c(a,b) AS (VALUES (1,2),(3,4)) SELECT * FROM c",
+        "cte_aggregate": "WITH c AS (SELECT x, COUNT(*) AS n FROM t GROUP BY x) SELECT * FROM c",
+        "cte_distinct": "WITH c(a) AS (SELECT DISTINCT y FROM t) SELECT a FROM c",
+        "derived_reorder": "SELECT y,x FROM (SELECT * FROM t) q",
+        "derived_alias_columns": "SELECT * FROM (SELECT x,y FROM t) q(a,b)",
+        "derived_quoted_alias": 'SELECT * FROM (SELECT x FROM t) AS "My Table"',
+        "derived_anonymous_chain": "SELECT * FROM (SELECT * FROM (SELECT x FROM t WHERE (y>0)))",
+        "derived_anonymous_views": "SELECT * FROM (SELECT x FROM t);"
+                                   " CREATE VIEW w AS SELECT * FROM (SELECT y FROM t)",
+        "derived_with": "SELECT * FROM (WITH c AS (SELECT * FROM (SELECT x FROM t)) SELECT * FROM c)",
+    }.items()
+}
+
 COMPILER_SETTING_CASES = {
     "flat_variant_on": "SET feldera_flat_variant = 'on';"
                        " CREATE TABLE t(v VARIANT); CREATE VIEW q AS SELECT * FROM t;",
@@ -570,6 +592,7 @@ CASES = {
     **STRING_CAST_CASES,
     **WARNING_SETTING_CASES,
     **COMPILER_SETTING_CASES,
+    **SUBQUERY_CASES,
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,

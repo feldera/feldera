@@ -199,6 +199,66 @@ impl<'a> DeclarationTokens<'a> {
         })
     }
 
+    pub(super) fn relation_position(
+        &self,
+        relation: &crate::TableFactor,
+    ) -> Result<Coordinates, Failure> {
+        use sqlparser_064::ast::Spanned;
+        let mut span = relation.span();
+        let crate::TableFactor::Derived {
+            subquery, alias, ..
+        } = relation
+        else {
+            return self.coordinates(span);
+        };
+        if alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
+        {
+            let next = self.tokens.partition_point(|t| t.span.start < span.end);
+            let close = self
+                .tokens
+                .get(next)
+                .filter(|t| t.token == Token::RParen)
+                .ok_or_else(|| unsupported("missing end of subquery column list"))?;
+            span.end = close.span.end;
+        } else if alias.is_none() {
+            // The generated alias covers the query inside the FROM parentheses.
+            // Calcite positions a WITH at its declaration list.
+            let first = self.tokens.partition_point(|t| t.span.start < span.start);
+            let end = if subquery.with.is_some() {
+                self.tokens
+                    .partition_point(|t| t.span.start < subquery.body.span().start)
+            } else {
+                let mut depth = 0;
+                first
+                    + self.tokens[first..]
+                        .iter()
+                        .position(|t| match t.token {
+                            Token::LParen => {
+                                depth += 1;
+                                false
+                            }
+                            Token::RParen if depth == 0 => true,
+                            Token::RParen => {
+                                depth -= 1;
+                                false
+                            }
+                            _ => false,
+                        })
+                        .ok_or_else(|| unsupported("missing closing parenthesis of subquery"))?
+            };
+            span.end = self
+                .tokens
+                .get(first..end)
+                .and_then(|s| s.last())
+                .ok_or_else(|| unsupported("empty derived query"))?
+                .span
+                .end;
+        }
+        self.coordinates(span)
+    }
+
     pub(super) fn distinct_position(&self, select: Span) -> Result<Coordinates, Failure> {
         let next = self.tokens.partition_point(|t| t.span.start < select.end);
         let token = self

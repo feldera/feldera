@@ -30,6 +30,7 @@ pub(super) struct ValuesQuery {
 impl ValuesQuery {
     pub fn append(self, program: &mut Program) -> Result<BoundQuery, Failure> {
         Ok(BoundQuery {
+            rewritten_project: false,
             kind: "SELECT",
             text: self.text,
             fields: self.fields,
@@ -43,6 +44,7 @@ pub(super) fn prepare(
     program: &mut Program,
     select: &Select,
     tokens: &DeclarationTokens<'_>,
+    names: &mut super::QueryNames,
 ) -> Result<ValuesQuery, Failure> {
     crate::check_select_clauses(select, false)?;
     let [
@@ -72,20 +74,10 @@ pub(super) fn prepare(
         .map(|row| row.iter().collect())
         .collect::<Vec<_>>();
     let mut input = values::column_types(program, &cells)?;
-    let (qualifier, spelling) = match alias {
-        Some(alias) if alias.at.is_none() => identifier(&alias.name),
-        Some(_) => return Err(unsupported("VALUES table with positional alias")),
-        None => (
-            Name {
-                name: "EXPR$0".into(),
-                quoted: true,
-            },
-            TypeSpelling {
-                quoted: "`EXPR$0`".into(),
-                diagnostic: "EXPR$0".into(),
-            },
-        ),
-    };
+    if alias.as_ref().is_some_and(|a| a.at.is_some()) {
+        return Err(unsupported("VALUES table with positional alias"));
+    }
+    let (qualifier, spelling) = names.derived_alias(alias.as_ref());
     let aliases = column_aliases(alias.as_ref(), &qualifier, &mut input)?;
     let columns = input
         .iter()

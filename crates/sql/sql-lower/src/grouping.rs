@@ -44,7 +44,7 @@ pub(super) fn lower(
     if (calls.is_empty() && group.is_empty())
         || groups.as_slice() != [group.as_slice()]
         || !properties.metadata.traits.is_empty()
-        || !properties.metadata.hints.is_empty()
+        || !properties.metadata.only_alias_hints()
     {
         return Err(Error("expected one grouping set".into()));
     }

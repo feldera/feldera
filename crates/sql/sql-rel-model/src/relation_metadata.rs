@@ -31,6 +31,19 @@ pub struct RelationMetadata {
     pub hints: Vec<Hint>,
 }
 
+impl RelationMetadata {
+    /// Calcite records CTE references as alias hints on the relation they name.
+    /// The non-scan operators omit these hints from their S2 digests.
+    pub fn only_alias_hints(&self) -> bool {
+        self.hints.iter().all(|hint| {
+            hint.name == "alias"
+                && matches!(hint.list.as_slice(), [name] if !name.is_empty())
+                && hint.options.is_empty()
+                && hint.inherit_path.is_empty()
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trait {

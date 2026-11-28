@@ -149,7 +149,12 @@ fn bind_parsed_constant(
     let Upstream::CreateView(view) = statement.as_ref() else {
         return Err(unsupported("expected one constant view"));
     };
-    bind_view(&mut program, view, &tokens, &table::Aliases::new())?;
+    bind_view(
+        &mut program,
+        view,
+        &tokens,
+        &mut table::QueryNames::default(),
+    )?;
     finish(program)
 }
 
@@ -157,7 +162,7 @@ fn bind_view(
     program: &mut Program,
     view: &sqlparser_064::ast::CreateView,
     tokens: &DeclarationTokens<'_>,
-    aliases: &table::Aliases,
+    names: &mut table::QueryNames,
 ) -> Result<(), Failure> {
     super::validate_plain_view(view)?;
     let declaration = ViewDeclaration::new(view, tokens)?;
@@ -170,15 +175,34 @@ fn bind_view(
     {
         return Err(unsupported("view name already exists"));
     }
-    let body = crate::query_body(&view.query)?;
-    let query = match body {
-        crate::SetExpr::Values(rows) => values::query(program, rows)?,
-        crate::SetExpr::Select(select) if select.from.is_empty() => {
-            constant_select(program, select, tokens, aliases)?
-        }
-        _ => table::sets::bind(program, body, tokens, 0)?,
-    };
+    let query = bind_query(program, &view.query, tokens, names, 0)?;
     append_view(program, tokens.range()?, declaration, query)
+}
+
+fn bind_query(
+    program: &mut Program,
+    query: &crate::Query,
+    tokens: &DeclarationTokens<'_>,
+    names: &mut table::QueryNames,
+    depth: usize,
+) -> Result<BoundQuery, Failure> {
+    if depth >= feldera_sql_rel_model::ValidationLimits::default().depth {
+        return Err(unsupported("subquery exceeds the validation depth"));
+    }
+    let (with, body) = crate::query_parts(query)?;
+    if let Some(with) = with {
+        return table::cte::bind(program, with, body, tokens, names, depth + 1);
+    }
+    match body {
+        crate::SetExpr::Values(rows) => values::query(program, rows),
+        crate::SetExpr::Select(select) if select.from.is_empty() => {
+            constant_select(program, select, tokens, &names.types)
+        }
+        crate::SetExpr::Select(select) if table::subquery::has_query_input(select) => {
+            table::subquery::bind_derived(program, select, tokens, names, depth + 1)
+        }
+        _ => table::sets::bind(program, body, tokens, names, 0),
+    }
 }
 
 fn constant_select(
@@ -261,6 +285,7 @@ fn constant_select(
         append_project(program, row, roots)?;
     }
     Ok(BoundQuery {
+        rewritten_project: false,
         warnings,
         kind: "SELECT",
         fields,
@@ -725,6 +750,8 @@ struct QueryText {
 }
 
 struct BoundQuery {
+    /// Filter inference can replace a project after the validator attaches its alias hints.
+    rewritten_project: bool,
     warnings: Vec<feldera_sql_rel_model::diagnostics::FrontendWarning>,
     kind: &'static str,
     fields: Vec<(Name, TypeId)>,
@@ -754,6 +781,7 @@ fn append_view(
     query: BoundQuery,
 ) -> Result<(), Failure> {
     let BoundQuery {
+        rewritten_project: _,
         warnings,
         kind,
         fields,

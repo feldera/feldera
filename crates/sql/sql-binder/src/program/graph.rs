@@ -223,10 +223,21 @@ pub(super) fn append_table_project<'a>(
     scan_row: TypeId,
     projection: impl IntoIterator<Item = &'a ProjectValue>,
 ) -> u32 {
+    // A direct table SELECT allocates its projection before its input.
+    let input = program.table.relations + 1;
+    append_project_on(program, input, scan_row, output_row, projection)
+}
+
+pub(super) fn append_project_on<'a>(
+    program: &mut Program,
+    input: u32,
+    input_row: TypeId,
+    output_row: TypeId,
+    projection: impl IntoIterator<Item = &'a ProjectValue>,
+) -> u32 {
     let relation = program.table.relations;
-    // The whole-program graph numbers a relation before its children.
-    let inputs = vec![relation + 1];
-    let (input, environment) = table_input(program, scan_row, &inputs);
+    let inputs = vec![input];
+    let (input, environment) = table_input(program, input_row, &inputs);
     let roots = projection
         .into_iter()
         .map(|value| append_table_expression(program, input, value))

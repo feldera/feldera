@@ -101,7 +101,7 @@ pub(super) fn projected_fields(
         Properties::Scan { .. } | Properties::Filter { .. } => Ok((root, None)),
         Properties::Project { variables, .. }
             if variables.is_empty()
-                && prop.metadata.hints.is_empty()
+                && prop.metadata.only_alias_hints()
                 && prop.metadata.traits.is_empty() =>
         {
             let [input] = program.producers.relations[root as usize].inputs.as_slice() else {

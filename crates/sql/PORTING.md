@@ -651,6 +651,14 @@ compilation and independent lowering. Four additional frozen programs passed
 both comparisons, bringing default Gen-2 coverage to 2,422 of 8,571. The
 preceding 2,418 programs retained byte-identical Rust S1 output.
 
+The Rust binder handles linear nonrecursive WITH clauses and SELECTs over
+derived queries. Thirteen directed programs matched Java on schema preview,
+relational plans, Gen-2 artifacts, and independent S2 lowering and replay.
+They cover column lists, aggregate inputs, aliases across nested queries and
+views, and projections rewritten by filter inference. Three frozen programs
+were newly accepted and matched Java, bringing the total bound and lowered
+to 2,425 of 8,571. The other 2,422 retained byte-identical S1 output.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

@@ -33,6 +33,7 @@ pub(in crate::program) fn bind(
     program: &mut Program,
     body: &SetExpr,
     tokens: &DeclarationTokens<'_>,
+    names: &mut super::QueryNames,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
     if depth >= ValidationLimits::default().depth {
@@ -45,14 +46,14 @@ pub(in crate::program) fn bind(
                     "mixed literal and nonliteral set operands require relational simplification",
                 ));
             }
-            derived::prepare(program, select, tokens)?.append(program)
+            derived::prepare(program, select, tokens, names)?.append(program)
         }
         SetExpr::Select(select) => bind_select(program, select, tokens),
         SetExpr::SetOperation {
             op, set_quantifier, ..
         } => {
             let operation = SetOperation::from_ast(*op, *set_quantifier)?;
-            bind_set(program, operation, body, tokens, depth + 1)
+            bind_set(program, operation, body, tokens, names, depth + 1)
         }
         _ => Err(unsupported("expected SELECT or a positional set operation")),
     }
@@ -63,6 +64,7 @@ fn bind_set(
     operation: SetOperation,
     body: &SetExpr,
     tokens: &DeclarationTokens<'_>,
+    names: &mut super::QueryNames,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
     // Calcite combines a left-associated chain of identical operations into
@@ -92,17 +94,17 @@ fn bind_set(
         let selects = std::iter::once(left)
             .chain(operands.into_iter().rev())
             .map(|expr| expr.as_select().expect("VALUES select"));
-        return literal_set(program, operation, selects, tokens);
+        return literal_set(program, operation, selects, tokens, names);
     }
     let first_scan = program.catalog.tables.len();
 
-    let mut result = bind(program, left, tokens, depth)?;
+    let mut result = bind(program, left, tokens, names, depth)?;
     let mut inputs = vec![result.relation];
     let keyword = operation.kind.keyword();
     let quantifier = if operation.all { " ALL" } else { "" };
     let separator = format!("\n{keyword}{quantifier}\n");
     for operand in operands.into_iter().rev() {
-        let right = bind(program, operand, tokens, depth)?;
+        let right = bind(program, operand, tokens, names, depth)?;
         if !result
             .fields
             .iter()
@@ -128,6 +130,7 @@ fn bind_set(
         ));
     }
 
+    result.rewritten_project = false;
     result.kind = keyword;
     result.relation = append_set(program, operation.kind.form(), operation.all, inputs)?;
     Ok(result)
@@ -140,9 +143,15 @@ fn literal_set<'a>(
     op: SetOperation,
     mut selects: impl Iterator<Item = &'a Select>,
     tokens: &DeclarationTokens<'_>,
+    names: &mut super::QueryNames,
 ) -> Result<BoundQuery, Failure> {
     use crate::program::graph::{append_aggregate, append_values};
-    let first = derived::prepare(program, selects.next().expect("left set operand"), tokens)?;
+    let first = derived::prepare(
+        program,
+        selects.next().expect("left set operand"),
+        tokens,
+        names,
+    )?;
     let mut text = first.text;
     let fields = first.fields;
     let keyword = op.kind.keyword();
@@ -150,7 +159,7 @@ fn literal_set<'a>(
     let mut rows = vec![first.rows];
     let mut indices = vec![0];
     for select in selects {
-        let right = derived::prepare(program, select, tokens)?;
+        let right = derived::prepare(program, select, tokens, names)?;
         if !fields
             .iter()
             .map(|f| f.1)
@@ -198,6 +207,7 @@ fn literal_set<'a>(
         append_set(program, op.kind.form(), op.all, inputs)?
     };
     Ok(BoundQuery {
+        rewritten_project: false,
         kind: keyword,
         fields,
         warnings: Vec::new(),

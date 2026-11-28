@@ -718,8 +718,16 @@ fn plain_select(query: &Query) -> Result<&Select, Failure> {
 }
 
 fn query_body(query: &Query) -> Result<&SetExpr, Failure> {
+    let (with, body) = query_parts(query)?;
+    if with.is_some() {
+        return Err(unsupported("unexpected WITH in this query"));
+    }
+    Ok(body)
+}
+
+fn query_parts(query: &Query) -> Result<(Option<&sqlparser_064::ast::With>, &SetExpr), Failure> {
     let Query {
-        with: None,
+        with,
         body,
         order_by: None,
         limit_clause: None,
@@ -738,7 +746,7 @@ fn query_body(query: &Query) -> Result<&SetExpr, Failure> {
     if !locks.is_empty() || !pipe_operators.is_empty() {
         return Err(unsupported("query locks and pipes are outside the probe"));
     }
-    Ok(body.as_ref())
+    Ok((with.as_ref(), body.as_ref()))
 }
 
 fn select_without_modifiers(query: &Query, allow_table_clauses: bool) -> Result<&Select, Failure> {
@@ -1269,6 +1277,46 @@ impl CompilerDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_table_names_are_local_to_the_query_that_declares_them() {
+        let declarations = "CREATE TABLE t(x INT); CREATE VIEW v AS \
+                            WITH c(k) AS (SELECT x FROM t) SELECT k FROM c;";
+        assert!(bind_sql("test".into(), declarations).is_ok());
+        for query in ["SELECT * FROM c", "SELECT k FROM t", "SELECT x FROM v"] {
+            let sql = format!("{declarations} CREATE VIEW w AS {query};");
+            assert!(bind_sql("test".into(), &sql).is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn generated_subquery_aliases_follow_validation_order_and_include_nested_delimiters() {
+        let sql = "CREATE TABLE t(x INT, y INT); CREATE VIEW v AS \
+                   SELECT * FROM (SELECT * FROM (SELECT x FROM t));";
+        let program = bind_sql("test".into(), sql).unwrap();
+        let root = *program.producers.roots.last().unwrap() as usize;
+        let hints = &program.properties.relations[root].metadata.hints;
+        let table_end = sql.rfind("FROM t").unwrap() + "FROM t".len();
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].list, ["EXPR$1"]);
+        assert_eq!(hints[0].position.end_column as usize, table_end);
+        assert_eq!(hints[1].list, ["EXPR$0"]);
+        assert_eq!(hints[1].position.end_column as usize, table_end + 1);
+    }
+
+    #[test]
+    fn alias_hints_survive_only_on_projections_preserved_by_filter_inference() {
+        for (predicate, retained) in [("x=1", false), ("y=1", true)] {
+            let sql = format!(
+                "CREATE TABLE t(x INT,y INT); CREATE VIEW v AS \
+                WITH c AS (SELECT x FROM t WHERE {predicate}) SELECT * FROM c;"
+            );
+            let program = bind_sql("test".into(), &sql).unwrap();
+            let root = *program.producers.roots.last().unwrap() as usize;
+            let hints = &program.properties.relations[root].metadata.hints;
+            assert_eq!(hints.iter().any(|hint| hint.list == ["c"]), retained);
+        }
+    }
 
     #[test]
     fn table_names_conflicting_with_scalar_functions_have_a_product_diagnostic() {

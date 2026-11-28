@@ -74,7 +74,7 @@ impl SetQuery<'_> {
             .ok_or_else(|| Error("invalid set relation".into()))?;
         if producer.inputs.len() < 2
             || !properties.metadata.traits.is_empty()
-            || !properties.metadata.hints.is_empty()
+            || !properties.metadata.only_alias_hints()
         {
             return Err(Error(
                 "expected a positional set operation of at least two inputs".into(),

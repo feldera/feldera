@@ -91,9 +91,11 @@ pub(super) fn apply_filtered_projection<'a>(
     types: &mut TypeTable,
     projection: impl IntoIterator<Item = &'a mut ProjectValue>,
     predicate: Option<&filter::Predicate>,
-) {
+) -> bool {
     if let Some((field, literal)) = fixed_column(types, predicate) {
-        substitute(types, projection, |i| (i == field).then_some(literal));
+        substitute(types, projection, |i| (i == field).then_some(literal))
+    } else {
+        false
     }
 }
 
@@ -156,13 +158,15 @@ pub(super) fn substitute<'a>(
     types: &TypeTable,
     values: impl IntoIterator<Item = &'a mut ProjectValue>,
     known: impl Fn(u32) -> Option<KnownValue>,
-) {
+) -> bool {
+    let mut changed = false;
     let mut folded = Vec::new();
     let mut evaluation_failed = false;
     for value in values {
         match value {
             ProjectValue::Column(ProjectInput { field, ty }) => {
                 if let Some(integer) = known(*field) {
+                    changed = true;
                     *value = as_output(&integer.operand(), *ty);
                 }
             }
@@ -177,6 +181,7 @@ pub(super) fn substitute<'a>(
                     match arg {
                         TableOperand::Column(col) => {
                             if let Some(value) = known(col.field) {
+                                changed = true;
                                 *arg = value.operand();
                             }
                         }
@@ -192,6 +197,7 @@ pub(super) fn substitute<'a>(
                                 && let [TableOperand::Column(col)] = arguments.as_slice()
                                 && matches!(known(col.field), Some(KnownValue::Null(_)))
                             {
+                                changed = true;
                                 *arg = TableOperand::Null(*ty);
                             }
                         }
@@ -227,6 +233,7 @@ pub(super) fn substitute<'a>(
                             | "SqlStdOperatorTable.MULTIPLY"
                             | "SqlStdOperatorTable.DIVIDE"
                     ) {
+                        changed = true;
                         *value = ProjectValue::Null(*ty);
                     }
                     continue;
@@ -261,6 +268,7 @@ pub(super) fn substitute<'a>(
                     {
                         *cast_pos = position.clone();
                     }
+                    changed = true;
                     *value = simplified;
                     continue;
                 }
@@ -304,7 +312,9 @@ pub(super) fn substitute<'a>(
     // checked arithmetic error leaves that batch for runtime evaluation.
     if !evaluation_failed {
         for (field, replacement) in folded {
+            changed = true;
             *field = replacement;
         }
     }
+    changed
 }
