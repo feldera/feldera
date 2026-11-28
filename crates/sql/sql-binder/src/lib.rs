@@ -39,6 +39,8 @@ pub struct Failure {
     diagnostic_span: Option<DiagnosticSpan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compiler_diagnostic: Option<Box<CompilerDiagnostic>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    related_diagnostics: Vec<CompilerDiagnostic>,
 }
 
 #[derive(Debug)]
@@ -81,6 +83,13 @@ impl Failure {
         self.compiler_diagnostic.as_deref()
     }
 
+    /// All diagnostics in compiler order, including prior-declaration locations.
+    pub fn compiler_diagnostics(&self) -> impl Iterator<Item = &CompilerDiagnostic> {
+        self.compiler_diagnostic()
+            .into_iter()
+            .chain(&self.related_diagnostics)
+    }
+
     fn with_compiler_diagnostic(mut self, sql: &str, projection: Option<Span>) -> Self {
         let range = match self.diagnostic_span {
             Some(DiagnosticSpan::Projection) => projection,
@@ -100,6 +109,7 @@ impl Failure {
 enum DiagnosticKind {
     CompilationError,
     ReservedName,
+    DuplicateKey,
     Noop,
     UselessOperation,
     FloatingPointEquality,
@@ -110,6 +120,7 @@ impl DiagnosticKind {
         match self {
             Self::CompilationError => "Compilation error",
             Self::ReservedName => "Reserved name",
+            Self::DuplicateKey => "Duplicate key",
             Self::Noop => "Noop",
             Self::UselessOperation => "Useless operation",
             Self::FloatingPointEquality => "Floating point equality",
@@ -178,6 +189,7 @@ impl ColumnScope<'_> {
                 span: Some(range),
                 diagnostic_span: None,
                 compiler_diagnostic: None,
+                related_diagnostics: Vec::new(),
             })
     }
 
@@ -391,6 +403,7 @@ fn unsupported(message: impl Into<String>) -> Failure {
         span: None,
         diagnostic_span: None,
         compiler_diagnostic: None,
+        related_diagnostics: Vec::new(),
     }
 }
 
@@ -554,6 +567,7 @@ fn infer_call(
             span: Some(range),
             diagnostic_span: (depth == 0).then_some(DiagnosticSpan::Projection),
             compiler_diagnostic: None,
+            related_diagnostics: Vec::new(),
         }),
         _ => Err(unsupported("outside the common type inference slice")),
     }
@@ -591,6 +605,7 @@ fn unsupported_niladic(node: &Expr) -> Option<Failure> {
         span: Some(span(name.span)),
         diagnostic_span: Some(DiagnosticSpan::Expression),
         compiler_diagnostic: None,
+        related_diagnostics: Vec::new(),
     })
 }
 
@@ -850,6 +865,7 @@ fn parse_failure(error: impl std::fmt::Display) -> Failure {
         span: None,
         diagnostic_span: None,
         compiler_diagnostic: None,
+        related_diagnostics: Vec::new(),
     }
 }
 
@@ -1075,6 +1091,9 @@ fn bind_table_columns(
     table: &sqlparser_064::ast::CreateTable,
     generated: bool,
 ) -> Result<Vec<Column>, Failure> {
+    if !matches!(table.table_options, CreateTableOptions::None) {
+        return Err(unsupported("table properties require catalog binding"));
+    }
     if !table.constraints.is_empty()
         || table.columns.iter().any(|col| {
             col.options
@@ -1109,6 +1128,7 @@ fn map_table_columns<T>(
         let plain = CreateTableBuilder::new(table.name.clone())
             .columns(table.columns.clone())
             .constraints(table.constraints.clone())
+            .table_options(table.table_options.clone())
             .build();
         if table != &plain {
             return Err(unsupported("expected a plain table declaration"));
@@ -1217,7 +1237,9 @@ fn projection_diagnostic(
     )?;
     let warning = !matches!(
         kind,
-        DiagnosticKind::CompilationError | DiagnosticKind::ReservedName
+        DiagnosticKind::CompilationError
+            | DiagnosticKind::ReservedName
+            | DiagnosticKind::DuplicateKey
     );
     CompilerDiagnostic::at(range, &lines, warning, kind.error_type(), message).ok()
 }

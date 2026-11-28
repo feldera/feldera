@@ -2,7 +2,7 @@
 
 use feldera_sql_source::SourceRange;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::error::Error;
 
 #[derive(Deserialize)]
@@ -66,20 +66,21 @@ pub fn preview(sql: &str) -> Result<Value, Box<dyn Error>> {
             Ok(json!({"advisory":true, "status":"bound", "schema":schema, "messages":messages}))
         }
         Err(failure) => {
-            let diagnostic = if failure.is_parse_error() {
-                syntax(sql)?
+            let messages: Vec<_> = if failure.is_parse_error() {
+                syntax(sql)?.into_iter().collect()
             } else {
                 failure
-                    .compiler_diagnostic()
+                    .compiler_diagnostics()
                     .map(serde_json::to_value)
-                    .transpose()?
+                    .collect::<Result<_, _>>()?
             };
-            Ok(match diagnostic {
-                Some(message) => json!({"advisory":true, "status":"error", "messages":[message]}),
-                None => {
-                    json!({"advisory":true, "status":"unsupported", "reason":failure.to_string(), "messages":[]})
-                }
-            })
+            if messages.is_empty() {
+                Ok(
+                    json!({"advisory":true, "status":"unsupported", "reason":failure.to_string(), "messages":[]}),
+                )
+            } else {
+                Ok(json!({"advisory":true, "status":"error", "messages":messages}))
+            }
         }
     }
 }
@@ -87,6 +88,36 @@ pub fn preview(sql: &str) -> Result<Value, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::syntax;
+
+    #[test]
+    fn duplicate_properties_report_redeclarations_before_value_errors() {
+        let sql = "CREATE TABLE t(x INT) WITH (\n 'append_only'='bad',\n 'append_only'='true',\n 'append_only'='false')";
+        let result = super::preview(sql).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        let actual: Vec<_> = messages
+            .iter()
+            .map(|m| {
+                (
+                    m["error_type"].as_str().unwrap(),
+                    m["start_line_number"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("Duplicate key", 3),
+                ("Duplicate key", 2),
+                ("Duplicate key", 4),
+                ("Compilation error", 2)
+            ]
+        );
+        assert_eq!(messages[1]["message"], "Previous declaration");
+        let result = super::preview(&sql.replace("'bad'", "'true'")).unwrap();
+        let last = result["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["message"], "Stopping compilation due to errors");
+        assert_eq!(last["snippet"], "");
+    }
 
     #[test]
     fn repeated_column_attributes_report_the_second_declaration() {

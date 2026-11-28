@@ -307,7 +307,6 @@ pub fn lower_program(
         };
         let schema = &program.catalog.schemas[*schema as usize];
         if !foreign_keys.is_empty()
-            || schema.properties.is_some()
             || schema
                 .columns
                 .iter()

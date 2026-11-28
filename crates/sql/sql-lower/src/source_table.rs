@@ -375,6 +375,9 @@ pub(super) fn lower(
     let original = layout.structure(ids, &position);
     let tuple = layout.tuple(ids, &position, false);
     let output = stream_type(ids, tuple, &position)?;
+    let settings = schema
+        .table_properties()
+        .map_err(|err| Error(err.message()))?;
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     for (col, (ty, descriptor)) in schema.columns.iter().zip(&layout.columns) {
@@ -384,23 +387,30 @@ pub(super) fn lower(
             "columntype": descriptor,
             "unused": false,
         }));
-        columns.push(json!({
+        let mut column = json!({
             "name": name(&col.name),
             "position": location(&col.diagnostic.origin),
             "type": ty.node(ids),
             "isPrimaryKey": col.primary_key,
             "interned": false,
-        }));
+        });
+        if settings.skip_unused_columns.is_some() {
+            column["unused"] = col.unused.into();
+        }
+        columns.push(column);
     }
     let mut metadata = json!({
         "name": schema.name.name, "case_sensitive": schema.name.quoted,
-        "fields": fields, "materialized": false, "foreign_keys": [],
+        "fields": fields, "materialized": settings.materialized, "foreign_keys": [],
     });
+    if let Some(properties) = schema.public_properties() {
+        metadata["properties"] = properties;
+    }
     let key = schema.primary_key();
     if !key.is_empty() {
         metadata["primary_key"] = json!(key);
     }
-    let operator = json!({
+    let mut operator = json!({
         "class": "DBSPSourceMultisetOperator", "id": ids.operator,
         "provenance": {
             "id": ids.origin, "kind": "RelAnd", "position": range(0, 0, 0, 0),
@@ -411,10 +421,17 @@ pub(super) fn lower(
         "tableName": table_name, "sourceNamePosition": location(&identifier.origin),
         "sourceNameEmpty": identifier.empty,
         "metadata": {
-            "tableName": table_name, "materialized": false, "changes": "Unrestricted",
+            "tableName": table_name, "materialized": settings.materialized,
+            "changes": if settings.append_only { "AppendOnly" } else { "Unrestricted" },
             "foreignKeys": [], "columnMetadata": columns,
         },
     });
+    if let Some(size) = settings.expected_size {
+        operator["metadata"]["expected_size"] = size.into();
+    }
+    if let Some(skip) = settings.skip_unused_columns {
+        operator["metadata"]["skip_unused_columns"] = skip.into();
+    }
     ids.operator += 1;
     ids.origin += 1;
     Ok((operator, metadata))

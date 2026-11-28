@@ -442,6 +442,13 @@ All 32 additions matched Java lowering and direct Gen-2 emission. Three
 directed programs also cover fractional weeks, quarters and seconds, explicit
 qualifier precision, and the SQL spelling of unary signs.
 
+Table binding and S2 lowering preserve materialization, append-only input,
+expected size, unused-column settings, and property source ranges. Three
+directed programs and eight additional frozen programs matched Java through
+Gen-2 emission and independent S2 lowering. This brings default Gen-2
+coverage to 1,769 of 8,571. Nonempty connector configurations still require
+validation before binding.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

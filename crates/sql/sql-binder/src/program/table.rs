@@ -6,6 +6,7 @@ mod constants;
 mod declarations;
 mod filter;
 mod grouping;
+mod properties;
 use constants::apply_filtered_projection;
 mod sets;
 mod types;
@@ -175,6 +176,7 @@ fn declare_table(
             category: "reserved_name",
             span: Some(crate::span(table_ident.span)),
             compiler_diagnostic: diagnostic.map(Box::new),
+            related_diagnostics: Vec::new(),
             message,
             diagnostic_span: None,
         });
@@ -253,7 +255,8 @@ fn declare_table(
             .columns
             .partition_point(|col| col.name.span.start < pos)
     });
-    let table_source = render_table(tokens.range()?, &table_name, &columns, key_index, &key);
+    let mut table_source = render_table(tokens.range()?, &table_name, &columns, key_index, &key);
+    let properties = properties::bind(&table.table_options, tokens, &mut table_source)?;
     let table_columns = columns
         .iter()
         .zip(&positions)
@@ -275,6 +278,7 @@ fn declare_table(
         &table_name,
         table_source.description(),
         table_columns,
+        properties,
     )?;
     append_boundary(program, &table_source);
     program.statements.push(Statement::CreateTable {

@@ -514,6 +514,7 @@ fn append_schema(
     name: &Name,
     diagnostic: DiagnosticSource,
     columns: Vec<Column>,
+    properties: Option<Vec<feldera_sql_rel_model::catalog::Property>>,
 ) -> Result<u32, Failure> {
     let value_environment =
         reserve_environment(program, |owner| matches!(owner, InputOwner::Constant {}))?;
@@ -529,7 +530,7 @@ fn append_schema(
         diagnostic,
         values,
         columns,
-        properties: None,
+        properties,
     });
     Ok(schema)
 }
@@ -713,6 +714,7 @@ fn append_view(
                 column(name, index, *ty, diagnostic.clone())
             })
             .collect(),
+        None,
     )?;
     program.producers.roots.push(relation);
     program.diagnostics.before.push(DiagnosticBoundary {

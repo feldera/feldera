@@ -135,6 +135,15 @@ final class S1CatalogSchema {
                 for (String position: List.of("key_position", "value_position"))
                     entry.set(position, new SourcePositionRange(sources.position(property.path(position))).asJson());
             }
+            // S1 sorts property names. Direct compilation inserts them into a HashMap in
+            // declaration order, which affects Gen-2 JSON bytes when hash buckets collide.
+            var entries = new ArrayList<>(positioned.properties());
+            if (entries.stream().allMatch(e -> SourcePositionRange.fromJson(e.getValue().get("key_position")).isValid())) {
+                entries.sort(Comparator.comparing(e -> SourcePositionRange.fromJson(e.getValue().get("key_position")).start));
+                positioned.removeAll();
+                for (var entry: entries)
+                    positioned.set(entry.getKey(), entry.getValue());
+            }
             properties = Properties.fromJson(positioned);
         }
         return new Decoded(name, node, columns, properties, source);

@@ -472,7 +472,13 @@ impl<'a> DeclarationTokens<'a> {
         &self,
         column_spans: impl IntoIterator<Item = Span>,
     ) -> Result<Vec<Coordinates>, Failure> {
-        let Some((closing, columns)) = self.tokens.split_last() else {
+        // WITH belongs to the table, outside the column list.
+        let end = self.tokens.windows(3).rposition(|w|
+            w[0].token == Token::RParen
+                && matches!(&w[1].token, Token::Word(word) if word.keyword == Keyword::WITH && word.quote_style.is_none())
+                && w[2].token == Token::LParen
+        ).map_or(self.tokens.len(), |i| i + 1);
+        let Some((closing, columns)) = self.tokens[..end].split_last() else {
             return Err(unsupported("missing table column source"));
         };
         if closing.token != Token::RParen {

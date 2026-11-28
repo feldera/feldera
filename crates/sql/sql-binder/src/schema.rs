@@ -72,6 +72,11 @@ fn bound_schema(program: &Program) -> Result<Value, Failure> {
                 }
                 let schema = &program.catalog.schemas[*schema as usize];
                 let mut table = relation(schema, types)?;
+                table["materialized"] = schema
+                    .table_properties()
+                    .map_err(|err| unsupported(err.message()))?
+                    .materialized
+                    .into();
                 let key = schema.primary_key();
                 if !key.is_empty() {
                     table["primary_key"] = json!(key);
@@ -98,16 +103,15 @@ fn bound_schema(program: &Program) -> Result<Value, Failure> {
 }
 
 fn relation(schema: &CatalogSchema, types: &TypeTable) -> Result<Value, Failure> {
-    if schema.properties.is_some() {
-        return Err(unsupported("schema preview for relation properties"));
-    }
     let fields = schema.columns.iter().map(|col| {
         let descriptor = types.column_type(col.ty).and_then(|ty| ty.descriptor())
             .ok_or_else(|| unsupported("schema preview for this column type"))?;
         Ok(json!({"name":col.name.name, "case_sensitive":col.name.quoted, "columntype":descriptor}))
     }).collect::<Result<Vec<_>,Failure>>()?;
-    Ok(
-        json!({"name":schema.name.name, "case_sensitive":schema.name.quoted,
-              "fields":fields, "materialized":false}),
-    )
+    let mut metadata = json!({"name":schema.name.name, "case_sensitive":schema.name.quoted,
+                              "fields":fields, "materialized":false});
+    if let Some(properties) = schema.public_properties() {
+        metadata["properties"] = properties;
+    }
+    Ok(metadata)
 }

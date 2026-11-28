@@ -55,6 +55,18 @@ TRIGONOMETRIC_CASES = {
                             " COS(CAST(-123 AS DOUBLE)), SIN(CAST(0.0001 AS DOUBLE));",
 }
 
+TABLE_PROPERTY_CASES = {
+    "table_properties": "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, extra VARCHAR) WITH ("
+                        "'materialized' = 'TrUe', 'append_only' = 'true', 'expected_size' = '101',"
+                        " 'skip_unused_columns' = 'false'); CREATE VIEW v AS SELECT id FROM t;",
+    "table_property_ranges": "-- 🦀\nCREATE TABLE t (x INT, y INT) WITH (\n"
+                             "'expected_size' = '+0001', 'connectors' = '[ ]',\n"
+                             "'skip_unused_columns' = 'TRUE'); CREATE VIEW v AS SELECT y FROM t;",
+    "table_property_limits": "CREATE TABLE t (x INT) WITH ('expected_size' = '-9223372036854775808',"
+                             " 'materialized' = 'false', 'append_only' = 'FALSE');"
+                             " CREATE VIEW v AS SELECT * FROM t;",
+}
+
 INTERVAL_ARITHMETIC_CASES = {
     "interval_numeric_calendar": "CREATE VIEW v AS SELECT TIMESTAMP '2024-01-31 10:23:45' + INTERVAL -10 MONTHS,"
                                  " INTERVAL 1.5 QUARTER + DATE '2023-10-31' AS d;",
@@ -218,6 +230,7 @@ CASES = {
     **LITERAL_ARRAY_CASES,
     **TIMESTAMP_DIFF_CASES,
     **INTERVAL_ARITHMETIC_CASES,
+    **TABLE_PROPERTY_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,
     **INTEGER_COMPARISONS,

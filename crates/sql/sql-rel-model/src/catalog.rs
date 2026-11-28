@@ -1,5 +1,8 @@
 //! Typed catalog metadata. Expressions live in the shared object graph; catalog
 //! columns claim ordered slots from a constant-value use, preserving sharing.
+mod table_properties;
+pub use table_properties::{PropertyError, TableProperties};
+
 use crate::{
     TypeId, TypeTable, ValidationError, ValidationLimits,
     expression_objects::{ExpressionObjects, SourceContext},
