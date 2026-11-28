@@ -1967,6 +1967,8 @@ pub enum TableSampleMethod {
     System,
     /// `BLOCK` sampling method.
     Block,
+    /// Look up a named sample with `SUBSTITUTE('name')`.
+    Substitute,
 }
 
 impl fmt::Display for TableSampleMethod {
@@ -1976,6 +1978,7 @@ impl fmt::Display for TableSampleMethod {
             TableSampleMethod::Row => write!(f, "ROW"),
             TableSampleMethod::System => write!(f, "SYSTEM"),
             TableSampleMethod::Block => write!(f, "BLOCK"),
+            TableSampleMethod::Substitute => write!(f, "SUBSTITUTE"),
         }
     }
 }

@@ -37,6 +37,7 @@ mod unparse;
 pub use unparse::emit_statements;
 mod string_literals;
 mod substring;
+mod table_sample;
 mod temporal_types;
 mod translate;
 mod trim;
@@ -107,6 +108,14 @@ impl Dialect for FelderaDialect {
         natural: bool,
     ) -> Option<Result<sqlparser_064::ast::JoinConstraint, ParserError>> {
         Some(relations::join_constraint(parser, natural))
+    }
+
+    fn parse_table_sample(
+        &self,
+        parser: &mut Parser,
+        modifier: sqlparser_064::ast::TableSampleModifier,
+    ) -> Option<Result<Box<sqlparser_064::ast::TableSample>, ParserError>> {
+        Some(table_sample::parse(parser, modifier))
     }
 
     fn parse_cte_cycle(

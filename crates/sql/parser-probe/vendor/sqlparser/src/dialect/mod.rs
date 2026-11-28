@@ -981,6 +981,15 @@ pub trait Dialect: Debug + Any {
         None
     }
 
+    /// Override the arguments following a sampling modifier in a table reference.
+    fn parse_table_sample(
+        &self,
+        _parser: &mut Parser,
+        _modifier: crate::ast::TableSampleModifier,
+    ) -> Option<Result<Box<crate::ast::TableSample>, ParserError>> {
+        None
+    }
+
     /// Parse an optional CYCLE clause immediately after a CTE definition.
     fn parse_cte_cycle(
         &self,

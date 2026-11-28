@@ -237,6 +237,16 @@ system-time snapshots, membership, extraction units and VALUES rows. Rust matche
 all 72 Java rejections and accepted 88 of 89 Java positives. The Java AST comparison
 checked the original and formatted SQL for every shared acceptance.
 
+The parser handles TABLESAMPLE SUBSTITUTE names, SYSTEM and BERNOULLI
+percentages, signed REPEATABLE seeds, and a query OFFSET after the sample.
+Across 184 directed comparisons, Rust matched all verdicts and all rejection
+ranges. All 68 shared acceptances preserved the Java AST. The comparator
+now checks substitution names case-sensitively. All 8,571 frozen programs
+preserved the Java AST after formatting. In the larger rejection suite,
+1,001 of 1,061 structured diagnostics matched. A separate binary sample
+name, `TABLESAMPLE SUBSTITUTE(X'AB')`, triggers an assertion in the Java
+parser. Rust rejects it at the binary literal.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include
@@ -349,8 +359,7 @@ Six directed programs check decimal ties, negative digit positions, integer
 wraparound, NULL inference, cast syntax, and rounding in a projection with
 an array. Each matched Java through Gen-2 emission and independent S2 lowering.
 The exact numeric binder retains decimal scale and truncates the operand to an
-explicit cast's scale before rounding. Approximate operands and calls that
-survive constant reduction still need runtime rounding support.
+explicit cast's scale before rounding.
 
 The six FORMAT and PARSE functions for DATE, TIME and TIMESTAMP now bind
 literal operands, including supported implicit casts. Frozen coverage rose to
@@ -455,6 +464,14 @@ Java binding and S2 lowering. Eight continued through Gen-2 emission. Seven
 produced the same Gen-2 diagnostic for LATENESS on primary-key tables.
 Six directed programs also matched through emission, including fractional
 intervals, repeated defaults, and TIME and TIMESTAMP defaults.
+
+The binder preserves floating-point ROUND and TRUNCATE calls and folds their
+exact numeric casts. Rust binding and lowering reached 1,906 of 8,571 frozen
+programs in the default Gen-2 profile. All 122 additions matched direct Java
+through emission, matched independent Java lowering, and resumed from Rust S2.
+Nine directed programs also covered nullable scales, REAL and DOUBLE, and signed
+integer casts. Three more checked scientific notation through emission, including
+subnormal values, underflow, and the scale of the original SQL spelling.
 
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed

@@ -174,7 +174,10 @@ fn table_aliases_and_system_time_snapshots_have_distinct_boundaries() {
         "SELECT * FROM t CROSS JOIN UNNEST(t.a) WITH ORDINALITY u",
     ] {
         let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
-        assert_eq!(emit_statements(&parse(&formatted[0]).unwrap()).unwrap(), formatted);
+        assert_eq!(
+            emit_statements(&parse(&formatted[0]).unwrap()).unwrap(),
+            formatted
+        );
     }
 
     for (sql, token) in [
@@ -192,5 +195,46 @@ fn table_aliases_and_system_time_snapshots_have_distinct_boundaries() {
         let start = usize::try_from(span.start.column - 1).unwrap();
         let end = usize::try_from(span.end.column - 1).unwrap();
         assert_eq!(&sql[start..end], token, "{sql}");
+    }
+}
+
+#[test]
+fn named_and_repeatable_samples_leave_query_suffixes_for_the_query() {
+    for (original, formatted) in [
+        (
+            "SUBSTITUTE (_utf8'Bob''s' ' sample')",
+            "SUBSTITUTE ('Bob''s sample')",
+        ),
+        (
+            "SYSTEM (DECIMAL '2.50') REPEATABLE (-7)",
+            "SYSTEM (DECIMAL '2.50') REPEATABLE (-7)",
+        ),
+        (
+            "BERNOULLI (1E1) REPEATABLE (+3)",
+            "BERNOULLI (1E1) REPEATABLE (3)",
+        ),
+    ] {
+        let query = |sample| format!("SELECT * FROM t AS u TABLESAMPLE {sample} OFFSET 2 ROWS");
+        assert_eq!(
+            emit_statements(&parse(&query(original)).unwrap()).unwrap(),
+            [query(formatted)]
+        );
+    }
+    for (clause, offending) in [
+        ("(10 ROWS)", "TABLESAMPLE"),
+        ("SYSTEM (10) REPEATABLE (-2147483648)", "2147483648"),
+        ("SYSTEM (1 + 2)", "+"),
+        ("SUBSTITUTE ('a') REPEATABLE (1)", "REPEATABLE"),
+    ] {
+        let sql = format!("SELECT * FROM t TABLESAMPLE {clause}");
+        let error = feldera_sql_parser::syntax_diagnostic(&sql)
+            .unwrap()
+            .unwrap();
+        let span = error.span.unwrap();
+        assert_eq!(
+            span.start.column as usize,
+            sql.find(offending).unwrap() + 1,
+            "{sql}"
+        );
     }
 }

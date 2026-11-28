@@ -7,9 +7,7 @@ use sqlparser_064::{
     ast::{
         AccessExpr, BinaryOperator, DataType, Expr, FunctionArgumentClause, FunctionArguments,
         GroupByExpr, NamedWindowExpr, ObjectNamePart, PivotValueSource, Select, Spanned, Subscript,
-        TableFactor, TableSample, TableSampleKind, TableSampleMethod, TableSampleModifier,
-        TableSampleQuantity, TableSampleSeed, TableSampleSeedModifier, UnaryOperator, Value,
-        WindowFrameUnits, WindowSpec, WindowType,
+        TableFactor, UnaryOperator, Value, WindowFrameUnits, WindowSpec, WindowType,
     },
     keywords::Keyword,
     parser::ParserError,
@@ -255,55 +253,7 @@ pub(super) fn table_factor(table: &TableFactor) -> ControlFlow<ParserError> {
             ));
         }
     }
-    let sample = match table {
-        TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. } => sample,
-        _ => return ControlFlow::Continue(()),
-    };
-    let Some(TableSampleKind::BeforeTableAlias(sample) | TableSampleKind::AfterTableAlias(sample)) =
-        sample
-    else {
-        return ControlFlow::Continue(());
-    };
-    let TableSample {
-        modifier,
-        name,
-        quantity,
-        seed,
-        bucket,
-        offset,
-    } = sample.as_ref();
-    let quantity_allowed = quantity.as_ref().is_some_and(
-        |TableSampleQuantity {
-             parenthesized,
-             value,
-             unit,
-         }| {
-            *parenthesized
-                && unit.is_none()
-                && matches!(value, Expr::Value(v) if matches!(v.value, Value::Number(..)))
-        },
-    );
-    let seed_allowed = seed.as_ref().is_none_or(|TableSampleSeed { modifier, value }|
-        *modifier == TableSampleSeedModifier::Repeatable
-            && matches!(&value.value, Value::Number(number, false)
-                if !number.is_empty() && number.trim_start_matches('-').chars().all(|c| c.is_ascii_digit())));
-    if *modifier == TableSampleModifier::TableSample
-        && matches!(
-            name,
-            Some(TableSampleMethod::Bernoulli | TableSampleMethod::System)
-        )
-        && quantity_allowed
-        && seed_allowed
-        && bucket.is_none()
-        && offset.is_none()
-    {
-        ControlFlow::Continue(())
-    } else {
-        ControlFlow::Break(super::diagnostic::at(
-            "TABLESAMPLE option is outside the Feldera grammar",
-            table.span().start,
-        ))
-    }
+    ControlFlow::Continue(())
 }
 
 fn window_allowed(spec: &WindowSpec) -> bool {

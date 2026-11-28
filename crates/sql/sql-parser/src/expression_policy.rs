@@ -64,22 +64,7 @@ pub(super) fn allows(expression: &Expr) -> bool {
             CeilFloorKind::Scale(_) => false,
         },
         Array(ArrayLiteral { elem: _, named }) => *named,
-        // SqlUtil.translateCharacterSetName has this closed set. Other JDK
-        // aliases, such as ASCII or ISO8859_1, are not valid SQL introducers.
-        Prefixed { prefix, value: _ } => matches!(
-            prefix.value.to_ascii_uppercase().as_str(),
-            "_BIG5"
-                | "_LATIN1"
-                | "_UTF8"
-                | "_UTF16"
-                | "_UTF-16"
-                | "_GB2312"
-                | "_GBK"
-                | "_UTF-16BE"
-                | "_UTF-16LE"
-                | "_ISO-8859-1"
-                | "_UTF-8"
-        ),
+        Prefixed { prefix, .. } => known_charset(&prefix.value),
         Identifier(_)
         | CompoundIdentifier(_)
         | IsFalse(_)
@@ -261,6 +246,24 @@ pub(super) fn allows(expression: &Expr) -> bool {
             opt_search_modifier: _,
         } => true,
     }
+}
+
+// SqlUtil.translateCharacterSetName recognizes these SQL introducers.
+pub(super) fn known_charset(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "_BIG5"
+            | "_LATIN1"
+            | "_UTF8"
+            | "_UTF16"
+            | "_UTF-16"
+            | "_GB2312"
+            | "_GBK"
+            | "_UTF-16BE"
+            | "_UTF-16LE"
+            | "_ISO-8859-1"
+            | "_UTF-8"
+    )
 }
 
 #[cfg(test)]

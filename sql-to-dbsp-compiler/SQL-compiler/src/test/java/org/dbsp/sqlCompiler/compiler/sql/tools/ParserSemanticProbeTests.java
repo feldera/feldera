@@ -40,6 +40,18 @@ public class ParserSemanticProbeTests {
             Assert.assertFalse(ParserSemanticProbe.compareAst(pair(sql, changed)).path("equal").asBoolean());
     }
 
+    @Test public void namedSamplesCompareByTheirCaseSensitiveName() throws Exception {
+        String sql = "SELECT * FROM t TABLESAMPLE SUBSTITUTE('a')";
+        for (String name : new String[]{"a", "A", "b"}) {
+            String other = sql.replace("'a'", "'" + name + "'");
+            Assert.assertEquals(name.equals("a"), ParserSemanticProbe.compareAst(pair(sql, other))
+                    .path("equal").asBoolean());
+        }
+        String numeric = "SELECT * FROM t TABLESAMPLE SYSTEM(10)";
+        Assert.assertFalse(ParserSemanticProbe.compareAst(pair(sql, numeric)).path("equal").asBoolean());
+        Assert.assertFalse(ParserSemanticProbe.compareAst(pair(numeric, sql)).path("equal").asBoolean());
+    }
+
     private static SqlLiteral sampleLiteral(String rate, boolean repeatable, int seed) throws Exception {
         // The public factory fixes the inactive seed to zero. Construct the
         // pinned value shape directly to verify that even this field is kept.

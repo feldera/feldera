@@ -18070,6 +18070,9 @@ impl<'a> Parser<'a> {
         } else {
             return Ok(None);
         };
+        if let Some(sample) = self.dialect.parse_table_sample(self, modifier) {
+            return sample.map(Some);
+        }
         self.parse_table_sample(modifier).map(Some)
     }
 

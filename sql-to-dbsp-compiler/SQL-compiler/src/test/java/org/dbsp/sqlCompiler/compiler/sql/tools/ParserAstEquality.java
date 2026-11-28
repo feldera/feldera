@@ -21,21 +21,37 @@ final class ParserAstEquality {
     private static final class SampleLiteral extends SqlLiteral {
         SampleLiteral(SqlLiteral literal) {
             super(literal.getValue(), literal.getTypeName(), literal.getParserPosition());
-            Set<String> fields = Arrays.stream(SqlSampleSpec.SqlTableSampleSpec.class.getDeclaredFields())
+        }
+
+        // Verify the fields once against the pinned Calcite implementation.
+        static {
+            requireFields(SqlSampleSpec.class, Set.of());
+            requireFields(SqlSampleSpec.SqlTableSampleSpec.class,
+                    Set.of("bernoulli", "sampleRate", "repeatable", "repeatableSeed"));
+            requireFields(SqlSampleSpec.SqlSubstitutionSampleSpec.class, Set.of("name"));
+        }
+
+        private static void requireFields(Class<?> type, Set<String> expected) {
+            var fields = Arrays.stream(type.getDeclaredFields())
                     .filter(field -> !Modifier.isStatic(field.getModifiers()))
                     .map(java.lang.reflect.Field::getName).collect(Collectors.toSet());
-            if (!fields.equals(Set.of("bernoulli", "sampleRate", "repeatable", "repeatableSeed"))
-                    || Arrays.stream(SqlSampleSpec.class.getDeclaredFields())
-                        .anyMatch(field -> !Modifier.isStatic(field.getModifiers())))
-                throw new IllegalStateException("Unreviewed SqlSampleSpec fields");
+            if (!fields.equals(expected))
+                throw new IllegalStateException("Unreviewed fields on " + type.getName());
         }
 
         @Override public boolean equalsDeep(SqlNode node, Litmus litmus) {
             if (!(node instanceof SampleLiteral other)) return litmus.fail("Sample literal kinds differ");
-            var left = (SqlSampleSpec.SqlTableSampleSpec) Objects.requireNonNull(this.getValue());
-            var right = (SqlSampleSpec.SqlTableSampleSpec) Objects.requireNonNull(other.getValue());
-            boolean equal = this.getTypeName() == other.getTypeName()
-                    && left.isBernoulli() == right.isBernoulli()
+            Object value = this.getValue();
+            Object otherValue = other.getValue();
+            if (this.getTypeName() != other.getTypeName()) return litmus.fail("Sample literal types differ");
+            if (value instanceof SqlSampleSpec.SqlSubstitutionSampleSpec named)
+                return otherValue instanceof SqlSampleSpec.SqlSubstitutionSampleSpec otherNamed
+                        && named.getName().equals(otherNamed.getName())
+                        ? litmus.succeed() : litmus.fail("Substitution samples differ");
+            if (!(value instanceof SqlSampleSpec.SqlTableSampleSpec left)
+                    || !(otherValue instanceof SqlSampleSpec.SqlTableSampleSpec right))
+                return litmus.fail("Sampling methods differ");
+            boolean equal = left.isBernoulli() == right.isBernoulli()
                     && left.sampleRate.equals(right.sampleRate)
                     && left.isRepeatable() == right.isRepeatable()
                     && left.getRepeatableSeed() == right.getRepeatableSeed();
@@ -47,7 +63,8 @@ final class ParserAstEquality {
         return Objects.requireNonNull(node.accept(new SqlShuttle() {
             @Override public SqlNode visit(SqlLiteral literal) {
                 Object value = literal.getValue();
-                if (value != null && value.getClass() == SqlSampleSpec.SqlTableSampleSpec.class)
+                if (value != null && (value.getClass() == SqlSampleSpec.SqlTableSampleSpec.class
+                        || value.getClass() == SqlSampleSpec.SqlSubstitutionSampleSpec.class))
                     return new SampleLiteral(literal);
                 return literal;
             }
