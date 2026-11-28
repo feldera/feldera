@@ -222,6 +222,20 @@ COMPILER_SETTING_CASES = {
                               + CONNECTOR_CASES["connectors_invalid_pg"],
 }
 
+SPLIT_CASES = {
+    "split_columns": "CREATE TABLE t(a CHAR(3) NOT NULL, b VARCHAR(10), c VARCHAR);"
+                     " CREATE VIEW v AS SELECT SPLIT(a), SPLIT(b), SPLIT(a,b), SPLIT(b,a),"
+                     " SPLIT(a, ' '), SPLIT('fixed',c), SPLIT(b,NULL), SPLIT(NULL,a) FROM t;",
+    "split_view_column": "CREATE TABLE t(a VARCHAR NOT NULL); CREATE VIEW s AS SELECT a FROM t;"
+                         " CREATE VIEW v AS SELECT SPLIT(a,a) AS x, SPLIT(a,a) AS y FROM s;",
+    "split_parts": "CREATE VIEW v AS SELECT SPLIT('1||2||||', '||'), SPLIT('a,b'),"
+                   " SPLIT('é', ''), SPLIT(CAST('x' AS CHAR(2)), ' ');",
+    "split_empty": "CREATE VIEW v AS SELECT SPLIT(''), SPLIT('', ''), SPLIT('', '|');",
+    "split_nullable": "CREATE VIEW v AS SELECT SPLIT(NULL, ','), SPLIT('a', CAST(NULL AS CHAR(1)));",
+    "split_unicode": "/* 🦀 */ CREATE VIEW v AS SELECT (SPLIT('🍌x🍌', '🍌')), SPLIT('a', '🍌'),"
+                     " SPLIT(NULL, '🍌'), SPLIT('🍌', NULL);",
+}
+
 STRING_CAST_CASES = {
     "concat_nulls": "CREATE VIEW v AS SELECT CONCAT('x', NULL), CONCAT(NULL, NULL),"
                     " CONCAT_WS(NULL, 'x', 'y'), CONCAT_WS('.', NULL, NULL),"
@@ -668,6 +682,7 @@ CASES = {
     **INTERVAL_VALUE_CASES,
     **TABLE_PROPERTY_CASES,
     **CONNECTOR_CASES,
+    **SPLIT_CASES,
     **STRING_CAST_CASES,
     **WARNING_SETTING_CASES,
     **COMPILER_SETTING_CASES,

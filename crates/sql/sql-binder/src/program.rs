@@ -16,6 +16,7 @@ mod pattern;
 mod rounding;
 mod settings;
 mod source;
+mod split;
 mod string_cast;
 mod string_scalar;
 mod string_slice;
@@ -565,6 +566,9 @@ fn constant_call(
         return string_slice::bind(program, &name, &arguments, fold).map(Some);
     }
     let position = || tokens.call_position(function.name.span(), enclosing);
+    if name == "SPLIT" {
+        return split::bind(program, &arguments, tokens, position()?, fold).map(Some);
+    }
     if let Some(function) = feldera_sql_rel_model::operators::Truncation::named(&name) {
         return truncation::bind(program, tokens, function, &arguments, position()?, fold)
             .map(Some);

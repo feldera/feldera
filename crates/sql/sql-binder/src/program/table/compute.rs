@@ -30,7 +30,7 @@ pub(super) fn projection(
     tokens: &DeclarationTokens<'_>,
     ordinal: usize,
 ) -> Result<Projection, Failure> {
-    let argument = |value| {
+    let argument = |value: &Expr| {
         let index = column_ordinal(value, columns, qualifier)?;
         let column = &columns[index];
         Ok(ProjectInput {
@@ -138,7 +138,15 @@ pub(super) fn projection(
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();
-            if let Some(operation) = ArrayTransform::named(&name) {
+            if name == "SPLIT" {
+                crate::program::split::column_call(
+                    types,
+                    &arguments,
+                    argument,
+                    render,
+                    tokens.call_position(function.name.span(), 0)?,
+                )?
+            } else if let Some(operation) = ArrayTransform::named(&name) {
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));
                 };

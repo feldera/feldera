@@ -10,6 +10,7 @@ mod interval_count;
 mod literal;
 mod regex;
 mod rounding;
+mod split;
 mod temporal;
 mod text_function;
 mod trigonometric;

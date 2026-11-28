@@ -785,6 +785,15 @@ The resolved character and binary types cap the width at 65,536 while the
 statement text retains the declared width. Fixed-width casts pad to the
 resolved width.
 
+Character SPLIT raised coverage to 2,572 of 8,571. Rust bound and lowered
+the 20 additional frozen programs with the same observable outputs as Java.
+The preceding 2,552 bindings stayed byte-identical. Six directed programs
+on both engines verified literal and column arguments, type and nullability
+of the array elements, empty fields, repeated delimiters and supplementary
+Unicode characters. Across the RLIKE, CONCAT and SPLIT changes, all 79 new
+frozen programs also matched direct classic compilation and independent
+classic S2 lowering.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

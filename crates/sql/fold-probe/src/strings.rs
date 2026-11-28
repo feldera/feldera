@@ -248,30 +248,37 @@ fn split_with_profile(
     separator: &str,
     profile: crate::SemanticsProfile,
 ) -> Result<Value> {
-    // Calcite returns [] for an empty input even when the delimiter is empty;
-    // sqllib returns [""] for that combination. Preserve both explicit profiles.
-    if text.is_empty() && profile == crate::SemanticsProfile::LegacyJanino {
-        return Ok(Value::Array(Vec::new()));
-    }
-    split(text, separator)
-}
-
-fn split(text: &str, separator: &str) -> Result<Value> {
-    if separator.is_empty() {
-        return Ok(Value::Array(vec![Value::String(text.to_owned())]));
-    }
-    if text.is_empty() {
-        return Ok(Value::Array(Vec::new()));
-    }
-    // Count before collecting so a short delimiter cannot cause a large array.
-    if text.split(separator).take(4097).count() > 4096 {
-        return Err(Refusal::Budget);
-    }
     Ok(Value::Array(
-        text.split(separator)
-            .map(|s| Value::String(s.to_owned()))
+        split_string(text, separator, profile)?
+            .into_iter()
+            .map(|part| Value::String(part.to_owned()))
             .collect(),
     ))
+}
+
+/// Split within the constant-fold budget. Janino yields no elements for an
+/// empty input. The runtime yields one empty element when both operands are empty.
+pub fn split_string<'a>(
+    text: &'a str,
+    separator: &str,
+    profile: crate::SemanticsProfile,
+) -> Result<Vec<&'a str>> {
+    if text.len().saturating_add(separator.len()) > MAX_STRING_BYTES {
+        return Err(Refusal::Budget);
+    }
+    if text.is_empty()
+        && (!separator.is_empty() || profile == crate::SemanticsProfile::LegacyJanino)
+    {
+        return Ok(Vec::new());
+    }
+    if separator.is_empty() {
+        return Ok(vec![text]);
+    }
+    let parts: Vec<_> = text.split(separator).take(4097).collect();
+    if parts.len() > 4096 {
+        return Err(Refusal::Budget);
+    }
+    Ok(parts)
 }
 
 pub(crate) fn trim(mode: &str, remove: &Value, text: &Value) -> Result<Value> {

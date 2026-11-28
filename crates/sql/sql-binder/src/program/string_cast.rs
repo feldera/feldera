@@ -123,6 +123,10 @@ fn operand(expr: &Expr) -> Result<FoldedString, Failure> {
     }
 }
 
+pub(super) fn literal_operand(expr: &Expr) -> Result<Cell, Failure> {
+    Ok(operand(expr)?.cell)
+}
+
 fn folded(
     program: &mut Program,
     kind: TypeKind,
@@ -166,7 +170,7 @@ pub(super) fn affix(
     let &[text, pattern] = args else {
         return Err(unsupported(format!("{name} expects two arguments")));
     };
-    let (text, pattern) = (operand(text)?.cell, operand(pattern)?.cell);
+    let (text, pattern) = (literal_operand(text)?, literal_operand(pattern)?);
     if !fold || text.needs_non_bmp_wrapper() || pattern.needs_non_bmp_wrapper() {
         return Err(unsupported(format!("{name} requires runtime evaluation")));
     }
@@ -235,7 +239,7 @@ pub(super) fn concat(
     let mut pretty = Vec::with_capacity(args.len());
     let mut diagnostic = Vec::with_capacity(args.len());
     for (index, expr) in args.iter().enumerate() {
-        let cell = operand(expr)?.cell;
+        let cell = literal_operand(expr)?;
         if cell.needs_non_bmp_wrapper() {
             return Err(unsupported(format!("{name} requires runtime evaluation")));
         }

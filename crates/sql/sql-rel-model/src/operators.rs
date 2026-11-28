@@ -144,6 +144,8 @@ pub enum ComponentPositions {
 pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$AbsFunction#abs";
 
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
+/// Registry key for Calcite's SPLIT function.
+pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
 
 impl OperatorObject {
     pub fn array_constructor() -> Self {
@@ -151,6 +153,14 @@ impl OperatorObject {
             registry: "calcite-s1-fixture".into(),
             registry_version: "1".into(),
             key: "SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR".into(),
+        }
+    }
+
+    pub fn split() -> Self {
+        Self::Builtin {
+            registry: "calcite-s1-fixture".into(),
+            registry_version: "1".into(),
+            key: SPLIT_KEY.into(),
         }
     }
 
