@@ -12,6 +12,7 @@ use sqlparser_064::{
 use std::ops::ControlFlow;
 
 pub(super) fn join(parser: &mut Parser) -> Option<Result<Join, ParserError>> {
+    let first = parser.peek_token_ref().span;
     let natural = parser.parse_keyword(Keyword::NATURAL);
     if natural && parser.parse_keywords(&[Keyword::CROSS, Keyword::JOIN]) {
         return Some(parser.parse_table_factor().and_then(|relation| {
@@ -21,6 +22,25 @@ pub(super) fn join(parser: &mut Parser) -> Option<Result<Join, ParserError>> {
                 join_operator: JoinOperator::CrossJoin(join_constraint(parser, true)?),
             })
         }));
+    }
+    // Only ASOF and LEFT ASOF introduce an ASOF join. A failed join-type
+    // lookahead leaves the parser at the beginning of the join.
+    let keyword = |n| match &parser.peek_nth_token_ref(n).token {
+        Token::Word(w) => w.keyword,
+        _ => Keyword::NoKeyword,
+    };
+    if (matches!(
+        keyword(0),
+        Keyword::RIGHT | Keyword::FULL | Keyword::INNER | Keyword::CROSS | Keyword::OUTER
+    ) && keyword(1) == Keyword::ASOF)
+        || (matches!(keyword(0), Keyword::LEFT | Keyword::RIGHT | Keyword::FULL)
+            && keyword(1) == Keyword::OUTER
+            && keyword(2) == Keyword::ASOF)
+    {
+        return Some(Err(super::diagnostic::located(
+            "invalid ASOF join type",
+            first,
+        )));
     }
     let left = parser.parse_keywords(&[Keyword::LEFT, Keyword::ASOF]);
     if !left && !parser.parse_keyword(Keyword::ASOF) {
@@ -35,14 +55,18 @@ pub(super) fn join(parser: &mut Parser) -> Option<Result<Join, ParserError>> {
 fn asof(parser: &mut Parser, natural: bool, left: bool) -> Result<Join, ParserError> {
     parser.expect_keyword_is(Keyword::JOIN)?;
     let relation = parser.parse_table_factor()?;
-    parser.expect_keyword_is(Keyword::MATCH_CONDITION)?;
-    let mut match_condition = parser.parse_expr()?;
+    let match_condition = match_predicate(parser)?;
+    let on = on_predicate(parser, match_condition.is_some())?;
+    let Some(mut match_condition) = match_condition else {
+        return Err(super::diagnostic::located(
+            "ASOF JOIN missing MATCH_CONDITION",
+            parser.get_current_token().span,
+        ));
+    };
     // The ASOF printer supplies parentheses around the whole match condition.
     while let sqlparser_064::ast::Expr::Nested(inner) = match_condition {
         match_condition = *inner;
     }
-    parser.expect_keyword_is(Keyword::ON)?;
-    let on = parser.parse_expr()?;
     let constraint = if natural {
         JoinConstraint::NaturalOn(on)
     } else {
@@ -66,12 +90,43 @@ fn asof(parser: &mut Parser, natural: bool, left: bool) -> Result<Join, ParserEr
     })
 }
 
+fn match_predicate(parser: &mut Parser) -> Result<Option<sqlparser_064::ast::Expr>, ParserError> {
+    parser
+        .parse_keyword(Keyword::MATCH_CONDITION)
+        .then(|| parser.parse_expr())
+        .transpose()
+}
+
+fn on_predicate(
+    parser: &mut Parser,
+    after_match: bool,
+) -> Result<sqlparser_064::ast::Expr, ParserError> {
+    parser.expect_keyword_is(Keyword::ON)?;
+    if !after_match
+        && (matches!(parser.peek_token_ref().token, Token::EOF | Token::SemiColon)
+            || parser.peek_keyword(Keyword::WHERE))
+    {
+        return Err(super::diagnostic::located(
+            "expected a join condition after ON",
+            parser.get_current_token().span,
+        ));
+    }
+    parser.parse_expr()
+}
+
 pub(super) fn join_constraint(
     parser: &mut Parser,
     natural: bool,
 ) -> Result<JoinConstraint, ParserError> {
-    if parser.parse_keyword(Keyword::ON) {
-        let on = parser.parse_expr()?;
+    let match_condition = match_predicate(parser)?;
+    if match_condition.is_some() || parser.peek_keyword(Keyword::ON) {
+        let on = on_predicate(parser, match_condition.is_some())?;
+        if match_condition.is_some() {
+            return Err(super::diagnostic::located(
+                "MATCH_CONDITION only allowed with ASOF JOIN",
+                parser.get_current_token().span,
+            ));
+        }
         Ok(if natural {
             JoinConstraint::NaturalOn(on)
         } else {
@@ -228,6 +283,32 @@ mod tests {
                 matches!(constraint, JoinConstraint::On(expr) if expr.to_string() == "a.x = b.x")
             );
             assert!(super::super::parse(&sql).is_ok());
+        }
+    }
+
+    #[test]
+    fn join_condition_errors_preserve_the_offending_token() {
+        for (clause, token) in [
+            ("ASOF JOIN b ON t.k = b.key", "key"),
+            ("LEFT ASOF JOIN b ON (TRUE)", ")"),
+            ("JOIN b MATCH_CONDITION (t.ts > b.ts) ON TRUE", "TRUE"),
+            (
+                "NATURAL CROSS JOIN b MATCH_CONDITION TRUE ON a.x = b.last_key",
+                "last_key",
+            ),
+            ("JOIN b MATCH_CONDITION (x >= ) ON TRUE", ">="),
+            ("LEFT OUTER ASOF JOIN b", "LEFT"),
+            ("RIGHT ASOF JOIN b", "RIGHT"),
+            ("JOIN b ON", "ON"),
+        ] {
+            let sql = format!("SELECT * FROM t {clause}");
+            let diagnostic = crate::syntax_diagnostic(&sql).unwrap().unwrap();
+            let span = diagnostic.span.unwrap();
+            assert_eq!(
+                &sql[span.start.column as usize - 1..span.end.column as usize - 1],
+                token,
+                "{sql}"
+            );
         }
     }
 

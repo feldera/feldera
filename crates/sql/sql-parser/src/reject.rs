@@ -337,7 +337,7 @@ mod tests {
             ("SELECT 1;\n -- prior statement\n COMMIT", 3, 2),
             ("SELECT 1;\nSELECT EXTRACT(YEAR FROMx)", 2, 21),
             ("SELECT 1;\nSELECT transform(a, b INT -> b+1)", 2, 21),
-            ("SELECT 1;\nSET x = 1 + 2", 2, 9),
+            ("SELECT 1;\nSET x = 1 + 2", 2, 11),
             ("SELECT '🦀';\nSELECT U&\"broken\\\"", 2, 8),
             ("DECLARE RECURSIVE VIEW v(x INT) trailing", 1, 33),
             ("SELECT 1;\nLATENESS v.x  ", 2, 15),
@@ -345,7 +345,7 @@ mod tests {
             ("CREATE TABLE t (n INT CONSTRAINT c LATENESS 1)", 1, 23),
             ("CREATE VIEW v(n LATENESS 1) AS SELECT 1", 1, 17),
             ("ALTER TABLE t ADD COLUMN n INT LATENESS 1", 1, 26),
-            ("SELECT * FROM a RIGHT ASOF JOIN b ON TRUE", 1, 23),
+            ("SELECT * FROM a RIGHT ASOF JOIN b ON TRUE", 1, 17),
         ] {
             let Err(error) = parse(sql) else {
                 panic!("expected rejection: {sql}")

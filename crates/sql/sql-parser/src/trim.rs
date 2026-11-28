@@ -18,15 +18,24 @@ pub(super) fn parse(parser: &mut Parser) -> Result<Expr, ParserError> {
     } else {
         None
     };
-    let (expr, trim_what) = if trim_where.is_some() && parser.parse_keyword(Keyword::FROM) {
-        (parser.parse_expr()?, None)
+    let first = if trim_where.is_some() && parser.peek_keyword(Keyword::FROM) {
+        None
     } else {
-        let first = parser.parse_expr()?;
-        if parser.parse_keyword(Keyword::FROM) {
-            (parser.parse_expr()?, Some(Box::new(first)))
-        } else {
-            (first, None)
+        Some(parser.parse_expr()?)
+    };
+    let (expr, trim_what) = if parser.parse_keyword(Keyword::FROM) {
+        if parser.peek_token_ref().token == Token::RParen {
+            return Err(super::diagnostic::located(
+                "expected a string after FROM",
+                parser.get_current_token().span,
+            ));
         }
+        (parser.parse_expr()?, first.map(Box::new))
+    } else {
+        (
+            first.expect("a direction without an operand is followed by FROM"),
+            None,
+        )
     };
     parser.expect_token(&Token::RParen)?;
     Ok(Expr::Trim {

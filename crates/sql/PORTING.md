@@ -247,6 +247,13 @@ preserved the Java AST after formatting. In the larger rejection suite,
 name, `TABLESAMPLE SUBSTITUTE(X'AB')`, triggers an assertion in the Java
 parser. Rust rejects it at the binary literal.
 
+The join parser locates a missing or misplaced MATCH_CONDITION after parsing
+the ON expression. Of 132 directed join cases, 124 matched the Java syntax
+verdict and diagnostic range. In the other eight, an ASOF join with no ON
+clause reached an internal Java error during unparsing. Rust reports a syntax
+error. With the join, TRIM and SET changes, 1,010 of 1,061 rejection diagnostics
+matched Java, and all 8,571 frozen programs retained their AST after formatting.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

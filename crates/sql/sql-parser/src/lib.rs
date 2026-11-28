@@ -150,10 +150,19 @@ impl Dialect for FelderaDialect {
     ) -> Option<Result<Expr, ParserError>> {
         if matches!(
             parser.peek_token_ref().token,
-            Token::Mul | Token::Plus | Token::Minus | Token::Div
+            Token::Mul
+                | Token::Plus
+                | Token::Minus
+                | Token::Div
+                | Token::Eq
+                | Token::Neq
+                | Token::Gt
+                | Token::GtEq
+                | Token::Lt
+                | Token::LtEq
         ) && matches!(
             parser.peek_nth_token_ref(1).token,
-            Token::RParen | Token::Comma
+            Token::RParen | Token::Comma | Token::SemiColon | Token::EOF
         ) {
             return Some(Err(diagnostic::located(
                 "expected a right operand",
