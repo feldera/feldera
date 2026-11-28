@@ -331,6 +331,64 @@ pub enum IntervalUnit {
     Second,
 }
 
+impl IntervalUnit {
+    pub fn sql_name(self) -> &'static str {
+        use IntervalUnit::*;
+        match self {
+            Year => "YEAR",
+            Quarter => "QUARTER",
+            Month => "MONTH",
+            Week => "WEEK",
+            Day => "DAY",
+            Hour => "HOUR",
+            Minute => "MINUTE",
+            Second => "SECOND",
+        }
+    }
+
+    /// SQL spelling of this qualifier, including any explicit precisions.
+    pub fn qualifier_sql(
+        self,
+        end: IntervalEnd,
+        leading: Precision,
+        fractional: Precision,
+    ) -> String {
+        use std::fmt::Write;
+        let mut sql = self.sql_name().to_owned();
+        if let Precision::Specified(p) = leading {
+            match (end, fractional) {
+                (IntervalEnd::Single, Precision::Specified(f)) => write!(sql, "({p}, {f})"),
+                _ => write!(sql, "({p})"),
+            }
+            .expect("writing to a String");
+        }
+        if let IntervalEnd::Through(end) = end {
+            write!(sql, " TO {}", end.sql_name()).expect("writing to a String");
+            if let Precision::Specified(f) = fractional {
+                write!(sql, "({f})").expect("writing to a String");
+            }
+        }
+        sql
+    }
+
+    /// Ordered fields in a legal SQL interval qualifier, e.g. DAY through MINUTE.
+    pub fn fields_through(self, end: Option<Self>) -> Option<&'static [Self]> {
+        use IntervalUnit::*;
+        let family: &[_] = match self {
+            Year | Month => &[Year, Month],
+            Quarter => &[Quarter],
+            Week => &[Week],
+            Day | Hour | Minute | Second => &[Day, Hour, Minute, Second],
+        };
+        let first = family.iter().position(|unit| *unit == self)?;
+        let last = match end {
+            Some(end) => first + 1 + family[first + 1..].iter().position(|unit| *unit == end)?,
+            None => first,
+        };
+        family.get(first..=last)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(
     tag = "kind",

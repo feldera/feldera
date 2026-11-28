@@ -2,11 +2,10 @@
 
 use super::{Amount, MICROS_PER_DAY, MICROS_PER_SECOND, SqlDisplay};
 use crate::{Expr, Failure, unsupported};
-use feldera_sql_rel_model::types::IntervalUnit;
+use feldera_sql_rel_model::types::{IntervalEnd, IntervalUnit, Precision, TypeKind};
 use sqlparser_064::ast::{DateTimeField, Interval, Value};
-use std::fmt::Write;
 
-pub(super) fn parse(interval: &Interval) -> Result<(Amount, SqlDisplay), Failure> {
+pub(super) fn parse(interval: &Interval) -> Result<(Amount, TypeKind, SqlDisplay), Failure> {
     let start = interval
         .leading_field
         .as_ref()
@@ -18,13 +17,26 @@ pub(super) fn parse(interval: &Interval) -> Result<(Amount, SqlDisplay), Failure
         }
         None => None,
     };
-    let fields = fields(start, end).ok_or_else(|| unsupported("invalid interval unit range"))?;
+    let fields = start
+        .fields_through(end)
+        .ok_or_else(|| unsupported("invalid interval unit range"))?;
     let leading = interval.leading_precision.unwrap_or(10);
     let fractional = interval.fractional_seconds_precision.unwrap_or(6);
     if !(1..=10).contains(&leading) || fractional > 9 {
         return Err(unsupported("invalid interval precision"));
     }
-    let qualifier = spelling(interval, start, end);
+    let precision =
+        |n: Option<u64>| n.map_or(Precision::Unspecified, |p| Precision::Specified(p as u32));
+    let end_unit = end.map_or(IntervalEnd::Single, IntervalEnd::Through);
+    let leading_precision = precision(interval.leading_precision);
+    let fractional_precision = precision(interval.fractional_seconds_precision);
+    let qualifier = start.qualifier_sql(end_unit, leading_precision, fractional_precision);
+    let kind = TypeKind::Interval {
+        start,
+        end: end_unit,
+        leading_precision,
+        fractional_precision,
+    };
     let (signed, display) = match interval.value.as_ref() {
         Expr::Value(value) if let Value::SingleQuotedString(original) = &value.value => {
             let text = original.trim_matches(|c: char| c <= ' ');
@@ -48,25 +60,7 @@ pub(super) fn parse(interval: &Interval) -> Result<(Amount, SqlDisplay), Failure
         IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month => Amount::Months(signed),
         _ => Amount::Micros(signed),
     };
-    Ok((amount, display))
-}
-
-fn spelling(interval: &Interval, start: IntervalUnit, end: Option<IntervalUnit>) -> String {
-    let mut sql = name(start).to_owned();
-    if let Some(p) = interval.leading_precision {
-        match (end, interval.fractional_seconds_precision) {
-            (None, Some(f)) => write!(sql, "({p}, {f})"),
-            _ => write!(sql, "({p})"),
-        }
-        .expect("writing to a String");
-    }
-    if let Some(end) = end {
-        write!(sql, " TO {}", name(end)).expect("writing to a String");
-        if let Some(f) = interval.fractional_seconds_precision {
-            write!(sql, "({f})").expect("writing to a String");
-        }
-    }
-    sql
+    Ok((amount, kind, display))
 }
 
 fn unit(field: &DateTimeField) -> Option<IntervalUnit> {
@@ -82,36 +76,6 @@ fn unit(field: &DateTimeField) -> Option<IntervalUnit> {
         Second | Seconds => IntervalUnit::Second,
         _ => return None,
     })
-}
-
-fn name(unit: IntervalUnit) -> &'static str {
-    use IntervalUnit::*;
-    match unit {
-        Year => "YEAR",
-        Quarter => "QUARTER",
-        Month => "MONTH",
-        Week => "WEEK",
-        Day => "DAY",
-        Hour => "HOUR",
-        Minute => "MINUTE",
-        Second => "SECOND",
-    }
-}
-
-fn fields(start: IntervalUnit, end: Option<IntervalUnit>) -> Option<&'static [IntervalUnit]> {
-    use IntervalUnit::*;
-    let family: &[_] = match start {
-        Year | Month => &[Year, Month],
-        Quarter => &[Quarter],
-        Week => &[Week],
-        Day | Hour | Minute | Second => &[Day, Hour, Minute, Second],
-    };
-    let first = family.iter().position(|u| *u == start)?;
-    let last = match end {
-        Some(end) => first + 1 + family.get(first + 1..)?.iter().position(|u| *u == end)?,
-        None => first,
-    };
-    family.get(first..=last)
 }
 
 /// Year-month fields accumulate months. Day-time fields accumulate microseconds.

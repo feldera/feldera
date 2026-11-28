@@ -43,6 +43,44 @@ pub(super) fn bind(
     }))
 }
 
+fn quoted(interval: &Interval) -> bool {
+    matches!(interval.value.as_ref(), Expr::Value(v) if matches!(v.value, crate::Value::SingleQuotedString(_)))
+}
+
+/// The declaration keeps the written interval qualifier. Rex stores months or
+/// decimal milliseconds, including the scale produced by unit multiplication.
+pub(super) fn catalog_literal(interval: &Interval) -> Result<(Cell, SqlDisplay), Failure> {
+    use feldera_sql_rel_model::literals::{ExactDecimal, IntervalStorageUnit};
+    let (amount, kind, display) = qualifier::parse(interval)?;
+    let (coefficient, scale, unit) = match amount {
+        Amount::Months(n) if i32::try_from(n).is_ok() => {
+            (i128::from(n), 0, IntervalStorageUnit::Months)
+        }
+        Amount::Months(_) => {
+            return Err(unsupported("year-month interval exceeds the runtime range"));
+        }
+        Amount::Micros(n) if !quoted(interval) => {
+            (i128::from(n), 3, IntervalStorageUnit::Milliseconds)
+        }
+        Amount::Micros(n) if n % 1000 == 0 => {
+            (i128::from(n / 1000), 0, IntervalStorageUnit::Milliseconds)
+        }
+        Amount::Micros(n) => (i128::from(n) * 1000, 6, IntervalStorageUnit::Milliseconds),
+    };
+    let cell = Cell {
+        kind,
+        text: super::literal::CellText::Literal(display.pretty.clone()),
+        value: LiteralValue::Interval {
+            value: ExactDecimal {
+                coefficient: coefficient.to_string(),
+                scale,
+            },
+            unit,
+        },
+    };
+    Ok((cell, display))
+}
+
 struct Operation<'a> {
     temporal: &'a Expr,
     interval: &'a Interval,
@@ -89,7 +127,11 @@ fn evaluate(expr: &Expr) -> Result<(TypeKind, LiteralValue, SqlDisplay), Failure
         return Ok((cell.kind, cell.value, SqlDisplay::literal(&cell.text)));
     };
     let (kind, value, temporal) = evaluate(temporal)?;
-    let (amount, spelling) = qualifier::parse(interval)?;
+    let (amount, _, mut spelling) = qualifier::parse(interval)?;
+    if !quoted(interval) {
+        spelling.pretty = format!("({})", spelling.pretty);
+        spelling.diagnostic = format!("({})", spelling.diagnostic);
+    }
     let display = if interval_first {
         SqlDisplay::binary(spelling, op, temporal)?
     } else {

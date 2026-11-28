@@ -258,6 +258,22 @@ pub fn lower_program(
                     .as_array_mut()
                     .expect("system diagnostics"),
             );
+            if matches!(statement, Statement::CreateTable { .. }) {
+                let values = program.catalog.schemas[*schema as usize].values;
+                let roots = &program.expressions.value_uses[values as usize].roots;
+                source_table::precision_warnings(
+                    roots
+                        .iter()
+                        .map(|root| program.expressions.expressions[root.0 as usize].ty),
+                    &program.table.type_table,
+                    &source_table::range(0, 0, 0, 0),
+                    &context,
+                    &mut precision_warnings,
+                    checkpoint["diagnostics"]["messages"]
+                        .as_array_mut()
+                        .expect("system diagnostics"),
+                );
+            }
         }
         if let Statement::CreateView {
             source,
@@ -306,24 +322,14 @@ pub fn lower_program(
             return Err(Error("unsupported statement in Rust S2 lowering".into()));
         };
         let schema = &program.catalog.schemas[*schema as usize];
-        if !foreign_keys.is_empty()
-            || schema
-                .columns
-                .iter()
-                .any(|c| c.lateness.is_some() || c.default_value.is_some() || c.unused)
-        {
+        if !foreign_keys.is_empty() || schema.columns.iter().any(|c| c.unused) {
             return Err(Error(format!(
                 "unsupported metadata on table {}",
                 schema.name.name
             )));
         }
-        let (operator, metadata) = source_table::lower(
-            schema,
-            &program.table.type_table,
-            source,
-            name_diagnostic,
-            &mut ids,
-        )?;
+        let (operator, metadata) =
+            source_table::lower(schema, program, source, name_diagnostic, &mut ids)?;
         graph["allOperators"]
             .as_array_mut()
             .expect("system circuit")

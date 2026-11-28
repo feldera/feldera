@@ -7,6 +7,53 @@ use crate::{
     types::{Cardinality, FloatFlavor, IntegerWidth, IntervalUnit, Precision, TimeZone, TypeKind},
 };
 
+impl LiteralValue {
+    /// Whether this scalar fits a column without rounding, truncation or a family conversion.
+    pub fn fits_scalar_column(&self, ty: &crate::types::SqlType) -> bool {
+        match (self, &ty.kind) {
+            (LiteralValue::Null {}, _) => ty.nullable,
+            (LiteralValue::Boolean { .. }, TypeKind::Boolean {}) => true,
+            (LiteralValue::Uuid { .. }, TypeKind::Uuid {}) => true,
+            (LiteralValue::Date { .. }, TypeKind::Date {}) => true,
+            (
+                LiteralValue::Time {
+                    nanoseconds_since_midnight,
+                },
+                TypeKind::Time {
+                    zone: TimeZone::None,
+                    precision,
+                },
+            )
+            | (
+                LiteralValue::Timestamp {
+                    nanoseconds_since_midnight,
+                    ..
+                },
+                TypeKind::Timestamp {
+                    zone: TimeZone::None,
+                    precision,
+                },
+            ) => precision.contains_fraction(*nanoseconds_since_midnight),
+            (
+                LiteralValue::Decimal { value },
+                TypeKind::Decimal {
+                    precision, scale, ..
+                },
+            ) => decimal_fits(value, *precision, *scale),
+            (LiteralValue::Integer { value }, TypeKind::Integer { width, signed }) => {
+                integer_fits(value, *width, *signed)
+            }
+            (LiteralValue::Character { value }, TypeKind::Character { length, .. }) => {
+                length.contains_length(value.encode_utf16().count())
+            }
+            (LiteralValue::Binary { value }, TypeKind::Binary { length, .. }) => {
+                length.contains_length(value.len())
+            }
+            _ => false,
+        }
+    }
+}
+
 fn error(path: &str, message: &'static str) -> ValidationError {
     ValidationError {
         path: path.into(),

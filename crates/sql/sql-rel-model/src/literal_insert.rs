@@ -116,7 +116,7 @@ pub fn validate(
                 continue;
             }
             let value = source_value(program, id, fields[i].ty, projected)?;
-            if !fits_source(value, &types[fields[i].ty.0 as usize]) {
+            if !value.fits_scalar_column(&types[fields[i].ty.0 as usize]) {
                 return Err("literal does not fit the INSERT source row".into());
             }
             // VALUES casts to the destination while compiling its cells. A
@@ -191,8 +191,12 @@ fn validate_array_assignment(
             return Err("expected literal elements in INSERT array".into());
         };
         if child.ty != *source_element
-            || !fits_source(&literal.value, &types[source_element.0 as usize])
-            || !fits_source(&literal.value, &types[target_element.0 as usize])
+            || !literal
+                .value
+                .fits_scalar_column(&types[source_element.0 as usize])
+            || !literal
+                .value
+                .fits_scalar_column(&types[target_element.0 as usize])
         {
             return Err("array element requires an unsupported INSERT cast".into());
         }
@@ -220,50 +224,6 @@ fn source_value(
             .map(|(_, literal)| &literal.value)
             .ok_or_else(|| "unsupported call in constant INSERT projection".into()),
         _ => Err("expected a literal in INSERT VALUES".into()),
-    }
-}
-
-fn fits_source(value: &LiteralValue, ty: &SqlType) -> bool {
-    match (value, &ty.kind) {
-        (LiteralValue::Null {}, _) => ty.nullable,
-        (LiteralValue::Boolean { .. }, TypeKind::Boolean {}) => true,
-        (LiteralValue::Uuid { .. }, TypeKind::Uuid {}) => true,
-        (LiteralValue::Date { .. }, TypeKind::Date {}) => true,
-        (
-            LiteralValue::Time {
-                nanoseconds_since_midnight,
-            },
-            TypeKind::Time {
-                zone: TimeZone::None,
-                precision,
-            },
-        )
-        | (
-            LiteralValue::Timestamp {
-                nanoseconds_since_midnight,
-                ..
-            },
-            TypeKind::Timestamp {
-                zone: TimeZone::None,
-                precision,
-            },
-        ) => precision.contains_fraction(*nanoseconds_since_midnight),
-        (
-            LiteralValue::Decimal { value },
-            TypeKind::Decimal {
-                precision, scale, ..
-            },
-        ) => decimal_fits(value, *precision, *scale),
-        (LiteralValue::Integer { value }, TypeKind::Integer { width, signed }) => {
-            integer_fits(value, *width, *signed)
-        }
-        (LiteralValue::Character { value }, TypeKind::Character { length, .. }) => {
-            length.contains_length(value.encode_utf16().count())
-        }
-        (LiteralValue::Binary { value }, TypeKind::Binary { length, .. }) => {
-            length.contains_length(value.len())
-        }
-        _ => false,
     }
 }
 
@@ -375,7 +335,7 @@ fn assignment(
                 })
             }
         }
-        _ if fits_source(value, target) => None,
+        _ if value.fits_scalar_column(target) => None,
         _ => return Err(format!("unsupported INSERT assignment to {column}")),
     };
     Ok(result)

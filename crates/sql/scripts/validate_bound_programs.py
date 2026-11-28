@@ -55,6 +55,24 @@ TRIGONOMETRIC_CASES = {
                             " COS(CAST(-123 AS DOUBLE)), SIN(CAST(0.0001 AS DOUBLE));",
 }
 
+COLUMN_VALUE_CASES = {
+    "column_defaults": "CREATE TABLE t(id INT NOT NULL DEFAULT 1 PRIMARY KEY, amount SMALLINT DEFAULT -3,"
+                       " active BOOLEAN DEFAULT TRUE, date_added DATE DEFAULT DATE '2000-01-01',"
+                       " note VARCHAR DEFAULT 'can''t', missing INT DEFAULT NULL);"
+                       " CREATE VIEW v AS SELECT * FROM t;",
+    "repeated_defaults": "-- 🦀\nCREATE TABLE t(x INT DEFAULT (+001), y INT DEFAULT 1);"
+                         " CREATE TABLE u(z INT NOT NULL DEFAULT 1); CREATE VIEW v AS SELECT * FROM t;",
+    "numeric_lateness": "CREATE TABLE t(k BIGINT DEFAULT (+1) LATENESS -2, v INT NOT NULL LATENESS 0,"
+                        " amount DECIMAL(7,2) LATENESS 1.25); CREATE VIEW v AS SELECT * FROM t;",
+    "interval_lateness": "CREATE TABLE t(ts TIMESTAMP LATENESS INTERVAL '2 03:04:05.001' DAY TO SECOND,"
+                         " d DATE LATENESS INTERVAL '2-3' YEAR TO MONTH); CREATE VIEW v AS SELECT * FROM t;",
+    "fractional_lateness": "CREATE TABLE t(a TIMESTAMP LATENESS INTERVAL -1.25 SECOND,"
+                           " b TIMESTAMP LATENESS INTERVAL '3.0012' SECOND); CREATE VIEW v AS SELECT * FROM t;",
+    "temporal_defaults": "CREATE TABLE t(a TIME NOT NULL DEFAULT TIME '12:34:00',"
+                         " b TIMESTAMP DEFAULT TIMESTAMP '2017-01-02 00:00:00.333');"
+                         " CREATE VIEW v AS SELECT * FROM t;",
+}
+
 TABLE_PROPERTY_CASES = {
     "table_properties": "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, extra VARCHAR) WITH ("
                         "'materialized' = 'TrUe', 'append_only' = 'true', 'expected_size' = '101',"
@@ -231,6 +249,7 @@ CASES = {
     **TIMESTAMP_DIFF_CASES,
     **INTERVAL_ARITHMETIC_CASES,
     **TABLE_PROPERTY_CASES,
+    **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,
     **INTEGER_COMPARISONS,

@@ -7,6 +7,7 @@ import org.apache.commons.codec.digest.DigestUtils;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.backend.ToJsonOuterVisitor;
 import org.dbsp.sqlCompiler.compiler.backend.CircuitReplay;
 import org.dbsp.sqlCompiler.compiler.backend.CircuitDumps;
@@ -44,6 +45,7 @@ import java.util.zip.GZIPOutputStream;
 public final class CorpusDeterminism {
     private static final boolean VERIFY_IR = Boolean.getBoolean("feldera.determinism.verifyIr");
     private static final boolean SEAM_ARTIFACTS = Boolean.getBoolean("feldera.determinism.seamArtifacts");
+    private static final boolean RECORD_UNIMPLEMENTED = Boolean.getBoolean("feldera.determinism.recordUnimplemented");
     private static final ObjectMapper MAPPER = Utilities.deterministicObjectMapper();
 
     /** Length framing distinguishes ["ab", "c"] from ["a", "bc"]. */
@@ -398,7 +400,25 @@ public final class CorpusDeterminism {
             circuit = compiler.getFinalCircuit(false);
         } else {
             var lowered = S1Program.lower(decoded, (org.dbsp.sqlCompiler.compiler.S1LoweringCompiler) compiler);
-            circuit = lowered == null ? null : compiler.optimizeFromS2(lowered);
+            try {
+                circuit = lowered == null ? null : compiler.optimizeFromS2(lowered);
+            } catch (UnimplementedException error) {
+                // Direct compilation reports this through DBSPCompiler.compileStages.
+                if (!RECORD_UNIMPLEMENTED)
+                    throw error;
+                compiler.messages.reportError(error);
+                circuit = null;
+            }
+        }
+        if (RECORD_UNIMPLEMENTED && compiler.hasErrors() && compiler.messages.messages.stream()
+                .allMatch(message -> message.warning || message.errorType.equals(UnimplementedException.KIND))) {
+            ObjectNode rejection = MAPPER.createObjectNode();
+            rejection.set("id", source.get("id"));
+            rejection.set("input_sha256", source.get("input_sha256"));
+            rejection.set("diagnostics", compiler.messages.toJson(compiler.sources));
+            rejection.set("observations", finishFingerprints(observations.stages));
+            rejection.put("engine_rejected", true);
+            return rejection;
         }
         compiler.throwIfErrorsOccurred();
         if (circuit == null)

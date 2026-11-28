@@ -137,6 +137,11 @@ fn significant_tokens(sql: &str) -> Result<Vec<TokenWithSpan>, Failure> {
         .collect())
 }
 
+pub(super) struct ColumnRanges {
+    pub declaration: Coordinates,
+    pub default: Option<Coordinates>,
+}
+
 pub(super) struct DeclarationTokens<'a> {
     pub(super) sql: &'a str,
     lines: &'a [&'a str],
@@ -470,8 +475,8 @@ impl<'a> DeclarationTokens<'a> {
 
     pub(super) fn column_ranges(
         &self,
-        column_spans: impl IntoIterator<Item = Span>,
-    ) -> Result<Vec<Coordinates>, Failure> {
+        definitions: &[sqlparser_064::ast::ColumnDef],
+    ) -> Result<Vec<ColumnRanges>, Failure> {
         // WITH belongs to the table, outside the column list.
         let end = self.tokens.windows(3).rposition(|w|
             w[0].token == Token::RParen
@@ -484,11 +489,11 @@ impl<'a> DeclarationTokens<'a> {
         if closing.token != Token::RParen {
             return Err(unsupported("unexpected statement boundary in table source"));
         }
-        let column_indices = column_spans
-            .into_iter()
-            .map(|span| {
+        let column_indices = definitions
+            .iter()
+            .map(|definition| {
                 columns
-                    .binary_search_by_key(&span.start, |token| token.span.start)
+                    .binary_search_by_key(&definition.name.span.start, |token| token.span.start)
                     .map_err(|_| unsupported("missing position of the declared column"))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -500,17 +505,56 @@ impl<'a> DeclarationTokens<'a> {
                 Some(_) => return Err(unsupported("missing column separator")),
                 None => columns.len(),
             };
+            let definition = &definitions[ranges.len()];
             // The diagnostic origin covers the column name, type and
             // nullability. PRIMARY KEY contributes to the printed text only.
             let column = &columns[start..end];
-            let key = column
-                .iter()
-                .position(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::PRIMARY));
-            let mut end = key.unwrap_or(column.len());
-            if end > 0 && column[end - 1].token == Token::Comma {
-                end -= 1;
+            use sqlparser_064::ast::{ColumnOption, Spanned};
+            let mut attributes = Vec::new();
+            // AST expression spans can omit a unary sign or type prefix. Locate the
+            // DEFAULT keyword itself, then include every token up to the next clause.
+            for opt in &definition.options {
+                let (start, is_default) = match &opt.option {
+                    ColumnOption::Lateness { span, .. } => (span.start, false),
+                    ColumnOption::Default(expr) => {
+                        let last = column.partition_point(|t| t.span.start < expr.span().start);
+                        let keyword = column[..last].iter().rfind(|t| {
+                            matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::DEFAULT)
+                        }).ok_or_else(|| unsupported("missing DEFAULT keyword"))?;
+                        (keyword.span.start, true)
+                    }
+                    _ => continue,
+                };
+                attributes.push((column.partition_point(|t| t.span.start < start), is_default));
             }
-            ranges.push(self.token_range(&column[..end])?);
+            if let Some(key) = column.windows(2).position(|w| {
+                matches!(&w[0].token, Token::Word(t) if t.keyword == Keyword::PRIMARY && t.quote_style.is_none())
+                    && matches!(&w[1].token, Token::Word(t) if t.keyword == Keyword::KEY)
+            }) {
+                attributes.push((key, false));
+            }
+            attributes.sort_unstable();
+            attributes.push((column.len(), false));
+            // A table-level PRIMARY KEY follows a comma inside this slice.
+            let trim_separator =
+                |end: usize| end - usize::from(end > 0 && column[end - 1].token == Token::Comma);
+            let declaration = self.token_range(&column[..trim_separator(attributes[0].0)])?;
+            let default = attributes
+                .windows(2)
+                .find(|pair| pair[0].1)
+                .map(|pair| {
+                    let mut first = pair[0].0 + 1;
+                    // Calcite drops an unparenthesized unary plus when positioning a literal.
+                    if column[first].token == Token::Plus {
+                        first += 1;
+                    }
+                    self.token_range(&column[first..trim_separator(pair[1].0)])
+                })
+                .transpose()?;
+            ranges.push(ColumnRanges {
+                declaration,
+                default,
+            });
         }
         Ok(ranges)
     }

@@ -271,6 +271,12 @@ impl ColumnLayout {
         }
     }
 
+    pub(super) fn same_scalar_type(&self, other: &Self) -> bool {
+        self.class == other.class
+            && self.nullable == other.nullable
+            && self.properties == other.properties
+    }
+
     pub(crate) fn node(&self, ids: &mut Ids) -> Value {
         self.emit(ids, Repr::Tuple)
     }

@@ -1098,10 +1098,10 @@ fn bind_table_columns(
         || table.columns.iter().any(|col| {
             col.options
                 .iter()
-                .any(|opt| matches!(opt.option, ColumnOption::PrimaryKey(_)))
+                .any(|opt| !matches!(opt.option, ColumnOption::NotNull | ColumnOption::Null))
         })
     {
-        return Err(unsupported("key constraints require catalog binding"));
+        return Err(unsupported("column attributes require catalog binding"));
     }
     map_table_columns(table, generated, |column, nullable| {
         Ok(Column {
@@ -1139,23 +1139,22 @@ fn map_table_columns<T>(
         .columns
         .iter()
         .map(|column| {
-            let nullable = match column.options.as_slice() {
-                [] => true,
-                [option] if matches!(option.option, ColumnOption::NotNull) => false,
-                [option] if !generated && matches!(option.option, ColumnOption::Null) => true,
-                [nullability, key]
-                    if !generated
-                        && matches!(nullability.option, ColumnOption::NotNull)
-                        && matches!(key.option, ColumnOption::PrimaryKey(_)) =>
-                {
-                    false
+            let mut nullable = true;
+            for option in &column.options {
+                match &option.option {
+                    ColumnOption::NotNull => nullable = false,
+                    ColumnOption::Null if !generated => nullable = true,
+                    ColumnOption::PrimaryKey(_)
+                    | ColumnOption::Default(_)
+                    | ColumnOption::Lateness { .. }
+                        if !generated => {}
+                    _ => {
+                        return Err(unsupported(
+                            "column option outside the scalar table declaration",
+                        ));
+                    }
                 }
-                _ => {
-                    return Err(unsupported(
-                        "column option outside the scalar table declaration",
-                    ));
-                }
-            };
+            }
             let quoted = column.name.quote_style.is_some();
             if !generated && (quoted || !identifiers.insert(column.name.value.to_lowercase())) {
                 return Err(unsupported("expected unique unquoted scalar column names"));

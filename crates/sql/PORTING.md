@@ -449,6 +449,13 @@ Gen-2 emission and independent S2 lowering. This brings default Gen-2
 coverage to 1,769 of 8,571. Nonempty connector configurations still require
 validation before binding.
 
+Literal column defaults and numeric and interval lateness bring Rust binding
+and lowering to 1,784 of 8,571 frozen submissions. All 15 additions matched
+Java binding and S2 lowering. Eight continued through Gen-2 emission. Seven
+produced the same Gen-2 diagnostic for LATENESS on primary-key tables.
+Six directed programs also matched through emission, including fractional
+intervals, repeated defaults, and TIME and TIMESTAMP defaults.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

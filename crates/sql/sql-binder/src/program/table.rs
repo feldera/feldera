@@ -1,6 +1,7 @@
 //! Bind projections over one plain user table.
 
 mod aggregate;
+mod attributes;
 mod compute;
 mod constants;
 mod declarations;
@@ -49,6 +50,7 @@ struct DeclaredColumn {
     ty: TypeId,
     declaration: TypeSpelling,
     primary_key: bool,
+    attributes: attributes::ColumnValues,
 }
 
 #[derive(Clone)]
@@ -90,6 +92,7 @@ pub(super) fn bind_parsed_table(
     }
     set_source(&mut program, id, sql, many);
     let aliases = declarations::register(&mut program, parsed, &declarations)?;
+    let mut defaults = attributes::DefaultLiterals::new();
     for (parsed_statement, tokens) in parsed.iter().zip(&declarations) {
         if let ParsedStatement::CreateType(declaration) = parsed_statement {
             match &declaration.definition {
@@ -117,7 +120,7 @@ pub(super) fn bind_parsed_table(
         };
         match statement.as_ref() {
             Upstream::CreateTable(table) => {
-                declare_table(&mut program, table, tokens, &aliases)?;
+                declare_table(&mut program, table, tokens, &aliases, &mut defaults)?;
             }
             Upstream::CreateView(view)
                 if view
@@ -155,6 +158,7 @@ fn declare_table(
     table: &sqlparser_064::ast::CreateTable,
     tokens: &DeclarationTokens,
     aliases: &declarations::Aliases,
+    defaults: &mut attributes::DefaultLiterals,
 ) -> Result<(), Failure> {
     let table_ident = local_name(&table.name)?;
     let table_name = name(&table_ident.value);
@@ -192,6 +196,7 @@ fn declare_table(
     }
     let key = table_key(table)?;
     let mut unbound_key: HashSet<_> = key.iter().map(String::as_str).collect();
+    let mut roots = Vec::new();
     let columns = map_table_columns(table, false, |column, nullable| {
         if column.options.iter().any(|option| option.name.is_some()) {
             return Err(unsupported(
@@ -237,19 +242,30 @@ fn declare_table(
         }
         let nullability = if nullable { "" } else { " NOT NULL" };
         let constraint = if inline_key { " PRIMARY KEY" } else { "" };
+        let mut declaration = TypeSpelling::render(|quoted| {
+            format!("{}{nullability}{constraint}", spelling.spelling(quoted))
+        });
+        let attributes = attributes::bind(
+            program,
+            column,
+            ty,
+            tokens,
+            defaults,
+            &mut roots,
+            &mut declaration,
+        )?;
         Ok(DeclaredColumn {
             name: column_name,
             ty,
-            declaration: TypeSpelling::render(|quoted| {
-                format!("{}{nullability}{constraint}", spelling.spelling(quoted))
-            }),
+            declaration,
+            attributes,
             primary_key,
         })
     })?;
     if !unbound_key.is_empty() {
         return Err(unsupported("primary key references an undeclared column"));
     }
-    let positions = tokens.column_ranges(table.columns.iter().map(|col| col.name.span))?;
+    let positions = tokens.column_ranges(&table.columns)?;
     let key_index = tokens.primary_key_position().map(|pos| {
         table
             .columns
@@ -267,9 +283,12 @@ fn declare_table(
                 field.name.clone(),
                 index,
                 field.ty,
-                diagnostic_source(position, &text),
+                diagnostic_source(&position.declaration, &text),
             );
             col.primary_key = field.primary_key;
+            col.default_value = field.attributes.default;
+            col.lateness = field.attributes.lateness;
+            col.default_position = position.default.as_ref().map(super::source_origin);
             col
         })
         .collect();
@@ -280,6 +299,8 @@ fn declare_table(
         table_columns,
         properties,
     )?;
+    let values = program.catalog.schemas[schema as usize].values;
+    program.expressions.value_uses[values as usize].roots = roots;
     append_boundary(program, &table_source);
     program.statements.push(Statement::CreateTable {
         source: table_source.source("CREATE_TABLE"),

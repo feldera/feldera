@@ -1,5 +1,6 @@
 //! Lower empty and single-row VALUES relations to weighted collections.
 
+pub(super) mod interval;
 mod null;
 pub(super) mod scalar;
 pub(super) mod temporal;

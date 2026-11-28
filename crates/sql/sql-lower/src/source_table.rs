@@ -2,6 +2,7 @@
 //! The compiler keeps separate type objects for declarations, streams and
 //! column metadata. Those identities remain distinct at the replay boundary.
 
+mod attributes;
 mod column_layout;
 mod type_declaration;
 
@@ -364,14 +365,14 @@ pub(super) fn precision_warnings(
 
 pub(super) fn lower(
     schema: &CatalogSchema,
-    types: &TypeTable,
+    program: &feldera_sql_rel_model::program::Program,
     source: &StatementSource,
     identifier: &DiagnosticSource,
     ids: &mut Ids,
 ) -> Result<(Value, Value), Error> {
     let position = statement_position(source);
     let table_name = name(&schema.name);
-    let layout = RowLayout::new(schema, types)?;
+    let layout = RowLayout::new(schema, &program.table.type_table)?;
     let original = layout.structure(ids, &position);
     let tuple = layout.tuple(ids, &position, false);
     let output = stream_type(ids, tuple, &position)?;
@@ -381,12 +382,12 @@ pub(super) fn lower(
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     for (col, (ty, descriptor)) in schema.columns.iter().zip(&layout.columns) {
-        fields.push(json!({
+        let mut field = json!({
             "name": col.name.name,
             "case_sensitive": col.name.quoted,
             "columntype": descriptor,
             "unused": false,
-        }));
+        });
         let mut column = json!({
             "name": name(&col.name),
             "position": location(&col.diagnostic.origin),
@@ -397,6 +398,8 @@ pub(super) fn lower(
         if settings.skip_unused_columns.is_some() {
             column["unused"] = col.unused.into();
         }
+        attributes::lower(program, ids, schema, col, &mut field, &mut column)?;
+        fields.push(field);
         columns.push(column);
     }
     let mut metadata = json!({

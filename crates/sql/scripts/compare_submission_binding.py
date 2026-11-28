@@ -19,12 +19,14 @@ def compare(audit, output, comparator, classpath):
             target.write(json.dumps(case) + "\n")
     for side, flags in (("direct", ["capture"]), ("bound", ["replay-s1", bound])):
         subprocess.run(["java", "-ea", "-Xmx1g", "-Dfeldera.determinism.seamArtifacts=true",
+                        "-Dfeldera.determinism.recordUnimplemented=true",
                         "-Dfeldera.determinism.producer=submission-audit",
                         "-Dfeldera.determinism.runtime=submission-audit",
                         "-cp", classpath, "org.dbsp.sqlCompiler.compiler.sql.tools.CorpusDeterminism",
                         inputs, output / side, comparator, output / (side + "-artifacts"), *flags], check=True)
     count = 0
     mismatches = []
+    rejections = {}
     with ((output / "direct/cases.jsonl").open() as left, (output / "bound/cases.jsonl").open() as right,
           inputs.open() as original):
         for direct, replay, source in zip(left, right, original, strict=True):
@@ -33,12 +35,15 @@ def compare(audit, output, comparator, classpath):
                 raise ValueError("Case identities differ")
             count += 1
             fields = [k for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)]
+            if not fields and a.get("engine_rejected"):
+                rejections[a["id"]] = [d["message"] for d in a["diagnostics"] if not d["warning"]]
             if fields:
                 mismatches.append({"id": a["id"], "different": fields})
     if not count or count != json.loads((audit / "complete.json").read_bytes())["bound"]:
         raise ValueError("Incomplete subset comparison")
     report = {"scope": "Original submission boundaries, default Gen-2 profile; all captured downstream observations",
-              "cases": count, "matched": count-len(mismatches), "mismatches": mismatches}
+              "cases": count, "matched": count-len(mismatches), "mismatches": mismatches,
+              "matched_engine_rejections": rejections}
     (output / "complete.json").write_text(json.dumps(report, indent=2) + "\n")
     return not mismatches
 

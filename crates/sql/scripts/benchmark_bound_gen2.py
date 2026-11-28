@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import platform
+import re
 import subprocess
 import time
 
@@ -25,6 +26,19 @@ def direct(source, output, classpath):
     return time.perf_counter_ns() - start
 
 
+def replay_diagnostic(diagnostic):
+    """FindUnboundedState omits JVM-local operator IDs on circuit replay."""
+    if (diagnostic.get("error_type") != "Unbounded state" or not diagnostic.get("warning")
+            or diagnostic.get("start_line_number") != 0):
+        return diagnostic
+    prefix, separator, description = diagnostic["message"].rpartition(" may grow without bound; ")
+    if separator and re.fullmatch(r"\w+ [0-9]+(?:, unbounded input [0-9]+ produced by \w+ [0-9]+)*",
+                                  description):
+        description = re.sub(r" [0-9]+(?=,|$)", "", description)
+        return {**diagnostic, "message": prefix + separator + description}
+    return diagnostic
+
+
 def compare(reference, candidate, comparator):
     subprocess.run([comparator, reference / "circuit.json", candidate / "circuit.json"], check=True)
     for name in ("schema.json", "dataflow.json"):
@@ -34,7 +48,8 @@ def compare(reference, candidate, comparator):
             raise ValueError(f"{candidate}: {name} differs from direct Java compilation")
     messages = (reference / "diagnostics.json").read_bytes().strip()
     expected = json.loads(messages) if messages else []
-    if expected != json.loads((candidate / "lowered" / "diagnostics.json").read_bytes()):
+    actual = json.loads((candidate / "lowered" / "diagnostics.json").read_bytes())
+    if expected != actual and [replay_diagnostic(d) for d in expected] != actual:
         raise ValueError(f"{candidate}: diagnostics differ from direct Java compilation")
 
 

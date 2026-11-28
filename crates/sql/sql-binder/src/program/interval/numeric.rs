@@ -62,7 +62,7 @@ pub(super) fn parse(
         .and_then(|n| n.checked_mul(i128::from(storage)))
         .and_then(|n| i64::try_from(n).ok())
         .ok_or_else(|| unsupported("numeric interval exceeds storage range"))?;
-    let spell = |operand| format!("(INTERVAL {operand} {qualifier})");
+    let spell = |operand| format!("INTERVAL {operand} {qualifier}");
     let display = if unary_minus {
         let mut display = SqlDisplay::atom(spell(format!("- {sql}")));
         display.diagnostic = spell(format!("(- {sql})"));
