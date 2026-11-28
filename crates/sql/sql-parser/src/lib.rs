@@ -45,6 +45,7 @@ mod type_policy;
 mod unicode;
 mod values;
 
+pub use settings::SettingScope;
 pub use statements::{
     ExplainDepth, ExplainDetail, ExplainFormat, ExplainPlan, Statement, ViewColumn,
 };

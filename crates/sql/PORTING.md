@@ -259,6 +259,12 @@ parser locates the token that introduced the incomplete name. This brought
 structured diagnostic parity to 1,019 of 1,061 shared rejections. All 8,571
 frozen programs retained their Java AST after Rust formatting.
 
+SET and RESET accept compound option names and preserve ALTER SESSION and
+ALTER SYSTEM scopes. On 161 nonempty directed inputs, Rust matched the raw
+Java parser on all 42 acceptances and all 119 rejection ranges. The full
+rejection suite reached 1,020 of 1,061 matching diagnostics, and all 8,571
+frozen programs retained their Java AST after formatting.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

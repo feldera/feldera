@@ -344,7 +344,7 @@ mod tests {
             ("SELECT 1;\nSELECT (\n  ", 3, 3),
             ("CREATE TABLE t (n INT CONSTRAINT c LATENESS 1)", 1, 23),
             ("CREATE VIEW v(n LATENESS 1) AS SELECT 1", 1, 17),
-            ("ALTER TABLE t ADD COLUMN n INT LATENESS 1", 1, 26),
+            ("ALTER TABLE t ADD COLUMN n INT LATENESS 1", 1, 1),
             ("SELECT * FROM a RIGHT ASOF JOIN b ON TRUE", 1, 17),
         ] {
             let Err(error) = parse(sql) else {

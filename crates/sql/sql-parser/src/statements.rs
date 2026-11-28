@@ -20,6 +20,10 @@ pub use explain::{ExplainDepth, ExplainDetail, ExplainFormat, ExplainPlan};
 #[derive(Debug)]
 pub enum Statement {
     Upstream(Box<UpstreamStatement>),
+    ScopedSetting {
+        scope: crate::SettingScope,
+        statement: Box<UpstreamStatement>,
+    },
     CreateType(Box<crate::CreateType>),
     ExplainPlan(ExplainPlan),
     DescribeTable {
@@ -116,6 +120,9 @@ fn parse_statement(
     unicode_names: &[Location],
 ) -> Result<Statement, ParserError> {
     let start = parser.peek_token().span.start;
+    if parser.parse_keyword(Keyword::ALTER) {
+        return super::settings::after_alter(parser);
+    }
     if parser.peek_keyword(Keyword::EXPLAIN) {
         let keyword = parser.next_token();
         if !parser.parse_keyword(Keyword::PLAN) {
@@ -267,7 +274,10 @@ impl Statement {
     ) -> ControlFlow<ParserError> {
         let mut identifiers = super::reserved::ReservedIdentifiers::default();
         let node = match self {
-            Self::Upstream(node) => node.as_mut(),
+            Self::Upstream(node)
+            | Self::ScopedSetting {
+                statement: node, ..
+            } => node.as_mut(),
             Self::ExplainPlan(plan) => plan.statement.as_mut(),
             Self::CreateType(ty) => {
                 ty.visit_fields(checks)?;
@@ -286,7 +296,7 @@ impl Statement {
             }
             // DESCRIBE names are checked as they are parsed.
             Self::DescribeSchema(_) | Self::DescribeTable { .. } => {
-                return ControlFlow::Continue(())
+                return ControlFlow::Continue(());
             }
         };
         VisitMut::visit(node, hints)?;
@@ -301,6 +311,7 @@ impl Statement {
 impl fmt::Display for Statement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ScopedSetting { scope, statement } => write!(f, "ALTER {scope} {statement}"),
             Self::Upstream(statement) => match statement.as_ref() {
                 UpstreamStatement::CreateTable(table) => super::ddl::table::display(table, f),
                 other => other.fmt(f),
