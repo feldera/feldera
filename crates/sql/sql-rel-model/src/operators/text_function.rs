@@ -58,6 +58,8 @@ enum Operation {
     Parse(TemporalKind),
     Format(TemporalKind),
     SplitPart,
+    RegexpReplace,
+    Rlike,
 }
 
 /// One SQL signature and its matching identity in the S1 operator registry.
@@ -71,6 +73,12 @@ use Operation::{Format, Parse};
 use TemporalKind::{Date, Time, Timestamp};
 
 const FUNCTIONS: &[TextFunction] = &[
+    TextFunction::new(
+        "REGEXP_REPLACE",
+        "RegexpReplaceFunction#regexp_replace",
+        Operation::RegexpReplace,
+    ),
+    TextFunction::new("RLIKE", "RlikeFunction#rlike", Operation::Rlike),
     TextFunction::new(
         "SPLIT_PART",
         "SplitPartFunction#split_part",
@@ -144,7 +152,7 @@ impl TextFunction {
                 "TIME(9)",
             ),
             Format(Timestamp) => (Timestamp.result(), "TIMESTAMP(6)"),
-            Parse(_) | Operation::SplitPart => return None,
+            _ => return None,
         })
     }
 
@@ -154,6 +162,14 @@ impl TextFunction {
 
     pub fn is_split_part(&self) -> bool {
         matches!(self.operation, Operation::SplitPart)
+    }
+
+    pub fn uses_regex(&self) -> bool {
+        matches!(self.operation, Operation::RegexpReplace | Operation::Rlike)
+    }
+
+    pub fn is_regexp_replace(&self) -> bool {
+        matches!(self.operation, Operation::RegexpReplace)
     }
 
     /// Infer the Rex result from the operands after SQL validation and coercion.
@@ -174,6 +190,12 @@ impl TextFunction {
                         || matches!(value.kind, TypeKind::Null {})) =>
             {
                 (varchar(), pattern.nullable || value.nullable)
+            }
+            (Operation::RegexpReplace, [_, _] | [_, _, _]) if args.iter().all(|arg| text(arg)) => {
+                (varchar(), args.iter().any(|arg| arg.nullable))
+            }
+            (Operation::Rlike, [input, pattern]) if text(input) && text(pattern) => {
+                (TypeKind::Boolean {}, input.nullable || pattern.nullable)
             }
             (Operation::SplitPart, [input, delimiter, index])
                 if text(input)

@@ -7,6 +7,7 @@ mod date_diff;
 mod field;
 mod interval_count;
 mod literal;
+mod regex;
 mod rounding;
 mod text_function;
 mod trigonometric;
@@ -80,7 +81,7 @@ pub(super) fn expression_warnings(
                 }
             }
             Visit::LeaveCall => {
-                text_function::check_format(program, expr, context, messages);
+                text_function::check_arguments(program, expr, context, messages);
                 rounding::warn_null_scale(program, expr, context, messages)?;
             }
             Visit::Enter => {}

@@ -2,9 +2,9 @@
 
 use super::literal::ProjectedLiteral;
 use crate::{
-    source_table::{expression_range, ColumnLayout, Ids},
-    values::scalar::ScalarLiteral,
     Error,
+    source_table::{ColumnLayout, Ids, expression_range},
+    values::scalar::ScalarLiteral,
 };
 use feldera_sql_ir::TypeKind as CircuitType;
 use feldera_sql_rel_model::{
@@ -83,19 +83,25 @@ impl TextCall {
         expression: &super::computed::Computed,
     ) -> Result<Value, Error> {
         let parse = self.function.parses_text();
-        // ExpressionCompiler casts untyped NULL to VARCHAR before testing if
-        // any argument of a strict PARSE function is a null literal.
-        if parse
-            && self
-                .arguments
-                .iter()
-                .any(|arg| arg.ty.nullable && !matches!(arg.ty.kind, TypeKind::Null {}))
+        let regex = self.function.uses_regex();
+
+        // A typed null folds a strict call. Java wraps the regex pattern in
+        // make_regex and untyped nulls in casts before this fold.
+        if (parse || self.function.is_regexp_replace())
+            && self.arguments.iter().enumerate().any(|(index, arg)| {
+                (!regex || index != 1)
+                    && arg.ty.nullable
+                    && !matches!(arg.ty.kind, TypeKind::Null {})
+            })
         {
             let literal = ScalarLiteral::resolve(&self.result, &LiteralValue::Null {})?;
             let mut ty = ColumnLayout::scalar(&self.result)?.node(ids);
             return literal.expression(ids, &self.result, &mut ty, None);
         }
         let mut name = self.function.sql_name.to_ascii_lowercase();
+        if self.function.is_regexp_replace() {
+            name.push_str(&self.arguments.len().to_string());
+        }
         let mut args = Vec::with_capacity(self.arguments.len());
         for (index, literal) in self.arguments.iter().enumerate() {
             name.push(if literal.ty.nullable { 'N' } else { '_' });
@@ -103,7 +109,7 @@ impl TextCall {
             if matches!(literal.ty.kind, TypeKind::Null {}) {
                 if self.function.is_split_part() && index == 2 {
                     value = expression.cast_null_index(ids, value);
-                } else if parse || self.function.is_split_part() {
+                } else if parse || regex || self.function.is_split_part() {
                     let mut cast = ids.generated("DBSPCastExpression");
                     cast["source"] = value;
                     cast["type"] = ids.singleton(CircuitType::String, "STRING", true);
@@ -113,11 +119,32 @@ impl TextCall {
             }
             args.push(value);
         }
+        if regex {
+            let nullable = self.arguments[1].ty.nullable;
+            let mut ty = ids.generated("DBSPTypeUser");
+            ty["name"] = "ParsedRegex".into();
+            ty["code"] = "USER".into();
+            ty["mayBeNull"] = nullable.into();
+            ty["typeArgs"] = serde_json::json!([]);
+            let path = super::computed::function_path(
+                ids,
+                if nullable {
+                    "make_regexN"
+                } else {
+                    "make_regex_"
+                },
+            );
+            let mut parsed = ids.generated("DBSPApplyExpression");
+            parsed["type"] = ty;
+            parsed["function"] = path;
+            parsed["arguments"] = vec![args[1].take()].into();
+            args[1] = parsed;
+        }
         Ok(expression.apply(ids, &name, args))
     }
 }
 
-pub(super) fn check_format(
+pub(super) fn check_arguments(
     program: &Program,
     call: &feldera_sql_rel_model::expression_objects::ExpressionObject,
     context: &Value,
@@ -141,10 +168,19 @@ pub(super) fn check_format(
     else {
         return;
     };
-    if registry != "feldera-s1-builtins"
-        || registry_version != "1"
-        || TextFunction::from_key(key).is_none()
-    {
+    if registry != "feldera-s1-builtins" || registry_version != "1" {
+        return;
+    }
+    let Some(function) = TextFunction::from_key(key) else {
+        return;
+    };
+    if function.uses_regex() {
+        if let Some(id) = arguments.get(1) {
+            super::regex::check_pattern(program, *id, &call.position, context, messages);
+        }
+        return;
+    }
+    if !(function.parses_text() || function.format_input().is_some()) {
         return;
     }
     let &[pattern, value] = arguments.as_slice() else {

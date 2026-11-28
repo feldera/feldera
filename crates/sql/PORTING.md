@@ -552,6 +552,14 @@ and simplifies duplicate elimination and empty differences. Nine directed
 programs cover shared inputs, three-way INTERSECT ALL and the order of TIME
 precision warnings across operands.
 
+Literal REGEXP_REPLACE and function-form RLIKE brought default Gen-2 coverage
+to 2,273 of 8,571 frozen programs. Each of the 75 additions matched direct
+Java emission, independent S2 lowering, and checkpoint replay. Five directed
+programs cover captures, two- and three-argument replacement, typed and
+untyped nulls, supplementary characters, and warning positions. Eight more
+programs exercised all 147 accepted and rejected patterns from Java's
+RegexWarningTests through S2 and Gen-2 emission.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

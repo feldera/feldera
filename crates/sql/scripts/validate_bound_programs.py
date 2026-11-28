@@ -254,6 +254,23 @@ DERIVED_VALUES_CASES = {
     "derived_values_wildcard": "CREATE VIEW v AS SELECT ALL x, r.* FROM (VALUES 1, 1, 2) r(x);",
 }
 
+REGEX_CASES = {
+    "regex_replace": r"CREATE VIEW v AS SELECT REGEXP_REPLACE('aab', 'a'),"
+                     r" REGEXP_REPLACE('aab', '(a+)(b)', '$2$1');",
+    "regex_match": "/* 🦀 */ CREATE VIEW v AS SELECT RLIKE('😀ab', '(?:😀|a)+'),"
+                   " ((RLIKE('abc', 'b')));",
+    "regex_null_arguments": "CREATE VIEW v AS SELECT REGEXP_REPLACE(NULL, 'x', 'y'),"
+                            " REGEXP_REPLACE('foo', NULL), REGEXP_REPLACE('foo', 'o', NULL),"
+                            " RLIKE(NULL, NULL);",
+    "regex_typed_null": "CREATE VIEW v AS SELECT REGEXP_REPLACE(CAST(NULL AS VARCHAR), 'x'),"
+                        " REGEXP_REPLACE('a', CAST(NULL AS VARCHAR), 'b'),"
+                        " REGEXP_REPLACE('a', 'a', CAST(NULL AS VARCHAR)),"
+                        " RLIKE('a', CAST(NULL AS VARCHAR)), RLIKE(CAST(NULL AS VARCHAR), 'a');",
+    "regex_warnings": r"CREATE VIEW v AS SELECT RLIKE('a', '(?=a)'),"
+                      r" REGEXP_REPLACE('a', '(a)\1'), RLIKE('x', 'a{3,1}'),"
+                      r" RLIKE('x', '[(]'), RLIKE('x', '(?x) (?=a)'), RLIKE('x', '😀(?=a)');",
+}
+
 VALUES_SET_CASES = {
     "values_set_" + name: f"CREATE VIEW v AS SELECT * FROM (VALUES {left}) t(x)"
                           f" {op} SELECT * FROM (VALUES {right}) r(x);"
@@ -339,6 +356,7 @@ CASES = {
     **VALUES_SET_CASES,
     **STRING_FUNCTION_CASES,
     **PATTERN_CASES,
+    **REGEX_CASES,
     **STRING_SLICE_CASES,
     **ROUNDING_CASES,
     **TEMPORAL_TEXT_CASES,

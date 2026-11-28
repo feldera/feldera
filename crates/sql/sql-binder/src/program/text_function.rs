@@ -96,7 +96,11 @@ pub(super) fn bind(
         format!("{name}({})", operands.join(", "))
     };
     let mut display = SqlDisplay::atom(render(true));
-    display.diagnostic = render(false);
+    display.diagnostic = if function.sql_name == "RLIKE" && !wrapped {
+        format!("({})", render(false))
+    } else {
+        render(false)
+    };
     Ok(ConstantOperand {
         root,
         ty,

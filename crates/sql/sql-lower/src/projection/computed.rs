@@ -735,18 +735,23 @@ impl Computed {
     }
 
     pub(super) fn apply(&self, ids: &mut Ids, identifier: &str, arguments: Vec<Value>) -> Value {
-        let mut segment = ids.generated("DBSPSimplePathSegment");
-        segment["identifier"] = identifier.into();
-        segment["genericArgs"] = json!([]);
-        let mut path = ids.generated("DBSPPath");
-        path["components"] = vec![segment].into();
-        let mut function = ids.generated("DBSPPathExpression");
-        function["path"] = path;
-        function["type"] = ids.singleton(CircuitType::Any, "ANY", false);
+        let function = function_path(ids, identifier);
         let mut expr = ids.node("DBSPApplyExpression", &self.position);
         expr["function"] = function;
         expr["arguments"] = arguments.into();
         expr["type"] = self.result.node(ids);
         expr
     }
+}
+
+pub(super) fn function_path(ids: &mut Ids, identifier: &str) -> Value {
+    let mut segment = ids.generated("DBSPSimplePathSegment");
+    segment["identifier"] = identifier.into();
+    segment["genericArgs"] = json!([]);
+    let mut path = ids.generated("DBSPPath");
+    path["components"] = vec![segment].into();
+    let mut function = ids.generated("DBSPPathExpression");
+    function["path"] = path;
+    function["type"] = ids.singleton(CircuitType::Any, "ANY", false);
+    function
 }
