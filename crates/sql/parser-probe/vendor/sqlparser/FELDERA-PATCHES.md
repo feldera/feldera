@@ -144,3 +144,9 @@ The Feldera dialect parses multiset emptiness and distinctness after IS. The
 AST retains the collection predicate, negation and operator span. The
 parenthesized field grammar preserves explicit aliases on implicit rows and
 limits the parenthesized wildcard to explicit ROW operands.
+
+Feldera stops a SELECT after its supported query clauses. Other dialects can
+continue into SELECT INTO, LATERAL VIEW, CONNECT BY, CLUSTER BY, DISTRIBUTE BY,
+SORT BY, or a WINDOW following QUALIFY. Feldera accepts WITH ORDINALITY on
+UNNEST and leaves SQL Server table hints for the statement parser to reject.
+After FOR SYSTEM_TIME the snapshot parser requires AS OF.

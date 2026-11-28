@@ -503,11 +503,10 @@
              within_group: vec![],
          }))
      }
-@@ -2778,11 +2817,38 @@
-             (start_bound, end_bound)
+@@ -2779,10 +2818,37 @@
          } else {
              (self.parse_window_frame_bound()?, None)
-+        };
+         };
 +        let exclusion = if self.dialect.supports_window_frame_exclusion()
 +            && self.parse_keyword(Keyword::EXCLUDE)
 +        {
@@ -533,7 +532,7 @@
 +            )
 +        } else {
 +            None
-         };
++        };
          Ok(WindowFrame {
              units,
              start_bound,
@@ -1021,13 +1020,12 @@
                  return Ok(Some(LimitClause::OffsetCommaLimit {
                      offset,
                      limit: self.parse_expr()?,
-@@ -15527,25 +15706,40 @@
-             let body = self.parse_query_body(self.dialect.prec_unknown())?;
+@@ -15528,24 +15707,39 @@
  
              let order_by = self.parse_optional_order_by()?;
--
--            let mut limit_clause = self.parse_optional_limit_clause()?;
  
+-            let mut limit_clause = self.parse_optional_limit_clause()?;
+-
 -            let settings = self.parse_settings()?;
 +            let mut query = Query {
 +                with,
@@ -1177,7 +1175,18 @@
              top = Some(self.parse_top()?);
          }
  
-@@ -16221,6 +16415,14 @@
+@@ -16202,7 +16396,9 @@
+             None
+         };
+ 
+-        let into = if self.parse_keyword(Keyword::INTO) {
++        let into = if self.dialect.supports_select_extensions()
++            && self.parse_keyword(Keyword::INTO)
++        {
+             Some(self.parse_select_into()?)
+         } else {
+             None
+@@ -16221,9 +16417,19 @@
              (vec![], false)
          };
  
@@ -1191,8 +1200,63 @@
 +
          let mut lateral_views = vec![];
          loop {
-             if self.parse_keywords(&[Keyword::LATERAL, Keyword::VIEW]) {
-@@ -16398,7 +16600,7 @@
+-            if self.parse_keywords(&[Keyword::LATERAL, Keyword::VIEW]) {
++            if self.dialect.supports_select_extensions()
++                && self.parse_keywords(&[Keyword::LATERAL, Keyword::VIEW])
++            {
+                 let outer = self.parse_keyword(Keyword::OUTER);
+                 let lateral_view = self.parse_expr()?;
+                 let lateral_view_name = self.parse_object_name(false)?;
+@@ -16265,25 +16471,35 @@
+             None
+         };
+ 
+-        let connect_by = self.maybe_parse_connect_by()?;
++        let connect_by = if self.dialect.supports_select_extensions() {
++            self.maybe_parse_connect_by()?
++        } else {
++            vec![]
++        };
+ 
+         let group_by = self
+             .parse_optional_group_by()?
+             .unwrap_or_else(|| GroupByExpr::Expressions(vec![], vec![]));
+ 
+-        let cluster_by = if self.parse_keywords(&[Keyword::CLUSTER, Keyword::BY]) {
++        let cluster_by = if self.dialect.supports_select_extensions()
++            && self.parse_keywords(&[Keyword::CLUSTER, Keyword::BY])
++        {
+             self.parse_comma_separated(Parser::parse_expr)?
+         } else {
+             vec![]
+         };
+ 
+-        let distribute_by = if self.parse_keywords(&[Keyword::DISTRIBUTE, Keyword::BY]) {
++        let distribute_by = if self.dialect.supports_select_extensions()
++            && self.parse_keywords(&[Keyword::DISTRIBUTE, Keyword::BY])
++        {
+             self.parse_comma_separated(Parser::parse_expr)?
+         } else {
+             vec![]
+         };
+ 
+-        let sort_by = if self.parse_keywords(&[Keyword::SORT, Keyword::BY]) {
++        let sort_by = if self.dialect.supports_select_extensions()
++            && self.parse_keywords(&[Keyword::SORT, Keyword::BY])
++        {
+             self.parse_comma_separated(Parser::parse_order_by_expr)?
+         } else {
+             vec![]
+@@ -16306,7 +16522,7 @@
+             }
+         } else if self.parse_keyword(Keyword::QUALIFY) {
+             let qualify = Some(self.parse_expr()?);
+-            if self.parse_keyword(Keyword::WINDOW) {
++            if self.dialect.supports_window_after_qualify() && self.parse_keyword(Keyword::WINDOW) {
+                 (
+                     self.parse_comma_separated(Parser::parse_named_window)?,
+                     qualify,
+@@ -16398,7 +16614,7 @@
              match ws {
                  Whitespace::SingleLineComment { comment, prefix } => {
                      if let Some((hint_prefix, text)) = Self::extract_hint_prefix_and_text(comment) {
@@ -1201,7 +1265,7 @@
                              prefix: hint_prefix,
                              text,
                              style: OptimizerHintStyle::SingleLine {
-@@ -16410,7 +16612,7 @@
+@@ -16410,7 +16626,7 @@
                  }
                  Whitespace::MultiLineComment(comment) => {
                      if let Some((hint_prefix, text)) = Self::extract_hint_prefix_and_text(comment) {
@@ -1210,7 +1274,7 @@
                              prefix: hint_prefix,
                              text,
                              style: OptimizerHintStyle::MultiLine,
-@@ -16566,19 +16768,14 @@
+@@ -16566,19 +16782,14 @@
  
      /// Parse `CREATE TABLE x AS TABLE y`
      pub fn parse_as_table(&mut self) -> Result<Table, ParserError> {
@@ -1236,7 +1300,7 @@
      }
  
      /// Parse a `SET ROLE` statement. Expects SET to be consumed already.
-@@ -17181,6 +17378,10 @@
+@@ -17181,6 +17392,10 @@
      fn parse_joins(&mut self) -> Result<Vec<Join>, ParserError> {
          let mut joins = vec![];
          loop {
@@ -1247,7 +1311,7 @@
              let global = self.parse_keyword(Keyword::GLOBAL);
              let join = if self.parse_keyword(Keyword::CROSS) {
                  let join_operator = if self.parse_keyword(Keyword::JOIN) {
-@@ -17314,7 +17515,8 @@
+@@ -17314,7 +17529,8 @@
                              }
                              _ => {
                                  return Err(ParserError::ParserError(format!(
@@ -1257,7 +1321,7 @@
                                  )))
                              }
                          }
-@@ -17445,7 +17647,11 @@
+@@ -17445,7 +17661,11 @@
              // `FROM ((((...`, where the nested-join fallback recurses back into
              // `parse_table_factor` and re-attempts the same speculative parse.
              let derived_pos = self.index;
@@ -1270,7 +1334,7 @@
                  .failed_derived_table_factor_positions
                  .contains(&derived_pos)
              {
-@@ -17524,6 +17730,7 @@
+@@ -17524,6 +17744,7 @@
                          | TableFactor::OpenJsonTable { alias, .. }
                          | TableFactor::TableFunction { alias, .. }
                          | TableFactor::Pivot { alias, .. }
@@ -1278,7 +1342,26 @@
                          | TableFactor::Unpivot { alias, .. }
                          | TableFactor::MatchRecognize { alias, .. }
                          | TableFactor::SemanticView { alias, .. }
-@@ -17758,6 +17965,7 @@
+@@ -17714,7 +17935,8 @@
+                 None
+             };
+ 
+-            let with_ordinality = self.parse_keywords(&[Keyword::WITH, Keyword::ORDINALITY]);
++            let with_ordinality = self.dialect.supports_named_table_ordinality(&name)
++                && self.parse_keywords(&[Keyword::WITH, Keyword::ORDINALITY]);
+ 
+             let mut sample = None;
+             if self.dialect.supports_table_sample_before_alias() {
+@@ -17741,7 +17963,7 @@
+ 
+             // MSSQL-specific table hints:
+             let mut with_hints = vec![];
+-            if self.parse_keyword(Keyword::WITH) {
++            if self.dialect.supports_mssql_table_hints() && self.parse_keyword(Keyword::WITH) {
+                 if self.consume_token(&Token::LParen) {
+                     with_hints = self.parse_comma_separated(Parser::parse_expr)?;
+                     self.expect_token(&Token::RParen)?;
+@@ -17758,6 +17980,7 @@
              }
  
              let mut table = TableFactor::Table {
@@ -1286,7 +1369,7 @@
                  name,
                  alias,
                  args,
-@@ -17809,6 +18017,7 @@
+@@ -17809,6 +18032,7 @@
          let alias = self.maybe_parse_table_alias()?;
  
          Ok(TableFactor::Table {
@@ -1294,13 +1377,15 @@
              name,
              alias,
              args,
-@@ -18359,12 +18568,16 @@
+@@ -18359,12 +18583,18 @@
  
      /// Parses a the timestamp version specifier (i.e. query historical data)
      pub fn maybe_parse_table_version(&mut self) -> Result<Option<TableVersion>, ParserError> {
 +        if self.dialect.supports_system_time_as_of()
-+            && self.parse_keywords(&[Keyword::FOR, Keyword::SYSTEM_TIME, Keyword::AS, Keyword::OF])
++            && self.parse_keywords(&[Keyword::FOR, Keyword::SYSTEM_TIME])
 +        {
++            self.expect_keyword(Keyword::AS)?;
++            self.expect_keyword(Keyword::OF)?;
 +            return self
 +                .parse_expr()
 +                .map(TableVersion::ForSystemTimeAsOf)
@@ -1316,7 +1401,7 @@
                  return self.parse_table_version_changes().map(Some);
              } else if self.peek_keyword(Keyword::AT) || self.peek_keyword(Keyword::BEFORE) {
                  let func_name = self.parse_object_name(true)?;
-@@ -18649,6 +18862,34 @@
+@@ -18649,6 +18879,34 @@
              None
          };
          self.expect_token(&Token::LParen)?;
@@ -1351,12 +1436,10 @@
          let value = self.parse_expr()?;
          self.expect_keyword_is(Keyword::FOR)?;
          let name = self.parse_identifier()?;
-@@ -18666,6 +18907,16 @@
-             columns,
-             alias,
+@@ -18668,6 +18926,16 @@
          })
-+    }
-+
+     }
+ 
 +    fn parse_unpivot_identifiers(&mut self) -> Result<Vec<Ident>, ParserError> {
 +        if self.consume_token(&Token::LParen) {
 +            let names = self.parse_comma_separated(Parser::parse_identifier)?;
@@ -1365,10 +1448,12 @@
 +        } else {
 +            Ok(vec![self.parse_identifier()?])
 +        }
-     }
- 
++    }
++
      /// Parse an object UNPIVOT table factor in FROM clause.
-@@ -18692,6 +18943,9 @@
+     ///
+     /// Syntax:
+@@ -18692,6 +18960,9 @@
  
      /// Parse a JOIN constraint (`NATURAL`, `ON <expr>`, `USING (...)`, or no constraint).
      pub fn parse_join_constraint(&mut self, natural: bool) -> Result<JoinConstraint, ParserError> {
@@ -1378,7 +1463,7 @@
          if natural {
              Ok(JoinConstraint::Natural)
          } else if self.parse_keyword(Keyword::ON) {
-@@ -20066,6 +20320,9 @@
+@@ -20066,6 +20337,9 @@
  
      /// Parse a single function argument, handling named and unnamed variants.
      pub fn parse_function_args(&mut self) -> Result<FunctionArg, ParserError> {
@@ -1388,7 +1473,7 @@
          // Parse the argument expression once, then check for a named-arg
          // operator. Parsing it speculatively and re-parsing on the unnamed
          // path is O(2^depth) on nested calls like `CAST(CASE (CAST(CASE (…`.
-@@ -20224,20 +20481,15 @@
+@@ -20224,21 +20498,16 @@
      /// FIRST_VALUE(x ORDER BY 1,2,3);
      /// FIRST_VALUE(x IGNORE NULL);
      /// ```
@@ -1404,17 +1489,18 @@
 -        if let Some(null_clause) = self.parse_json_null_clause() {
 -            clauses.push(FunctionArgumentClause::JsonNullClause(null_clause));
 -        }
--
++        self.parse_generic_json_clauses(&mut clauses)?;
+ 
 -        if let Some(json_returning_clause) = self.maybe_parse_json_returning_clause()? {
 -            clauses.push(FunctionArgumentClause::JsonReturningClause(
 -                json_returning_clause,
 -            ));
 -        }
-+        self.parse_generic_json_clauses(&mut clauses)?;
- 
+-
          if self.consume_token(&Token::RParen) {
              return Ok(FunctionArgumentList {
-@@ -20261,7 +20513,7 @@
+                 duplicate_treatment: None,
+@@ -20261,7 +20530,7 @@
              clauses.push(FunctionArgumentClause::Where(self.parse_expr()?));
          }
  
@@ -1423,7 +1509,7 @@
              if let Some(null_treatment) = self.parse_null_treatment()? {
                  clauses.push(FunctionArgumentClause::IgnoreOrRespectNulls(null_treatment));
              }
-@@ -20293,16 +20545,39 @@
+@@ -20293,16 +20562,39 @@
              )))
          }
  
@@ -1444,9 +1530,9 @@
          if let Some(on_overflow) = self.parse_listagg_on_overflow()? {
              clauses.push(FunctionArgumentClause::OnOverflow(on_overflow));
          }
-+
-+        self.parse_generic_json_clauses(&mut clauses)?;
  
++        self.parse_generic_json_clauses(&mut clauses)?;
++
 +        self.expect_token(&Token::RParen)?;
 +        Ok(FunctionArgumentList {
 +            duplicate_treatment,
@@ -1465,7 +1551,7 @@
          if let Some(null_clause) = self.parse_json_null_clause() {
              clauses.push(FunctionArgumentClause::JsonNullClause(null_clause));
          }
-@@ -20312,16 +20587,11 @@
+@@ -20312,16 +20604,11 @@
                  json_returning_clause,
              ));
          }
@@ -1485,7 +1571,7 @@
          if self.parse_keywords(&[Keyword::ABSENT, Keyword::ON, Keyword::NULL]) {
              Some(JsonNullClause::AbsentOnNull)
          } else if self.parse_keywords(&[Keyword::NULL, Keyword::ON, Keyword::NULL]) {
-@@ -20513,7 +20783,14 @@
+@@ -20513,7 +20800,14 @@
      pub fn parse_optional_select_item_exclude(
          &mut self,
      ) -> Result<Option<ExcludeSelectItem>, ParserError> {
@@ -1501,7 +1587,7 @@
              if self.consume_token(&Token::LParen) {
                  let columns =
                      self.parse_comma_separated(|parser| parser.parse_object_name(false))?;
-@@ -20966,6 +21243,9 @@
+@@ -20966,6 +21260,9 @@
          allow_empty: bool,
          value_keyword: bool,
      ) -> Result<Values, ParserError> {
@@ -3748,9 +3834,9 @@
 +
 +    /// Whether RLIKE accepts an ESCAPE operand.
 +    fn supports_rlike_escape(&self) -> bool {
-+        false
-+    }
-+
+         false
+     }
+ 
 +    /// Whether a bare ESCAPE can be a projection alias before this token.
 +    fn is_bare_escape_alias(&self, _next: &Token) -> bool {
 +        false
@@ -3803,9 +3889,9 @@
 +
 +    /// Whether type-qualified arrays may have further ARRAY suffixes.
 +    fn supports_repeated_array_suffix(&self) -> bool {
-         false
-     }
- 
++        false
++    }
++
 +    /// Whether ARRAY suffixes may include an explicit bracketed cardinality.
 +    fn supports_array_suffix_cardinality(&self) -> bool {
 +        true
@@ -3814,7 +3900,7 @@
      /// Dialect-specific infix parser override
      ///
      /// This method is called to parse the next infix expression.
-@@ -1126,11 +1249,25 @@
+@@ -1126,9 +1249,23 @@
          None
      }
  
@@ -3826,8 +3912,8 @@
      /// Parses a dialect-specific type, leaving the cursor unchanged on `None` to use standard parsing.
      fn parse_data_type(&self, _parser: &mut Parser) -> Option<Result<DataType, ParserError>> {
          None
-     }
- 
++    }
++
 +    /// Validate a parsed type before its source tokens are discarded.
 +    fn validate_data_type(
 +        &self,
@@ -3835,12 +3921,10 @@
 +        _tokens: &[TokenWithSpan],
 +    ) -> Result<(), ParserError> {
 +        Ok(())
-+    }
-+
+     }
+ 
      /// Dialect-specific column option parser override
-     ///
-     /// This method is called to parse the next column option.
-@@ -1443,9 +1580,30 @@
+@@ -1443,6 +1580,27 @@
  
      /// Returns true if the dialect supports `<<` and `>>` shift operators.
      fn supports_bitwise_shift_operators(&self) -> bool {
@@ -3850,9 +3934,9 @@
 +    /// Treat `/*+ ... */` as SQL hint syntax. Strings and ordinary comments
 +    /// inside the hint do not terminate its outer delimiter.
 +    fn supports_sql_hint_comments(&self) -> bool {
-         false
-     }
- 
++        false
++    }
++
 +    /// Consume a dialect-specific suffix after a parenthesized expression.
 +    fn parenthesized_suffix(
 +        &self,
@@ -3865,12 +3949,9 @@
 +
 +    /// Whether two consecutive slashes start a line comment.
 +    fn supports_slash_line_comments(&self) -> bool {
-+        false
-+    }
-+
-     /// Returns true if the dialect supports nested comments
-     /// e.g. `/* /* nested */ */`
-     fn supports_nested_comments(&self) -> bool {
+         false
+     }
+ 
 @@ -1527,6 +1685,11 @@
          false
      }
@@ -3883,10 +3964,34 @@
      /// Returns true if this dialect expects the `TOP` option
      /// before the `ALL`/`DISTINCT` options in a `SELECT` statement.
      fn supports_top_before_distinct(&self) -> bool {
-@@ -1731,6 +1894,18 @@
-         false
-     }
- 
+@@ -1728,6 +1891,39 @@
+     /// SQLite reads `OVER` as a keyword only when `(` or a name follows, see
+     /// `analyzeOverKeyword` in [tokenize.c](https://sqlite.org/src/file?name=src/tokenize.c)
+     fn supports_over_keyword_as_column_alias(&self) -> bool {
++        false
++    }
++
++    /// Whether SELECT accepts additional vendor clauses (INTO, LATERAL VIEW,
++    /// CONNECT BY, CLUSTER BY, DISTRIBUTE BY or SORT BY).
++    fn supports_select_extensions(&self) -> bool {
++        true
++    }
++
++    /// Whether a WINDOW declaration may follow QUALIFY.
++    fn supports_window_after_qualify(&self) -> bool {
++        true
++    }
++
++    /// Whether this named table function accepts WITH ORDINALITY.
++    fn supports_named_table_ordinality(&self, _name: &crate::ast::ObjectName) -> bool {
++        true
++    }
++
++    /// Whether a table reference accepts SQL Server WITH (table hints).
++    fn supports_mssql_table_hints(&self) -> bool {
++        true
++    }
++
 +    /// Whether WHERE, GROUP BY, HAVING, WINDOW and QUALIFY in a SELECT
 +    /// require a preceding FROM clause.
 +    fn select_clauses_require_from(&self) -> bool {
@@ -3896,16 +4001,16 @@
 +    /// Whether this keyword after FROM ( can only start a query. For such
 +    /// prefixes the parser can report the query error without retrying a join.
 +    fn starts_unambiguous_derived_query(&self, _keyword: Keyword) -> bool {
-+        false
-+    }
-+
-     /// Returns true if the specified keyword should be parsed as a table factor identifier.
-     /// See [keywords::RESERVED_FOR_TABLE_FACTOR]
-     fn is_table_factor(&self, kw: &Keyword, _parser: &mut Parser) -> bool {
-@@ -1767,6 +1942,62 @@
-         true
+         false
      }
  
+@@ -1764,9 +1960,65 @@
+     ///
+     /// [SQLite](https://www.sqlite.org/lang_keywords.html)
+     fn supports_string_literal_table_alias(&self, _explicit: bool) -> bool {
++        true
++    }
++
 +    /// Whether (*) stands for * in select items and ordinary function arguments.
 +    fn supports_parenthesized_wildcard(&self) -> bool {
 +        true
@@ -3944,9 +4049,9 @@
 +    /// Whether ordinary function arguments accept SQL/JSON null and return clauses.
 +    /// A dialect with dedicated SQL/JSON grammar can parse them there instead.
 +    fn supports_generic_json_clauses(&self) -> bool {
-+        true
-+    }
-+
+         true
+     }
+ 
 +    /// Whether the named aggregate accepts a SEPARATOR argument clause.
 +    fn supports_function_separator(&self, _name: &[ObjectNamePart]) -> bool {
 +        false
@@ -3965,18 +4070,18 @@
      /// Returns true if this dialect supports querying historical table data
      /// by specifying which version of the data to query.
      fn supports_table_versioning(&self) -> bool {
-@@ -1777,6 +2008,11 @@
-     ///
-     /// Postgres: <https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-ESCAPE>
-     fn supports_string_escape_constant(&self) -> bool {
-+        false
-+    }
-+
-+    /// Use Calcite's lexical and numeric escape rules for E-strings.
-+    fn uses_calcite_string_escapes(&self) -> bool {
+@@ -1780,6 +2032,11 @@
          false
      }
  
++    /// Use Calcite's lexical and numeric escape rules for E-strings.
++    fn uses_calcite_string_escapes(&self) -> bool {
++        false
++    }
++
+     /// Returns true if the dialect supports the table hints in the `FROM` clause.
+     fn supports_table_hints(&self) -> bool {
+         false
 --- /dev/null
 +++ b/src/tokenizer/calcite_escape.rs
 @@ -0,0 +1,96 @@

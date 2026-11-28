@@ -16396,7 +16396,9 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let into = if self.parse_keyword(Keyword::INTO) {
+        let into = if self.dialect.supports_select_extensions()
+            && self.parse_keyword(Keyword::INTO)
+        {
             Some(self.parse_select_into()?)
         } else {
             None
@@ -16425,7 +16427,9 @@ impl<'a> Parser<'a> {
 
         let mut lateral_views = vec![];
         loop {
-            if self.parse_keywords(&[Keyword::LATERAL, Keyword::VIEW]) {
+            if self.dialect.supports_select_extensions()
+                && self.parse_keywords(&[Keyword::LATERAL, Keyword::VIEW])
+            {
                 let outer = self.parse_keyword(Keyword::OUTER);
                 let lateral_view = self.parse_expr()?;
                 let lateral_view_name = self.parse_object_name(false)?;
@@ -16467,25 +16471,35 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let connect_by = self.maybe_parse_connect_by()?;
+        let connect_by = if self.dialect.supports_select_extensions() {
+            self.maybe_parse_connect_by()?
+        } else {
+            vec![]
+        };
 
         let group_by = self
             .parse_optional_group_by()?
             .unwrap_or_else(|| GroupByExpr::Expressions(vec![], vec![]));
 
-        let cluster_by = if self.parse_keywords(&[Keyword::CLUSTER, Keyword::BY]) {
+        let cluster_by = if self.dialect.supports_select_extensions()
+            && self.parse_keywords(&[Keyword::CLUSTER, Keyword::BY])
+        {
             self.parse_comma_separated(Parser::parse_expr)?
         } else {
             vec![]
         };
 
-        let distribute_by = if self.parse_keywords(&[Keyword::DISTRIBUTE, Keyword::BY]) {
+        let distribute_by = if self.dialect.supports_select_extensions()
+            && self.parse_keywords(&[Keyword::DISTRIBUTE, Keyword::BY])
+        {
             self.parse_comma_separated(Parser::parse_expr)?
         } else {
             vec![]
         };
 
-        let sort_by = if self.parse_keywords(&[Keyword::SORT, Keyword::BY]) {
+        let sort_by = if self.dialect.supports_select_extensions()
+            && self.parse_keywords(&[Keyword::SORT, Keyword::BY])
+        {
             self.parse_comma_separated(Parser::parse_order_by_expr)?
         } else {
             vec![]
@@ -16508,7 +16522,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.parse_keyword(Keyword::QUALIFY) {
             let qualify = Some(self.parse_expr()?);
-            if self.parse_keyword(Keyword::WINDOW) {
+            if self.dialect.supports_window_after_qualify() && self.parse_keyword(Keyword::WINDOW) {
                 (
                     self.parse_comma_separated(Parser::parse_named_window)?,
                     qualify,
@@ -17921,7 +17935,8 @@ impl<'a> Parser<'a> {
                 None
             };
 
-            let with_ordinality = self.parse_keywords(&[Keyword::WITH, Keyword::ORDINALITY]);
+            let with_ordinality = self.dialect.supports_named_table_ordinality(&name)
+                && self.parse_keywords(&[Keyword::WITH, Keyword::ORDINALITY]);
 
             let mut sample = None;
             if self.dialect.supports_table_sample_before_alias() {
@@ -17948,7 +17963,7 @@ impl<'a> Parser<'a> {
 
             // MSSQL-specific table hints:
             let mut with_hints = vec![];
-            if self.parse_keyword(Keyword::WITH) {
+            if self.dialect.supports_mssql_table_hints() && self.parse_keyword(Keyword::WITH) {
                 if self.consume_token(&Token::LParen) {
                     with_hints = self.parse_comma_separated(Parser::parse_expr)?;
                     self.expect_token(&Token::RParen)?;
@@ -18569,8 +18584,10 @@ impl<'a> Parser<'a> {
     /// Parses a the timestamp version specifier (i.e. query historical data)
     pub fn maybe_parse_table_version(&mut self) -> Result<Option<TableVersion>, ParserError> {
         if self.dialect.supports_system_time_as_of()
-            && self.parse_keywords(&[Keyword::FOR, Keyword::SYSTEM_TIME, Keyword::AS, Keyword::OF])
+            && self.parse_keywords(&[Keyword::FOR, Keyword::SYSTEM_TIME])
         {
+            self.expect_keyword(Keyword::AS)?;
+            self.expect_keyword(Keyword::OF)?;
             return self
                 .parse_expr()
                 .map(TableVersion::ForSystemTimeAsOf)

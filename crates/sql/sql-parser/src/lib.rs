@@ -198,6 +198,36 @@ impl Dialect for FelderaDialect {
         explicit || *keyword == Keyword::END || self.is_column_alias(keyword, parser)
     }
 
+    fn is_table_alias(&self, keyword: &Keyword, _parser: &mut Parser) -> bool {
+        // These introduce clauses in other dialects. Calcite accepts them
+        // as aliases after the optional system-time snapshot has been parsed.
+        matches!(
+            keyword,
+            Keyword::FOR
+                | Keyword::CLUSTER
+                | Keyword::DISTRIBUTE
+                | Keyword::SORT
+                | Keyword::CONNECT
+        ) || !sqlparser_064::keywords::RESERVED_FOR_TABLE_ALIAS.contains(keyword)
+    }
+
+    fn supports_select_extensions(&self) -> bool {
+        false
+    }
+
+    fn supports_window_after_qualify(&self) -> bool {
+        false
+    }
+
+    fn supports_named_table_ordinality(&self, name: &sqlparser_064::ast::ObjectName) -> bool {
+        matches!(name.0.as_slice(), [sqlparser_064::ast::ObjectNamePart::Identifier(id)]
+            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("UNNEST"))
+    }
+
+    fn supports_mssql_table_hints(&self) -> bool {
+        false
+    }
+
     fn select_clauses_require_from(&self) -> bool {
         true
     }
@@ -248,10 +278,9 @@ impl Dialect for FelderaDialect {
         parser: &mut Parser,
         query: &mut sqlparser_064::ast::Query,
     ) -> Option<Result<(), ParserError>> {
-        // Other query suffixes still go through the upstream parser and AST policies.
-        parser
-            .peek_one_of_keywords(&[Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH])
-            .map(|_| pagination::parse(parser, query))
+        // Leave a trailing token for the enclosing statement or subquery
+        // to report after consuming every legal query suffix.
+        Some(pagination::parse(parser, query))
     }
 
     fn parse_values(

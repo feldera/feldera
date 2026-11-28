@@ -1894,6 +1894,27 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Whether SELECT accepts additional vendor clauses (INTO, LATERAL VIEW,
+    /// CONNECT BY, CLUSTER BY, DISTRIBUTE BY or SORT BY).
+    fn supports_select_extensions(&self) -> bool {
+        true
+    }
+
+    /// Whether a WINDOW declaration may follow QUALIFY.
+    fn supports_window_after_qualify(&self) -> bool {
+        true
+    }
+
+    /// Whether this named table function accepts WITH ORDINALITY.
+    fn supports_named_table_ordinality(&self, _name: &crate::ast::ObjectName) -> bool {
+        true
+    }
+
+    /// Whether a table reference accepts SQL Server WITH (table hints).
+    fn supports_mssql_table_hints(&self) -> bool {
+        true
+    }
+
     /// Whether WHERE, GROUP BY, HAVING, WINDOW and QUALIFY in a SELECT
     /// require a preceding FROM clause.
     fn select_clauses_require_from(&self) -> bool {

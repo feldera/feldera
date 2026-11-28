@@ -202,6 +202,13 @@ on diagnostic class, severity, start and snippet. All 8,571 frozen formatter
 pairs matched Java. Structured diagnostic matches on the larger rejection
 suite rose to 920 of 1,061. [Predicate regressions](sql-parser/tests/predicates.rs)
 
+A further 120 cases covered SELECT suffixes, table aliases, system-time
+snapshots and WITH ORDINALITY. All eight accepted cases kept their Java AST
+after formatting. The other 112 matched Java on the diagnostic range. On the
+larger suite, structured diagnostics matched on 943 of 1,061 shared rejections.
+Java recovered the same AST for all 8,571 frozen programs and all 1,073 shared
+adversarial acceptances. [Query qualifier tests](sql-parser/tests/query_qualifiers.rs)
+
 In a 360-case comparison of index declarations, drops, LIMIT, OFFSET and FETCH,
 all verdicts matched Java. Java recovered the same AST from formatted SQL in
 all 95 accepted cases. All 265 rejections matched the product's structured

@@ -164,3 +164,33 @@ fn retains_named_rows_grouped_unpivot_and_nested_grouping_sets() {
         assert!(parse(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn table_aliases_and_system_time_snapshots_have_distinct_boundaries() {
+    for sql in [
+        "SELECT * FROM t FOR",
+        "SELECT * FROM t SORT",
+        "SELECT * FROM t FOR SYSTEM_TIME AS OF x AS old",
+        "SELECT * FROM t CROSS JOIN UNNEST(t.a) WITH ORDINALITY u",
+    ] {
+        let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(emit_statements(&parse(&formatted[0]).unwrap()).unwrap(), formatted);
+    }
+
+    for (sql, token) in [
+        ("SELECT * FROM (SELECT * FROM t FOR UPDATE) q", "UPDATE"),
+        ("SELECT * FROM t AS u FOR UPDATE", "FOR"),
+        ("SELECT * FROM t SORT BY x", "BY"),
+        ("SELECT * FROM t u SORT BY x", "SORT"),
+        ("SELECT * FROM t FOR SYSTEM_TIME AS foo", "foo"),
+        ("SELECT * FROM t WITH ORDINALITY", "WITH"),
+        ("SELECT * FROM t AS u WITH (NOLOCK)", "WITH"),
+        ("SELECT * FROM t QUALIFY TRUE WINDOW w AS ()", "WINDOW"),
+    ] {
+        let error = feldera_sql_parser::syntax_diagnostic(sql).unwrap().unwrap();
+        let span = error.span.unwrap();
+        let start = usize::try_from(span.start.column - 1).unwrap();
+        let end = usize::try_from(span.end.column - 1).unwrap();
+        assert_eq!(&sql[start..end], token, "{sql}");
+    }
+}
