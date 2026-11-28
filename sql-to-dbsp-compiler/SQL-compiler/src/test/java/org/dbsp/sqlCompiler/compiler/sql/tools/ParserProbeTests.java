@@ -105,6 +105,18 @@ public class ParserProbeTests {
     }
 
     @Test
+    public void invalidSampleNamesAndUnicodeEscapesAreParserRejections() throws IOException {
+        for (String sql : new String[] {
+                "SELECT * FROM t TABLESAMPLE SUBSTITUTE(X'AB')",
+                "SELECT U&'text' UESCAPE 'ab'",
+                "SELECT U&'text' UESCAPE '٢'",
+        }) {
+            Assert.assertEquals(sql, "rejected", ParserProbe.parse(new DBSPCompiler(new CompilerOptions()),
+                    submission(sql)).path("verdict").asText());
+        }
+    }
+
+    @Test
     public void unsupportedCharacterSetIsAParserRejection() throws IOException {
         Assert.assertEquals("rejected", ParserProbe.parse(new DBSPCompiler(new CompilerOptions()),
                 submission("SELECT _binary'abc'")).path("verdict").asText());

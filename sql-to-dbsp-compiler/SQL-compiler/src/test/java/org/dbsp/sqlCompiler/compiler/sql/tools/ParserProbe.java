@@ -132,9 +132,15 @@ public final class ParserProbe {
         Throwable cause = error.getCause();
         // SqlLiteral validates hexadecimal digits and Unicode escapes during
         // parsing, before the validator runs. Match only these resource errors.
+        // SqlParserUtil checks the UESCAPE character without a parser position.
+        if (cause != null && cause.getClass() == CalciteException.class
+                && raisedBy(cause, "org.apache.calcite.sql.parser.SqlParserUtil", "checkUnicodeEscapeChar"))
+            return true;
         if (error.getPos() != null && cause != null
                 && cause.getClass() == org.apache.calcite.sql.validate.SqlValidatorException.class
                 && (RESOURCE.binaryLiteralInvalid().ex().getMessage().equals(cause.getMessage())
+                    || (RESOURCE.expectedCharacter().ex().getMessage().equals(cause.getMessage())
+                        && raisedBy(cause, "org.dbsp.generated.parser.DbspParserImpl", "SampleNameLiteral"))
                     || RESOURCE.betweenWithoutAnd().ex().getMessage().equals(cause.getMessage())
                     || cause.getMessage().matches("Unicode escape sequence starting at character [0-9]+"
                             + " is not exactly four hex digits")))
@@ -161,6 +167,11 @@ public final class ParserProbe {
                     || RESOURCE.invalidStatement().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.asofRequiresMatchCondition().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.matchConditionRequiresAsof().ex().getMessage().equals(cause.getMessage()));
+    }
+
+    private static boolean raisedBy(Throwable cause, String className, String methodName) {
+        return java.util.Arrays.stream(cause.getStackTrace()).anyMatch(frame ->
+                frame.getClassName().equals(className) && frame.getMethodName().equals(methodName));
     }
 
     private static boolean integerLiteralOverflow(SqlParseException error) {

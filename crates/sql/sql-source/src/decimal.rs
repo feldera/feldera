@@ -19,8 +19,15 @@ fn decimal_character(c: char) -> Option<char> {
     if c.is_ascii() {
         return Some(c);
     }
-    // BigDecimal examines individual UTF-16 code units. These are the
-    // non-ASCII zeroes for Character.digit(char, 10) on the reference JDK.
+    char::from_digit(java_decimal_digit(c)?, 10)
+}
+
+/// Decimal value of one UTF-16 code unit under Java's Character.digit(char, 10).
+pub fn java_decimal_digit(c: char) -> Option<u32> {
+    if c.is_ascii() {
+        return c.to_digit(10);
+    }
+    // Each non-ASCII decimal block in the reference JDK starts at one of these zeroes.
     const ZEROES: &[u16] = &[
         0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6,
         0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
@@ -31,5 +38,6 @@ fn decimal_character(c: char) -> Option<char> {
     let index = ZEROES
         .partition_point(|zero| *zero <= unit)
         .checked_sub(1)?;
-    char::from_digit(u32::from(unit - ZEROES[index]), 10)
+    let digit = u32::from(unit - ZEROES[index]);
+    (digit < 10).then_some(digit)
 }

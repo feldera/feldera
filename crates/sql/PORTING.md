@@ -320,6 +320,15 @@ retained their Java AST after Rust formatting. Of the 2,136 adversarial
 grammar cases, only two verdicts differed. Java accepted unpaired UTF-16
 surrogates in an escaped identifier and an escaped string.
 
+Unicode escapes in strings and quoted identifiers now accept the reference
+JDK's decimal digits, fullwidth hex letters and single-code-unit UESCAPE
+characters. Rust and the Java parser agreed on all 138 directed syntax
+verdicts, and all 68 accepted cases retained their Java AST after formatting.
+Six malformed escapes matched the Java compiler's diagnostic source ranges.
+All 1,061 shared negative diagnostics and all 8,571 frozen formatting
+comparisons still matched. The Java CLI crashes while reporting an invalid
+UESCAPE argument when Calcite supplies no source position.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

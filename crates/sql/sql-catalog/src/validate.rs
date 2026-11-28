@@ -3,10 +3,8 @@
 
 mod transport;
 
-use crate::{
-    decode::{blank, java_whitespace},
-    quantity::Quantity,
-};
+use crate::{decode::blank, quantity::Quantity};
+use feldera_sql_source::java_whitespace;
 use serde_json::{Map, Value};
 
 pub(crate) struct Diagnostic {

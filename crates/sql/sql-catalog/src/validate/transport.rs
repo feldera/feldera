@@ -1,7 +1,8 @@
 //! Semantic checks for input positions and database writer modes.
 
 use super::{quantity, warn, Diagnostic};
-use crate::{decode::java_whitespace, quantity::Quantity};
+use crate::quantity::Quantity;
+use feldera_sql_source::java_whitespace;
 use serde_json::{Map, Value};
 
 type Fields = Map<String, Value>;

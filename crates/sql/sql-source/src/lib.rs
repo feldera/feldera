@@ -4,10 +4,16 @@
 
 mod decimal;
 pub mod numeric_text;
-pub use decimal::ascii_decimal_characters;
+pub use decimal::{ascii_decimal_characters, java_decimal_digit};
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
+
+/// Matches Character.isWhitespace on the Java compiler's UTF-16 input.
+pub fn java_whitespace(c: char) -> bool {
+    matches!(c, '\t'..='\r' | '\u{1c}'..='\u{20}' | '\u{1680}' |
+            '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{205f}' | '\u{3000}')
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SourceRange {

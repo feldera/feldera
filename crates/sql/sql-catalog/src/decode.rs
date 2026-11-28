@@ -322,10 +322,5 @@ fn double(text: &str) -> Option<f64> {
 pub(crate) fn blank(value: &Value) -> bool {
     value
         .as_str()
-        .is_none_or(|s| s.chars().all(java_whitespace))
-}
-
-pub(crate) fn java_whitespace(c: char) -> bool {
-    matches!(c, '\t'..='\r' | '\u{1c}'..='\u{20}' | '\u{1680}' |
-            '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{205f}' | '\u{3000}')
+        .is_none_or(|s| s.chars().all(feldera_sql_source::java_whitespace))
 }

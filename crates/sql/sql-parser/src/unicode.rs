@@ -46,13 +46,11 @@ pub(super) fn tokenize(
         };
         let (escape, end) = escape_clause(&tokens, index + 3)?;
         let mut token = tokens[index].clone();
-        let name = decode(name, escape).map_err(|error| match error {
-            ParserError::ParserError(message) => super::diagnostic::at(message, token.span.start),
-            error => error,
-        })?;
+        token.span.end = tokens[end - 1].span.end;
+        let name =
+            decode(name, escape).map_err(|error| super::diagnostic::located(error, token.span))?;
         record_unicode_name(token.span.start);
         token.token = Token::make_word(&name, Some('"'));
-        token.span.end = tokens[end - 1].span.end;
         result.push(token);
         index = end;
     }
@@ -109,7 +107,7 @@ fn unicode_literal(
             &mut token.token
         {
             *text = decode(text, escape)
-                .map_err(|error| super::diagnostic::at(error.to_string(), raw.span.start))?;
+                .map_err(|error| super::diagnostic::located(error, raw.span))?;
         }
         result.push(token);
     }
@@ -152,15 +150,27 @@ fn skip_whitespace(tokens: &[TokenWithSpan], mut index: usize) -> usize {
 }
 
 fn valid_escape(ch: char) -> bool {
-    // Restrict the prototype to ASCII escape characters. Java's character
-    // classification and one-UTF-16-unit requirement need a separate audit.
-    ch.is_ascii()
-        && !ch.is_ascii_hexdigit()
-        && !ch.is_ascii_whitespace()
-        && !matches!(ch, '+' | '"')
+    ch.len_utf16() == 1
+        && feldera_sql_source::java_decimal_digit(ch).is_none()
+        && !feldera_sql_source::java_whitespace(ch)
+        && !matches!(ch, 'a'..='f' | 'A'..='F' | '+' | '"')
 }
 
-fn decode(text: &str, escape: char) -> Result<String, ParserError> {
+/// Integer.parseInt accepts decimal digits and both widths of Latin hex letters.
+fn hex_digit(ch: char) -> Option<u32> {
+    match ch {
+        'a'..='f' | 'A'..='F' => ch.to_digit(16),
+        'Ａ'..='Ｆ' => Some(10 + (ch as u32 - 'Ａ' as u32)),
+        'ａ'..='ｆ' => Some(10 + (ch as u32 - 'ａ' as u32)),
+        _ => feldera_sql_source::java_decimal_digit(ch),
+    }
+}
+
+fn decode(text: &str, escape: char) -> Result<String, &'static str> {
+    // Calcite uses zero as the sentinel for a literal without escape processing.
+    if escape == '\0' {
+        return Ok(text.to_owned());
+    }
     let mut units = Vec::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
@@ -168,9 +178,7 @@ fn decode(text: &str, escape: char) -> Result<String, ParserError> {
             units.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
             continue;
         }
-        let first = chars
-            .next()
-            .ok_or_else(|| error("incomplete Unicode escape"))?;
+        let first = chars.next().ok_or("incomplete Unicode escape")?;
         if first == escape {
             units.push(escape as u16);
             continue;
@@ -181,15 +189,13 @@ fn decode(text: &str, escape: char) -> Result<String, ParserError> {
         let mut value = if signed {
             0
         } else {
-            first
-                .to_digit(16)
-                .ok_or_else(|| error("invalid Unicode escape"))? as i32
+            hex_digit(first).ok_or("invalid Unicode escape")? as i32
         };
         for _ in 0..3 {
             let digit = chars
                 .next()
-                .and_then(|c| c.to_digit(16))
-                .ok_or_else(|| error("Unicode escape requires four hexadecimal digits"))?;
+                .and_then(hex_digit)
+                .ok_or("Unicode escape requires four hexadecimal digits")?;
             value = value * 16 + digit as i32;
         }
         if signed && first == '-' {
@@ -197,11 +203,7 @@ fn decode(text: &str, escape: char) -> Result<String, ParserError> {
         }
         units.push(value as u16);
     }
-    String::from_utf16(&units).map_err(|_| error("unpaired surrogate in Unicode escape"))
-}
-
-fn error(message: &str) -> ParserError {
-    ParserError::ParserError(message.into())
+    String::from_utf16(&units).map_err(|_| "unpaired surrogate in Unicode escape")
 }
 
 #[cfg(test)]
@@ -254,6 +256,33 @@ mod tests {
         }
         for suffix in ["UESCAPE ''", "UESCAPE 'ab'", "UESCAPE '+'", "UESCAPE 'A'"] {
             assert!(tokens(&format!(r#"SELECT U&"x" {suffix}"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn unicode_escape_characters_and_hex_digits_follow_java_char_rules() {
+        assert_eq!(decode("x§٠０٤Ｆ§§", '§').unwrap(), "xO§");
+        assert_eq!(decode("x\0００４Ｆ", '\0').unwrap(), "x\0００４Ｆ");
+        for allowed in ['å', 'Ａ', '§', '\u{00a0}', '\u{0085}'] {
+            assert!(valid_escape(allowed), "{allowed:?}");
+        }
+        for rejected in ['٣', '４', '😀', '\u{001c}', '\u{2003}'] {
+            assert!(!valid_escape(rejected), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_escape_underlines_its_identifier_or_literal_fragment() {
+        for (sql, start, end) in [
+            (r#"SELECT U&"x!00G1" UESCAPE '!'"#, 8, 30),
+            ("SELECT U&'hello'\n  'bad!00G2' UESCAPE '!'", 3, 13),
+        ] {
+            let span = crate::syntax_diagnostic(sql)
+                .unwrap()
+                .unwrap()
+                .span
+                .unwrap();
+            assert_eq!((span.start.column, span.end.column), (start, end), "{sql}");
         }
     }
 
