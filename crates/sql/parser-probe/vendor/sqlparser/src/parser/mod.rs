@@ -17704,7 +17704,7 @@ impl<'a> Parser<'a> {
                 while let Some(kw) = self.parse_one_of_keywords(&[Keyword::PIVOT, Keyword::UNPIVOT])
                 {
                     table = match kw {
-                        Keyword::PIVOT => self.parse_pivot_table_factor(table)?,
+                        Keyword::PIVOT => self.dialect.parse_pivot(self, table)?,
                         Keyword::UNPIVOT => self.parse_unpivot_table_factor(table)?,
                         unexpected_keyword => return Err(ParserError::ParserError(
                             format!("Internal parser error: unexpected keyword `{unexpected_keyword}` in pivot/unpivot"),
@@ -17950,7 +17950,9 @@ impl<'a> Parser<'a> {
             let version = self.maybe_parse_table_version()?;
 
             // Postgres, MSSQL, ClickHouse: table-valued functions:
-            let args = if self.consume_token(&Token::LParen) {
+            let args = if self.peek_token_ref().token == Token::LParen {
+                self.dialect.validate_table_call(self, &name)?;
+                self.advance_token();
                 Some(self.parse_table_function_args()?)
             } else {
                 None
@@ -18017,7 +18019,7 @@ impl<'a> Parser<'a> {
 
             while let Some(kw) = self.parse_one_of_keywords(&[Keyword::PIVOT, Keyword::UNPIVOT]) {
                 table = match kw {
-                    Keyword::PIVOT => self.parse_pivot_table_factor(table)?,
+                    Keyword::PIVOT => self.dialect.parse_pivot(self, table)?,
                     Keyword::UNPIVOT => self.parse_unpivot_table_factor(table)?,
                     unexpected_keyword => return Err(ParserError::ParserError(
                         format!("Internal parser error: unexpected keyword `{unexpected_keyword}` in pivot/unpivot"),
@@ -20672,6 +20674,9 @@ impl<'a> Parser<'a> {
 
     /// Parse a comma-delimited list of projections after SELECT
     pub fn parse_select_item(&mut self) -> Result<SelectItem, ParserError> {
+        if let Some(item) = self.dialect.parse_select_item(self) {
+            return item;
+        }
         let prefix = self
             .parse_one_of_keywords(
                 self.dialect
@@ -20937,7 +20942,7 @@ impl<'a> Parser<'a> {
         let ident = self.parse_identifier()?;
         Ok(ReplaceSelectElement {
             expr,
-            column_name: ident,
+            column_name: ident.into(),
             as_keyword,
         })
     }

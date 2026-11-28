@@ -650,6 +650,7 @@ define_keywords!(
     MAX_DATA_EXTENSION_TIME_IN_DAYS,
     MAX_ROWS,
     MB,
+    MEASURE,
     MEASURES,
     MEDIUMBLOB,
     MEDIUMINT,

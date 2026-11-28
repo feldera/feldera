@@ -54,6 +54,7 @@ pub(super) fn ends_expression(parser: &Parser) -> bool {
     let first = keyword(parser.peek_token_ref());
     let next = parser.peek_nth_token_ref(1);
     match first {
+        Keyword::AND | Keyword::OR => !super::grammar::starts_operand(parser, 1),
         Keyword::AT | Keyword::REGEXP | Keyword::COLLATE | Keyword::OPERATOR => true,
         Keyword::NOT => keyword(next) == Keyword::REGEXP,
         Keyword::IS => {

@@ -1426,6 +1426,13 @@ pub enum Expr {
     TypedString(TypedString),
     /// Scalar function call e.g. `LEFT(foo, 5)`
     Function(Function),
+    /// A call to a SQL routine by its specific name.
+    SpecificFunction {
+        /// The named routine and its arguments.
+        call: Box<Expr>,
+        /// Span starting at the SPECIFIC keyword.
+        span: Span,
+    },
     /// `CASE [<operand>] WHEN <condition> THEN <result> ... [ELSE <result>] END`
     ///
     /// Note we only recognize a complete single expression as `<condition>`,
@@ -2379,6 +2386,7 @@ impl fmt::Display for Expr {
             }
             Expr::TypedString(ts) => ts.fmt(f),
             Expr::Function(fun) => fun.fmt(f),
+            Expr::SpecificFunction { call, .. } => write!(f, "SPECIFIC {call}"),
             Expr::Case {
                 case_token: _,
                 end_token: _,

@@ -271,6 +271,20 @@ REGEX_CASES = {
                       r" RLIKE('x', '[(]'), RLIKE('x', '(?x) (?=a)'), RLIKE('x', '😀(?=a)');",
 }
 
+WILDCARD_CASES = {
+    "qualified_exclusions": "CREATE TABLE t(a INT, b INT, c INT);"
+                            ' CREATE VIEW v AS SELECT q.* EXCEPT (q.b, "c", q.b) FROM t AS q;',
+    "simultaneous_replacements": "CREATE TABLE t(a INT, b INT, c INT);"
+                                 " CREATE VIEW v AS SELECT * REPLACE (b AS a, a AS b) FROM t;",
+    "replaced_name_collision": "CREATE TABLE t(a INT, b INT, c INT);"
+                               " CREATE VIEW v AS SELECT b, * REPLACE (a AS b) FROM t;",
+    "computed_replacements": "CREATE TABLE t(a INT, b INT, c INT);"
+                             " CREATE VIEW v AS SELECT * REPLACE (a+b AS b, ABS(c) AS a) FROM t;",
+    "literal_replacements": "CREATE TABLE t(a INT, b INT, c INT);"
+                            " CREATE VIEW v AS SELECT * REPLACE (TRUE AS a, NULL AS b, 2 AS c) FROM t;",
+    "values_exclusions": "CREATE VIEW v AS SELECT q.* EXCLUDE (b) FROM (VALUES (1,2),(3,4)) q(a,b);",
+}
+
 VALUES_SET_CASES = {
     "values_set_" + name: f"CREATE VIEW v AS SELECT * FROM (VALUES {left}) t(x)"
                           f" {op} SELECT * FROM (VALUES {right}) r(x);"
@@ -353,6 +367,7 @@ CASES = {
     **GROUPING_CASES,
     **VALUES_CASES,
     **DERIVED_VALUES_CASES,
+    **WILDCARD_CASES,
     **VALUES_SET_CASES,
     **STRING_FUNCTION_CASES,
     **PATTERN_CASES,

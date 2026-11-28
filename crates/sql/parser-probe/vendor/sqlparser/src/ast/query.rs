@@ -907,6 +907,13 @@ pub enum SelectItem {
         /// The alias for the expression.
         alias: Ident,
     },
+    /// A Feldera measure declared in the SELECT list.
+    Measure {
+        /// The expression or wildcard being measured.
+        item: Box<SelectItem>,
+        /// The measure name.
+        alias: Ident,
+    },
     /// An expression, followed by `[ AS ] (alias1, alias2, ...)`
     ///
     /// [Spark SQL](https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select.html)
@@ -1194,7 +1201,7 @@ pub struct ReplaceSelectElement {
     /// Expression producing the replacement value.
     pub expr: Expr,
     /// The target column name for the replacement.
-    pub column_name: Ident,
+    pub column_name: ObjectName,
     /// Whether the `AS` keyword was present in the original syntax.
     pub as_keyword: bool,
 }
@@ -1214,6 +1221,7 @@ impl fmt::Display for SelectItem {
         use core::fmt::Write;
         match &self {
             SelectItem::UnnamedExpr(expr) => expr.fmt(f),
+            SelectItem::Measure { item, alias } => write!(f, "{item} AS MEASURE {alias}"),
             SelectItem::ExprWithAlias { expr, alias } => {
                 expr.fmt(f)?;
                 f.write_str(" AS ")?;

@@ -805,6 +805,23 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Parse a projection whose modifiers and aliases have dialect-specific grammar.
+    fn parse_select_item(
+        &self,
+        _parser: &mut Parser,
+    ) -> Option<Result<crate::ast::SelectItem, ParserError>> {
+        None
+    }
+
+    /// Parse a PIVOT on the preceding table after consuming its keyword.
+    fn parse_pivot(
+        &self,
+        parser: &mut Parser,
+        table: crate::ast::TableFactor,
+    ) -> Result<crate::ast::TableFactor, ParserError> {
+        parser.parse_pivot_table_factor(table)
+    }
+
     /// Accept grouped measures, axes and mappings in UNPIVOT.
     fn supports_grouped_unpivot(&self) -> bool {
         false
@@ -1952,6 +1969,11 @@ pub trait Dialect: Debug + Any {
     /// Whether a WINDOW declaration may follow QUALIFY.
     fn supports_window_after_qualify(&self) -> bool {
         true
+    }
+
+    /// Check the tokens between a named table and its opening argument list.
+    fn validate_table_call(&self, _parser: &Parser, _name: &crate::ast::ObjectName) -> Result<(), ParserError> {
+        Ok(())
     }
 
     /// Whether this named table function accepts WITH ORDINALITY.

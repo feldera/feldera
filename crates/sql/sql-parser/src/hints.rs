@@ -42,6 +42,35 @@ impl Dialect for HintDialect {
     }
 }
 
+/// A hint following a named relation commits to the table-reference grammar.
+/// Its next token cannot introduce a function call.
+pub(super) fn validate_table_call(
+    parser: &Parser,
+    name: &sqlparser_064::ast::ObjectName,
+) -> Result<(), ParserError> {
+    let trivia = (parser.get_current_index() + 1..)
+        .map(|index| parser.token_at(index))
+        .take_while(|token| matches!(token.token, Token::Whitespace(_)));
+    for token in trivia {
+        if matches!(&token.token, Token::Whitespace(Whitespace::MultiLineComment(text)) if text.starts_with('+'))
+        {
+            // UNNEST has its own production which expects '(' immediately.
+            let location = if matches!(name.0.as_slice(), [sqlparser_064::ast::ObjectNamePart::Identifier(id)]
+                if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("UNNEST"))
+            {
+                opener(token.span)
+            } else {
+                parser.peek_token_ref().span
+            };
+            return Err(super::diagnostic::located(
+                "unexpected tokens between a table name and its arguments",
+                location,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn opener(comment: Span) -> Span {
     let start = comment.start;
     Span::new(start, Location::new(start.line, start.column + 3))

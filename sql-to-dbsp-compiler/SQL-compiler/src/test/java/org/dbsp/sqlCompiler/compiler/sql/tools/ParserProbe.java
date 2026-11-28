@@ -136,6 +136,8 @@ public final class ParserProbe {
         return error.getPos() != null && cause != null
                 && cause.getClass() == CalciteException.class
                 && (RESOURCE.illegalMinusDate().ex().getMessage().equals(cause.getMessage())
+                    || RESOURCE.selectExcludeRequiresStar().ex().getMessage().equals(cause.getMessage())
+                    || RESOURCE.selectReplaceRequiresStar().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.illegalQueryExpression().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.illegalNonQueryExpression().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.expectedQueryOrJoinExpression().ex().getMessage().equals(cause.getMessage())

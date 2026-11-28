@@ -1,4 +1,4 @@
-//! Bind arithmetic and ABS projections over numeric table columns.
+//! Bind scalar projections over a table row.
 
 use super::{
     ProjectInput, ProjectValue, Projection, TableColumn, TableOperand, column_ordinal,
@@ -7,15 +7,17 @@ use super::{
 use crate::{
     Expr, Failure, Spanned,
     frel::{CALCITE, FELDERA, arithmetic_key},
-    program::{graph::insert_type, source::DeclarationTokens},
+    program::{graph::insert_type, literal::Cell, source::DeclarationTokens},
     scalar_args, unsupported,
 };
 use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
+    literals::LiteralValue,
     operators::ABS_KEY,
     program::Program,
-    types::{FloatFlavor, TypeKind},
+    source::Origin,
+    types::{FloatFlavor, SqlType, TypeKind},
 };
 use sqlparser_064::ast::Ident;
 
@@ -40,6 +42,37 @@ pub(super) fn projection(
         |value: ProjectInput| render_column(qualifier, &columns[value.field as usize].name.name);
     let types = &mut program.table.type_table;
     let (value, pretty, diagnostic) = match expression {
+        Expr::Value(_) | Expr::UnaryOp { .. } => {
+            let cell = Cell::parse(expression)?;
+            let ty = insert_type(
+                types,
+                SqlType {
+                    nullable: matches!(cell.value, LiteralValue::Null {}),
+                    kind: cell.kind,
+                    origin: Origin::Absent {},
+                },
+            );
+            let value = match cell.value {
+                LiteralValue::Integer { value } => ProjectValue::Integer {
+                    ty,
+                    value: value
+                        .parse()
+                        .map_err(|_| unsupported("integer projection exceeds BIGINT"))?,
+                },
+                LiteralValue::Boolean { value } => ProjectValue::Boolean { ty, value },
+                LiteralValue::Null {} => ProjectValue::Null(ty),
+                _ => {
+                    return Err(unsupported(
+                        "expected an integer, boolean or null table literal",
+                    ));
+                }
+            };
+            (
+                value,
+                cell.text.render(true).into_owned(),
+                cell.text.render(false).into_owned(),
+            )
+        }
         Expr::BinaryOp { left, op, right } => {
             let left = argument(left)?;
             let right = argument(right)?;

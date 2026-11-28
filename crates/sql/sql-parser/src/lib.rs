@@ -28,7 +28,9 @@ mod hints;
 mod lambda;
 mod lateness;
 mod pagination;
+mod pivot;
 mod predicates;
+mod projection;
 mod reject;
 mod relations;
 pub(crate) mod reserved;
@@ -272,6 +274,12 @@ impl Dialect for FelderaDialect {
         false
     }
 
+    fn validate_table_call(
+        &self, parser: &Parser, name: &sqlparser_064::ast::ObjectName,
+    ) -> Result<(), ParserError> {
+        hints::validate_table_call(parser, name)
+    }
+
     fn supports_named_table_ordinality(&self, name: &sqlparser_064::ast::ObjectName) -> bool {
         matches!(name.0.as_slice(), [sqlparser_064::ast::ObjectNamePart::Identifier(id)]
             if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("UNNEST"))
@@ -435,6 +443,13 @@ impl Dialect for FelderaDialect {
         true
     }
 
+    fn parse_select_item(
+        &self,
+        parser: &mut Parser,
+    ) -> Option<Result<sqlparser_064::ast::SelectItem, ParserError>> {
+        Some(projection::parse(parser))
+    }
+
     fn supports_map_literal_with_angle_brackets(&self) -> bool {
         true
     }
@@ -449,6 +464,14 @@ impl Dialect for FelderaDialect {
 
     fn supports_wildcard_except_as_exclude(&self) -> bool {
         true
+    }
+
+    fn parse_pivot(
+        &self,
+        parser: &mut Parser,
+        table: sqlparser_064::ast::TableFactor,
+    ) -> Result<sqlparser_064::ast::TableFactor, ParserError> {
+        pivot::parse(parser, table)
     }
 
     fn supports_grouped_unpivot(&self) -> bool {

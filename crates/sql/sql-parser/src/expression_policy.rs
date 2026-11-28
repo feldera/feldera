@@ -89,6 +89,7 @@ pub(super) fn allows(expression: &Expr) -> bool {
         | StringLiteralChain(_)
         | TypedString(_)
         | Function(_)
+        | SpecificFunction { call: _, span: _ }
         | Unique { expr: _, span: _ }
         | TranslateUsing {
             expr: _,

@@ -12,6 +12,7 @@ mod properties;
 use constants::apply_filtered_projection;
 pub(super) mod sets;
 mod types;
+mod wildcard;
 
 pub(super) use declarations::{Aliases, identifier};
 use types::declare_type;
@@ -42,7 +43,6 @@ use feldera_sql_rel_model::{
 };
 use sqlparser_064::ast::{
     ColumnOption, GroupByExpr, Ident, SelectItemQualifiedWildcardKind, TableConstraint,
-    WildcardAdditionalOptions,
 };
 use std::collections::HashSet;
 
@@ -533,17 +533,32 @@ fn bind_projection(
             _ => None,
         };
         if let Some(options) = wildcard {
-            if options != &WildcardAdditionalOptions::default() {
-                return Err(unsupported("wildcard projection modifiers"));
-            }
-            for (ordinal, column) in columns.iter().enumerate() {
-                let mut field = column_projection(ordinal, column, qualifier, None);
+            let expanded = wildcard::expand(columns, qualifier, options)?;
+            for (ordinal, (column, expansion)) in columns.iter().zip(expanded).enumerate() {
+                let mut field = match expansion {
+                    wildcard::Expansion::Exclude => continue,
+                    wildcard::Expansion::Input => {
+                        column_projection(ordinal, column, qualifier, None)
+                    }
+                    wildcard::Expansion::Replace(expr) => {
+                        let mut field = bind_field(
+                            program,
+                            expr,
+                            None,
+                            columns,
+                            qualifier,
+                            tokens,
+                            projection.len(),
+                        )?;
+                        field.assign_output_name(column.name.clone());
+                        field
+                    }
+                };
                 if let Some(alias) = names.disambiguate(&field.name.name) {
-                    field.alias = Some(TypeSpelling {
-                        quoted: format!("`{}`", alias.replace('`', "``")),
-                        diagnostic: alias.clone(),
+                    field.assign_output_name(Name {
+                        name: alias,
+                        quoted: field.name.quoted,
                     });
-                    field.name.name = alias;
                 }
                 projection.push(field);
             }
@@ -551,30 +566,45 @@ fn bind_projection(
         }
 
         let (expression, alias) = projection_item(item)?;
-        let field = match expression {
-            Expr::BinaryOp { .. } | Expr::Function(_) => {
-                if let Some(failure) = unsupported_niladic(expression) {
-                    return Err(failure);
-                }
-                compute::projection(
-                    program,
-                    expression,
-                    alias,
-                    columns,
-                    qualifier,
-                    tokens,
-                    projection.len(),
-                )?
-            }
-            _ => {
-                let ordinal = column_ordinal(expression, columns, qualifier)?;
-                column_projection(ordinal, &columns[ordinal], qualifier, alias)
-            }
-        };
+        let field = bind_field(
+            program,
+            expression,
+            alias,
+            columns,
+            qualifier,
+            tokens,
+            projection.len(),
+        )?;
         names.record(&field.name.name);
         projection.push(field);
     }
     Ok(projection)
+}
+
+fn bind_field(
+    program: &mut Program,
+    expression: &Expr,
+    alias: Option<&Ident>,
+    columns: &[TableColumn],
+    qualifier: &str,
+    tokens: &DeclarationTokens<'_>,
+    ordinal: usize,
+) -> Result<Projection, Failure> {
+    let field = match expression {
+        Expr::BinaryOp { .. } | Expr::Function(_) | Expr::Value(_) | Expr::UnaryOp { .. } => {
+            if let Some(failure) = unsupported_niladic(expression) {
+                return Err(failure);
+            }
+            compute::projection(
+                program, expression, alias, columns, qualifier, tokens, ordinal,
+            )?
+        }
+        _ => {
+            let input = column_ordinal(expression, columns, qualifier)?;
+            column_projection(input, &columns[input], qualifier, alias)
+        }
+    };
+    Ok(field)
 }
 
 fn projection_item(item: &SelectItem) -> Result<(&Expr, Option<&Ident>), Failure> {
@@ -632,6 +662,20 @@ fn column_projection(
 }
 
 impl Projection {
+    /// Calcite nests AS calls when a replacement's target name also needs disambiguation.
+    fn assign_output_name(&mut self, name: Name) {
+        if let Some(alias) = self.alias.take() {
+            self.pretty.push_str(&format!(" AS {}", alias.quoted));
+            self.diagnostic
+                .push_str(&format!(" AS {}", alias.diagnostic));
+        }
+        self.alias = Some(TypeSpelling {
+            quoted: format!("`{}`", name.name.replace('`', "``")),
+            diagnostic: name.name.clone(),
+        });
+        self.name = name;
+    }
+
     fn apply_alias(&mut self, alias: Option<&Ident>) {
         if let Some(alias) = alias {
             let (mut name, spelling) = identifier(alias);

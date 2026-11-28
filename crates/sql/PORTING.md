@@ -299,6 +299,13 @@ all 407 accepted inputs retained their Java AST after formatting. All 8,571
 frozen programs retained their Java AST. The shared syntax diagnostic
 suite reached 1,049 of 1,061 matches.
 
+The Rust parser distinguishes wildcard modifiers from aliases and preserves
+measure names, compound replacement targets and static PIVOT rows. All 82
+directed wildcard cases and 284 directed PIVOT cases matched the Java verdict
+and rejection start. All 37 and 119 formatted acceptances, respectively,
+preserved the Java AST. The shared rejection suite reached 1,055 of 1,061
+structured diagnostic matches.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include
@@ -567,6 +574,12 @@ programs cover captures, two- and three-argument replacement, typed and
 untyped nulls, supplementary characters, and warning positions. Eight more
 programs exercised all 147 accepted and rejected patterns from Java's
 RegexWarningTests through S2 and Gen-2 emission.
+
+Wildcard exclusions, simultaneous replacements and integer, boolean and NULL
+table projections brought default Gen-2 binding and lowering to 2,276 of 8,571
+frozen programs. All three newly covered programs matched direct Java through
+emission, independent S2 lowering and checkpoint replay. Twenty-one directed
+cases covered qualified exclusions, replacement order and output-name collisions.
 
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed

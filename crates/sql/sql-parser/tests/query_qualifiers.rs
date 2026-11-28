@@ -238,3 +238,63 @@ fn named_and_repeatable_samples_leave_query_suffixes_for_the_query() {
         );
     }
 }
+
+#[test]
+fn projection_modifiers_preserve_compound_names_and_measure_aliases() {
+    for (sql, expected) in [
+        ("SELECT * exclude FROM t", "SELECT * AS exclude FROM t"),
+        ("SELECT x replace FROM t", "SELECT x AS replace FROM t"),
+        (
+            "SELECT ((t.*)) EXCEPT (a, t.b) AS MEASURE m FROM t",
+            "SELECT t.* EXCLUDE (a, t.b) AS MEASURE m FROM t",
+        ),
+        (
+            "SELECT * REPLACE (x+1 AS t.x, y AS t.*) 'renamed' FROM t",
+            "SELECT * REPLACE (x + 1 AS t.x, y AS t.*) AS 'renamed' FROM t",
+        ),
+        (
+            "SELECT x AS MEASURE 'm' FROM t",
+            "SELECT x AS MEASURE 'm' FROM t",
+        ),
+        (
+            "SELECT * FROM a EXCEPT SELECT * FROM b",
+            "SELECT * FROM a EXCEPT SELECT * FROM b",
+        ),
+    ] {
+        let actual = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(actual, [expected], "{sql}");
+        assert_eq!(emit_statements(&parse(expected).unwrap()).unwrap(), actual);
+    }
+    for sql in [
+        "SELECT x EXCLUDE (a) FROM t",
+        "SELECT * EXCLUDE a FROM t",
+        "SELECT * EXCLUDE (a) REPLACE (1 AS b) FROM t",
+        "SELECT * REPLACE (1 b) FROM t",
+        "SELECT * REPLACE (1 AS b,) FROM t",
+        "SELECT * AS MEASURE FROM t",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn pivot_distinguishes_row_fields_from_value_aliases() {
+    for sql in [
+        "SELECT * FROM t PIVOT(SPECIFIC s.f(x) AS n FOR (a, b) IN ())",
+        "SELECT * FROM t PIVOT(sum(x) FOR a IN ((1 AS field_name) AS label, ROW(ROW(2)), ROW(*)))",
+        "SELECT * FROM t PIVOT(sum(x) FOR a IN ((DEFAULT), ((SELECT 1) AS n)))",
+    ] {
+        let emitted = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(emitted, [sql]);
+        assert_eq!(emit_statements(&parse(&emitted[0]).unwrap()).unwrap(), emitted);
+    }
+    for (sql, column) in [
+        ("SELECT * FROM t PIVOT(sum(x) FOR y IN (ANY))", 40),
+        ("SELECT * FROM t PIVOT(sum(x) FOR y IN (SELECT 1))", 40),
+        ("SELECT * FROM t PIVOT(sum(x) FOR y IN () DEFAULT ON NULL (0))", 42),
+        ("SELECT * FROM f /*+ h */ (1)", 26),
+    ] {
+        let diagnostic = feldera_sql_parser::syntax_diagnostic(sql).unwrap().unwrap();
+        assert_eq!(diagnostic.span.unwrap().start.column, column, "{sql}");
+    }
+}

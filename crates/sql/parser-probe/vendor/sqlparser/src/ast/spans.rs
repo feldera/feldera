@@ -1763,6 +1763,7 @@ impl Spanned for Expr {
             Expr::StringLiteralChain(values) => union_spans(values.iter().map(Spanned::span)),
             Expr::TypedString(TypedString { value, .. }) => value.span(),
             Expr::Function(function) => function.span(),
+            Expr::SpecificFunction { span, .. } => *span,
             Expr::GroupingSets(vec) => {
                 union_spans(vec.iter().flat_map(|i| i.iter().map(|k| k.span())))
             }
@@ -2074,6 +2075,7 @@ impl Spanned for SelectItem {
     fn span(&self) -> Span {
         match self {
             SelectItem::UnnamedExpr(expr) => expr.span(),
+            SelectItem::Measure { item, alias } => item.span().union(&alias.span),
             SelectItem::ExprWithAlias { expr, alias } => expr.span().union(&alias.span),
             SelectItem::ExprWithAliases { expr, aliases } => {
                 union_spans(iter::once(expr.span()).chain(aliases.iter().map(|i| i.span)))
@@ -2168,7 +2170,7 @@ impl Spanned for ReplaceSelectElement {
             as_keyword: _, // bool
         } = self;
 
-        expr.span().union(&column_name.span)
+        expr.span().union(&column_name.span())
     }
 }
 
