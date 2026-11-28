@@ -13,6 +13,12 @@ pub(super) fn parse_option(parser: &mut Parser) -> Result<Option<ColumnOption>, 
         return Ok(None);
     }
     let keyword = parser.next_token();
+    if !super::grammar::starts_value_expression(&parser.peek_token_ref().token) {
+        return Err(super::diagnostic::located(
+            "expected an expression after LATENESS",
+            keyword.span,
+        ));
+    }
     let expression = parser.parse_expr()?;
     super::reject::validate_non_query(&expression, Some(parser))?;
     Ok(Some(ColumnOption::Lateness {

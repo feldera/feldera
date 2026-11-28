@@ -28,48 +28,11 @@ fn operand(parser: &mut Parser) -> Result<Expr, ParserError> {
     Ok(expr)
 }
 
-/// Calcite looks one token beyond KEY to distinguish the optional keyword
-/// from a member name. Infix punctuation continues the name expression.
-fn starts_key_operand(token: &Token) -> bool {
-    match token {
-        Token::Word(w) => {
-            super::reserved::starts_identifier(token)
-                || super::grammar::dedicated_call(w)
-                || matches!(
-                    w.keyword,
-                    Keyword::NULL
-                        | Keyword::INTERVAL
-                        | Keyword::DATE
-                        | Keyword::CASE
-                        | Keyword::NEW
-                        | Keyword::CURSOR
-                        | Keyword::NEXT
-                        | Keyword::CURRENT
-                        | Keyword::NOT
-                        | Keyword::EXISTS
-                        | Keyword::UNIQUE
-                )
-        }
-        Token::LParen
-        | Token::LBrace
-        | Token::Plus
-        | Token::Minus
-        | Token::Number(..)
-        | Token::Placeholder(_)
-        | Token::SingleQuotedString(_)
-        | Token::NationalStringLiteral(_)
-        | Token::EscapedStringLiteral(_)
-        | Token::UnicodeStringLiteral(_)
-        | Token::HexStringLiteral(_) => true,
-        _ => false,
-    }
-}
-
 fn pair(parser: &mut Parser, first_optional: bool) -> Result<JsonObjectEntry, ParserError> {
     // KEY is non-reserved. For example, KEY.x and KEY, value both use it
     // as a name. KEY (expr) VALUE value introduces an explicit key.
     let key_as_name = parser.peek_keyword(Keyword::KEY)
-        && !starts_key_operand(&parser.peek_nth_token_ref(1).token);
+        && !super::grammar::starts_value_expression(&parser.peek_nth_token_ref(1).token);
     let explicit_key = !key_as_name && parser.parse_keyword(Keyword::KEY);
     // The first JSON_OBJECT member must pass Calcite's optional-member
     // lookahead. Later members and the required JSON_OBJECTAGG member do not.

@@ -55,6 +55,50 @@ pub(super) fn dedicated_call(word: &sqlparser_064::tokenizer::Word) -> bool {
         )
 }
 
+/// First token of a value expression in a two-token JavaCC lookahead.
+pub(super) fn starts_value_expression(token: &Token) -> bool {
+    match token {
+        Token::Word(w) => {
+            super::reserved::starts_identifier(token)
+                || dedicated_call(w)
+                || matches!(
+                    w.keyword,
+                    Keyword::NULL
+                        | Keyword::INTERVAL
+                        | Keyword::DATE
+                        | Keyword::DATETIME
+                        | Keyword::TIME
+                        | Keyword::TIMESTAMP
+                        | Keyword::UUID
+                        | Keyword::GROUPING
+                        | Keyword::LEFT
+                        | Keyword::RIGHT
+                        | Keyword::SOME
+                        | Keyword::CASE
+                        | Keyword::NEW
+                        | Keyword::CURSOR
+                        | Keyword::NEXT
+                        | Keyword::CURRENT
+                        | Keyword::NOT
+                        | Keyword::EXISTS
+                        | Keyword::UNIQUE
+                )
+        }
+        Token::LParen
+        | Token::LBrace
+        | Token::Plus
+        | Token::Minus
+        | Token::Number(..)
+        | Token::Placeholder(_)
+        | Token::SingleQuotedString(_)
+        | Token::NationalStringLiteral(_)
+        | Token::EscapedStringLiteral(_)
+        | Token::UnicodeStringLiteral(_)
+        | Token::HexStringLiteral(_) => true,
+        _ => false,
+    }
+}
+
 pub(super) fn ambiguous_table_arguments(tokens: &[TokenWithSpan]) -> HashMap<Location, Location> {
     let significant: Vec<_> = tokens
         .iter()

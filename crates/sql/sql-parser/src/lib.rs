@@ -69,6 +69,10 @@ use sqlparser_064::{
 };
 
 impl Dialect for FelderaDialect {
+    fn recognizes_end_exec_keyword(&self) -> bool {
+        true
+    }
+
     fn supports_qualified_wildcard_operand(&self) -> bool {
         true
     }
@@ -149,20 +153,22 @@ impl Dialect for FelderaDialect {
         _expr: &Expr,
         _precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
+        let next = &parser.peek_nth_token_ref(1).token;
         if matches!(
             parser.peek_token_ref().token,
-            Token::Mul
-                | Token::Plus
-                | Token::Minus
-                | Token::Div
-                | Token::Eq
-                | Token::Neq
-                | Token::Gt
-                | Token::GtEq
-                | Token::Lt
-                | Token::LtEq
+            Token::Mul | Token::Plus | Token::Minus | Token::Div
+        ) && !grammar::starts_value_expression(next)
+        {
+            return Some(Err(diagnostic::located(
+                "expected an arithmetic operand",
+                parser.peek_token_ref().span,
+            )));
+        }
+        if matches!(
+            parser.peek_token_ref().token,
+            Token::Eq | Token::Neq | Token::Gt | Token::GtEq | Token::Lt | Token::LtEq
         ) && matches!(
-            parser.peek_nth_token_ref(1).token,
+            next,
             Token::RParen | Token::Comma | Token::SemiColon | Token::EOF
         ) {
             return Some(Err(diagnostic::located(
@@ -497,6 +503,28 @@ impl Dialect for FelderaDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if parser.peek_token_ref().token == Token::LParen
+            && parser.peek_nth_token_ref(1).token == Token::RParen
+        {
+            return Some(Err(diagnostic::located(
+                "expected an expression inside parentheses",
+                parser.peek_token_ref().span,
+            )));
+        }
+        if parser.peek_keyword(Keyword::INTERVAL) {
+            return Some(temporal_types::interval_expression(parser));
+        }
+        if parser.peek_keyword(Keyword::UUID)
+            && !matches!(
+                parser.peek_nth_token_ref(1).token,
+                Token::SingleQuotedString(_)
+            )
+        {
+            return Some(Err(diagnostic::located(
+                "UUID requires a single-quoted literal",
+                parser.peek_token_ref().span,
+            )));
+        }
         if parser.get_current_token().token == Token::Comma
             && parser.peek_token_ref().token == Token::RParen
         {
@@ -655,6 +683,17 @@ impl Dialect for FelderaDialect {
                 position,
             )));
         }
+        if parser.peek_keyword(Keyword::ARRAY)
+            || (parser.peek_keyword(Keyword::MAP)
+                && parser.peek_nth_token_ref(1).token != Token::Lt)
+        {
+            // ARRAY is a type suffix. As a leading name it denotes a user
+            // type, as does MAP without the opening angle bracket.
+            return Some(
+                statements::compound_name(parser)
+                    .and_then(|name| array_suffixes(parser, DataType::Custom(name, Vec::new()))),
+            );
+        }
         if !parser.parse_keyword(Keyword::ROW) {
             return None;
         }
@@ -688,7 +727,12 @@ fn parse_string_fragments(parser: &mut Parser) -> Result<Expr, ParserError> {
 }
 
 fn parse_row_type(parser: &mut Parser) -> Result<DataType, ParserError> {
-    parser.expect_token(&Token::LParen)?;
+    if !parser.consume_token(&Token::LParen) {
+        return Err(diagnostic::located(
+            "expected fields after ROW",
+            parser.get_current_token().span,
+        ));
+    }
     let fields = parser.parse_comma_separated(|parser| {
         let name = parser.parse_identifier()?;
         if name.quote_style.is_some_and(|quote| quote != '"') {
@@ -780,7 +824,6 @@ pub fn parse_at_with_starts(
             }
         }
     }
-    reserved::validate_tokens(&tokens)?;
     attributes::validate_tokens(&mut tokens)?;
     // Calcite distinguishes ordinary quoted names from U&"..." in the
     // DESCRIBE lookahead. Both have the same decoded identifier token.

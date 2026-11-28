@@ -325,6 +325,11 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Does the lexer recognize the hyphenated SQL keyword END-EXEC?
+    fn recognizes_end_exec_keyword(&self) -> bool {
+        false
+    }
+
     /// Does the dialect tokenize `N'...'` as a national string literal?
     ///
     /// Dialects such as SQLite treat `N` as a plain identifier, so `N'foo'` is

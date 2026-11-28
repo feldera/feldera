@@ -2398,6 +2398,18 @@ impl<'a> Tokenizer<'a> {
         s.push_str(&peeking_take_while(chars, |ch| {
             self.dialect.is_identifier_part(ch)
         }));
+        if s.eq_ignore_ascii_case("END")
+            && chars.peek() == Some(&'-')
+            && self.dialect.recognizes_end_exec_keyword()
+        {
+            let suffix: String = chars.peekable.clone().take(5).collect();
+            if suffix.eq_ignore_ascii_case("-EXEC") {
+                for _ in suffix.bytes() {
+                    chars.next();
+                }
+                s.push_str(&suffix);
+            }
+        }
         s
     }
 

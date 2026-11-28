@@ -15,6 +15,15 @@ use sqlparser_064::{
     tokenizer::Token,
 };
 
+/// A type starts with a (possibly qualified) name or a reserved type keyword.
+/// INTERVAL has a separate production inside CAST.
+pub(super) fn starts_type(token: &Token) -> bool {
+    super::reserved::starts_identifier(token)
+        || matches!(token, Token::Word(word) if word.value.eq_ignore_ascii_case("VARIANT") || matches!(word.keyword,
+            Keyword::ANY | Keyword::DATE | Keyword::ROW | Keyword::TIME | Keyword::TIMESTAMP
+            | Keyword::UNSIGNED | Keyword::UUID))
+}
+
 /// Calcite stops at the opening parenthesis when the type admits no parameters.
 /// Check before sqlparser consumes the contents as a dialect-specific width.
 pub(super) fn invalid_parameters(parser: &Parser) -> Option<ParserError> {

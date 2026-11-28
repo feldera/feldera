@@ -9,7 +9,7 @@ use sqlparser_064::{
         Visitor,
     },
     parser::ParserError,
-    tokenizer::{Token, TokenWithSpan},
+    tokenizer::Token,
 };
 use std::{collections::HashSet, ops::ControlFlow};
 
@@ -147,25 +147,6 @@ pub(super) fn identifier(name: &Ident) -> ControlFlow<ParserError> {
     } else {
         ControlFlow::Continue(())
     }
-}
-
-/// Calcite lexes END-EXEC as one reserved token. Upstream otherwise reads it
-/// as subtraction; whitespace or quoted words must retain that interpretation.
-pub(super) fn validate_tokens(tokens: &[TokenWithSpan]) -> Result<(), ParserError> {
-    for triple in tokens.windows(3) {
-        if matches!(&triple[0].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("END"))
-            && triple[1].token == Token::Minus
-            && matches!(&triple[2].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("EXEC"))
-            && triple[0].span.end == triple[1].span.start
-            && triple[1].span.end == triple[2].span.start
-        {
-            return Err(ParserError::ParserError(format!(
-                "reserved token END-EXEC at Line: {}, Column: {}",
-                triple[0].span.start.line, triple[0].span.start.column,
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Default)]

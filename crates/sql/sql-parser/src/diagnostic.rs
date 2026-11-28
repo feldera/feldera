@@ -159,9 +159,6 @@ pub(super) fn validate_data_type(
     source: &[TokenWithSpan],
 ) -> Result<(), ParserError> {
     let custom_params = matches!(ty, DataType::Custom(_, modifiers) if !modifiers.is_empty());
-    if !custom_params && super::type_policy::allows(ty) {
-        return Ok(());
-    }
     let mut tokens = source
         .iter()
         .filter(|t| !matches!(t.token, Token::Whitespace(_)));
@@ -170,6 +167,12 @@ pub(super) fn validate_data_type(
             "missing source of an unsupported type".into(),
         ));
     };
+    if !super::type_policy::starts_type(&first.token) {
+        return Err(at("expected a SQL type", first.span.start));
+    }
+    if !custom_params && super::type_policy::allows(ty) {
+        return Ok(());
+    }
     let keyword = |token: &TokenWithSpan| match &token.token {
         Token::Word(w) => w.keyword,
         _ => Keyword::NoKeyword,
@@ -295,6 +298,42 @@ mod span_tests {
                 )),
                 "{sql}",
             );
+        }
+    }
+
+    #[test]
+    fn declarations_and_expressions_report_the_original_grammar_token() {
+        for (sql, token) in [
+            ("CREATE FUNCTION f(x) RETURNS INT", "x"),
+            ("CREATE FUNCTION f(x INT,) RETURNS INT", ","),
+            ("CREATE FUNCTION f(x DATE, y IN) RETURNS DATE", "IN"),
+            ("CREATE TABLE t(x UNION(a INT))", "UNION"),
+            ("CREATE TABLE t(x INT LATENESS END-EXEC)", "LATENESS"),
+            ("LATENESS qualify.ts 1", "LATENESS"),
+            ("SELECT t.END-EXEC", "."),
+            ("SELECT eNd-eXeC123", "eNd-eXeC"),
+            ("SELECT UUID NULL", "UUID"),
+            ("SELECT INTERVAL '' DAY", "INTERVAL '' DAY"),
+            ("SELECT a + WHERE", "+"),
+        ] {
+            let offset = sql.find(token).unwrap() as u64 + 1;
+            let width = token.len() as u64;
+            assert_eq!(
+                syntax_diagnostic(sql).unwrap().unwrap().span,
+                Some(Span::new(
+                    Location::new(1, offset),
+                    Location::new(1, offset + width)
+                )),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "CREATE FUNCTION f(x ARRAY, y MAP) RETURNS ARRAY",
+            "CREATE TABLE t(x ARRAY ARRAY, y MAP<INT, VARCHAR>)",
+            "SELECT end - exec, \"END-EXEC\"",
+            "SELECT DATETIME '2020-01-01 00:00:00'",
+        ] {
+            assert!(syntax_diagnostic(sql).unwrap().is_none(), "{sql}");
         }
     }
 

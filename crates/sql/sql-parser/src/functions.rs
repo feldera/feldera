@@ -1,5 +1,6 @@
 //! Feldera SQL function declarations, isolated from PostgreSQL/Hive UDF syntax.
 
+use crate::statements::identifier;
 use sqlparser_064::{
     ast::{
         CreateFunction, CreateFunctionBody, DataType, FunctionReturnType, ObjectName,
@@ -9,7 +10,6 @@ use sqlparser_064::{
     parser::{Parser, ParserError},
     tokenizer::Token,
 };
-use std::ops::ControlFlow;
 
 pub(super) fn parse(parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let starts_with = |keywords: &[Keyword]| {
@@ -31,14 +31,6 @@ pub(super) fn parse(parser: &mut Parser) -> Option<Result<Statement, ParserError
     Some(declaration(parser))
 }
 
-fn name(parser: &mut Parser) -> Result<sqlparser_064::ast::Ident, ParserError> {
-    let name = parser.parse_identifier()?;
-    if let ControlFlow::Break(error) = super::reserved::identifier(&name) {
-        return Err(error);
-    }
-    Ok(name)
-}
-
 fn nullable_type(parser: &mut Parser) -> Result<DataType, ParserError> {
     let ty = parser.parse_data_type()?;
     if parser.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
@@ -53,7 +45,7 @@ fn nullable_type(parser: &mut Parser) -> Result<DataType, ParserError> {
 }
 
 fn argument(parser: &mut Parser) -> Result<OperateFunctionArg, ParserError> {
-    let name = name(parser)?;
+    let name = identifier(parser)?;
     let data_type = nullable_type(parser)?;
     let default_expr = if parser.parse_keyword(Keyword::DEFAULT) {
         Some(parser.parse_expr()?)
@@ -73,13 +65,22 @@ fn declaration(parser: &mut Parser) -> Result<Statement, ParserError> {
     let or_replace = parser.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
     parser.expect_keyword(Keyword::FUNCTION)?;
     let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
-    let name = ObjectName::from(vec![name(parser)?]);
+    let name = ObjectName::from(vec![identifier(parser)?]);
     parser.expect_token(&Token::LParen)?;
-    let args = if parser.peek_token().token == Token::RParen {
-        Vec::new()
-    } else {
-        parser.parse_comma_separated(argument)?
-    };
+    // AttributeDefList looks ahead two tokens. At the start it needs a
+    // name and a type. Between parameters it needs a comma and a name.
+    let mut args = Vec::new();
+    if super::reserved::starts_identifier(&parser.peek_token_ref().token)
+        && super::type_policy::starts_type(&parser.peek_nth_token_ref(1).token)
+    {
+        args.push(argument(parser)?);
+        while parser.peek_token_ref().token == Token::Comma
+            && super::reserved::starts_identifier(&parser.peek_nth_token_ref(1).token)
+        {
+            parser.next_token();
+            args.push(argument(parser)?);
+        }
+    }
     parser.expect_token(&Token::RParen)?;
     parser.expect_keyword(Keyword::RETURNS)?;
     let return_type = nullable_type(parser)?;

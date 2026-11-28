@@ -206,7 +206,13 @@ fn parse_statement(
     if matches!(&parser.peek_token().token, Token::Word(word)
         if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("LATENESS"))
     {
-        parser.next_token();
+        let keyword = parser.next_token();
+        if !super::reserved::starts_identifier(&parser.peek_token_ref().token) {
+            return Err(super::diagnostic::located(
+                "expected a view name after LATENESS",
+                keyword.span,
+            ));
+        }
         let view = identifier(parser)?;
         parser.expect_token(&Token::Period)?;
         let column = identifier(parser)?;
@@ -240,6 +246,12 @@ pub(super) fn parse_with_starts(
     });
     let mut hints = super::hints::Attachments::parse(&tokens)?;
     let mut scoped_checks = super::reject::ScopedChecks::new(&tokens);
+    // END-EXEC has no production in a standalone SQL script. Upstream's
+    // permissive identifier positions can otherwise consume it as a name.
+    let end_exec = tokens.iter().find_map(|token| {
+        matches!(&token.token, Token::Word(word) if word.keyword == Keyword::END_EXEC)
+            .then_some(token.span)
+    });
     let mut parser = Parser::new(&super::FelderaDialect).with_tokens_with_locations(tokens);
     let mut statements = Vec::new();
     loop {
@@ -252,6 +264,9 @@ pub(super) fn parse_with_starts(
         let mut statement = parse_statement(&mut parser, unicode_names)?;
         if let ControlFlow::Break(error) = statement.validate(&mut hints, &mut scoped_checks) {
             return Err(error);
+        }
+        if let Some(span) = end_exec.filter(|s| s.end <= parser.get_current_token().span.end) {
+            return Err(super::diagnostic::located("unexpected END-EXEC", span));
         }
         record_start(scoped_checks.statement_start);
         statements.push(statement);

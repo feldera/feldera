@@ -32,6 +32,35 @@ fn unit(parser: &mut Parser) -> Result<IntervalFields, ParserError> {
     ))
 }
 
+pub(super) fn interval_expression(parser: &mut Parser) -> Result<Expr, ParserError> {
+    let keyword = parser.next_token().span;
+    let sign = usize::from(matches!(
+        parser.peek_token_ref().token,
+        Token::Plus | Token::Minus
+    ));
+    let value = &parser.peek_nth_token_ref(sign).token;
+    if !super::reserved::starts_identifier(value)
+        && !matches!(
+            value,
+            Token::Number(..) | Token::SingleQuotedString(_) | Token::LParen
+        )
+    {
+        return Err(super::diagnostic::located(
+            "expected an interval value",
+            keyword,
+        ));
+    }
+    let empty = matches!(value, Token::SingleQuotedString(text) if text.is_empty());
+    let expr = parser.parse_interval()?;
+    if empty && matches!(&expr, Expr::Interval(interval) if interval.leading_field.is_some()) {
+        return Err(super::diagnostic::located(
+            "INTERVAL requires a nonempty literal",
+            keyword.union(&parser.get_current_token().span),
+        ));
+    }
+    Ok(expr)
+}
+
 pub(super) fn parse_cast(parser: &mut Parser) -> Result<Expr, ParserError> {
     let kind = if parser.parse_keyword(Keyword::CAST) {
         CastKind::Cast
@@ -179,7 +208,7 @@ pub(super) fn parse_floor_ceil(parser: &mut Parser) -> Result<Expr, ParserError>
                 return Err(super::diagnostic::located(
                     "expected a time frame after TO",
                     to,
-                ))
+                ));
             }
             result => result?,
         }
