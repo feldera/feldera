@@ -832,6 +832,16 @@ with a precision warning. Both new frozen cases passed on both engines,
 bringing default Gen-2 coverage to 2,574 of 8,571. The previous 2,572 Rust
 bindings remained byte-identical.
 
+Table arithmetic now accepts integer literals and widens signed columns of
+different widths. Rust bound and lowered 2,587 of 8,571 frozen programs in
+the default Gen-2 profile. The preceding 2,574 bindings stayed byte-identical.
+The 13 additional programs matched direct Java compilation and detached S2
+lowering on classic and Gen-2. On each engine, 22 directed programs covered
+arithmetic identities, widening on either side of division, typed and untyped
+NULLs, overflow after filter substitution, and the existing equal-width cases.
+The separate full classic downstream comparison matched all 2,490 programs
+bound by the earlier default-classic audit.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

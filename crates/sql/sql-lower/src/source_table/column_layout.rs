@@ -385,7 +385,11 @@ impl ColumnLayout {
     }
 
     pub(crate) fn type_node(&self, ids: &mut Ids) -> Value {
-        let mut node = if self.source_empty() {
+        self.type_node_with_origin(ids, self.source_empty())
+    }
+
+    pub(crate) fn type_node_with_origin(&self, ids: &mut Ids, generated: bool) -> Value {
+        let mut node = if generated {
             ids.generated(self.class.wire_name())
         } else {
             ids.node(self.class.wire_name(), &range(0, 0, 0, 0))

@@ -154,8 +154,19 @@ fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue {
     }
 }
 
+fn integer_result(types: &mut TypeTable, number: i64, output: TypeId) -> ProjectValue {
+    let ty = insert_type(
+        types,
+        SqlType {
+            nullable: false,
+            ..types.types[output.0 as usize].clone()
+        },
+    );
+    as_output(&TableOperand::Integer { ty, value: number }, output)
+}
+
 pub(super) fn substitute<'a>(
-    types: &TypeTable,
+    types: &mut TypeTable,
     values: impl IntoIterator<Item = &'a mut ProjectValue>,
     known: impl Fn(u32) -> Option<KnownValue>,
 ) -> bool {
@@ -177,12 +188,14 @@ pub(super) fn substitute<'a>(
                 position,
                 ..
             } => {
+                let mut replaced_column = false;
                 for arg in &mut *arguments {
                     match arg {
                         TableOperand::Column(col) => {
                             if let Some(value) = known(col.field) {
                                 changed = true;
                                 *arg = value.operand();
+                                replaced_column = true;
                             }
                         }
                         TableOperand::Computed(inner) => {
@@ -203,6 +216,19 @@ pub(super) fn substitute<'a>(
                         }
                         _ => {}
                     }
+                }
+                if replaced_column
+                    && *key == "SqlStdOperatorTable.CAST"
+                    && let [TableOperand::Integer { value: number, .. }] = arguments.as_slice()
+                    && let TypeKind::Integer {
+                        width,
+                        signed: true,
+                    } = types.types[ty.0 as usize].kind
+                    && width.contains_signed(*number)
+                {
+                    let replacement = integer_result(types, *number, *ty);
+                    folded.push((value, replacement));
+                    continue;
                 }
                 let [left, right] = arguments.as_slice() else {
                     continue;
@@ -260,7 +286,10 @@ pub(super) fn substitute<'a>(
                     _ => None,
                 };
                 if let Some(operand) = identity {
-                    let mut simplified = as_output(operand, *ty);
+                    let mut simplified = match operand {
+                        TableOperand::Integer { value, .. } => integer_result(types, *value, *ty),
+                        _ => as_output(operand, *ty),
+                    };
                     if let ProjectValue::Call {
                         position: cast_pos, ..
                     } = &mut simplified
@@ -272,15 +301,13 @@ pub(super) fn substitute<'a>(
                     *value = simplified;
                     continue;
                 }
-                let (Some(l), Some(r), TableOperand::Integer { ty: literal_ty, .. }) =
-                    (lhs, rhs, left)
-                else {
+                let (Some(l), Some(r)) = (lhs, rhs) else {
                     continue;
                 };
                 let TypeKind::Integer {
                     width,
                     signed: true,
-                } = types.types[literal_ty.0 as usize].kind
+                } = types.types[ty.0 as usize].kind
                 else {
                     continue;
                 };
@@ -292,13 +319,7 @@ pub(super) fn substitute<'a>(
                     _ => continue,
                 };
                 if let Some(number) = result.filter(|n| width.contains_signed(*n)) {
-                    let replacement = as_output(
-                        &TableOperand::Integer {
-                            ty: *literal_ty,
-                            value: number,
-                        },
-                        *ty,
-                    );
+                    let replacement = integer_result(types, number, *ty);
                     folded.push((value, replacement));
                 } else {
                     evaluation_failed = true;

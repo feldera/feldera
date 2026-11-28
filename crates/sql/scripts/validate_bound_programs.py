@@ -30,6 +30,23 @@ NUMERIC_COLUMN_CASES["decimal_sign_and_abs"] = (
     " CREATE VIEW v AS SELECT SIGN(a), SIGN(b), ABS(a), ABS(b) FROM t;"
 )
 
+INTEGER_PROJECTION_CASES = {
+    name: f"CREATE TABLE t({columns}); CREATE VIEW v AS SELECT {projection} FROM t{predicate};"
+    for name, columns, projection, predicate in (
+        ("widen_columns", "a SMALLINT, b BIGINT NOT NULL", "a+b, b+a, a-b, b-a, a*b, b*a, a/b, b/a", ""),
+        ("widen_nullable", "a SMALLINT, b BIGINT", "a+b, b/a", ""),
+        ("widen_required", "a SMALLINT NOT NULL, b BIGINT NOT NULL", "a+b, b/a", ""),
+        ("widen_literals", "a BIGINT, b SMALLINT NOT NULL", "a+2, 3+a, b-2, 4-b, a*3, 3*a, a/3, 3/a, 3000000000/b", ""),
+        ("widen_identities", "a SMALLINT", "a+0, 0+a, a-0, a*1, 1*a, a/1", ""),
+        ("signed_operands", "a INT", "(a)+(-2), (-2)*(a), (+7)-a, a/(+7)", ""),
+        ("null_operands", "a INT", "a+NULL, NULL/a, NULL*a, a+CAST(NULL AS BIGINT), CAST(NULL AS SMALLINT)*a", ""),
+        ("zero_divisor", "a INT, b INT NOT NULL", "a*0, a/0, b/3", ""),
+        ("widen_bound_constant", "a SMALLINT", "a+1, a+2147483648, 2147483648-a, a/1", " WHERE a=2"),
+        ("fold_at_int_limit", "a INT", "a+2147483648, a*2, a/2", " WHERE a=2147483647"),
+        ("widen_bound_null", "a SMALLINT, b BIGINT", "a+b, a+1", " WHERE a IS NULL"),
+    )
+}
+
 INTEGER_COMPARISONS = {
     name: f"CREATE TABLE t(a {left}, b {right}); CREATE VIEW v AS SELECT a FROM t AS i WHERE {predicate};"
     for name, left, right, predicate in (
@@ -699,6 +716,7 @@ CASES = {
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,
+    **INTEGER_PROJECTION_CASES,
     **INTEGER_COMPARISONS,
     **TRIGONOMETRIC_CASES,
     **APPROXIMATE_LITERAL_CASES,

@@ -288,7 +288,25 @@ impl<'a> DeclarationTokens<'a> {
             let keyword = self.prefix_keyword(expr.span(), &[Keyword::CAST])?;
             return self.call_span(keyword, enclosing);
         }
-        self.parenthesized_span(inner.span(), enclosing)
+        let mut span = inner.span();
+        if matches!(
+            inner,
+            Expr::UnaryOp {
+                op: sqlparser_064::ast::UnaryOperator::Plus
+                    | sqlparser_064::ast::UnaryOperator::Minus,
+                ..
+            }
+        ) {
+            let first = self.tokens.partition_point(|t| t.span.start < span.start);
+            if let Some(sign) = first
+                .checked_sub(1)
+                .and_then(|index| self.tokens.get(index))
+                && matches!(sign.token, Token::Plus | Token::Minus)
+            {
+                span.start = sign.span.start;
+            }
+        }
+        self.parenthesized_span(span, enclosing)
     }
 
     fn parenthesized_span(&self, span: Span, enclosing: usize) -> Result<Span, Failure> {

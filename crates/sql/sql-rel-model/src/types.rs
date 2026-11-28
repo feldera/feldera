@@ -477,6 +477,35 @@ impl CharacterMetadata {
 }
 
 impl TypeKind {
+    /// Select the common kind for native-width arithmetic on equal numeric types
+    /// or signed integers of different widths. Rex retains the original operands.
+    pub fn common_numeric_operand<'a>(&'a self, other: &'a Self) -> Option<&'a Self> {
+        match (self, other) {
+            (
+                ty @ (Self::Integer { .. }
+                | Self::Float {
+                    flavor: FloatFlavor::Real | FloatFlavor::Double,
+                }),
+                rhs,
+            ) if ty == rhs => Some(ty),
+            (
+                Self::Integer {
+                    width: left,
+                    signed: true,
+                },
+                Self::Integer {
+                    width: right,
+                    signed: true,
+                },
+            ) => Some(if left.bits() < right.bits() {
+                other
+            } else {
+                self
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn references(&self) -> Vec<TypeId> {
         match self {
             Self::Array { element, .. } | Self::Multiset { element, .. } => vec![*element],

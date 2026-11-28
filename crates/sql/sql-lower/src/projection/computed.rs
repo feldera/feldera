@@ -121,6 +121,12 @@ impl Operand {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WidenOperand {
+    field: &'static str,
+    share_result_type: bool,
+}
+
 enum Call {
     Comparison {
         left: Operand,
@@ -141,7 +147,7 @@ enum Call {
         symbol: &'static str,
         opcode: BinaryOp,
         reuse_left_type: bool,
-        widen_right: bool,
+        widening: Option<WidenOperand>,
     },
     DateDiff(Box<DateDiff>),
     Temporal(Box<TemporalCall>),
@@ -460,23 +466,22 @@ impl Computed {
                 };
                 let left_type = ty(left);
                 let right_type = ty(right);
-                // A scale factor remains an INTEGER Rex literal even when
-                // the interval count and product are BIGINT.
-                let widen_right = matches!((&left_type.kind, &right_type.kind),
-                    (TypeKind::Integer { width: left, signed: true }, TypeKind::Integer { width: right, signed: true })
-                        if left.bits() > right.bits())
-                    && matches!(
-                        program.expressions.expressions[right.0 as usize].kind,
-                        ObjectKind::Literal { .. }
-                    )
-                    && opcode == BinaryOp::Mul;
                 operation_nullable = left_type.nullable || right_type.nullable;
-                if left_type.kind != result.kind
-                    || (!widen_right && right_type.kind != result.kind)
-                    || (!result.nullable && operation_nullable)
-                {
+                if left_type.kind.common_numeric_operand(&right_type.kind) != Some(&result.kind) {
                     return Err(Error(
-                        "arithmetic result differs from the inferred common operand type".into(),
+                        "arithmetic result differs from the common operand type".into(),
+                    ));
+                }
+                let widening = [("left", left_type), ("right", right_type)]
+                    .into_iter()
+                    .find(|(_, ty)| ty.kind != result.kind)
+                    .map(|(field, ty)| WidenOperand {
+                        field,
+                        share_result_type: ty.nullable == operation_nullable,
+                    });
+                if !result.nullable && operation_nullable {
+                    return Err(Error(
+                        "nullable arithmetic requires a nullable result".into(),
                     ));
                 }
                 Call::Arithmetic {
@@ -484,8 +489,9 @@ impl Computed {
                     right: Operand::resolve(program, right, budget, child_depth)?,
                     symbol,
                     opcode,
-                    widen_right,
+                    widening,
                     reuse_left_type: opcode == BinaryOp::Div
+                        && widening.is_none()
                         && left_type.nullable == operation_nullable,
                 }
             }
@@ -618,12 +624,12 @@ impl Computed {
                 ref left,
                 ref right,
                 symbol,
-                widen_right,
+                widening,
                 ..
             } => format!(
                 "{symbol}({}, {})",
-                left.arithmetic_digest(right, !widen_right),
-                right.arithmetic_digest(left, !widen_right)
+                left.arithmetic_digest(right, widening.is_none()),
+                right.arithmetic_digest(left, widening.is_none())
             ),
             Call::Comparison {
                 ref left,
@@ -812,7 +818,7 @@ impl Computed {
                 ref right,
                 opcode,
                 reuse_left_type,
-                widen_right,
+                widening,
                 ..
             } => {
                 let mut expr = ids.node("DBSPBinaryExpression", &self.position);
@@ -824,15 +830,28 @@ impl Computed {
                 expr["type"] = if reuse_left_type {
                     let reference = crate::view::reference(&expr["left"]["type"])?;
                     std::mem::replace(&mut expr["left"]["type"], reference)
-                } else if opcode == BinaryOp::Div {
-                    self.result.type_node(ids)
-                } else {
+                } else if opcode != BinaryOp::Div {
                     self.result.node(ids)
+                } else if matches!(left, Operand::Integer(_)) {
+                    // Division inherits the generated source of a literal dividend.
+                    self.result.type_node_with_origin(ids, true)
+                } else {
+                    self.result.type_node(ids)
                 };
-                if widen_right {
-                    let ty = crate::view::reference(&expr["type"])?;
-                    let right = expr["right"].take();
-                    expr["right"] = cast(ids, &self.position, right, ty);
+                if let Some(widen) = widening {
+                    // The widened operand keeps its own nullability. A required
+                    // operand in a nullable operation gets a distinct type object.
+                    let ty = if widen.share_result_type {
+                        crate::view::reference(&expr["type"])?
+                    } else {
+                        let mut ty = self
+                            .result
+                            .type_node_with_origin(ids, expr["type"]["sourceEmpty"] == true);
+                        ty["mayBeNull"] = false.into();
+                        ty
+                    };
+                    let source = expr[widen.field].take();
+                    expr[widen.field] = cast(ids, &self.position, source, ty);
                 }
                 expr
             }

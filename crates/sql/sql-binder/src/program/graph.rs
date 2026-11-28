@@ -197,7 +197,7 @@ impl TableOperand {
         Self::Computed(Box::new(ProjectValue::Literal { ty, value }))
     }
 
-    fn ty(&self) -> TypeId {
+    pub(super) fn ty(&self) -> TypeId {
         match self {
             Self::Null(ty) => *ty,
             Self::Column(input) => input.ty,

@@ -1,6 +1,7 @@
 //! Bind projections over one plain user table.
 
 mod aggregate;
+mod arithmetic;
 mod attributes;
 mod compute;
 mod constants;

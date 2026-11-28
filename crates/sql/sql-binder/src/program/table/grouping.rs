@@ -201,7 +201,7 @@ impl Grouping {
         let root = program.table.relations;
         let mut values = self.outputs.clone();
         let known = |i: u32| KnownValue::from_project(&self.keys[i as usize].value);
-        substitute(&program.table.type_table, &mut values, known);
+        substitute(&mut program.table.type_table, &mut values, known);
         let projected_row = if let Some(distinct) = &self.distinct_outputs {
             distinct.append(program, view_row, &values);
             distinct.row
@@ -314,7 +314,7 @@ impl DistinctOutputs {
     fn append(&self, program: &mut Program, view_row: TypeId, values: &[ProjectValue]) {
         if self.unique.len() != self.outputs.len() {
             let mut outputs = self.outputs.clone();
-            substitute(&program.table.type_table, &mut outputs, |i| {
+            substitute(&mut program.table.type_table, &mut outputs, |i| {
                 KnownValue::from_project(&values[self.unique[i as usize]])
             });
             append_table_project(program, view_row, self.row, &outputs);

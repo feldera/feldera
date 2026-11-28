@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Expr, Failure, Spanned,
-    frel::{CALCITE, FELDERA, arithmetic_key},
+    frel::{CALCITE, FELDERA},
     program::{extract, graph::insert_type, literal::Cell, source::DeclarationTokens},
     scalar_args, unsupported,
 };
@@ -14,7 +14,9 @@ use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::{ABS_KEY, ArrayTransform, INTERNAL_REGISTRY, NON_BMP_LITERAL_KEY, SIGN_KEY, Truncation},
+    operators::{
+        ABS_KEY, ArrayTransform, INTERNAL_REGISTRY, NON_BMP_LITERAL_KEY, SIGN_KEY, Truncation,
+    },
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -103,43 +105,7 @@ pub(super) fn projection(
             )
         }
         Expr::BinaryOp { left, op, right } => {
-            let left = argument(left)?;
-            let right = argument(right)?;
-            let left_type = &types.types[left.ty.0 as usize];
-            let right_type = &types.types[right.ty.0 as usize];
-            if left_type.kind != right_type.kind {
-                return Err(unsupported(
-                    "arithmetic between different column types requires coercion",
-                ));
-            }
-            let checked = match left_type.kind {
-                TypeKind::Integer { .. } => true,
-                TypeKind::Float {
-                    flavor: FloatFlavor::Real | FloatFlavor::Double,
-                } => false,
-                _ => {
-                    return Err(unsupported(
-                        "arithmetic requires integer, REAL or DOUBLE columns",
-                    ));
-                }
-            };
-            let key = arithmetic_key(&op.to_string(), checked)?;
-            let mut result = left_type.clone();
-            result.nullable |= right_type.nullable;
-            let ty = insert_type(types, result);
-            let (left_pretty, left_diagnostic) = render(left);
-            let (right_pretty, right_diagnostic) = render(right);
-            (
-                ProjectValue::Call {
-                    registry: CALCITE,
-                    key,
-                    arguments: vec![TableOperand::Column(left), TableOperand::Column(right)],
-                    ty,
-                    position: ObjectPosition::user(tokens.coordinates(expression.span())?),
-                },
-                format!("{left_pretty} {op} {right_pretty}"),
-                format!("({left_diagnostic} {op} {right_diagnostic})"),
-            )
+            super::arithmetic::bind(types, left, op, right, argument, render, tokens)?
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
