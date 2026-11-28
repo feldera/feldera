@@ -20,6 +20,7 @@ mod string_slice;
 mod table;
 mod text_function;
 mod timestamp_diff;
+mod truncation;
 mod values;
 
 pub use table::bind_table_program;
@@ -211,9 +212,10 @@ fn constant_select(
     let fold = projections.len() == 1
         || !projections.iter().any(|(expr, _)| {
             let (inner, _) = without_parentheses(expr);
-            matches!(inner, super::Expr::BinaryOp { .. })
-                && super::bind(expr, &scope, 0)
-                    .is_ok_and(|bound| super::constant::runtime_error(&bound))
+            truncation::fold_overflows(inner)
+                || matches!(inner, super::Expr::BinaryOp { .. })
+                    && super::bind(expr, &scope, 0)
+                        .is_ok_and(|bound| super::constant::runtime_error(&bound))
         });
     let mut reduced = false;
     for (index, (expr, alias)) in projections.into_iter().enumerate() {
@@ -461,6 +463,10 @@ fn constant_call(
         return string_slice::bind(program, &name, &arguments, fold).map(Some);
     }
     let position = || tokens.call_position(function.name.span(), enclosing);
+    if let Some(function) = feldera_sql_rel_model::operators::Truncation::named(&name) {
+        return truncation::bind(program, tokens, function, &arguments, position()?, fold)
+            .map(Some);
+    }
     if let Some(function) = feldera_sql_rel_model::operators::TextFunction::named(&name) {
         return text_function::bind(program, function, &arguments, tokens, position()?, fold)
             .map(Some);

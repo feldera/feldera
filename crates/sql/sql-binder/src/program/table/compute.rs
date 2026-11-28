@@ -14,7 +14,7 @@ use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::ABS_KEY,
+    operators::{ABS_KEY, Truncation},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -82,22 +82,18 @@ pub(super) fn projection(
                 tokens.prefix_keyword(expr.span(), &[sqlparser_064::keywords::Keyword::EXTRACT])?;
             let (pretty, diagnostic) = render(input);
             let display = |column| format!("EXTRACT({field} FROM {column})");
-            let text = (display(pretty), display(diagnostic));
-            let (flag_ty, value) = extract::flag(types, field);
-            let flag = ProjectValue::Literal { ty: flag_ty, value };
+            let (pretty, diagnostic) = (display(pretty), display(diagnostic));
+            let flag = TableOperand::time_unit(types, field);
             (
                 ProjectValue::Call {
                     registry: CALCITE,
                     key: "SqlStdOperatorTable.EXTRACT",
-                    arguments: vec![
-                        TableOperand::Computed(Box::new(flag)),
-                        TableOperand::Column(input),
-                    ],
+                    arguments: vec![flag, TableOperand::Column(input)],
                     ty,
                     position: ObjectPosition::user(tokens.call_position(keyword, 0)?),
                 },
-                text.0,
-                text.1,
+                pretty,
+                diagnostic,
             )
         }
         Expr::BinaryOp { left, op, right } => {
@@ -141,36 +137,55 @@ pub(super) fn projection(
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
-            let [source] = arguments.as_slice() else {
-                return Err(unsupported("expected one ABS argument"));
-            };
-            let input = argument(source)?;
-            let ty = input.ty;
-            if !name.eq_ignore_ascii_case("ABS")
-                || !matches!(
-                    types.types[ty.0 as usize].kind,
-                    TypeKind::Integer { .. }
-                        | TypeKind::Float {
-                            flavor: FloatFlavor::Real | FloatFlavor::Double
-                        }
+            if let Some(truncation) = Truncation::named(&name.to_ascii_uppercase()) {
+                let &[value, unit] = arguments.as_slice() else {
+                    return Err(unsupported(
+                        "expected a temporal column and truncation unit",
+                    ));
+                };
+                let input = argument(value)?;
+                crate::program::truncation::column(
+                    types,
+                    truncation,
+                    unit,
+                    input,
+                    render(input),
+                    tokens.call_position(function.name.span(), 0)?,
+                )?
+            } else {
+                let [source] = arguments.as_slice() else {
+                    return Err(unsupported("expected one ABS argument"));
+                };
+                let input = argument(source)?;
+                let ty = input.ty;
+                if !name.eq_ignore_ascii_case("ABS")
+                    || !matches!(
+                        types.types[ty.0 as usize].kind,
+                        TypeKind::Integer { .. }
+                            | TypeKind::Float {
+                                flavor: FloatFlavor::Real | FloatFlavor::Double
+                            }
+                    )
+                {
+                    return Err(unsupported(
+                        "expected ABS of an integer, REAL or DOUBLE column",
+                    ));
+                }
+                let (pretty, diagnostic) = render(input);
+                (
+                    ProjectValue::Call {
+                        registry: FELDERA,
+                        key: ABS_KEY,
+                        arguments: vec![TableOperand::Column(input)],
+                        ty,
+                        position: ObjectPosition::user(
+                            tokens.call_position(function.name.span(), 0)?,
+                        ),
+                    },
+                    format!("ABS({pretty})"),
+                    format!("ABS({diagnostic})"),
                 )
-            {
-                return Err(unsupported(
-                    "expected ABS of an integer, REAL or DOUBLE column",
-                ));
             }
-            let (pretty, diagnostic) = render(input);
-            (
-                ProjectValue::Call {
-                    registry: FELDERA,
-                    key: ABS_KEY,
-                    arguments: vec![TableOperand::Column(input)],
-                    ty,
-                    position: ObjectPosition::user(tokens.call_position(function.name.span(), 0)?),
-                },
-                format!("ABS({pretty})"),
-                format!("ABS({diagnostic})"),
-            )
         }
         _ => return Err(unsupported("expression outside the computed table slice")),
     };

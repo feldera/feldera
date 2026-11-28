@@ -51,21 +51,6 @@ pub enum Input<'a> {
     Checkpoint,
 }
 
-/// Constant rows acquire their runtime types while compiling the relation,
-/// before the compiler visits the view declaration.
-fn has_values_input(program: &Program, root: u32) -> bool {
-    use feldera_sql_rel_model::relation_properties::Properties;
-    let properties = |id: u32| &program.properties.relations[id as usize].fields;
-    match properties(root) {
-        Properties::Values { .. } => true,
-        Properties::Project { .. } => matches!(
-            program.producers.relations[root as usize].inputs.as_slice(),
-            &[input] if matches!(properties(input), Properties::Values { .. })
-        ),
-        _ => false,
-    }
-}
-
 /// Lower the supported default-profile table declarations and table-scan views.
 pub fn lower_program(
     program: &Program,
@@ -251,8 +236,16 @@ pub fn lower_program(
                     messages,
                 )?;
             }
+            // The reference converts the row type of a VALUES or projection
+            // at the relational node, before visiting the view declaration.
+            use feldera_sql_rel_model::relation_properties::Properties;
             let position = match statement {
-                Statement::CreateView { root, .. } if has_values_input(program, root.relation) => {
+                Statement::CreateView { root, .. }
+                    if matches!(
+                        program.properties.relations[root.relation as usize].fields,
+                        Properties::Values { .. } | Properties::Project { .. }
+                    ) =>
+                {
                     source_table::range(0, 0, 0, 0)
                 }
                 _ => source_table::statement_position(source),

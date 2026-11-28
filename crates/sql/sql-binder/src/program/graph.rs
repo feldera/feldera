@@ -2,7 +2,7 @@
 
 use super::{Failure, USER, unsupported};
 use feldera_sql_rel_model::{
-    TypeId,
+    TypeId, TypeTable,
     catalog::{Scan, Table},
     expression_objects::{
         Environment, EnvironmentId, ExpressionObject, ObjectKind, ObjectPosition, RelationUse,
@@ -192,6 +192,11 @@ pub(super) enum TableOperand {
 }
 
 impl TableOperand {
+    pub(super) fn time_unit(types: &mut TypeTable, field: String) -> Self {
+        let (ty, value) = time_unit_flag(types, field);
+        Self::Computed(Box::new(ProjectValue::Literal { ty, value }))
+    }
+
     fn ty(&self) -> TypeId {
         match self {
             Self::Null(ty) => *ty,
@@ -524,6 +529,24 @@ pub(super) fn append_constant_call(
     root
 }
 
+pub(super) fn time_unit_flag(types: &mut TypeTable, name: String) -> (TypeId, LiteralValue) {
+    let ty = insert_type(
+        types,
+        SqlType {
+            nullable: false,
+            kind: TypeKind::Symbol {},
+            origin: Origin::Absent {},
+        },
+    );
+    (
+        ty,
+        LiteralValue::Symbol {
+            domain: "time_unit_range".into(),
+            name,
+        },
+    )
+}
+
 pub(super) fn append_integer(program: &mut Program, ty: TypeId, value: i64) -> ExprId {
     append_literal(
         program,
@@ -638,7 +661,7 @@ fn append_relation(
     });
 }
 
-pub(super) fn insert_type(types: &mut feldera_sql_rel_model::TypeTable, ty: SqlType) -> TypeId {
+pub(super) fn insert_type(types: &mut TypeTable, ty: SqlType) -> TypeId {
     if let Some(index) = types.types.iter().position(|known| known == &ty) {
         return TypeId(index as u32);
     }

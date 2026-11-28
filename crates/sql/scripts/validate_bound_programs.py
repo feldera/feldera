@@ -114,6 +114,28 @@ INTERVAL_ARITHMETIC_CASES = {
                           " TIMESTAMP '2024-01-31 00:00:00.123456' - INTERVAL '0.123456' SECOND AS m;",
 }
 
+TEMPORAL_TRUNCATION_CASES = {
+    "truncate_columns": "CREATE TABLE t(d DATE NOT NULL, ts TIMESTAMP, tm TIME);"
+                        " CREATE VIEW v AS SELECT DATE_TRUNC(d, QUARTER), TIMESTAMP_TRUNC(ts, SECOND),"
+                        " TIME_TRUNC(tm, MINUTE) FROM t;",
+    "truncate_filtered_dates": "CREATE TABLE t(d DATE, ts TIMESTAMP);"
+                               " CREATE VIEW v AS SELECT DATE_TRUNC(d, YEAR), DATE_TRUNC(ts, YEAR) FROM t WHERE d IS NULL;",
+    "truncate_dates": "CREATE VIEW v AS SELECT DATE_TRUNC(DATE '2000-01-01', CENTURY),"
+                      " DATE_TRUNC(DATE '2001-05-23', QUARTER), DATE_TRUNC(DATE '2017-01-01', ISOYEAR),"
+                      " DATE_TRUNC(DATE '2000-01-01', WEEK), DATE_TRUNC(CAST(NULL AS DATE), DAY);",
+    "truncate_before_year_one": "CREATE VIEW v AS SELECT DATE_TRUNC(DATE '0001-01-01', WEEK),"
+                                " DATE_TRUNC(DATE '2020-01-01', YEAR), 1+2;",
+    "truncate_clocks": "CREATE VIEW v AS SELECT DATE_TRUNC(TIMESTAMP '1999-12-31 23:59:59.123', MONTH),"
+                       " TIME_TRUNC(TIME '12:34:56.123456', SECOND),"
+                       " TIMESTAMP_TRUNC(TIMESTAMP '1999-12-31 23:59:59.9', MINUTE);",
+    "truncate_null_clocks": "CREATE VIEW v AS SELECT DATE_TRUNC(CAST(NULL AS TIMESTAMP), WEEK),"
+                            " TIME_TRUNC(CAST(NULL AS TIME), HOUR), TIMESTAMP_TRUNC(CAST(NULL AS DATE), YEAR);",
+    "truncate_promoted_columns": "CREATE TABLE t(d DATE NOT NULL, n DATE); CREATE VIEW v AS SELECT TIMESTAMP_TRUNC(d, SECOND), TIMESTAMP_TRUNC(n, WEEK) FROM t;",
+    "truncate_promoted_null_column": "CREATE TABLE t(d DATE); CREATE VIEW v AS SELECT TIMESTAMP_TRUNC(d, HOUR) FROM t WHERE d IS NULL;",
+    "truncate_promoted_date": "CREATE VIEW v AS SELECT TIMESTAMP_TRUNC(DATE '1970-01-02', HOUR),"
+                              " TIMESTAMP_TRUNC(DATE '2000-02-29', ISOYEAR);",
+}
+
 EXTRACT_CASES = {
     "extract_columns": "CREATE TABLE t(d DATE NOT NULL, ts TIMESTAMP, tm TIME);"
                        " CREATE VIEW v AS SELECT EXTRACT(DAYOFYEAR FROM t.d) AS day_number,"
@@ -406,6 +428,7 @@ CASES = {
     **LITERAL_ARRAY_CASES,
     **TIMESTAMP_DIFF_CASES,
     **EXTRACT_CASES,
+    **TEMPORAL_TRUNCATION_CASES,
     **INTERVAL_ARITHMETIC_CASES,
     **TABLE_PROPERTY_CASES,
     **COLUMN_VALUE_CASES,

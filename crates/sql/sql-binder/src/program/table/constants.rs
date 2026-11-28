@@ -174,20 +174,42 @@ pub(super) fn substitute<'a>(
                 ..
             } => {
                 for arg in &mut *arguments {
-                    if let TableOperand::Column(col) = arg
-                        && let Some(integer) = known(col.field)
-                    {
-                        *arg = integer.operand();
+                    match arg {
+                        TableOperand::Column(col) => {
+                            if let Some(value) = known(col.field) {
+                                *arg = value.operand();
+                            }
+                        }
+                        TableOperand::Computed(inner) => {
+                            // An implicit cast of a column known to be NULL reduces to
+                            // a typed NULL before evaluating the enclosing function.
+                            if let ProjectValue::Call {
+                                key: "SqlStdOperatorTable.CAST",
+                                arguments,
+                                ty,
+                                ..
+                            } = inner.as_ref()
+                                && let [TableOperand::Column(col)] = arguments.as_slice()
+                                && matches!(known(col.field), Some(KnownValue::Null(_)))
+                            {
+                                *arg = TableOperand::Null(*ty);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 let [left, right] = arguments.as_slice() else {
                     continue;
                 };
                 if matches!(left, TableOperand::Null(_)) || matches!(right, TableOperand::Null(_)) {
-                    // The executor reduces EXTRACT on DATE, including a DATE
+                    // The executor reduces EXTRACT and DATE_TRUNC on a DATE
                     // proved null by a filter. TIME and TIMESTAMP stay calls.
-                    if *key == "SqlStdOperatorTable.EXTRACT"
-                        && let TableOperand::Null(input) = right
+                    let date_arg = match *key {
+                        "SqlStdOperatorTable.EXTRACT" => Some(right),
+                        "SqlLibraryOperators.DATE_TRUNC" => Some(left),
+                        _ => None,
+                    };
+                    if let Some(TableOperand::Null(input)) = date_arg
                         && matches!(types.types[input.0 as usize].kind, TypeKind::Date {})
                     {
                         let replacement = ProjectValue::Null(*ty);

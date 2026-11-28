@@ -7,9 +7,11 @@
 mod date_diff;
 mod extract;
 mod text_function;
+mod truncation;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
 pub use text_function::TextFunction;
+pub use truncation::Truncation;
 
 use crate::{
     TypeId, TypeTable, ValidationError,

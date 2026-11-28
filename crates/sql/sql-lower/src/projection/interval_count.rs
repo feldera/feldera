@@ -60,13 +60,13 @@ pub(super) fn cast(ids: &mut Ids, position: &Value, source: Value, ty: Value) ->
     expr
 }
 
-struct Datetime {
+pub(super) struct Datetime {
     literal: TemporalLiteral,
     timestamp_cast: Option<(u32, Value)>,
 }
 
 impl Datetime {
-    fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
+    pub(super) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
         let expr = &program.expressions.expressions[id.0 as usize];
         let ty = &program.table.type_table.types[expr.ty.0 as usize];
         let (literal, timestamp_cast) = if matches!(expr.kind, ObjectKind::Call { .. }) {
@@ -89,14 +89,12 @@ impl Datetime {
             (expr, None)
         };
         let ObjectKind::Literal { literal: value } = &literal.kind else {
-            return Err(Error(
-                "expected a datetime literal in interval subtraction".into(),
-            ));
+            return Err(Error("expected a datetime literal".into()));
         };
         let source = &program.table.type_table.types[literal.ty.0 as usize];
         if ty.nullable || source.nullable {
             return Err(Error(
-                "nullable datetime subtraction is outside the supported projections".into(),
+                "expected a nonnullable datetime literal or cast".into(),
             ));
         }
         let literal = TemporalLiteral::resolve(&source.kind, &value.value)?;
@@ -117,7 +115,7 @@ impl Datetime {
             .map_or(self.literal.kind, |(p, _)| TemporalKind::Timestamp(*p))
     }
 
-    fn digest(&self) -> String {
+    pub(super) fn digest(&self) -> String {
         let value = self.literal.typed_digest();
         match self.timestamp_cast {
             Some((p, _)) => format!("CAST({value}):TIMESTAMP({p}) NOT NULL"),
@@ -125,14 +123,14 @@ impl Datetime {
         }
     }
 
-    fn sql(&self) -> String {
+    pub(super) fn sql(&self) -> String {
         match self.timestamp_cast {
             Some((p, _)) => format!("CAST({} AS TIMESTAMP({p}))", self.literal.sql),
             None => self.literal.sql.clone(),
         }
     }
 
-    fn lower(&self, ids: &mut Ids) -> Value {
+    pub(super) fn lower(&self, ids: &mut Ids) -> Value {
         let mut expr = self.literal.expression(ids);
         expr["type"] = self.literal.kind.lower_type(ids);
         if let Some((_, pos)) = &self.timestamp_cast {

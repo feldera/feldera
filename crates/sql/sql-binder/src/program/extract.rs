@@ -60,7 +60,7 @@ pub(super) fn bind(
     } else {
         let keyword = tokens.prefix_keyword(argument.span(), &[Keyword::EXTRACT])?;
         let position = tokens.call_position(keyword, enclosing)?;
-        let (symbol, literal) = flag(&mut program.table.type_table, field);
+        let (symbol, literal) = graph::time_unit_flag(&mut program.table.type_table, field);
         let flag = graph::append_literal(program, symbol, literal);
         let (value, _) = cell.emit(program, tokens, argument)?;
         graph::append_constant_call(
@@ -112,24 +112,6 @@ pub(super) fn result_type(
             origin: Origin::Absent {},
         },
     ))
-}
-
-pub(super) fn flag(types: &mut TypeTable, name: String) -> (TypeId, LiteralValue) {
-    let ty = graph::insert_type(
-        types,
-        SqlType {
-            nullable: false,
-            kind: TypeKind::Symbol {},
-            origin: Origin::Absent {},
-        },
-    );
-    (
-        ty,
-        LiteralValue::Symbol {
-            domain: "time_unit_range".into(),
-            name,
-        },
-    )
 }
 
 fn date_part(field: &str, days: i32) -> Result<i64, Failure> {

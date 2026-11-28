@@ -4,12 +4,12 @@
 mod array;
 mod computed;
 mod date_diff;
-mod extract;
 mod field;
 mod interval_count;
 mod literal;
 mod regex;
 mod rounding;
+mod temporal;
 mod text_function;
 mod trigonometric;
 pub(super) use field::{aliased, quote, Field};

@@ -3,9 +3,9 @@
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
     date_diff::DateDiff,
-    extract::Extract,
-    interval_count::{cast, IntervalCount},
+    interval_count::{cast, Datetime, IntervalCount},
     rounding::RoundingCall,
+    temporal::{Operation, TemporalCall},
     text_function::TextCall,
     trigonometric::TrigonometricArgument,
 };
@@ -19,9 +19,9 @@ use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
-    operators::{OperatorObject, ABS_KEY},
+    operators::{OperatorObject, Truncation, ABS_KEY},
     program::Program,
-    types::{FloatFlavor, TypeKind},
+    types::{FloatFlavor, Precision, TimeZone, TypeKind},
     ValidationLimits,
 };
 use serde_json::{json, Value};
@@ -143,7 +143,7 @@ enum Call {
         widen_right: bool,
     },
     DateDiff(Box<DateDiff>),
-    Extract(Box<Extract>),
+    Temporal(Box<TemporalCall>),
     Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
     TextFunction(Box<TextCall>),
@@ -155,7 +155,8 @@ enum Call {
         name: String,
         argument: Box<TrigonometricArgument>,
     },
-    IntegerCast {
+    DatetimeCast(Box<Datetime>),
+    ColumnCast {
         field: usize,
         sql_type: &'static str,
         required: bool,
@@ -172,7 +173,7 @@ impl Computed {
         Self::from_expr(program, id, &mut limits.references, limits.depth)
     }
 
-    fn from_expr(
+    pub(super) fn from_expr(
         program: &Program,
         id: ExprId,
         budget: &mut usize,
@@ -235,7 +236,28 @@ impl Computed {
                 )?))
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.EXTRACT", &[unit, value]) => {
-                Call::Extract(Box::new(Extract::resolve(program, unit, value, result)?))
+                Call::Temporal(Box::new(TemporalCall::resolve(
+                    program,
+                    Operation::Extract,
+                    [unit, value],
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
+            ("calcite-s1-fixture", key, &[value, unit])
+                if let Some(function) = key
+                    .strip_prefix("SqlLibraryOperators.")
+                    .and_then(Truncation::named) =>
+            {
+                Call::Temporal(Box::new(TemporalCall::resolve(
+                    program,
+                    Operation::Truncate(function),
+                    [unit, value],
+                    result,
+                    budget,
+                    child_depth,
+                )?))
             }
             ("calcite-s1-fixture", "SqlLibraryOperators.DATEDIFF", &[unit, start, end]) => {
                 Call::DateDiff(Box::new(DateDiff::resolve(
@@ -252,35 +274,43 @@ impl Computed {
             {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
-                let TypeKind::Integer {
-                    width,
-                    signed: true,
-                } = input.kind
-                else {
-                    return Err(Error("expected an integer column cast".into()));
+                let sql_type = match (&input.kind, &result.kind) {
+                    (
+                        TypeKind::Integer {
+                            width,
+                            signed: true,
+                        },
+                        TypeKind::Integer {
+                            width: target,
+                            signed: true,
+                        },
+                    ) if (input.nullable == result.nullable && width.bits() < target.bits())
+                        || (!input.nullable && result.nullable && width == target) =>
+                    {
+                        target.signed_sql_name()
+                    }
+                    (
+                        TypeKind::Date {},
+                        TypeKind::Timestamp {
+                            precision: Precision::Specified(6),
+                            zone: TimeZone::None,
+                        },
+                    ) if input.nullable == result.nullable => "TIMESTAMP(6)",
+                    _ => return Err(Error("unsupported column cast".into())),
                 };
-                let TypeKind::Integer {
-                    width: target,
-                    signed: true,
-                } = result.kind
-                else {
-                    return Err(Error("expected a signed integer cast target".into()));
-                };
-                let widen = input.nullable == result.nullable && width.bits() < target.bits();
-                let nullable = !input.nullable && result.nullable && width == target;
-                if !widen && !nullable {
-                    return Err(Error(
-                        "expected an integer widening or nullability cast".into(),
-                    ));
-                }
                 let ObjectKind::InputRef { object } = source.kind else {
                     unreachable!()
                 };
-                Call::IntegerCast {
+                Call::ColumnCast {
                     field: program.table.objects[object.0 as usize].field as usize,
-                    sql_type: target.signed_sql_name(),
+                    sql_type,
                     required: !result.nullable,
                 }
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_])
+                if matches!(result.kind, TypeKind::Timestamp { .. }) =>
+            {
+                Call::DatetimeCast(Box::new(Datetime::resolve(program, id)?))
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_]) => {
                 Call::IntervalCount(Box::new(IntervalCount::resolve(program, id)?))
@@ -538,14 +568,15 @@ impl Computed {
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
-            Call::Extract(ref call) => call.digest(),
+            Call::Temporal(ref call) => call.digest(),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
             Call::TextFunction(ref call) => call.render(false),
             Call::IntervalCount(ref count) => count.digest(),
+            Call::DatetimeCast(ref value) => value.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
             Call::Abs { ref argument, .. } => format!("abs({})", argument.digest()),
-            Call::IntegerCast {
+            Call::ColumnCast {
                 field,
                 sql_type,
                 required,
@@ -600,14 +631,15 @@ impl Computed {
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
-            Call::Extract(ref call) => call.sql(column)?,
+            Call::Temporal(ref call) => call.sql(column)?,
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
             Call::TextFunction(ref call) => call.render(true),
             Call::IntervalCount(ref count) => count.sql(),
+            Call::DatetimeCast(ref value) => value.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
             Call::Abs { ref argument, .. } => format!("ABS({})", argument.sql(column, 0)?),
-            Call::IntegerCast {
+            Call::ColumnCast {
                 field, sql_type, ..
             } => {
                 format!("CAST({} AS {sql_type})", column(field, 0)?)
@@ -689,10 +721,11 @@ impl Computed {
                 let value = argument.lower(ids)?;
                 self.apply(ids, argument.function(), vec![value])
             }
-            Call::Extract(ref call) => call.lower(ids, self, parameter)?,
+            Call::Temporal(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,
+            Call::DatetimeCast(ref value) => value.lower(ids),
             Call::IntervalCount(ref count) => {
                 let ty = self.result.node(ids);
                 count.lower(ids, ty)?
@@ -704,7 +737,7 @@ impl Computed {
                 let argument = argument.lower(ids, parameter)?;
                 self.apply(ids, function, vec![argument])
             }
-            Call::IntegerCast { field, .. } => {
+            Call::ColumnCast { field, .. } => {
                 let source = parameter.read(ids, field)?;
                 let ty = self.result.node(ids);
                 cast(ids, &self.position, source, ty)
