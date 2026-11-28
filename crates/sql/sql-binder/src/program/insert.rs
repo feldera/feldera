@@ -68,7 +68,7 @@ pub(super) fn bind(
         .map(|row| row.iter().map(InsertValue::literal).collect())
         .collect();
     let relation = if let Some(literals) = literals {
-        super::values::bind_literals(program, &literals)?.relation
+        super::values::bind_literals(program, &literals)?
     } else {
         let [cells] = rows.as_slice() else {
             return Err(unsupported(

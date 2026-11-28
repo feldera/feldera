@@ -57,6 +57,15 @@ fn write_type(
         Ok::<(), Error>(())
     };
     match &ty.kind {
+        TypeKind::Interval {
+            start,
+            end,
+            leading_precision,
+            fractional_precision,
+        } if spelling != Spelling::CastSql => {
+            text.push_str("INTERVAL ");
+            text.push_str(&start.qualifier_sql(*end, *leading_precision, *fractional_precision));
+        }
         TypeKind::Row {
             fields,
             struct_kind,
@@ -116,7 +125,12 @@ fn write_type(
                 text.push_str(name);
             }
             if let Some(precision) = descriptor["precision"].as_u64() {
-                if let TypeKind::Decimal {
+                if matches!(ty.kind, TypeKind::Interval { .. }) {
+                    let scale = descriptor["scale"]
+                        .as_u64()
+                        .expect("day-time interval scale");
+                    write!(text, "({precision}, {scale})").expect("string write");
+                } else if let TypeKind::Decimal {
                     explicit_scale: true,
                     scale,
                     ..

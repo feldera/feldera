@@ -146,6 +146,11 @@ enum Call {
     Temporal(Box<TemporalCall>),
     Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
+    IntervalCast {
+        literal: Box<crate::values::interval::IntervalLiteral>,
+        digest_type: String,
+        sql_type: String,
+    },
     TextFunction(Box<TextCall>),
     ArrayLength {
         name: &'static str,
@@ -267,10 +272,8 @@ impl Computed {
                 )?))
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
-                if matches!(
-                    program.expressions.expressions[arg.0 as usize].kind,
-                    ObjectKind::InputRef { .. }
-                ) =>
+                if let ObjectKind::InputRef { object } =
+                    program.expressions.expressions[arg.0 as usize].kind =>
             {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
@@ -298,13 +301,47 @@ impl Computed {
                     ) if input.nullable == result.nullable => "TIMESTAMP(6)",
                     _ => return Err(Error("unsupported column cast".into())),
                 };
-                let ObjectKind::InputRef { object } = source.kind else {
-                    unreachable!()
-                };
                 Call::ColumnCast {
                     field: program.table.objects[object.0 as usize].field as usize,
                     sql_type,
                     required: !result.nullable,
+                }
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
+                if let (TypeKind::Interval { start, .. }, ObjectKind::Literal { literal }) = (
+                    &result.kind,
+                    &program.expressions.expressions[arg.0 as usize].kind,
+                ) =>
+            {
+                let feldera_sql_rel_model::literals::LiteralValue::Interval { value, unit } =
+                    &literal.value
+                else {
+                    return Err(Error(
+                        "expected an interval literal in an interval cast".into(),
+                    ));
+                };
+                let types = &program.table.type_table;
+                let source = &types.types[literal.ty.0 as usize];
+                if !matches!(source.kind, TypeKind::Interval { start: from, .. } if from.is_year_month() == start.is_year_month())
+                {
+                    return Err(Error("interval cast crosses storage families".into()));
+                }
+                let mut digest_type = crate::values::type_name::render(types, expr.ty)?;
+                if !result.nullable {
+                    digest_type.push_str(" NOT NULL");
+                }
+                Call::IntervalCast {
+                    literal: Box::new(crate::values::interval::IntervalLiteral::resolve(
+                        &source.kind,
+                        value,
+                        *unit,
+                    )?),
+                    digest_type,
+                    sql_type: crate::values::type_name::format_type(
+                        types,
+                        expr.ty,
+                        crate::values::type_name::Spelling::CastSql,
+                    )?,
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_])
@@ -572,6 +609,11 @@ impl Computed {
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
             Call::TextFunction(ref call) => call.render(false),
+            Call::IntervalCast {
+                ref literal,
+                ref digest_type,
+                ..
+            } => format!("CAST({}):{digest_type}", literal.digest),
             Call::IntervalCount(ref count) => count.digest(),
             Call::DatetimeCast(ref value) => value.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
@@ -635,6 +677,11 @@ impl Computed {
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
             Call::TextFunction(ref call) => call.render(true),
+            Call::IntervalCast {
+                ref literal,
+                ref sql_type,
+                ..
+            } => format!("CAST({} AS {sql_type})", literal.sql),
             Call::IntervalCount(ref count) => count.sql(),
             Call::DatetimeCast(ref value) => value.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
@@ -726,6 +773,11 @@ impl Computed {
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,
             Call::DatetimeCast(ref value) => value.lower(ids),
+            Call::IntervalCast { ref literal, .. } => {
+                let ty = self.result.node(ids);
+                let source = literal.lower(ids);
+                cast(ids, &self.position, source, ty)
+            }
             Call::IntervalCount(ref count) => {
                 let ty = self.result.node(ids);
                 count.lower(ids, ty)?

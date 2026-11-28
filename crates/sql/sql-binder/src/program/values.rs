@@ -1,4 +1,5 @@
 //! Type literal VALUES rows and bind standalone VALUES queries.
+mod intervals;
 use super::{
     BoundQuery, QueryText,
     graph::{append_literal, append_values, insert_type},
@@ -33,18 +34,19 @@ pub(super) fn render<T>(
     format!("VALUES {}", rows.join(",\n"))
 }
 
-pub(super) struct BoundValues {
-    pub relation: u32,
-    pub fields: Vec<(Name, TypeId)>,
-}
-
-pub(super) fn query(program: &mut Program, values: &Values) -> Result<BoundQuery, Failure> {
+pub(super) fn query(
+    program: &mut Program,
+    values: &Values,
+    tokens: &super::DeclarationTokens,
+) -> Result<BoundQuery, Failure> {
     let rows = parse_rows(values)?;
     let cells = rows
         .iter()
         .map(|row| row.iter().collect())
         .collect::<Vec<_>>();
-    let BoundValues { relation, fields } = bind_literals(program, &cells)?;
+    let input = column_types(program, &cells)?;
+    let (body, fields) = prepare(program, values, tokens, &cells, input, None)?;
+    let relation = body.append(program)?;
     let text = |quoted| render(&rows, quoted, |cell| cell.text.render(quoted));
     Ok(BoundQuery {
         rewritten_project: false,
@@ -59,11 +61,69 @@ pub(super) fn query(program: &mut Program, values: &Values) -> Result<BoundQuery
     })
 }
 
+pub(super) enum PreparedRows {
+    Literals(LiteralRows),
+    Relation(u32),
+}
+
+impl PreparedRows {
+    pub(super) fn append(self, program: &mut Program) -> Result<u32, Failure> {
+        match self {
+            Self::Literals(rows) => rows.append(program),
+            Self::Relation(root) => Ok(root),
+        }
+    }
+
+    pub(super) fn into_literals(self) -> Result<LiteralRows, Failure> {
+        match self {
+            Self::Literals(rows) => Ok(rows),
+            Self::Relation(_) => Err(unsupported("set operation with projected VALUES rows")),
+        }
+    }
+}
+
+pub(super) fn prepare(
+    program: &mut Program,
+    values: &Values,
+    tokens: &super::DeclarationTokens<'_>,
+    cells: &[Vec<&Cell>],
+    input: Vec<(Name, TypeId)>,
+    projection: Option<&[(usize, Name)]>,
+) -> Result<(PreparedRows, Vec<(Name, TypeId)>), Failure> {
+    if cells
+        .iter()
+        .flatten()
+        .any(|cell| matches!(cell.text, CellText::NumericInterval(_)))
+    {
+        let [(name, ty)] = input.as_slice() else {
+            return Err(unsupported(
+                "expected one interval in each projected VALUES row",
+            ));
+        };
+        let output = match projection {
+            None => name.clone(),
+            Some([(0, name)]) => name.clone(),
+            Some(_) => return Err(unsupported("expected a single projected interval")),
+        };
+        let relation = intervals::bind(program, values, tokens, cells, *ty)?;
+        return Ok((PreparedRows::Relation(relation), vec![(output, *ty)]));
+    }
+    let (rows, fields) = bind_rows(program, cells, input, projection)?;
+    Ok((PreparedRows::Literals(rows), fields))
+}
+
 pub(super) fn parse_rows(values: &Values) -> Result<Vec<Vec<Cell>>, Failure> {
     let rows = values
         .rows
         .iter()
-        .map(|row| row.iter().map(Cell::parse).collect::<Result<Vec<_>, _>>())
+        .map(|row| {
+            row.iter()
+                .map(|expr| match super::without_parentheses(expr).0 {
+                    crate::Expr::Interval(interval) => super::interval::values_literal(interval),
+                    _ => Cell::parse(expr),
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
         .collect::<Result<Vec<_>, _>>()?;
     if rows.iter().flatten().any(Cell::needs_non_bmp_wrapper) {
         return Err(unsupported(
@@ -73,16 +133,10 @@ pub(super) fn parse_rows(values: &Values) -> Result<Vec<Vec<Cell>>, Failure> {
     Ok(rows)
 }
 
-pub(super) fn bind_literals(
-    program: &mut Program,
-    rows: &[Vec<&Cell>],
-) -> Result<BoundValues, Failure> {
+pub(super) fn bind_literals(program: &mut Program, rows: &[Vec<&Cell>]) -> Result<u32, Failure> {
     let fields = column_types(program, rows)?;
-    let (rows, fields) = bind_rows(program, rows, fields, None)?;
-    Ok(BoundValues {
-        relation: rows.append(program)?,
-        fields,
-    })
+    let (rows, _) = bind_rows(program, rows, fields, None)?;
+    rows.append(program)
 }
 
 pub(super) fn column_types(

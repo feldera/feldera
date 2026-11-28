@@ -22,7 +22,7 @@ pub(in crate::program) fn has_derived_input(select: &Select) -> bool {
 }
 
 pub(super) struct ValuesQuery {
-    pub rows: values::LiteralRows,
+    pub rows: values::PreparedRows,
     pub fields: Vec<(Name, TypeId)>,
     pub text: QueryText,
 }
@@ -100,7 +100,36 @@ pub(super) fn prepare(
         };
         selected.push((column.field as usize, field.name.clone()));
     }
-    let (literal_rows, fields) = values::bind_rows(program, &cells, input, Some(&selected))?;
+    let (bound, fields) =
+        values::prepare(program, constructor, tokens, &cells, input, Some(&selected))?;
+    if let values::PreparedRows::Relation(root) = bound {
+        if alias.is_some()
+            || !matches!(
+                select.projection.as_slice(),
+                [crate::SelectItem::Wildcard(_)]
+            )
+        {
+            return Err(unsupported(
+                "projected interval VALUES with column renaming",
+            ));
+        }
+        let relation = &mut program.properties.relations[root as usize];
+        if matches!(
+            relation.fields,
+            feldera_sql_rel_model::relation_properties::Properties::Set { .. }
+        ) {
+            relation
+                .metadata
+                .hints
+                .push(feldera_sql_rel_model::relation_metadata::Hint {
+                    name: "alias".into(),
+                    position: tokens.relation_position(&select.from[0].relation)?,
+                    inherit_path: Vec::new(),
+                    list: vec![qualifier.name.clone()],
+                    options: Vec::new(),
+                });
+        }
+    }
     let render = |quoted| {
         let columns = render_projection(&projection, quoted);
         let constructor = values::render(&rows, quoted, |cell| cell.text.render(quoted));
@@ -124,7 +153,7 @@ pub(super) fn prepare(
             diagnostic: render(false),
         },
         fields,
-        rows: literal_rows,
+        rows: bound,
     })
 }
 

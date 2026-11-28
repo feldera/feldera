@@ -40,6 +40,22 @@ impl ScalarLiteral {
                     "unsupported non-null literal of nullable type".into(),
                 ))
             }
+            (TypeKind::Interval { start, .. }, LiteralValue::Interval { value, unit }) => {
+                let interval = super::interval::IntervalLiteral::resolve(&ty.kind, value, *unit)?;
+                let class = if start.is_year_month() {
+                    "DBSPLongIntervalLiteral"
+                } else {
+                    "DBSPShortIntervalLiteral"
+                };
+                let (_, digest) = value
+                    .sql_and_digest()
+                    .ok_or_else(|| Error("invalid interval decimal".into()))?;
+                (
+                    payload(class, interval.payload.to_string().into(), false),
+                    digest,
+                    interval.sql,
+                )
+            }
             (TypeKind::Uuid {}, LiteralValue::Uuid { bytes }) => {
                 let text = feldera_sql_rel_model::literals::uuid_to_text(*bytes);
                 let sql = format!("UUID '{text}'");

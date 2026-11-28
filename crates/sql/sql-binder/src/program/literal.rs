@@ -19,6 +19,7 @@ use std::borrow::Cow;
 
 pub(super) enum CellText {
     Literal(String),
+    NumericInterval(super::source::SqlDisplay),
     CastNull(super::table::TypeSpelling),
     Cast {
         operand: Box<Self>,
@@ -31,6 +32,11 @@ impl CellText {
     pub(super) fn render(&self, quoted: bool) -> Cow<'_, str> {
         match self {
             Self::Literal(text) => Cow::Borrowed(text),
+            Self::NumericInterval(text) => Cow::Borrowed(if quoted {
+                &text.pretty
+            } else {
+                &text.diagnostic
+            }),
             Self::CastNull(ty) => Cow::Owned(format!("CAST(NULL AS {})", ty.spelling(quoted))),
             Self::Cast {
                 operand,

@@ -127,25 +127,35 @@ pub(super) fn projected_fields(
 }
 
 /// Lower a projection whose input is a computed relation.
+pub(super) fn has_relational_input(program: &Program, root: u32) -> bool {
+    matches!(program.producers.relations[root as usize].inputs.as_slice(), &[input]
+        if matches!(program.properties.relations[input as usize].fields, Properties::Values { .. } | Properties::Aggregate { .. }))
+}
+
 pub(super) fn over_input(
     checkpoint: &mut Value,
     program: &Program,
     ids: &mut Ids,
     output: &CatalogSchema,
     root: u32,
-    source: &feldera_sql_rel_model::statements::StatementSource,
+    lower_input: impl FnOnce(
+        &mut Value,
+        &mut Ids,
+        &CatalogSchema,
+        u32,
+    ) -> Result<std::rc::Rc<super::view::Stream>, Error>,
 ) -> Result<super::view::Stream, Error> {
     let (input, fields) = projected_fields(program, root, output)?;
     let fields = fields.ok_or_else(|| Error("missing projection fields".into()))?;
     let input_schema = input_schema(program, input, output)?;
-    let stream = super::view::lower_stream(checkpoint, program, ids, &input_schema, input, source)?;
+    let stream = lower_input(checkpoint, ids, &input_schema, input)?;
     let projection = Projection {
         input: &input_schema,
         output,
         fields: &fields,
     };
     let id = ids.relation(root);
-    let mut select = stream.select;
+    let mut select = stream.select.clone();
     let origin = match &mut select {
         Some(select) => {
             select.project(&projection)?;

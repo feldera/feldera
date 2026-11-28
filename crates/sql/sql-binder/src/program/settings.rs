@@ -169,18 +169,20 @@ pub(super) fn apply(
             terminal = None;
             break;
         }
-        if policy.promotes()
-            && let Statement::CreateTable { schema, .. } = statement
+        if (failure.is_some() || policy.promotes())
+            && let Some(warning) = crate::schema::statement_warning(
+                statement,
+                &program.catalog,
+                &boundary.context,
+                program.context.options.io.testing,
+            )?
+            && !policy.suppresses(&warning.category)
         {
-            let schema = &program.catalog.schemas[*schema as usize];
-            let properties = schema
-                .table_properties()
-                .map_err(|e| unsupported(e.message()))?;
-            if let Some(warning) = schema.connector_warning(&properties)
-                && !policy.suppresses(&warning.category)
-            {
-                messages.push(crate::schema::render_warning(&warning, &lines, false)?);
-            }
+            messages.push(crate::schema::render_warning(
+                &warning,
+                &lines,
+                !policy.promotes(),
+            )?);
         }
     }
     if let Some(mut failure) = failure {

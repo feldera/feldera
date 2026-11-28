@@ -64,6 +64,18 @@ impl SetQuery<'_> {
     ) -> Result<Stream, Error> {
         let program = self.program;
         let properties = &program.properties.relations[relation as usize];
+        if matches!(properties.fields, Properties::Project { .. })
+            && super::projection::has_relational_input(program, relation)
+        {
+            return super::projection::over_input(
+                checkpoint,
+                program,
+                ids,
+                schema,
+                relation,
+                |checkpoint, ids, schema, input| self.stream(checkpoint, ids, schema, input),
+            );
+        }
         let Properties::Set { all } = properties.fields else {
             return lower_stream(checkpoint, program, ids, schema, relation, self.source);
         };

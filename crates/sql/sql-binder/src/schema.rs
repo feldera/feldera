@@ -2,8 +2,10 @@
 
 use crate::{CompilerDiagnostic, Failure, bind_sql, unsupported};
 use feldera_sql_rel_model::{
-    catalog::CatalogSchema,
+    catalog::{Catalog, CatalogSchema},
+    diagnostics::FrontendWarning,
     program::Program,
+    source::Origin,
     statements::{Statement, ViewKind},
     types::TypeTable,
 };
@@ -35,34 +37,55 @@ pub fn preview_schema_and_diagnostics(
         for message in &boundary.messages {
             warnings.push(render_warning(message, &lines, true)?);
         }
-        match statement {
-            Statement::SetOption { name, values, .. } => {
-                policy.set(
-                    &name.name,
-                    program
-                        .setting_value(&name.name, *values)
-                        .map_err(unsupported)?
-                        .enabled(),
-                );
-            }
-            Statement::CreateTable { schema, .. } => {
-                let schema = &program.catalog.schemas[*schema as usize];
-                let properties = schema
-                    .table_properties()
-                    .map_err(|e| unsupported(e.message()))?;
-                if let Some(warning) = schema.connector_warning(&properties)
-                    && !policy.suppresses(&warning.category)
-                {
-                    warnings.push(render_warning(&warning, &lines, true)?);
-                }
-            }
-            _ => {}
+        if let Statement::SetOption { name, values, .. } = statement {
+            policy.set(
+                &name.name,
+                program
+                    .setting_value(&name.name, *values)
+                    .map_err(unsupported)?
+                    .enabled(),
+            );
+        }
+        if let Some(warning) = statement_warning(
+            statement,
+            &program.catalog,
+            &boundary.context,
+            program.context.options.io.testing,
+        )? && !policy.suppresses(&warning.category)
+        {
+            warnings.push(render_warning(&warning, &lines, true)?);
         }
     }
     for message in &program.diagnostics.after.messages {
         warnings.push(render_warning(message, &lines, true)?);
     }
     Ok((schema, warnings))
+}
+
+/// Warnings produced while translating a statement, after its S1 boundary.
+pub(crate) fn statement_warning(
+    statement: &Statement,
+    catalog: &Catalog,
+    context: &Origin,
+    testing: bool,
+) -> Result<Option<FrontendWarning>, Failure> {
+    match statement {
+        Statement::CreateTable { schema, .. } => {
+            let schema = &catalog.schemas[*schema as usize];
+            let properties = schema
+                .table_properties()
+                .map_err(|e| unsupported(e.message()))?;
+            Ok(schema.connector_warning(&properties))
+        }
+        Statement::ModifyTable {
+            source,
+            insert: true,
+            ..
+        } if !testing => Ok(Some(
+            feldera_sql_rel_model::literal_insert::ignored_warning(source, context),
+        )),
+        _ => Ok(None),
+    }
 }
 
 pub(crate) fn render_warning(

@@ -14,7 +14,7 @@ pub(crate) struct IntervalLiteral {
     class: &'static str,
     code: &'static str,
     units: String,
-    payload: i64,
+    pub(super) payload: i64,
 }
 
 impl IntervalLiteral {
@@ -66,15 +66,7 @@ impl IntervalLiteral {
             ),
         };
         let payload = payload.ok_or_else(|| Error("interval exceeds the runtime range".into()))?;
-        let units = |field: IntervalUnit| match field {
-            IntervalUnit::Quarter => "MONTHS".to_owned(),
-            IntervalUnit::Week => "DAYS".to_owned(),
-            _ => format!("{}S", field.sql_name()),
-        };
-        let units = end.map_or_else(
-            || units(start),
-            |end| format!("{}_TO_{}", units(start), units(end)),
-        );
+        let units = dbsp_units(start, end);
         let magnitude = magnitude((count / denominator).unsigned_abs(), scale as usize, fields)?;
         let sign = if count < 0 { "-" } else { "" };
         let sql = format!("INTERVAL {sign}'{magnitude}' {qualifier}");
@@ -102,6 +94,14 @@ impl IntervalLiteral {
         literal["type"] = ty;
         literal["value"] = self.payload.to_string().into();
         literal
+    }
+}
+
+pub(crate) fn dbsp_units(start: IntervalUnit, end: Option<IntervalUnit>) -> String {
+    let first = start.storage_field().sql_name();
+    match end {
+        None => format!("{first}S"),
+        Some(last) => format!("{first}S_TO_{}S", last.storage_field().sql_name()),
     }
 }
 

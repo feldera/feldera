@@ -1,7 +1,7 @@
 //! Common scalar types for VALUES columns and ARRAY elements.
 
 use crate::{Failure, unsupported};
-use feldera_sql_rel_model::types::{IntegerWidth, Precision, TypeKind};
+use feldera_sql_rel_model::types::{IntegerWidth, IntervalEnd, Precision, TypeKind};
 
 pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure> {
     if *kind == *next || matches!(next, TypeKind::Null {}) {
@@ -9,6 +9,32 @@ pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure>
     }
     match (kind, next) {
         (current @ TypeKind::Null {}, next) => *current = next.clone(),
+        (
+            TypeKind::Interval {
+                start,
+                end,
+                leading_precision: Precision::Unspecified,
+                fractional_precision: Precision::Unspecified,
+            },
+            TypeKind::Interval {
+                start: rhs,
+                end: rhs_end,
+                leading_precision: Precision::Unspecified,
+                fractional_precision: Precision::Unspecified,
+            },
+        ) if start.is_year_month() == rhs.is_year_month() => {
+            let last = |first, end| match end {
+                IntervalEnd::Single => first,
+                IntervalEnd::Through(last) => last,
+            };
+            let first = (*start).min(*rhs);
+            let last = last(*start, *end).max(last(*rhs, *rhs_end));
+            if first.fields_through(Some(last)).is_none() {
+                return Err(unsupported("interval qualifiers have no common range"));
+            }
+            *start = first;
+            *end = IntervalEnd::Through(last);
+        }
         (
             TypeKind::Integer { width, signed },
             TypeKind::Integer {

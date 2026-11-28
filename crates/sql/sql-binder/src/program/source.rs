@@ -538,6 +538,20 @@ impl<'a> DeclarationTokens<'a> {
         self.token_range(tokens)
     }
 
+    /// The implicit CAST of a one-column VALUES row covers its entire operand.
+    pub(super) fn row_operand(
+        &self,
+        row: &sqlparser_064::ast::Parens<Vec<Expr>>,
+    ) -> Result<Coordinates, Failure> {
+        let first = self
+            .tokens
+            .partition_point(|t| t.span.start < row.opening_token.0.span.end);
+        let last = self
+            .tokens
+            .partition_point(|t| t.span.start < row.closing_token.0.span.start);
+        self.token_range(&self.tokens[first..last])
+    }
+
     pub(super) fn range(&self) -> Result<Coordinates, Failure> {
         self.token_range(&self.tokens)
     }

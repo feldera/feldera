@@ -1,9 +1,9 @@
 //! Decode the fields of a SQL interval using its leading and trailing units.
 
 use super::{Amount, MICROS_PER_DAY, MICROS_PER_SECOND, SqlDisplay};
-use crate::{Expr, Failure, unsupported};
+use crate::{Failure, unsupported};
 use feldera_sql_rel_model::types::{IntervalEnd, IntervalUnit, Precision, TypeKind};
-use sqlparser_064::ast::{DateTimeField, Interval, Value};
+use sqlparser_064::ast::{DateTimeField, Interval};
 
 pub(super) fn parse(interval: &Interval) -> Result<(Amount, TypeKind, SqlDisplay), Failure> {
     let start = interval
@@ -37,23 +37,24 @@ pub(super) fn parse(interval: &Interval) -> Result<(Amount, TypeKind, SqlDisplay
         leading_precision,
         fractional_precision,
     };
-    let (signed, display) = match interval.value.as_ref() {
-        Expr::Value(value) if let Value::SingleQuotedString(original) = &value.value => {
+    let (signed, display) = match super::quoted_value(interval) {
+        Some((original, external_minus)) => {
             let text = original.trim_matches(|c: char| c <= ' ');
             let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
             let magnitude = magnitude(unsigned, fields, leading, fractional)
                 .ok_or_else(|| unsupported("invalid interval value or precision"))?;
-            let signed = if text.starts_with('-') {
+            let signed = if text.starts_with('-') != external_minus {
                 -magnitude
             } else {
                 magnitude
             };
+            let sign = if external_minus { "-" } else { "" };
             (
                 signed,
-                SqlDisplay::atom(format!("INTERVAL '{original}' {qualifier}")),
+                SqlDisplay::atom(format!("INTERVAL {sign}'{original}' {qualifier}")),
             )
         }
-        operand if end.is_none() => super::numeric::parse(operand, start, &qualifier)?,
+        None if end.is_none() => super::numeric::parse(&interval.value, start, &qualifier)?,
         _ => return Err(unsupported("a compound interval requires a quoted literal")),
     };
     let amount = match start {

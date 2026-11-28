@@ -249,6 +249,29 @@ TABLE_PROPERTY_CASES = {
                              " CREATE VIEW v AS SELECT * FROM t;",
 }
 
+INTERVAL_VALUE_CASES = {
+    "interval_signed_strings": "CREATE LOCAL VIEW v AS SELECT INTERVAL '-1' DAY,"
+                               " INTERVAL -'10-5' YEAR TO MONTH, INTERVAL -'-1' DAY,"
+                               " INTERVAL +'1' DAY, INTERVAL +'-2' DAY, INTERVAL -'+3' DAY;",
+    "interval_leading_units": "CREATE LOCAL VIEW v AS SELECT INTERVAL 3 WEEK AS w,"
+                              " INTERVAL '2' QUARTER AS q, INTERVAL '-3.456789' SECOND AS s;",
+    "interval_values_widen": "CREATE LOCAL VIEW v AS VALUES (INTERVAL '1' YEAR),"
+                             " (INTERVAL '3' MONTH), (INTERVAL -'2-3' YEAR TO MONTH);",
+    "interval_nullable_day": "CREATE LOCAL VIEW v AS VALUES (INTERVAL '2' DAY), (NULL);",
+    "interval_derived_values": "CREATE LOCAL VIEW v AS SELECT * FROM (VALUES"
+                               " (INTERVAL '1 01:02:03.123456' DAY TO SECOND),"
+                               " (INTERVAL '0' SECOND)) AS q(i);",
+    "interval_day_time_union": "CREATE LOCAL VIEW v AS SELECT * FROM (VALUES"
+                               " (INTERVAL 1 MINUTES), (INTERVAL 5 HOUR), (INTERVAL 10 DAY),"
+                               " (INTERVAL -14 SECONDS), (INTERVAL '1 2:03:04' DAY TO SECOND));",
+    "interval_year_month_union": "CREATE LOCAL VIEW v AS SELECT * FROM (VALUES"
+                                 " (INTERVAL 34 YEAR), (INTERVAL 3 MONTHS), (INTERVAL 6 YEARS),"
+                                 " (INTERVAL -5 MONTHS), (INTERVAL -'10-5' YEARS TO MONTHS));",
+    "interval_qualified_precision": "CREATE LOCAL VIEW v AS SELECT INTERVAL '1 02:03:04.12' DAY(3) TO SECOND(2),"
+                                    " INTERVAL '001' MONTH(4), INTERVAL '0.001' SECOND(3,4);",
+    "interval_repeated_rows": "CREATE LOCAL VIEW v AS VALUES (INTERVAL 5 DAY), (INTERVAL 5 DAY), (NULL);",
+}
+
 INTERVAL_ARITHMETIC_CASES = {
     "interval_numeric_calendar": "CREATE VIEW v AS SELECT TIMESTAMP '2024-01-31 10:23:45' + INTERVAL -10 MONTHS,"
                                  " INTERVAL 1.5 QUARTER + DATE '2023-10-31' AS d;",
@@ -587,6 +610,7 @@ CASES = {
     **EXTRACT_CASES,
     **TEMPORAL_TRUNCATION_CASES,
     **INTERVAL_ARITHMETIC_CASES,
+    **INTERVAL_VALUE_CASES,
     **TABLE_PROPERTY_CASES,
     **CONNECTOR_CASES,
     **STRING_CAST_CASES,

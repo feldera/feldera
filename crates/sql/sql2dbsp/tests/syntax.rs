@@ -413,6 +413,54 @@ fn worker_publishes_resource_limits_without_artifacts() {
 }
 
 #[test]
+fn insert_warning_precedes_later_view_errors_and_obeys_batch_settings() {
+    let prefix = "CREATE TABLE t(x INT);\nINSERT INTO t VALUES(1);\n";
+    let bad_view = "CREATE VIEW v AS SELECT INTERVAL '1' YEAR;";
+    for (setting, expected) in [
+        ("", Some(true)),
+        ("SET FELDERA_WARNINGS_ARE_ERRORS = TRUE;", Some(false)),
+        ("SET FELDERA_IGNORE_WARNING_STATEMENT_IGNORED = TRUE;", None),
+    ] {
+        let response = invoke("--preview", &format!("{prefix}{bad_view}{setting}"));
+        let result: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+        assert_eq!(result["status"], "error");
+        let mut messages = result["messages"].as_array().unwrap().iter();
+        if let Some(severity) = expected {
+            let first = messages.next().unwrap();
+            assert_eq!(first["error_type"], "Statement ignored");
+            assert_eq!(first["warning"], severity);
+            assert_eq!(first["start_line_number"], 2);
+        }
+        assert_eq!(
+            messages.next().unwrap()["error_type"],
+            "Unsupported column type"
+        );
+        assert_eq!(messages.next().unwrap()["error_type"], "Compilation error");
+        assert!(messages.next().is_none());
+    }
+}
+
+#[test]
+fn public_view_reports_each_interval_column() {
+    let sql = "CREATE VIEW v(a,b) AS SELECT INTERVAL '1' DAY, INTERVAL '2' MONTH;";
+    let response = invoke("--preview", sql);
+    assert!(response.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(result["status"], "error");
+    let messages = result["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, (name, unit)) in messages.iter().zip([("a", "DAY"), ("b", "MONTH")]) {
+        assert_eq!(message["error_type"], "Unsupported column type");
+        assert_eq!(message["warning"], false);
+        assert_eq!(message["start_line_number"], 1);
+        assert_eq!(message["start_column"], 13);
+        assert_eq!(message["message"], format!("Column '{name}' of view 'v' has type 'INTERVAL {unit} NOT NULL' which is currently not allowed in a view."));
+    }
+    assert_eq!(messages[2]["error_type"], "Compilation error");
+    assert_eq!(messages[2]["message"], "Stopping compilation due to errors");
+}
+
+#[test]
 fn nested_null_connector_field_warns_at_its_key() {
     let sql = r#"CREATE TABLE t(x INT) WITH ('connectors' = '[{
   "name":"c","transport":{"name":"nats_input","config":{"connection_config":{

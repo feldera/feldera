@@ -22,6 +22,32 @@ pub(super) fn bind(
     expr: &Expr,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
+    if let Expr::Interval(interval) = without_parentheses(expr).0 {
+        let numeric = quoted_value(interval).is_none();
+        if numeric && !fold {
+            return Err(unsupported("unreduced numeric interval constructor"));
+        }
+        let (cell, mut display) = catalog_literal(interval)?;
+        if numeric {
+            display.pretty = format!("({})", display.pretty);
+            display.diagnostic = format!("({})", display.diagnostic);
+        }
+        let ty = graph::insert_type(
+            &mut program.table.type_table,
+            SqlType {
+                kind: cell.kind,
+                nullable: false,
+                origin: Origin::Absent {},
+            },
+        );
+        return Ok(Some(ConstantOperand {
+            root: graph::append_literal(program, ty, cell.value),
+            ty,
+            folded: true,
+            reduction_changed: numeric,
+            display,
+        }));
+    }
     if !fold || parts(expr).is_none() {
         return Ok(None);
     }
@@ -43,8 +69,31 @@ pub(super) fn bind(
     }))
 }
 
-fn quoted(interval: &Interval) -> bool {
-    matches!(interval.value.as_ref(), Expr::Value(v) if matches!(v.value, crate::Value::SingleQuotedString(_)))
+/// An interval can carry a sign both inside and outside the quoted magnitude.
+fn quoted_value(interval: &Interval) -> Option<(&str, bool)> {
+    let (value, negative) = match interval.value.as_ref() {
+        Expr::UnaryOp {
+            op: sqlparser_064::ast::UnaryOperator::Minus,
+            expr,
+        } => (expr.as_ref(), true),
+        Expr::UnaryOp {
+            op: sqlparser_064::ast::UnaryOperator::Plus,
+            expr,
+        } => (expr.as_ref(), false),
+        expr => (expr, false),
+    };
+    match value {
+        Expr::Value(v) if let crate::Value::SingleQuotedString(s) = &v.value => Some((s, negative)),
+        _ => None,
+    }
+}
+
+pub(super) fn values_literal(interval: &Interval) -> Result<Cell, Failure> {
+    let (mut cell, display) = catalog_literal(interval)?;
+    if quoted_value(interval).is_none() {
+        cell.text = super::literal::CellText::NumericInterval(display);
+    }
+    Ok(cell)
 }
 
 /// The declaration keeps the written interval qualifier. Rex stores months or
@@ -59,7 +108,7 @@ pub(super) fn catalog_literal(interval: &Interval) -> Result<(Cell, SqlDisplay),
         Amount::Months(_) => {
             return Err(unsupported("year-month interval exceeds the runtime range"));
         }
-        Amount::Micros(n) if !quoted(interval) => {
+        Amount::Micros(n) if quoted_value(interval).is_none() => {
             (i128::from(n), 3, IntervalStorageUnit::Milliseconds)
         }
         Amount::Micros(n) if n % 1000 == 0 => {
@@ -79,6 +128,68 @@ pub(super) fn catalog_literal(interval: &Interval) -> Result<(Cell, SqlDisplay),
         },
     };
     Ok((cell, display))
+}
+
+/// External views cannot expose interval columns in the default I/O profile.
+pub(super) fn validate_output(
+    program: &Program,
+    declaration: &super::ViewDeclaration,
+    query: &super::BoundQuery,
+    view: &sqlparser_064::ast::CreateView,
+    tokens: &super::DeclarationTokens<'_>,
+) -> Result<(), Failure> {
+    let mut messages = Vec::new();
+    let mut names = super::OutputNames::default();
+    let range = crate::local_name(&view.name)?.span;
+    for (i, (field, id)) in query.fields.iter().enumerate() {
+        let name = &declaration.columns.get(i).unwrap_or(field).name;
+        let name = names.disambiguate(name).unwrap_or_else(|| name.clone());
+        let ty = &program.table.type_table.types[id.0 as usize];
+        let TypeKind::Interval {
+            start,
+            end,
+            leading_precision,
+            fractional_precision,
+        } = ty.kind
+        else {
+            continue;
+        };
+        let qualifier = start.qualifier_sql(end, leading_precision, fractional_precision);
+        let nullability = if ty.nullable { "" } else { " NOT NULL" };
+        let message = format!(
+            "Column '{name}' of view '{}' has type 'INTERVAL {qualifier}{nullability}' which is currently not allowed in a view.",
+            declaration.name.name
+        );
+        messages.push(
+            crate::projection_diagnostic(
+                tokens.sql,
+                range,
+                crate::DiagnosticKind::UnsupportedColumnType,
+                &message,
+            )
+            .ok_or_else(|| unsupported("missing diagnostic position for view"))?,
+        );
+    }
+    let mut messages = messages.into_iter();
+    let Some(first) = messages.next() else {
+        return Ok(());
+    };
+    let terminal = crate::CompilerDiagnostic::at(
+        Default::default(),
+        &[],
+        false,
+        "Compilation error",
+        "Stopping compilation due to errors",
+    )
+    .map_err(unsupported)?;
+    Err(Failure {
+        category: "unsupported_column_type",
+        message: first.message.clone(),
+        span: Some(crate::span(range)),
+        compiler_diagnostic: Some(Box::new(first)),
+        related_diagnostics: messages.chain([terminal]).collect(),
+        diagnostic_span: None,
+    })
 }
 
 struct Operation<'a> {
@@ -128,7 +239,7 @@ fn evaluate(expr: &Expr) -> Result<(TypeKind, LiteralValue, SqlDisplay), Failure
     };
     let (kind, value, temporal) = evaluate(temporal)?;
     let (amount, _, mut spelling) = qualifier::parse(interval)?;
-    if !quoted(interval) {
+    if quoted_value(interval).is_none() {
         spelling.pretty = format!("({})", spelling.pretty);
         spelling.diagnostic = format!("({})", spelling.diagnostic);
     }

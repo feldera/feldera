@@ -156,7 +156,7 @@ fn literal_set<'a>(
     let fields = first.fields;
     let keyword = op.kind.keyword();
     let separator = format!("\n{keyword}{}\n", if op.all { " ALL" } else { "" });
-    let mut rows = vec![first.rows];
+    let mut rows = vec![first.rows.into_literals()?];
     let mut indices = vec![0];
     for select in selects {
         let right = derived::prepare(program, select, tokens, names)?;
@@ -167,11 +167,12 @@ fn literal_set<'a>(
         {
             return Err(unsupported("set inputs require column type coercion"));
         }
+        let right_rows = right.rows.into_literals()?;
         indices.push(
-            if let Some(index) = rows.iter().position(|left| left.same_rows(&right.rows)) {
+            if let Some(index) = rows.iter().position(|left| left.same_rows(&right_rows)) {
                 index
             } else {
-                rows.push(right.rows);
+                rows.push(right_rows);
                 rows.len() - 1
             },
         );

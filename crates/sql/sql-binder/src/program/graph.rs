@@ -467,6 +467,16 @@ pub(super) fn append_project(
     row: TypeId,
     expressions: Vec<ExprId>,
 ) -> Result<(), Failure> {
+    let (integer, zero_row) = zero_row(program);
+    let values = program.table.relations + 1;
+    ConstantInput::new(program, values, zero_row).project(program, row, expressions);
+    let zero = append_integer(program, integer, 0);
+    append_values(program, zero_row, 1, vec![zero])?;
+    Ok(())
+}
+
+/// One integer row supplies the input to a constant projection.
+fn zero_row(program: &mut Program) -> (TypeId, TypeId) {
     let integer = insert_type(
         &mut program.table.type_table,
         SqlType {
@@ -479,35 +489,62 @@ pub(super) fn append_project(
         },
     );
     let zero_row = insert_row(program, "ZERO", integer);
-    let input = InputEnvironmentId(program.table.environments.len() as u32);
-    let values = program.table.relations + 1;
-    program.table.environments.push(InputEnvironment {
-        owner: InputOwner::Relations {
-            inputs: vec![values],
-        },
-        row: zero_row,
-    });
-    let environment = add_environment(program, input);
-    append_relation(
-        program,
-        InputProducer {
-            form: RelationForm::LogicalProject,
-            row,
-            inputs: vec![values],
-            constants: Vec::new(),
-        },
-        Properties::Project {
-            expressions: expressions.len() as u32,
-            variables: Vec::new(),
-        },
-        environment,
-        expressions,
-        Vec::new(),
-    );
+    (integer, zero_row)
+}
 
-    let zero = append_integer(program, integer, 0);
-    append_values(program, zero_row, 1, vec![zero])?;
-    Ok(())
+#[derive(Clone, Copy)]
+pub(super) struct ConstantInput {
+    relation: u32,
+    owner: InputEnvironmentId,
+}
+
+impl ConstantInput {
+    /// Allocate one singleton relation that several constant projections can read.
+    pub(super) fn singleton(program: &mut Program) -> Result<Self, Failure> {
+        let (integer, row) = zero_row(program);
+        let zero = append_integer(program, integer, 0);
+        let relation = append_values(program, row, 1, vec![zero])?;
+        Ok(Self::new(program, relation, row))
+    }
+
+    fn new(program: &mut Program, relation: u32, row: TypeId) -> Self {
+        let owner = InputEnvironmentId(program.table.environments.len() as u32);
+        program.table.environments.push(InputEnvironment {
+            owner: InputOwner::Relations {
+                inputs: vec![relation],
+            },
+            row,
+        });
+        Self { relation, owner }
+    }
+
+    pub(super) fn project(
+        self,
+        program: &mut Program,
+        row: TypeId,
+        expressions: Vec<ExprId>,
+    ) -> u32 {
+        let environment = add_environment(program, self.owner);
+        let relation = program.table.relations;
+        append_relation(
+            program,
+            InputProducer {
+                form: RelationForm::LogicalProject,
+                row,
+                inputs: vec![self.relation],
+                constants: Vec::new(),
+            },
+            Properties::Project {
+                expressions: expressions.len() as u32,
+                variables: Vec::new(),
+            },
+            environment,
+            expressions,
+            Vec::new(),
+        );
+
+        relation
+    }
 }
 
 pub(super) fn append_constant_call(

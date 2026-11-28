@@ -109,6 +109,7 @@ impl Failure {
 enum DiagnosticKind {
     CompilationError,
     ReservedName,
+    UnsupportedColumnType,
     DuplicateKey,
     Noop,
     UselessOperation,
@@ -120,6 +121,7 @@ impl DiagnosticKind {
         match self {
             Self::CompilationError => "Compilation error",
             Self::ReservedName => "Reserved name",
+            Self::UnsupportedColumnType => "Unsupported column type",
             Self::DuplicateKey => "Duplicate key",
             Self::Noop => "Noop",
             Self::UselessOperation => "Useless operation",
@@ -1248,6 +1250,7 @@ fn projection_diagnostic(
         kind,
         DiagnosticKind::CompilationError
             | DiagnosticKind::ReservedName
+            | DiagnosticKind::UnsupportedColumnType
             | DiagnosticKind::DuplicateKey
     );
     CompilerDiagnostic::at(range, &lines, warning, kind.error_type(), message).ok()

@@ -33,14 +33,17 @@ pub(super) fn lower(
             literal["charset"] = "UTF-8".into();
             literal
         }
-        TypeKind::Binary { .. } | TypeKind::Decimal { .. } => {
+        TypeKind::Interval { .. } | TypeKind::Binary { .. } | TypeKind::Decimal { .. } => {
             if let Some(output_field) = output_field {
                 *scalar = reference(output_field)?;
             }
-            let class = if matches!(kind, TypeKind::Binary { .. }) {
-                "DBSPBinaryLiteral"
-            } else {
-                "DBSPDecimalLiteral"
+            let class = match kind {
+                TypeKind::Interval { start, .. } if start.is_year_month() => {
+                    "DBSPLongIntervalLiteral"
+                }
+                TypeKind::Interval { .. } => "DBSPShortIntervalLiteral",
+                TypeKind::Binary { .. } => "DBSPBinaryLiteral",
+                _ => "DBSPDecimalLiteral",
             };
             ids.node(class, &position)
         }

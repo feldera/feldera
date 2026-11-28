@@ -661,6 +661,16 @@ views, and projections rewritten by filter inference. Three frozen programs
 were newly accepted and matched Java, bringing the total bound and lowered
 to 2,425 of 8,571. The other 2,422 retained byte-identical S1 output.
 
+Interval SELECTs and VALUES rows brought default Gen-2 binding and lowering
+to 2,441 of 8,571 frozen programs. All 16 additions matched direct Java and
+independent S2 lowering. The preceding 2,425 retained byte-identical S1.
+Nine directed programs cover signs inside and outside quoted intervals,
+explicit precision, NULLs, repeated rows and mixed-unit numeric constructors.
+All matched Java through Gen-2 emission. In another 71 frozen programs,
+public views exposed interval columns that the default I/O profile rejects.
+All 71 matched Java's complete diagnostic sequence when replayed with their
+original submission boundaries, including preceding INSERT warnings.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

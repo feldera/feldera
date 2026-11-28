@@ -176,6 +176,17 @@ fn bind_view(
         return Err(unsupported("view name already exists"));
     }
     let query = bind_query(program, &view.query, tokens, names, 0)?;
+    if declaration.kind != ViewKind::Local
+        && !program.context.options.language.unrestricted_io_types
+        && query.fields.iter().any(|(_, id)| {
+            matches!(
+                program.table.type_table.types[id.0 as usize].kind,
+                feldera_sql_rel_model::types::TypeKind::Interval { .. }
+            )
+        })
+    {
+        interval::validate_output(program, &declaration, &query, view, tokens)?;
+    }
     append_view(program, tokens.range()?, declaration, query)
 }
 
@@ -194,7 +205,7 @@ fn bind_query(
         return table::cte::bind(program, with, body, tokens, names, depth + 1);
     }
     match body {
-        crate::SetExpr::Values(rows) => values::query(program, rows),
+        crate::SetExpr::Values(rows) => values::query(program, rows, tokens),
         crate::SetExpr::Select(select) if select.from.is_empty() => {
             constant_select(program, select, tokens, &names.types)
         }

@@ -456,13 +456,18 @@ pub(super) fn lower_stream(
         Properties::Values { .. } => {
             super::values::lower(checkpoint, program, ids, schema, root, source)
         }
-        Properties::Project { .. }
-            if matches!(
-                program.producers.relations[root as usize].inputs.as_slice(),
-                &[input] if matches!(program.properties.relations[input as usize].fields, Properties::Values { .. } | Properties::Aggregate { .. })
-            ) =>
-        {
-            super::projection::over_input(checkpoint, program, ids, schema, root, source)
+        Properties::Project { .. } if super::projection::has_relational_input(program, root) => {
+            super::projection::over_input(
+                checkpoint,
+                program,
+                ids,
+                schema,
+                root,
+                |checkpoint, ids, schema, input| {
+                    lower_stream(checkpoint, program, ids, schema, input, source)
+                        .map(std::rc::Rc::new)
+                },
+            )
         }
         Properties::Aggregate { .. } => {
             super::grouping::lower(checkpoint, program, ids, schema, root, source)

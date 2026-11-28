@@ -5,17 +5,42 @@
 use crate::{
     TypeId,
     catalog::Name,
+    diagnostics::FrontendWarning,
     expression_objects::ObjectKind,
     expressions::ExprId,
     literals::{DecimalRounding, LiteralValue, date_from_text},
     operators::OperatorObject,
     program::Program,
     relation_properties::Properties,
-    statements::{Statement, TargetColumn},
+    source::{Origin, Position},
+    statements::{Statement, StatementSource, TargetColumn},
     typed_literals::{check_cardinality, decimal_fits, integer_fits},
     types::{SqlType, TimeZone, TypeKind},
 };
 use std::collections::HashSet;
+
+/// The pipeline compiler reports this during lowering. A preview or a later
+/// binding error must also include it at the INSERT's position in the batch.
+pub fn ignored_warning(source: &StatementSource, context: &Origin) -> FrontendWarning {
+    let p = &source.position;
+    FrontendWarning {
+        context: context.clone(),
+        range: Origin::Source {
+            source: source.source,
+            start: Position {
+                line: p.line,
+                column: p.column,
+            },
+            end: Position {
+                line: p.end_line,
+                column: p.end_column,
+            },
+        },
+        category: "Statement ignored".into(),
+        message: "INSERT has no effect in a pipeline definition".into(),
+        continuation: false,
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct AssignmentWarning {

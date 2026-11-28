@@ -10,6 +10,7 @@ use serde_json::Value;
 /// The relational SQL printer can inline a projection or a grouping into an
 /// existing SELECT. Keep the expressions separate so a subsequent group can
 /// refer to its input by ordinal even when expressions contain commas or AS.
+#[derive(Clone)]
 pub(super) struct SelectSql {
     expressions: Vec<SqlExpression>,
     from: String,

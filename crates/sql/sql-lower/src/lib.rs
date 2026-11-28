@@ -194,14 +194,14 @@ pub fn lower_program(
                     .ok_or_else(|| Error("missing generated name counter".into()))?;
                 checkpoint["next_generated_name"] = (next + 1).into();
             }
-            let position = source_table::statement_position(source);
             let messages = checkpoint["diagnostics"]["messages"]
                 .as_array_mut()
                 .expect("system diagnostics");
-            messages.push(serde_json::json!({
-                "context":context, "range":position, "warning":true, "continuation":false,
-                "type":"Statement ignored", "message":"INSERT has no effect in a pipeline definition"
-            }));
+            let ignored = feldera_sql_rel_model::literal_insert::ignored_warning(
+                source,
+                &program.diagnostics.before[index].context,
+            );
+            messages.push(wire_warning(&ignored));
             // Java constructs the VALUES row type before visiting its literal
             // cells. Each cell can retain a narrower fractional precision.
             let row = program.producers.relations[*relation as usize].row;
@@ -379,13 +379,15 @@ fn apply_boundary(diagnostics: &mut Value, boundary: &DiagnosticBoundary) {
     let messages = diagnostics["messages"]
         .as_array_mut()
         .expect("system diagnostics");
-    messages.extend(boundary.messages.iter().map(|warning| {
-        serde_json::json!({
-            "context":source_table::location(&warning.context),
-            "range":source_table::location(&warning.range),
-            "warning":true, "continuation":warning.continuation,
-            "type":warning.category, "message":warning.message
-        })
-    }));
+    messages.extend(boundary.messages.iter().map(wire_warning));
     diagnostics["context"] = source_table::location(&boundary.context);
+}
+
+fn wire_warning(warning: &feldera_sql_rel_model::diagnostics::FrontendWarning) -> Value {
+    serde_json::json!({
+        "context":source_table::location(&warning.context),
+        "range":source_table::location(&warning.range),
+        "warning":true, "continuation":warning.continuation,
+        "type":warning.category, "message":warning.message
+    })
 }

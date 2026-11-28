@@ -73,6 +73,28 @@ impl SqlType {
                     (_, false) => "VARBINARY",
                 }
             }
+            TypeKind::Interval {
+                start,
+                end,
+                leading_precision,
+                fractional_precision,
+            } => {
+                let first = start.storage_field().sql_name();
+                let name = match end {
+                    IntervalEnd::Single => format!("INTERVAL_{first}"),
+                    IntervalEnd::Through(last) => format!("INTERVAL_{first}_{}", last.sql_name()),
+                };
+                if !start.is_year_month() {
+                    let precision = |p, default| match p {
+                        Precision::Specified(n) => n,
+                        Precision::Unspecified => default,
+                    };
+                    result["precision"] = precision(leading_precision, 10).into();
+                    result["scale"] = precision(fractional_precision, 6).into();
+                }
+                result["type"] = name.into();
+                return Some(result);
+            }
             TypeKind::Uuid {} => "UUID",
             TypeKind::Variant {} => "VARIANT",
             TypeKind::Date {} => "DATE",
@@ -332,6 +354,19 @@ pub enum IntervalUnit {
 }
 
 impl IntervalUnit {
+    pub fn is_year_month(self) -> bool {
+        matches!(self, Self::Year | Self::Quarter | Self::Month)
+    }
+
+    /// Week and quarter retain their SQL qualifier but use day and month payloads.
+    pub fn storage_field(self) -> Self {
+        match self {
+            Self::Week => Self::Day,
+            Self::Quarter => Self::Month,
+            field => field,
+        }
+    }
+
     pub fn sql_name(self) -> &'static str {
         use IntervalUnit::*;
         match self {

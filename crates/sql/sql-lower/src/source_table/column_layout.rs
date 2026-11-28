@@ -5,7 +5,7 @@ use feldera_sql_ir::TypeKind as CircuitType;
 use feldera_sql_rel_model::{
     catalog::Name,
     column_type::ColumnType,
-    types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
+    types::{FloatFlavor, IntervalEnd, IntervalUnit, Precision, SqlType, TimeZone, TypeKind},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -126,6 +126,37 @@ impl ColumnLayout {
                     json!({"width":bits,"signed":signed}),
                 )
             }
+            TypeKind::Interval { start, end, .. } => {
+                let last = match end {
+                    IntervalEnd::Single => None,
+                    IntervalEnd::Through(end) => Some(end),
+                };
+                let units = crate::values::interval::dbsp_units(start, last);
+                if start.is_year_month() {
+                    let years = if start == IntervalUnit::Year { "Y" } else { "" };
+                    let months = if last.unwrap_or(start).storage_field() == IntervalUnit::Month {
+                        "M"
+                    } else {
+                        ""
+                    };
+                    (
+                        CircuitType::LongInterval,
+                        "INTERVAL_LONG".into(),
+                        format!("LongInterval({years}{months})"),
+                        json!({"units": units}),
+                    )
+                } else {
+                    // The Java struct hash uses DBSPTypeShortInterval.toString(), whose
+                    // stream and string overloads each append the interval units.
+                    let null = if ty.nullable { "?" } else { "" };
+                    (
+                        CircuitType::ShortInterval,
+                        "INTERVAL_SHORT".into(),
+                        format!("ShortInterval{null}({units})({units})"),
+                        json!({"units": units}),
+                    )
+                }
+            }
             TypeKind::Null {} if ty.nullable => {
                 (CircuitType::Null, "NULL".into(), "null".into(), json!({}))
             }
@@ -206,7 +237,12 @@ impl ColumnLayout {
                 )));
             }
         };
-        if ty.nullable && class != CircuitType::Null {
+        if ty.nullable
+            && !matches!(
+                class,
+                CircuitType::Null | CircuitType::ShortInterval | CircuitType::LongInterval
+            )
+        {
             short.push('?');
         }
         Ok(Self {
