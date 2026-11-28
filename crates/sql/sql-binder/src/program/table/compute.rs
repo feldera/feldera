@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Expr, Failure, Spanned,
     frel::{CALCITE, FELDERA, arithmetic_key},
-    program::{graph::insert_type, literal::Cell, source::DeclarationTokens},
+    program::{extract, graph::insert_type, literal::Cell, source::DeclarationTokens},
     scalar_args, unsupported,
 };
 use feldera_sql_rel_model::{
@@ -59,7 +59,7 @@ pub(super) fn projection(
                         .parse()
                         .map_err(|_| unsupported("integer projection exceeds BIGINT"))?,
                 },
-                LiteralValue::Boolean { value } => ProjectValue::Boolean { ty, value },
+                value @ LiteralValue::Boolean { .. } => ProjectValue::Literal { ty, value },
                 LiteralValue::Null {} => ProjectValue::Null(ty),
                 _ => {
                     return Err(unsupported(
@@ -71,6 +71,33 @@ pub(super) fn projection(
                 value,
                 cell.text.render(true).into_owned(),
                 cell.text.render(false).into_owned(),
+            )
+        }
+        Expr::Extract { field, expr, .. } => {
+            let input = argument(expr)?;
+            let field = extract::field_name(field)?;
+            let operand = types.types[input.ty.0 as usize].clone();
+            let ty = extract::result_type(types, &field, &operand.kind, operand.nullable)?;
+            let keyword =
+                tokens.prefix_keyword(expr.span(), &[sqlparser_064::keywords::Keyword::EXTRACT])?;
+            let (pretty, diagnostic) = render(input);
+            let display = |column| format!("EXTRACT({field} FROM {column})");
+            let text = (display(pretty), display(diagnostic));
+            let (flag_ty, value) = extract::flag(types, field);
+            let flag = ProjectValue::Literal { ty: flag_ty, value };
+            (
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.EXTRACT",
+                    arguments: vec![
+                        TableOperand::Computed(Box::new(flag)),
+                        TableOperand::Column(input),
+                    ],
+                    ty,
+                    position: ObjectPosition::user(tokens.call_position(keyword, 0)?),
+                },
+                text.0,
+                text.1,
             )
         }
         Expr::BinaryOp { left, op, right } => {

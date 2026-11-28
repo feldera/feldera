@@ -591,7 +591,11 @@ fn bind_field(
     ordinal: usize,
 ) -> Result<Projection, Failure> {
     let field = match expression {
-        Expr::BinaryOp { .. } | Expr::Function(_) | Expr::Value(_) | Expr::UnaryOp { .. } => {
+        Expr::Extract { .. }
+        | Expr::BinaryOp { .. }
+        | Expr::Function(_)
+        | Expr::Value(_)
+        | Expr::UnaryOp { .. } => {
             if let Some(failure) = unsupported_niladic(expression) {
                 return Err(failure);
             }

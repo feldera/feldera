@@ -3,6 +3,7 @@
 mod array;
 mod date_diff;
 mod equality;
+mod extract;
 mod graph;
 mod insert;
 mod interval;
@@ -387,6 +388,9 @@ fn constant_call(
 ) -> Result<Option<ConstantOperand>, Failure> {
     use super::{Expr, Spanned};
     let (expr, enclosing) = without_parentheses(expr);
+    if let Expr::Extract { field, expr, .. } = expr {
+        return extract::bind(program, tokens, field, expr, enclosing, fold).map(Some);
+    }
     if let Expr::Floor { expr: value, field } | Expr::Ceil { expr: value, field } = expr
         && matches!(
             field,

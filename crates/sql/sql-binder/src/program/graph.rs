@@ -164,9 +164,9 @@ pub(super) struct ProjectInput {
 
 #[derive(Clone)]
 pub(super) enum ProjectValue {
-    Boolean {
+    Literal {
         ty: TypeId,
-        value: bool,
+        value: LiteralValue,
     },
     Null(TypeId),
     Column(ProjectInput),
@@ -207,7 +207,7 @@ impl ProjectValue {
         match self {
             Self::Null(ty) => *ty,
             Self::Column(input) => input.ty,
-            Self::Call { ty, .. } | Self::Integer { ty, .. } | Self::Boolean { ty, .. } => *ty,
+            Self::Call { ty, .. } | Self::Integer { ty, .. } | Self::Literal { ty, .. } => *ty,
         }
     }
 }
@@ -371,9 +371,7 @@ fn append_table_expression(
     value: &ProjectValue,
 ) -> ExprId {
     match value {
-        ProjectValue::Boolean { ty, value } => {
-            append_literal(program, *ty, LiteralValue::Boolean { value: *value })
-        }
+        ProjectValue::Literal { ty, value } => append_literal(program, *ty, value.clone()),
         ProjectValue::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
         ProjectValue::Column(column) => append_input_ref(program, input, *column),
         ProjectValue::Integer { ty, value } => append_integer(program, *ty, *value),

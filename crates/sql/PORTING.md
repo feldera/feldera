@@ -594,6 +594,13 @@ frozen programs. All three newly covered programs matched direct Java through
 emission, independent S2 lowering and checkpoint replay. Twenty-one directed
 cases covered qualified exclusions, replacement order and output-name collisions.
 
+EXTRACT on temporal literals and table columns brought default Gen-2 binding
+and lowering to 2,342 of 8,571 frozen programs. All 66 additions matched
+direct Java emission, independent S2 lowering and checkpoint replay. The
+previous 2,276 programs retained byte-identical Rust S1 output. Eleven directed
+programs exercised calendar boundaries, subsecond precision, negative and
+compound intervals, typed nulls and filters that establish a column is null.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

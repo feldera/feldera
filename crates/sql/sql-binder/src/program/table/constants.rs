@@ -184,7 +184,16 @@ pub(super) fn substitute<'a>(
                     continue;
                 };
                 if matches!(left, TableOperand::Null(_)) || matches!(right, TableOperand::Null(_)) {
-                    // All binary table projections supported here are strict arithmetic.
+                    // The executor reduces EXTRACT on DATE, including a DATE
+                    // proved null by a filter. TIME and TIMESTAMP stay calls.
+                    if *key == "SqlStdOperatorTable.EXTRACT"
+                        && let TableOperand::Null(input) = right
+                        && matches!(types.types[input.0 as usize].kind, TypeKind::Date {})
+                    {
+                        let replacement = ProjectValue::Null(*ty);
+                        folded.push((value, replacement));
+                        continue;
+                    }
                     if matches!(
                         *key,
                         "SqlStdOperatorTable.CHECKED_PLUS"
@@ -265,7 +274,7 @@ pub(super) fn substitute<'a>(
                     evaluation_failed = true;
                 }
             }
-            ProjectValue::Null(_) | ProjectValue::Integer { .. } | ProjectValue::Boolean { .. } => {
+            ProjectValue::Null(_) | ProjectValue::Integer { .. } | ProjectValue::Literal { .. } => {
             }
         }
     }

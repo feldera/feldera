@@ -114,6 +114,34 @@ INTERVAL_ARITHMETIC_CASES = {
                           " TIMESTAMP '2024-01-31 00:00:00.123456' - INTERVAL '0.123456' SECOND AS m;",
 }
 
+EXTRACT_CASES = {
+    "extract_columns": "CREATE TABLE t(d DATE NOT NULL, ts TIMESTAMP, tm TIME);"
+                       " CREATE VIEW v AS SELECT EXTRACT(DAYOFYEAR FROM t.d) AS day_number,"
+                       " EXTRACT(YEAR FROM ts), EXTRACT(NANOSECOND FROM tm) FROM t;",
+    "extract_filtered_column": "CREATE TABLE t(ts TIMESTAMP, k INT);"
+                               " CREATE VIEW v AS SELECT EXTRACT(EPOCH FROM ts) FROM t WHERE k > 1;",
+    "extract_null_column": "CREATE TABLE t(ts TIMESTAMP);"
+                           " CREATE VIEW v AS SELECT EXTRACT(EPOCH FROM ts) FROM t WHERE ts IS NULL;",
+    "extract_null_date_column": "CREATE TABLE t(d DATE);"
+                                " CREATE VIEW v AS SELECT EXTRACT(YEAR FROM d) FROM t WHERE d IS NULL;",
+    "extract_calendar": "CREATE VIEW v AS SELECT EXTRACT(ISOYEAR FROM DATE '2019-12-30'),"
+                        " EXTRACT(WEEK FROM DATE '2019-12-30'), EXTRACT(DAYOFWEEK FROM DATE '0001-01-01'),"
+                        " EXTRACT(DAYOFYEAR FROM DATE '2000-02-29'), EXTRACT(CENTURY FROM DATE '2000-01-01');",
+    "extract_clock": "CREATE VIEW v AS SELECT EXTRACT(MICROSECOND FROM TIME '13:30:25.575401'),"
+                     " (EXTRACT(NANOSECOND FROM TIME '12:34:56.123456789')),"
+                     " EXTRACT(EPOCH FROM TIMESTAMP '1969-12-31 23:59:59.987654');",
+    "extract_interval": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM INTERVAL '-123-05' YEAR TO MONTH),"
+                        " EXTRACT(MILLISECOND FROM INTERVAL '-14 15:16:17.456789' DAY TO SECOND),"
+                        " EXTRACT(MONTH FROM INTERVAL -12 MONTH);",
+    "extract_numeric_interval": "CREATE VIEW v AS SELECT EXTRACT(DAY FROM INTERVAL 2 WEEK),"
+                                " EXTRACT(MONTH FROM INTERVAL 3 QUARTER), EXTRACT(SECOND FROM INTERVAL 2.5 SECOND);",
+    "extract_null": "CREATE VIEW v AS SELECT EXTRACT(DAY FROM CAST(NULL AS TIMESTAMP)),"
+                    " EXTRACT(YEAR FROM CAST(NULL AS DATE)), EXTRACT(HOUR FROM CAST(NULL AS TIME));",
+    "extract_mixed_reduction": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM DATE '2000-01-01'),"
+                               " EXTRACT(SECOND FROM TIME '12:34:56.12'), 1+2;",
+    "extract_unreduced": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM DATE '2000-01-01'), 3/0;",
+}
+
 TIMESTAMP_DIFF_CASES = {
     **{f"datediff_{unit.lower()}": f"CREATE VIEW v AS SELECT DATEDIFF({unit}, DATE '2020-02-29', DATE '2019-03-01') AS d;"
        for unit in ("YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR",
@@ -377,6 +405,7 @@ CASES = {
     **TEMPORAL_TEXT_CASES,
     **LITERAL_ARRAY_CASES,
     **TIMESTAMP_DIFF_CASES,
+    **EXTRACT_CASES,
     **INTERVAL_ARITHMETIC_CASES,
     **TABLE_PROPERTY_CASES,
     **COLUMN_VALUE_CASES,

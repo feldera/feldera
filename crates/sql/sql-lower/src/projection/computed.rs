@@ -3,6 +3,7 @@
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
     date_diff::DateDiff,
+    extract::Extract,
     interval_count::{cast, IntervalCount},
     rounding::RoundingCall,
     text_function::TextCall,
@@ -142,6 +143,7 @@ enum Call {
         widen_right: bool,
     },
     DateDiff(Box<DateDiff>),
+    Extract(Box<Extract>),
     Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
     TextFunction(Box<TextCall>),
@@ -231,6 +233,9 @@ impl Computed {
                 Call::Rounding(Box::new(RoundingCall::resolve(
                     program, name, args, result,
                 )?))
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.EXTRACT", &[unit, value]) => {
+                Call::Extract(Box::new(Extract::resolve(program, unit, value, result)?))
             }
             ("calcite-s1-fixture", "SqlLibraryOperators.DATEDIFF", &[unit, start, end]) => {
                 Call::DateDiff(Box::new(DateDiff::resolve(
@@ -533,6 +538,7 @@ impl Computed {
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
+            Call::Extract(ref call) => call.digest(),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
             Call::TextFunction(ref call) => call.render(false),
@@ -594,6 +600,7 @@ impl Computed {
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
+            Call::Extract(ref call) => call.sql(column)?,
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
             Call::TextFunction(ref call) => call.render(true),
@@ -682,6 +689,7 @@ impl Computed {
                 let value = argument.lower(ids)?;
                 self.apply(ids, argument.function(), vec![value])
             }
+            Call::Extract(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,

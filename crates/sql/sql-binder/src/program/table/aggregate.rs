@@ -254,12 +254,14 @@ impl BoundAggregate {
                             pretty,
                             diagnostic,
                         } => (
-                            ProjectValue::Boolean {
+                            ProjectValue::Literal {
                                 ty: insert_type(
                                     &mut program.table.type_table,
                                     filter::boolean(false),
                                 ),
-                                value,
+                                value: feldera_sql_rel_model::literals::LiteralValue::Boolean {
+                                    value,
+                                },
                             },
                             pretty,
                             diagnostic,

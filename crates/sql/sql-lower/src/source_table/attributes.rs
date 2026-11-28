@@ -67,7 +67,9 @@ fn lower_value(
                 "unsupported interval column default or nullable lateness".into(),
             ));
         }
-        return interval::lower(ids, &ty.kind, value, *unit);
+        let literal = interval::IntervalLiteral::resolve(&ty.kind, value, *unit)?;
+        let expression = literal.lower(ids);
+        return Ok((literal.sql, expression));
     }
     if matches!(literal.value, LiteralValue::Null {})
         && !cast_to.is_some_and(|(target, _)| target.nullable)

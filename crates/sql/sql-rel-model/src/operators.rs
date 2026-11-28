@@ -5,8 +5,10 @@
 //! Object IDs preserve sharing without interning equal declarations by name.
 
 mod date_diff;
+mod extract;
 mod text_function;
 pub use date_diff::DateDiffUnit;
+pub use extract::extract_operand;
 pub use text_function::TextFunction;
 
 use crate::{
