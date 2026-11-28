@@ -79,6 +79,15 @@ COLUMN_VALUE_CASES = {
                          " d DATE LATENESS INTERVAL '2-3' YEAR TO MONTH); CREATE VIEW v AS SELECT * FROM t;",
     "fractional_lateness": "CREATE TABLE t(a TIMESTAMP LATENESS INTERVAL -1.25 SECOND,"
                            " b TIMESTAMP LATENESS INTERVAL '3.0012' SECOND); CREATE VIEW v AS SELECT * FROM t;",
+    "table_numeric_literals": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i, 1.20, -0.40, 3E1, 4.5E0 FROM t;",
+    "table_text_literals": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT 'ab', '', 'c''d', X'Fd33', X'' FROM t;",
+    "table_unicode_literals": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT 'é', '😀', 'a😀b', i FROM t;",
+    "table_temporal_literals": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i, DATE '2020-02-29',"
+                               " TIME '12:00:01.030', TIMESTAMP '2000-03-30 12:00:00.3' FROM t;",
+    "table_uuid_literal": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i,"
+                          " UUID 'ffffffff-0000-1234-5678-aabbccddeeff' FROM t;",
+    "table_filtered_literals": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i, 'x' AS c, 1.20 AS n"
+                               " FROM t WHERE i = 1;",
     "temporal_defaults": "CREATE TABLE t(a TIME NOT NULL DEFAULT TIME '12:34:00',"
                          " b TIMESTAMP DEFAULT TIMESTAMP '2017-01-02 00:00:00.333');"
                          " CREATE VIEW v AS SELECT * FROM t;",

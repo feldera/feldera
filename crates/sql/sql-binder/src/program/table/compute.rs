@@ -14,7 +14,7 @@ use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::{ABS_KEY, ArrayTransform, SIGN_KEY, Truncation},
+    operators::{ABS_KEY, ArrayTransform, INTERNAL_REGISTRY, NON_BMP_LITERAL_KEY, SIGN_KEY, Truncation},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -42,31 +42,37 @@ pub(super) fn projection(
         |value: ProjectInput| render_column(qualifier, &columns[value.field as usize].name.name);
     let types = &mut program.table.type_table;
     let (value, pretty, diagnostic) = match expression {
-        Expr::Value(_) | Expr::UnaryOp { .. } => {
+        Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
-            let ty = insert_type(
-                types,
-                SqlType {
-                    nullable: matches!(cell.value, LiteralValue::Null {}),
-                    kind: cell.kind,
-                    origin: Origin::Absent {},
-                },
-            );
-            let value = match cell.value {
+            let source = SqlType {
+                nullable: matches!(cell.value, LiteralValue::Null {}),
+                kind: cell.kind,
+                origin: Origin::Absent {},
+            };
+            let wrapped = cell.value.non_bmp_result_type(&source);
+            let ty = insert_type(types, source);
+            let mut value = match cell.value {
                 LiteralValue::Integer { value } => ProjectValue::Integer {
                     ty,
                     value: value
                         .parse()
                         .map_err(|_| unsupported("integer projection exceeds BIGINT"))?,
                 },
-                value @ LiteralValue::Boolean { .. } => ProjectValue::Literal { ty, value },
                 LiteralValue::Null {} => ProjectValue::Null(ty),
-                _ => {
-                    return Err(unsupported(
-                        "expected an integer, boolean or null table literal",
-                    ));
-                }
+                value => ProjectValue::Literal { ty, value },
             };
+            if let Some(result) = wrapped {
+                value = ProjectValue::Call {
+                    registry: INTERNAL_REGISTRY,
+                    key: NON_BMP_LITERAL_KEY,
+                    arguments: vec![TableOperand::Computed(Box::new(value))],
+                    ty: insert_type(types, result),
+                    position: ObjectPosition::Present {
+                        position: tokens.literal_position(expression)?,
+                        internal: None,
+                    },
+                };
+            }
             (
                 value,
                 cell.text.render(true).into_owned(),

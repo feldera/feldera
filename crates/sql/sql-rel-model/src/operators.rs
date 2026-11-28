@@ -140,6 +140,8 @@ pub enum ComponentPositions {
     Present { positions: Vec<NamePosition> },
 }
 
+pub const INTERNAL_REGISTRY: &str = "feldera-s1-internals";
+pub const NON_BMP_LITERAL_KEY: &str = "non-bmp-literal";
 /// Registry key used at S1 for Feldera's ABS function.
 pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$AbsFunction#abs";
 
@@ -166,9 +168,9 @@ impl OperatorObject {
 
     pub fn non_bmp_literal() -> Self {
         Self::Builtin {
-            registry: "feldera-s1-internals".into(),
+            registry: INTERNAL_REGISTRY.into(),
             registry_version: "1".into(),
-            key: "non-bmp-literal".into(),
+            key: NON_BMP_LITERAL_KEY.into(),
         }
     }
 

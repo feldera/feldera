@@ -649,6 +649,7 @@ fn bind_field(
         Expr::Extract { .. }
         | Expr::BinaryOp { .. }
         | Expr::Function(_)
+        | Expr::TypedString(_)
         | Expr::Value(_)
         | Expr::UnaryOp { .. } => {
             if let Some(failure) = unsupported_niladic(expression) {

@@ -811,6 +811,14 @@ Unicode characters. Across the RLIKE, CONCAT and SPLIT changes, all 79 new
 frozen programs also matched direct classic compilation and independent
 classic S2 lowering.
 
+Table projections accept character and binary literals, decimal and approximate
+numbers, dates, times, timestamps and UUIDs. Six directed programs matched Java
+binding, detached lowering and emission on both engines. They include a
+supplementary character with a source position and a fractional timestamp
+with a precision warning. Both new frozen cases passed on both engines,
+bringing default Gen-2 coverage to 2,574 of 8,571. The previous 2,572 Rust
+bindings remained byte-identical.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,
