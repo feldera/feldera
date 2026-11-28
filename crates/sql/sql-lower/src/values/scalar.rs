@@ -4,7 +4,7 @@ use super::{float_spelling, null, range, reference, temporal::TemporalLiteral, E
 use base64::{engine::general_purpose::STANDARD, Engine};
 use feldera_sql_rel_model::{
     literals::LiteralValue,
-    types::{CharacterMetadata, FloatFlavor, Precision, SqlType, TypeKind},
+    types::{CharacterMetadata, FloatFlavor, SqlType, TypeKind},
 };
 use serde_json::Value;
 
@@ -94,13 +94,7 @@ impl ScalarLiteral {
                     text,
                 )
             }
-            (
-                TypeKind::Binary {
-                    length: Precision::Specified(_),
-                    ..
-                },
-                LiteralValue::Binary { value },
-            ) => {
+            (TypeKind::Binary { .. }, LiteralValue::Binary { value }) => {
                 let digest = format!("X'{}'", hex::encode(value));
                 let sql = digest.to_uppercase();
                 (

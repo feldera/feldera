@@ -20,6 +20,11 @@ use std::borrow::Cow;
 pub(super) enum CellText {
     Literal(String),
     CastNull(super::table::TypeSpelling),
+    Cast {
+        operand: Box<Self>,
+        target: super::table::TypeSpelling,
+        postfix: bool,
+    },
 }
 
 impl CellText {
@@ -27,6 +32,19 @@ impl CellText {
         match self {
             Self::Literal(text) => Cow::Borrowed(text),
             Self::CastNull(ty) => Cow::Owned(format!("CAST(NULL AS {})", ty.spelling(quoted))),
+            Self::Cast {
+                operand,
+                target,
+                postfix,
+            } => {
+                let value = operand.render(quoted);
+                let ty = target.spelling(quoted);
+                Cow::Owned(if *postfix {
+                    format!("({value} :: {ty})")
+                } else {
+                    format!("CAST({value} AS {ty})")
+                })
+            }
         }
     }
 }

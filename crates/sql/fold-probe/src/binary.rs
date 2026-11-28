@@ -37,23 +37,32 @@ pub(crate) fn cast(value: Value, source: &SqlType, ty: &SqlType) -> Result<Value
     if let Value::Int(value) = value {
         return cast_integer(value, source, ty);
     }
-    let mut bytes = match value {
+    let bytes = match value {
         Value::Binary(bytes) => bytes,
         Value::String(text) => text.into_bytes(),
         Value::Uuid(value) => value.to_be_bytes().to_vec(),
         _ => return Err(unsupported("binary cast source")),
     };
-    if ty.precision >= 0 {
-        let size = ty.precision as usize;
+    fit_binary(
+        bytes,
+        usize::try_from(ty.precision).ok(),
+        ty.name == "BINARY",
+    )
+    .map(Value::Binary)
+}
+
+/// Apply a BINARY or VARBINARY width to a sequence of bytes.
+pub fn fit_binary(mut bytes: Vec<u8>, width: Option<usize>, fixed: bool) -> Result<Vec<u8>> {
+    if let Some(size) = width {
         if size > MAX_BYTES {
             return Err(Refusal::Budget);
         }
         bytes.truncate(size);
-        if ty.name == "BINARY" {
+        if fixed {
             bytes.resize(size, 0);
         }
     }
-    Ok(Value::Binary(bytes))
+    Ok(bytes)
 }
 
 fn cast_integer(value: i128, source: &SqlType, target: &SqlType) -> Result<Value> {

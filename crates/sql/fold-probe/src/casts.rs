@@ -98,9 +98,6 @@ pub(crate) fn cast(
             _ => Err(unsupported("boolean cast source")),
         },
         "CHAR" | "VARCHAR" => {
-            if ty.precision > MAX_STRING_BYTES as i32 {
-                return Err(Refusal::Budget);
-            }
             let text = match value {
                 Value::String(v) => v,
                 Value::Uuid(v) => crate::uuid::format(v),
@@ -115,18 +112,8 @@ pub(crate) fn cast(
                 Value::Bool(v) => if v { "TRUE" } else { "FALSE" }.into(),
                 _ => return Err(unsupported("string cast source")),
             };
-            let mut text: String = if ty.precision >= 0 {
-                text.chars().take(ty.precision as usize).collect()
-            } else {
-                text
-            };
-            if ty.name == "CHAR" && ty.precision >= 0 {
-                text.extend(std::iter::repeat_n(
-                    ' ',
-                    (ty.precision as usize).saturating_sub(text.chars().count()),
-                ));
-            }
-            Ok(Value::String(text))
+            fit_character(text, usize::try_from(ty.precision).ok(), ty.name == "CHAR")
+                .map(Value::String)
         }
         "DATE" => match value {
             Value::Date(_) => Ok(value),
@@ -165,4 +152,19 @@ pub(crate) fn cast(
         name if name.starts_with("INTERVAL_") => crate::temporal::cast_interval(value, ty),
         _ => Err(unsupported(format!("cast target {}", ty.name))),
     }
+}
+
+/// Apply a CHAR or VARCHAR width in characters. Fixed-width values pad with spaces.
+pub fn fit_character(mut text: String, width: Option<usize>, fixed: bool) -> Result<String> {
+    if let Some(width) = width {
+        if width > MAX_STRING_BYTES {
+            return Err(Refusal::Budget);
+        }
+        if let Some((end, _)) = text.char_indices().nth(width) {
+            text.truncate(end);
+        } else if fixed {
+            text.extend(std::iter::repeat_n(' ', width - text.chars().count()));
+        }
+    }
+    Ok(text)
 }

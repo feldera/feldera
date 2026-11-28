@@ -16,6 +16,7 @@ mod pattern;
 mod rounding;
 mod settings;
 mod source;
+mod string_cast;
 mod string_scalar;
 mod string_slice;
 mod table;
@@ -349,6 +350,9 @@ fn constant_operand(
         });
     }
 
+    if fold && let Some(operand) = string_cast::projection(program, expr)? {
+        return Ok(operand);
+    }
     if let Some(operand) = interval::bind(program, expr, fold)? {
         return Ok(operand);
     }
@@ -456,6 +460,9 @@ fn constant_call(
             fold,
         )
         .map(Some);
+    }
+    if matches!(name.as_str(), "STARTSWITH" | "ENDSWITH") {
+        return string_cast::affix(program, &name, &arguments, fold).map(Some);
     }
     if let Some(function) = string_scalar::Function::named(&name) {
         return function.bind(program, &name, &arguments, fold).map(Some);

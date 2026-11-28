@@ -22,7 +22,8 @@ mod temporal;
 mod temporal_rounding;
 mod uuid;
 
-pub use binary::hex_bytes;
+pub use binary::{fit_binary, hex_bytes};
+pub use casts::fit_character;
 pub use math::trigonometric_kernel;
 pub use model::{Expression, Refusal, SqlType};
 pub use pattern::LikeOperator;

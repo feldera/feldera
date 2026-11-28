@@ -154,6 +154,24 @@ WARNING_SETTING_CASES = {
         + CONNECTOR_CASES["connectors_skip_unused"],
 }
 
+STRING_CAST_CASES = {
+    "character_width": "CREATE VIEW v AS SELECT CAST('éabc' AS CHAR(2)), CAST('é' AS CHAR(3)),"
+                       " 'abc'::VARCHAR(0), CAST(('a'::CHAR(3)) AS VARCHAR);",
+    "binary_width": "CREATE VIEW v AS SELECT X'0123'::BINARY(1), CAST('é' AS BINARY(3)),"
+                    " CAST(X'AB' AS VARBINARY(4)), CAST('è' AS BINARY(1));",
+    "binary_hex_text": "CREATE VIEW v AS SELECT CAST(X'ABCDEF' AS VARCHAR(3)),"
+                       " CAST(X'0A' AS CHAR(4)), CAST(X'FF' AS TEXT);",
+    "unbounded_bytes": "CREATE VIEW v AS SELECT CAST('Б' AS VARBINARY), X'0102'::BYTEA;",
+    "cast_preserves_array_position": "CREATE VIEW v AS SELECT ARRAY[1], CAST('xy' AS VARCHAR(4));",
+    "cast_reduces_sibling_array": "CREATE VIEW v AS SELECT ARRAY[1], CAST('xy'::CHAR(4) AS VARCHAR);",
+    "string_affixes": "CREATE VIEW v AS SELECT STARTSWITH('abc ', 'abc'), ENDSWITH('abc', 'C'),"
+                      " STARTSWITH('', ''), ENDSWITH(CAST('ab' AS CHAR(3)), 'b ');",
+    "byte_affixes": "CREATE VIEW v AS SELECT STARTSWITH(X'0001', X'00'), ENDSWITH(X'FF', X''),"
+                    " STARTSWITH(X'' , X'01'), ENDSWITH(CAST(X'01' AS BINARY(3)), X'00');",
+    "null_affixes": "CREATE VIEW v AS SELECT ENDSWITH(NULL, NULL), STARTSWITH(CAST(NULL AS VARCHAR), 'a'),"
+                    " STARTSWITH(X'01', NULL), ENDSWITH(NULL, X'AB');",
+}
+
 
 TABLE_PROPERTY_CASES = {
     "table_properties": "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, extra VARCHAR) WITH ("
@@ -507,6 +525,7 @@ CASES = {
     **INTERVAL_ARITHMETIC_CASES,
     **TABLE_PROPERTY_CASES,
     **CONNECTOR_CASES,
+    **STRING_CAST_CASES,
     **WARNING_SETTING_CASES,
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",

@@ -631,6 +631,14 @@ programs matched direct Java compilation, independent S2 lowering and Gen-2
 emission. Explicit nulls that trigger internal Java errors in other
 transport validators still need a reference decision.
 
+Literal CHAR, VARCHAR, BINARY and VARBINARY casts and the STARTSWITH and
+ENDSWITH predicates brought Rust binding and lowering to 2,418 of 8,571
+frozen programs in the default Gen-2 profile. All 20 additions matched
+direct Java and independent S2 replay. The preceding 2,398 bindings stayed
+byte-identical. Nine directed comparisons covered UTF-8 encoding, hex text,
+zero and unbounded widths, null operands, and the source position of a
+sibling ARRAY constructor when the optimizer reduces a cast.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,
