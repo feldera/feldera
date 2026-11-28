@@ -14,7 +14,7 @@ use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::{ABS_KEY, ArrayTransform, Truncation},
+    operators::{ABS_KEY, ArrayTransform, SIGN_KEY, Truncation},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -180,37 +180,54 @@ pub(super) fn projection(
                     tokens.call_position(function.name.span(), 0)?,
                 )?
             } else {
+                let (registry, key) = match name.as_str() {
+                    "ABS" => (FELDERA, ABS_KEY),
+                    "SIGN" => (CALCITE, SIGN_KEY),
+                    _ => {
+                        return Err(unsupported(format!(
+                            "unsupported projected function {name}"
+                        )));
+                    }
+                };
                 let [source] = arguments.as_slice() else {
-                    return Err(unsupported("expected one ABS argument"));
+                    return Err(unsupported(format!("expected one {name} argument")));
                 };
                 let input = argument(source)?;
                 let ty = input.ty;
-                if name != "ABS"
-                    || !matches!(
-                        types.types[ty.0 as usize].kind,
-                        TypeKind::Integer { .. }
-                            | TypeKind::Float {
-                                flavor: FloatFlavor::Real | FloatFlavor::Double
-                            }
-                    )
-                {
-                    return Err(unsupported(
-                        "expected ABS of an integer, REAL or DOUBLE column",
-                    ));
+                let kind = &types.types[ty.0 as usize].kind;
+                if !matches!(
+                    kind,
+                    TypeKind::Integer { .. }
+                        | TypeKind::Decimal { .. }
+                        | TypeKind::Float {
+                            flavor: FloatFlavor::Real | FloatFlavor::Double
+                        }
+                ) {
+                    return Err(unsupported(format!("expected a numeric {name} column")));
                 }
                 let (pretty, diagnostic) = render(input);
-                (
-                    ProjectValue::Call {
-                        registry: FELDERA,
-                        key: ABS_KEY,
-                        arguments: vec![TableOperand::Column(input)],
+                let position = ObjectPosition::user(tokens.call_position(function.name.span(), 0)?);
+                let mut call = ProjectValue::Call {
+                    registry,
+                    key,
+                    arguments: vec![TableOperand::Column(input)],
+                    ty,
+                    position: position.clone(),
+                };
+                // Calcite makes the decimal result's precision and scale explicit in Rex.
+                if matches!(kind, TypeKind::Decimal { .. }) {
+                    call = ProjectValue::Call {
+                        registry: CALCITE,
+                        key: "SqlStdOperatorTable.CAST",
+                        arguments: vec![TableOperand::Computed(Box::new(call))],
                         ty,
-                        position: ObjectPosition::user(
-                            tokens.call_position(function.name.span(), 0)?,
-                        ),
-                    },
-                    format!("ABS({pretty})"),
-                    format!("ABS({diagnostic})"),
+                        position,
+                    };
+                }
+                (
+                    call,
+                    format!("{name}({pretty})"),
+                    format!("{name}({diagnostic})"),
                 )
             }
         }

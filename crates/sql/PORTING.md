@@ -731,6 +731,13 @@ and column operations raised default Gen-2 coverage to 2,490 of 8,571. All
 three additional frozen cases matched Java binding and independent lowering.
 The previous 2,487 programs retained byte-identical bindings.
 
+SIGN on integer and floating-point columns and SIGN and ABS on decimal columns
+brought the default Gen-2 total to 2,493 of 8,571. The three additional
+programs matched Java binding and detached S2 lowering. The previous 2,490
+bindings stayed byte-identical. For 13 directed programs, both classic and
+Gen-2 matched Java lowering and direct compiler output, including the
+precision and scale on decimal calls.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

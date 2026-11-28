@@ -19,7 +19,7 @@ use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
-    operators::{OperatorObject, Truncation, ABS_KEY},
+    operators::{OperatorObject, Truncation, ABS_KEY, SIGN_KEY},
     program::Program,
     types::{FloatFlavor, Precision, TimeZone, TypeKind},
     ValidationLimits,
@@ -166,7 +166,13 @@ enum Call {
         sql_type: &'static str,
         required: bool,
     },
-    Abs {
+    DecimalTypeAnnotation {
+        argument: Operand,
+        sql_type: String,
+        required: bool,
+    },
+    NumericUnary {
+        digest_name: &'static str,
         argument: Operand,
         function: String,
     },
@@ -344,6 +350,20 @@ impl Computed {
                     )?,
                 }
             }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
+                if matches!(result.kind, TypeKind::Decimal { .. })
+                    && program.expressions.expressions[arg.0 as usize].ty == expr.ty
+                    && matches!(
+                        program.expressions.expressions[arg.0 as usize].kind,
+                        ObjectKind::Call { .. }
+                    ) =>
+            {
+                Call::DecimalTypeAnnotation {
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    sql_type: crate::values::type_name::render(&program.table.type_table, expr.ty)?,
+                    required: !result.nullable,
+                }
+            }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_])
                 if matches!(result.kind, TypeKind::Timestamp { .. }) =>
             {
@@ -492,6 +512,36 @@ impl Computed {
                 }
                 Call::ArrayLength { name, argument }
             }
+            ("feldera-s1-builtins", ABS_KEY, &[arg]) | ("calcite-s1-fixture", SIGN_KEY, &[arg]) => {
+                let digest_name = if key == ABS_KEY { "abs" } else { "SIGN" };
+                let input_ty = program.expressions.expressions[arg.0 as usize].ty;
+                let input = &program.table.type_table.types[input_ty.0 as usize];
+                operation_nullable = input.nullable;
+                if input.kind != result.kind || (input.nullable && !result.nullable) {
+                    return Err(Error(format!(
+                        "{digest_name} result differs from its operand type"
+                    )));
+                }
+                let suffix = match input.kind {
+                    TypeKind::Integer { width, signed } => {
+                        format!("{}{}", if signed { "i" } else { "u" }, width.bits())
+                    }
+                    TypeKind::Float {
+                        flavor: FloatFlavor::Real,
+                    } => "f".into(),
+                    TypeKind::Float {
+                        flavor: FloatFlavor::Double,
+                    } => "d".into(),
+                    TypeKind::Decimal { .. } => "SqlDecimal".into(),
+                    _ => return Err(Error(format!("unsupported {digest_name} operand type"))),
+                };
+                let nullable = if input.nullable { "N" } else { "" };
+                Call::NumericUnary {
+                    digest_name,
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    function: format!("{}_{suffix}{nullable}", digest_name.to_ascii_lowercase()),
+                }
+            }
             ("calcite-s1-fixture", key, &[arg]) => {
                 let name = key
                     .strip_prefix("SqlStdOperatorTable.")
@@ -533,31 +583,6 @@ impl Computed {
                 Call::TextFunction(Box::new(TextCall::resolve(
                     program, function, args, result,
                 )?))
-            }
-            ("feldera-s1-builtins", ABS_KEY, &[arg]) => {
-                let input_ty = program.expressions.expressions[arg.0 as usize].ty;
-                let input = &program.table.type_table.types[input_ty.0 as usize];
-                operation_nullable = input.nullable;
-                if input.kind != result.kind || (input.nullable && !result.nullable) {
-                    return Err(Error("ABS result differs from its operand type".into()));
-                }
-                let suffix = match input.kind {
-                    TypeKind::Integer { width, signed } => {
-                        format!("{}{}", if signed { "i" } else { "u" }, width.bits())
-                    }
-                    TypeKind::Float {
-                        flavor: FloatFlavor::Real,
-                    } => "f".into(),
-                    TypeKind::Float {
-                        flavor: FloatFlavor::Double,
-                    } => "d".into(),
-                    _ => return Err(Error("unsupported ABS operand type".into())),
-                };
-                let nullable = if input.nullable { "N" } else { "" };
-                Call::Abs {
-                    argument: Operand::resolve(program, arg, budget, child_depth)?,
-                    function: format!("abs_{suffix}{nullable}"),
-                }
             }
             _ => return Err(Error("unsupported projection call".into())),
         };
@@ -617,7 +642,19 @@ impl Computed {
             Call::IntervalCount(ref count) => count.digest(),
             Call::DatetimeCast(ref value) => value.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
-            Call::Abs { ref argument, .. } => format!("abs({})", argument.digest()),
+            Call::NumericUnary {
+                digest_name,
+                ref argument,
+                ..
+            } => format!("{digest_name}({})", argument.digest()),
+            Call::DecimalTypeAnnotation {
+                ref argument,
+                ref sql_type,
+                required,
+            } => {
+                let suffix = if required { " NOT NULL" } else { "" };
+                format!("CAST({}):{sql_type}{suffix}", argument.digest())
+            }
             Call::ColumnCast {
                 field,
                 sql_type,
@@ -685,7 +722,20 @@ impl Computed {
             Call::IntervalCount(ref count) => count.sql(),
             Call::DatetimeCast(ref value) => value.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
-            Call::Abs { ref argument, .. } => format!("ABS({})", argument.sql(column, 0)?),
+            Call::NumericUnary {
+                digest_name,
+                ref argument,
+                ..
+            } => format!(
+                "{}({})",
+                digest_name.to_ascii_uppercase(),
+                argument.sql(column, 0)?
+            ),
+            Call::DecimalTypeAnnotation {
+                ref argument,
+                ref sql_type,
+                ..
+            } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
             Call::ColumnCast {
                 field, sql_type, ..
             } => {
@@ -782,9 +832,11 @@ impl Computed {
                 let ty = self.result.node(ids);
                 count.lower(ids, ty)?
             }
-            Call::Abs {
+            Call::DecimalTypeAnnotation { ref argument, .. } => argument.lower(ids, parameter)?,
+            Call::NumericUnary {
                 ref argument,
                 ref function,
+                ..
             } => {
                 let argument = argument.lower(ids, parameter)?;
                 self.apply(ids, function, vec![argument])

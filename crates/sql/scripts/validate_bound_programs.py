@@ -21,10 +21,14 @@ NUMERIC_COLUMN_CASES = {
         f"CREATE TABLE t(a {sql_type} NOT NULL, b {sql_type});"
         " CREATE VIEW v AS SELECT a+b AS p, a-b AS m, b*a AS x, a/b AS d,"
         " b/a AS nd, b/b AS bd, a/a AS self_div, a+a AS twice,"
-        " ABS(a) AS magnitude, ABS(b) AS nullable_magnitude FROM t;"
+        " ABS(a) AS magnitude, ABS(b) AS nullable_magnitude, SIGN(a) AS s, SIGN(b) AS ns FROM t;"
     for sql_type in ("TINYINT", "SMALLINT", "INT", "BIGINT", "REAL", "DOUBLE",
                      "TINYINT UNSIGNED", "SMALLINT UNSIGNED", "INT UNSIGNED", "BIGINT UNSIGNED")
 }
+NUMERIC_COLUMN_CASES["decimal_sign_and_abs"] = (
+    "CREATE TABLE t(a DECIMAL(12,3) NOT NULL, b DECIMAL(10));"
+    " CREATE VIEW v AS SELECT SIGN(a), SIGN(b), ABS(a), ABS(b) FROM t;"
+)
 
 INTEGER_COMPARISONS = {
     name: f"CREATE TABLE t(a {left}, b {right}); CREATE VIEW v AS SELECT a FROM t AS i WHERE {predicate};"

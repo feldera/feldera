@@ -143,6 +143,8 @@ pub enum ComponentPositions {
 /// Registry key used at S1 for Feldera's ABS function.
 pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$AbsFunction#abs";
 
+pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
+
 impl OperatorObject {
     pub fn array_constructor() -> Self {
         Self::Builtin {
