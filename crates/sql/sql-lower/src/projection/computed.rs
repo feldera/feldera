@@ -149,9 +149,10 @@ enum Call {
         name: String,
         argument: Box<TrigonometricArgument>,
     },
-    NullableColumn {
+    IntegerCast {
         field: usize,
         sql_type: &'static str,
+        required: bool,
     },
     Abs {
         argument: Operand,
@@ -224,15 +225,27 @@ impl Computed {
                 else {
                     return Err(Error("expected an integer column cast".into()));
                 };
-                if input.nullable || !result.nullable || input.kind != result.kind {
-                    return Err(Error("expected a nullability cast".into()));
+                let TypeKind::Integer {
+                    width: target,
+                    signed: true,
+                } = result.kind
+                else {
+                    return Err(Error("expected a signed integer cast target".into()));
+                };
+                let widen = input.nullable == result.nullable && width.bits() < target.bits();
+                let nullable = !input.nullable && result.nullable && width == target;
+                if !widen && !nullable {
+                    return Err(Error(
+                        "expected an integer widening or nullability cast".into(),
+                    ));
                 }
                 let ObjectKind::InputRef { object } = source.kind else {
                     unreachable!()
                 };
-                Call::NullableColumn {
+                Call::IntegerCast {
                     field: program.table.objects[object.0 as usize].field as usize,
-                    sql_type: width.signed_sql_name(),
+                    sql_type: target.signed_sql_name(),
+                    required: !result.nullable,
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_]) => {
@@ -496,7 +509,14 @@ impl Computed {
             Call::IntervalCount(ref count) => count.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
             Call::Abs { ref argument, .. } => format!("abs({})", argument.digest()),
-            Call::NullableColumn { field, sql_type } => format!("CAST(${field}):{sql_type}"),
+            Call::IntegerCast {
+                field,
+                sql_type,
+                required,
+            } => {
+                let suffix = if required { " NOT NULL" } else { "" };
+                format!("CAST(${field}):{sql_type}{suffix}")
+            }
             Call::Trigonometric {
                 ref name,
                 ref argument,
@@ -548,7 +568,9 @@ impl Computed {
             Call::IntervalCount(ref count) => count.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
             Call::Abs { ref argument, .. } => format!("ABS({})", argument.sql(column, 0)?),
-            Call::NullableColumn { field, sql_type } => {
+            Call::IntegerCast {
+                field, sql_type, ..
+            } => {
                 format!("CAST({} AS {sql_type})", column(field, 0)?)
             }
             Call::Trigonometric {
@@ -640,7 +662,7 @@ impl Computed {
                 let argument = argument.lower(ids, parameter)?;
                 self.apply(ids, function, vec![argument])
             }
-            Call::NullableColumn { field, .. } => {
+            Call::IntegerCast { field, .. } => {
                 let source = parameter.read(ids, field)?;
                 let ty = self.result.node(ids);
                 cast(ids, &self.position, source, ty)

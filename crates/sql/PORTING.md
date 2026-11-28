@@ -111,8 +111,8 @@ python3 crates/sql/scripts/benchmark_bound_gen2.py query.sql /tmp/gen2-bench \
 ```
 
 Use a fresh output directory. For programs supported by the Rust lowerer,
-pass `--rust-lowering` to either runner. Omit it to measure Java lowering. Rust supports global and grouped COUNT,
-including COUNT(DISTINCT column) through its input grouping. Pass `--rust-optimizer-passes` to either runner to load the Rust circuit
+pass `--rust-lowering` to either runner. Omit it to measure Java lowering. Rust lowers global and grouped COUNT, integer and decimal SUM, and MIN and MAX.
+COUNT(DISTINCT column) uses an input grouping. Pass `--rust-optimizer-passes` to either runner to load the Rust circuit
 passes through JNI. The JVM runs the remaining optimizer code. The benchmark
 records the stage implementations and JNI library digest in `profile.json`,
 and the candidate stage timings for each pair in `samples.jsonl`.
@@ -126,6 +126,13 @@ schema, diagnostics and profiler artifacts as JSON before counting a pair. It sa
 samples, executable hashes and compiler classpath hashes. JVM startup, disk
 transport and output serialization are included. Runtime startup and query
 execution have separate measurement boundaries.
+
+On an Apple M5 Pro at `ffc80759d`, the grouped Boolean-filter COUNT in
+`validate_s1_lowering.py` took 644.5 ms at p50 and 651.3 ms at empirical p95
+with direct Java. Rust binding, lowering and emission with the JNI optimizer
+took 405.7 ms at p50 and 411.7 ms at empirical p95. All 20 alternating
+measured pairs passed the artifact checks after three warmups. This workload
+uses fresh processes and a warmed filesystem.
 
 The filtered-projection workload uses this input.
 
@@ -367,6 +374,16 @@ emission. The earlier 1,516 checkpoints and all 1,567 bindings remained
 byte-identical. Six directed programs matched through emission. They cover
 nullable Boolean filters, comparisons, NULL tests, constant filters, aliases
 for repeated calls, and removal of unused aggregate inputs.
+
+Rust now builds SUM accumulators for integers and decimals, and nullable MIN
+and MAX accumulators with and without FILTER. It also binds the constant row
+produced by a global aggregate over an empty identity input. All 1,571 bound
+programs in the 8,571-program default Gen-2 audit now lower independently to
+S2. All 42 additions matched Java lowering, resumed in Java, and matched the
+direct compiler through Gen-2 emission from Rust bindings. The earlier 1,529
+checkpoints and 1,567 bindings remained byte-identical. Eight directed cases
+matched through emission, including a widened filter column, a required group
+result, repeated outputs on empty input, and mixed linear and nonlinear calls.
 
 Eight directed programs exercise literal ARRAY element coercion, typed and
 untyped NULLs, temporal precision warnings, length functions and project-wide

@@ -1,9 +1,12 @@
 //! Lower a single grouping set. Calcite represents
 //! DISTINCT as a projection of its keys followed by a set-valued stream.
 
+mod call;
+pub(crate) use call::Call;
 mod count;
-pub(crate) use count::Count;
+mod extrema;
 mod operators;
+mod sum;
 
 use super::{
     projection,
@@ -57,14 +60,29 @@ pub(super) fn lower(
         return Err(Error("grouping key types differ from output schema".into()));
     }
     let child = lower_stream(checkpoint, program, ids, &child_schema, *input, source)?;
-    let mut select = child
-        .select
-        .ok_or_else(|| Error("unsupported grouping input for relational SQL".into()))?;
-    let counts = calls
+    let mut select = match child.select {
+        Some(select) => select,
+        None if matches!(
+            program.properties.relations[*input as usize].fields,
+            Properties::Values { tuples: 0 }
+        ) =>
+        {
+            let sql = child.origin["sql"]
+                .as_str()
+                .ok_or_else(|| Error("missing empty VALUES SQL".into()))?;
+            super::select_sql::SelectSql::derived(sql, &child_schema)
+        }
+        None => {
+            return Err(Error(
+                "unsupported grouping input for relational SQL".into(),
+            ))
+        }
+    };
+    let aggregates = calls
         .iter()
-        .map(|call| count::Count::from_call(program, call))
+        .map(|call| Call::from_call(program, call))
         .collect::<Result<Vec<_>, _>>()?;
-    select.group(group, &counts, &child_schema)?;
+    select.group(group, &aggregates, &child_schema)?;
     let id = ids.relation(root);
     let input_id = ids.relation(*input);
     let text = child.origin["text"]
@@ -78,10 +96,10 @@ pub(super) fn lower(
         .join(", ");
     let mut digest = format!("LogicalAggregate.(input={form:?}#{input_id},group={{{keys}}}");
     let mut description = format!("LogicalAggregate(group=[{{{keys}}}]");
-    for (i, count) in counts.iter().enumerate() {
+    for (i, aggregate) in aggregates.iter().enumerate() {
         use std::fmt::Write;
         let name = &schema.columns[group.len() + i].name.name;
-        let call = count.digest();
+        let call = aggregate.digest();
         write!(digest, ",{name}={call}").expect("string write");
         write!(description, ", {name}=[{call}]").expect("string write");
     }
@@ -94,10 +112,10 @@ pub(super) fn lower(
         .operator
         .as_u64()
         .ok_or_else(|| Error("missing grouping input".into()))?;
-    if !counts.is_empty() {
+    if !aggregates.is_empty() {
         let aggregation = operators::Grouping {
             keys: group,
-            calls: &counts,
+            calls: &aggregates,
             input: &child_schema,
             output: schema,
         };

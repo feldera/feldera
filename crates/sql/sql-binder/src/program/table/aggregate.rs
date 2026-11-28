@@ -6,7 +6,7 @@ use super::{
 };
 use crate::program::{
     graph::{
-        ProjectInput, ProjectValue, TableOperand, append_aggregate, append_integer,
+        ProjectInput, ProjectValue, TableOperand, append_aggregate, append_integer, append_literal,
         append_table_project, append_values, insert_operator, insert_row_fields, insert_type,
     },
     source::DeclarationTokens,
@@ -31,6 +31,7 @@ pub(super) struct BoundAggregate {
     inputs: Vec<Input>,
     group_columns: Vec<usize>,
     distinct: bool,
+    direct_input: bool,
     pub projection: Vec<Projection>,
 }
 
@@ -105,6 +106,7 @@ impl BoundAggregate {
             inputs: Vec::new(),
             group_columns: Vec::new(),
             distinct: false,
+            direct_input: false,
             projection: Vec::with_capacity(items.len()),
         };
         if groups.len() >= items.len() {
@@ -311,6 +313,14 @@ impl BoundAggregate {
         for (call, text) in plan.calls.iter_mut().zip(&validated_calls) {
             call.name.clone_from(last_names[text]);
         }
+        // PruneEmptyRules sees the input projection before unused COUNT columns
+        // are removed. Only an identity projection has disappeared at this point.
+        plan.direct_input = plan.inputs.len() == columns.len()
+            && plan
+                .inputs
+                .iter()
+                .enumerate()
+                .all(|(i, input)| matches!(input, Input::Column(j) if i == *j));
         plan.trim_unused_inputs();
         Ok(Some(plan))
     }
@@ -441,6 +451,24 @@ impl BoundAggregate {
         );
         let root = program.table.relations;
         let (unique, aggregate_row) = self.project_unique_calls(program, columns, view_row);
+        if empty && self.group_columns.is_empty() && (self.inputs.is_empty() || self.direct_input) {
+            let values = unique
+                .iter()
+                .map(|call| {
+                    if call.key == "SqlStdOperatorTable.COUNT" {
+                        append_integer(program, call.ty, 0)
+                    } else {
+                        append_literal(
+                            program,
+                            call.ty,
+                            feldera_sql_rel_model::literals::LiteralValue::Null {},
+                        )
+                    }
+                })
+                .collect();
+            append_values(program, aggregate_row, 1, values)?;
+            return Ok((root, false));
+        }
         if empty && !self.group_columns.is_empty() {
             append_values(program, aggregate_row, 0, Vec::new())?;
             return Ok((root, false));
@@ -449,11 +477,6 @@ impl BoundAggregate {
             let [call] = unique.as_slice() else {
                 return Err(unsupported("expected an argument-free COUNT"));
             };
-            if empty {
-                let expression = append_integer(program, call.ty, 0);
-                append_values(program, aggregate_row, 1, vec![expression])?;
-                return Ok((root, false));
-            }
             let call = call.transport(program);
             append_aggregate(program, aggregate_row, scan_row, Vec::new(), vec![call]);
             return Ok((root, true));
@@ -471,10 +494,7 @@ impl BoundAggregate {
             .collect();
         let group = (0..self.group_columns.len() as u32).collect();
         append_aggregate(program, aggregate_row, input_row, group, calls);
-        if self.distinct {
-            if empty {
-                return Err(unsupported("COUNT(DISTINCT column) over an empty relation"));
-            }
+        if self.distinct && !empty {
             append_aggregate(program, input_row, input_row, vec![0], Vec::new());
         }
         if empty {
@@ -550,16 +570,30 @@ fn result_type(
             return Err(unsupported("aggregate requires a numeric column"));
         };
         let mut result = program.table.type_table.types[input.0 as usize].clone();
-        if !matches!(
-            result.kind,
-            TypeKind::Integer {
-                width: IntegerWidth::I32 | IntegerWidth::I64,
-                signed: true
+        match (&mut result.kind, name) {
+            (TypeKind::Integer { .. }, _) => {}
+            (
+                TypeKind::Decimal {
+                    precision,
+                    explicit_scale,
+                    ..
+                },
+                "SUM",
+            ) => {
+                *precision = 38;
+                *explicit_scale = true;
             }
-        ) {
-            return Err(unsupported(
-                "aggregate requires a signed INT or BIGINT column",
-            ));
+            (
+                TypeKind::Boolean {}
+                | TypeKind::Character { .. }
+                | TypeKind::Decimal { .. }
+                | TypeKind::Float { .. }
+                | TypeKind::Date {}
+                | TypeKind::Time { .. }
+                | TypeKind::Timestamp { .. },
+                "MIN" | "MAX",
+            ) => {}
+            _ => return Err(unsupported("unsupported aggregate argument type")),
         }
         result.nullable |= global;
         result

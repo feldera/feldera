@@ -1,7 +1,7 @@
 //! Build the index, aggregate, flatten, and global-empty-input operators for
 //! a single grouping set. The selected aggregates share one input row variable.
 
-use super::count::Count;
+use super::Call;
 use crate::{
     source_table::{range, Ids, RowLayout},
     Error,
@@ -34,7 +34,7 @@ pub(super) fn located(
 
 pub(super) struct Grouping<'a> {
     pub(super) keys: &'a [u32],
-    pub(super) calls: &'a [Count],
+    pub(super) calls: &'a [Call],
     pub(super) input: &'a CatalogSchema,
     pub(super) output: &'a CatalogSchema,
 }
@@ -120,7 +120,7 @@ impl Grouping<'_> {
             fold.row,
             output,
             self.keys.len(),
-            self.calls.len(),
+            self.calls,
             &mut next,
         )?;
         let mut stream = edit.zset_type(output)?;
@@ -228,7 +228,7 @@ fn aggregate_list(
     input: TypeId,
     output: TypeId,
     key: TypeId,
-    calls: &[Count],
+    calls: &[Call],
     next: &mut u64,
     position: &Value,
 ) -> Result<Fold, Error> {
@@ -239,7 +239,7 @@ fn aggregate_list(
     let mut zeroes = Vec::with_capacity(calls.len());
     for (i, call) in calls.iter().enumerate() {
         let result = edit.tuple_field_type(output, group_width + i)?;
-        let (aggregate, zero) = call.linear(edit, row, result, next)?;
+        let (aggregate, zero) = call.lower(edit, row, result, next)?;
         aggregates.push(edge(aggregate));
         zeroes.push(zero);
     }
@@ -270,21 +270,32 @@ fn flatten_result(
     agg_row: TypeId,
     output: TypeId,
     group_width: usize,
-    aggregate_width: usize,
+    calls: &[Call],
     next: &mut u64,
 ) -> Result<ExpressionId, Error> {
     let key_ref = edit.reference_type(key)?;
     let value_ref = edit.reference_type(agg_row)?;
     let pair_ty = edit.tuple_type(output.into(), true, [key_ref.into(), value_ref.into()])?;
     let kv = edit.variable(pair_ty, next)?;
-    let mut fields = Vec::with_capacity(group_width + aggregate_width);
-    for (side, size) in [(0, group_width), (1, aggregate_width)] {
-        for i in 0..size {
-            let part = edit.tuple_field(kv, side)?;
-            let tuple = edit.dereference(part)?;
-            let field = edit.tuple_field(tuple, i)?;
-            fields.push(edit.clone_if_needed(field)?);
-        }
+    let mut fields = Vec::with_capacity(group_width + calls.len());
+    let read = |edit: &mut CircuitEditor, side, i| {
+        let part = edit.tuple_field(kv, side)?;
+        let tuple = edit.dereference(part)?;
+        let field = edit.tuple_field(tuple, i)?;
+        edit.clone_if_needed(field)
+    };
+    for i in 0..group_width {
+        fields.push(read(edit, 0, i)?);
+    }
+    for (i, call) in calls.iter().enumerate() {
+        let value = read(edit, 1, i)?;
+        let target = edit.tuple_field_type(output, group_width + i)?;
+        let cast = edit.cast(value.into(), value, target)?;
+        fields.push(if cast != value {
+            located(edit, cast, &call.position)?
+        } else {
+            value
+        });
     }
     let tuple = edit.tuple_with_type(output, &fields)?;
     let flatten = edit.closure_from_variables(tuple, &[kv])?;

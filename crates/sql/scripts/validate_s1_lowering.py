@@ -34,6 +34,21 @@ CASES = {
                                 " COUNT(a) FILTER (WHERE c) FROM t GROUP BY c;",
     "aggregate_null_filter": "CREATE TABLE t(a INT, b VARCHAR); CREATE VIEW v AS SELECT"
                              " COUNT(*) FILTER (WHERE a IS NOT NULL), COUNT(b) FILTER (WHERE a IS NULL) FROM t;",
+    "sum_widths": "CREATE TABLE t(a TINYINT NOT NULL, b BIGINT, flag BOOLEAN);"
+                  " CREATE VIEW v AS SELECT SUM(a), SUM(b) FILTER (WHERE flag), COUNT(b) FROM t;",
+    "grouped_exact_sum": "CREATE TABLE t(a DECIMAL(6,2), b SMALLINT NOT NULL);"
+                         " CREATE VIEW v AS SELECT b, SUM(a), SUM(b) FROM t GROUP BY b;",
+    "sum_over_empty": "CREATE TABLE t(a INTEGER NOT NULL); CREATE VIEW v AS SELECT SUM(a) FROM t WHERE FALSE;",
+    "empty_aggregate_aliases": "CREATE TABLE t(a INT); CREATE VIEW v AS SELECT SUM(a) AS p, SUM(a) AS q,"
+                               " COUNT(*) AS n FROM t WHERE FALSE;",
+    "empty_distinct_count": "CREATE TABLE t(a INT, b VARCHAR);"
+                            " CREATE VIEW v AS SELECT COUNT(DISTINCT a) FROM t WHERE FALSE;",
+    "widened_aggregate_filter": "CREATE TABLE t(a TINYINT, b DECIMAL(7,2));"
+                                " CREATE VIEW v AS SELECT a, SUM(b) FILTER (WHERE a = 10) FROM t GROUP BY a;",
+    "filtered_extrema": "CREATE TABLE t(a VARCHAR, b DATE NOT NULL, flag BOOLEAN);"
+                        " CREATE VIEW v AS SELECT MIN(a) FILTER (WHERE flag), MAX(b) FROM t;",
+    "mixed_folds": "CREATE TABLE t(a INT, b INT NOT NULL);"
+                   " CREATE VIEW v AS SELECT MAX(b), COUNT(*), SUM(a), MIN(a) FROM t;",
     "group_counts": "CREATE TABLE t(a VARCHAR, b BIGINT);"
                     " CREATE VIEW v AS SELECT a, COUNT(*) AS rows_seen, COUNT(b) AS present FROM t GROUP BY a;",
     "distinct_counts": "CREATE TABLE records(a INT NOT NULL, b VARCHAR);"

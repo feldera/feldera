@@ -42,6 +42,15 @@ impl SelectSql {
         })
     }
 
+    pub(super) fn derived(sql: &str, schema: &CatalogSchema) -> Self {
+        Self {
+            expressions: names(schema),
+            from: format!("FROM ({sql}) AS `t`"),
+            grouped: false,
+            aliases: 1,
+        }
+    }
+
     fn alias(&self) -> String {
         // The hinted scan is itself a SELECT. Calcite assigns it the first
         // derived-table alias, t, before visiting the filter and projection.
@@ -100,7 +109,7 @@ impl SelectSql {
     pub(super) fn group(
         &mut self,
         keys: &[u32],
-        counts: &[super::grouping::Count],
+        aggregates: &[super::grouping::Call],
         input: &CatalogSchema,
     ) -> Result<(), Error> {
         if self.grouped {
@@ -125,12 +134,12 @@ impl SelectSql {
                     .join(", "),
             );
         }
-        for count in counts {
-            let text = count.sql(|i| {
+        for aggregate in aggregates {
+            let text = aggregate.sql(|i| {
                 self.expressions
                     .get(i as usize)
                     .map(|expr| expr.text.as_str())
-                    .ok_or_else(|| Error("COUNT column outside input".into()))
+                    .ok_or_else(|| Error("aggregate column outside input".into()))
             })?;
             outputs.push(SqlExpression {
                 text,

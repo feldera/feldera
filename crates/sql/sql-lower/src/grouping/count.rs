@@ -1,82 +1,16 @@
-//! Lower COUNT to its indexed input, linear aggregate, and output projection.
-//! A global aggregate emits one zero row when the input becomes empty.
+//! Count the rows that pass the filter and have a present argument.
 
 use super::operators::{edge, located};
-use crate::{source_table::range, Error};
+use super::Call;
+use crate::Error;
 use feldera_sql_ir::{
     CircuitEditor, ExpressionId, ExpressionKind as Expr, Field, InnerKind, NodeId, TypeId,
 };
-use feldera_sql_rel_model::{
-    operators::OperatorObject,
-    program::Program,
-    relation_properties::{Aggregate, OptionalField, OptionalFields},
-    types::{IntegerWidth, TypeKind},
-};
-use serde_json::Value;
 
-pub(crate) struct Count {
-    argument: Option<u32>,
-    filter: Option<u32>,
-    position: Value,
-}
-
-impl Count {
-    pub(super) fn from_call(program: &Program, call: &Aggregate) -> Result<Self, Error> {
-        let result = &program.table.type_table.types[call.ty.0 as usize];
-        if !matches!(&program.expressions.operator_objects[call.operator.0 as usize],
-            OperatorObject::Builtin { registry, registry_version, key } if registry == "calcite-s1-fixture"
-                && registry_version == "1" && key == "SqlStdOperatorTable.COUNT")
-            || call.distinct
-            || call.approximate
-            || call.ignore_nulls
-            || !matches!(call.distinct_keys, OptionalFields::Absent {})
-            || !call.collation.is_empty()
-            || call.direct_arguments != 0
-            || call.arguments.len() > 1
-            || result.nullable
-            || !matches!(
-                result.kind,
-                TypeKind::Integer {
-                    width: IntegerWidth::I64,
-                    signed: true
-                }
-            )
-        {
-            return Err(Error("expected COUNT(*) or COUNT(column)".into()));
-        }
-        let pos = &call.position;
-        Ok(Self {
-            argument: call.arguments.first().copied(),
-            filter: match call.filter {
-                OptionalField::Absent {} => None,
-                OptionalField::Present { field } => Some(field),
-            },
-            position: range(pos.line, pos.column, pos.end_line, pos.end_column),
-        })
-    }
-
-    pub(super) fn digest(&self) -> String {
-        let arg = self.argument.map_or_else(String::new, |i| format!("${i}"));
-        let filter = self
-            .filter
-            .map_or_else(String::new, |i| format!(" FILTER ${i}"));
-        format!("COUNT({arg}){filter}")
-    }
-
-    pub(crate) fn sql<'a>(
+impl Call {
+    pub(super) fn count(
         &self,
-        column: impl Fn(u32) -> Result<&'a str, Error>,
-    ) -> Result<String, Error> {
-        let argument = self.argument.map(&column).transpose()?.unwrap_or("*");
-        let mut sql = format!("COUNT({argument})");
-        if let Some(filter) = self.filter {
-            sql.push_str(&format!(" FILTER (WHERE {})", column(filter)?));
-        }
-        Ok(sql)
-    }
-
-    pub(super) fn linear(
-        &self,
+        argument: Option<u32>,
         edit: &mut CircuitEditor,
         row: ExpressionId,
         result: TypeId,
@@ -84,8 +18,8 @@ impl Count {
     ) -> Result<(NodeId, ExpressionId), Error> {
         let one = weight(edit, row, 1)?;
         let zero = weight(edit, row, 0)?;
-        let (body, finish) = if self.argument.is_some() || self.filter.is_some() {
-            let mut indicator = if let Some(index) = self.argument {
+        let (body, finish) = if argument.is_some() || self.filter.is_some() {
+            let mut indicator = if let Some(index) = argument {
                 let input = edit.dereference(row)?;
                 let field = edit.tuple_field(input, index as usize)?;
                 if edit.nullable(edit.expression_type(field)?)? {
@@ -148,7 +82,7 @@ impl Count {
     }
 }
 
-fn weight(
+pub(super) fn weight(
     edit: &mut CircuitEditor,
     sample: ExpressionId,
     value: i64,
