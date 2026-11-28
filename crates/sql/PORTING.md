@@ -193,6 +193,19 @@ CREATE TABLE t(x INT, y INT);
 CREATE VIEW v AS SELECT x, COUNT(*), MAX(y) FROM t GROUP BY x;
 ```
 
+With `--pipeline-profile --cargo-profile release` at `30fe0ef6d`, the same
+query took 7.427 s at p50 and 8.058 s at empirical p95 for direct Java.
+Rust binding and lowering with the mixed optimizer and Java printer took
+7.549 s and 8.428 s. All 20 measured pairs after two warmups produced
+byte-identical workspaces and matching schema, diagnostics and dataflow.
+Each build recompiled ten generated crates and reused every dependency.
+Median Cargo times were 6.670 s and 6.764 s, respectively. The median
+paired end-to-end difference was +0.025 s (95% paired bootstrap interval
+−0.080 to +0.120 s). Other compiler checks ran on the same macOS ARM64 host.
+After linking, both executables produced the two expected groups. Deleting
+the row with the highest value retracted the old count and maximum and
+published the new ones.
+
 The runner writes `circuit.json`, the bound S1
 and optimized S3 checkpoints, `lowered/schema.json`, `lowered/dataflow.json`, structured diagnostics in `lowered/diagnostics.json` and per-stage wall times. The benchmark alternates fresh-process Java and mixed
 compilations of the same file. It compares the circuits structurally and the

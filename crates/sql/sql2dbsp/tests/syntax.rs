@@ -136,7 +136,7 @@ fn pipeline_profile_retains_input_and_workspace_options_on_replay() {
                 "--emit-s1",
                 "-"
             ],
-            sql
+            ""
         )
         .status
         .code(),
