@@ -223,6 +223,21 @@ COMPILER_SETTING_CASES = {
 }
 
 STRING_CAST_CASES = {
+    "concat_nulls": "CREATE VIEW v AS SELECT CONCAT('x', NULL), CONCAT(NULL, NULL),"
+                    " CONCAT_WS(NULL, 'x', 'y'), CONCAT_WS('.', NULL, NULL),"
+                    " CONCAT_WS('.', '', NULL, '', 'x', '');",
+    "concat_widths": "CREATE VIEW v AS SELECT CONCAT(CAST('x' AS CHAR(3)), 'y'),"
+                     " CONCAT_WS(CAST('|' AS VARCHAR(4)), 'a'),"
+                     " CONCAT_WS('::', CAST(NULL AS CHAR(3)), 'a', 'b'),"
+                     " CONCAT_WS('.', CAST('x' AS VARCHAR), 'y');",
+    "concat_precision_limit": "CREATE VIEW v AS SELECT CONCAT(CAST('x' AS VARCHAR(65535)), 'y'),"
+                              " CONCAT(CAST('x' AS VARCHAR(65536)), 'y'),"
+                              " CONCAT(''), CONCAT_WS('', '', '');",
+    "oversized_string_declarations": "CREATE TABLE t(a CHAR(65537), b VARCHAR(2147483647),"
+                                     " c BINARY(65537), d VARBINARY(65537)); CREATE VIEW v AS SELECT * FROM t;",
+    "oversized_string_casts": "CREATE VIEW v AS SELECT CAST('x' AS CHAR(65537)),"
+                              " CAST(X'BB' AS BINARY(65537)), CAST(NULL AS VARBINARY(2147483647)),"
+                              " CONCAT(CAST('a' AS VARCHAR(65537)));",
     "character_width": "CREATE VIEW v AS SELECT CAST('éabc' AS CHAR(2)), CAST('é' AS CHAR(3)),"
                        " 'abc'::VARCHAR(0), CAST(('a'::CHAR(3)) AS VARCHAR);",
     "binary_width": "CREATE VIEW v AS SELECT X'0123'::BINARY(1), CAST('é' AS BINARY(3)),"
@@ -517,6 +532,14 @@ DERIVED_VALUES_CASES = {
 }
 
 REGEX_CASES = {
+    "regex_predicates": "CREATE VIEW v AS SELECT ('ab') RLIKE 'a',"
+                        " (('ab' NOT RLIKE ('b'))) AS miss, 1 / 0;",
+    "regex_predicate_nulls": "CREATE VIEW v AS SELECT NULL NOT RLIKE 'x',"
+                             " 'ab' RLIKE NULL, '😀' NOT RLIKE NULL,"
+                             " RLIKE('ab', NULL), 'x' RLIKE CAST(NULL AS VARCHAR),"
+                             " ((CAST(NULL AS CHAR(2))) NOT RLIKE (CAST(NULL AS VARCHAR(8))));",
+    "regex_predicate_warnings": "/* 🦀 */ CREATE VIEW v AS SELECT '😀' NOT RLIKE '(?=a)',"
+                                " 'abc' RLIKE '😀(?=a)';",
     "regex_replace": r"CREATE VIEW v AS SELECT REGEXP_REPLACE('aab', 'a'),"
                      r" REGEXP_REPLACE('aab', '(a+)(b)', '$2$1');",
     "regex_match": "/* 🦀 */ CREATE VIEW v AS SELECT RLIKE('😀ab', '(?:😀|a)+'),"

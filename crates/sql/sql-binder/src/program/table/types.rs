@@ -393,6 +393,17 @@ fn default_type_alias(data_type: &DataType) -> Option<(TypeKind, String)> {
     Some((kind, alias))
 }
 
+/// Calcite caps the resolved precision while retaining the declared width in SQL text.
+pub(in crate::program) const MAX_STRING_PRECISION: u32 = 65_536;
+
+fn string_precision(declared: u64) -> Result<Precision, Failure> {
+    let width =
+        i32::try_from(declared).map_err(|_| unsupported("string length exceeds its range"))?;
+    Ok(Precision::Specified(
+        (width as u32).min(MAX_STRING_PRECISION),
+    ))
+}
+
 fn scalar_type(data_type: &DataType, nullable: bool) -> Result<(TypeKind, TypeSpelling), Failure> {
     use sqlparser_064::ast::{BinaryLength, TimezoneInfo};
 
@@ -451,9 +462,7 @@ fn scalar_type(data_type: &DataType, nullable: bool) -> Result<(TypeKind, TypeSp
             };
             let name = if fixed { "BINARY" } else { "VARBINARY" };
             let length = match width {
-                Some(n) => Precision::Specified(
-                    u32::try_from(n).map_err(|_| unsupported("binary length exceeds its range"))?,
-                ),
+                Some(n) => string_precision(n)?,
                 None if fixed => Precision::Specified(1),
                 None => Precision::Unspecified,
             };
@@ -499,13 +508,8 @@ fn scalar_type(data_type: &DataType, nullable: bool) -> Result<(TypeKind, TypeSp
                     },
                     name.to_string(),
                 ),
-                Some(CharacterLength::IntegerLength { length, unit: None })
-                    if *length <= i32::MAX as u64 =>
-                {
-                    (
-                        Precision::Specified(*length as u32),
-                        format!("{name}({length})"),
-                    )
+                Some(CharacterLength::IntegerLength { length, unit: None }) => {
+                    (string_precision(*length)?, format!("{name}({length})"))
                 }
                 _ => return Err(unsupported("unsupported character length")),
             };

@@ -28,7 +28,7 @@ pub use math::trigonometric_kernel;
 pub use model::{Expression, Refusal, SqlType};
 pub use pattern::LikeOperator;
 pub use profile::SemanticsProfile;
-pub use strings::{initcap_ascii, md5_hex};
+pub use strings::{append_string_part, initcap_ascii, md5_hex};
 pub use substring::StringSlice;
 
 /// Evaluate only explicitly registered pure operations, under a fixed node/depth

@@ -272,25 +272,54 @@ impl<'a> DeclarationTokens<'a> {
     /// Calcite includes explicit parentheses in a literal's parser position.
     pub(super) fn literal_position(&self, expr: &Expr) -> Result<Coordinates, Failure> {
         use sqlparser_064::ast::Spanned;
-        let span = expr.span();
-        let mut first = self.tokens.partition_point(|t| t.span.start < span.start);
-        let mut last = self.tokens.partition_point(|t| t.span.start < span.end);
-        let mut inner = expr;
-        while let Expr::Nested(child) = inner {
-            if first == 0
-                || self.tokens[first - 1].token != Token::LParen
-                || self
-                    .tokens
-                    .get(last)
-                    .is_none_or(|t| t.token != Token::RParen)
-            {
-                return Err(unsupported("missing literal parentheses"));
-            }
-            first -= 1;
-            last += 1;
-            inner = child;
+        let (inner, enclosing) = super::without_parentheses(expr);
+        self.coordinates(self.parenthesized_span(inner.span(), enclosing)?)
+    }
+
+    fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {
+        use sqlparser_064::ast::Spanned;
+        let (inner, enclosing) = super::without_parentheses(expr);
+        if let Expr::Cast {
+            kind: CastKind::Cast,
+            expr,
+            ..
+        } = inner
+        {
+            let keyword = self.prefix_keyword(expr.span(), &[Keyword::CAST])?;
+            return self.call_span(keyword, enclosing);
         }
-        self.token_range(&self.tokens[first..last])
+        self.parenthesized_span(inner.span(), enclosing)
+    }
+
+    fn parenthesized_span(&self, span: Span, enclosing: usize) -> Result<Span, Failure> {
+        if enclosing == 0 {
+            return Ok(span);
+        }
+        let first = self.tokens.partition_point(|t| t.span.start < span.start);
+        let last = self.tokens.partition_point(|t| t.span.start < span.end);
+        let left = first
+            .checked_sub(enclosing)
+            .and_then(|i| self.tokens.get(i..first));
+        let right = self.tokens.get(last..last + enclosing);
+        match (left, right) {
+            (Some(left), Some(right))
+                if left.iter().all(|t| t.token == Token::LParen)
+                    && right.iter().all(|t| t.token == Token::RParen) =>
+            {
+                Ok(left[0].span.union(&right[enclosing - 1].span))
+            }
+            _ => Err(unsupported("missing parentheses around expression")),
+        }
+    }
+
+    pub(super) fn infix_literal_position(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        enclosing: usize,
+    ) -> Result<Coordinates, Failure> {
+        let operands = self.literal_span(left)?.union(&self.literal_span(right)?);
+        self.coordinates(self.parenthesized_span(operands, enclosing)?)
     }
 
     /// sqlparser's ARRAY span covers its elements. Recover the constructor
@@ -400,6 +429,10 @@ impl<'a> DeclarationTokens<'a> {
         name: Span,
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
+        self.coordinates(self.call_span(name, enclosing)?)
+    }
+
+    fn call_span(&self, name: Span, enclosing: usize) -> Result<Span, Failure> {
         let name_index = self.tokens.partition_point(|t| t.span.start < name.start);
         let first = name_index
             .checked_sub(enclosing)
@@ -421,7 +454,9 @@ impl<'a> DeclarationTokens<'a> {
                 Token::RParen => {
                     depth -= 1;
                     if depth == 0 {
-                        return self.token_range(&self.tokens[first..=first + index]);
+                        return Ok(self.tokens[first]
+                            .span
+                            .union(&self.tokens[first + index].span));
                     }
                 }
                 _ => {}

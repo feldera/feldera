@@ -78,7 +78,7 @@ const FUNCTIONS: &[TextFunction] = &[
         "RegexpReplaceFunction#regexp_replace",
         Operation::RegexpReplace,
     ),
-    TextFunction::new("RLIKE", "RlikeFunction#rlike", Operation::Rlike),
+    TextFunction::RLIKE,
     TextFunction::new(
         "SPLIT_PART",
         "SplitPartFunction#split_part",
@@ -109,6 +109,8 @@ const FUNCTIONS: &[TextFunction] = &[
 ];
 
 impl TextFunction {
+    pub const RLIKE: Self = Self::new("RLIKE", "RlikeFunction#rlike", Operation::Rlike);
+
     const fn new(
         sql_name: &'static str,
         registry_suffix: &'static str,

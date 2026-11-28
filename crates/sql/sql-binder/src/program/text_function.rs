@@ -7,18 +7,27 @@ use super::{
 };
 use crate::{Expr, Failure, unsupported};
 use feldera_sql_rel_model::{
-    expression_objects::ObjectPosition, literals::LiteralValue, operators::TextFunction,
-    program::Program, relation_metadata::Coordinates, types::TypeKind,
+    expression_objects::ObjectPosition, literals::LiteralValue, operators::OperatorObject,
+    operators::TextFunction, program::Program, relation_metadata::Coordinates, types::TypeKind,
 };
+
+pub(super) enum Syntax<'a> {
+    Function(&'a TextFunction),
+    RlikePredicate { negated: bool },
+}
 
 pub(super) fn bind(
     program: &mut Program,
-    function: &TextFunction,
+    syntax: Syntax<'_>,
     arguments: &[&Expr],
     tokens: &DeclarationTokens<'_>,
     position: Coordinates,
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
+    let function = match syntax {
+        Syntax::Function(f) => f,
+        Syntax::RlikePredicate { .. } => &TextFunction::RLIKE,
+    };
     let mut cells = arguments
         .iter()
         .map(|arg| Cell::parse(arg))
@@ -48,7 +57,18 @@ pub(super) fn bind(
     }
     let mut operands = Vec::with_capacity(arguments.len());
     let mut types = Vec::with_capacity(arguments.len());
-    for (cell, expr) in cells.iter().zip(arguments) {
+    for (index, (cell, expr)) in cells.iter_mut().zip(arguments).enumerate() {
+        // The infix operator infers an unknown pattern from the validated left
+        // operand, including the VARCHAR wrapper for a supplementary character.
+        if matches!(syntax, Syntax::RlikePredicate { .. })
+            && index == 1
+            && matches!(cell.kind, TypeKind::Null {})
+        {
+            let input: feldera_sql_rel_model::TypeId = types[0];
+            cell.kind = program.table.type_table.types[input.0 as usize]
+                .kind
+                .clone();
+        }
         let (root, ty) = cell.emit(program, tokens, expr)?;
         operands.push(root);
         types.push(ty);
@@ -61,14 +81,31 @@ pub(super) fn bind(
         .result(&types)
         .ok_or_else(|| unsupported(format!("unsupported {} signature", function.sql_name)))?;
     let ty = graph::insert_type(&mut program.table.type_table, result);
-    let root = graph::append_constant_call(
-        program,
-        function.operator(),
-        operands,
-        ty,
-        ObjectPosition::user(position),
-    );
+    let position = ObjectPosition::user(position);
+    let mut root =
+        graph::append_constant_call(program, function.operator(), operands, ty, position.clone());
+    if matches!(syntax, Syntax::RlikePredicate { negated: true }) {
+        root = graph::append_constant_call(
+            program,
+            OperatorObject::Builtin {
+                registry: crate::frel::CALCITE.into(),
+                registry_version: "1".into(),
+                key: "SqlStdOperatorTable.NOT".into(),
+            },
+            vec![root],
+            ty,
+            position,
+        );
+    }
     let render = |quoted| {
+        if let Syntax::RlikePredicate { negated } = syntax {
+            let op = if negated { "NOT RLIKE" } else { "RLIKE" };
+            return format!(
+                "{} {op} {}",
+                cells[0].text.render(quoted),
+                cells[1].text.render(quoted)
+            );
+        }
         let name = if wrapped {
             let name = function.sql_name.to_ascii_lowercase();
             if quoted { format!("`{name}`") } else { name }
@@ -96,7 +133,9 @@ pub(super) fn bind(
         format!("{name}({})", operands.join(", "))
     };
     let mut display = SqlDisplay::atom(render(true));
-    display.diagnostic = if function.sql_name == "RLIKE" && !wrapped {
+    display.diagnostic = if matches!(syntax, Syntax::RlikePredicate { .. })
+        || function.sql_name == "RLIKE" && !wrapped
+    {
         format!("({})", render(false))
     } else {
         render(false)

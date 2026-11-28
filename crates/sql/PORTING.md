@@ -138,13 +138,43 @@ resolves a shared lockfile before timing and disables incremental compilation.
 It verifies that Cargo compiled the generated library and linked the binary
 in each trial. The sample records the dependency rebuild count, SQL compiler
 time and Cargo time for both sides. Use `--cargo-profile release` for an
-optimized executable. The final executable path is in `samples.jsonl`.
+optimized executable. Cargo shares dependency builds across trials and puts
+the two final executables in separate directories under `linked/` in the run
+directory. Each side's last trial supplies its executable. The paths are in
+`samples.jsonl`.
 The benchmark checks both Rust files byte for byte, along with
-the schema, dataflow and diagnostics. The classic binder and lowerer accepted
-2,490 of the 8,571 frozen programs under default options. Twenty directed
+the schema, dataflow and diagnostics. In the classic profile, the binder and
+lowerer accepted all 2,493 programs identified by the Gen-2 audit at
+`1fb8f9043`. Direct classic compilation and replay from Rust S1 matched on
+all 2,493, including schema, diagnostics, circuit observations, generated
+files and persistent-ID hash inputs. Twenty directed
 programs also matched independent Java lowering of the same S1 and the public
 outputs from direct Java, including CTEs, derived tables, aggregates and array
 projections.
+
+At `1fb8f9043` the grouped COUNT and MAX query below took 6.477 s at p50
+and 8.252 s at empirical p95 with direct Java. With Rust binding, lowering
+and JNI optimizer passes, it took 6.457 s and 7.985 s, respectively. These
+times include Cargo linking a release executable on macOS ARM64. All 20
+alternating measured pairs matched after two warmup pairs. Cargo recompiled
+the generated pipeline on each side and reused every dependency. Median
+Cargo times were 5.735 s for Java's output and 5.726 s for the mixed output.
+Other SQL validation ran concurrently. The median paired difference was
+−0.003 s, with a 95% paired bootstrap interval of −0.074 to +0.057 s.
+
+A second run kept the two linked executables in separate directories. With
+the same workload and warmup policy, the 20 measured pairs took 6.625 s at
+p50 and 7.289 s at empirical p95 for direct Java, and 6.684 s and 7.745 s for
+the mixed compiler. The median paired difference was +0.008 s (95% paired
+bootstrap interval −0.022 to +0.047 s). Every pair matched on artifacts,
+and all measured builds reused every dependency. Outside the timing window,
+each executable processed three input rows and produced the expected two
+groups, including the counts and maxima.
+
+```sql
+CREATE TABLE t(x INT, y INT);
+CREATE VIEW v AS SELECT x, COUNT(*), MAX(y) FROM t GROUP BY x;
+```
 
 The runner writes `circuit.json`, the bound S1
 and optimized S3 checkpoints, `lowered/schema.json`, `lowered/dataflow.json`, structured diagnostics in `lowered/diagnostics.json` and per-stage wall times. The benchmark alternates fresh-process Java and mixed
@@ -671,7 +701,9 @@ configuration diagnostic at the field when its value is explicitly null.
 The corrected Java baseline changed exactly the 72 previous internal errors.
 Rust matched verdicts, diagnostic counts, severity, classes, source ranges and
 snippets on all 94,600 fixtures across the four warning policies. Message text
-matched on 77,694 fixtures. All 34 directed connector programs
+matched on 77,694 fixtures. A separate replay of the 72 corrected cases
+matched message text and end positions for every case, with 18 cases per policy.
+All 34 directed connector programs
 matched direct Java compilation, independent S2 lowering and Gen-2 emission.
 
 Literal CHAR, VARCHAR, BINARY and VARBINARY casts and the STARTSWITH and
@@ -737,6 +769,21 @@ programs matched Java binding and detached S2 lowering. The previous 2,490
 bindings stayed byte-identical. For 13 directed programs, both classic and
 Gen-2 matched Java lowering and direct compiler output, including the
 precision and scale on decimal calls.
+
+Infix RLIKE and NOT RLIKE brought default Gen-2 binding and lowering to
+2,532 of 8,571 frozen programs. All 39 additional programs matched direct
+Java and independent S2 lowering. The previous 2,493 bindings stayed
+byte-identical. Three directed programs matched on both engines, including
+the type inferred for a NULL pattern, negation and the positions of warnings
+after supplementary Unicode characters.
+
+Literal CONCAT and CONCAT_WS brought default Gen-2 binding and lowering to
+2,552 of 8,571. All 20 additional programs matched direct Java and independent
+S2 lowering. Five directed programs on each engine covered NULL separators
+and parts, empty strings, width inference and oversized casts and declarations.
+The resolved character and binary types cap the width at 65,536 while the
+statement text retains the declared width. Fixed-width casts pad to the
+resolved width.
 
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed

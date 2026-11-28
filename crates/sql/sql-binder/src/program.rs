@@ -491,6 +491,24 @@ fn constant_call(
         )?;
         return rounding::bind(program, tokens, keyword, enclosing, name, &[value], fold).map(Some);
     }
+    if let Expr::RLike {
+        expr: value,
+        pattern,
+        negated,
+        regexp: false,
+        escape_char: None,
+    } = expr
+    {
+        return text_function::bind(
+            program,
+            text_function::Syntax::RlikePredicate { negated: *negated },
+            &[value, pattern],
+            tokens,
+            tokens.infix_literal_position(value, pattern, enclosing)?,
+            fold,
+        )
+        .map(Some);
+    }
     if let Some(operand) = pattern::bind(program, expr, fold)? {
         return Ok(Some(operand));
     }
@@ -534,6 +552,9 @@ fn constant_call(
         )
         .map(Some);
     }
+    if matches!(name.as_str(), "CONCAT" | "CONCAT_WS") {
+        return string_cast::concat(program, &name, &arguments, fold).map(Some);
+    }
     if matches!(name.as_str(), "STARTSWITH" | "ENDSWITH") {
         return string_cast::affix(program, &name, &arguments, fold).map(Some);
     }
@@ -549,8 +570,15 @@ fn constant_call(
             .map(Some);
     }
     if let Some(function) = feldera_sql_rel_model::operators::TextFunction::named(&name) {
-        return text_function::bind(program, function, &arguments, tokens, position()?, fold)
-            .map(Some);
+        return text_function::bind(
+            program,
+            text_function::Syntax::Function(function),
+            &arguments,
+            tokens,
+            position()?,
+            fold,
+        )
+        .map(Some);
     }
     if matches!(name.as_str(), "ARRAY_LENGTH" | "ARRAY_SIZE" | "CARDINALITY") {
         return array::length(program, tokens, &name, &arguments, position()?, fold).map(Some);

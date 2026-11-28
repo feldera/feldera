@@ -130,6 +130,7 @@ enum Call {
         nullable: bool,
     },
     IsTrue(Operand),
+    Not(Operand),
     NullTest {
         field: usize,
         negated: bool,
@@ -245,6 +246,15 @@ impl Computed {
                 Call::Rounding(Box::new(RoundingCall::resolve(
                     program, name, args, result,
                 )?))
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.NOT", &[arg]) => {
+                let input = &program.expressions.expressions[arg.0 as usize];
+                if input.ty != expr.ty || !matches!(result.kind, TypeKind::Boolean {}) {
+                    return Err(Error(
+                        "NOT requires a matching Boolean operand and result".into(),
+                    ));
+                }
+                Call::Not(Operand::resolve(program, arg, budget, child_depth)?)
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.EXTRACT", &[unit, value]) => {
                 Call::Temporal(Box::new(TemporalCall::resolve(
@@ -629,6 +639,7 @@ impl Computed {
                 "{}(${field})",
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
+            Call::Not(ref arg) => format!("NOT({})", arg.digest()),
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
             Call::Temporal(ref call) => call.digest(),
             Call::DateDiff(ref call) => call.render(false),
@@ -679,6 +690,7 @@ impl Computed {
             Call::Arithmetic { .. } => 4,
             Call::Comparison { .. } => 2,
             Call::IsTrue(_) | Call::NullTest { .. } => 1,
+            Call::Not(_) => 0,
             _ => u8::MAX,
         }
     }
@@ -709,6 +721,7 @@ impl Computed {
                 column(field, self.precedence())?,
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
+            Call::Not(ref arg) => format!("NOT {}", arg.sql(column, self.precedence())?),
             Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
             Call::Temporal(ref call) => call.sql(column)?,
             Call::DateDiff(ref call) => call.render(true),
@@ -770,6 +783,15 @@ impl Computed {
             }
             Call::NullTest { field, negated } => {
                 crate::filter::null_test(ids, parameter, field, negated, &self.position)?
+            }
+            Call::Not(ref argument) => {
+                let mut source = argument.lower(ids, parameter)?;
+                let ty = crate::view::reference(&source["type"])?;
+                let mut expr = ids.node("DBSPUnaryExpression", &self.position);
+                expr["type"] = std::mem::replace(&mut source["type"], ty);
+                expr["source"] = source;
+                expr["opcode"] = "NOT".into();
+                expr
             }
             Call::IsTrue(ref argument) => {
                 let mut expr = ids.node("DBSPUnaryExpression", &self.position);

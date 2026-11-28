@@ -5,6 +5,21 @@ use md5::{Digest, Md5};
 
 const MAX_STRING_BYTES: usize = 1024 * 1024;
 
+/// Append the next string and its preceding separator within the folding budget.
+pub fn append_string_part(result: &mut String, separator: &str, part: &str) -> Result<()> {
+    if result
+        .len()
+        .checked_add(separator.len())
+        .and_then(|n| n.checked_add(part.len()))
+        .is_none_or(|size| size > MAX_STRING_BYTES)
+    {
+        return Err(Refusal::Budget);
+    }
+    result.push_str(separator);
+    result.push_str(part);
+    Ok(())
+}
+
 /// SQL MD5 returns lowercase hexadecimal for either character or binary input.
 pub fn md5_hex(bytes: &[u8]) -> String {
     format!("{:x}", Md5::digest(bytes))
@@ -58,23 +73,19 @@ pub(crate) fn evaluate(
     match (name, values) {
         ("CONCAT_WS", [Value::Null, ..]) => Ok(Value::Null),
         ("CONCAT_WS", [Value::String(separator), parts @ ..]) => {
-            let parts = parts
-                .iter()
-                .filter(|v| **v != Value::Null)
-                .map(|v| match v {
-                    Value::String(s) => Ok(s.as_str()),
-                    _ => Err(unsupported("CONCAT_WS operand")),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if separator
-                .len()
-                .checked_mul(parts.len().saturating_sub(1))
-                .and_then(|n| n.checked_add(bytes))
-                .is_none_or(|n| n > MAX_STRING_BYTES)
-            {
-                return Err(Refusal::Budget);
+            let mut result = String::new();
+            let mut between = "";
+            for value in parts {
+                match value {
+                    Value::String(s) => {
+                        append_string_part(&mut result, between, s)?;
+                        between = separator;
+                    }
+                    Value::Null => {}
+                    _ => return Err(unsupported("CONCAT_WS operand")),
+                }
             }
-            Ok(Value::String(parts.join(separator)))
+            Ok(Value::String(result))
         }
         ("SPLIT", [Value::String(text)]) => split_with_profile(text, ",", profile),
         ("SPLIT", [Value::String(text), Value::String(separator)]) => {

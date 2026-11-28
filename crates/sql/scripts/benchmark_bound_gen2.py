@@ -91,7 +91,7 @@ def benchmark(args):
         profile.update(
             scope="Fresh compiler processes through Cargo linking, single-crate classic pipeline",
             cargo_build={
-                "profile": args.cargo_profile, "target_dir": str(args.classic_build_target.resolve()),
+                "profile": args.cargo_profile, "shared_build_dir": str(args.classic_build_target.resolve()),
                 "incremental": False, "features": ["catalog"], "lock_sha256": file_digest(template / "Cargo.lock"),
                 "rustc": subprocess.check_output(["rustc", "-Vv"], text=True),
                 "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
@@ -126,7 +126,8 @@ def benchmark(args):
                 if args.classic_build_target:
                     artifacts = reference if mode == "direct_java" else candidate
                     finished, builds[mode] = benchmark_classic_build.build(
-                        template, artifacts, args.classic_build_target, args.cargo_profile
+                        template, artifacts, args.classic_build_target, args.output / "linked" / mode,
+                        args.cargo_profile
                     )
                     builds[mode]["sql_compilation_ns"] = elapsed[mode]
                     elapsed[mode] = finished - start

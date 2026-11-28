@@ -25,7 +25,7 @@ def prepare_template(directory):
                     "--depth", "0", "--features", "catalog"], stdout=subprocess.DEVNULL, check=True)
 
 
-def build(template, artifacts, target, profile):
+def build(template, artifacts, shared_build_dir, target_dir, profile):
     start = time.perf_counter_ns()
     project = artifacts / "package"
     shutil.copytree(template, project)
@@ -36,8 +36,9 @@ def build(template, artifacts, target, profile):
     with log.open("xb") as stream:
         subprocess.run(["cargo", "build", "--locked", "--offline", "--features", "catalog",
                         "--bin", "sql_pipeline", "--profile", profile, "--manifest-path", manifest,
-                        "--target-dir", target, "--message-format=json-render-diagnostics"], check=True,
-                       env={**os.environ, "CARGO_INCREMENTAL": "0"}, stdout=stream)
+                        "--target-dir", target_dir, "--message-format=json-render-diagnostics"], check=True,
+                       env={**os.environ, "CARGO_INCREMENTAL": "0",
+                            "CARGO_BUILD_BUILD_DIR": str(shared_build_dir.resolve())}, stdout=stream)
     finished = time.perf_counter_ns()
     targets = {}
     rebuilt_dependencies = 0
@@ -53,7 +54,9 @@ def build(template, artifacts, target, profile):
                     targets[kind] = record["executable"]
             elif not record["fresh"]:
                 rebuilt_dependencies += 1
-    if set(targets) != {"bin", "lib"} or not Path(targets["bin"]).is_file():
+    if (set(targets) != {"bin", "lib"} or not targets["bin"]
+            or not Path(targets["bin"]).is_relative_to(target_dir.resolve())
+            or not Path(targets["bin"]).is_file()):
         raise ValueError(f"Cargo did not compile and link the measured pipeline: {targets}")
     return finished, {"cargo_build_ns": finished - start, "rebuilt_dependency_artifacts": rebuilt_dependencies,
                       "executable": targets["bin"]}

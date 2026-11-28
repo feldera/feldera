@@ -4,16 +4,16 @@ use super::{
     ConstantOperand, graph,
     literal::{Cell, CellText},
     source::SqlDisplay,
-    table::null_cast_type,
+    table::{MAX_STRING_PRECISION, null_cast_type},
     without_parentheses,
 };
 use crate::{Expr, Failure, unsupported};
-use feldera_fold_probe::{fit_binary, fit_character, hex_bytes};
+use feldera_fold_probe::{append_string_part, fit_binary, fit_character, hex_bytes};
 use feldera_sql_rel_model::{
     literals::LiteralValue,
     program::Program,
     source::Origin,
-    types::{Precision, SqlType, TypeKind},
+    types::{CharacterMetadata, Precision, SqlType, TypeKind},
 };
 use sqlparser_064::ast::CastKind;
 
@@ -210,4 +210,82 @@ pub(super) fn affix(
     let mut display = SqlDisplay::atom(render(true));
     display.diagnostic = format!("({})", render(false));
     Ok(folded(program, TypeKind::Boolean {}, value, display, true))
+}
+
+/// CONCAT propagates a null input. CONCAT_WS skips null parts but propagates
+/// a null separator. Inferred widths include all declared parts in both cases.
+pub(super) fn concat(
+    program: &mut Program,
+    name: &str,
+    args: &[&Expr],
+    fold: bool,
+) -> Result<ConstantOperand, Failure> {
+    let separated = name == "CONCAT_WS";
+    if !fold || args.len() <= usize::from(separated) {
+        return Err(unsupported(format!(
+            "{name} requires a reducible argument list"
+        )));
+    }
+
+    // A combined width above the type system limit or an unknown width yields VARCHAR.
+    let mut width = Some(0_u64);
+    let mut separator = String::new();
+    let mut first_part = true;
+    let mut result = Some(String::new());
+    let mut pretty = Vec::with_capacity(args.len());
+    let mut diagnostic = Vec::with_capacity(args.len());
+    for (index, expr) in args.iter().enumerate() {
+        let cell = operand(expr)?.cell;
+        if cell.needs_non_bmp_wrapper() {
+            return Err(unsupported(format!("{name} requires runtime evaluation")));
+        }
+        let is_separator = separated && index == 0;
+        let length = match cell.kind {
+            TypeKind::Character {
+                length: Precision::Specified(n),
+                ..
+            } => Some(u64::from(n)),
+            TypeKind::Null {}
+            | TypeKind::Character {
+                length: Precision::Unspecified,
+                ..
+            } => None,
+            _ => return Err(unsupported(format!("{name} requires character operands"))),
+        };
+        let occurrences = if is_separator { args.len() - 2 } else { 1 };
+        width = width
+            .zip(length)
+            .and_then(|(total, n)| n.checked_mul(occurrences as u64)?.checked_add(total));
+        pretty.push(cell.text.render(true).into_owned());
+        diagnostic.push(cell.text.render(false).into_owned());
+        match cell.value {
+            LiteralValue::Character { value } if is_separator => separator = value,
+            LiteralValue::Character { value } => {
+                if let Some(text) = &mut result {
+                    append_string_part(text, if first_part { "" } else { &separator }, &value)
+                        .map_err(|_| {
+                            unsupported("concatenation exceeds the string folding budget")
+                        })?;
+                    first_part = false;
+                }
+            }
+            LiteralValue::Null {} if !separated || is_separator => result = None,
+            LiteralValue::Null {} => {}
+            _ => return Err(unsupported("expected a string literal in concatenation")),
+        }
+    }
+    let length = width
+        .filter(|n| *n <= u64::from(MAX_STRING_PRECISION))
+        .map_or(Precision::Unspecified, |n| Precision::Specified(n as u32));
+    let kind = TypeKind::Character {
+        fixed: false,
+        length,
+        metadata: CharacterMetadata::implicit(),
+    };
+    let value = result.map_or(LiteralValue::Null {}, |value| LiteralValue::Character {
+        value,
+    });
+    let mut display = SqlDisplay::atom(format!("{name}({})", pretty.join(", ")));
+    display.diagnostic = format!("{name}({})", diagnostic.join(", "));
+    Ok(folded(program, kind, value, display, true))
 }
