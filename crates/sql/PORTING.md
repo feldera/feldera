@@ -254,6 +254,11 @@ clause reached an internal Java error during unparsing. Rust reports a syntax
 error. With the join, TRIM and SET changes, 1,010 of 1,061 rejection diagnostics
 matched Java, and all 8,571 frozen programs retained their AST after formatting.
 
+For malformed explicit aliases, qualified names and view column lists, the
+parser locates the token that introduced the incomplete name. This brought
+structured diagnostic parity to 1,019 of 1,061 shared rejections. All 8,571
+frozen programs retained their Java AST after Rust formatting.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

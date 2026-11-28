@@ -477,6 +477,20 @@ impl Dialect for FelderaDialect {
         false
     }
 
+    fn validate_explicit_alias(&self, parser: &Parser, table: bool) -> Result<(), ParserError> {
+        let next = &parser.peek_token_ref().token;
+        if reserved::starts_identifier(next)
+            || !table && matches!(next, Token::SingleQuotedString(_))
+        {
+            Ok(())
+        } else {
+            Err(diagnostic::located(
+                "expected an alias after AS",
+                parser.get_current_token().span,
+            ))
+        }
+    }
+
     fn supports_string_literal_table_alias(&self, _explicit: bool) -> bool {
         false
     }
@@ -499,19 +513,23 @@ impl Dialect for FelderaDialect {
             // Resolve the entire routine name before selecting its argument grammar.
             // A qualified ARRAY_AGG, for example, is an ordinary named routine.
             match parser.maybe_parse(|p| {
-                let name = statements::compound_name(p)?;
+                let name = match statements::compound_name(p) {
+                    Ok(name) => name,
+                    Err(error) => return Ok(Err(error)),
+                };
                 if p.peek_token_ref().token == Token::LParen
                     && name.0.last().is_some_and(|part| {
                         part.as_ident()
                             .is_some_and(|id| id.value != "*" || id.quote_style.is_some())
                     })
                 {
-                    Ok(name)
+                    Ok(Ok(name))
                 } else {
                     p.expected_ref("a qualified function call", p.peek_token_ref())
                 }
             }) {
-                Ok(Some(name)) => return Some(parser.parse_function(name)),
+                Ok(Some(Ok(name))) => return Some(parser.parse_function(name)),
+                Ok(Some(Err(error))) => return Some(Err(error)),
                 Err(error) => return Some(Err(error)),
                 Ok(None) => (),
             }

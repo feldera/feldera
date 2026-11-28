@@ -84,6 +84,12 @@ pub(crate) fn compound_name(parser: &mut Parser) -> Result<ObjectName, ParserErr
             parts.push(Ident::with_span(star.span, "*"));
             break;
         }
+        if !super::reserved::starts_identifier(&parser.peek_token_ref().token) {
+            return Err(super::diagnostic::located(
+                "expected an identifier after the period",
+                parser.get_current_token().span,
+            ));
+        }
         parts.push(identifier(parser)?);
     }
     Ok(ObjectName::from(parts))
@@ -362,10 +368,7 @@ mod tests {
             "CREATE LOCAL MATERIALIZED VIEW v AS SELECT 1",
             "CREATE OR ALTER TABLE t(x INT)",
         ] {
-            assert!(
-                crate::parse(sql).is_err(),
-                "{sql}"
-            );
+            assert!(crate::parse(sql).is_err(), "{sql}");
         }
     }
 

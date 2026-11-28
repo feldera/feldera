@@ -118,6 +118,12 @@ fn view(
 ) -> Result<Statement, ParserError> {
     let name = compound_name(parser)?;
     let columns = if parser.peek_token_ref().token == Token::LParen {
+        if !crate::reserved::starts_identifier(&parser.peek_nth_token_ref(1).token) {
+            return Err(crate::diagnostic::located(
+                "expected a view column list",
+                parser.peek_token_ref().span,
+            ));
+        }
         super::table::names(parser)?
             .into_iter()
             .map(|name| ViewColumnDef {

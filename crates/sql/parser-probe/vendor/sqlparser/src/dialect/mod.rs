@@ -1969,6 +1969,11 @@ pub trait Dialect: Debug + Any {
         explicit || self.is_table_alias(kw, parser)
     }
 
+    /// Check the lookahead for an optional explicit alias. The current token is AS.
+    fn validate_explicit_alias(&self, _parser: &Parser, _table: bool) -> Result<(), ParserError> {
+        Ok(())
+    }
+
     /// Returns true if a single-quoted string can name a select item, as in `SELECT 1 AS 'x'`.
     /// `explicit` is true when the alias follows `AS`.
     ///

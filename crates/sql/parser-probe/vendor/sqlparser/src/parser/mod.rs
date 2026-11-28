@@ -14506,6 +14506,9 @@ impl<'a> Parser<'a> {
     {
         let after_as = self.parse_keyword(Keyword::AS);
 
+        if after_as {
+            self.dialect.validate_explicit_alias(self, matches!(kind, AliasKind::Table))?;
+        }
         let next_token = self.next_token();
         match next_token.token {
             // Accepts a keyword as an alias if the AS keyword explicitly indicate an alias or if the

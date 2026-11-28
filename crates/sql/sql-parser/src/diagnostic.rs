@@ -245,6 +245,11 @@ mod span_tests {
             ("SELECT * FROM (SELECT 1\n WHERE TRUE) q", 2, 2, 5),
             ("SELECT (a + b) YEAR TO MONTH", 1, 8, 21),
             ("SELECT MAP[1, 2,]", 1, 16, 1),
+            ("SELECT x AS SELECT FROM t", 1, 10, 2),
+            ("SELECT * FROM t AS 'x'", 1, 17, 2),
+            ("SELECT t.QUALIFY FROM t", 1, 9, 1),
+            ("CREATE TABLE t.ON(x INT)", 1, 15, 1),
+            ("CREATE VIEW v(ASOF) AS SELECT 1", 1, 14, 1),
         ] {
             let error = syntax_diagnostic(sql).unwrap().expect("invalid SQL");
             assert_eq!(error.error_type, "Error parsing SQL");
@@ -262,6 +267,8 @@ mod span_tests {
             "SELECT a !~ b",
             "SELECT a >> -b",
             "SELECT ?",
+            "SELECT x AS 'select' FROM t AS \"ON\"",
+            "SELECT t.\"QUALIFY\"(x) FROM t",
         ] {
             assert!(syntax_diagnostic(sql).unwrap().is_none(), "{sql}");
         }
