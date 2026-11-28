@@ -405,7 +405,16 @@ fn constant_call(
     let (name, arguments) = super::scalar_args(function)?;
     let name = name.to_ascii_uppercase();
     if matches!(name.as_str(), "ROUND" | "TRUNCATE") {
-        return rounding::bind(program, &name, &arguments, fold).map(Some);
+        return rounding::bind(
+            program,
+            tokens,
+            function.name.span(),
+            enclosing,
+            &name,
+            &arguments,
+            fold,
+        )
+        .map(Some);
     }
     if matches!(name.as_str(), "LEFT" | "RIGHT" | "SUBSTR" | "SUBSTRING") {
         return string_slice::bind(program, &name, &arguments, fold).map(Some);

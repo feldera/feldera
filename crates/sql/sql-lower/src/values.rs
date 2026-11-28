@@ -198,10 +198,15 @@ pub(super) fn double_spelling(n: f64) -> (String, String) {
         };
         return (spelling.into(), format!("CAST('{spelling}' AS DOUBLE)"));
     }
+    finite_float_spelling(n)
+}
+
+fn finite_float_spelling(n: impl std::fmt::LowerExp + std::fmt::Display) -> (String, String) {
     let scientific = format!("{n:e}");
     let (mantissa, exponent) = scientific.split_once('e').expect("scientific float");
     let exponent: i32 = exponent.parse().expect("finite float exponent");
-    let (mut digits, power) = if n == 0.0 || (-3..7).contains(&exponent) {
+    let zero = matches!(mantissa, "0" | "-0");
+    let (mut digits, power) = if zero || (-3..7).contains(&exponent) {
         (n.to_string(), 0)
     } else {
         (mantissa.to_string(), exponent)
@@ -211,12 +216,12 @@ pub(super) fn double_spelling(n: f64) -> (String, String) {
     }
     // Calcite normalizes BigDecimal.valueOf(double) to scientific notation.
     // Its scale is observable: 10.0 has three significant digits, 1.00E1.
-    let sql = if n == 0.0 {
+    let sql = if zero {
         "0E0".into()
     } else {
         let decimal = digits.trim_start_matches('-').replace('.', "");
         let (first, rest) = decimal.trim_start_matches('0').split_at(1);
-        let sign = if n < 0.0 { "-" } else { "" };
+        let sign = if digits.starts_with('-') { "-" } else { "" };
         let point = if rest.is_empty() { "" } else { "." };
         format!("{sign}{first}{point}{rest}E{exponent}")
     };

@@ -294,6 +294,35 @@ impl<'a> DeclarationTokens<'a> {
         self.call_position(name.span, enclosing)
     }
 
+    /// The AST for a negated postfix cast omits the sign and target type.
+    pub(super) fn first_argument_position(&self, function: Span) -> Result<Coordinates, Failure> {
+        let start = self
+            .tokens
+            .partition_point(|t| t.span.start < function.start)
+            + 2;
+        let tokens = self
+            .tokens
+            .get(start..)
+            .ok_or_else(|| unsupported("missing call argument"))?;
+        let mut depth = 0;
+        let mut bare_postfix = false;
+        for (index, token) in tokens.iter().enumerate() {
+            match token.token {
+                Token::DoubleColon if depth == 0 => bare_postfix = true,
+                Token::Comma | Token::RParen if depth == 0 => {
+                    // Calcite starts an unparenthesized postfix cast at the
+                    // preceding delimiter, including when a unary sign wraps it.
+                    let first = start - usize::from(bare_postfix);
+                    return self.token_range(&self.tokens[first..start + index]);
+                }
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+        }
+        Err(unsupported("missing end of call argument"))
+    }
+
     /// Function spans in sqlparser can omit their closing delimiters. Calcite
     /// includes the whole call as well as parentheses around the expression.
     pub(super) fn call_position(

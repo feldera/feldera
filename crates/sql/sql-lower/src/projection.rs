@@ -7,6 +7,7 @@ mod date_diff;
 mod field;
 mod interval_count;
 mod literal;
+mod rounding;
 mod temporal_text;
 mod trigonometric;
 pub(super) use field::{aliased, quote, Field};
@@ -78,7 +79,10 @@ pub(super) fn expression_warnings(
                     pending.extend(arguments.iter().rev().map(|&id| (id, Visit::Enter)));
                 }
             }
-            Visit::LeaveCall => temporal_text::check_format(program, expr, context, messages),
+            Visit::LeaveCall => {
+                temporal_text::check_format(program, expr, context, messages);
+                rounding::warn_null_scale(program, expr, context, messages)?;
+            }
             Visit::Enter => {}
         }
     }

@@ -4,6 +4,7 @@ use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
     date_diff::DateDiff,
     interval_count::{cast, IntervalCount},
+    rounding::RoundingCall,
     temporal_text::TemporalCall,
     trigonometric::TrigonometricArgument,
 };
@@ -26,7 +27,7 @@ use serde_json::{json, Value};
 
 pub(crate) struct Computed {
     call: Call,
-    result: ColumnLayout,
+    pub(super) result: ColumnLayout,
     nullable_output: Option<ColumnLayout>,
     position: Value,
 }
@@ -141,6 +142,7 @@ enum Call {
         widen_right: bool,
     },
     DateDiff(Box<DateDiff>),
+    Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
     TemporalText(Box<TemporalCall>),
     ArrayLength {
@@ -212,9 +214,25 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlStdOperatorTable.ROUND" | "SqlStdOperatorTable.TRUNCATE"),
+                args,
+            ) => {
+                let name = if key == "SqlStdOperatorTable.ROUND" {
+                    "ROUND"
+                } else {
+                    "TRUNCATE"
+                };
+                Call::Rounding(Box::new(RoundingCall::resolve(
+                    program, name, args, result,
+                )?))
+            }
             ("calcite-s1-fixture", "SqlLibraryOperators.DATEDIFF", &[unit, start, end]) => {
                 Call::DateDiff(Box::new(DateDiff::resolve(
-                    program, [unit, start, end], result,
+                    program,
+                    [unit, start, end],
+                    result,
                 )?))
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
@@ -513,6 +531,7 @@ impl Computed {
             ),
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
             Call::DateDiff(ref call) => call.render(false),
+            Call::Rounding(ref call) => call.render(false),
             Call::TemporalText(ref call) => call.digest(),
             Call::IntervalCount(ref count) => count.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
@@ -573,6 +592,7 @@ impl Computed {
             ),
             Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
             Call::DateDiff(ref call) => call.render(true),
+            Call::Rounding(ref call) => call.render(true),
             Call::TemporalText(ref call) => call.sql(),
             Call::IntervalCount(ref count) => count.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
@@ -660,6 +680,7 @@ impl Computed {
                 self.apply(ids, argument.function(), vec![value])
             }
             Call::DateDiff(ref call) => call.lower(ids, self)?,
+            Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TemporalText(ref call) => call.lower(ids, self)?,
             Call::IntervalCount(ref count) => {
                 let ty = self.result.node(ids);

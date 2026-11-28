@@ -116,6 +116,26 @@ impl ScalarLiteral {
             }
             (
                 TypeKind::Float {
+                    flavor: FloatFlavor::Real,
+                },
+                LiteralValue::Float32 { bits },
+            ) => {
+                let value = f32::from_bits(*bits);
+                let (digest, _) = double_spelling(f64::from(value));
+                let sql = if value.is_finite() {
+                    super::finite_float_spelling(value).1
+                } else {
+                    let (_, sql) = double_spelling(f64::from(value));
+                    sql.replace(" AS DOUBLE)", " AS REAL)")
+                };
+                (
+                    payload("DBSPRealLiteral", (*bits as i32).into(), true),
+                    digest,
+                    sql,
+                )
+            }
+            (
+                TypeKind::Float {
                     flavor: FloatFlavor::Double,
                 },
                 LiteralValue::Float64 { bits },

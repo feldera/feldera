@@ -144,6 +144,14 @@ TEMPORAL_TEXT_CASES = {
 }
 
 ROUNDING_CASES = {
+    "round_float_widths": "CREATE VIEW v AS SELECT ROUND(15.15::REAL), ROUND(-15.15::DOUBLE,1),"
+                          " TRUNCATE(CAST(-2.675 AS REAL),2), TRUNCATE((-(2.675::DOUBLE)),2);",
+    "round_float_nulls": "CREATE VIEW v AS SELECT ROUND(CAST(3 AS DOUBLE), NULL),"
+                         " TRUNCATE(3::REAL,CAST(NULL AS INTEGER)), ROUND(NULL::REAL),"
+                         " ROUND(CAST(NULL AS DOUBLE),1);",
+    "round_signed_casts": "CREATE VIEW v AS SELECT ROUND(1.9::SMALLINT), TRUNCATE(123::TINYINT,-1),"
+                          " ROUND(CAST(125 AS INTEGER),-1), ROUND(-15.5::BIGINT),"
+                          " TRUNCATE(NULL::SMALLINT);",
     "round_exact_ties": "CREATE VIEW v AS SELECT ROUND(15.50), ROUND(-15.50),"
                         " TRUNCATE(-15.50), TRUNCATE(0.042, 2);",
     "round_negative_places": "CREATE VIEW v AS SELECT ROUND(125,-1), ROUND(-125,-1),"
