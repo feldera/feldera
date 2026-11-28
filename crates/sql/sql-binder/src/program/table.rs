@@ -265,12 +265,16 @@ fn declare_table(
             .partition_point(|col| col.name.span.start < pos)
     });
     let mut table_source = render_table(tokens.range()?, &table_name, &columns, key_index, &key);
+    let keys: Vec<_> = columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.name.as_str())
+        .collect();
     let properties = properties::bind(
         &table.table_options,
         tokens,
-        feldera_sql_catalog::Direction::Input,
+        feldera_sql_catalog::ConnectorTarget::Table(&keys),
         &table_name.name,
-        false,
     )?;
     table_source.pretty.push_str(&properties.suffix);
     table_source.diagnostic.push_str(&properties.suffix);

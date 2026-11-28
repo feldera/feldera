@@ -2,7 +2,7 @@
 
 use super::super::{source::DeclarationTokens, source_origin};
 use crate::{CompilerDiagnostic, DiagnosticKind, Failure, projection_diagnostic, unsupported};
-use feldera_sql_catalog::{ConfigDocument, Direction};
+use feldera_sql_catalog::{ConfigDocument, ConnectorTarget};
 use feldera_sql_rel_model::catalog::{Property, PropertyError, TableProperties};
 use feldera_sql_rel_model::{diagnostics::FrontendWarning, source::Origin};
 use sqlparser_064::{
@@ -48,45 +48,48 @@ impl<'a> Entry<'a> {
     }
 }
 
+fn connector_position(
+    origin: &feldera_sql_rel_model::relation_metadata::Coordinates,
+    point: feldera_sql_catalog::Position,
+) -> feldera_sql_source::SourceRange {
+    if point.start_line_number == 0 {
+        feldera_sql_source::SourceRange::default()
+    } else {
+        let line = origin.line as i32 + point.start_line_number as i32 - 1;
+        let col = point.start_column as i32
+            + if point.start_line_number == 1 {
+                origin.column as i32
+            } else {
+                0
+            };
+        feldera_sql_source::SourceRange {
+            start_line_number: line,
+            end_line_number: line,
+            start_column: col,
+            end_column: col,
+        }
+    }
+}
+
 fn connector_diagnostics(
     entry: &Entry<'_>,
     tokens: &DeclarationTokens<'_>,
-    direction: Direction,
+    target: ConnectorTarget<'_>,
     name: &str,
-    local: bool,
 ) -> Result<Vec<FrontendWarning>, Failure> {
     let document = ConfigDocument::parse(entry.text).map_err(unsupported)?;
-    if local && !document.is_empty() {
-        return Err(unsupported("nonempty connectors on a local view"));
-    }
-    let diagnostics = document
-        .validate_connectors(direction, name)
+    let validation = document
+        .validate_connectors(target, name)
         .map_err(unsupported)?;
+    let diagnostics = validation.diagnostics;
     let origin = tokens.coordinates(entry.value.span)?;
     let context = source_origin(&tokens.range()?);
     let mut warnings = Vec::new();
-    let has_errors = diagnostics.iter().any(|d| !d.warning);
+    let has_errors = validation.error.is_some() || diagnostics.iter().any(|d| !d.warning);
     let mut messages = Vec::new();
     let lines: Vec<_> = tokens.sql.split('\n').collect();
     for d in diagnostics {
-        let point = d.position;
-        let range = if point.start_line_number == 0 {
-            feldera_sql_source::SourceRange::default()
-        } else {
-            let line = origin.line as i32 + point.start_line_number as i32 - 1;
-            let col = point.start_column as i32
-                + if point.start_line_number == 1 {
-                    origin.column as i32
-                } else {
-                    0
-                };
-            feldera_sql_source::SourceRange {
-                start_line_number: line,
-                end_line_number: line,
-                start_column: col,
-                end_column: col,
-            }
-        };
+        let range = connector_position(&origin, d.position);
         if has_errors {
             messages.push(
                 CompilerDiagnostic::at(range, &lines, d.warning, d.category, &d.message)
@@ -116,16 +119,33 @@ fn connector_diagnostics(
         }
     }
     if has_errors {
-        messages.push(
-            CompilerDiagnostic::at(
-                Default::default(),
-                &[],
-                false,
-                "Compilation error",
-                "Stopping compilation due to errors",
-            )
-            .map_err(unsupported)?,
-        );
+        if let Some(error) = validation.error {
+            let range = if let Some(point) = error.position {
+                connector_position(&origin, point)
+            } else {
+                feldera_sql_source::SourceRange {
+                    start_line_number: origin.line as i32,
+                    start_column: origin.column as i32,
+                    end_line_number: origin.end_line as i32,
+                    end_column: origin.end_column as i32,
+                }
+            };
+            messages.push(
+                CompilerDiagnostic::at(range, &lines, false, error.category, &error.message)
+                    .map_err(unsupported)?,
+            );
+        } else {
+            messages.push(
+                CompilerDiagnostic::at(
+                    Default::default(),
+                    &[],
+                    false,
+                    "Compilation error",
+                    "Stopping compilation due to errors",
+                )
+                .map_err(unsupported)?,
+            );
+        }
         let message = messages
             .iter()
             .find(|d| !d.warning)
@@ -148,9 +168,8 @@ fn connector_diagnostics(
 fn validate(
     entries: &[Entry<'_>],
     tokens: &DeclarationTokens<'_>,
-    direction: Direction,
+    target: ConnectorTarget<'_>,
     name: &str,
-    local: bool,
 ) -> Result<Vec<FrontendWarning>, Failure> {
     let sql = tokens.sql;
     let mut warnings = Vec::new();
@@ -191,12 +210,10 @@ fn validate(
     let mut invalid_value = false;
     for entry in entries {
         if entry.key.value == "connectors" {
-            warnings.extend(connector_diagnostics(
-                entry, tokens, direction, name, local,
-            )?);
+            warnings.extend(connector_diagnostics(entry, tokens, target, name)?);
             continue;
         }
-        if direction == Direction::Output {
+        if !target.is_table() {
             return Err(unsupported("unsupported view property"));
         }
         match settings.apply(&entry.key.value, entry.text) {
@@ -245,9 +262,8 @@ pub(in crate::program) struct BoundProperties {
 pub(in crate::program) fn bind(
     options: &CreateTableOptions,
     tokens: &DeclarationTokens<'_>,
-    direction: Direction,
+    target: ConnectorTarget<'_>,
     name: &str,
-    local: bool,
 ) -> Result<BoundProperties, Failure> {
     let options = match options {
         CreateTableOptions::None => {
@@ -264,7 +280,7 @@ pub(in crate::program) fn bind(
         .iter()
         .map(Entry::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    let warnings = validate(&entries, tokens, direction, name, local)?;
+    let warnings = validate(&entries, tokens, target, name)?;
     let clauses = entries
         .iter()
         .map(|e| format!("{} = {}", e.key, e.value))

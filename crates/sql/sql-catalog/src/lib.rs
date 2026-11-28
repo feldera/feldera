@@ -5,11 +5,12 @@
 
 mod connectors;
 mod decode;
-mod duration;
 mod locations;
+mod processor;
+mod quantity;
 mod validate;
 
-pub use connectors::Direction;
+pub use connectors::{ConnectorError, ConnectorTarget, ConnectorValidation};
 use locations::Locations;
 pub use locations::Position;
 use serde_json::Value;
@@ -32,10 +33,6 @@ pub struct ConfigDocument {
 }
 
 impl ConfigDocument {
-    pub fn is_empty(&self) -> bool {
-        self.value.as_array().is_some_and(Vec::is_empty)
-    }
-
     pub fn parse(raw: &str) -> Result<Self, String> {
         let value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let locations = Locations::parse(raw)?;
@@ -48,7 +45,7 @@ impl ConfigDocument {
         let schema = INVENTORY
             .classes
             .iter()
-            .find(|schema| schema.prototype && schema.class == class)
+            .find(|schema| schema.class == class)
             .ok_or_else(|| format!("unsupported connector configuration class {class}"))?;
         let config = self
             .value
@@ -65,7 +62,7 @@ impl ConfigDocument {
                     .or_else(|| self.locations.value(pointer))
                     .unwrap_or_default(),
             }],
-            Ok(decoded) => validate::validate(class, &decoded, config)
+            Ok(decoded) => validate::validate(class, &decoded, config)?
                 .into_iter()
                 .map(|diagnostic| Diagnostic {
                     warning: diagnostic.warning,

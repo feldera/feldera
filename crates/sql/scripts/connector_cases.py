@@ -1,4 +1,4 @@
-"""Deterministic adversarial inputs for the P0 connector decoder prototype."""
+"""Differential fixtures for SQL connector declarations and configuration decoding."""
 
 import itertools
 import json
@@ -16,23 +16,22 @@ BASES = {
 }
 
 
-def cases(inventory):
-    """Select every case before running either implementation; never filter failures."""
+def add_config(records, name, label, config, *, pretty=False):
+    document = [{"name": "probe 🦀", "transport": {"config": config}}]
+    records.append(
+        {
+            "id": f"{name}/{label}",
+            "config_class": name,
+            "json": json.dumps(
+                document, ensure_ascii=False, indent=2 if pretty else None
+            ),
+            "pointer": "/0/transport/config",
+        }
+    )
+
+
+def field_cases(inventory, bases):
     records = []
-
-    def add(name, label, config, *, pretty=False):
-        document = [{"name": "probe 🦀", "transport": {"config": config}}]
-        records.append(
-            {
-                "id": f"{name}/{label}",
-                "config_class": name,
-                "json": json.dumps(
-                    document, ensure_ascii=False, indent=2 if pretty else None
-                ),
-                "pointer": "/0/transport/config",
-            }
-        )
-
     values = [
         None,
         False,
@@ -92,26 +91,46 @@ def cases(inventory):
     ]
     for schema in inventory["classes"]:
         name = schema["class"]
-        if name not in BASES:
+        if name not in bases:
             continue
-        base = BASES[name]
-        add(name, "empty", {})
-        add(name, "valid", base)
+        base = bases[name]
+        add_config(records, name, "empty", {})
+        add_config(records, name, "valid", base)
         for field in schema["fields"]:
             key = field["name"]
             for index, value in enumerate(values + field.get("enum_values", [])):
-                add(name, f"{key}/{index}", base | {key: value}, pretty=index % 2 == 0)
-            add(name, f"missing/{key}", {k: v for k, v in base.items() if k != key})
+                add_config(
+                    records,
+                    name,
+                    f"{key}/{index}",
+                    base | {key: value},
+                    pretty=index % 2 == 0,
+                )
+            add_config(
+                records,
+                name,
+                f"missing/{key}",
+                {k: v for k, v in base.items() if k != key},
+            )
         for key in ["unknown", "a/b~c", "🦀", "registry"]:
             for index, value in enumerate(values):
-                add(name, f"unknown/{key}/{index}", base | {key: value})
+                add_config(records, name, f"unknown/{key}/{index}", base | {key: value})
         # First deserialization error follows input order, not sorted field order.
-        add(name, "two-errors", {"first_unknown": 1, **base, "last_unknown": 2})
+        add_config(
+            records, name, "two-errors", {"first_unknown": 1, **base, "last_unknown": 2}
+        )
 
+    return records
+
+
+def cases(inventory):
+    """Select every case before running either implementation; never filter failures."""
+    records = field_cases(inventory, BASES)
     for topic, topics in itertools.product(
         [None, "", " ", "events"], [None, [], ["a"], ["a", "b"], [None]]
     ):
-        add(
+        add_config(
+            records,
             "KafkaInputConfig",
             f"topics/{len(records)}",
             {"topic": topic, "topics": topics},
@@ -120,7 +139,8 @@ def cases(inventory):
         for schema, urls, token, user in itertools.product(
             [None, "schema"], [None, [], ["url"]], [None, "token"], [None, "user"]
         ):
-            add(
+            add_config(
+                records,
                 name,
                 f"registry/{len(records)}",
                 {
@@ -134,7 +154,8 @@ def cases(inventory):
             [None, "raw", "debezium", "confluent_jdbc"], [None, "op"]
         ):
             if name == "AvroEncoderConfig":
-                add(
+                add_config(
+                    records,
                     name,
                     f"cdc/{len(records)}",
                     {"update_format": update, "cdc_field": cdc},
@@ -146,7 +167,8 @@ def cases(inventory):
             {},
             {"glue.warehouse": "w", "rest.uri": "u", "s3tables.table-bucket-arn": "a"},
         ]:
-            add(
+            add_config(
+                records,
                 "IcebergReaderConfig",
                 f"catalog/{len(records)}",
                 {
@@ -197,9 +219,12 @@ def cases(inventory):
         ("AvroEncoderConfig", "registry_timeout", "registry_timeout_secs"),
     ]:
         for field, value in itertools.product([current, legacy], durations):
-            add(name, f"duration/{len(records)}", BASES[name] | {field: value})
+            add_config(
+                records, name, f"duration/{len(records)}", BASES[name] | {field: value}
+            )
         for left, right in itertools.product([None, 1, "1s"], repeat=2):
-            add(
+            add_config(
+                records,
                 name,
                 f"aliases/{len(records)}",
                 BASES[name] | {current: left, legacy: right},
@@ -216,6 +241,21 @@ def sql_cases(records):
         "AvroParserConfig": ("format", "avro", True),
         "AvroEncoderConfig": ("format", "avro", False),
         "HttpOutputConfig": ("transport", "http_output", False),
+        "CsvParserConfig": ("format", "csv", True),
+        "CsvEncoderConfig": ("format", "csv", False),
+        "JsonParserConfig": ("format", "json", True),
+        "JsonEncoderConfig": ("format", "json", False),
+        "RawParserConfig": ("format", "raw", True),
+        "ParquetParserConfig": ("format", "parquet", True),
+        "ParquetEncoderConfig": ("format", "parquet", False),
+        "FileOutputConfig": ("transport", "file_output", False),
+        "RedisOutputConfig": ("transport", "redis_output", False),
+        "DeltaTableReaderConfig": ("transport", "delta_table_input", True),
+        "ClockConfig": ("transport", "clock", True),
+        "UrlInputConfig": ("transport", "url_input", True),
+        "PubSubInputConfig": ("transport", "pub_sub_input", True),
+        "FileInputConfig": ("transport", "file_input", True),
+        "DeltaTableWriterConfig": ("transport", "delta_table_output", False),
     }
     policies = {
         "enabled": "",
@@ -256,6 +296,135 @@ def sql_cases(records):
             }
 
 
+def extended_sql_cases(inventory):
+    bases = {
+        name: {}
+        for name in (
+            "CsvParserConfig",
+            "CsvEncoderConfig",
+            "JsonParserConfig",
+            "JsonEncoderConfig",
+            "RawParserConfig",
+            "ParquetParserConfig",
+            "ParquetEncoderConfig",
+            "FileOutputConfig",
+            "RedisOutputConfig",
+        )
+    }
+    bases["DeltaTableReaderConfig"] = {"mode": "snapshot", "uri": "file:///tmp/delta"}
+    bases.update({
+        "ClockConfig": {},
+        "UrlInputConfig": {"path": "https://example.com/data"},
+        "PubSubInputConfig": {"subscription": "events"},
+        "FileInputConfig": {"path": "data.csv"},
+        "DeltaTableWriterConfig": {"uri": "file:///tmp/delta"},
+    })
+    records = field_cases(inventory, bases)
+    for schema, field, legacy, values in [
+        ("ClockConfig", "clock_resolution", "clock_resolution_usecs",
+         ["0ns", "0.499ns", "0.5ns", "1m5s", "0.5ns0.5ns"]),
+        ("UrlInputConfig", "pause_linger", "pause_timeout", ["1.5s", "1μs", "1us"]),
+        ("PubSubInputConfig", "timeout", "timeout_seconds", ["1s", "1ms"]),
+        ("PubSubInputConfig", "connect_timeout", "connect_timeout_seconds", ["2h"]),
+        ("FileInputConfig", "buffer_size", "buffer_size_bytes",
+         ["1B", "+1.5KiB", ".5k", "4.K", "1KB", "1ki", "1Mi2Ki", "16Ei",
+          "18446744073709551615.49B", "18446744073709551615.5B"]),
+    ]:
+        for key, value in itertools.product([field, legacy], values):
+            add_config(records, schema, f"{key}/quantity/{value}", bases[schema] | {key: value})
+        for a, b in itertools.product([None, 1, "1s"], repeat=2):
+            add_config(records, schema, f"{field}/aliases/{a}/{b}",
+                       bases[schema] | {field: a, legacy: b})
+    for index, interval in enumerate([
+        "interval 1 day", "interval +001 days", "interval -0 seconds", "interval ۳ weeks",
+        "interval 𝟛 hours", "interval 9223372036854775808 days", "interval -1 day",
+        "interval 1 dayss", "interval  1\vday", "\u2002interval 1 hour\u2003",
+        "\u00a0interval 1 hour", "interval\u20021 hours",
+    ]):
+        add_config(records, "DeltaTableWriterConfig", f"interval/{index}",
+                   {"log_retention_duration": interval})
+    add_config(records, "PubSubInputConfig", "conflicting-start",
+               {"timeout": -1, "connect_timeout": -1, "snapshot": "s", "timestamp": "t"})
+    return sql_cases(records)
+
+
+def declaration_cases():
+    """Exercise connector declaration checks independently of format and transport decoding."""
+    samples = [
+        [],
+        {},
+        None,
+        "",
+        False,
+        3,
+        [{}],
+        [{"name": 4}],
+        [{"name": "a"}, {"name": "a"}],
+        [{}, {"name": 2}],
+    ]
+    for key in ("soft_delete", "send_snapshot"):
+        for value in (
+            None,
+            True,
+            False,
+            1,
+            -1,
+            0,
+            1.2,
+            " true ",
+            "TRUE",
+            "false",
+            [],
+            {},
+            2**64,
+        ):
+            samples.append([{"name": "a", key: value}])
+    for key in ("preprocessor", "postprocessor"):
+        valid = {"name": "_X", "config": {}, "message_oriented": False}
+        for value in (
+            None,
+            {},
+            [],
+            [{}, {}],
+            [None],
+            [{}],
+            [{"name": 3}],
+            [{"name": "1st"}],
+            [{"name": "東京٢"}],
+            [{"name": "valid"}],
+            [{"name": "ok", "message_oriented": 3}],
+            [{"name": "ok", "message_oriented": True}],
+            [valid | {"config": 0}],
+            [valid],
+            [valid | {"name": "mod"}],
+        ):
+            samples.append([{"name": "a", key: value}])
+
+    for target in ("table", "key", "view", "materialized", "local"):
+        for index, sample in enumerate(samples):
+            raw = json.dumps(sample, ensure_ascii=False, indent=2).replace("'", "''")
+            prop = f" WITH ('connectors' = '{raw}')"
+            if target in ("table", "key"):
+                columns = "i INT" if target == "table" else "i INT NOT NULL PRIMARY KEY"
+                sql = f"CREATE TABLE t({columns}){prop}; CREATE VIEW v AS SELECT * FROM t;"
+            else:
+                kind = {"view": "", "materialized": "MATERIALIZED ", "local": "LOCAL "}[
+                    target
+                ]
+                sql = (
+                    f"CREATE TABLE t(i INT); CREATE {kind}VIEW w{prop} AS SELECT * FROM t;"
+                    " CREATE VIEW v AS SELECT * FROM w;"
+                )
+            for policy, setting in (
+                ("enabled", ""),
+                ("promoted", "SET FELDERA_WARNINGS_ARE_ERRORS = true;\n"),
+            ):
+                yield {
+                    "id": f"declaration/{target}/{index}/{policy}",
+                    "source": {"program": setting + sql, "policy": policy},
+                }
+
+
 if __name__ == "__main__":
     import argparse
     from pathlib import Path
@@ -263,7 +432,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("output", type=Path)
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument(
+        "--declarations", action="store_true", help="emit SQL declaration fixtures"
+    )
+    variant.add_argument(
+        "--extended", action="store_true", help="emit format and transport SQL fixtures"
+    )
     args = parser.parse_args()
+    inventory = json.loads(args.inventory.read_text())
+    records = (
+        declaration_cases()
+        if args.declarations
+        else (extended_sql_cases(inventory) if args.extended else cases(inventory))
+    )
     with args.output.open("x") as output:
-        for case in cases(json.loads(args.inventory.read_text())):
+        for case in records:
             output.write(json.dumps(case, ensure_ascii=False) + "\n")

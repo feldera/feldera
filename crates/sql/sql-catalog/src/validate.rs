@@ -1,7 +1,10 @@
 //! Semantic checks run only after the complete configuration decodes.
 //! Keep their order aligned with the Java validators: it is observable in C0.
 
-use crate::{decode::blank, duration};
+use crate::{
+    decode::{blank, java_whitespace},
+    quantity::Quantity,
+};
 use serde_json::{Map, Value};
 
 pub(crate) struct Diagnostic {
@@ -19,16 +22,48 @@ fn warn(out: &mut Vec<Diagnostic>, field: Option<&str>, message: impl Into<Strin
     });
 }
 
-fn duration(config: &Map<String, Value>, out: &mut Vec<Diagnostic>, current: &str, legacy: &str) {
-    // The decoder retains defaults, so field presence is supplied separately by
-    // the caller for alias conflicts, including two explicitly written nulls.
-    if !config[current].is_null() && !duration::valid(&config[current]) {
-        warn(out, Some(current), format!("{current:?}: invalid duration"));
-    } else if config[current].is_null()
-        && !config[legacy].is_null()
-        && !duration::valid(&config[legacy])
-    {
-        warn(out, Some(legacy), format!("{legacy:?}: invalid duration"));
+fn quantity(
+    supplied: &Map<String, Value>,
+    out: &mut Vec<Diagnostic>,
+    names: (&str, &str),
+    kind: Quantity,
+    minimum: u128,
+) {
+    let (current, legacy) = names;
+    let (field, value) = match (supplied.get(current), supplied.get(legacy)) {
+        (Some(_), Some(_)) => {
+            warn(
+                out,
+                Some(legacy),
+                format!("{legacy:?} is another spelling of {current:?}; write one of the two"),
+            );
+            return;
+        }
+        (Some(value), None) => (current, value),
+        (None, Some(value)) => (legacy, value),
+        (None, None) => return,
+    };
+    if value.is_null() {
+        return;
+    }
+    match kind.parse(value) {
+        None => warn(
+            out,
+            Some(field),
+            format!(
+                "{field:?}: invalid {}",
+                match kind {
+                    Quantity::Duration { .. } => "duration",
+                    Quantity::Size => "size",
+                }
+            ),
+        ),
+        Some(n) if n < minimum => warn(
+            out,
+            Some(field),
+            format!("{field:?} is below the minimum of {minimum}"),
+        ),
+        Some(_) => {}
     }
 }
 
@@ -36,25 +71,26 @@ pub(crate) fn validate(
     name: &str,
     config: &Map<String, Value>,
     supplied: &Map<String, Value>,
-) -> Vec<Diagnostic> {
+) -> Result<Vec<Diagnostic>, String> {
     let mut out = Vec::new();
-    let duration_fields = match name {
-        "KafkaInputConfig" => Some(("group_join_timeout", "group_join_timeout_secs")),
-        "AvroParserConfig" | "AvroEncoderConfig" => {
-            Some(("registry_timeout", "registry_timeout_secs"))
-        }
-        _ => None,
+    let seconds = Quantity::Duration {
+        bare_nanos: 1_000_000_000,
     };
-    if let Some((current, legacy)) = duration_fields {
-        if supplied.contains_key(current) && supplied.contains_key(legacy) {
-            warn(
-                &mut out,
-                Some(legacy),
-                format!("{legacy:?} is another spelling of {current:?}; write one of the two"),
-            );
-        } else {
-            duration(config, &mut out, current, legacy);
+    let durations: &[(&str, &str)] = match name {
+        "KafkaInputConfig" => &[("group_join_timeout", "group_join_timeout_secs")],
+        "KafkaOutputConfig" => &[("initialization_timeout", "initialization_timeout_secs")],
+        "AvroParserConfig" | "AvroEncoderConfig" => {
+            &[("registry_timeout", "registry_timeout_secs")]
         }
+        "UrlInputConfig" => &[("pause_linger", "pause_timeout")],
+        "PubSubInputConfig" => &[
+            ("timeout", "timeout_seconds"),
+            ("connect_timeout", "connect_timeout_seconds"),
+        ],
+        _ => &[],
+    };
+    for &names in durations {
+        quantity(supplied, &mut out, names, seconds, 0);
     }
     match name {
         "PostgresReaderConfig" => {
@@ -123,10 +159,157 @@ pub(crate) fn validate(
             }
         }
         "IcebergReaderConfig" => iceberg(config, &mut out),
-        "HttpOutputConfig" => {}
-        _ => unreachable!("only the six supported schemas reach validation"),
+        "CsvParserConfig" | "CsvEncoderConfig" => {
+            let fields: &[&str] = if name == "CsvParserConfig" {
+                &["delimiter", "quote", "escape", "comment"]
+            } else {
+                &["delimiter"]
+            };
+            for &field in fields {
+                if let Some(value) = config[field].as_str().filter(|s| !s.is_ascii()) {
+                    warn(
+                        &mut out,
+                        Some(field),
+                        format!("field {field:?} must be an ASCII character; got '{value}'"),
+                    );
+                }
+            }
+            if name == "CsvParserConfig" && out.is_empty() && config["delimiter"] == config["quote"]
+            {
+                warn(
+                    &mut out,
+                    Some("delimiter"),
+                    "fields \"delimiter\" and \"quote\" must be different characters",
+                );
+            }
+        }
+        "JsonEncoderConfig" if config["update_format"] != "debezium" => {
+            if let Some(field) = ["key_fields", "tombstones_on_delete"]
+                .into_iter()
+                .find(|field| !config[*field].is_null())
+            {
+                warn(
+                    &mut out,
+                    Some(field),
+                    format!("{field:?} is only valid with \"update_format\": \"debezium\""),
+                );
+            }
+        }
+        "PubSubInputConfig" => {
+            if !config["snapshot"].is_null() && !config["timestamp"].is_null() {
+                warn(
+                    &mut out,
+                    Some("snapshot"),
+                    "\"snapshot\" and \"timestamp\" are mutually exclusive",
+                );
+            }
+        }
+        "ClockConfig" => quantity(
+            supplied,
+            &mut out,
+            ("clock_resolution", "clock_resolution_usecs"),
+            Quantity::Duration { bare_nanos: 1_000 },
+            1,
+        ),
+        "FileInputConfig" => quantity(
+            supplied,
+            &mut out,
+            ("buffer_size", "buffer_size_bytes"),
+            Quantity::Size,
+            0,
+        ),
+        "UrlInputConfig" => {}
+        "DeltaTableWriterConfig" => {
+            if config["threads"].as_i64() == Some(0) {
+                warn(
+                    &mut out,
+                    Some("threads"),
+                    "\"threads\" must be greater than 0",
+                );
+            }
+            if let Some(value) = config["log_retention_duration"].as_str() {
+                if let Err(reason) = delta_interval(value) {
+                    warn(
+                        &mut out,
+                        Some("log_retention_duration"),
+                        format!("invalid \"log_retention_duration\" value \"{value}\": {reason}"),
+                    );
+                }
+            }
+        }
+        "DeltaTableReaderConfig" => delta_reader(config, &mut out),
+        "HttpOutputConfig"
+        | "FileOutputConfig"
+        | "JsonParserConfig"
+        | "JsonEncoderConfig"
+        | "ParquetParserConfig"
+        | "ParquetEncoderConfig"
+        | "RawParserConfig"
+        | "RedisOutputConfig" => {}
+        _ => return Err(format!("unsupported connector configuration class {name}")),
     }
-    out
+    Ok(out)
+}
+
+// Java String.strip and Pattern's default \s use different whitespace sets.
+fn delta_interval(value: &str) -> Result<(), String> {
+    let mut words = value
+        .trim_matches(java_whitespace)
+        .split(|c| matches!(c, ' ' | '\t'..='\r'))
+        .filter(|s| !s.is_empty());
+    let (Some(prefix), Some(count), Some(unit), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err("expected format \"interval <N> <unit>\" (e.g. \"interval 30 days\")".into());
+    };
+    if prefix != "interval" {
+        return Err("expected the value to start with lowercase \"interval\"".into());
+    }
+    let count = feldera_sql_source::ascii_decimal_characters(count)
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| {
+            format!("cannot parse '{count}' as integer: For input string: \"{count}\"")
+        })?;
+    if count < 0 {
+        return Err("interval cannot be negative".into());
+    }
+    match unit.strip_suffix('s').unwrap_or(unit) {
+        "nanosecond" | "microsecond" | "millisecond" | "second" | "minute" | "hour" | "day" | "week" => Ok(()),
+        _ => Err(format!("unknown unit '{unit}'; expected one of nanosecond[s], microsecond[s], millisecond[s], second[s], minute[s], hour[s], day[s], week[s]")),
+    }
+}
+
+fn delta_reader(config: &Map<String, Value>, out: &mut Vec<Diagnostic>) {
+    let Some(mode) = config["mode"].as_str() else {
+        warn(out, None, "required field \"mode\" is missing");
+        return;
+    };
+    if !config["version"].is_null() && !config["datetime"].is_null() {
+        warn(
+            out,
+            Some("version"),
+            "\"version\" and \"datetime\" are mutually exclusive",
+        );
+    }
+    if !config["snapshot_filter"].is_null() && !matches!(mode, "snapshot" | "snapshot_and_follow") {
+        warn(out, Some("snapshot_filter"), "\"snapshot_filter\" is only valid with \"mode\": \"snapshot\" or \"snapshot_and_follow\"");
+    }
+    for field in ["cdc_delete_filter", "cdc_order_by"] {
+        if mode != "cdc" && !config[field].is_null() {
+            warn(
+                out,
+                Some(field),
+                format!("{field:?} is only valid with \"mode\": \"cdc\""),
+            );
+        }
+    }
+    if out.is_empty() && blank(&config["uri"]) {
+        warn(
+            out,
+            Some("uri"),
+            "required field \"uri\" is missing or empty",
+        );
+    }
 }
 
 fn iceberg(config: &Map<String, Value>, out: &mut Vec<Diagnostic>) {

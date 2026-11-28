@@ -106,6 +106,37 @@ CONNECTOR_CASES = {
     "connectors_output": connector_sql([{"name": "out", "transport": {
         "name": "http_output", "config": {"backpressur": True}},
         "format": {"name": "avro", "config": {}}}], output=True),
+    "connectors_preprocessor": connector_sql([{"name": "in", "preprocessor": [
+        {"name": "read_msg", "message_oriented": True, "config": {"zone": "west"}}]}]),
+    "connectors_postprocessor": connector_sql([{"name": "out", "postprocessor": [
+        {"name": "write_msg", "config": {}}]}], output=True),
+    "connectors_soft_delete": connector_sql([{"name": "in", "soft_delete": True}]),
+    "connectors_send_snapshot": connector_sql([{"name": "out", "send_snapshot": True}], output=True)
+        .replace("CREATE VIEW v", "CREATE MATERIALIZED VIEW v"),
+    "connectors_csv": connector_sql([{"name": "csv", "format": {"name": "csv", "config": {
+        "delimiter": "¿", "escape": 169, "trim": "fields", "comment": None}}}]),
+    "connectors_json_input": connector_sql([{"name": "in", "format": {"name": "json", "config": {
+        "array": "true", "lines": "single", "update_format": "raw"}}}]),
+    "connectors_json_output": connector_sql([{"name": "out", "transport": {"name": "redis_output",
+        "config": {"key_separator": ":", "connection_string": "local"}}, "format": {"name": "json",
+        "config": {"key_fields": ["i"], "tombstones_on_delete": True}}}], output=True),
+    "connectors_delta_source": connector_sql([{"name": "snap", "transport": {"name": "delta_table_input",
+        "config": {"uri": "table", "mode": "follow", "snapshot_filter": "id > 0", "cdc_order_by": "seq"}}}]),
+    "connectors_parquet_output": connector_sql([{"name": "out", "transport": {"name": "file_output",
+        "config": {"path": "sink"}}, "format": {"name": "parquet", "config": {"buffer_size_records": 1500}}}], output=True),
+    "connectors_raw_input": connector_sql([{"name": "in", "format": {"name": "raw", "config": {
+        "mode": "lines", "column_name": "i"}}}]),
+    "connectors_unknown_format": connector_sql([{"name": "in", "format": {"name": "xml", "config": {}}}]),
+    "connectors_clock": connector_sql([{"transport": {"name": "clock", "config": {
+        "clock_resolution": "0.5ns"}}}]),
+    "connectors_url": connector_sql([{"transport": {"name": "url_input", "config": {
+        "path": "https://example.com/file", "pause_linger": "2m30s"}}}]),
+    "connectors_pubsub": connector_sql([{"transport": {"name": "pub_sub_input", "config": {
+        "subscription": "changes", "snapshot": "snapshot-1", "connect_timeout_seconds": 10}}}]),
+    "connectors_file_source": connector_sql([{"transport": {"name": "file_input", "config": {
+        "path": "rows.csv", "buffer_size": "1.5KiB"}}}]),
+    "connectors_delta_sink": connector_sql([{"transport": {"name": "delta_table_output", "config": {
+        "uri": "file:///tmp/delta", "log_retention_duration": "interval ۳ weeks"}}}], output=True),
     "connectors_empty_view": connector_sql([], output=True),
     "connectors_omitted_config": connector_sql([{"name": "events", "transport": {
         "name": "kafka_input"}, "format": {"name": "json"}}]),

@@ -648,9 +648,12 @@ impl ViewDeclaration {
         let properties = table::properties::bind(
             &view.options,
             tokens,
-            feldera_sql_catalog::Direction::Output,
+            match kind {
+                ViewKind::Standard => feldera_sql_catalog::ConnectorTarget::View,
+                ViewKind::Materialized => feldera_sql_catalog::ConnectorTarget::MaterializedView,
+                ViewKind::Local => feldera_sql_catalog::ConnectorTarget::LocalView,
+            },
             &name.name,
-            kind == ViewKind::Local,
         )?;
         Ok(Self {
             properties,

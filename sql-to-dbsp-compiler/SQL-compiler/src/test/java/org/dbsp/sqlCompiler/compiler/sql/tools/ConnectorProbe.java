@@ -131,16 +131,9 @@ public final class ConnectorProbe {
             String line;
             while ((line = input.readLine()) != null) {
                 JsonNode request = MAPPER.readTree(line);
-                String name = request.path("config_class").asText();
                 String id = request.path("id").asText();
-                if (id.isEmpty() || !ids.add(id) || !PROTOTYPE.contains(name))
-                    throw new IllegalArgumentException("Duplicate/empty identity or unsupported configuration class");
-                String raw = request.path("json").asText();
-                String pointer = request.path("pointer").asText();
-                JsonNode document = MAPPER.readTree(raw);
-                JsonNode config = document.at(pointer);
-                if (!config.isObject())
-                    throw new IllegalArgumentException("Probe must select a configuration object");
+                if (id.isEmpty() || !ids.add(id))
+                    throw new IllegalArgumentException("Duplicate or empty fixture identity");
                 Reporter reporter = new Reporter();
                 ObjectNode record = MAPPER.createObjectNode();
                 record.put("id", id);
@@ -148,6 +141,14 @@ public final class ConnectorProbe {
                     if (request.has("source")) {
                         compileSql(request.get("source"), record);
                     } else {
+                        String name = request.path("config_class").asText();
+                        if (!PROTOTYPE.contains(name))
+                            throw new IllegalArgumentException("Unsupported probe configuration class");
+                        String raw = request.path("json").asText();
+                        String pointer = request.path("pointer").asText();
+                        JsonNode config = MAPPER.readTree(raw).at(pointer);
+                        if (!config.isObject())
+                            throw new IllegalArgumentException("Probe must select a configuration object");
                         ConnectorValidator.validateConfig(config, raw, pointer,
                                 new SourcePosition(1, 0), configClass(name), reporter);
                         record.put("compiler_bug", false);

@@ -1,20 +1,12 @@
 //! Exact spelling of Calcite DECIMAL string literals.
-use std::borrow::Cow;
+use feldera_sql_source::ascii_decimal_characters;
 
 /// Parse a quoted decimal's contents and return the plain spelling used to
 /// derive its SQL type. The parser's 10,000-digit bound precedes expansion of
 /// scientific notation. The binder checks the narrower SQL type range.
 pub fn plain_decimal(text: &str) -> Option<String> {
     let text = text.trim_matches(' ');
-    let ascii = if text.is_ascii() {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(
-            text.chars()
-                .map(decimal_character)
-                .collect::<Option<String>>()?,
-        )
-    };
+    let ascii = ascii_decimal_characters(text)?;
     let (mantissa, exponent) = match ascii.split_once(['e', 'E']) {
         Some((mantissa, power)) => (mantissa, power.parse::<i32>().ok()?),
         None => (ascii.as_ref(), 0),
@@ -60,25 +52,6 @@ pub fn plain_decimal(text: &str) -> Option<String> {
         plain.push_str(digits);
     }
     Some(plain)
-}
-
-fn decimal_character(c: char) -> Option<char> {
-    if c.is_ascii() {
-        return Some(c);
-    }
-    // BigDecimal examines individual UTF-16 code units. These are the
-    // non-ASCII zeroes for Character.digit(char, 10) on the reference JDK.
-    const ZEROES: &[u16] = &[
-        0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6,
-        0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
-        0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
-        0xaa50, 0xabf0, 0xff10,
-    ];
-    let unit = u16::try_from(u32::from(c)).ok()?;
-    let index = ZEROES
-        .partition_point(|zero| *zero <= unit)
-        .checked_sub(1)?;
-    char::from_digit(u32::from(unit - ZEROES[index]), 10)
 }
 
 #[cfg(test)]

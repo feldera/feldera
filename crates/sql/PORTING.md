@@ -620,6 +620,17 @@ programs. The added program matched direct Java emission and checkpoint replay,
 and the previous 2,397 bindings stayed byte-identical.
 [Connector preview comparison](scripts/compare_connector_preview.py)
 
+Another 660 declarations exercise connector names, duplicate entries,
+processor configuration, soft deletes and snapshot delivery. All matched
+Java's public diagnostics. Across 15 additional format and transport classes,
+30,336 configuration fixtures matched Java's verdict, warning counts,
+classes, severity, start and end positions, and snippets under the four
+warning policies. These include fractional durations and byte sizes, legacy
+field aliases, and Delta Lake retention intervals. Twenty-five directed
+programs matched direct Java compilation, independent S2 lowering and Gen-2
+emission. Explicit nulls that trigger internal Java errors in other
+transport validators still need a reference decision.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

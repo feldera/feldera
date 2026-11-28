@@ -12,7 +12,6 @@ pub(crate) struct Inventory {
 #[derive(Deserialize)]
 pub(crate) struct Schema {
     pub class: String,
-    pub prototype: bool,
     pub accepts_unknown: bool,
     pub fields: Vec<Field>,
 }
@@ -72,6 +71,7 @@ fn coerce(
     if value.is_null() {
         return Ok(match kind {
             "boolean" => Value::Bool(false),
+            "char" => Value::String("\0".into()),
             "int" | "long" => Value::from(0),
             _ => Value::Null,
         });
@@ -110,6 +110,32 @@ fn coerce(
             Value::Bool(_) | Value::Number(_) => Ok(Value::String(value.to_string())),
             _ => Err(invalid()),
         },
+        "char" | "java.lang.Character" => {
+            match value {
+                Value::String(s) if s.encode_utf16().count() == 1 => Ok(value.clone()),
+                Value::String(s) if matches!(s.trim_matches(|c: char| c <= ' '), "" | "null") => {
+                    Ok(if kind == "char" {
+                        Value::String("\0".into())
+                    } else {
+                        Value::Null
+                    })
+                }
+                Value::Number(n) => {
+                    let code = n
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .ok_or_else(invalid)?;
+                    // Java char is a UTF-16 code unit. A lone surrogate is a
+                    // valid char and fails the subsequent ASCII requirement.
+                    Ok(Value::String(
+                        char::from_u32(u32::from(code))
+                            .unwrap_or(char::REPLACEMENT_CHARACTER)
+                            .into(),
+                    ))
+                }
+                _ => Err(invalid()),
+            }
+        }
         "boolean" | "java.lang.Boolean" => {
             let boolean = match value {
                 Value::Bool(b) => Some(*b),
@@ -193,8 +219,12 @@ fn coerce(
 /// Java String.isBlank uses Character.isWhitespace, which excludes nonbreaking
 /// spaces that Rust's Unicode whitespace predicate includes.
 pub(crate) fn blank(value: &Value) -> bool {
-    value.as_str().is_none_or(|s| s.chars().all(|c| {
-        matches!(c, '\t'..='\r' | '\u{1c}'..='\u{20}' | '\u{1680}' |
+    value
+        .as_str()
+        .is_none_or(|s| s.chars().all(java_whitespace))
+}
+
+pub(crate) fn java_whitespace(c: char) -> bool {
+    matches!(c, '\t'..='\r' | '\u{1c}'..='\u{20}' | '\u{1680}' |
             '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{205f}' | '\u{3000}')
-    }))
 }
