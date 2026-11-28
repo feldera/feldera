@@ -55,6 +55,21 @@ TRIGONOMETRIC_CASES = {
                             " COS(CAST(-123 AS DOUBLE)), SIN(CAST(0.0001 AS DOUBLE));",
 }
 
+INTERVAL_ARITHMETIC_CASES = {
+    "interval_calendar": "CREATE VIEW v AS SELECT DATE '2024-02-29' + INTERVAL '1' YEAR AS y,"
+                         " DATE '2024-03-31' + INTERVAL '-1' MONTH AS m;",
+    "interval_partial_day": "CREATE VIEW v AS SELECT DATE '2001-01-01' - INTERVAL '23' HOURS AS a,"
+                            " DATE '2001-01-01' + INTERVAL '-25' HOUR AS b;",
+    "interval_compound": "CREATE VIEW v AS SELECT TIMESTAMP '2024-02-29 23:59:59.123456' + "
+                         "INTERVAL '-0 01:02:03.45' DAY(2) TO SECOND(2) AS t,"
+                         " DATE '2023-01-31' + INTERVAL '0-1' YEAR(2) TO MONTH AS d;",
+    "interval_precision": "CREATE VIEW v AS SELECT DATE '2020-01-01' + INTERVAL '+001' DAY(1),"
+                          " TIMESTAMP '2020-01-01 00:00:00.123456' - INTERVAL '1.000000000' SECOND(2,9);",
+    "interval_chain": "CREATE VIEW v AS SELECT INTERVAL '2' DAYS + DATE '2001-01-31' - INTERVAL '3' WEEKS AS d;",
+    "interval_timestamp": "CREATE VIEW v AS SELECT TIMESTAMP '1969-12-31 23:59:59.99' + INTERVAL '1.2' SECOND AS t,"
+                          " TIMESTAMP '2024-01-31 00:00:00.123456' - INTERVAL '0.123456' SECOND AS m;",
+}
+
 TIMESTAMP_DIFF_CASES = {
     **{f"datediff_{unit.lower()}": f"CREATE VIEW v AS SELECT DATEDIFF({unit}, DATE '2020-02-29', DATE '2019-03-01') AS d;"
        for unit in ("YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR",
@@ -195,6 +210,7 @@ CASES = {
     **TEMPORAL_TEXT_CASES,
     **LITERAL_ARRAY_CASES,
     **TIMESTAMP_DIFF_CASES,
+    **INTERVAL_ARITHMETIC_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,
     **INTEGER_COMPARISONS,

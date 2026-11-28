@@ -14,6 +14,32 @@ pub(super) struct SqlDisplay {
 }
 
 impl SqlDisplay {
+    pub(super) fn binary(left: Self, op: &BinaryOperator, right: Self) -> Result<Self, Failure> {
+        let precedence = match op {
+            BinaryOperator::Plus | BinaryOperator::Minus => 1,
+            BinaryOperator::Multiply | BinaryOperator::Divide => 2,
+            _ => return Err(unsupported("operator outside the constant program slice")),
+        };
+        let diagnostic = format!("({} {op} {})", left.diagnostic, right.diagnostic);
+        let operand = |display: SqlDisplay, minimum| {
+            if display.precedence < minimum {
+                format!("({})", display.pretty)
+            } else {
+                display.pretty
+            }
+        };
+        let pretty = format!(
+            "{} {op} {}",
+            operand(left, precedence),
+            operand(right, precedence + 1)
+        );
+        Ok(SqlDisplay {
+            pretty,
+            diagnostic,
+            precedence,
+        })
+    }
+
     pub(super) fn literal(text: &super::literal::CellText) -> Self {
         Self {
             pretty: text.render(true).into_owned(),
@@ -42,31 +68,7 @@ pub(super) fn display_constant(expression: &Expr) -> Result<SqlDisplay, Failure>
         },
         Expr::Nested(expression) => display_constant(expression),
         Expr::BinaryOp { left, op, right } => {
-            let precedence = match op {
-                BinaryOperator::Plus | BinaryOperator::Minus => 1,
-                BinaryOperator::Multiply | BinaryOperator::Divide => 2,
-                _ => return Err(unsupported("operator outside the constant program slice")),
-            };
-            let left = display_constant(left)?;
-            let right = display_constant(right)?;
-            let diagnostic = format!("({} {op} {})", left.diagnostic, right.diagnostic);
-            let operand = |display: SqlDisplay, minimum| {
-                if display.precedence < minimum {
-                    format!("({})", display.pretty)
-                } else {
-                    display.pretty
-                }
-            };
-            let pretty = format!(
-                "{} {op} {}",
-                operand(left, precedence),
-                operand(right, precedence + 1)
-            );
-            Ok(SqlDisplay {
-                pretty,
-                diagnostic,
-                precedence,
-            })
+            SqlDisplay::binary(display_constant(left)?, op, display_constant(right)?)
         }
         Expr::Cast {
             kind: CastKind::Cast,

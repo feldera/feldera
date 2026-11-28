@@ -5,6 +5,7 @@ mod date_diff;
 mod equality;
 mod graph;
 mod insert;
+mod interval;
 mod literal;
 mod literal_type;
 mod math;
@@ -333,6 +334,9 @@ fn constant_operand(
         });
     }
 
+    if let Some(operand) = interval::bind(program, expr, fold)? {
+        return Ok(operand);
+    }
     if let Some(operand) = constant_call(program, tokens, expr, fold)? {
         return Ok(operand);
     }

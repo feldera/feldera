@@ -430,6 +430,13 @@ matched direct Java through emission. Their Rust S2 checkpoints also matched
 Java lowering and resumed successfully. The default Gen-2 corpus now has
 1,591 of 8,571 programs bound and lowered in Rust.
 
+Rust folds DATE and TIMESTAMP arithmetic with quoted year-month and day-time
+intervals. Six directed comparisons cover month-end adjustment, negative and
+compound intervals, fractional seconds, and chained arithmetic. All 138
+newly bound frozen programs matched direct Java through Gen-2 emission and
+matched Java's independent S2 lowering. The default Gen-2 audit reached
+1,729 of 8,571 programs bound and lowered in Rust.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,
