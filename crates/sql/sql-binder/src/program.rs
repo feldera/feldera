@@ -1,6 +1,7 @@
 //! Assemble bounded S1 programs over the fixed compiler system prelude.
 
 mod array;
+mod date_diff;
 mod equality;
 mod graph;
 mod insert;
@@ -412,6 +413,9 @@ fn constant_call(
     }
     if matches!(name.as_str(), "ARRAY_LENGTH" | "ARRAY_SIZE" | "CARDINALITY") {
         return array::length(program, tokens, &name, &arguments, position()?, fold).map(Some);
+    }
+    if name == "DATEDIFF" {
+        return date_diff::bind(program, tokens, &arguments, position()?).map(Some);
     }
     if name == "TIMESTAMPDIFF" {
         return timestamp_diff::bind(program, tokens, &arguments, position()?).map(Some);

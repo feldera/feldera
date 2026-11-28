@@ -56,6 +56,9 @@ TRIGONOMETRIC_CASES = {
 }
 
 TIMESTAMP_DIFF_CASES = {
+    **{f"datediff_{unit.lower()}": f"CREATE VIEW v AS SELECT DATEDIFF({unit}, DATE '2020-02-29', DATE '2019-03-01') AS d;"
+       for unit in ("YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR",
+                    "SQL_TSI_YEAR", "SQL_TSI_QUARTER", "SQL_TSI_MONTH", "SQL_TSI_WEEK", "SQL_TSI_DAY", "SQL_TSI_HOUR")},
     "timestampdiff_date": "CREATE VIEW v AS SELECT TIMESTAMPDIFF(MONTH, DATE '2001-02-02', DATE '2001-03-01') AS d;",
     "timestampdiff_scale": "CREATE VIEW v AS SELECT ((TIMESTAMPDIFF(SQL_TSI_WEEK, TIMESTAMP '2023-02-03',"
                            " TIMESTAMP '2022-02-03 01:02:03.000123'))) AS weeks;",

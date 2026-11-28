@@ -4,7 +4,9 @@
 //! objects: their qualified names and declared types are transported explicitly.
 //! Object IDs preserve sharing without interning equal declarations by name.
 
+mod date_diff;
 mod temporal_text;
+pub use date_diff::DateDiffUnit;
 pub use temporal_text::TemporalTextFunction;
 
 use crate::{

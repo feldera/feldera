@@ -2,6 +2,7 @@
 
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
+    date_diff::DateDiff,
     interval_count::{cast, IntervalCount},
     temporal_text::TemporalCall,
     trigonometric::TrigonometricArgument,
@@ -139,6 +140,7 @@ enum Call {
         reuse_left_type: bool,
         widen_right: bool,
     },
+    DateDiff(Box<DateDiff>),
     IntervalCount(Box<IntervalCount>),
     TemporalText(Box<TemporalCall>),
     ArrayLength {
@@ -210,6 +212,11 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            ("calcite-s1-fixture", "SqlLibraryOperators.DATEDIFF", &[unit, start, end]) => {
+                Call::DateDiff(Box::new(DateDiff::resolve(
+                    program, [unit, start, end], result,
+                )?))
+            }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
                 if matches!(
                     program.expressions.expressions[arg.0 as usize].kind,
@@ -505,6 +512,7 @@ impl Computed {
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
+            Call::DateDiff(ref call) => call.render(false),
             Call::TemporalText(ref call) => call.digest(),
             Call::IntervalCount(ref count) => count.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
@@ -564,6 +572,7 @@ impl Computed {
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
+            Call::DateDiff(ref call) => call.render(true),
             Call::TemporalText(ref call) => call.sql(),
             Call::IntervalCount(ref count) => count.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
@@ -650,6 +659,7 @@ impl Computed {
                 let value = argument.lower(ids)?;
                 self.apply(ids, argument.function(), vec![value])
             }
+            Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::TemporalText(ref call) => call.lower(ids, self)?,
             Call::IntervalCount(ref count) => {
                 let ty = self.result.node(ids);

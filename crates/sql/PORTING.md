@@ -405,6 +405,14 @@ directed tests cover fractional seconds, ODBC unit names, mixed datetime
 types and multiple calls. A division by zero in a constant projection also
 retains its nested arithmetic, source range and runtime check.
 
+DATEDIFF on two DATE literals retains its unit in the relational plan and
+passes the two dates to the corresponding runtime function. Java matched the
+Rust compiler through Gen-2 emission for all twelve combinations of the six
+supported units and their ODBC spellings. All 20 newly bound frozen programs
+matched direct Java through emission. Their Rust S2 checkpoints also matched
+Java lowering and resumed successfully. The default Gen-2 corpus now has
+1,591 of 8,571 programs bound and lowered in Rust.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

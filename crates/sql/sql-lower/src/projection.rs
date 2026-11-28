@@ -3,6 +3,7 @@
 
 mod array;
 mod computed;
+mod date_diff;
 mod field;
 mod interval_count;
 mod literal;
