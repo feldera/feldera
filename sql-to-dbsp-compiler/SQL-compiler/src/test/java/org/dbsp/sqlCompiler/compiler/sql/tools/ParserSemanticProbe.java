@@ -1,5 +1,6 @@
 package org.dbsp.sqlCompiler.compiler.sql.tools;
 
+import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -235,6 +236,8 @@ public final class ParserSemanticProbe {
         }
         var mapper = Utilities.deterministicObjectMapper();
         var output = Path.of(args[1]); Files.createDirectory(output);
+        // Raw parse trees can contain lone UTF-16 surrogates. Preserve them in JSON escapes.
+        var records = mapper.writer().with(JsonWriteFeature.ESCAPE_NON_ASCII);
         var identities = new HashSet<String>();
         long mismatches = 0;
         long accepted = 0;
@@ -256,7 +259,9 @@ public final class ParserSemanticProbe {
                 }
                 if (!record.path("equal").asBoolean()) mismatches++;
                 if (record.path("original_accepted").asBoolean()) accepted++;
-                writer.write(record.toString()); writer.newLine(); writer.flush();
+                writer.write(records.writeValueAsString(record));
+                writer.newLine();
+                writer.flush();
             }
         }
         if (identities.isEmpty()) throw new IOException("Empty semantic input");

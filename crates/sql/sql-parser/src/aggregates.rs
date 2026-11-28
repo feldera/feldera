@@ -198,6 +198,7 @@ fn string_aggregate(parser: &mut Parser) -> Result<FunctionArgumentList, ParserE
                 Token::SingleQuotedString(_)
                     | Token::NationalStringLiteral(_)
                     | Token::EscapedStringLiteral(_)
+                    | Token::IllFormedStringLiteral(_)
                     | Token::UnicodeStringLiteral(_)
                     | Token::HexStringLiteral(_)
             )

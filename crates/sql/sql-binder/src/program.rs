@@ -267,6 +267,7 @@ fn bind_view(
     {
         return Err(unsupported("view name already exists"));
     }
+    literal::check_string_literals(view.query.as_ref(), tokens)?;
     let query = bind_query(program, &view.query, tokens, names, 0)?;
     if declaration.kind != ViewKind::Local
         && !program.context.options.language.unrestricted_io_types

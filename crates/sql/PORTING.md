@@ -416,6 +416,16 @@ All 1,061 shared negative diagnostics and all 8,571 frozen formatting
 comparisons still matched. The Java CLI crashes while reporting an invalid
 UESCAPE argument when Calcite supplies no source position.
 
+The Rust parser and formatter now preserve unpaired UTF-16 code units in
+escaped character literals. Schema preview reports Java's `Invalid string
+literal` diagnostic at the quoted fragment. Thirteen directed errors
+matched the full Java diagnostic, including the snippet and end position.
+The formatter preserved Java's AST on all 16 directed programs and all
+8,571 frozen programs. In the 2,136-case grammar suite it preserved all
+1,074 shared acceptances. All 1,061 shared rejections still matched the
+structured diagnostic policy. One verdict differs for a quoted identifier
+with a lone surrogate. Java writes its name as `?` in the public schema.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

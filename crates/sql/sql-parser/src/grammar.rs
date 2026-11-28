@@ -100,6 +100,7 @@ pub(super) fn starts_value_expression(token: &Token) -> bool {
         | Token::SingleQuotedString(_)
         | Token::NationalStringLiteral(_)
         | Token::EscapedStringLiteral(_)
+        | Token::IllFormedStringLiteral(_)
         | Token::UnicodeStringLiteral(_)
         | Token::HexStringLiteral(_) => true,
         _ => false,

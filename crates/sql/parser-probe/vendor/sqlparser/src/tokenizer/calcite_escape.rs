@@ -2,13 +2,14 @@
 
 //! Feldera's Calcite lexer matches the quoted token before decoding C escapes.
 
-use super::State;
+use super::{State, Token};
+use crate::ast::{IllFormedUtf16, Utf16LiteralStyle};
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec::Vec};
 
 /// On entry the cursor points at the opening quote after E. If the quoted
 /// token has no terminator, the lexer can still match E as an identifier.
-pub(super) fn literal(input: &mut State<'_>) -> Result<Option<String>, &'static str> {
+pub(super) fn literal(input: &mut State<'_>) -> Result<Option<Token>, &'static str> {
     let mut cursor = input.clone();
     cursor.next();
     let mut text = String::new();
@@ -42,7 +43,7 @@ pub(super) fn literal(input: &mut State<'_>) -> Result<Option<String>, &'static 
     decode(&raw).map(Some)
 }
 
-fn decode(text: &str) -> Result<String, &'static str> {
+fn decode(text: &str) -> Result<Token, &'static str> {
     let mut chars = text.chars().peekable();
     let mut units = Vec::with_capacity(text.len());
     while let Some(ch) = chars.next() {
@@ -92,5 +93,11 @@ fn decode(text: &str) -> Result<String, &'static str> {
         };
         units.extend_from_slice(escaped.encode_utf16(&mut [0; 2]));
     }
-    String::from_utf16(&units).map_err(|_| "Unpaired surrogate in escaped string literal")
+    Ok(match String::from_utf16(&units) {
+        Ok(value) => Token::EscapedStringLiteral(value),
+        Err(_) => Token::IllFormedStringLiteral(IllFormedUtf16 {
+            units,
+            style: Utf16LiteralStyle::Escape,
+        }),
+    })
 }

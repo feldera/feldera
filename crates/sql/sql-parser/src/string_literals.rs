@@ -134,6 +134,28 @@ mod tests {
     }
 
     #[test]
+    fn unpaired_utf16_round_trips_with_its_literal_fragments() {
+        for sql in [
+            r"SELECT E'a\uD800\\b''c'",
+            r"SELECT U&'!DFFFx' UESCAPE '!'",
+            "SELECT U&'\\D800'\n'\\\\x'",
+            "SELECT U&'\\0041'\n'\\DFFF'",
+        ] {
+            let original = crate::parse(sql).unwrap();
+            let emitted = crate::emit_statements(&original).unwrap();
+            assert_eq!(projection(sql), projection(&emitted[0]), "{sql}");
+        }
+
+        let SelectItem::UnnamedExpr(Expr::Value(value)) = projection(r"SELECT E'a\uD800b'") else {
+            panic!("expected a character literal");
+        };
+        let Value::IllFormedStringLiteral(text) = value.value else {
+            panic!("expected unpaired UTF-16");
+        };
+        assert_eq!(text.units, [0x61, 0xd800, 0x62]);
+    }
+
+    #[test]
     fn calcite_numeric_escapes_keep_all_eight_bits_and_decode_utf16_pairs() {
         for (raw, decoded) in [
             (r"\0007", "\u{0}7"),

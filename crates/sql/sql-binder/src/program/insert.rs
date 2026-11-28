@@ -52,6 +52,7 @@ pub(super) fn bind(
         .source
         .as_deref()
         .ok_or_else(|| unsupported("missing INSERT source"))?;
+    super::literal::check_string_literals(query, tokens)?;
     let SetExpr::Values(values) = query_body(query)? else {
         return Err(unsupported("expected INSERT INTO ... VALUES"));
     };

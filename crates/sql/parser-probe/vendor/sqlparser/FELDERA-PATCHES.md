@@ -125,7 +125,9 @@ The Feldera SQL and hint dialects opt into Calcite's E-string grammar. The
 lexer takes the longest complete escaped-string token, then decodes doubled
 quotes and C escapes. Octal escapes begin with 0 through 3 and carry up to
 eight bits. Unicode escapes decode adjacent UTF-16 surrogate pairs together.
-Unknown escapes preserve their backslash.
+If decoding leaves a lone surrogate, the AST keeps the literal's code units
+and quoting style. The formatter can then emit the same value, and the
+binder can locate the invalid string literal. Unknown escapes preserve their backslash.
 
 Feldera disables the SELECT TOP modifier so TOP can name a column or function.
 After `FROM (SELECT` or `FROM (WITH`, it preserves the derived query's

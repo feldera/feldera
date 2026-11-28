@@ -16,7 +16,7 @@
 // under the License.
 
 #[cfg(not(feature = "std"))]
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 
 use core::{
     fmt,
@@ -32,6 +32,46 @@ use serde::{Deserialize, Serialize};
 use crate::{ast::Ident, tokenizer::Span};
 #[cfg(feature = "visitor")]
 use sqlparser_derive::{Visit, VisitMut};
+
+/// UTF-16 literal contents that include at least one unpaired surrogate.
+/// Calcite parses these code units before the compiler validates string values.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct IllFormedUtf16 {
+    /// How this fragment was introduced. Only a Unicode literal can have escaped continuations.
+    pub style: Utf16LiteralStyle,
+    /// Decoded Java character sequence, including the unpaired code unit.
+    pub units: Vec<u16>,
+}
+
+/// The three positions where Calcite escapes can produce a lone surrogate.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub enum Utf16LiteralStyle {
+    /// E'...'
+    Escape,
+    /// U&'...'
+    Unicode,
+    /// '...' following the first fragment of a U& literal.
+    Continuation,
+}
+
+impl fmt::Display for IllFormedUtf16 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (prefix, escape) = match self.style {
+            Utf16LiteralStyle::Escape => ("E'", "\\u"),
+            Utf16LiteralStyle::Unicode => ("U&'", "\\"),
+            Utf16LiteralStyle::Continuation => ("'", "\\"),
+        };
+        f.write_str(prefix)?;
+        for unit in &self.units {
+            write!(f, "{escape}{unit:04X}")?;
+        }
+        f.write_str("'")
+    }
+}
 
 /// Wraps a primitive SQL [`Value`]  with its [`Span`] location
 ///
@@ -160,6 +200,8 @@ pub enum Value {
     /// See [Postgres docs](https://www.postgresql.org/docs/8.3/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS)
     /// for more details.
     EscapedStringLiteral(String),
+    /// A Calcite character literal whose value cannot be represented in UTF-8.
+    IllFormedStringLiteral(IllFormedUtf16),
     /// u&'string value' (postgres extension)
     /// See [Postgres docs](https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-UESCAPE)
     /// for more details.
@@ -272,6 +314,7 @@ impl fmt::Display for Value {
             }
             Value::DollarQuotedString(v) => write!(f, "{v}"),
             Value::EscapedStringLiteral(v) => write!(f, "E'{}'", escape_escaped_string(v)),
+            Value::IllFormedStringLiteral(v) => v.fmt(f),
             Value::UnicodeStringLiteral(v) => write!(f, "U&'{}'", escape_unicode_string(v)),
             Value::NationalStringLiteral(v) => write!(f, "N'{}'", escape_single_quote_string(v)),
             Value::QuoteDelimitedStringLiteral(v) => v.fmt(f),

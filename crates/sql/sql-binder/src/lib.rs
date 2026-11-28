@@ -111,6 +111,7 @@ impl Failure {
 #[derive(PartialEq, Eq)]
 enum DiagnosticKind {
     CompilationError,
+    InvalidStringLiteral,
     ReservedName,
     UnsupportedColumnType,
     DuplicateKey,
@@ -123,6 +124,7 @@ impl DiagnosticKind {
     fn error_type(&self) -> &'static str {
         match self {
             Self::CompilationError => "Compilation error",
+            Self::InvalidStringLiteral => "Invalid string literal",
             Self::ReservedName => "Reserved name",
             Self::UnsupportedColumnType => "Unsupported column type",
             Self::DuplicateKey => "Duplicate key",
@@ -1252,6 +1254,7 @@ fn projection_diagnostic(
     let warning = !matches!(
         kind,
         DiagnosticKind::CompilationError
+            | DiagnosticKind::InvalidStringLiteral
             | DiagnosticKind::ReservedName
             | DiagnosticKind::UnsupportedColumnType
             | DiagnosticKind::DuplicateKey

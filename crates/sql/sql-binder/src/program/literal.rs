@@ -1,6 +1,8 @@
 //! SQL literals shared by VALUES and constant SELECT projections.
 
 pub(super) mod temporal;
+mod utf16;
+pub(super) use utf16::check_string_literals;
 
 use super::{graph, source::DeclarationTokens};
 use crate::{Expr, Failure, Value, unsupported};

@@ -149,6 +149,12 @@ pub(super) struct DeclarationTokens<'a> {
 }
 
 impl<'a> DeclarationTokens<'a> {
+    pub(super) fn has_ill_formed_string(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| matches!(t.token, Token::IllFormedStringLiteral(_)))
+    }
+
     pub(super) fn single(sql: &'a str, lines: &'a [&'a str]) -> Result<Self, Failure> {
         Ok(Self {
             sql,

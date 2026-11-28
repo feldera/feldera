@@ -585,6 +585,42 @@ fn public_view_reports_each_interval_column() {
 }
 
 #[test]
+fn unpaired_utf16_parses_and_has_a_located_validation_error() {
+    for (sql, line, start, end, unit) in [
+        (r"CREATE VIEW v AS SELECT E'\uD800';", 1, 25, 33, "D800"),
+        (
+            r"CREATE TABLE t(s VARCHAR DEFAULT E'a\uDC00');",
+            1,
+            34,
+            43,
+            "DC00",
+        ),
+        (
+            "CREATE TABLE t(x VARCHAR);\nINSERT INTO t VALUES (U&'a!DFFF' UESCAPE '!');",
+            2,
+            23,
+            32,
+            "DFFF",
+        ),
+        ("CREATE VIEW v AS SELECT U&'a'\n'\\DC01';", 2, 1, 7, "DC01"),
+    ] {
+        assert!(invoke("--check-syntax", sql).status.success(), "{sql}");
+        let result: serde_json::Value =
+            serde_json::from_slice(&invoke("--preview", sql).stdout).unwrap();
+        assert_eq!(result["status"], "error", "{sql}");
+        let message = &result["messages"][0];
+        assert_eq!(message["error_type"], "Invalid string literal");
+        assert_eq!(
+            message["message"],
+            format!("String literal contains the unpaired surrogate U+{unit}")
+        );
+        assert_eq!(message["start_line_number"], line);
+        assert_eq!(message["start_column"], start);
+        assert_eq!(message["end_column"], end);
+    }
+}
+
+#[test]
 fn nested_null_connector_field_warns_at_its_key() {
     let sql = r#"CREATE TABLE t(x INT) WITH ('connectors' = '[{
   "name":"c","transport":{"name":"nats_input","config":{"connection_config":{

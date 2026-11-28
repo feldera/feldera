@@ -184,6 +184,7 @@ fn declare_table(
     aliases: &declarations::Aliases,
     defaults: &mut attributes::DefaultLiterals,
 ) -> Result<(), Failure> {
+    super::literal::check_string_literals(&table.columns, tokens)?;
     let table_ident = local_name(&table.name)?;
     let table_name = name(&table_ident.value);
     // Generated from the same operator table as SqlToRelCompiler.functionExists.

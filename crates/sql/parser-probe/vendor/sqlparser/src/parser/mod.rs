@@ -2060,7 +2060,7 @@ impl<'a> Parser<'a> {
                 self.prev_token();
                 Ok(Expr::Value(self.parse_value()?))
             }
-            Token::UnicodeStringLiteral(_) => {
+            Token::UnicodeStringLiteral(_) | Token::IllFormedStringLiteral(_) => {
                 self.prev_token();
                 Ok(Expr::Value(self.parse_value()?))
             }
@@ -13376,6 +13376,7 @@ impl<'a> Parser<'a> {
             Token::UnicodeStringLiteral(ref s) => {
                 ok_value(Value::UnicodeStringLiteral(s.to_string()))
             }
+            Token::IllFormedStringLiteral(value) => ok_value(Value::IllFormedStringLiteral(value)),
             Token::HexStringLiteral(ref s) => ok_value(Value::HexStringLiteral(s.to_string())),
             Token::Placeholder(ref s) => ok_value(Value::Placeholder(s.to_string())),
             tok @ Token::Colon | tok @ Token::AtSign => {

@@ -109,6 +109,7 @@ fn unicode_escape_applies_to_all_fragments_and_roundtrips_supplementary_characte
             "SELECT U&'one'\n'!two'",
         ),
         (r"SELECT U&'x\y' UESCAPE '!'", r"SELECT U&'x\\y'"),
+        (r"SELECT U&'!D83D' UESCAPE '!'", r"SELECT U&'\D83D'"),
     ] {
         let formatted = emit_statements(&parse(source).unwrap()).unwrap();
         assert_eq!(formatted, [expected]);
@@ -117,9 +118,7 @@ fn unicode_escape_applies_to_all_fragments_and_roundtrips_supplementary_characte
             formatted
         );
     }
-    for invalid in [r"SELECT U&'\D83D'", "SELECT U&'x!' UESCAPE '!'"] {
-        assert!(parse(invalid).is_err(), "{invalid}");
-    }
+    assert!(parse("SELECT U&'x!' UESCAPE '!'").is_err());
 }
 
 #[test]

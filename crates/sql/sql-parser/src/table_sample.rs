@@ -100,7 +100,9 @@ fn name(parser: &mut Parser) -> Result<Expr, ParserError> {
     }
     let token = parser.peek_token_ref();
     let mut text = match &token.token {
-        Token::EscapedStringLiteral(_) => return Ok(Expr::Value(parser.parse_value()?)),
+        Token::EscapedStringLiteral(_) | Token::IllFormedStringLiteral(_) => {
+            return Ok(Expr::Value(parser.parse_value()?));
+        }
         Token::SingleQuotedString(s)
         | Token::UnicodeStringLiteral(s)
         | Token::NationalStringLiteral(s) => s.clone(),

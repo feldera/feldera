@@ -5,6 +5,7 @@
 
 use super::FelderaDialect;
 use sqlparser_064::{
+    ast::{IllFormedUtf16, Utf16LiteralStyle},
     dialect::Dialect,
     keywords::Keyword,
     parser::ParserError,
@@ -47,8 +48,13 @@ pub(super) fn tokenize(
         let (escape, end) = escape_clause(&tokens, index + 3)?;
         let mut token = tokens[index].clone();
         token.span.end = tokens[end - 1].span.end;
-        let name =
-            decode(name, escape).map_err(|error| super::diagnostic::located(error, token.span))?;
+        let name = decode(name, escape).map_err(|error| {
+            let message = match error {
+                EscapeError::Malformed(message) => message,
+                EscapeError::Unpaired(_) => "unpaired surrogate in Unicode identifier",
+            };
+            super::diagnostic::located(message, token.span)
+        })?;
         record_unicode_name(token.span.start);
         token.token = Token::make_word(&name, Some('"'));
         result.push(token);
@@ -106,17 +112,29 @@ fn unicode_literal(
         if let Token::UnicodeStringLiteral(text) | Token::SingleQuotedString(text) =
             &mut token.token
         {
-            *text = decode(text, escape)
-                .map_err(|error| super::diagnostic::located(error, raw.span))?;
+            match decode(text, escape) {
+                Ok(decoded) => *text = decoded,
+                Err(EscapeError::Unpaired(units)) => {
+                    let style = if matches!(raw.token, Token::UnicodeStringLiteral(_)) {
+                        Utf16LiteralStyle::Unicode
+                    } else {
+                        Utf16LiteralStyle::Continuation
+                    };
+                    token.token = Token::IllFormedStringLiteral(IllFormedUtf16 { units, style });
+                }
+                Err(EscapeError::Malformed(message)) => {
+                    return Err(super::diagnostic::located(message, raw.span));
+                }
+            }
         }
         result.push(token);
     }
     if next > end {
-        result
-            .last_mut()
-            .expect("at least the first fragment")
-            .span
-            .end = tokens[next - 1].span.end;
+        let last = result.last_mut().expect("at least the first fragment");
+        // The compiler locates an invalid literal at the quoted text, excluding UESCAPE.
+        if !matches!(last.token, Token::IllFormedStringLiteral(_)) {
+            last.span.end = tokens[next - 1].span.end;
+        }
     }
     Ok(next)
 }
@@ -166,7 +184,19 @@ fn hex_digit(ch: char) -> Option<u32> {
     }
 }
 
-fn decode(text: &str, escape: char) -> Result<String, &'static str> {
+#[derive(Debug)]
+enum EscapeError {
+    Malformed(&'static str),
+    Unpaired(Vec<u16>),
+}
+
+impl From<&'static str> for EscapeError {
+    fn from(message: &'static str) -> Self {
+        Self::Malformed(message)
+    }
+}
+
+fn decode(text: &str, escape: char) -> Result<String, EscapeError> {
     // Calcite uses zero as the sentinel for a literal without escape processing.
     if escape == '\0' {
         return Ok(text.to_owned());
@@ -203,7 +233,7 @@ fn decode(text: &str, escape: char) -> Result<String, &'static str> {
         }
         units.push(value as u16);
     }
-    String::from_utf16(&units).map_err(|_| "unpaired surrogate in Unicode escape")
+    String::from_utf16(&units).map_err(|_| EscapeError::Unpaired(units))
 }
 
 #[cfg(test)]

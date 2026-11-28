@@ -112,6 +112,8 @@ pub enum Token {
     NationalQuoteDelimitedStringLiteral(QuoteDelimitedString),
     /// "escaped" string literal, which are an extension to the SQL standard: i.e: e'first \n second' or E 'first \n second'
     EscapedStringLiteral(String),
+    /// A decoded character literal with an unpaired UTF-16 surrogate.
+    IllFormedStringLiteral(crate::ast::IllFormedUtf16),
     /// Unicode string literal: i.e: U&'first \000A second'
     UnicodeStringLiteral(String),
     /// Hexadecimal string literal: i.e.: X'deadbeef'
@@ -316,6 +318,7 @@ impl fmt::Display for Token {
             Token::QuoteDelimitedStringLiteral(ref s) => s.fmt(f),
             Token::NationalQuoteDelimitedStringLiteral(ref s) => write!(f, "N{s}"),
             Token::EscapedStringLiteral(ref s) => write!(f, "E'{s}'"),
+            Token::IllFormedStringLiteral(s) => s.fmt(f),
             Token::UnicodeStringLiteral(ref s) => write!(f, "U&'{s}'"),
             Token::HexStringLiteral(ref s) => write!(f, "X'{s}'"),
             Token::SingleQuotedByteStringLiteral(ref s) => write!(f, "B'{s}'"),
@@ -1438,7 +1441,7 @@ impl<'a> Tokenizer<'a> {
                     match chars.peek() {
                         Some('\'') if self.dialect.uses_calcite_string_escapes() => {
                             match calcite_escape::literal(chars) {
-                                Ok(Some(value)) => Ok(Some(Token::EscapedStringLiteral(value))),
+                                Ok(Some(token)) => Ok(Some(token)),
                                 Ok(None) => Ok(Some(Token::make_word_owned(x.to_string(), None))),
                                 Err(message) => self.tokenizer_error(starting_loc, message),
                             }

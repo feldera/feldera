@@ -131,7 +131,8 @@ pub use self::trigger::{
 
 pub use self::value::{
     escape_double_quote_string, escape_quoted_string, DateTimeField, DollarQuotedString,
-    NormalizationForm, QuoteDelimitedString, TrimWhereField, Value, ValueWithSpan,
+    IllFormedUtf16, NormalizationForm, QuoteDelimitedString, TrimWhereField, Utf16LiteralStyle,
+    Value, ValueWithSpan,
 };
 
 use crate::ast::helpers::key_value_options::KeyValueOptions;
@@ -2355,9 +2356,16 @@ impl fmt::Display for Expr {
             Expr::Value(v) => write!(f, "{v}"),
             Expr::DefaultValue(_) => f.write_str("DEFAULT"),
             Expr::StringLiteralChain(values) => {
-                let unicode = values
-                    .first()
-                    .is_some_and(|first| matches!(first.value, Value::UnicodeStringLiteral(_)));
+                let unicode = values.first().is_some_and(|first| {
+                    matches!(
+                        first.value,
+                        Value::UnicodeStringLiteral(_)
+                            | Value::IllFormedStringLiteral(IllFormedUtf16 {
+                                style: Utf16LiteralStyle::Unicode,
+                                ..
+                            })
+                    )
+                });
                 for (index, fragment) in values.iter().enumerate() {
                     if index > 0 {
                         // Calcite validates that adjacent fragments start on separate lines.

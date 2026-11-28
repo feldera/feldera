@@ -64,8 +64,8 @@ pub fn reserved_keywords() -> &'static [&'static str] {
 }
 use sqlparser_064::{
     ast::{
-        ArrayElemTypeDef, ColumnOption, DataType, Expr, Statement as UpstreamStatement,
-        StructBracketKind, StructField, Value, ValueWithSpan,
+        ArrayElemTypeDef, ColumnOption, DataType, Expr, IllFormedUtf16,
+        Statement as UpstreamStatement, StructBracketKind, StructField, Utf16LiteralStyle,
     },
     dialect::Dialect,
     keywords::Keyword,
@@ -751,8 +751,13 @@ impl Dialect for FelderaDialect {
             return Some(collections::parse_map(parser));
         }
         if !matches!(
-            parser.peek_token().token,
-            Token::SingleQuotedString(_) | Token::UnicodeStringLiteral(_)
+            parser.peek_token_ref().token,
+            Token::SingleQuotedString(_)
+                | Token::UnicodeStringLiteral(_)
+                | Token::IllFormedStringLiteral(IllFormedUtf16 {
+                    style: Utf16LiteralStyle::Unicode,
+                    ..
+                })
         ) {
             return None;
         }
@@ -803,22 +808,16 @@ impl Dialect for FelderaDialect {
 }
 
 fn parse_string_fragments(parser: &mut Parser) -> Result<Expr, ParserError> {
-    let first = parser.next_token();
-    let value = match first.token {
-        Token::SingleQuotedString(text) => Value::SingleQuotedString(text),
-        Token::UnicodeStringLiteral(text) => Value::UnicodeStringLiteral(text),
-        _ => unreachable!("prefix hook checked the first token"),
-    };
-    let mut fragments = vec![ValueWithSpan {
-        value,
-        span: first.span,
-    }];
-    while let Token::SingleQuotedString(fragment) = parser.peek_token().token {
-        let next = parser.next_token();
-        fragments.push(ValueWithSpan {
-            value: Value::SingleQuotedString(fragment),
-            span: next.span,
-        });
+    let mut fragments = vec![parser.parse_value()?];
+    while matches!(
+        parser.peek_token_ref().token,
+        Token::SingleQuotedString(_)
+            | Token::IllFormedStringLiteral(IllFormedUtf16 {
+                style: Utf16LiteralStyle::Continuation,
+                ..
+            })
+    ) {
+        fragments.push(parser.parse_value()?);
     }
     Ok(if fragments.len() == 1 {
         Expr::Value(fragments.pop().expect("one fragment"))

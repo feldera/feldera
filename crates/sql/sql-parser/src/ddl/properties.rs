@@ -40,7 +40,7 @@ pub(crate) fn parse(parser: &mut Parser) -> Result<CreateTableOptions, ParserErr
 
 pub(crate) fn is_string(expr: &Expr) -> bool {
     matches!(expr, Expr::Value(lit) if matches!(lit.value, Value::SingleQuotedString(_)
-        | Value::NationalStringLiteral(_) | Value::EscapedStringLiteral(_)
+        | Value::NationalStringLiteral(_) | Value::EscapedStringLiteral(_) | Value::IllFormedStringLiteral(_)
         | Value::HexStringLiteral(_) | Value::UnicodeStringLiteral(_)))
         || matches!(expr, Expr::StringLiteralChain(_) | Expr::Prefixed { .. })
 }
@@ -51,6 +51,7 @@ fn literal(parser: &mut Parser) -> Result<Expr, ParserError> {
         Token::SingleQuotedString(_)
         | Token::NationalStringLiteral(_)
         | Token::EscapedStringLiteral(_)
+        | Token::IllFormedStringLiteral(_)
         | Token::HexStringLiteral(_)
         | Token::UnicodeStringLiteral(_) => true,
         Token::Word(word) if word.quote_style.is_none() && word.value.starts_with('_') => {
