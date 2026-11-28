@@ -2,6 +2,8 @@ package org.dbsp.sqlCompiler.compiler.sql.tools;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -98,6 +100,9 @@ public final class ConnectorProbe {
             ObjectNode item = fields.addObject();
             item.put("name", property.value());
             item.put("java_type", field.getGenericType().getTypeName());
+            JsonSetter setter = field.getAnnotation(JsonSetter.class);
+            if (setter != null && setter.nulls() == Nulls.FAIL)
+                item.put("rejects_null", true);
             item.set("default", MAPPER.valueToTree(field.get(instance)));
             if (field.getType().isEnum()) {
                 ArrayNode values = item.putArray("enum_values");

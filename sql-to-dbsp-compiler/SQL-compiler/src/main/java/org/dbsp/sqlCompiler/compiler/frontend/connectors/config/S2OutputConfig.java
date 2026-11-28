@@ -1,6 +1,8 @@
 package org.dbsp.sqlCompiler.compiler.frontend.connectors.config;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.ConfigReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.IValidateConfig;
 
@@ -10,12 +12,15 @@ import javax.annotation.Nullable;
 @SuppressWarnings("unused")
 public class S2OutputConfig implements IValidateConfig {
     @JsonProperty("basin")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String basin = "";
 
     @JsonProperty("stream")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String stream = "";
 
     @JsonProperty("auth_token")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String authToken = "";
 
     @Nullable

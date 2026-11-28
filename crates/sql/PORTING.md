@@ -628,12 +628,13 @@ classes, severity, start and end positions, and snippets under the four
 warning policies. These include fractional durations and byte sizes, legacy
 field aliases, and Delta Lake retention intervals. Twenty-five directed
 programs matched direct Java compilation, independent S2 lowering and Gen-2
-emission. Explicit nulls that trigger internal Java errors in other
-transport validators still need a reference decision. The expanded run covers
-94,600 fixtures, including nested NATS and PostgreSQL CDC settings. Rust matched
-the public diagnostic fields and end positions for all 94,528 cases where Java
-returned ordinary diagnostics. The other 72 triggered Java internal errors
-and Rust reported them as unsupported. All 34 directed connector programs
+emission. The expanded run covers 94,600 fixtures, including nested NATS and
+PostgreSQL CDC settings. For 18 transport fields, both decoders now report a
+configuration diagnostic at the field when its value is explicitly null.
+The corrected Java baseline changed exactly the 72 previous internal errors.
+Rust matched verdicts, diagnostic counts, severity, classes, source ranges and
+snippets on all 94,600 fixtures across the four warning policies. Message text
+matched on 77,694 fixtures. All 34 directed connector programs
 matched direct Java compilation, independent S2 lowering and Gen-2 emission.
 
 Literal CHAR, VARCHAR, BINARY and VARBINARY casts and the STARTSWITH and

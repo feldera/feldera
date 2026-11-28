@@ -23,6 +23,8 @@ pub(crate) struct Field {
     pub java_type: String,
     pub default: Value,
     #[serde(default)]
+    pub rejects_null: bool,
+    #[serde(default)]
     pub enum_values: Vec<String>,
 }
 
@@ -50,6 +52,12 @@ impl Schema {
                     message: format!("unknown field {name:?}"),
                 });
             };
+            if field.rejects_null && value.is_null() {
+                return Err(DecodeError {
+                    path: name.clone(),
+                    message: format!("field {name:?} cannot be null"),
+                });
+            }
             decoded.insert(
                 name.clone(),
                 coerce(value, &field.java_type, &field.enum_values, name)?,

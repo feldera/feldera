@@ -1,6 +1,8 @@
 package org.dbsp.sqlCompiler.compiler.frontend.connectors.config;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.ConfigReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.IValidateConfig;
@@ -15,6 +17,7 @@ public class NatsInputConfig implements IValidateConfig {
     public NatsConnectOptionsConfig connectionConfig = null;
 
     @JsonProperty("stream_name")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String streamName = "";
 
     /**

@@ -4,6 +4,8 @@ import org.dbsp.sqlCompiler.compiler.frontend.connectors.ConfigReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.IValidateConfig;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 
 import javax.annotation.Nullable;
 
@@ -32,9 +34,11 @@ public class PostgresCdcReaderConfig implements IValidateConfig {
     @Nullable @JsonProperty("verify_hostname")               public Boolean verifyHostname = null;
 
     @JsonProperty("batch")
+    @JsonSetter(nulls = Nulls.FAIL)
     public PostgresCdcBatchConfig batch = new PostgresCdcBatchConfig();
 
     @JsonProperty("memory_backpressure")
+    @JsonSetter(nulls = Nulls.FAIL)
     public PostgresCdcMemoryBackpressureConfig memoryBackpressure = new PostgresCdcMemoryBackpressureConfig();
 
     @Override

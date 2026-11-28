@@ -4,6 +4,8 @@ import org.dbsp.sqlCompiler.compiler.frontend.connectors.ConfigReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.IValidateConfig;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -16,9 +18,11 @@ public class DynamoDBWriterConfig implements IValidateConfig {
     private static final int TRANSACTIONAL_MAX = 100;
 
     @JsonProperty("table")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String table = "";
 
     @JsonProperty("region")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String region = "";
 
     @Nullable

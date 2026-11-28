@@ -5,6 +5,8 @@ import org.dbsp.sqlCompiler.compiler.frontend.connectors.IValidateConfig;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import javax.annotation.Nullable;
@@ -14,6 +16,7 @@ import java.util.List;
 @SuppressWarnings("unused")
 public class KafkaOutputConfig implements IValidateConfig {
     @JsonProperty("topic")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String topic = "";
 
     @Nullable

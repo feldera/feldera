@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.exc.InvalidFormatException;
+import com.fasterxml.jackson.databind.exc.InvalidNullException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
 import com.google.common.util.concurrent.UncheckedTimeoutException;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
@@ -369,6 +370,9 @@ public final class ConnectorValidator {
             String message;
             if (e instanceof UnrecognizedPropertyException upe) {
                 message = "unknown field " + Utilities.doubleQuote(upe.getPropertyName(), false);
+            } else if (e instanceof InvalidNullException ine) {
+                message = "field " + Utilities.doubleQuote(ine.getPropertyName().getSimpleName(), false)
+                        + " cannot be null";
             } else if (e instanceof InvalidFormatException ife
                     && ife.getTargetType() != null && ife.getTargetType().isEnum()) {
                 String fieldName = pathToDotted(e.getPath());

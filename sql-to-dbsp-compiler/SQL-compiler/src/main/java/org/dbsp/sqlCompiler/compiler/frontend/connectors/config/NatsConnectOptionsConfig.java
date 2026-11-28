@@ -1,6 +1,8 @@
 package org.dbsp.sqlCompiler.compiler.frontend.connectors.config;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.ConfigReporter;
 
@@ -11,6 +13,7 @@ import javax.annotation.Nullable;
 public class NatsConnectOptionsConfig {
     /** NATS server URL (e.g., {@code "nats://localhost:4222"}). */
     @JsonProperty("server_url")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String serverUrl = "";
 
     @JsonProperty("auth")

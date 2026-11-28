@@ -413,6 +413,25 @@ fn worker_publishes_resource_limits_without_artifacts() {
 }
 
 #[test]
+fn nested_null_connector_field_warns_at_its_key() {
+    let sql = r#"CREATE TABLE t(x INT) WITH ('connectors' = '[{
+  "name":"c","transport":{"name":"nats_input","config":{"connection_config":{
+    "server_url": null}}}}]');"#;
+    let response = invoke("--preview", sql);
+    assert!(response.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(result["status"], "bound");
+    let messages = result["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    let message = &messages[0];
+    assert_eq!(message["warning"], true);
+    assert_eq!(message["error_type"], "Invalid configuration");
+    assert_eq!(message["message"], r#"field "server_url" cannot be null"#);
+    assert_eq!(message["start_line_number"], 3);
+    assert_eq!(message["start_column"], 5);
+}
+
+#[test]
 fn warning_promotion_preserves_validation_order() {
     fn messages(sql: &str) -> Vec<serde_json::Value> {
         let response = invoke("--preview", sql);

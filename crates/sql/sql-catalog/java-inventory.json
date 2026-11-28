@@ -464,12 +464,14 @@
         {
           "name": "region",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         },
         {
           "name": "table",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         },
         {
           "name": "threads",
@@ -978,7 +980,8 @@
         {
           "name": "topic",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         }
       ]
     },
@@ -1020,7 +1023,8 @@
         {
           "name": "stream_name",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         }
       ]
     },
@@ -1055,7 +1059,8 @@
             "max_fill_ms": 10000,
             "max_size": null,
             "memory_budget_ratio": 0.2
-          }
+          },
+          "rejects_null": true
         },
         {
           "name": "memory_backpressure",
@@ -1063,7 +1068,8 @@
           "default": {
             "activate_threshold": 0.85,
             "resume_threshold": 0.75
-          }
+          },
+          "rejects_null": true
         },
         {
           "name": "publication",
@@ -1192,12 +1198,14 @@
         {
           "name": "cdc_op_column",
           "java_type": "java.lang.String",
-          "default": "__feldera_op"
+          "default": "__feldera_op",
+          "rejects_null": true
         },
         {
           "name": "cdc_ts_column",
           "java_type": "java.lang.String",
-          "default": "__feldera_ts"
+          "default": "__feldera_ts",
+          "rejects_null": true
         },
         {
           "name": "extra_columns",
@@ -1226,7 +1234,8 @@
           "enum_values": [
             "materialized",
             "cdc"
-          ]
+          ],
+          "rejects_null": true
         },
         {
           "name": "on_conflict_do_nothing",
@@ -1403,12 +1412,14 @@
         {
           "name": "auth_token",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         },
         {
           "name": "basin",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         },
         {
           "name": "endpoint",
@@ -1423,7 +1434,8 @@
         {
           "name": "stream",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         }
       ]
     },
@@ -1435,12 +1447,14 @@
         {
           "name": "auth_token",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         },
         {
           "name": "basin",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         },
         {
           "name": "endpoint",
@@ -1450,7 +1464,8 @@
         {
           "name": "stream",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         }
       ]
     },
@@ -1472,7 +1487,8 @@
         {
           "name": "bucket_name",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         },
         {
           "name": "endpoint_url",
@@ -1507,7 +1523,8 @@
         {
           "name": "region",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         }
       ]
     },
@@ -1574,7 +1591,8 @@
         {
           "name": "server_url",
           "java_type": "java.lang.String",
-          "default": ""
+          "default": "",
+          "rejects_null": true
         }
       ]
     },

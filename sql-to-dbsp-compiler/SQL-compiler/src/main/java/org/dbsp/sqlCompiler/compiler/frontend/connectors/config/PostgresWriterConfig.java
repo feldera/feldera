@@ -4,6 +4,8 @@ import org.dbsp.sqlCompiler.compiler.frontend.connectors.ConfigReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.IValidateConfig;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -23,12 +25,15 @@ public class PostgresWriterConfig implements IValidateConfig {
     public String table = "";
 
     @JsonProperty("mode")
+    @JsonSetter(nulls = Nulls.FAIL)
     public PostgresWriteMode mode = PostgresWriteMode.Materialized;
 
     @JsonProperty("cdc_op_column")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String cdcOpColumn = DEFAULT_CDC_OP_COLUMN;
 
     @JsonProperty("cdc_ts_column")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String cdcTsColumn = DEFAULT_CDC_TS_COLUMN;
 
     // TLS fields (inlined from PostgresTlsConfig)

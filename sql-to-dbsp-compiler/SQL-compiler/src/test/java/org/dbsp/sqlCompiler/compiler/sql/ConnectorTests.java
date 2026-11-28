@@ -11,6 +11,19 @@ import java.util.stream.Collectors;
 /** Tests for validation of connector format and transport configs. */
 public class ConnectorTests extends BaseSQLTests {
     @Test
+    public void explicitNullTransportFieldsWarn() {
+        viewConnectorTest("""
+                "transport": {"name": "kafka_output", "config": {"topic": null}}""",
+                "field \"topic\" cannot be null");
+        tableConnectorTest("""
+                "transport": {"name": "nats_input", "config": {"connection_config": {"server_url": null}}}""",
+                "field \"server_url\" cannot be null");
+        tableConnectorTest("""
+                "transport": {"name": "postgres_cdc_input", "config": {"batch": null}}""",
+                "field \"batch\" cannot be null");
+    }
+
+    @Test
     public void nullPostgresRequiredFieldsWarn() {
         tableConnectorTest("\"transport\": {\"name\": \"postgres_input\", \"config\": {\"uri\": null, \"query\": \"SELECT 1\"}}",
                 "required field \"uri\" is missing or empty");

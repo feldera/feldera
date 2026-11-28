@@ -6,12 +6,10 @@ use serde_json::{Map, Value};
 
 type Fields = Map<String, Value>;
 
-// Some reference validators dereference explicit JSON nulls. A schema default
-// applies only to a missing field. Keep an unverified null out of a successful preview.
 fn string<'a>(config: &'a Fields, key: &str) -> Result<&'a str, String> {
     config[key]
         .as_str()
-        .ok_or_else(|| format!("unsupported explicit null in connector field {key:?}"))
+        .ok_or_else(|| format!("expected a string in decoded connector field {key:?}"))
 }
 
 pub(super) fn required(
@@ -260,7 +258,7 @@ pub(super) fn postgres_cdc(
         let v = &config[group][field];
         v.as_f64()
             .or_else(|| v.as_str()?.parse::<f64>().ok())
-            .ok_or_else(|| format!("unsupported explicit null in connector field {group:?}"))
+            .ok_or_else(|| format!("expected a number in decoded connector field {group}.{field}"))
     };
     let ratio = number("batch", "memory_budget_ratio")?;
     if ratio <= 0.0 || ratio > 1.0 {

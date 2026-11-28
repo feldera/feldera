@@ -4,6 +4,8 @@ import org.dbsp.sqlCompiler.compiler.frontend.connectors.ConfigReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.connectors.IValidateConfig;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 
 import javax.annotation.Nullable;
 
@@ -30,9 +32,11 @@ public class S3InputConfig implements IValidateConfig {
     public String prefix = null;
 
     @JsonProperty("region")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String region = "";
 
     @JsonProperty("bucket_name")
+    @JsonSetter(nulls = Nulls.FAIL)
     public String bucketName = "";
 
     @Nullable
