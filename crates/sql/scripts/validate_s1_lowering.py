@@ -187,9 +187,11 @@ CASES = {
 }
 
 
-def validate(output, compiler, comparator, classpath, engine="gen2"):
+def validate(output, compiler, comparator, classpath, engine="gen2", incremental=False):
     output.mkdir()
     engine_flags = ["--gen2"] if engine == "gen2" else []
+    mode_flags = ["-i"] if incremental else []
+    engine_flags.extend(mode_flags)
     circuit = "circuit.json" if engine == "gen2" else "circuit.rs"
     records = []
     for case, sql in CASES.items():
@@ -199,7 +201,7 @@ def validate(output, compiler, comparator, classpath, engine="gen2"):
         source.write_text(sql)
         bound = directory / "input.s1.json"
         with bound.open("xb") as stream:
-            subprocess.run([compiler, "--engine", engine, "--emit-s1", source], stdout=stream, check=True)
+            subprocess.run([compiler, "--engine", engine, *mode_flags, "--emit-s1", source], stdout=stream, check=True)
         revision = "detached-lowering"
         java = ["java", "-ea", "-cp", classpath]
         golden = directory / "java"
@@ -238,12 +240,12 @@ def validate(output, compiler, comparator, classpath, engine="gen2"):
             raise ValueError(f"{case}: diagnostics differ after Rust lowering")
         reference = directory / "java-compiled"
         candidate = directory / "rust-lowered"
-        direct(source, reference, classpath, engine)
-        compile_program(source, candidate, compiler, classpath, revision, rust_lowering=True, engine=engine)
+        direct(source, reference, classpath, engine, incremental)
+        compile_program(source, candidate, compiler, classpath, revision, rust_lowering=True, engine=engine, incremental=incremental)
         compare(reference, candidate, comparator, engine)
         records.append({"case": case, "source_sha256": file_digest(source), "s1_sha256": file_digest(bound),
                         "rust_s2_sha256": file_digest(actual), "java_s2_sha256": file_digest(golden / "s2.json")})
-    (output / "complete.json").write_text(json.dumps({"equal": True, "engine": engine, "cases": records}, indent=2) + "\n")
+    (output / "complete.json").write_text(json.dumps({"equal": True, "engine": engine, "incremental": incremental, "cases": records}, indent=2) + "\n")
 
 
 if __name__ == "__main__":
@@ -252,6 +254,7 @@ if __name__ == "__main__":
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--comparator", type=Path, required=True)
     parser.add_argument("--classpath", required=True)
+    parser.add_argument("-i", "--incremental", action="store_true")
     parser.add_argument("--engine", choices=("classic", "gen2"), default="gen2")
     args = parser.parse_args()
-    validate(args.output, args.compiler, args.comparator, args.classpath, args.engine)
+    validate(args.output, args.compiler, args.comparator, args.classpath, args.engine, args.incremental)

@@ -6,7 +6,7 @@ mod diagnostics;
 mod hybrid;
 mod worker;
 
-use feldera_sql_binder::Engine;
+use feldera_sql_binder::{CompilationMode, Engine};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -18,8 +18,8 @@ use std::{
 
 const USAGE: &str =
     "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --preview | --schema | --emit-plan) FILE
-       sql2dbsp [--engine classic|gen2] (--emit-s1 | --bind-submissions) FILE
-       sql2dbsp [--engine classic|gen2] --emit-s2 PRODUCER RUNTIME_ABI FILE
+       sql2dbsp [--engine classic|gen2] [-i] (--emit-s1 | --bind-submissions) FILE
+       sql2dbsp [--engine classic|gen2] [-i] --emit-s2 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
        sql2dbsp --s3-worker PRODUCER RUNTIME_ABI CHECKPOINT NEW_ATTEMPT_DIR
@@ -66,11 +66,11 @@ enum Command<'a> {
     Format,
     Preview,
     Schema,
-    Bind(Engine),
-    Submissions(Engine),
+    Bind(CompilationMode),
+    Submissions(CompilationMode),
     Plan,
     Lower {
-        source_engine: Option<Engine>,
+        source_mode: Option<CompilationMode>,
         producer: &'a str,
         runtime: &'a str,
     },
@@ -79,24 +79,39 @@ enum Command<'a> {
 
 impl<'a> Command<'a> {
     fn parse(args: &'a [OsString]) -> Option<(Self, &'a OsStr)> {
-        let (engine, args) = match args {
-            [flag, value, mode, ..] if flag == "--engine" => {
-                if !matches!(
-                    mode.to_str(),
-                    Some("--emit-s1" | "--emit-s2" | "--bind-submissions")
-                ) {
-                    return None;
+        let mut remaining = args;
+        let mut engine = None;
+        let mut incremental = false;
+        loop {
+            match remaining {
+                [flag, value, rest @ ..] if flag == "--engine" && engine.is_none() => {
+                    engine = Some(match value.to_str()? {
+                        "classic" => Engine::Classic,
+                        "gen2" => Engine::Gen2,
+                        _ => return None,
+                    });
+                    remaining = rest;
                 }
-                let engine = match value.to_str()? {
-                    "classic" => Engine::Classic,
-                    "gen2" => Engine::Gen2,
-                    _ => return None,
-                };
-                (engine, &args[2..])
+                [flag, rest @ ..] if flag == "-i" && !incremental => {
+                    incremental = true;
+                    remaining = rest;
+                }
+                _ => break,
             }
-            _ => (Engine::Gen2, args),
+        }
+        if (engine.is_some() || incremental)
+            && !matches!(
+                remaining.first()?.to_str()?,
+                "--emit-s1" | "--emit-s2" | "--bind-submissions"
+            )
+        {
+            return None;
+        }
+        let compilation = CompilationMode {
+            engine: engine.unwrap_or(Engine::Gen2),
+            incremental,
         };
-        match args {
+        match remaining {
             [mode, state, file] if mode == "--insert-limiters" => {
                 Some((Self::Limiters(state), file))
             }
@@ -119,7 +134,7 @@ impl<'a> Command<'a> {
             [mode, producer, runtime, file] if mode == "--emit-s2" || mode == "--lower-s1" => {
                 Some((
                     Self::Lower {
-                        source_engine: (mode == "--emit-s2").then_some(engine),
+                        source_mode: (mode == "--emit-s2").then_some(compilation),
                         producer: producer.to_str()?,
                         runtime: runtime.to_str()?,
                     },
@@ -142,8 +157,8 @@ impl<'a> Command<'a> {
                     "--check-syntax" => Self::Syntax,
                     "--format" => Self::Format,
                     "--schema" => Self::Schema,
-                    "--bind-submissions" => Self::Submissions(engine),
-                    "--emit-s1" => Self::Bind(engine),
+                    "--bind-submissions" => Self::Submissions(compilation),
+                    "--emit-s1" => Self::Bind(compilation),
                     "--emit-plan" => Self::Plan,
                     _ => Self::Checkpoint(checkpoint::Output::from_flag(mode)?),
                 };
@@ -286,23 +301,23 @@ impl<'a> Command<'a> {
                 let program = feldera_sql_binder::bind_sql(name(), source)?;
                 write_json(&mut output, &feldera_sql_lower::query_plan(&program)?)?;
             }
-            Self::Bind(engine) => write_json(&mut output, &engine.bind_sql(name(), source)?)?,
-            Self::Submissions(engine) => {
+            Self::Bind(mode) => write_json(&mut output, &mode.bind_sql(name(), source)?)?,
+            Self::Submissions(mode) => {
                 let request: SubmissionRequest = serde_json::from_str(source)?;
                 write_json(
                     &mut output,
-                    &engine.bind_submissions(request.id, &request.submissions)?,
+                    &mode.bind_submissions(request.id, &request.submissions)?,
                 )?;
             }
             Self::Lower {
-                source_engine,
+                source_mode,
                 producer,
                 runtime,
             } => {
                 let filename = filename.map(|f| f.to_string_lossy());
-                let (program, input) = match source_engine {
-                    Some(engine) => (
-                        engine.bind_sql(name(), source)?,
+                let (program, input) = match source_mode {
+                    Some(mode) => (
+                        mode.bind_sql(name(), source)?,
                         feldera_sql_lower::Input::Sql(filename.as_deref()),
                     ),
                     None => {

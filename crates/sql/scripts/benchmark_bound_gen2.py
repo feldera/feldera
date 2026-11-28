@@ -15,9 +15,11 @@ from compile_bound_gen2 import compile_program, optimizer_library, stages
 from run_determinism import classpath_digest, file_digest
 
 
-def direct(source, output, classpath, engine="gen2"):
+def direct(source, output, classpath, engine="gen2", incremental=False):
     output.mkdir()
     engine_flags = ["--gen2"] if engine == "gen2" else []
+    if incremental:
+        engine_flags.append("-i")
     circuit = "circuit.json" if engine == "gen2" else "circuit.rs"
     start = time.perf_counter_ns()
     subprocess.run([
@@ -81,8 +83,9 @@ def benchmark(args):
         "samples": args.samples, "warmups": args.warmups,
         "lowering": "Rust" if args.rust_lowering else "Java",
         "engine": args.engine,
+        "incremental": args.incremental,
         "tail": "sql2dbsp --s3-worker" if args.engine == "gen2" else "sql2dbsp --s3-worker and Java printer",
-        "scope": "Fresh process per stage, warmed filesystem, default nonincremental options; ends at artifact emission",
+        "scope": "Fresh process per stage, warmed filesystem, ends at artifact emission",
     }
     profile["stages"] = stages(args.rust_lowering, args.rust_optimizer_passes, args.engine)
     if args.classic_build_target:
@@ -116,11 +119,11 @@ def benchmark(args):
             for mode in order:
                 start = time.perf_counter_ns()
                 if mode == "direct_java":
-                    elapsed[mode] = direct(source, reference, args.classpath, args.engine)
+                    elapsed[mode] = direct(source, reference, args.classpath, args.engine, args.incremental)
                 else:
                     candidate_times = compile_program(
                         source, candidate, args.driver, args.classpath, args.revision,
-                        args.rust_lowering, args.rust_optimizer_passes, args.engine
+                        args.rust_lowering, args.rust_optimizer_passes, args.engine, args.incremental
                     )
                     elapsed[mode] = candidate_times["end_to_end"]
                 if args.classic_build_target:
@@ -154,6 +157,7 @@ if __name__ == "__main__":
     parser.add_argument("--comparator", required=True, type=Path)
     parser.add_argument("--classpath", required=True)
     parser.add_argument("--revision", required=True)
+    parser.add_argument("-i", "--incremental", action="store_true", help="generate an incremental circuit")
     parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
     parser.add_argument("--classic-build-target", type=Path,
                         help="include Cargo linking, using this target directory for shared dependencies")

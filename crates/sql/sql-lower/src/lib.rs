@@ -1,4 +1,4 @@
-//! Lower the catalog declarations in a bound default-profile program.
+//! Lower catalog declarations and relational expressions from a bound SQL program.
 //! The initial circuit contains only compiler-owned operators. Each user table
 //! is built from its validated S1 schema, statement and original source spans.
 
@@ -52,7 +52,7 @@ pub enum Input<'a> {
     Checkpoint,
 }
 
-/// Lower the supported default-profile table declarations and table-scan views.
+/// Lower a bound program to the circuit the optimizer consumes at S2.
 pub fn lower_program(
     program: &Program,
     input: Input<'_>,
@@ -70,6 +70,10 @@ pub fn lower_program(
     // Both engines share the initial system circuit. The selected target travels
     // with S2 so that the optimizer and printer use the corresponding conventions.
     checkpoint["options"]["ioOptions"]["gen2"] = program.context.options.io.gen2.into();
+    // S2 precedes incrementalization. The optimizer reads the requested mode
+    // from these options before it constructs the incremental circuit at S3.
+    checkpoint["options"]["languageOptions"]["incrementalize"] =
+        program.context.options.language.incrementalize.into();
     system::check_catalog(program, &checkpoint["circuit"])?;
     let options =
         serde_json::to_value(&program.context.options).map_err(|e| Error(e.to_string()))?;

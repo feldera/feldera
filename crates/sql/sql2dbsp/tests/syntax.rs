@@ -49,6 +49,33 @@ fn engine_selection_survives_detached_lowering() {
         assert_eq!(resumed, direct);
         assert_eq!(resumed["options"]["ioOptions"]["gen2"], gen2);
     }
+    let bound = run(&["-i", "--engine", "classic", "--emit-s1", "-"], sql);
+    assert_eq!(
+        bound["context"]["options"]["languageOptions"]["incrementalize"],
+        true
+    );
+    let resumed = run(&["--lower-s1", "build", "abi", "-"], &bound.to_string());
+    let direct = run(
+        &[
+            "--engine",
+            "classic",
+            "-i",
+            "--emit-s2",
+            "build",
+            "abi",
+            "-",
+        ],
+        sql,
+    );
+    assert_eq!(resumed, direct);
+    assert_eq!(direct["options"]["languageOptions"]["incrementalize"], true);
+    assert_eq!(direct["circuit"]["incremental"], false);
+    assert_eq!(
+        invoke_with_args(&["-i", "--lower-s1", "build", "abi", "-"], "")
+            .status
+            .code(),
+        Some(2)
+    );
     let invalid = invoke_with_args(
         &["--engine", "classic", "--lower-s1", "build", "abi", "-"],
         "",

@@ -76,6 +76,13 @@ pub enum Engine {
     Gen2,
 }
 
+/// SQL compilation options carried through binding and circuit generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompilationMode {
+    pub engine: Engine,
+    pub incremental: bool,
+}
+
 /// Bind with the default Gen-2 system catalog.
 pub fn bind_sql(id: String, source: &str) -> Result<Program, Failure> {
     Engine::Gen2.bind_sql(id, source)
@@ -86,6 +93,29 @@ pub fn bind_submissions(id: String, submissions: &[Submission]) -> Result<Progra
 }
 
 impl Engine {
+    /// Compile with the default, nonincremental profile for this engine.
+    pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
+        CompilationMode {
+            engine: self,
+            incremental: false,
+        }
+        .bind_sql(id, source)
+    }
+
+    pub fn bind_submissions(
+        self,
+        id: String,
+        submissions: &[Submission],
+    ) -> Result<Program, Failure> {
+        CompilationMode {
+            engine: self,
+            incremental: false,
+        }
+        .bind_submissions(id, submissions)
+    }
+}
+
+impl CompilationMode {
     /// Bind a file or the whole contents of standard input.
     pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
         let sql = source.trim_end_matches('\n');
@@ -124,7 +154,7 @@ impl Engine {
 }
 
 fn bind_statements(
-    engine: Engine,
+    mode: CompilationMode,
     id: String,
     statements: &[ParsedStatement],
     starts: &[crate::Location],
@@ -133,7 +163,8 @@ fn bind_statements(
 ) -> Result<Program, Failure> {
     let mut prelude: Program = serde_json::from_str(include_str!("system_catalog.json"))
         .map_err(|e| unsupported(format!("invalid compiler system catalog: {e}")))?;
-    prelude.context.options.io.gen2 = engine == Engine::Gen2;
+    prelude.context.options.io.gen2 = mode.engine == Engine::Gen2;
+    prelude.context.options.language.incrementalize = mode.incremental;
     match statements {
         [ParsedStatement::Upstream(statement)]
             if matches!(statement.as_ref(), Upstream::CreateView(_)) =>
