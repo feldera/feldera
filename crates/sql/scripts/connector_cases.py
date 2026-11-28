@@ -251,6 +251,14 @@ def sql_cases(records):
         "FileOutputConfig": ("transport", "file_output", False),
         "RedisOutputConfig": ("transport", "redis_output", False),
         "DeltaTableReaderConfig": ("transport", "delta_table_input", True),
+        "PostgresCdcReaderConfig": ("transport", "postgres_cdc_input", True),
+        "NatsInputConfig": ("transport", "nats_input", True),
+        "KafkaOutputConfig": ("transport", "kafka_output", False),
+        "S2InputConfig": ("transport", "s2_input", True),
+        "S2OutputConfig": ("transport", "s2_output", False),
+        "S3InputConfig": ("transport", "s3_input", True),
+        "DynamoDBWriterConfig": ("transport", "dynamodb_output", False),
+        "PostgresWriterConfig": ("transport", "postgres_output", False),
         "ClockConfig": ("transport", "clock", True),
         "UrlInputConfig": ("transport", "url_input", True),
         "PubSubInputConfig": ("transport", "pub_sub_input", True),
@@ -313,6 +321,15 @@ def extended_sql_cases(inventory):
     }
     bases["DeltaTableReaderConfig"] = {"mode": "snapshot", "uri": "file:///tmp/delta"}
     bases.update({
+        "PostgresCdcReaderConfig": {"uri": "postgres://example/db", "publication": "events", "source_table": "items"},
+        "NatsInputConfig": {"stream_name": "events", "connection_config": {"server_url": "nats://example"},
+                            "consumer_config": {"deliver_policy": "all"}},
+        "KafkaOutputConfig": {"topic": "test"},
+        "S2InputConfig": {"basin": "basin", "stream": "my-stream", "auth_token": "example"},
+        "S2OutputConfig": {"basin": "basin", "stream": "my-stream", "auth_token": "example"},
+        "S3InputConfig": {"bucket_name": "test", "region": "test"},
+        "DynamoDBWriterConfig": {"table": "changes", "region": "test"},
+        "PostgresWriterConfig": {"uri": "postgres://example/db", "table": "changes"},
         "ClockConfig": {},
         "UrlInputConfig": {"path": "https://example.com/data"},
         "PubSubInputConfig": {"subscription": "events"},
@@ -345,6 +362,48 @@ def extended_sql_cases(inventory):
                    {"log_retention_duration": interval})
     add_config(records, "PubSubInputConfig", "conflicting-start",
                {"timeout": -1, "connect_timeout": -1, "snapshot": "s", "timestamp": "t"})
+    for index, value in enumerate(["Beginning", "Tail", {"SeqNum": 0}, {"TailOffset": -1},
+                                   {"Timestamp": 2**63}, {"SeqNum": 1.0}, {"SeqNum": 1, "Timestamp": 2}]):
+        add_config(records, "S2InputConfig", f"start-position/{index}", bases["S2InputConfig"] | {"start_from": value})
+    for mode, size in itertools.product(["transactional", "batch"], [-1, 0, 1, 25, 26, 100, 101]):
+        add_config(records, "DynamoDBWriterConfig", f"batch/{mode}/{size}",
+                   bases["DynamoDBWriterConfig"] | {"write_mode": mode, "batch_size": size})
+    for mode, op, stamp in itertools.product(["cdc", "materialized"], ["", "x", "ß"], ["", "t", "🐘"]):
+        add_config(records, "PostgresWriterConfig", f"cdc/{mode}/{op}/{stamp}",
+                   {"mode": mode, "cdc_op_column": op, "cdc_ts_column": stamp, "on_conflict_do_nothing": True})
+    for name in ["PostgresWriterConfig", "DynamoDBWriterConfig"]:
+        for i, size in enumerate(["0", "0.49B", "0.5B", "1MiB", None]):
+            add_config(records, name, f"buffer/{i}", bases[name] | {"max_buffer_size": size})
+        add_config(records, name, "both-buffers", bases[name] | {"max_buffer_size": None, "max_buffer_size_bytes": 1})
+    for name, path, nested in [
+        ("PostgresCdcReaderConfig", ["batch"], "PostgresCdcBatchConfig"),
+        ("PostgresCdcReaderConfig", ["memory_backpressure"], "PostgresCdcMemoryBackpressureConfig"),
+        ("NatsInputConfig", ["connection_config"], "NatsConnectOptionsConfig"),
+        ("NatsInputConfig", ["connection_config", "auth"], "NatsAuthConfig"),
+        ("NatsInputConfig", ["connection_config", "auth", "user_and_password"], "NatsUserAndPasswordConfig"),
+        ("NatsInputConfig", ["consumer_config"], "NatsConsumerConfig"),
+    ]:
+        base = bases[name]
+        for key in path:
+            base = base.get(key, {})
+        for case in field_cases({"classes": inventory["nested_classes"]}, {nested: base}):
+            wrapped = json.loads(case["json"])[0]["transport"]["config"]
+            config = json.loads(json.dumps(bases[name]))
+            parent = config
+            for key in path[:-1]:
+                parent = parent.setdefault(key, {})
+            parent[path[-1]] = wrapped
+            add_config(records, name, case["id"], config, pretty="\n" in case["json"])
+    for i, expiry in enumerate([{}, 1, "1s", {"secs": 0}, {"nanos": 2**32 - 1},
+                                {"secs": 2**64}, {"nanos": 2**32}, {"secs": 1, "nanos": 2},
+                                {"secs": 1.0}, {"secs": 1, "extra": 0}]):
+        add_config(records, "NatsInputConfig", f"expiry/{i}", bases["NatsInputConfig"] |
+                   {"consumer_config": {"deliver_policy": "all", "max_expiry": expiry}})
+    for i, ratio in enumerate(["NaN", "-NaN", "+NaN", "nan", "Infinity", "-INF", "+INF", "1D",
+                               ".5", "1.1f", "+0x1.8p-1", "0x1p-1075", "-0", "0x1p+0F",
+                               "0x-1p3", "1e9999", "1e-999", "NaNf"]):
+        add_config(records, "PostgresCdcReaderConfig", f"ratio-spelling/{i}",
+                   bases["PostgresCdcReaderConfig"] | {"batch": {"memory_budget_ratio": ratio}})
     return sql_cases(records)
 
 

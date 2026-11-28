@@ -1533,5 +1533,214 @@
         }
       ]
     }
+  ],
+  "nested_classes": [
+    {
+      "class": "NatsConnectOptionsConfig",
+      "prototype": false,
+      "accepts_unknown": false,
+      "fields": [
+        {
+          "name": "auth",
+          "java_type": "org.dbsp.sqlCompiler.compiler.frontend.connectors.config.NatsAuthConfig",
+          "default": {
+            "credentials": null,
+            "jwt": null,
+            "nkey": null,
+            "token": null,
+            "user_and_password": null
+          }
+        },
+        {
+          "name": "connection_timeout",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "connection_timeout_secs",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "request_timeout",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "request_timeout_secs",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "server_url",
+          "java_type": "java.lang.String",
+          "default": ""
+        }
+      ]
+    },
+    {
+      "class": "NatsAuthConfig",
+      "prototype": false,
+      "accepts_unknown": false,
+      "fields": [
+        {
+          "name": "credentials",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "jwt",
+          "java_type": "java.lang.String",
+          "default": null
+        },
+        {
+          "name": "nkey",
+          "java_type": "java.lang.String",
+          "default": null
+        },
+        {
+          "name": "token",
+          "java_type": "java.lang.String",
+          "default": null
+        },
+        {
+          "name": "user_and_password",
+          "java_type": "org.dbsp.sqlCompiler.compiler.frontend.connectors.config.NatsUserAndPasswordConfig",
+          "default": null
+        }
+      ]
+    },
+    {
+      "class": "NatsConsumerConfig",
+      "prototype": false,
+      "accepts_unknown": false,
+      "fields": [
+        {
+          "name": "deliver_policy",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "description",
+          "java_type": "java.lang.String",
+          "default": null
+        },
+        {
+          "name": "filter_subjects",
+          "java_type": "java.util.List<java.lang.String>",
+          "default": []
+        },
+        {
+          "name": "max_batch",
+          "java_type": "java.lang.Long",
+          "default": null
+        },
+        {
+          "name": "max_bytes",
+          "java_type": "java.lang.Long",
+          "default": null
+        },
+        {
+          "name": "max_expires",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "max_expiry",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "max_waiting",
+          "java_type": "long",
+          "default": 0
+        },
+        {
+          "name": "metadata",
+          "java_type": "java.util.Map<java.lang.String, java.lang.String>",
+          "default": {}
+        },
+        {
+          "name": "name",
+          "java_type": "java.lang.String",
+          "default": null
+        },
+        {
+          "name": "rate_limit",
+          "java_type": "long",
+          "default": 0
+        },
+        {
+          "name": "replay_policy",
+          "java_type": "org.dbsp.sqlCompiler.compiler.frontend.connectors.config.NatsReplayPolicy",
+          "default": "Instant",
+          "enum_values": [
+            "Instant",
+            "Original"
+          ]
+        }
+      ]
+    },
+    {
+      "class": "NatsUserAndPasswordConfig",
+      "prototype": false,
+      "accepts_unknown": false,
+      "fields": [
+        {
+          "name": "password",
+          "java_type": "java.lang.String",
+          "default": ""
+        },
+        {
+          "name": "user",
+          "java_type": "java.lang.String",
+          "default": ""
+        }
+      ]
+    },
+    {
+      "class": "PostgresCdcBatchConfig",
+      "prototype": false,
+      "accepts_unknown": false,
+      "fields": [
+        {
+          "name": "max_bytes",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "max_fill_ms",
+          "java_type": "long",
+          "default": 10000
+        },
+        {
+          "name": "max_size",
+          "java_type": "com.fasterxml.jackson.databind.JsonNode",
+          "default": null
+        },
+        {
+          "name": "memory_budget_ratio",
+          "java_type": "double",
+          "default": 0.2
+        }
+      ]
+    },
+    {
+      "class": "PostgresCdcMemoryBackpressureConfig",
+      "prototype": false,
+      "accepts_unknown": false,
+      "fields": [
+        {
+          "name": "activate_threshold",
+          "java_type": "double",
+          "default": 0.85
+        },
+        {
+          "name": "resume_threshold",
+          "java_type": "double",
+          "default": 0.75
+        }
+      ]
+    }
   ]
 }

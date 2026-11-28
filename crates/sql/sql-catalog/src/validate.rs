@@ -1,6 +1,8 @@
 //! Semantic checks run only after the complete configuration decodes.
 //! Keep their order aligned with the Java validators: it is observable in C0.
 
+mod transport;
+
 use crate::{
     decode::{blank, java_whitespace},
     quantity::Quantity,
@@ -28,9 +30,14 @@ fn quantity(
     names: (&str, &str),
     kind: Quantity,
     minimum: u128,
+    required: bool,
 ) {
     let (current, legacy) = names;
-    let (field, value) = match (supplied.get(current), supplied.get(legacy)) {
+    let get = |path: &str| match path.split_once('/') {
+        Some((parent, key)) => supplied.get(parent)?.get(key),
+        None => supplied.get(path),
+    };
+    let (field, value) = match (get(current), get(legacy)) {
         (Some(_), Some(_)) => {
             warn(
                 out,
@@ -44,6 +51,13 @@ fn quantity(
         (None, None) => return,
     };
     if value.is_null() {
+        if required {
+            warn(
+                out,
+                Some(field),
+                format!("{field:?} cannot be null; remove it to use the default"),
+            );
+        }
         return;
     }
     match kind.parse(value) {
@@ -55,6 +69,7 @@ fn quantity(
                 match kind {
                     Quantity::Duration { .. } => "duration",
                     Quantity::Size => "size",
+                    Quantity::Expiry => "duration or {secs, nanos} expiry",
                 }
             ),
         ),
@@ -90,9 +105,19 @@ pub(crate) fn validate(
         _ => &[],
     };
     for &names in durations {
-        quantity(supplied, &mut out, names, seconds, 0);
+        quantity(supplied, &mut out, names, seconds, 0, false);
     }
     match name {
+        "NatsInputConfig" => transport::nats(config, supplied, &mut out)?,
+        "PostgresCdcReaderConfig" => transport::postgres_cdc(config, supplied, &mut out)?,
+        "KafkaOutputConfig" => transport::required(config, &["topic"], false, &mut out)?,
+        "S3InputConfig" => transport::required(config, &["region", "bucket_name"], true, &mut out)?,
+        "S2OutputConfig" => {
+            transport::required(config, &["basin", "stream", "auth_token"], true, &mut out)?
+        }
+        "S2InputConfig" => transport::s2_input(config, supplied, &mut out)?,
+        "DynamoDBWriterConfig" => transport::dynamodb(config, supplied, &mut out)?,
+        "PostgresWriterConfig" => transport::postgres_writer(config, supplied, &mut out)?,
         "PostgresReaderConfig" => {
             // The Java validator short-circuits after the first missing field.
             for field in ["uri", "query"] {
@@ -210,6 +235,7 @@ pub(crate) fn validate(
             ("clock_resolution", "clock_resolution_usecs"),
             Quantity::Duration { bare_nanos: 1_000 },
             1,
+            false,
         ),
         "FileInputConfig" => quantity(
             supplied,
@@ -217,6 +243,7 @@ pub(crate) fn validate(
             ("buffer_size", "buffer_size_bytes"),
             Quantity::Size,
             0,
+            false,
         ),
         "UrlInputConfig" => {}
         "DeltaTableWriterConfig" => {

@@ -1,4 +1,4 @@
-//! Java numeric spellings shared by circuit lowering and optimizer comparisons.
+//! Java numeric spellings used in compiler input and emitted artifacts.
 use std::{fmt::LowerExp, str::FromStr};
 
 /// BigDecimal.toString preserves trailing zeroes. In scientific notation it

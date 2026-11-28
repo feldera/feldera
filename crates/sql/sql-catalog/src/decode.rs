@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 #[derive(Deserialize)]
 pub(crate) struct Inventory {
     pub classes: Vec<Schema>,
+    pub nested_classes: Vec<Schema>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +71,7 @@ fn coerce(
     };
     if value.is_null() {
         return Ok(match kind {
+            "double" => Value::from(0.0),
             "boolean" => Value::Bool(false),
             "char" => Value::String("\0".into()),
             "int" | "long" => Value::from(0),
@@ -107,7 +109,18 @@ fn coerce(
         "java.lang.Object" | "com.fasterxml.jackson.databind.JsonNode" => Ok(value.clone()),
         "java.lang.String" => match value {
             Value::String(_) => Ok(value.clone()),
-            Value::Bool(_) | Value::Number(_) => Ok(Value::String(value.to_string())),
+            Value::Number(n) => {
+                let text = n.to_string();
+                let text = if text.contains(['.', 'e', 'E']) {
+                    feldera_sql_source::numeric_text::floating_text(
+                        text.parse::<f64>().map_err(|_| invalid())?,
+                    )
+                } else {
+                    text
+                };
+                Ok(Value::String(text))
+            }
+            Value::Bool(_) => Ok(Value::String(value.to_string())),
             _ => Err(invalid()),
         },
         "char" | "java.lang.Character" => {
@@ -157,6 +170,18 @@ fn coerce(
                 _ => None,
             };
             boolean.map(Value::Bool).ok_or_else(invalid)
+        }
+        "double" => {
+            let n = match value {
+                Value::Number(n) => n.to_string().parse::<f64>().ok(),
+                Value::String(s) => double(s),
+                _ => None,
+            }
+            .ok_or_else(invalid)?;
+            Ok(serde_json::Number::from_f64(n).map_or_else(
+                || Value::String(feldera_sql_source::numeric_text::floating_text(n)),
+                Value::Number,
+            ))
         }
         "int" | "long" | "java.lang.Integer" | "java.lang.Long" => {
             let small = kind == "int" || kind == "java.lang.Integer";
@@ -212,8 +237,76 @@ fn coerce(
             })
             .collect::<Result<Map<_, _>, _>>()
             .map(Value::Object),
+        _ if kind.starts_with("org.dbsp.sqlCompiler.compiler.frontend.connectors.config.") => {
+            let name = kind.rsplit('.').next().expect("qualified class name");
+            let schema = crate::INVENTORY
+                .nested_classes
+                .iter()
+                .find(|s| s.class == name)
+                .ok_or_else(invalid)?;
+            let object = value.as_object().ok_or_else(invalid)?;
+            schema
+                .decode(object)
+                .map(Value::Object)
+                .map_err(|error| DecodeError {
+                    path: format!("{path}/{}", error.path),
+                    message: error.message,
+                })
+        }
         _ => Err(invalid()),
     }
+}
+
+// Jackson accepts the Java floating-point grammar and the three INF aliases.
+fn double(text: &str) -> Option<f64> {
+    let text = text.trim_matches(|c: char| c <= ' ');
+    match text {
+        "" | "null" => return Some(0.0),
+        "NaN" | "+NaN" | "-NaN" => return Some(f64::NAN),
+        "Infinity" | "+Infinity" | "INF" | "+INF" => return Some(f64::INFINITY),
+        "-Infinity" | "-INF" => return Some(f64::NEG_INFINITY),
+        _ => {}
+    }
+    let text = text.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(text);
+    let magnitude = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if let Some(hex) = magnitude
+        .strip_prefix("0x")
+        .or_else(|| magnitude.strip_prefix("0X"))
+    {
+        let (digits, exponent) = hex.split_once(['p', 'P'])?;
+        // Use a binary mantissa: lexical's correctly rounded power-of-two path
+        // expects the mantissa and the exponent to use the same base.
+        let mut binary = String::new();
+        const BITS: [&str; 16] = [
+            "0000", "0001", "0010", "0011", "0100", "0101", "0110", "0111", "1000", "1001", "1010",
+            "1011", "1100", "1101", "1110", "1111",
+        ];
+        for ch in digits.chars() {
+            if ch == '.' {
+                binary.push('.');
+            } else {
+                binary.push_str(BITS[ch.to_digit(16)? as usize]);
+            }
+        }
+        binary.push('p');
+        binary.push_str(exponent);
+        const FORMAT: u128 = lexical_core::NumberFormatBuilder::new()
+            .mantissa_radix(2)
+            .exponent_base(std::num::NonZeroU8::new(2))
+            .exponent_radix(std::num::NonZeroU8::new(10))
+            .required_exponent_notation(true)
+            .build();
+        let n = lexical_core::parse_with_options::<f64, FORMAT>(
+            binary.as_bytes(),
+            &lexical_core::parse_float_options::HEX_FLOAT,
+        )
+        .ok()?;
+        return Some(if text.starts_with('-') { -n } else { n });
+    }
+    if !magnitude.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// Java String.isBlank uses Character.isWhitespace, which excludes nonbreaking

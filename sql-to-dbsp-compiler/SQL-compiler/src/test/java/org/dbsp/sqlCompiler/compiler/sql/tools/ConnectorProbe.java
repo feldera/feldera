@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.TreeSet;
 
 /** The production connector validator as an oracle. Internal failures are
  * recorded separately and must never become negative validation goldens. */
@@ -81,39 +82,51 @@ public final class ConnectorProbe {
         return (Class<? extends IValidateConfig>) type;
     }
 
+    private static void describe(Class<?> type, ObjectNode record, Set<Class<?>> nested) throws Exception {
+        Object instance = type.getConstructor().newInstance();
+        record.put("class", type.getSimpleName());
+        record.put("prototype", PROTOTYPE.contains(type.getSimpleName()));
+        record.put("accepts_unknown", Arrays.stream(type.getMethods())
+                .anyMatch(method -> method.isAnnotationPresent(JsonAnySetter.class)));
+        ArrayNode fields = record.putArray("fields");
+        for (var field: Arrays.stream(type.getFields()).sorted(Comparator.comparing(java.lang.reflect.Field::getName)).toList()) {
+            if (Modifier.isStatic(field.getModifiers()))
+                continue;
+            JsonProperty property = field.getAnnotation(JsonProperty.class);
+            if (property == null)
+                throw new IllegalStateException("Missing wire field name: " + field);
+            ObjectNode item = fields.addObject();
+            item.put("name", property.value());
+            item.put("java_type", field.getGenericType().getTypeName());
+            item.set("default", MAPPER.valueToTree(field.get(instance)));
+            if (field.getType().isEnum()) {
+                ArrayNode values = item.putArray("enum_values");
+                for (Object value: field.getType().getEnumConstants())
+                    values.add(MAPPER.valueToTree(value));
+            } else if (field.getType().getName().startsWith(PACKAGE)) {
+                nested.add(field.getType());
+            }
+        }
+    }
+
     private static void inventory(Path sources, Path output) throws Exception {
         ObjectNode result = MAPPER.createObjectNode();
         ArrayNode classes = result.putArray("classes");
+        var nested = new TreeSet<Class<?>>(Comparator.comparing(Class::getName));
         try (var files = Files.list(sources)) {
             for (Path source: files.filter(p -> p.toString().endsWith(".java")).sorted().toList()) {
                 String name = source.getFileName().toString().replaceFirst("\\.java$", "");
                 Class<?> type = Class.forName(PACKAGE + name);
-                if (!IValidateConfig.class.isAssignableFrom(type))
-                    continue;
-                Object instance = type.getConstructor().newInstance();
-                ObjectNode record = classes.addObject();
-                record.put("class", name);
-                record.put("prototype", PROTOTYPE.contains(name));
-                record.put("accepts_unknown", Arrays.stream(type.getMethods())
-                        .anyMatch(method -> method.isAnnotationPresent(JsonAnySetter.class)));
-                ArrayNode fields = record.putArray("fields");
-                for (var field: Arrays.stream(type.getFields()).sorted(Comparator.comparing(java.lang.reflect.Field::getName)).toList()) {
-                    if (Modifier.isStatic(field.getModifiers()))
-                        continue;
-                    JsonProperty property = field.getAnnotation(JsonProperty.class);
-                    if (property == null)
-                        throw new IllegalStateException("Missing wire field name: " + field);
-                    ObjectNode item = fields.addObject();
-                    item.put("name", property.value());
-                    item.put("java_type", field.getGenericType().getTypeName());
-                    item.set("default", MAPPER.valueToTree(field.get(instance)));
-                    if (field.getType().isEnum()) {
-                        ArrayNode values = item.putArray("enum_values");
-                        for (Object value: field.getType().getEnumConstants())
-                            values.add(MAPPER.valueToTree(value));
-                    }
-                }
+                if (IValidateConfig.class.isAssignableFrom(type))
+                    describe(type, classes.addObject(), nested);
             }
+        }
+        ArrayNode nestedClasses = result.putArray("nested_classes");
+        var seen = new HashSet<Class<?>>();
+        while (!nested.isEmpty()) {
+            Class<?> type = nested.pollFirst();
+            if (seen.add(type))
+                describe(type, nestedClasses.addObject(), nested);
         }
         Files.write(output, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsBytes(result), StandardOpenOption.CREATE_NEW);
     }

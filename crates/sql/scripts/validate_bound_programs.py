@@ -127,6 +127,30 @@ CONNECTOR_CASES = {
     "connectors_raw_input": connector_sql([{"name": "in", "format": {"name": "raw", "config": {
         "mode": "lines", "column_name": "i"}}}]),
     "connectors_unknown_format": connector_sql([{"name": "in", "format": {"name": "xml", "config": {}}}]),
+    "connectors_wrong_direction": connector_sql([{"name": "in", "transport": {
+        "name": "kafka_output", "config": {"topic": "events"}}}]),
+    "connectors_s3": connector_sql([{"name": "in", "transport": {
+        "name": "s3_input", "config": {"bucket_name": "example", "region": "west", "key": "rows"}}}]),
+    "connectors_s2_source": connector_sql([{"name": "in", "transport": {"name": "s2_input", "config": {
+        "start_from": {"TailOffset": 2}, "basin": "test", "auth_token": "example", "stream": "s"}}}]),
+    "connectors_s2_sink": connector_sql([{"name": "out", "transport": {
+        "name": "s2_output", "config": {"basin": "test", "stream": "events"}}}], output=True),
+    "connectors_kafka_sink": connector_sql([{"name": "out", "transport": {"name": "kafka_output",
+        "config": {"topic": "changes", "headers": [{"key": "k"}], "initialization_timeout": "4s"}}}], output=True),
+    "connectors_dynamodb": connector_sql([{"name": "out", "transport": {"name": "dynamodb_output",
+        "config": {"table": "changes", "region": "west", "write_mode": "transactional",
+                   "batch_size": 100, "max_buffer_size": "4MiB"}}}], output=True),
+    "connectors_postgres_sink": connector_sql([{"name": "out", "transport": {"name": "postgres_output",
+        "config": {"mode": "cdc", "cdc_ts_column": "ts", "cdc_op_column": "op",
+                   "max_buffer_size_bytes": 1024}}}], output=True),
+    "connectors_postgres_cdc": connector_sql([{"name": "in", "transport": {"name": "postgres_cdc_input",
+        "config": {"uri": "postgres://example/db", "publication": "events", "source_table": "items",
+                   "batch": {"memory_budget_ratio": 0.5, "max_size": "32Mi"},
+                   "memory_backpressure": {"resume_threshold": 0.4, "activate_threshold": 0.8}}}}]),
+    "connectors_nats": connector_sql([{"name": "in", "transport": {"name": "nats_input", "config": {
+        "stream_name": "events", "connection_config": {"server_url": "nats://example",
+        "auth": {"user_and_password": {"user": "example"}}, "request_timeout": "10s"},
+        "consumer_config": {"deliver_policy": "all", "max_expiry": {"secs": 1, "nanos": 2}}}}}]),
     "connectors_clock": connector_sql([{"transport": {"name": "clock", "config": {
         "clock_resolution": "0.5ns"}}}]),
     "connectors_url": connector_sql([{"transport": {"name": "url_input", "config": {

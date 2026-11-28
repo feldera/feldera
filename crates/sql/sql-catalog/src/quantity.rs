@@ -8,15 +8,29 @@ const MAX_NANOS: u128 = (u64::MAX as u128) * 1_000_000_000 + 999_999_999;
 pub(crate) enum Quantity {
     Duration { bare_nanos: u64 },
     Size,
+    Expiry,
 }
 
 impl Quantity {
     pub fn parse(self, value: &Value) -> Option<u128> {
         match value {
             Value::String(s) => match self {
-                Self::Duration { .. } => nanos(s),
+                Self::Duration { .. } | Self::Expiry => nanos(s),
                 Self::Size => bytes(s),
             },
+            Value::Object(parts) if matches!(self, Self::Expiry) => {
+                if parts.is_empty()
+                    || parts
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "secs" | "nanos"))
+                {
+                    return None;
+                }
+                let count = |key| parts.get(key).map_or(Some(0), Value::as_u64);
+                let seconds = count("secs")?;
+                let nanos = u32::try_from(count("nanos")?).ok()?;
+                Some(u128::from(seconds) * 1_000_000_000 + u128::from(nanos))
+            }
             Value::Number(number) => {
                 let count = number.as_u64().or_else(|| {
                     let text = number.to_string();
@@ -31,6 +45,7 @@ impl Quantity {
                         * match self {
                             Self::Duration { bare_nanos } => u128::from(bare_nanos),
                             Self::Size => 1,
+                            Self::Expiry => return None,
                         },
                 )
             }

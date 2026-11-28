@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod decimal;
+pub mod numeric_text;
 pub use decimal::ascii_decimal_characters;
 
 use serde::{Deserialize, Serialize};

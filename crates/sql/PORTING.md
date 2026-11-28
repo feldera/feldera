@@ -629,7 +629,12 @@ warning policies. These include fractional durations and byte sizes, legacy
 field aliases, and Delta Lake retention intervals. Twenty-five directed
 programs matched direct Java compilation, independent S2 lowering and Gen-2
 emission. Explicit nulls that trigger internal Java errors in other
-transport validators still need a reference decision.
+transport validators still need a reference decision. The expanded run covers
+94,600 fixtures, including nested NATS and PostgreSQL CDC settings. Rust matched
+the public diagnostic fields and end positions for all 94,528 cases where Java
+returned ordinary diagnostics. The other 72 triggered Java internal errors
+and Rust reported them as unsupported. All 34 directed connector programs
+matched direct Java compilation, independent S2 lowering and Gen-2 emission.
 
 Literal CHAR, VARCHAR, BINARY and VARBINARY casts and the STARTSWITH and
 ENDSWITH predicates brought Rust binding and lowering to 2,418 of 8,571

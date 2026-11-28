@@ -47,6 +47,20 @@ impl Validator {
         if request.id.is_empty() {
             return Err("empty probe identity".into());
         }
+        if !matches!(
+            request.config_class.as_str(),
+            "AvroEncoderConfig"
+                | "AvroParserConfig"
+                | "HttpOutputConfig"
+                | "IcebergReaderConfig"
+                | "KafkaInputConfig"
+                | "PostgresReaderConfig"
+        ) {
+            return Err(format!(
+                "unsupported P0 probe class {}",
+                request.config_class
+            ));
+        }
         if request.json.len() > 1024 * 1024 {
             return Err("configuration exceeds 1 MiB prototype limit".into());
         }

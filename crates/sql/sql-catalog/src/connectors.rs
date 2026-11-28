@@ -207,15 +207,14 @@ impl ConfigDocument {
             (true, "format", "parquet") => "ParquetParserConfig",
             (false, "format", "parquet") => "ParquetEncoderConfig",
             (true, "format", "raw") => "RawParserConfig",
-            (_, "format", _) => {
-                warn(
-                    warnings,
-                    &format!("{path}/name"),
-                    "Unknown format",
-                    format!("\"format.name\" {name:?} is not known"),
-                );
-                return Ok(());
-            }
+            (true, "transport", "s3_input") => "S3InputConfig",
+            (true, "transport", "s2_input") => "S2InputConfig",
+            (false, "transport", "s2_output") => "S2OutputConfig",
+            (false, "transport", "kafka_output") => "KafkaOutputConfig",
+            (false, "transport", "dynamodb_output") => "DynamoDBWriterConfig",
+            (false, "transport", "postgres_output") => "PostgresWriterConfig",
+            (true, "transport", "postgres_cdc_input") => "PostgresCdcReaderConfig",
+            (true, "transport", "nats_input") => "NatsInputConfig",
             (true, "transport", "delta_table_input") => "DeltaTableReaderConfig",
             (false, "transport", "file_output") => "FileOutputConfig",
             (false, "transport", "redis_output") => "RedisOutputConfig",
@@ -230,7 +229,15 @@ impl ConfigDocument {
             (false, "transport", "http_output") => "HttpOutputConfig",
             (true, "transport", "datagen" | "nexmark" | "empty" | "adhoc")
             | (false, "transport", "null") => return Ok(()),
-            _ => return Err(format!("unsupported {block} configuration for {name}")),
+            _ => {
+                warn(
+                    warnings,
+                    &format!("{path}/name"),
+                    "Unknown format",
+                    format!("\"{block}.name\" {name:?} is not known"),
+                );
+                return Ok(());
+            }
         };
         warnings.extend(self.validate_config(class, &pointer)?);
         Ok(())
