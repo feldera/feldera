@@ -685,8 +685,15 @@ brought the default Gen-2 total to 2,487 of 8,571. All 46 additional frozen
 programs matched direct Java compilation and independent S2 lowering. The
 previous 2,441 bindings stayed byte-identical. Another 32 directed inputs
 matched both comparisons, including typed NULL arrays and decimal elements
-that become equal after coercion. Array calls that require runtime evaluation
-remain outside this binder path.
+that become equal after coercion.
+
+Rust now retains unary array calls when Calcite cannot reduce the constructor.
+All 39 directed inputs match Java binding and independent S2 lowering,
+including the seven that previously required Java. A compacted array of typed
+NULLs retains a runtime call. An array of untyped NULLs produces an empty
+constructor and a located warning. Four additional programs cover mixed
+projections, time and timestamp elements, floating-point equality warnings,
+and a division by zero that prevents sibling calls from folding.
 
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed

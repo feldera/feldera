@@ -194,13 +194,7 @@ pub(super) fn warn_null_scale(
     let result = &program.table.type_table.types[expr.ty.0 as usize];
     let call = RoundingCall::resolve(program, name, arguments, result)?;
     let range = expression_range(&expr.position);
-    let start = range["start_line_number"].as_u64().unwrap_or(0);
-    let end = range["end_line_number"].as_u64().unwrap_or(0);
-    let suffix = match (start, end) {
-        (0, _) => String::new(),
-        _ if start == end => format!("#{start}"),
-        _ => format!("#{start}-{end}"),
-    };
+    let suffix = super::line_suffix(&range);
     messages.push(json!({ "type":"unnecessary function call", "message":format!("{}{suffix}: always returns NULL",call.render(true)),
         "warning":true, "continuation":false, "range":range, "context":context }));
     Ok(())

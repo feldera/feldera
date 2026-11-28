@@ -1,5 +1,6 @@
 use super::{
-    array::ArrayConstructor, computed::Computed, interval_count::cast, literal::ProjectedLiteral,
+    array::ArrayConstructor, array_transform::ArrayCall, computed::Computed, interval_count::cast,
+    literal::ProjectedLiteral,
 };
 use crate::{
     closure::RowParameter,
@@ -22,6 +23,7 @@ pub(crate) enum Field {
     Column(usize),
     Computed(Box<Computed>),
     Array(Box<ArrayConstructor>),
+    ArrayTransform(Box<ArrayCall>),
     Literal(Box<ProjectedLiteral>),
     NullableLiteral(Box<ProjectedLiteral>),
 }
@@ -58,6 +60,9 @@ impl Field {
                 .map(Box::new)
                 .map(Self::Literal),
             ObjectKind::Call { .. } if matches!(ty.kind, TypeKind::Array { .. }) => {
+                if let Some(call) = ArrayCall::resolve(program, expr)? {
+                    return Ok(Self::ArrayTransform(Box::new(call)));
+                }
                 ArrayConstructor::resolve(program, id)
                     .map(Box::new)
                     .map(Self::Array)
@@ -101,6 +106,7 @@ impl Field {
         match self {
             Self::Column(i) => format!("${i}"),
             Self::Computed(call) => call.digest(),
+            Self::ArrayTransform(call) => call.digest(),
             Self::Array(array) => array.digest.clone(),
             Self::Literal(value) => value.digest.clone(),
             Self::NullableLiteral(value) => value.cast_digest(),
@@ -111,6 +117,7 @@ impl Field {
         Ok(match self {
             Self::Column(i) => quote(column_name(schema, *i)?),
             Self::Computed(call) => call.sql(&|index, _| column_name(schema, index).map(quote))?,
+            Self::ArrayTransform(call) => call.sql(),
             Self::Array(array) => array.sql.clone(),
             Self::Literal(value) => value.sql(),
             Self::NullableLiteral(value) => value.cast_sql(),
@@ -132,6 +139,7 @@ impl Field {
     ) -> Result<Value, Error> {
         match self {
             Self::Computed(call) => call.lower(ids, parameter),
+            Self::ArrayTransform(call) => call.lower(ids),
             Self::Array(array) => array.lower(ids),
             Self::Literal(value) => value.lower(ids),
             Self::NullableLiteral(value) => {

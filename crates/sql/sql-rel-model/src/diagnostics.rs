@@ -44,6 +44,12 @@ pub struct FrontendWarning {
     pub message: String,
 }
 
+pub fn floating_equality_message(construct: &str, subject: &str) -> String {
+    format!(
+        "'{construct}' compares {subject} for equality.\nSee https://docs.feldera.com/sql/comparisons#comparing-floating-point-values"
+    )
+}
+
 impl FrontendDiagnostics {
     pub(crate) fn validate(
         &self,

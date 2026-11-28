@@ -271,6 +271,16 @@ pub enum FloatFlavor {
     Double,
 }
 
+impl FloatFlavor {
+    pub fn sql_name(self) -> &'static str {
+        match self {
+            Self::Float => "FLOAT",
+            Self::Real => "REAL",
+            Self::Double => "DOUBLE",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(
     tag = "kind",

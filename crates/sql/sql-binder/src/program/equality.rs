@@ -60,9 +60,7 @@ fn warning(
         range: source_origin(&position),
         category: "Floating point equality".into(),
         continuation: false,
-        message: format!(
-            "'{construct}' compares {subject} for equality.\nSee https://docs.feldera.com/sql/comparisons#comparing-floating-point-values"
-        ),
+        message: feldera_sql_rel_model::diagnostics::floating_equality_message(construct, subject),
     })
 }
 

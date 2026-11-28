@@ -531,8 +531,17 @@ fn constant_call(
     if matches!(name.as_str(), "ARRAY_LENGTH" | "ARRAY_SIZE" | "CARDINALITY") {
         return array::length(program, tokens, &name, &arguments, position()?, fold).map(Some);
     }
-    if let Some(operation) = array::ArrayTransform::named(&name) {
-        return operation.bind(program, aliases, &arguments, fold).map(Some);
+    if let Some(operation) = feldera_sql_rel_model::operators::ArrayTransform::named(&name) {
+        return array::transform(
+            operation,
+            program,
+            aliases,
+            &arguments,
+            tokens,
+            position()?,
+            fold,
+        )
+        .map(Some);
     }
     if name == "DATEDIFF" {
         return date_diff::bind(program, tokens, &arguments, position()?).map(Some);

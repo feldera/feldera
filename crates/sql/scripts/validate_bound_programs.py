@@ -461,6 +461,15 @@ LITERAL_ARRAY_CASES = {
                             " ARRAY_COMPACT(ARRAY[TRUE, FALSE]);",
     "array_transform_nulls": "CREATE VIEW v AS SELECT ARRAY_REVERSE(CAST(NULL AS INTEGER ARRAY)),"
                              " ARRAY_DISTINCT(NULL), ARRAY_COMPACT(CAST(NULL AS INTEGER ARRAY));",
+    "array_retained_temporal": "CREATE VIEW v AS SELECT ARRAY_REVERSE(ARRAY[TIMESTAMP '2020-01-01 00:00:00',NULL]),"
+                               " ARRAY_DISTINCT(ARRAY[TIME '12:34:56', NULL]),"
+                               " ARRAY_COMPACT(ARRAY[TIMESTAMP '2020-02-02 12:00:00']);",
+    "array_retained_nulls": "CREATE VIEW v AS SELECT ARRAY_COMPACT(ARRAY[CAST(NULL AS INTEGER), NULL]),"
+                            " ARRAY_COMPACT(\nARRAY[NULL, NULL]);",
+    "array_retained_float": "CREATE VIEW v AS SELECT ARRAY_DISTINCT(ARRAY[1e0, 2e0, 1e0]),"
+                            " ARRAY_REVERSE(ARRAY[1e0, NULL]);",
+    "array_retained_after_division": "CREATE VIEW v AS SELECT 3 / 0, ARRAY_REVERSE(ARRAY[1,2]),"
+                              " ARRAY_DISTINCT(ARRAY[2,2]), ARRAY_COMPACT(ARRAY[NULL,2]);",
     "array_numeric_coercion": "CREATE VIEW v AS SELECT ARRAY[1.25, NULL, 3000000000] AS a;",
     "array_string_widths": "CREATE VIEW v AS SELECT ARRAY['a', 'hello', NULL] AS a;",
     "array_all_null": "CREATE VIEW v AS SELECT ARRAY[NULL, NULL] AS a;",

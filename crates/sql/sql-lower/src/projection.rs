@@ -2,6 +2,7 @@
 //! parameter across field reads and retains the anonymous Calcite row types.
 
 mod array;
+mod array_transform;
 mod computed;
 mod date_diff;
 mod field;
@@ -23,6 +24,16 @@ use feldera_sql_rel_model::{
     catalog::CatalogSchema, program::Program, relation_properties::Properties,
 };
 use serde_json::{json, Value};
+
+fn line_suffix(range: &Value) -> String {
+    let start = range["start_line_number"].as_u64().unwrap_or(0);
+    let end = range["end_line_number"].as_u64().unwrap_or(0);
+    match (start, end) {
+        (0, _) => String::new(),
+        _ if start == end => format!("#{start}"),
+        _ => format!("#{start}-{end}"),
+    }
+}
 
 pub(super) fn expressions(
     program: &Program,
@@ -82,6 +93,9 @@ pub(super) fn expression_warnings(
                 }
             }
             Visit::LeaveCall => {
+                if let Some(call) = array_transform::ArrayCall::resolve(program, expr)? {
+                    call.warn(context, messages);
+                }
                 text_function::check_arguments(program, expr, context, messages);
                 rounding::warn_null_scale(program, expr, context, messages)?;
             }

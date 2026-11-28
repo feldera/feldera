@@ -83,6 +83,17 @@ impl ArrayConstructor {
         })
     }
 
+    pub(super) fn empty(&self, ids: &mut Ids) -> Value {
+        let mut array = ids.node("DBSPArrayExpression", &self.position);
+        array["type"] = self.layout.node(ids);
+        array["data"] = serde_json::json!([]);
+        array
+    }
+
+    pub(super) fn element_kind(&self) -> Option<&TypeKind> {
+        self.elements.first().map(|cell| &cell.ty.kind)
+    }
+
     pub(super) fn lower(&self, ids: &mut Ids) -> Result<Value, Error> {
         let ty = self.layout.node(ids);
         let element = reference(&ty["typeArgs"][0])?;

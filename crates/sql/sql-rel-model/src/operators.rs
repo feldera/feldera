@@ -4,10 +4,12 @@
 //! objects: their qualified names and declared types are transported explicitly.
 //! Object IDs preserve sharing without interning equal declarations by name.
 
+mod array_transform;
 mod date_diff;
 mod extract;
 mod text_function;
 mod truncation;
+pub use array_transform::ArrayTransform;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
 pub use text_function::TextFunction;

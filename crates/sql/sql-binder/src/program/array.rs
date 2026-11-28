@@ -1,7 +1,7 @@
 //! Type and render scalar literal ARRAY constructors before folding their consumers.
 
 mod transform;
-pub(super) use transform::ArrayTransform;
+pub(super) use transform::bind as transform;
 
 use super::{
     ConstantOperand, graph,
@@ -194,6 +194,7 @@ fn cast_type(kind: &TypeKind, quoted: bool) -> Result<String, Failure> {
             width,
             signed: true,
         } => width.signed_sql_name().into(),
+        TypeKind::Float { flavor } => flavor.sql_name().into(),
         TypeKind::Boolean {} => "BOOLEAN".into(),
         TypeKind::Date {} => "DATE".into(),
         TypeKind::Uuid {} => "UUID".into(),
