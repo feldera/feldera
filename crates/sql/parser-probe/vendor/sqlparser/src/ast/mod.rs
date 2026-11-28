@@ -1298,6 +1298,15 @@ pub enum Expr {
         /// The CEIL/FLOOR kind (datetime field or scale).
         field: CeilFloorKind,
     },
+    /// A built-in expression with an OVER clause, such as FLOOR(x TO DAY) OVER w.
+    Windowed {
+        /// Expression before OVER.
+        function: Box<Expr>,
+        /// Named window or inline specification.
+        window: Box<WindowType>,
+        /// Source range of the full call including its window.
+        span: Span,
+    },
     /// ```sql
     /// POSITION(<expr> in <expr>)
     /// ```
@@ -2302,6 +2311,7 @@ impl fmt::Display for Expr {
                 CeilFloorKind::DateTimeField(dt_field) => write!(f, "FLOOR({expr} TO {dt_field})"),
                 CeilFloorKind::Scale(s) => write!(f, "FLOOR({expr}, {s})"),
             },
+            Expr::Windowed { function, window, .. } => write!(f, "{function} OVER {window}"),
             Expr::Position { expr, r#in } => write!(f, "POSITION({expr} IN {in})"),
             Expr::Collate { expr, collation } => write!(f, "{expr} COLLATE {collation}"),
             Expr::Nested(ast) => write!(f, "({ast})"),
@@ -8444,6 +8454,19 @@ impl fmt::Display for AssignmentTarget {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 /// Expression forms allowed as a function argument.
 pub enum FunctionArgExpr {
+    /// Query directly inside a function argument list without its own parentheses.
+    Query(Box<Query>),
+    /// A single relational operand with partition keys or a per-partition ordering.
+    SetSemantics {
+        /// The expression or table being partitioned.
+        input: Box<FunctionArgExpr>,
+        /// Simple column names in declaration order.
+        partition_by: Vec<Ident>,
+        /// Ordering applied to this operand.
+        order_by: Vec<OrderByExpr>,
+        /// Source extent including the final key.
+        span: Span,
+    },
     /// A relational argument introduced by TABLE; not a scalar subquery.
     Table {
         /// Qualified relation name, including identifier source locations.
@@ -8477,6 +8500,17 @@ impl From<Expr> for FunctionArgExpr {
 impl fmt::Display for FunctionArgExpr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            FunctionArgExpr::Query(query) => write!(f, "{query}"),
+            FunctionArgExpr::SetSemantics { input, partition_by, order_by, .. } => {
+                write!(f, "{input}")?;
+                if !partition_by.is_empty() {
+                    write!(f, " PARTITION BY ({})", display_comma_separated(partition_by))?;
+                }
+                if !order_by.is_empty() {
+                    write!(f, " ORDER BY ({})", display_comma_separated(order_by))?;
+                }
+                Ok(())
+            }
             FunctionArgExpr::Table { name, .. } => write!(f, "TABLE {name}"),
             FunctionArgExpr::Expr(expr) => write!(f, "{expr}"),
             FunctionArgExpr::QualifiedWildcard(prefix) => write!(f, "{prefix}.*"),

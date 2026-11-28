@@ -335,3 +335,86 @@ fn values_defaults_and_named_fields_are_contextual() {
         assert!(crate::parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn set_semantics_apply_to_the_individual_function_operand() {
+    use sqlparser_064::ast::{FunctionArg, FunctionArgExpr};
+    let sql = "SELECT s.q.array_agg(p => SELECT x FROM t PARTITION BY (x, y) ORDER BY (z DESC, x), TABLE u ORDER BY z, 1) FROM src";
+    let query = select(sql);
+    let SelectItem::UnnamedExpr(Expr::Function(f)) = &query.projection[0] else {
+        panic!("expected a call")
+    };
+    let FunctionArguments::List(list) = &f.args else {
+        panic!("expected an argument list")
+    };
+    assert!(list.clauses.is_empty());
+    assert!(matches!(&list.args[..], [
+        FunctionArg::Named { name, arg: FunctionArgExpr::SetSemantics { input, partition_by, order_by, .. }, .. },
+        FunctionArg::Unnamed(FunctionArgExpr::SetSemantics { input: table, .. }),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(_)))
+    ] if name.value == "p" && matches!(**input, FunctionArgExpr::Query(_))
+       && matches!(**table, FunctionArgExpr::Table { .. })
+       && partition_by.len() == 2 && order_by.len() == 2));
+    let emitted = crate::emit_statements(&crate::parse(sql).unwrap()).unwrap();
+    assert_eq!(
+        crate::emit_statements(&crate::parse(&emitted[0]).unwrap()).unwrap(),
+        emitted
+    );
+}
+
+#[test]
+fn dedicated_call_failures_point_to_the_token_that_breaks_the_production() {
+    for (expr, token) in [
+        ("array_agg()", ")"),
+        ("f(DISTINCT *)", "*"),
+        ("schema.ARRAY_AGG(x IGNORE NULLS)", "IGNORE"),
+        ("group_concat(x SEPARATOR y)", "SEPARATOR"),
+        ("percentile_disc(x ORDER BY y)", "ORDER"),
+        ("percentile_disc(x, 1 + 1)", "+"),
+        ("f(x, SELECT y FROM t)", ","),
+        ("f(x, y ORDER BY z)", "ORDER"),
+        ("f(x WHERE y)", "WHERE"),
+        ("f(x[1:2])", ":"),
+        ("f(x[])", "["),
+        ("floor(x TO)", "TO"),
+        ("CAST(1 AS INTERVAL wrong)", "INTERVAL"),
+    ] {
+        let sql = format!("SELECT\n  {expr} FROM t");
+        let span = crate::syntax_diagnostic(&sql)
+            .unwrap()
+            .unwrap()
+            .span
+            .unwrap();
+        assert_eq!(
+            (span.start.line, span.start.column),
+            (2, expr.find(token).unwrap() as u64 + 3),
+            "{sql}"
+        );
+        assert_eq!(
+            span.end.column - span.start.column,
+            token.len() as u64,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn windowed_rounding_preserves_the_time_frame_and_window() {
+    use sqlparser_064::ast::{CeilFloorKind, DateTimeField, WindowType};
+    let sql = "SELECT FLOOR(ts TO WEEK(MONDAY)) OVER (PARTITION BY k), CEIL(ts TO \"Retail Week\") OVER w FROM t";
+    let query = select(sql);
+    assert!(
+        matches!(&query.projection[0], SelectItem::UnnamedExpr(Expr::Windowed { function, window, .. })
+        if matches!(function.as_ref(), Expr::Floor { field: CeilFloorKind::DateTimeField(DateTimeField::Week(Some(day))), .. } if day.value == "MONDAY")
+        && matches!(window.as_ref(), WindowType::WindowSpec(spec) if spec.partition_by.len() == 1))
+    );
+    assert!(
+        matches!(&query.projection[1], SelectItem::UnnamedExpr(Expr::Windowed { function, window, .. })
+        if matches!(function.as_ref(), Expr::Ceil { field: CeilFloorKind::DateTimeField(DateTimeField::Custom(unit)), .. } if unit.value == "Retail Week")
+        && matches!(window.as_ref(), WindowType::NamedWindow(name) if name.value == "w"))
+    );
+    assert_eq!(
+        crate::emit_statements(&crate::parse(sql).unwrap()).unwrap(),
+        [sql]
+    );
+}

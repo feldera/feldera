@@ -122,6 +122,14 @@ pub(super) fn cte_cycle(parser: &mut Parser) -> Result<Option<Box<CycleClause>>,
 }
 
 pub(super) fn function_argument(parser: &mut Parser) -> Option<Result<FunctionArg, ParserError>> {
+    if parser.get_current_token().token == Token::Comma
+        && matches!(parser.peek_token_ref().token, Token::RParen | Token::EOF)
+    {
+        return Some(Err(super::diagnostic::located(
+            "expected a function argument after comma",
+            parser.get_current_token().span,
+        )));
+    }
     let named = matches!(parser.peek_token().token, Token::Word(_))
         && parser.peek_nth_token(1).token == Token::RArrow;
     let offset = if named { 2 } else { 0 };
@@ -160,6 +168,12 @@ fn table_or_default_argument(parser: &mut Parser, named: bool) -> Result<Functio
     let arg = if matches!(token.token, Token::Word(w) if w.keyword == Keyword::DEFAULT) {
         FunctionArgExpr::Expr(sqlparser_064::ast::Expr::DefaultValue(token.span))
     } else {
+        if !crate::reserved::starts_identifier(&parser.peek_token_ref().token) {
+            return Err(super::diagnostic::located(
+                "expected a relation name after TABLE",
+                token.span,
+            ));
+        }
         let name = super::statements::compound_name(parser)?;
         let span = Span::new(
             token.span.start,

@@ -639,6 +639,11 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Override a subscript after its opening bracket, including the closing bracket.
+    fn parse_subscript(&self, _parser: &mut Parser) -> Option<Result<crate::ast::Subscript, ParserError>> {
+        None
+    }
+
     /// Whether this named function accepts IGNORE or RESPECT NULLS inside its argument list.
     fn supports_inline_null_treatment_for(&self, _name: &[ObjectNamePart]) -> bool {
         self.supports_window_function_null_treatment_arg()
@@ -1009,6 +1014,15 @@ pub trait Dialect: Debug + Any {
         &self,
         _parser: &mut Parser,
     ) -> Option<Result<crate::ast::ObjectName, ParserError>> {
+        None
+    }
+
+    /// Parse a dialect-specific function argument list after its opening parenthesis.
+    fn parse_function_argument_list(
+        &self,
+        _parser: &mut Parser,
+        _name: &[ObjectNamePart],
+    ) -> Option<Result<crate::ast::FunctionArgumentList, ParserError>> {
         None
     }
 

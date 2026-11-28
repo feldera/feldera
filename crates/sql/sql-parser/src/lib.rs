@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod aggregate_tests;
+mod aggregates;
 mod ast_fields;
 mod attributes;
 mod collections;
@@ -43,7 +44,9 @@ mod type_policy;
 mod unicode;
 mod values;
 
-pub use statements::{ExplainDepth, ExplainDetail, ExplainFormat, ExplainPlan, Statement, ViewColumn};
+pub use statements::{
+    ExplainDepth, ExplainDetail, ExplainFormat, ExplainPlan, Statement, ViewColumn,
+};
 
 #[derive(Debug)]
 pub struct FelderaDialect;
@@ -136,6 +139,18 @@ impl Dialect for FelderaDialect {
         _expr: &Expr,
         _precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
+        if matches!(
+            parser.peek_token_ref().token,
+            Token::Mul | Token::Plus | Token::Minus | Token::Div
+        ) && matches!(
+            parser.peek_nth_token_ref(1).token,
+            Token::RParen | Token::Comma
+        ) {
+            return Some(Err(diagnostic::located(
+                "expected a right operand",
+                parser.peek_token_ref().span,
+            )));
+        }
         if parser.peek_keyword(Keyword::NOT)
             && matches!(&parser.peek_nth_token_ref(1).token, Token::Word(w)
                 if matches!(w.keyword, Keyword::LIKE | Keyword::ILIKE | Keyword::RLIKE))
@@ -196,12 +211,19 @@ impl Dialect for FelderaDialect {
     }
 
     fn is_select_item_alias(&self, explicit: bool, keyword: &Keyword, parser: &mut Parser) -> bool {
+        // PARTITION starts a table argument clause, including after a bare SELECT.
+        if *keyword == Keyword::PARTITION {
+            return false;
+        }
         explicit || *keyword == Keyword::END || self.is_column_alias(keyword, parser)
     }
 
     fn is_table_alias(&self, keyword: &Keyword, _parser: &mut Parser) -> bool {
         // These introduce clauses in other dialects. Calcite accepts them
         // as aliases after the optional system-time snapshot has been parsed.
+        if *keyword == Keyword::PARTITION {
+            return false;
+        }
         matches!(
             keyword,
             Keyword::FOR
@@ -418,20 +440,23 @@ impl Dialect for FelderaDialect {
         true
     }
 
-    fn supports_inline_null_treatment_for(
+    fn parse_function_argument_list(
         &self,
+        parser: &mut Parser,
         name: &[sqlparser_064::ast::ObjectNamePart],
-    ) -> bool {
-        self.supports_function_separator(name) || grammar::is_percentile(name)
+    ) -> Option<Result<sqlparser_064::ast::FunctionArgumentList, ParserError>> {
+        Some(aggregates::arguments(parser, name))
+    }
+
+    fn parse_subscript(
+        &self,
+        parser: &mut Parser,
+    ) -> Option<Result<sqlparser_064::ast::Subscript, ParserError>> {
+        Some(collections::subscript(parser))
     }
 
     fn supports_generic_json_clauses(&self) -> bool {
         false
-    }
-
-    fn supports_function_separator(&self, name: &[sqlparser_064::ast::ObjectNamePart]) -> bool {
-        matches!(name, [sqlparser_064::ast::ObjectNamePart::Identifier(ident)] if ident.quote_style.is_none()
-            && matches!(ident.value.to_ascii_uppercase().as_str(), "ARRAY_AGG" | "ARRAY_CONCAT_AGG" | "STRING_AGG" | "GROUP_CONCAT"))
     }
 
     fn supports_string_literal_table_alias(&self, _explicit: bool) -> bool {
@@ -439,11 +464,55 @@ impl Dialect for FelderaDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if parser.get_current_token().token == Token::Comma
+            && parser.peek_token_ref().token == Token::RParen
+        {
+            return Some(Err(diagnostic::located(
+                "expected an expression after comma",
+                parser.get_current_token().span,
+            )));
+        }
         if let Some(error) = diagnostic::invalid_operator(parser, true) {
             return Some(Err(error));
         }
+        if reserved::starts_identifier(&parser.peek_token_ref().token)
+            && parser.peek_nth_token_ref(1).token == Token::Period
+        {
+            // Resolve the entire routine name before selecting its argument grammar.
+            // A qualified ARRAY_AGG, for example, is an ordinary named routine.
+            match parser.maybe_parse(|p| {
+                let name = statements::compound_name(p)?;
+                if p.peek_token_ref().token == Token::LParen
+                    && name.0.last().is_some_and(|part| {
+                        part.as_ident()
+                            .is_some_and(|id| id.value != "*" || id.quote_style.is_some())
+                    })
+                {
+                    Ok(name)
+                } else {
+                    p.expected_ref("a qualified function call", p.peek_token_ref())
+                }
+            }) {
+                Ok(Some(name)) => return Some(parser.parse_function(name)),
+                Err(error) => return Some(Err(error)),
+                Ok(None) => (),
+            }
+        }
         if parser.parse_keyword(Keyword::CASE) {
             return Some(parser.parse_case_expr());
+        }
+        if parser.peek_token_ref().token == Token::LBracket {
+            return Some(Err(diagnostic::located(
+                "expected ARRAY before [",
+                parser.peek_token_ref().span,
+            )));
+        }
+        if parser
+            .peek_one_of_keywords(&[Keyword::CEIL, Keyword::CEILING, Keyword::FLOOR])
+            .is_some()
+            && parser.peek_nth_token_ref(1).token == Token::LParen
+        {
+            return Some(temporal_types::parse_floor_ceil(parser));
         }
         if parser.peek_keyword(Keyword::SUBSTR) || parser.peek_keyword(Keyword::SUBSTRING) {
             return Some(substring::parse(parser));
@@ -490,7 +559,10 @@ impl Dialect for FelderaDialect {
             return Some(collections::parse_row(parser));
         }
         if parser.peek_keyword(Keyword::MULTISET)
-            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen | Token::LBracket)
+            && matches!(
+                parser.peek_nth_token_ref(1).token,
+                Token::LParen | Token::LBracket
+            )
         {
             return Some(collections::parse_multiset(parser));
         }

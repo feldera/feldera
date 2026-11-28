@@ -8,6 +8,7 @@ use sqlparser_064::{
 };
 
 fn unit(parser: &mut Parser) -> Result<IntervalFields, ParserError> {
+    let introducer = parser.get_current_token().span;
     let token = parser.next_token();
     if let Token::Word(word) = &token.token {
         if word.quote_style.is_none() {
@@ -25,9 +26,9 @@ fn unit(parser: &mut Parser) -> Result<IntervalFields, ParserError> {
             }
         }
     }
-    Err(super::diagnostic::at(
+    Err(super::diagnostic::located(
         "expected an interval unit",
-        token.span.start,
+        introducer,
     ))
 }
 
@@ -106,18 +107,112 @@ fn parse_interval(parser: &mut Parser) -> Result<DataType, ParserError> {
     })
 }
 
-/// Calcite accepts a named time frame as well as a built-in extraction unit.
+/// A time frame is either one of Calcite's units or a simple identifier
+/// resolved during validation. WEEK can also name its starting weekday.
+fn time_frame(parser: &mut Parser) -> Result<sqlparser_064::ast::DateTimeField, ParserError> {
+    use sqlparser_064::ast::DateTimeField;
+    let builtin = parser.peek_one_of_keywords(&[
+        Keyword::NANOSECOND,
+        Keyword::MICROSECOND,
+        Keyword::MILLISECOND,
+        Keyword::SECOND,
+        Keyword::MINUTE,
+        Keyword::HOUR,
+        Keyword::DAY,
+        Keyword::DAYOFWEEK,
+        Keyword::DAYOFYEAR,
+        Keyword::DOW,
+        Keyword::DOY,
+        Keyword::ISODOW,
+        Keyword::ISOYEAR,
+        Keyword::WEEK,
+        Keyword::MONTH,
+        Keyword::QUARTER,
+        Keyword::YEAR,
+        Keyword::EPOCH,
+        Keyword::DECADE,
+        Keyword::CENTURY,
+        Keyword::MILLENNIUM,
+    ]);
+    if builtin.is_none() {
+        return super::statements::identifier(parser).map(DateTimeField::Custom);
+    }
+    let field = parser.parse_date_time_field()?;
+    if matches!(field, DateTimeField::Week(None)) && parser.peek_token_ref().token == Token::LParen
+    {
+        let open = parser.next_token();
+        let Token::Word(day) = &parser.peek_token_ref().token else {
+            return Err(super::diagnostic::located(
+                "expected a weekday after WEEK",
+                open.span,
+            ));
+        };
+        if day.quote_style.is_some()
+            || !matches!(
+                day.value.to_ascii_uppercase().as_str(),
+                "SUNDAY" | "MONDAY" | "TUESDAY" | "WEDNESDAY" | "THURSDAY" | "FRIDAY" | "SATURDAY"
+            )
+        {
+            return Err(super::diagnostic::located(
+                "expected a weekday after WEEK",
+                open.span,
+            ));
+        }
+        let day = parser.parse_identifier()?;
+        parser.expect_token(&Token::RParen)?;
+        return Ok(DateTimeField::Week(Some(day)));
+    }
+    Ok(field)
+}
+
+pub(super) fn parse_floor_ceil(parser: &mut Parser) -> Result<Expr, ParserError> {
+    use sqlparser_064::ast::{CeilFloorKind, DateTimeField, WindowType};
+    let floor = parser.peek_keyword(Keyword::FLOOR);
+    let start = parser.next_token().span;
+    parser.expect_token(&Token::LParen)?;
+    let expr = Box::new(parser.parse_expr()?);
+    let field = if parser.parse_keyword(Keyword::TO) {
+        let to = parser.get_current_token().span;
+        let first = parser.peek_token_ref().span.start;
+        match time_frame(parser) {
+            Err(ParserError::ParserError(_)) if parser.get_current_token().span.start <= first => {
+                return Err(super::diagnostic::located(
+                    "expected a time frame after TO",
+                    to,
+                ))
+            }
+            result => result?,
+        }
+    } else {
+        DateTimeField::NoDateTime
+    };
+    parser.expect_token(&Token::RParen)?;
+    let field = CeilFloorKind::DateTimeField(field);
+    let function = if floor {
+        Expr::Floor { expr, field }
+    } else {
+        Expr::Ceil { expr, field }
+    };
+    if !parser.parse_keyword(Keyword::OVER) {
+        return Ok(function);
+    }
+    let window = if parser.consume_token(&Token::LParen) {
+        WindowType::WindowSpec(parser.parse_window_spec()?)
+    } else {
+        WindowType::NamedWindow(super::statements::identifier(parser)?)
+    };
+    Ok(Expr::Windowed {
+        function: Box::new(function),
+        window: Box::new(window),
+        span: start.union(&parser.get_current_token().span),
+    })
+}
+
 pub(super) fn parse_extract(parser: &mut Parser) -> Result<Expr, ParserError> {
-    use sqlparser_064::ast::{DateTimeField, ExtractSyntax};
+    use sqlparser_064::ast::ExtractSyntax;
     parser.expect_keyword_is(Keyword::EXTRACT)?;
     parser.expect_token(&Token::LParen)?;
-    let field = match parser.maybe_parse(|p| p.parse_date_time_field())? {
-        Some(field) => field,
-        None if matches!(parser.peek_token_ref().token, Token::Word(_)) => {
-            DateTimeField::Custom(super::statements::identifier(parser)?)
-        }
-        None => return parser.expected("time unit or identifier", parser.peek_token()),
-    };
+    let field = time_frame(parser)?;
     parser.expect_keyword_is(Keyword::FROM)?;
     let expr = Box::new(parser.parse_expr()?);
     parser.expect_token(&Token::RParen)?;

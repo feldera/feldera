@@ -2758,7 +2758,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Optionally parses a null treatment clause.
-    fn parse_null_treatment(&mut self) -> Result<Option<NullTreatment>, ParserError> {
+    pub fn parse_null_treatment(&mut self) -> Result<Option<NullTreatment>, ParserError> {
         match self.parse_one_of_keywords(&[Keyword::RESPECT, Keyword::IGNORE]) {
             Some(keyword) => {
                 self.expect_keyword_is(Keyword::NULLS)?;
@@ -4503,7 +4503,10 @@ impl<'a> Parser<'a> {
     ///
     /// Parser is right after `[`
     fn parse_subscript(&mut self, chain: &mut Vec<AccessExpr>) -> Result<(), ParserError> {
-        let subscript = self.parse_subscript_inner()?;
+        let subscript = match self.dialect.parse_subscript(self) {
+            Some(result) => result?,
+            None => self.parse_subscript_inner()?,
+        };
         chain.push(AccessExpr::Subscript(subscript));
         Ok(())
     }
@@ -15633,8 +15636,17 @@ impl<'a> Parser<'a> {
     /// preceded with some `WITH` CTE declarations and optionally followed
     /// by `ORDER BY`. Unlike some other parse_... methods, this one doesn't
     /// expect the initial keyword to be already consumed
-    #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
     pub fn parse_query(&mut self) -> Result<Box<Query>, ParserError> {
+        self.parse_query_with_suffix(true)
+    }
+
+    /// Parse a query whose enclosing production owns ORDER BY and pagination.
+    pub fn parse_unordered_query(&mut self) -> Result<Box<Query>, ParserError> {
+        self.parse_query_with_suffix(false)
+    }
+
+    #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
+    fn parse_query_with_suffix(&mut self, include_suffix: bool) -> Result<Box<Query>, ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
         let with = if self.parse_keyword(Keyword::WITH) {
             let with_token = self.get_current_token();
@@ -15705,12 +15717,10 @@ impl<'a> Parser<'a> {
         } else {
             let body = self.parse_query_body(self.dialect.prec_unknown())?;
 
-            let order_by = self.parse_optional_order_by()?;
-
             let mut query = Query {
                 with,
                 body,
-                order_by,
+                order_by: None,
                 limit_clause: None,
                 fetch: None,
                 locks: vec![],
@@ -15719,6 +15729,10 @@ impl<'a> Parser<'a> {
                 format_clause: None,
                 pipe_operators: vec![],
             };
+            if !include_suffix {
+                return Ok(Box::new(query));
+            }
+            query.order_by = self.parse_optional_order_by()?;
             if let Some(suffix) = self.dialect.parse_query_suffix(self, &mut query) {
                 suffix?;
                 return Ok(Box::new(query));
@@ -20503,6 +20517,9 @@ impl<'a> Parser<'a> {
         &mut self,
         name: &ObjectName,
     ) -> Result<FunctionArgumentList, ParserError> {
+        if let Some(arguments) = self.dialect.parse_function_argument_list(self, &name.0) {
+            return arguments;
+        }
         let mut clauses = vec![];
 
         // Handle clauses that may exist with an empty argument list
@@ -20630,7 +20647,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_duplicate_treatment(&mut self) -> Result<Option<DuplicateTreatment>, ParserError> {
+    /// Parse an optional ALL or DISTINCT argument qualifier.
+    pub fn parse_duplicate_treatment(&mut self) -> Result<Option<DuplicateTreatment>, ParserError> {
         let loc = self.peek_token_ref().span.start;
         match (
             self.parse_keyword(Keyword::ALL),

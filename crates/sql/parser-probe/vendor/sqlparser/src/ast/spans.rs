@@ -1863,6 +1863,7 @@ impl Spanned for Expr {
             | Expr::TranslateUsing { span, .. }
             | Expr::JsonObject { span, .. }
             | Expr::JsonObjectAgg { span, .. }
+            | Expr::Windowed { span, .. }
             | Expr::FormatJson { span, .. }
             | Expr::WildcardExclusion { span, .. }
             | Expr::MultisetQuery { span, .. }
@@ -2431,7 +2432,8 @@ impl Spanned for FunctionArg {
 impl Spanned for FunctionArgExpr {
     fn span(&self) -> Span {
         match self {
-            FunctionArgExpr::Table { span, .. } => *span,
+            FunctionArgExpr::Query(query) => query.span(),
+            FunctionArgExpr::SetSemantics { span, .. } | FunctionArgExpr::Table { span, .. } => *span,
             FunctionArgExpr::Expr(expr) => expr.span(),
             FunctionArgExpr::QualifiedWildcard(object_name) => {
                 union_spans(object_name.0.iter().map(|i| i.span()))

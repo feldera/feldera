@@ -1,6 +1,5 @@
 //! Scoped checks for syntax the upstream AST accepts beyond Feldera's grammar.
 
-use sqlparser_064::dialect::Dialect;
 use sqlparser_064::{
     ast::{
         DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart,
@@ -298,20 +297,6 @@ impl Visitor for ScopedChecks {
                     literal.value.span.start,
                 ));
             }
-        }
-        let Expr::Function(function) = expression else {
-            return ControlFlow::Continue(());
-        };
-        // The upstream expression parser can add a schema prefix after parsing
-        // the call. Check the fully qualified name once it is available.
-        if !super::FelderaDialect.supports_inline_null_treatment_for(&function.name.0)
-            && matches!(&function.args, FunctionArguments::List(list) if list.clauses.iter().any(|clause|
-                matches!(clause, sqlparser_064::ast::FunctionArgumentClause::IgnoreOrRespectNulls(_))))
-        {
-            return ControlFlow::Break(super::diagnostic::at(
-                "qualified functions do not accept inline null treatment",
-                expression.span().start,
-            ));
         }
         ControlFlow::Continue(())
     }

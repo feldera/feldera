@@ -57,25 +57,25 @@
     "src/keywords.rs": "296aef023dddc832a9550125191823fa9e4e42e75d74427c47089037faa3ca16",
     "src/test_utils.rs": "52ca1b75c49c4335836be305643a516f8de6a002847888778a896edef571ae9b",
     "src/tokenizer.rs": "edc26441aca297eeb6e6814d8d451f5aaa136f2f3bff05945228efc28803845e",
-    "src/parser/mod.rs": "18a0d02f980df7ecc1a92ed3ca0fa4788b864e6ef161ff5fc77c69bbbf46d642",
-    "src/ast/spans.rs": "4178b0503c097d43571d9a946edf081f1e23e4d15328d54458961ae48d3ccb86",
+    "src/parser/mod.rs": "7d067495a127b0d9ba16e3580a6220fc559a036c12fd0c82ca4e1d5953a55ea1",
+    "src/ast/spans.rs": "382f819edce935264ba2ffe76f36580da05f41a0a300518efcad865bff69da75",
     "src/ast/operator.rs": "8693738c03dba9751f72d866122752ac5775fa7bed8674d221f8e98cef85f683",
     "src/ast/data_type.rs": "39be85454159372b3ae3b8133d48f735719df4a567c246fab99b1a1a10379597",
     "src/ast/query.rs": "3a18829a1d000c6f611d6d964e9ca7d6af617177abb1f376b0df654f30e4c180",
     "src/ast/ddl.rs": "1b478027bc173d85c1cf7a8660974a6b4eb28aa3e7627acf65a809c1a424fae7",
-    "src/ast/mod.rs": "248444ff916d1d48ad81d29671ab56d50f9ab91c37c78c6febb4033693c42809",
+    "src/ast/mod.rs": "5dffbecfe1ebcd7cbd69fab1e273f2e77b24fc5c105e50fa0c778e38d8bb1cd0",
     "src/ast/value.rs": "4427e3668ed1cc3032431bcf6fd2df4d4b01b7bc3aac555a42741ba41f3bcdb9",
     "src/ast/visitor.rs": "9a715ab0f3d74ff389db51a80abb4d1199bf7973a2435787b93c3ca30332b729",
-    "src/dialect/mod.rs": "3755fa9fa76bce678ad99f32930208798f6701038b5e265235c89dcd0c639765",
+    "src/dialect/mod.rs": "54af74730428281383a9fb1bdb26103bb87f5757c370084cde0c70651aa74477",
     "src/tokenizer/calcite_escape.rs": "ed1d08f9206a1c42f20fa6fab404b0b2e6d88c7145c1994a10265dab0b7bada5"
   },
   "before_documentation_edits": {
     "README.md": "3f22fcd32dbf34ba4be110fe741d0c41a1b815939eb6ba99f1d8c15091a65f6f",
-    "src/parser/mod.rs": "77fa71de0d4c572a61f46c8f59752ce389d806ddfbf4330237fb5311b0182121",
+    "src/parser/mod.rs": "5ecf8c16b1ba58e257e60cc07b99adbd7a3ac11e2e2fc63ba17cb3ea05e0e7c2",
     "src/ast/operator.rs": "b1afaef6a237d29e93139fd714aba90df436cb7af0f1d497d44df1641dda8eb7",
     "src/ast/data_type.rs": "d825820903d10ab8991ac26ec8aceaa709bef81899cf2cce1bb37fce9e17e0b5",
     "src/ast/query.rs": "301d716329e0c872eea78f43ff6fd20cb3718d35feda664b2b8d9827ae0a527f",
-    "src/ast/mod.rs": "1baefe93adbed58bed6db27c8de93d28a9517e7903c82870bfba44f6826f11ec",
-    "src/dialect/mod.rs": "122a2a1b162f928ff4cb9f2287af1be54a6990ff415748cea8521f421f9fa276"
+    "src/ast/mod.rs": "8098bd8c1f70eed7bb23d768855a573b9782d0aa9d5471dc66eab23faa87f32a",
+    "src/dialect/mod.rs": "bef21cb436bf0aca4c06be2489a24d1456c0ac62c38e1b521c44698be5f51483"
   }
 }

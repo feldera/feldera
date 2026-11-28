@@ -120,6 +120,11 @@ pub(super) fn allows(expression: &Expr) -> bool {
             null_clause: _,
             span: _,
         }
+        | Windowed {
+            function: _,
+            window: _,
+            span: _,
+        }
         | FormatJson {
             expr: _,
             encoding: _,
@@ -132,7 +137,10 @@ pub(super) fn allows(expression: &Expr) -> bool {
             span: _,
         }
         | MultisetQuery { query: _, span: _ }
-        | MultisetValue { elements: _, span: _ }
+        | MultisetValue {
+            elements: _,
+            span: _,
+        }
         | MapQuery { query: _, span: _ }
         | Subquery(_)
         | GroupingSets(_)

@@ -217,6 +217,15 @@ also passed all 8,571 programs. Structured diagnostics matched 970 of 1,061
 shared rejections, with all 943 previous matches retained.
 [DML regressions](sql-parser/tests/dml.rs)
 
+The function argument parser distinguishes an ordinary routine's first operand
+from subsequent operands and from the dedicated percentile and string aggregate
+grammars. Partition and sort keys belong to their individual table operands.
+Across four directed suites, all 1,191 verdicts and rejection ranges matched Java,
+and all 487 formatted acceptances preserved the Java AST. The frozen AST check
+passed all 8,571 programs. Structured diagnostics now match on 998 of 1,061
+shared rejections in the adversarial grammar suite.
+[Function argument regressions](sql-parser/src/aggregate_tests.rs)
+
 In a 360-case comparison of index declarations, drops, LIMIT, OFFSET and FETCH,
 all verdicts matched Java. Java recovered the same AST from formatted SQL in
 all 95 accepted cases. All 265 rejections matched the product's structured

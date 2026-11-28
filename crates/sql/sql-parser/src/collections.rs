@@ -7,6 +7,30 @@ use sqlparser_064::{
     tokenizer::Token,
 };
 
+pub(super) fn subscript(parser: &mut Parser) -> Result<sqlparser_064::ast::Subscript, ParserError> {
+    let start = parser.get_current_token().span;
+    if matches!(
+        parser.peek_token_ref().token,
+        Token::EOF | Token::Colon | Token::DoubleColon | Token::RBracket
+    ) || parser
+        .peek_one_of_keywords(&[
+            Keyword::SELECT,
+            Keyword::WITH,
+            Keyword::TABLE,
+            Keyword::VALUES,
+        ])
+        .is_some()
+    {
+        return Err(crate::diagnostic::located(
+            "expected an index after [",
+            start,
+        ));
+    }
+    let index = parser.parse_expr()?;
+    parser.expect_token(&Token::RBracket)?;
+    Ok(sqlparser_064::ast::Subscript::Index { index })
+}
+
 pub(super) fn parse_multiset(parser: &mut Parser) -> Result<Expr, ParserError> {
     let start = parser.next_token().span;
     if parser.consume_token(&Token::LParen) {
