@@ -10,6 +10,17 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): a `LATENESS` expression that evaluates to `NULL`,
+  for example `LATENESS CAST(NULL AS INTERVAL SECOND)`, is now a compilation
+  error.  Before, the compiler accepted it.  Remove the annotation or give it a
+  non-null constant.
+- Avro format: the compiler now rejects `"registry_urls": null`.  Before, the
+  pipeline failed when it started.  Remove the property to use the default, an
+  empty list.
+- `feldera-fxp` crate: the `rand` implementations are now behind the default
+  feature `random`.  A dependency with `default-features = false` that uses
+  `UniformDecimal` must enable `random`.
+
 - Enterprise (multihost): the Kafka output connector supports
   `distributed: true` when it has an `index` and no `postprocessor`.  Each
   host writes the part of the output on its own workers, divided by the index
