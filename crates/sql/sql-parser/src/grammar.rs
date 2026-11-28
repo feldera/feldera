@@ -226,7 +226,7 @@ pub(super) fn expression(expression: &Expr) -> ControlFlow<ParserError> {
         Expr::Function(function)
             if matches!(function.name.0.as_slice(),
             [ObjectNamePart::Identifier(name)]
-                if name.quote_style.is_none() && matches!(name.value.to_ascii_uppercase().as_str(), "IN" | "FROM" | "ROLLUP" | "EXTRACT" | "CONVERT")) =>
+                if name.quote_style.is_none() && matches!(name.value.to_ascii_uppercase().as_str(), "IN" | "FROM" | "ROLLUP" | "EXTRACT")) =>
         {
             "reserved keyword is not a function name"
         }

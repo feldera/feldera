@@ -81,6 +81,10 @@ pub(crate) fn identifier(parser: &mut Parser) -> Result<Ident, ParserError> {
 }
 
 pub(crate) fn compound_name(parser: &mut Parser) -> Result<ObjectName, ParserError> {
+    compound_identifiers(parser).map(ObjectName::from)
+}
+
+pub(super) fn compound_identifiers(parser: &mut Parser) -> Result<Vec<Ident>, ParserError> {
     let mut parts = vec![identifier(parser)?];
     while parser.consume_token(&Token::Period) {
         if parser.peek_token_ref().token == Token::Mul {
@@ -96,7 +100,7 @@ pub(crate) fn compound_name(parser: &mut Parser) -> Result<ObjectName, ParserErr
         }
         parts.push(identifier(parser)?);
     }
-    Ok(ObjectName::from(parts))
+    Ok(parts)
 }
 
 fn view_column(parser: &mut Parser) -> Result<ViewColumn, ParserError> {

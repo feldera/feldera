@@ -21,6 +21,7 @@ mod diagnostic;
 mod dml;
 pub use diagnostic::{SyntaxDiagnostic, syntax_diagnostic};
 mod expression_policy;
+mod interval;
 mod functions;
 mod grammar;
 mod hints;
@@ -168,10 +169,10 @@ impl Dialect for FelderaDialect {
         if matches!(
             parser.peek_token_ref().token,
             Token::Eq | Token::Neq | Token::Gt | Token::GtEq | Token::Lt | Token::LtEq
-        ) && matches!(
-            next,
-            Token::RParen | Token::Comma | Token::SemiColon | Token::EOF
-        ) {
+        ) && !grammar::starts_operand(parser, 1)
+            && !(matches!(next, Token::Word(w) if w.keyword == Keyword::ANY)
+                && parser.peek_nth_token_ref(2).token == Token::LParen)
+        {
             return Some(Err(diagnostic::located(
                 "expected a right operand",
                 parser.peek_token_ref().span,
@@ -528,7 +529,14 @@ impl Dialect for FelderaDialect {
             return Some(predicates::prefix_not(parser));
         }
         if parser.peek_keyword(Keyword::INTERVAL) {
-            return Some(temporal_types::interval_expression(parser));
+            return Some(interval::parse(parser));
+        }
+        if parser
+            .peek_one_of_keywords(&[Keyword::TIME, Keyword::TIMESTAMP])
+            .is_some()
+            && matches!(&parser.peek_nth_token_ref(1).token, Token::Word(w) if w.keyword == Keyword::WITH)
+        {
+            return Some(temporal_types::zoned_literal(parser));
         }
         if parser.peek_keyword(Keyword::UUID)
             && !matches!(
@@ -616,6 +624,11 @@ impl Dialect for FelderaDialect {
                 expr: Box::new(expr),
                 span: start.union(&parser.get_current_token().span),
             }));
+        }
+        if parser.peek_keyword(Keyword::CONVERT)
+            && parser.peek_nth_token_ref(1).token == Token::LParen
+        {
+            return Some(translate::convert(parser));
         }
         if parser.peek_keyword(Keyword::TRANSLATE)
             && parser.peek_nth_token(1).token == Token::LParen

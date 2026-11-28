@@ -139,6 +139,7 @@ public final class ParserProbe {
                     || RESOURCE.illegalQueryExpression().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.illegalNonQueryExpression().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.expectedQueryOrJoinExpression().ex().getMessage().equals(cause.getMessage())
+                    || RESOURCE.fromQueryInSetOpNotAllowed().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.pipeClauseNotAllowed("WHERE", "|> WHERE").ex().getMessage()
                         .equals(cause.getMessage())
                     || emptyIntervalLiteral(error)
@@ -184,18 +185,17 @@ public final class ParserProbe {
     }
 
     private static boolean emptyIntervalLiteral(SqlParseException error) {
-        // SqlParserUtil.parseIntervalLiteral rejects the empty string before
-        // validation. Match the resource's complete message, including location;
-        // unrelated CalciteExceptions still abort the experiment.
-        for (String qualifier: List.of("YEAR", "YEAR TO MONTH", "MONTH", "DAY",
-                "DAY TO HOUR", "DAY TO MINUTE", "DAY TO SECOND", "HOUR",
-                "HOUR TO MINUTE", "HOUR TO SECOND", "MINUTE", "MINUTE TO SECOND", "SECOND")) {
-            String expected = RESOURCE.illegalIntervalLiteral(" " + qualifier,
-                    error.getPos().toString()).ex().getMessage();
-            if (expected.equals(java.util.Objects.requireNonNull(error.getCause()).getMessage()))
-                return true;
-        }
-        return false;
+        // parseIntervalLiteral raises this resource error for an empty string.
+        // The qualifier may include leading and fractional precision.
+        Throwable cause = java.util.Objects.requireNonNull(error.getCause());
+        var matcher = java.util.regex.Pattern.compile("Illegal INTERVAL literal ( [^;]+); .*")
+                .matcher(cause.getMessage());
+        return matcher.matches()
+                && RESOURCE.illegalIntervalLiteral(matcher.group(1), error.getPos().toString())
+                    .ex().getMessage().equals(cause.getMessage())
+                && java.util.Arrays.stream(cause.getStackTrace()).anyMatch(frame ->
+                    frame.getClassName().equals("org.apache.calcite.sql.parser.SqlParserUtil")
+                        && frame.getMethodName().equals("parseIntervalLiteral"));
     }
 
     private static String digest(Path input) throws IOException {

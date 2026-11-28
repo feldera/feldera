@@ -7,7 +7,7 @@ use sqlparser_064::{
     tokenizer::{Span, Token},
 };
 
-fn unit(token: &Token) -> Option<DateTimeField> {
+pub(super) fn unit(token: &Token) -> Option<DateTimeField> {
     let Token::Word(word) = token else {
         return None;
     };
@@ -40,6 +40,19 @@ pub(super) fn precision(parser: &mut Parser) -> Result<u64, ParserError> {
     }
 }
 
+pub(super) fn trailing_unit(leading: &DateTimeField, token: &Token) -> Option<DateTimeField> {
+    use DateTimeField::{Day, Hour, Minute, Month, Second, Year};
+    unit(token).filter(|last| {
+        matches!(
+            (leading, last),
+            (Year, Month)
+                | (Day, Hour | Minute | Second)
+                | (Hour, Minute | Second)
+                | (Minute, Second)
+        )
+    })
+}
+
 pub(super) fn parse(
     parser: &mut Parser,
     expr: Expr,
@@ -70,25 +83,17 @@ pub(super) fn parse(
     let mut last_field = None;
     if parser.parse_keyword(Keyword::TO) {
         let token = parser.next_token();
-        let last = unit(&token.token);
-        use DateTimeField::{Day, Hour, Minute, Month, Second, Year};
-        if !matches!(
-            (&leading, &last),
-            (Year, Some(Month))
-                | (Day, Some(Hour | Minute | Second))
-                | (Hour, Some(Minute | Second))
-                | (Minute, Some(Second))
-        ) {
+        let Some(last) = trailing_unit(&leading, &token.token) else {
             return Err(super::diagnostic::at(
                 "invalid interval qualifier range",
                 token.span.start,
             ));
-        }
-        if last == Some(Second) && parser.consume_token(&Token::LParen) {
+        };
+        if last == DateTimeField::Second && parser.consume_token(&Token::LParen) {
             fractional_seconds_precision = Some(precision(parser)?);
             parser.expect_token(&Token::RParen)?;
         }
-        last_field = last;
+        last_field = Some(last);
     }
     let span = Span::new(start, parser.token_at(parser.index() - 1).span.end);
     let mut value = &expr;

@@ -291,6 +291,14 @@ as a window name and COLLATE and OPERATOR as projection aliases. The shared
 rejection suite reached 1,047 of 1,061 matching diagnostics, and all 8,571
 frozen programs retained their Java AST after formatting.
 
+CONVERT distinguishes character-set arguments from a type followed by an
+expression and optional numeric style. INTERVAL preserves qualified column
+operands and accepts a trailing unit range on string literals. Across four
+directed suites, all 1,454 verdicts and rejection starts matched Java, and
+all 407 accepted inputs retained their Java AST after formatting. All 8,571
+frozen programs retained their Java AST. The shared syntax diagnostic
+suite reached 1,049 of 1,061 matches.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

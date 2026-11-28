@@ -44,9 +44,9 @@ pub(super) fn allows(expression: &Expr) -> bool {
             expr: _,
             data_type: _,
             charset: _,
-            target_before_value: _,
+            target_before_value,
             styles,
-        } => styles.is_empty(),
+        } => styles.is_empty() || (*target_before_value && styles.len() == 1),
         AtTimeZone {
             timestamp: _,
             time_zone: _,

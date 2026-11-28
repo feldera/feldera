@@ -1,7 +1,7 @@
 //! CAST interval targets, including leading and fractional-second precision.
 
 use sqlparser_064::{
-    ast::{CastKind, DataType, Expr, IntervalFields},
+    ast::{CastKind, DataType, Expr, IntervalFields, TypedString},
     keywords::Keyword,
     parser::{Parser, ParserError},
     tokenizer::Token,
@@ -32,33 +32,16 @@ fn unit(parser: &mut Parser) -> Result<IntervalFields, ParserError> {
     ))
 }
 
-pub(super) fn interval_expression(parser: &mut Parser) -> Result<Expr, ParserError> {
-    let keyword = parser.next_token().span;
-    let sign = usize::from(matches!(
-        parser.peek_token_ref().token,
-        Token::Plus | Token::Minus
-    ));
-    let value = &parser.peek_nth_token_ref(sign).token;
-    if !super::reserved::starts_identifier(value)
-        && !matches!(
-            value,
-            Token::Number(..) | Token::SingleQuotedString(_) | Token::LParen
-        )
-    {
-        return Err(super::diagnostic::located(
-            "expected an interval value",
-            keyword,
-        ));
+pub(super) fn zoned_literal(parser: &mut Parser) -> Result<Expr, ParserError> {
+    let data_type = parser.parse_data_type()?;
+    if !matches!(parser.peek_token_ref().token, Token::SingleQuotedString(_)) {
+        return parser.expected("a quoted time or timestamp literal", parser.peek_token());
     }
-    let empty = matches!(value, Token::SingleQuotedString(text) if text.is_empty());
-    let expr = parser.parse_interval()?;
-    if empty && matches!(&expr, Expr::Interval(interval) if interval.leading_field.is_some()) {
-        return Err(super::diagnostic::located(
-            "INTERVAL requires a nonempty literal",
-            keyword.union(&parser.get_current_token().span),
-        ));
-    }
-    Ok(expr)
+    Ok(Expr::TypedString(TypedString {
+        data_type,
+        value: parser.parse_value()?,
+        uses_odbc_syntax: false,
+    }))
 }
 
 pub(super) fn parse_cast(parser: &mut Parser) -> Result<Expr, ParserError> {

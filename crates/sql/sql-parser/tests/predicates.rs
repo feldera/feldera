@@ -69,6 +69,50 @@ fn translate_distinguishes_positional_arguments_from_a_character_set() {
 }
 
 #[test]
+fn convert_distinguishes_type_first_and_character_set_calls() {
+    for sql in [
+        "SELECT CONVERT(x, src, dst)",
+        "SELECT CONVERT(x + 1 USING \"utf8\")",
+        "SELECT CONVERT(DECIMAL(4,2), x, NULL)",
+        "SELECT CONVERT(TIMESTAMP, (SELECT y FROM t), 1.2)",
+        "SELECT CONVERT(TIME WITH TIME ZONE '12:34:56' USING y)",
+    ] {
+        let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(emit_statements(&parse(&formatted[0]).unwrap()).unwrap(), formatted);
+    }
+    for (sql, column) in [
+        ("SELECT CONVERT(INT, x, 1)", 22),
+        ("SELECT CONVERT(x, y.z)", 20),
+        ("SELECT CONVERT(f(x), y)", 16),
+        ("SELECT CONVERT(DECIMAL(4,2), x, y)", 31),
+    ] {
+        let error = feldera_sql_parser::syntax_diagnostic(sql).unwrap().unwrap();
+        assert_eq!(error.span.unwrap().start.column, column, "{sql}");
+    }
+}
+
+#[test]
+fn interval_constructors_retain_compound_operands_and_validate_precision() {
+    for sql in [
+        "SELECT INTERVAL t.x DAY FROM t",
+        "SELECT INTERVAL t.* DAY FROM t",
+        "SELECT INTERVAL -(a + b) HOUR FROM t",
+        "SELECT INTERVAL '23' DAY TO SECOND(2)",
+    ] {
+        let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(emit_statements(&parse(&formatted[0]).unwrap()).unwrap(), formatted);
+    }
+    for sql in [
+        "SELECT INTERVAL a DAY TO HOUR FROM t",
+        "SELECT INTERVAL (SELECT x FROM t) DAY",
+        "SELECT INTERVAL 1 DAY(2147483648)",
+        "SELECT INTERVAL '' SECOND(2, 1)",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn json_object_preserves_name_value_pairs_and_the_null_policy() {
     let sql = "SELECT JSON_OBJECT('k':x, y, z FORMAT JSON ENCODING UTF16, KEY f(a) VALUE (v + 1) ABSENT ON NULL)";
     let emitted = emit_statements(&parse(sql).unwrap()).unwrap();
