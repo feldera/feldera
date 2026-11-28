@@ -519,6 +519,12 @@ binding, independent S2 lowering and emission. They cover explicit view
 columns, nullable rows, UUIDs, integer and binary widening, and TIME precision
 warnings. Rust also reproduced Java S2 on 22 detached multirow fixtures.
 
+For SELECT over a literal VALUES table, the binder expands wildcards, resolves
+table and column aliases and folds direct column projections into the constant
+rows. It retains the source column type of a projected NULL and shares repeated
+reads within a row. Six directed cases matched the Java schema, diagnostics,
+query plan, circuit and emitted artifacts through binding and replay.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

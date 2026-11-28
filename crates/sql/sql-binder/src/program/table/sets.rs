@@ -29,7 +29,7 @@ impl SetOperation {
     }
 }
 
-pub(super) fn bind(
+pub(in crate::program) fn bind(
     program: &mut Program,
     body: &SetExpr,
     tokens: &DeclarationTokens<'_>,

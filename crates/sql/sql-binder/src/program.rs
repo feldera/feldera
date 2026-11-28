@@ -25,7 +25,7 @@ pub use table::bind_table_program;
 
 use super::{
     Failure, SelectItem, Statement as ParsedStatement, Submission, Upstream, parse_failure,
-    select_without_modifiers, unsupported,
+    unsupported,
 };
 use feldera_sql_rel_model::{
     TypeId,
@@ -139,22 +139,22 @@ fn bind_parsed_constant(
     let lines: Vec<_> = sql.split('\n').collect();
     let tokens = DeclarationTokens::single(sql, &lines)?;
     set_source(&mut program, id, sql, many);
-    append_constant_view(&mut program, parsed, &tokens, &table::Aliases::new())?;
-    finish(program)
-}
-
-fn append_constant_view(
-    program: &mut Program,
-    parsed: &[ParsedStatement],
-    tokens: &DeclarationTokens<'_>,
-    aliases: &table::Aliases,
-) -> Result<(), Failure> {
     let [ParsedStatement::Upstream(statement)] = parsed else {
         return Err(unsupported("expected one constant view"));
     };
     let Upstream::CreateView(view) = statement.as_ref() else {
         return Err(unsupported("expected one constant view"));
     };
+    bind_view(&mut program, view, &tokens, &table::Aliases::new())?;
+    finish(program)
+}
+
+fn bind_view(
+    program: &mut Program,
+    view: &sqlparser_064::ast::CreateView,
+    tokens: &DeclarationTokens<'_>,
+    aliases: &table::Aliases,
+) -> Result<(), Failure> {
     super::validate_plain_view(view)?;
     let declaration = ViewDeclaration::new(view)?;
     if super::system_relation(&declaration.name.name)
@@ -166,15 +166,27 @@ fn append_constant_view(
     {
         return Err(unsupported("view name already exists"));
     }
-    if let crate::SetExpr::Values(rows) = crate::query_body(&view.query)? {
-        let query = values::query(program, rows)?;
-        return append_view(program, tokens.range()?, declaration, query);
-    }
-    let select = select_without_modifiers(&view.query, false)?;
-    if !select.from.is_empty() {
-        return Err(unsupported("expected a view over one constant row"));
-    }
+    let body = crate::query_body(&view.query)?;
+    let query = match body {
+        crate::SetExpr::Values(rows) => values::query(program, rows)?,
+        crate::SetExpr::Select(select) if select.from.is_empty() => {
+            constant_select(program, select, tokens, aliases)?
+        }
+        crate::SetExpr::Select(select) if table::derived::has_derived_input(select) => {
+            table::derived::bind(program, select, tokens)?
+        }
+        _ => table::sets::bind(program, body, tokens, 0)?,
+    };
+    append_view(program, tokens.range()?, declaration, query)
+}
 
+fn constant_select(
+    program: &mut Program,
+    select: &crate::Select,
+    tokens: &DeclarationTokens<'_>,
+    aliases: &table::Aliases,
+) -> Result<BoundQuery, Failure> {
+    crate::check_select_clauses(select, false)?;
     let mut fields = Vec::new();
     let mut roots = Vec::new();
     let mut pretty = Vec::new();
@@ -246,18 +258,13 @@ fn append_constant_view(
     } else {
         append_project(program, row, roots)?;
     }
-    append_view(
-        program,
-        tokens.range()?,
-        declaration,
-        BoundQuery {
-            warnings,
-            kind: "SELECT",
-            fields,
-            relation,
-            text,
-        },
-    )
+    Ok(BoundQuery {
+        warnings,
+        kind: "SELECT",
+        fields,
+        relation,
+        text,
+    })
 }
 
 struct ConstantOperand {

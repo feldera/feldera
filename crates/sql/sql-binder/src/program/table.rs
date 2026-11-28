@@ -5,11 +5,12 @@ mod attributes;
 mod compute;
 mod constants;
 mod declarations;
+pub(super) mod derived;
 mod filter;
 mod grouping;
 mod properties;
 use constants::apply_filtered_projection;
-mod sets;
+pub(super) mod sets;
 mod types;
 
 pub(super) use declarations::{Aliases, identifier};
@@ -17,8 +18,8 @@ use types::declare_type;
 pub(super) use types::{TypeSpelling, bind_null_cast, null_cast_type};
 
 use super::{
-    BoundQuery, QueryText, StatementText, ViewDeclaration, append_boundary, append_schema,
-    append_view, check_prelude, column, diagnostic_source, finish,
+    BoundQuery, QueryText, StatementText, append_boundary, append_schema, check_prelude, column,
+    diagnostic_source, finish,
     graph::{
         ProjectInput, ProjectValue, TableOperand, append_table_filter, append_table_project,
         append_table_scan, append_values, insert_row_fields,
@@ -29,7 +30,7 @@ use super::{
 use crate::{
     Expr, Failure, SelectItem, Spanned, Statement as ParsedStatement, Submission, Upstream,
     local_name, map_table_columns, parse_submissions, projection_input, system_relation,
-    unsupported, unsupported_niladic, validate_plain_view,
+    unsupported, unsupported_niladic,
 };
 use feldera_sql_rel_model::{
     TypeId, ValidationLimits,
@@ -122,22 +123,7 @@ pub(super) fn bind_parsed_table(
             Upstream::CreateTable(table) => {
                 declare_table(&mut program, table, tokens, &aliases, &mut defaults)?;
             }
-            Upstream::CreateView(view)
-                if matches!(view.query.body.as_ref(), crate::SetExpr::Values(_))
-                    || view
-                        .query
-                        .body
-                        .as_select()
-                        .is_some_and(|select| select.from.is_empty()) =>
-            {
-                super::append_constant_view(
-                    &mut program,
-                    std::slice::from_ref(parsed_statement),
-                    tokens,
-                    &aliases,
-                )?;
-            }
-            Upstream::CreateView(view) => bind_view(&mut program, view, tokens)?,
+            Upstream::CreateView(view) => super::bind_view(&mut program, view, tokens, &aliases)?,
             Upstream::Insert(insert) => super::insert::bind(&mut program, insert, tokens)?,
             _ => {
                 return Err(unsupported(
@@ -337,26 +323,6 @@ fn table_key(table: &sqlparser_064::ast::CreateTable) -> Result<Vec<String>, Fai
             _ => Err(unsupported("expected an unquoted primary key column")),
         })
         .collect()
-}
-
-fn bind_view(
-    program: &mut Program,
-    view: &sqlparser_064::ast::CreateView,
-    tokens: &DeclarationTokens<'_>,
-) -> Result<(), Failure> {
-    validate_plain_view(view)?;
-    let declaration = ViewDeclaration::new(view)?;
-    if program
-        .catalog
-        .schemas
-        .iter()
-        .any(|schema| schema.name == declaration.name)
-        || system_relation(&declaration.name.name)
-    {
-        return Err(unsupported("view name already exists"));
-    }
-    let query = sets::bind(program, crate::query_body(&view.query)?, tokens, 0)?;
-    append_view(program, tokens.range()?, declaration, query)
 }
 
 fn bind_select(
@@ -733,31 +699,32 @@ fn render_select(
     table_alias: &str,
     projection: &[Projection],
 ) -> QueryText {
-    let list = |quoted| {
-        projection
-            .iter()
-            .map(|field| {
-                let expression = if quoted {
-                    &field.pretty
-                } else {
-                    &field.diagnostic
-                };
-                match &field.alias {
-                    Some(alias) => format!("{expression} AS {}", alias.spelling(quoted)),
-                    None => expression.clone(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     QueryText {
         pretty: format!(
             "{keyword} {}\nFROM `schema`.`{table}` AS `{table_alias}`",
-            list(true)
+            render_projection(projection, true)
         ),
         diagnostic: format!(
             "{keyword} {}\nFROM schema.{table} AS {table_alias}",
-            list(false)
+            render_projection(projection, false)
         ),
     }
+}
+
+fn render_projection(projection: &[Projection], quoted: bool) -> String {
+    projection
+        .iter()
+        .map(|field| {
+            let expression = if quoted {
+                &field.pretty
+            } else {
+                &field.diagnostic
+            };
+            match &field.alias {
+                Some(alias) => format!("{expression} AS {}", alias.spelling(quoted)),
+                None => expression.clone(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }

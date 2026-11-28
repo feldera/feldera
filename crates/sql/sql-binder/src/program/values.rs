@@ -1,7 +1,7 @@
 //! Type literal VALUES rows and bind standalone VALUES queries.
 use super::{
     BoundQuery, QueryText,
-    graph::{append_literal, append_values, insert_row_fields, insert_type},
+    graph::{append_literal, append_values, insert_type},
     literal::{Cell, CellText},
     literal_type::widen,
 };
@@ -39,16 +39,7 @@ pub(super) struct BoundValues {
 }
 
 pub(super) fn query(program: &mut Program, values: &Values) -> Result<BoundQuery, Failure> {
-    let rows = values
-        .rows
-        .iter()
-        .map(|row| row.iter().map(Cell::parse).collect::<Result<Vec<_>, _>>())
-        .collect::<Result<Vec<_>, _>>()?;
-    if rows.iter().flatten().any(Cell::needs_non_bmp_wrapper) {
-        return Err(unsupported(
-            "VALUES contains a literal that requires a runtime constructor",
-        ));
-    }
+    let rows = parse_rows(values)?;
     let cells = rows
         .iter()
         .map(|row| row.iter().collect())
@@ -67,10 +58,32 @@ pub(super) fn query(program: &mut Program, values: &Values) -> Result<BoundQuery
     })
 }
 
+pub(super) fn parse_rows(values: &Values) -> Result<Vec<Vec<Cell>>, Failure> {
+    let rows = values
+        .rows
+        .iter()
+        .map(|row| row.iter().map(Cell::parse).collect::<Result<Vec<_>, _>>())
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.iter().flatten().any(Cell::needs_non_bmp_wrapper) {
+        return Err(unsupported(
+            "VALUES contains a literal that requires a runtime constructor",
+        ));
+    }
+    Ok(rows)
+}
+
 pub(super) fn bind_literals(
     program: &mut Program,
     rows: &[Vec<&Cell>],
 ) -> Result<BoundValues, Failure> {
+    let fields = column_types(program, rows)?;
+    bind_rows(program, rows, fields, None)
+}
+
+pub(super) fn column_types(
+    program: &mut Program,
+    rows: &[Vec<&Cell>],
+) -> Result<Vec<(Name, TypeId)>, Failure> {
     let width = rows.first().map_or(0, Vec::len);
     if width == 0 || rows.iter().any(|row| row.len() != width) {
         return Err(unsupported("VALUES rows must have the same positive width"));
@@ -100,10 +113,26 @@ pub(super) fn bind_literals(
             ty,
         ));
     }
-    let row = insert_row_fields(
-        program,
-        columns.iter().map(|(name, ty)| (name.name.as_str(), *ty)),
-    );
+    Ok(columns)
+}
+
+/// Reduce a projection over literal rows after inferring all input columns.
+/// An unselected CAST can affect coercion of the selected literals.
+pub(super) fn bind_rows(
+    program: &mut Program,
+    rows: &[Vec<&Cell>],
+    input: Vec<(Name, TypeId)>,
+    projection: Option<&[(usize, Name)]>,
+) -> Result<BoundValues, Failure> {
+    let projected = projection.is_some();
+    let (ordinals, fields): (Vec<_>, Vec<_>) = match projection {
+        Some(columns) => columns
+            .iter()
+            .map(|(i, name)| (*i, (name.clone(), input[*i].1)))
+            .unzip(),
+        None => ((0..input.len()).collect(), input.clone()),
+    };
+    let row = super::projected_row(program, &fields);
     // A CAST makes Calcite convert VALUES rows to projections before
     // reducing them back to literals. All cells inherit their column's
     // common type, including bare NULL and fields in other columns.
@@ -111,56 +140,73 @@ pub(super) fn bind_literals(
         .iter()
         .flatten()
         .any(|cell| matches!(cell.text, CellText::CastNull(_)));
+    let mut selected = vec![false; input.len()];
+    for &index in &ordinals {
+        selected[index] = true;
+    }
     let mut roots = Vec::new();
     for cells in rows {
-        for (cell, (_, column_type)) in cells.iter().zip(&columns) {
-            let kind = if has_cast
-                || matches!(
-                    cell.kind,
-                    TypeKind::Integer { .. } | TypeKind::Decimal { .. }
-                ) {
-                &program.table.type_table.types[column_type.0 as usize].kind
-            } else {
-                &cell.kind
-            };
-            let is_null = matches!(cell.value, LiteralValue::Null {});
-            if !is_null
-                && matches!(kind, TypeKind::Integer { signed: false, .. })
-                && matches!(cell.kind, TypeKind::Integer { signed: true, .. })
-            {
-                return Err(unsupported(
-                    "signed VALUES literal requires a projected unsigned cast",
-                ));
-            }
-            let value = if let TypeKind::Decimal { scale, .. } = kind
-                && !is_null
-            {
-                let decimal = cell
-                    .value
-                    .as_exact_decimal()
-                    .ok_or_else(|| unsupported("non-numeric decimal VALUES element"))?;
-                LiteralValue::Decimal {
-                    value: decimal
-                        .at_sql_scale(*scale, DecimalRounding::HalfUp)
-                        .ok_or_else(|| {
-                            unsupported("decimal VALUES element exceeds its common type")
-                        })?,
-                }
-            } else {
-                cell.value.clone()
-            };
-            let ty = SqlType {
-                kind: kind.clone(),
-                nullable: is_null,
-                origin: Origin::Absent {},
-            };
-            let ty = insert_type(&mut program.table.type_table, ty);
-            roots.push(append_literal(program, ty, value));
+        let mut row_roots = Vec::with_capacity(input.len());
+        for (i, (cell, (_, column_type))) in cells.iter().zip(&input).enumerate() {
+            let (ty, value) = coerce(program, cell, *column_type, has_cast, projected)?;
+            row_roots.push(selected[i].then(|| append_literal(program, ty, value)));
         }
+        roots.extend(
+            ordinals
+                .iter()
+                .map(|&index| row_roots[index].expect("selected column")),
+        );
     }
     let relation = append_values(program, row, rows.len() as u32, roots)?;
-    Ok(BoundValues {
-        relation,
-        fields: columns,
-    })
+    Ok(BoundValues { relation, fields })
+}
+
+fn coerce(
+    program: &mut Program,
+    cell: &Cell,
+    column_type: TypeId,
+    use_column_type: bool,
+    projected: bool,
+) -> Result<(TypeId, LiteralValue), Failure> {
+    let is_null = matches!(cell.value, LiteralValue::Null {});
+    let kind = if use_column_type
+        || is_null && projected
+        || matches!(
+            cell.kind,
+            TypeKind::Integer { .. } | TypeKind::Decimal { .. }
+        ) {
+        &program.table.type_table.types[column_type.0 as usize].kind
+    } else {
+        &cell.kind
+    };
+    if !is_null
+        && matches!(kind, TypeKind::Integer { signed: false, .. })
+        && matches!(cell.kind, TypeKind::Integer { signed: true, .. })
+    {
+        return Err(unsupported(
+            "signed VALUES literal requires a projected unsigned cast",
+        ));
+    }
+    let value = if let TypeKind::Decimal { scale, .. } = kind
+        && !is_null
+    {
+        let decimal = cell
+            .value
+            .as_exact_decimal()
+            .ok_or_else(|| unsupported("non-numeric decimal VALUES element"))?;
+        LiteralValue::Decimal {
+            value: decimal
+                .at_sql_scale(*scale, DecimalRounding::HalfUp)
+                .ok_or_else(|| unsupported("decimal VALUES element exceeds its common type"))?,
+        }
+    } else {
+        cell.value.clone()
+    };
+    let ty = SqlType {
+        kind: kind.clone(),
+        nullable: is_null,
+        origin: Origin::Absent {},
+    };
+    let ty = insert_type(&mut program.table.type_table, ty);
+    Ok((ty, value))
 }

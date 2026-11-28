@@ -1,0 +1,158 @@
+//! Fuse a column projection over a literal VALUES constructor.
+use super::{
+    BoundQuery, DeclarationTokens, Failure, ProjectValue, QueryText, TableColumn, TypeSpelling,
+    bind_projection, identifier, render_projection, unsupported,
+};
+use crate::{
+    Select, SetExpr,
+    program::{select_keyword, values},
+};
+use feldera_sql_rel_model::{TypeId, catalog::Name, program::Program};
+use sqlparser_064::ast::{Distinct, TableAlias, TableFactor, TableWithJoins};
+use std::collections::HashSet;
+
+pub(in crate::program) fn has_derived_input(select: &Select) -> bool {
+    matches!(
+        select.from.as_slice(),
+        [TableWithJoins {
+            relation: TableFactor::Derived { .. },
+            ..
+        }]
+    )
+}
+
+pub(in crate::program) fn bind(
+    program: &mut Program,
+    select: &Select,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<BoundQuery, Failure> {
+    crate::check_select_clauses(select, false)?;
+    let [
+        TableWithJoins {
+            relation:
+                TableFactor::Derived {
+                    lateral: false,
+                    subquery,
+                    alias,
+                    sample: None,
+                },
+            joins,
+        },
+    ] = select.from.as_slice()
+    else {
+        return Err(unsupported("expected one derived VALUES table"));
+    };
+    if !joins.is_empty() || matches!(select.distinct, Some(Distinct::Distinct)) {
+        return Err(unsupported("joining or grouping a derived VALUES table"));
+    }
+    let SetExpr::Values(constructor) = crate::query_body(subquery)? else {
+        return Err(unsupported("expected a derived VALUES table"));
+    };
+    let rows = values::parse_rows(constructor)?;
+    let cells = rows
+        .iter()
+        .map(|row| row.iter().collect())
+        .collect::<Vec<_>>();
+    let mut input = values::column_types(program, &cells)?;
+    let (qualifier, spelling) = match alias {
+        Some(alias) if alias.at.is_none() => identifier(&alias.name),
+        Some(_) => return Err(unsupported("VALUES table with positional alias")),
+        None => (
+            Name {
+                name: "EXPR$0".into(),
+                quoted: true,
+            },
+            TypeSpelling {
+                quoted: "`EXPR$0`".into(),
+                diagnostic: "EXPR$0".into(),
+            },
+        ),
+    };
+    let aliases = column_aliases(alias.as_ref(), &qualifier, &mut input)?;
+    let columns = input
+        .iter()
+        .map(|(name, ty)| TableColumn {
+            name: name.clone(),
+            ty: *ty,
+        })
+        .collect::<Vec<_>>();
+    let projection = bind_projection(
+        program,
+        &select.projection,
+        &columns,
+        &qualifier.name,
+        tokens,
+    )?;
+    let mut selected = Vec::with_capacity(projection.len());
+    for field in &projection {
+        let ProjectValue::Column(column) = &field.value else {
+            return Err(unsupported("expected a column projection over VALUES"));
+        };
+        selected.push((column.field as usize, field.name.clone()));
+    }
+    let values::BoundValues { relation, fields } =
+        values::bind_rows(program, &cells, input, Some(&selected))?;
+    let render = |quoted| {
+        let columns = render_projection(&projection, quoted);
+        let constructor = values::render(&rows, quoted, |cell| cell.text.render(quoted));
+        let qualifier = spelling.spelling(quoted);
+        let mut text = format!(
+            "{} {columns}\nFROM ({constructor}) AS {qualifier}",
+            select_keyword(select)
+        );
+        if !aliases.is_empty() {
+            let names = aliases
+                .iter()
+                .map(|alias| alias.spelling(quoted))
+                .collect::<Vec<_>>();
+            text.push_str(&format!(" ({})", names.join(", ")));
+        }
+        text
+    };
+    Ok(BoundQuery {
+        kind: "SELECT",
+        text: QueryText {
+            pretty: render(true),
+            diagnostic: render(false),
+        },
+        warnings: Vec::new(),
+        fields,
+        relation,
+    })
+}
+
+fn column_aliases(
+    alias: Option<&TableAlias>,
+    qualifier: &Name,
+    input: &mut [(Name, TypeId)],
+) -> Result<Vec<TypeSpelling>, Failure> {
+    let Some(alias) = alias else {
+        return Ok(Vec::new());
+    };
+    if alias.columns.is_empty() {
+        if let [(field, _)] = input {
+            field.name.clone_from(&qualifier.name);
+            field.quoted = field.name != field.name.to_lowercase();
+        }
+        return Ok(Vec::new());
+    }
+    if alias.columns.len() != input.len() {
+        return Err(unsupported(
+            "VALUES column alias count differs from its row width",
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut spellings = Vec::with_capacity(input.len());
+    for ((field, _), alias) in input.iter_mut().zip(&alias.columns) {
+        let (mut name, spelling) = identifier(&alias.name);
+        if alias.data_type.is_some() || !seen.insert(name.name.clone()) {
+            return Err(unsupported(
+                "expected distinct untyped VALUES column aliases",
+            ));
+        }
+        name.quoted = name.name != name.name.to_lowercase();
+        *field = name;
+        spellings.push(spelling);
+    }
+    Ok(spellings)
+}
