@@ -2178,6 +2178,9 @@ impl Spanned for ReplaceSelectElement {
 impl Spanned for TableFactor {
     fn span(&self) -> Span {
         match self {
+            TableFactor::ExtendedTable { target, alias } => {
+                union_spans(iter::once(target.span()).chain(alias.iter().map(Spanned::span)))
+            }
             TableFactor::Table {
                 name,
                 alias,
@@ -2691,6 +2694,7 @@ impl Spanned for TableObject {
             TableObject::HintedTableName { name, hints } => union_spans(
                 core::iter::once(name.span()).chain(hints.iter().map(|hint| hint.span())),
             ),
+            TableObject::Extended { target, columns, .. } => target.span().union(&columns.span()),
             TableObject::TableFunction(func) => func.span(),
             TableObject::TableQuery(query) => query.span(),
         }

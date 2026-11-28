@@ -209,6 +209,14 @@ larger suite, structured diagnostics matched on 943 of 1,061 shared rejections.
 Java recovered the same AST for all 8,571 frozen programs and all 1,073 shared
 adversarial acceptances. [Query qualifier tests](sql-parser/tests/query_qualifiers.rs)
 
+The DML grammar preserves extended targets, hint attachment, ordered MERGE
+actions and single-row MERGE inserts. Across three suites covering 517 cases,
+Rust matched the Java verdict and every rejection range. Formatting preserved
+Java's parsed AST for all 190 shared acceptances. The frozen AST comparison
+also passed all 8,571 programs. Structured diagnostics matched 970 of 1,061
+shared rejections, with all 943 previous matches retained.
+[DML regressions](sql-parser/tests/dml.rs)
+
 In a 360-case comparison of index declarations, drops, LIMIT, OFFSET and FETCH,
 all verdicts matched Java. Java recovered the same AST from formatted SQL in
 all 95 accepted cases. All 265 rejections matched the product's structured

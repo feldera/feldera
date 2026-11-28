@@ -17736,6 +17736,7 @@ impl<'a> Parser<'a> {
                     // e.g. `FROM (mytable) AS alias`
                     match &mut table_and_joins.relation {
                         TableFactor::Derived { alias, .. }
+                        | TableFactor::ExtendedTable { alias, .. }
                         | TableFactor::Table { alias, .. }
                         | TableFactor::Function { alias, .. }
                         | TableFactor::UNNEST { alias, .. }

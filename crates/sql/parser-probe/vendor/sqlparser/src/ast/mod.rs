@@ -11828,6 +11828,32 @@ impl fmt::Display for RenameTable {
     }
 }
 
+/// A column listed on a DML target, optionally with an extended type.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct TargetColumn {
+    /// Possibly qualified column name.
+    pub name: ObjectName,
+    /// Extended column type, when supplied.
+    pub data_type: Option<DataType>,
+    /// Whether the declaration requires a non-null value.
+    pub not_null: bool,
+}
+
+impl fmt::Display for TargetColumn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.name.fmt(f)?;
+        if let Some(ty) = &self.data_type {
+            write!(f, " {ty}")?;
+            if self.not_null {
+                f.write_str(" NOT NULL")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Represents the referenced table in an `INSERT INTO` statement
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -11847,6 +11873,16 @@ pub enum TableObject {
         name: ObjectName,
         /// Hints following the target name.
         hints: Vec<OptimizerHint>,
+    },
+
+    /// A DML target with a parenthesized list of column declarations.
+    Extended {
+        /// Target to which the list applies.
+        target: Box<TableObject>,
+        /// Whether EXTEND preceded the list in the source.
+        explicit: bool,
+        /// Original column order and list delimiters.
+        columns: Parens<Vec<TargetColumn>>,
     },
 
     /// Table specified as a function.
@@ -11878,6 +11914,13 @@ impl fmt::Display for TableObject {
                     write!(f, " {hint}")?;
                 }
                 Ok(())
+            }
+            Self::Extended { target, explicit, columns } => {
+                target.fmt(f)?;
+                if *explicit {
+                    f.write_str(" EXTEND")?;
+                }
+                write!(f, " ({})", display_comma_separated(&columns.content))
             }
             Self::TableFunction(func) => write!(f, "FUNCTION {func}"),
             Self::TableQuery(table_query) => write!(f, "({table_query})"),

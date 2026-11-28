@@ -17,6 +17,7 @@ mod ddl;
 mod decimal;
 pub use decimal::plain_decimal;
 mod diagnostic;
+mod dml;
 pub use diagnostic::{syntax_diagnostic, SyntaxDiagnostic};
 mod expression_policy;
 mod functions;
@@ -325,7 +326,8 @@ impl Dialect for FelderaDialect {
         &self,
         parser: &mut Parser,
     ) -> Option<Result<UpstreamStatement, ParserError>> {
-        ddl::declaration::parse(parser)
+        dml::parse(parser)
+            .or_else(|| ddl::declaration::parse(parser))
             .or_else(|| functions::parse(parser))
             .or_else(|| settings::parse(parser))
     }
@@ -439,6 +441,9 @@ impl Dialect for FelderaDialect {
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         if let Some(error) = diagnostic::invalid_operator(parser, true) {
             return Some(Err(error));
+        }
+        if parser.parse_keyword(Keyword::CASE) {
+            return Some(parser.parse_case_expr());
         }
         if parser.peek_keyword(Keyword::SUBSTR) || parser.peek_keyword(Keyword::SUBSTRING) {
             return Some(substring::parse(parser));

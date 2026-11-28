@@ -1557,6 +1557,13 @@ pub enum TableInheritance {
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 #[cfg_attr(feature = "visitor", visit(with = "visit_table_factor"))]
 pub enum TableFactor {
+    /// DML target with column declarations and an optional alias.
+    ExtendedTable {
+        /// Relation and any column declarations.
+        target: Box<TableObject>,
+        /// Target alias.
+        alias: Option<TableAlias>,
+    },
     /// A named table or relation, possibly with arguments, hints, or sampling.
     Table {
         #[cfg_attr(feature = "visitor", visit(with = "visit_relation"))]
@@ -2334,6 +2341,13 @@ impl fmt::Display for RepetitionQuantifier {
 impl fmt::Display for TableFactor {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            TableFactor::ExtendedTable { target, alias } => {
+                target.fmt(f)?;
+                if let Some(alias) = alias {
+                    write!(f, " {alias}")?;
+                }
+                Ok(())
+            }
             TableFactor::Table {
                 name,
                 alias,

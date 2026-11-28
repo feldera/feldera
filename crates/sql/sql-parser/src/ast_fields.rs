@@ -107,7 +107,7 @@ pub(super) fn select(select: &Select) -> ControlFlow<ParserError> {
 }
 
 fn named_table(table: &TableWithJoins) -> bool {
-    table.joins.is_empty() && matches!(&table.relation, TableFactor::Table { args: None, .. })
+    table.joins.is_empty() && matches!(&table.relation, TableFactor::Table { args: None, .. } | TableFactor::ExtendedTable { .. })
 }
 
 fn insert(insert: &Insert) -> bool {
@@ -147,7 +147,7 @@ fn insert(insert: &Insert) -> bool {
         && *into
         && matches!(
             table,
-            TableObject::TableName(_) | TableObject::HintedTableName { .. }
+            TableObject::TableName(_) | TableObject::HintedTableName { .. } | TableObject::Extended { .. }
         )
         && table_alias.is_none()
         && !by_name

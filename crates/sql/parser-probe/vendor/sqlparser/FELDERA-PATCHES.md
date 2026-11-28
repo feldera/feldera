@@ -150,3 +150,8 @@ continue into SELECT INTO, LATERAL VIEW, CONNECT BY, CLUSTER BY, DISTRIBUTE BY,
 SORT BY, or a WINDOW following QUALIFY. Feldera accepts WITH ORDINALITY on
 UNNEST and leaves SQL Server table hints for the statement parser to reject.
 After FOR SYSTEM_TIME the snapshot parser requires AS OF.
+
+DML targets can carry parenthesized column declarations, including qualified
+names, types and NOT NULL. The AST retains EXTEND, list boundaries, target
+hints and aliases so formatting preserves Calcite's interpretation of INSERT,
+UPDATE, DELETE and MERGE. Ordinary named targets keep their original AST form.

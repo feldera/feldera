@@ -83,6 +83,20 @@ impl Attachments {
         Ok(Self { pending })
     }
 
+    fn attach_target(&mut self, mut target: &mut TableObject) {
+        while let TableObject::Extended { target: inner, .. } = target {
+            target = inner;
+        }
+        if let TableObject::TableName(name) = target {
+            if let Some(hint) = self.take(name.span().end) {
+                *target = TableObject::HintedTableName {
+                    name: name.clone(),
+                    hints: vec![hint],
+                };
+            }
+        }
+    }
+
     fn take(&mut self, end: Location) -> Option<OptimizerHint> {
         self.pending.remove(&(end.line, end.column))
     }
@@ -109,6 +123,9 @@ impl VisitorMut for Attachments {
     }
 
     fn pre_visit_table_factor(&mut self, table: &mut TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::ExtendedTable { target, .. } = table {
+            self.attach_target(target);
+        }
         if let TableFactor::Table {
             name,
             args: None,
@@ -125,14 +142,7 @@ impl VisitorMut for Attachments {
 
     fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<Self::Break> {
         if let Statement::Insert(insert) = statement {
-            if let TableObject::TableName(name) = &insert.table {
-                if let Some(hint) = self.take(name.span().end) {
-                    insert.table = TableObject::HintedTableName {
-                        name: name.clone(),
-                        hints: vec![hint],
-                    };
-                }
-            }
+            self.attach_target(&mut insert.table);
         }
         ControlFlow::Continue(())
     }

@@ -9,53 +9,101 @@ use sqlparser_064::{
 
 pub(super) fn parse(parser: &mut Parser, value_keyword: bool) -> Result<Values, ParserError> {
     let mut explicit_row = false;
-    let rows = parser.parse_comma_separated(|parser| {
-        // Calcite treats (ROW(...)) as one row, not one ROW-valued column.
-        // ROW(ROW(...)) still has one column containing a ROW expression.
-        let wrapped_row = parser.peek_token().token == Token::LParen
-            && matches!(parser.peek_nth_token(1).token, Token::Word(word)
-                if word.keyword == Keyword::ROW && word.quote_style.is_none())
-            && parser.peek_nth_token(2).token == Token::LParen;
-        let wrapper = wrapped_row.then(|| parser.next_token());
-        let row = parser.parse_keyword(Keyword::ROW);
-        explicit_row |= row;
-        if row || parser.peek_token().token == Token::LParen {
-            let opening = parser.expect_token(&Token::LParen)?;
-            let content = if parser
-                .peek_one_of_keywords(&[
-                    Keyword::SELECT,
-                    Keyword::WITH,
-                    Keyword::VALUES,
-                    Keyword::TABLE,
-                ])
-                .is_some()
-            {
-                vec![Expr::Subquery(parser.parse_query()?)]
-            } else {
-                parser.parse_comma_separated(|parser| field(parser, row, wrapped_row))?
-            };
-            let closing = parser.expect_token(&Token::RParen)?;
-            let (opening, closing) = if let Some(wrapper) = wrapper {
-                (wrapper, parser.expect_token(&Token::RParen)?)
-            } else {
-                (opening, closing)
-            };
-            Ok(Parens {
-                opening_token: opening.into(),
-                content,
-                closing_token: closing.into(),
-            })
-        } else {
-            // Absent parentheses have empty attached tokens; the expression
-            // keeps its own source spans. Do not invent source coordinates.
-            Ok(Parens::with_empty_span(vec![value_expression(parser)?]))
-        }
-    })?;
+    let rows = parser.parse_comma_separated(|p| row(p, &mut explicit_row))?;
     Ok(Values {
         explicit_row,
         rows,
         value_keyword,
     })
+}
+
+pub(super) fn row(
+    parser: &mut Parser,
+    explicit_row: &mut bool,
+) -> Result<Parens<Vec<Expr>>, ParserError> {
+    // JavaCC uses the preceding VALUES or comma when the next token
+    // cannot introduce any of its row-constructor alternatives.
+    if matches!(
+        parser.peek_token_ref().token,
+        Token::EOF | Token::Comma | Token::Mul | Token::SemiColon
+    ) || parser
+        .peek_one_of_keywords(&[
+            Keyword::DEFAULT,
+            Keyword::SELECT,
+            Keyword::WITH,
+            Keyword::TABLE,
+            Keyword::FROM,
+            Keyword::WHERE,
+        ])
+        .is_some()
+    {
+        return Err(crate::diagnostic::located(
+            "expected a VALUES row",
+            parser.get_current_token().span,
+        ));
+    }
+    // Calcite treats (ROW(...)) as one row, not one ROW-valued column.
+    // ROW(ROW(...)) still has one column containing a ROW expression.
+    let wrapped_row = parser.peek_token().token == Token::LParen
+        && matches!(parser.peek_nth_token(1).token, Token::Word(word)
+            if word.keyword == Keyword::ROW && word.quote_style.is_none())
+        && parser.peek_nth_token(2).token == Token::LParen;
+    let wrapper = wrapped_row.then(|| parser.next_token());
+    let row = parser.parse_keyword(Keyword::ROW);
+    *explicit_row |= row;
+    if row && parser.peek_token_ref().token != Token::LParen {
+        return Err(crate::diagnostic::located(
+            "expected parentheses after ROW",
+            parser.get_current_token().span,
+        ));
+    }
+    if row || parser.peek_token().token == Token::LParen {
+        let opening = parser.expect_token(&Token::LParen)?;
+        if !row && parser.peek_token_ref().token == Token::RParen {
+            return Err(crate::diagnostic::located(
+                "expected a nonempty VALUES row",
+                opening.span,
+            ));
+        }
+        let content = if parser
+            .peek_one_of_keywords(&[
+                Keyword::SELECT,
+                Keyword::WITH,
+                Keyword::VALUES,
+                Keyword::TABLE,
+            ])
+            .is_some()
+        {
+            vec![Expr::Subquery(parser.parse_query()?)]
+        } else {
+            let mut fields = vec![field(parser, row, wrapped_row)?];
+            while parser.consume_token(&Token::Comma) {
+                if matches!(parser.peek_token_ref().token, Token::RParen | Token::EOF) {
+                    return Err(crate::diagnostic::located(
+                        "expected a field after comma",
+                        parser.get_current_token().span,
+                    ));
+                }
+                fields.push(field(parser, row, wrapped_row)?);
+            }
+            fields
+        };
+        let closing = parser.expect_token(&Token::RParen)?;
+        let (opening, closing) = if let Some(wrapper) = wrapper {
+            (wrapper, parser.expect_token(&Token::RParen)?)
+        } else {
+            (opening, closing)
+        };
+        Ok(Parens {
+            opening_token: opening.into(),
+            content,
+            closing_token: closing.into(),
+        })
+    } else {
+        // Absent parentheses have empty attached tokens; the expression
+        // keeps its own source spans. Do not invent source coordinates.
+        Ok(Parens::with_empty_span(vec![value_expression(parser)?]))
+    }
 }
 
 fn value_expression(parser: &mut Parser) -> Result<Expr, ParserError> {

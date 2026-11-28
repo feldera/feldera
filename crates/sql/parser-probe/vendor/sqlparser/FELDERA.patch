@@ -799,13 +799,10 @@
                  Ok(s)
              }
              Token::UnicodeStringLiteral(s) => Ok(s),
-@@ -13467,11 +13554,69 @@
-             Some(Keyword::TRUE) => Ok(true),
-             Some(Keyword::FALSE) => Ok(false),
-             _ => self.expected_ref("TRUE or FALSE", self.peek_token_ref()),
-+        }
-+    }
-+
+@@ -13470,8 +13557,66 @@
+         }
+     }
+ 
 +    /// Parse the default predicate after consuming IS.
 +    pub fn parse_is_predicate(&mut self, expr: Expr, precedence: u8) -> Result<Expr, ParserError> {
 +        if self.parse_keyword(Keyword::NULL) {
@@ -856,9 +853,9 @@
 +                "[NOT] NULL | TRUE | FALSE | DISTINCT | [NOT] JSON [VALUE | SCALAR | ARRAY | OBJECT] [WITH | WITHOUT UNIQUE [KEYS]] | [form] NORMALIZED FROM after IS",
 +                self.peek_token_ref(),
 +            )
-         }
-     }
- 
++        }
++    }
++
      /// Parse the `IS [NOT] JSON` predicate after `JSON` (and optional `NOT`) was consumed.
 -    fn parse_is_json_predicate(&mut self, expr: Expr, negated: bool) -> Result<Expr, ParserError> {
 +    pub fn parse_is_json_predicate(
@@ -882,10 +879,12 @@
              Some(Keyword::WITH) => {
                  self.expect_keyword_is(Keyword::UNIQUE)?;
                  let _ = self.parse_keyword(Keyword::KEYS);
-@@ -13552,8 +13700,35 @@
-         Ok(values)
-     }
+@@ -13550,10 +13698,37 @@
+         self.expect_token(&Token::RParen)?;
  
+         Ok(values)
++    }
++
 +    fn parse_timezone_qualifier(&mut self) -> Result<TimezoneInfo, ParserError> {
 +        if self.parse_keyword(Keyword::WITH) {
 +            let local =
@@ -902,8 +901,8 @@
 +        } else {
 +            Ok(TimezoneInfo::None)
 +        }
-+    }
-+
+     }
+ 
      /// Parse a SQL datatype (in the context of a CREATE TABLE statement for example)
      pub fn parse_data_type(&mut self) -> Result<DataType, ParserError> {
 +        let start = self.index;
@@ -1334,7 +1333,15 @@
                  .failed_derived_table_factor_positions
                  .contains(&derived_pos)
              {
-@@ -17524,6 +17744,7 @@
+@@ -17516,6 +17736,7 @@
+                     // e.g. `FROM (mytable) AS alias`
+                     match &mut table_and_joins.relation {
+                         TableFactor::Derived { alias, .. }
++                        | TableFactor::ExtendedTable { alias, .. }
+                         | TableFactor::Table { alias, .. }
+                         | TableFactor::Function { alias, .. }
+                         | TableFactor::UNNEST { alias, .. }
+@@ -17524,6 +17745,7 @@
                          | TableFactor::OpenJsonTable { alias, .. }
                          | TableFactor::TableFunction { alias, .. }
                          | TableFactor::Pivot { alias, .. }
@@ -1342,7 +1349,7 @@
                          | TableFactor::Unpivot { alias, .. }
                          | TableFactor::MatchRecognize { alias, .. }
                          | TableFactor::SemanticView { alias, .. }
-@@ -17714,7 +17935,8 @@
+@@ -17714,7 +17936,8 @@
                  None
              };
  
@@ -1352,7 +1359,7 @@
  
              let mut sample = None;
              if self.dialect.supports_table_sample_before_alias() {
-@@ -17741,7 +17963,7 @@
+@@ -17741,7 +17964,7 @@
  
              // MSSQL-specific table hints:
              let mut with_hints = vec![];
@@ -1361,7 +1368,7 @@
                  if self.consume_token(&Token::LParen) {
                      with_hints = self.parse_comma_separated(Parser::parse_expr)?;
                      self.expect_token(&Token::RParen)?;
-@@ -17758,6 +17980,7 @@
+@@ -17758,6 +17981,7 @@
              }
  
              let mut table = TableFactor::Table {
@@ -1369,7 +1376,7 @@
                  name,
                  alias,
                  args,
-@@ -17809,6 +18032,7 @@
+@@ -17809,6 +18033,7 @@
          let alias = self.maybe_parse_table_alias()?;
  
          Ok(TableFactor::Table {
@@ -1377,7 +1384,7 @@
              name,
              alias,
              args,
-@@ -18359,12 +18583,18 @@
+@@ -18359,12 +18584,18 @@
  
      /// Parses a the timestamp version specifier (i.e. query historical data)
      pub fn maybe_parse_table_version(&mut self) -> Result<Option<TableVersion>, ParserError> {
@@ -1401,7 +1408,7 @@
                  return self.parse_table_version_changes().map(Some);
              } else if self.peek_keyword(Keyword::AT) || self.peek_keyword(Keyword::BEFORE) {
                  let func_name = self.parse_object_name(true)?;
-@@ -18649,6 +18879,34 @@
+@@ -18649,6 +18880,34 @@
              None
          };
          self.expect_token(&Token::LParen)?;
@@ -1436,7 +1443,7 @@
          let value = self.parse_expr()?;
          self.expect_keyword_is(Keyword::FOR)?;
          let name = self.parse_identifier()?;
-@@ -18668,6 +18926,16 @@
+@@ -18668,6 +18927,16 @@
          })
      }
  
@@ -1453,7 +1460,7 @@
      /// Parse an object UNPIVOT table factor in FROM clause.
      ///
      /// Syntax:
-@@ -18692,6 +18960,9 @@
+@@ -18692,6 +18961,9 @@
  
      /// Parse a JOIN constraint (`NATURAL`, `ON <expr>`, `USING (...)`, or no constraint).
      pub fn parse_join_constraint(&mut self, natural: bool) -> Result<JoinConstraint, ParserError> {
@@ -1463,7 +1470,7 @@
          if natural {
              Ok(JoinConstraint::Natural)
          } else if self.parse_keyword(Keyword::ON) {
-@@ -20066,6 +20337,9 @@
+@@ -20066,6 +20338,9 @@
  
      /// Parse a single function argument, handling named and unnamed variants.
      pub fn parse_function_args(&mut self) -> Result<FunctionArg, ParserError> {
@@ -1473,7 +1480,7 @@
          // Parse the argument expression once, then check for a named-arg
          // operator. Parsing it speculatively and re-parsing on the unnamed
          // path is O(2^depth) on nested calls like `CAST(CASE (CAST(CASE (…`.
-@@ -20224,21 +20498,16 @@
+@@ -20224,21 +20499,16 @@
      /// FIRST_VALUE(x ORDER BY 1,2,3);
      /// FIRST_VALUE(x IGNORE NULL);
      /// ```
@@ -1500,7 +1507,7 @@
          if self.consume_token(&Token::RParen) {
              return Ok(FunctionArgumentList {
                  duplicate_treatment: None,
-@@ -20261,7 +20530,7 @@
+@@ -20261,7 +20531,7 @@
              clauses.push(FunctionArgumentClause::Where(self.parse_expr()?));
          }
  
@@ -1509,7 +1516,7 @@
              if let Some(null_treatment) = self.parse_null_treatment()? {
                  clauses.push(FunctionArgumentClause::IgnoreOrRespectNulls(null_treatment));
              }
-@@ -20293,16 +20562,39 @@
+@@ -20293,16 +20563,39 @@
              )))
          }
  
@@ -1551,7 +1558,7 @@
          if let Some(null_clause) = self.parse_json_null_clause() {
              clauses.push(FunctionArgumentClause::JsonNullClause(null_clause));
          }
-@@ -20312,16 +20604,11 @@
+@@ -20312,16 +20605,11 @@
                  json_returning_clause,
              ));
          }
@@ -1571,7 +1578,7 @@
          if self.parse_keywords(&[Keyword::ABSENT, Keyword::ON, Keyword::NULL]) {
              Some(JsonNullClause::AbsentOnNull)
          } else if self.parse_keywords(&[Keyword::NULL, Keyword::ON, Keyword::NULL]) {
-@@ -20513,7 +20800,14 @@
+@@ -20513,7 +20801,14 @@
      pub fn parse_optional_select_item_exclude(
          &mut self,
      ) -> Result<Option<ExcludeSelectItem>, ParserError> {
@@ -1587,7 +1594,7 @@
              if self.consume_token(&Token::LParen) {
                  let columns =
                      self.parse_comma_separated(|parser| parser.parse_object_name(false))?;
-@@ -20966,6 +21260,9 @@
+@@ -20966,6 +21261,9 @@
          allow_empty: bool,
          value_keyword: bool,
      ) -> Result<Values, ParserError> {
@@ -1813,7 +1820,15 @@
          }
      }
  }
-@@ -2131,6 +2183,7 @@
+@@ -2126,11 +2178,15 @@
+ impl Spanned for TableFactor {
+     fn span(&self) -> Span {
+         match self {
++            TableFactor::ExtendedTable { target, alias } => {
++                union_spans(iter::once(target.span()).chain(alias.iter().map(Spanned::span)))
++            }
+             TableFactor::Table {
+                 name,
                  alias,
                  args: _,
                  with_hints: _,
@@ -1821,7 +1836,7 @@
                  version: _,
                  with_ordinality: _,
                  partitions: _,
-@@ -2142,6 +2195,7 @@
+@@ -2142,6 +2198,7 @@
                  name.0
                      .iter()
                      .map(|i| i.span())
@@ -1829,7 +1844,7 @@
                      .chain(alias.as_ref().map(|alias| {
                          union_spans(
                              iter::once(alias.name.span)
-@@ -2209,6 +2263,15 @@
+@@ -2209,6 +2266,15 @@
                      .chain(default_on_null.as_ref().map(|i| i.span()))
                      .chain(alias.as_ref().map(|i| i.span())),
              ),
@@ -1845,7 +1860,7 @@
              TableFactor::Unpivot {
                  table,
                  value,
-@@ -2365,6 +2428,7 @@
+@@ -2365,6 +2431,7 @@
  impl Spanned for FunctionArgExpr {
      fn span(&self) -> Span {
          match self {
@@ -1853,7 +1868,7 @@
              FunctionArgExpr::Expr(expr) => expr.span(),
              FunctionArgExpr::QualifiedWildcard(object_name) => {
                  union_spans(object_name.0.iter().map(|i| i.span()))
-@@ -2443,6 +2507,10 @@
+@@ -2443,6 +2510,10 @@
              JoinOperator::AsOf {
                  match_condition,
                  constraint,
@@ -1864,7 +1879,7 @@
              } => match_condition.span().union(&constraint.span()),
              JoinOperator::Anti(join_constraint) => join_constraint.span(),
              JoinOperator::Semi(join_constraint) => join_constraint.span(),
-@@ -2462,8 +2530,10 @@
+@@ -2462,8 +2533,10 @@
  impl Spanned for JoinConstraint {
      fn span(&self) -> Span {
          match self {
@@ -1877,33 +1892,33 @@
              JoinConstraint::UsingAlias(columns, alias) => union_spans(
                  columns
                      .iter()
-@@ -2600,6 +2670,15 @@
-             UpdateTableFromKind::AfterSet(from) => from,
-         };
-         union_spans(from.iter().map(|t| t.span()))
-+    }
-+}
-+
+@@ -2603,12 +2676,25 @@
+     }
+ }
+ 
 +impl Spanned for OptimizerHint {
 +    fn span(&self) -> Span {
 +        match self {
 +            OptimizerHint::Raw { .. } => Span::empty(),
 +            OptimizerHint::Structured { span, .. } => *span,
 +        }
-     }
- }
- 
-@@ -2609,6 +2688,9 @@
++    }
++}
++
+ impl Spanned for TableObject {
+     fn span(&self) -> Span {
+         match self {
              TableObject::TableName(ObjectName(segments)) => {
                  union_spans(segments.iter().map(|i| i.span()))
              }
 +            TableObject::HintedTableName { name, hints } => union_spans(
 +                core::iter::once(name.span()).chain(hints.iter().map(|hint| hint.span())),
 +            ),
++            TableObject::Extended { target, columns, .. } => target.span().union(&columns.span()),
              TableObject::TableFunction(func) => func.span(),
              TableObject::TableQuery(query) => query.span(),
          }
-@@ -2673,6 +2755,7 @@
+@@ -2673,6 +2759,7 @@
      fn span(&self) -> Span {
          union_spans(
              core::iter::once(self.name.span())
@@ -2131,7 +2146,7 @@
  }
  
  impl fmt::Display for Cte {
-@@ -838,7 +831,51 @@
+@@ -838,10 +831,54 @@
          if let Some(ref fr) = self.from {
              write!(f, " FROM {fr}")?;
          }
@@ -2139,9 +2154,9 @@
 +            write!(f, " {cycle}")?;
 +        }
          Ok(())
-+    }
-+}
-+
+     }
+ }
+ 
 +/// Cycle detection columns, mark, and path for a common table expression.
 +#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 +#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -2180,13 +2195,18 @@
 +            write!(f, " TO {} DEFAULT {}", values.marked, values.default)?;
 +        }
 +        write!(f, " USING {}", self.path)
-     }
- }
- 
-@@ -1315,6 +1352,27 @@
++    }
++}
++
+ /// Represents an expression behind a wildcard expansion in a projection.
+ /// `SELECT T.* FROM T;
+ #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+@@ -1313,8 +1350,29 @@
+     pub expr: Expr,
+     /// Optional alias for the expression.
      pub alias: Option<Ident>,
- }
- 
++}
++
 +/// One set of source columns supplying the measures in an UNPIVOT mapping.
 +#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 +#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -2196,8 +2216,8 @@
 +    pub columns: Vec<Ident>,
 +    /// Optional axis tuple or scalar.
 +    pub label: Option<Expr>,
-+}
-+
+ }
+ 
 +impl fmt::Display for UnpivotGroup {
 +    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 +        write!(f, "({})", display_comma_separated(&self.columns))?;
@@ -2211,7 +2231,21 @@
  impl fmt::Display for ExprWithAlias {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
          let ExprWithAlias { expr, alias } = self;
-@@ -1516,6 +1574,8 @@
+@@ -1499,6 +1557,13 @@
+ #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+ #[cfg_attr(feature = "visitor", visit(with = "visit_table_factor"))]
+ pub enum TableFactor {
++    /// DML target with column declarations and an optional alias.
++    ExtendedTable {
++        /// Relation and any column declarations.
++        target: Box<TableObject>,
++        /// Target alias.
++        alias: Option<TableAlias>,
++    },
+     /// A named table or relation, possibly with arguments, hints, or sampling.
+     Table {
+         #[cfg_attr(feature = "visitor", visit(with = "visit_relation"))]
+@@ -1516,6 +1581,8 @@
          args: Option<TableFunctionArgs>,
          /// MSSQL-specific `WITH (...)` hints such as NOLOCK.
          with_hints: Vec<Expr>,
@@ -2220,7 +2254,7 @@
          /// Optional version qualifier to facilitate table time-travel, as
          /// supported by BigQuery and MSSQL.
          version: Option<TableVersion>,
-@@ -1691,6 +1751,23 @@
+@@ -1691,6 +1758,23 @@
          /// Whether to include or exclude NULLs during unpivot.
          null_inclusion: Option<NullInclusion>,
          /// Optional alias for the resulting table.
@@ -2244,7 +2278,19 @@
          alias: Option<TableAlias>,
      },
      /// Object unpivoting on a SUPER expression in the FROM clause.
-@@ -2262,6 +2339,7 @@
+@@ -2257,11 +2341,19 @@
+ impl fmt::Display for TableFactor {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+         match self {
++            TableFactor::ExtendedTable { target, alias } => {
++                target.fmt(f)?;
++                if let Some(alias) = alias {
++                    write!(f, " {alias}")?;
++                }
++                Ok(())
++            }
+             TableFactor::Table {
+                 name,
                  alias,
                  args,
                  with_hints,
@@ -2252,7 +2298,7 @@
                  version,
                  partitions,
                  with_ordinality,
-@@ -2280,6 +2358,9 @@
+@@ -2280,6 +2372,9 @@
                      Some(TableInheritance::IncludeDescendants) => write!(f, "{name} *")?,
                      None => name.fmt(f)?,
                  }
@@ -2262,7 +2308,7 @@
                  if let Some(json_path) = json_path {
                      json_path.fmt(f)?;
                  }
-@@ -2300,6 +2381,9 @@
+@@ -2300,6 +2395,9 @@
                  if *with_ordinality {
                      write!(f, " WITH ORDINALITY")?;
                  }
@@ -2272,7 +2318,7 @@
                  if let Some(TableSampleKind::BeforeTableAlias(sample)) = sample {
                      write!(f, " {sample}")?;
                  }
-@@ -2312,7 +2396,10 @@
+@@ -2312,7 +2410,10 @@
                  if !with_hints.is_empty() {
                      write!(f, " WITH ({})", display_comma_separated(with_hints))?;
                  }
@@ -2284,7 +2330,7 @@
                      write!(f, " {version}")?;
                  }
                  if let Some(TableSampleKind::AfterTableAlias(sample)) = sample {
-@@ -2490,6 +2577,31 @@
+@@ -2490,6 +2591,31 @@
                  }
                  Ok(())
              }
@@ -2316,7 +2362,7 @@
              TableFactor::UnpivotExpr {
                  expression,
                  value_alias,
-@@ -2741,7 +2853,9 @@
+@@ -2741,7 +2867,9 @@
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
          fn prefix(constraint: &JoinConstraint) -> &'static str {
              match constraint {
@@ -2327,7 +2373,7 @@
                  _ => "",
              }
          }
-@@ -2750,8 +2864,10 @@
+@@ -2750,8 +2878,10 @@
              impl fmt::Display for Suffix<'_> {
                  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
                      match self.0 {
@@ -2340,7 +2386,7 @@
                              write!(f, " USING({})", display_comma_separated(attrs))
                          }
                          JoinConstraint::UsingAlias(columns, alias) => {
-@@ -2811,7 +2927,8 @@
+@@ -2811,7 +2941,8 @@
                  suffix(constraint)
              )),
              JoinOperator::CrossJoin(constraint) => f.write_fmt(format_args!(
@@ -2350,7 +2396,7 @@
                  self.relation,
                  suffix(constraint)
              )),
-@@ -2857,10 +2974,20 @@
+@@ -2857,10 +2988,20 @@
                  match_condition,
                  constraint,
              } => f.write_fmt(format_args!(
@@ -2372,21 +2418,21 @@
              JoinOperator::StraightJoin(constraint) => f.write_fmt(format_args!(
                  "STRAIGHT_JOIN {}{}",
                  self.relation,
-@@ -2921,6 +3048,13 @@
-         /// Condition used to match records in the `ASOF` join.
-         match_condition: Expr,
+@@ -2923,6 +3064,13 @@
          /// Additional constraint applied to the `ASOF` join.
-+        constraint: JoinConstraint,
-+    },
+         constraint: JoinConstraint,
+     },
 +    /// A left-preserving ASOF join, distinct from the inner ASOF form.
 +    LeftAsOf {
 +        /// Condition choosing the nearest matching row.
 +        match_condition: Expr,
 +        /// Equality or other additional ON constraint.
-         constraint: JoinConstraint,
-     },
++        constraint: JoinConstraint,
++    },
      /// `STRAIGHT_JOIN` (MySQL non-standard behavior)
-@@ -2950,6 +3084,10 @@
+     ///
+     /// See <https://dev.mysql.com/doc/refman/8.4/en/join.html>.
+@@ -2950,6 +3098,10 @@
      UsingAlias(Vec<ObjectName>, Ident),
      /// `NATURAL` join (columns matched automatically).
      Natural,
@@ -2397,7 +2443,7 @@
      /// No constraint specified (e.g. `CROSS JOIN`).
      None,
  }
-@@ -3188,7 +3326,26 @@
+@@ -3188,7 +3340,26 @@
          offset: Expr,
          /// The limit expression.
          limit: Expr,
@@ -2424,7 +2470,7 @@
  }
  
  impl fmt::Display for LimitClause {
-@@ -3214,6 +3371,31 @@
+@@ -3214,6 +3385,31 @@
              LimitClause::OffsetCommaLimit { offset, limit } => {
                  write!(f, " LIMIT {offset}, {limit}")
              }
@@ -2456,7 +2502,7 @@
          }
      }
  }
-@@ -3873,6 +4055,8 @@
+@@ -3873,6 +4069,8 @@
  /// Represents the two syntactic forms that `GROUP BY` can take, including
  /// `GROUP BY ALL` with optional modifiers and ordinary `GROUP BY <exprs>`.
  pub enum GroupByExpr {
@@ -2465,7 +2511,7 @@
      /// ALL syntax of [Snowflake], [DuckDB] and [ClickHouse].
      ///
      /// [Snowflake]: <https://docs.snowflake.com/en/sql-reference/constructs/group-by#label-group-by-all-columns>
-@@ -3890,6 +4074,13 @@
+@@ -3890,6 +4088,13 @@
  impl fmt::Display for GroupByExpr {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
          match self {
@@ -2638,10 +2684,12 @@
                  if let Some(leading_field) = &self.leading_field {
                      write!(f, " {leading_field}")?;
                  }
-@@ -598,6 +606,17 @@
+@@ -596,6 +604,17 @@
+             }
+         }
      }
- }
- 
++}
++
 +#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
 +#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 +#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -2651,11 +2699,9 @@
 +    Symmetric,
 +    /// Preserve the given ordering of the bounds.
 +    Asymmetric,
-+}
-+
+ }
+ 
  /// A field definition within a struct
- ///
- /// [BigQuery]: https://cloud.google.com/bigquery/docs/reference/standard-sql/data-types#struct_type
 @@ -609,6 +628,12 @@
      pub field_name: Option<Ident>,
      /// The field data type.
@@ -2788,10 +2834,11 @@
      /// Prefixed expression, e.g. introducer strings, projection prefix
      /// <https://dev.mysql.com/doc/refman/8.0/en/charset-introducer.html>
      /// <https://docs.snowflake.com/en/sql-reference/constructs/connect-by>
-@@ -1333,9 +1415,89 @@
+@@ -1332,10 +1414,90 @@
+         subquery: Box<Query>,
          /// Whether the `EXISTS` is negated (`NOT EXISTS`).
          negated: bool,
-     },
++    },
 +    /// Prefix uniqueness predicate over a row or query expression.
 +    Unique {
 +        /// Operand of the predicate.
@@ -2816,7 +2863,7 @@
 +        null_clause: Option<JsonNullClause>,
 +        /// Range of the whole call.
 +        span: Span,
-+    },
+     },
 +    /// Aggregate one key/value pair from each input row into an object.
 +    JsonObjectAgg {
 +        /// Object member supplied by each row.
@@ -3092,15 +3139,15 @@
              }
          }
          Ok(())
-@@ -2435,7 +2719,34 @@
+@@ -2435,9 +2719,36 @@
      /// indicates the shorthand form (e.g. `ROWS 1 PRECEDING`), which must
      /// behave the same as `end_bound = WindowFrameBound::CurrentRow`.
      pub end_bound: Option<WindowFrameBound>,
 -    // TBD: EXCLUDE
 +    /// Rows excluded after computing the frame bounds.
 +    pub exclusion: Option<WindowFrameExclusion>,
-+}
-+
+ }
+ 
 +/// An explicit SQL window frame exclusion.
 +#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 +#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -3125,9 +3172,11 @@
 +            Self::NoOthers => "EXCLUDE NO OTHERS",
 +        })
 +    }
- }
- 
++}
++
  impl Default for WindowFrame {
+     /// Returns default value for window frame
+     ///
 @@ -2447,6 +2758,7 @@
              units: WindowFrameUnits::Range,
              start_bound: WindowFrameBound::Preceding(None),
@@ -3258,10 +3307,12 @@
              FunctionArgumentClause::JsonReturningClause(returning_clause) => {
                  write!(f, "{returning_clause}")
              }
-@@ -8644,6 +9002,17 @@
+@@ -8642,6 +9000,17 @@
+     TRADITIONAL,
+     /// Tree-style explain output.
      TREE,
- }
- 
++}
++
 +/// Property tested by a SQL multiset predicate.
 +#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
 +#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -3271,11 +3322,9 @@
 +    Empty,
 +    /// Every element occurs at most once.
 +    ASet,
-+}
-+
+ }
+ 
  /// Optional type constraint for `IS JSON`.
- #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
- #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 @@ -9156,6 +9525,14 @@
  #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
  /// SQL option syntax used in table and server definitions.
@@ -3299,12 +3348,10 @@
              SqlOption::Clustered(c) => write!(f, "{c}"),
              SqlOption::Ident(ident) => {
                  write!(f, "{ident}")
-@@ -11323,8 +11701,67 @@
-     pub terse: bool,
-     /// Additional options controlling the SHOW output.
+@@ -11325,6 +11703,65 @@
      pub show_options: ShowStatementOptions,
-+}
-+
+ }
+ 
 +/// Array wrapping of a SQL/JSON query result.
 +#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 +#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -3316,8 +3363,8 @@
 +    Conditional,
 +    /// Always wrap the result in an array.
 +    Unconditional,
- }
- 
++}
++
 +impl Display for JsonWrapper {
 +    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 +        f.write_str(match self {
@@ -3367,7 +3414,40 @@
  /// MSSQL's json null clause
  ///
  /// ```plaintext
-@@ -11403,6 +11840,15 @@
+@@ -11391,6 +11828,32 @@
+     }
+ }
+ 
++/// A column listed on a DML target, optionally with an extended type.
++#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
++pub struct TargetColumn {
++    /// Possibly qualified column name.
++    pub name: ObjectName,
++    /// Extended column type, when supplied.
++    pub data_type: Option<DataType>,
++    /// Whether the declaration requires a non-null value.
++    pub not_null: bool,
++}
++
++impl fmt::Display for TargetColumn {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        self.name.fmt(f)?;
++        if let Some(ty) = &self.data_type {
++            write!(f, " {ty}")?;
++            if self.not_null {
++                f.write_str(" NOT NULL")?;
++            }
++        }
++        Ok(())
++    }
++}
++
+ /// Represents the referenced table in an `INSERT INTO` statement
+ #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+ #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+@@ -11403,6 +11866,25 @@
      /// ```
      TableName(#[cfg_attr(feature = "visitor", visit(with = "visit_relation"))] ObjectName),
  
@@ -3380,10 +3460,20 @@
 +        hints: Vec<OptimizerHint>,
 +    },
 +
++    /// A DML target with a parenthesized list of column declarations.
++    Extended {
++        /// Target to which the list applies.
++        target: Box<TableObject>,
++        /// Whether EXTEND preceded the list in the source.
++        explicit: bool,
++        /// Original column order and list delimiters.
++        columns: Parens<Vec<TargetColumn>>,
++    },
++
      /// Table specified as a function.
      /// Example:
      /// ```sql
-@@ -11426,6 +11872,13 @@
+@@ -11426,6 +11908,20 @@
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
          match self {
              Self::TableName(table_name) => write!(f, "{table_name}"),
@@ -3394,10 +3484,17 @@
 +                }
 +                Ok(())
 +            }
++            Self::Extended { target, explicit, columns } => {
++                target.fmt(f)?;
++                if *explicit {
++                    f.write_str(" EXTEND")?;
++                }
++                write!(f, " ({})", display_comma_separated(&columns.content))
++            }
              Self::TableFunction(func) => write!(f, "FUNCTION {func}"),
              Self::TableQuery(table_query) => write!(f, "({table_query})"),
          }
-@@ -12451,21 +12904,125 @@
+@@ -12451,23 +12947,127 @@
  #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
  #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
  #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -3433,8 +3530,8 @@
 +        /// Original comment span, including delimiters.
 +        span: Span,
 +    },
-+}
-+
+ }
+ 
 +/// One named optimizer hint with homogeneous options.
 +#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 +#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -3535,10 +3632,12 @@
 +            }
 +        }
 +    }
- }
- 
++}
++
  /// The commentary style of an [optimizer hint](OptimizerHint)
-@@ -12485,22 +13042,21 @@
+ #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+ #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+@@ -12485,22 +13085,21 @@
  }
  
  impl fmt::Display for OptimizerHint {
@@ -3550,18 +3649,18 @@
 -                f.write_str("+")?;
 -                f.write_str(&self.text)?;
 -                f.write_str("\n")
-+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-+        match self {
-+            Self::Structured { hints, .. } => {
-+                write!(f, "/*+ {} */", display_comma_separated(hints))
-             }
+-            }
 -            OptimizerHintStyle::MultiLine => {
 -                f.write_str("/*")?;
 -                f.write_str(&self.prefix)?;
 -                f.write_str("+")?;
 -                f.write_str(&self.text)?;
 -                f.write_str("*/")
--            }
++    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        match self {
++            Self::Structured { hints, .. } => {
++                write!(f, "/*+ {} */", display_comma_separated(hints))
+             }
 +            Self::Raw {
 +                prefix,
 +                text,
