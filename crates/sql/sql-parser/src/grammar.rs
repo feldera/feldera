@@ -6,8 +6,8 @@
 use sqlparser_064::{
     ast::{
         AccessExpr, BinaryOperator, DataType, Expr, FunctionArgumentClause, FunctionArguments,
-        GroupByExpr, NamedWindowExpr, ObjectNamePart, PivotValueSource, Select, Spanned, Subscript,
-        TableFactor, UnaryOperator, Value, WindowFrameUnits, WindowSpec, WindowType,
+        GroupByExpr, ObjectNamePart, PivotValueSource, Select, Spanned, Subscript, TableFactor,
+        UnaryOperator, Value,
     },
     keywords::Keyword,
     parser::{Parser, ParserError},
@@ -136,14 +136,6 @@ pub(super) fn ambiguous_table_arguments(tokens: &[TokenWithSpan]) -> HashMap<Loc
 }
 
 pub(super) fn select(select: &Select) -> ControlFlow<ParserError> {
-    if select.named_window.iter().any(
-        |window| matches!(&window.1, NamedWindowExpr::WindowSpec(spec) if !window_allowed(spec)),
-    ) {
-        return ControlFlow::Break(super::diagnostic::at(
-            "GROUPS window frames are outside the Feldera grammar",
-            select.span().start,
-        ));
-    }
     let has_group = !matches!(&select.group_by,
         GroupByExpr::Expressions(expressions, modifiers)
             if expressions.is_empty() && modifiers.is_empty());
@@ -207,17 +199,8 @@ pub(super) fn expression(expression: &Expr) -> ControlFlow<ParserError> {
         {
             "array slices are outside the Feldera grammar"
         }
-        Expr::Windowed { window, .. } if matches!(window.as_ref(), WindowType::WindowSpec(spec) if !window_allowed(spec)) => {
-            "GROUPS window frames are outside the Feldera grammar"
-        }
         Expr::Function(function) if !function_arguments_allowed(function) => {
             "function argument clause is outside the Feldera grammar"
-        }
-        Expr::Function(function)
-            if matches!(&function.over,
-            Some(WindowType::WindowSpec(spec)) if !window_allowed(spec)) =>
-        {
-            "GROUPS window frames are outside the Feldera grammar"
         }
         Expr::CompoundFieldAccess { access_chain, .. }
             if access_chain.iter().any(|access| {
@@ -240,9 +223,6 @@ pub(super) fn expression(expression: &Expr) -> ControlFlow<ParserError> {
         {
             "INTERVAL requires a nonempty literal"
         }
-        Expr::Lambda(lambda) if lambda.params.iter().any(|param| param.data_type.is_some()) => {
-            "lambda parameters cannot declare types"
-        }
         Expr::Function(function)
             if matches!(function.name.0.as_slice(),
             [ObjectNamePart::Identifier(name)]
@@ -252,18 +232,7 @@ pub(super) fn expression(expression: &Expr) -> ControlFlow<ParserError> {
         }
         _ => return ControlFlow::Continue(()),
     };
-    // Upstream's Spanned implementation has no Lambda arm. Use its original
-    // parameter token, rather than an empty expression span or invented offset.
-    let start = match expression {
-        Expr::Lambda(lambda) => lambda
-            .params
-            .first()
-            .map_or(expression.span().start, |parameter| {
-                parameter.name.span.start
-            }),
-        _ => expression.span().start,
-    };
-    ControlFlow::Break(super::diagnostic::at(reason, start))
+    ControlFlow::Break(super::diagnostic::at(reason, expression.span().start))
 }
 
 pub(super) fn table_factor(table: &TableFactor) -> ControlFlow<ParserError> {
@@ -305,12 +274,6 @@ pub(super) fn table_factor(table: &TableFactor) -> ControlFlow<ParserError> {
         }
     }
     ControlFlow::Continue(())
-}
-
-fn window_allowed(spec: &WindowSpec) -> bool {
-    spec.window_frame
-        .as_ref()
-        .is_none_or(|frame| frame.units != WindowFrameUnits::Groups)
 }
 
 fn function_arguments_allowed(function: &sqlparser_064::ast::Function) -> bool {

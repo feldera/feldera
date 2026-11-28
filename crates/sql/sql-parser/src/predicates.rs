@@ -48,10 +48,13 @@ pub(super) fn prefix_not(parser: &mut Parser) -> Result<Expr, ParserError> {
 }
 
 pub(super) fn ends_expression(parser: &Parser) -> bool {
+    if parser.peek_token_ref().token == Token::Arrow {
+        return true;
+    }
     let first = keyword(parser.peek_token_ref());
     let next = parser.peek_nth_token_ref(1);
     match first {
-        Keyword::AT | Keyword::REGEXP => true,
+        Keyword::AT | Keyword::REGEXP | Keyword::COLLATE | Keyword::OPERATOR => true,
         Keyword::NOT => keyword(next) == Keyword::REGEXP,
         Keyword::IS => {
             !matches!(

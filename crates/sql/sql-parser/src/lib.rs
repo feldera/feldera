@@ -19,11 +19,12 @@ mod decimal;
 pub use decimal::plain_decimal;
 mod diagnostic;
 mod dml;
-pub use diagnostic::{syntax_diagnostic, SyntaxDiagnostic};
+pub use diagnostic::{SyntaxDiagnostic, syntax_diagnostic};
 mod expression_policy;
 mod functions;
 mod grammar;
 mod hints;
+mod lambda;
 mod lateness;
 mod pagination;
 mod predicates;
@@ -240,7 +241,10 @@ impl Dialect for FelderaDialect {
         if *keyword == Keyword::PARTITION {
             return false;
         }
-        explicit || *keyword == Keyword::END || self.is_column_alias(keyword, parser)
+        explicit
+            || *keyword == Keyword::END
+            || (!matches!(keyword, Keyword::WINDOW | Keyword::QUALIFY)
+                && self.is_column_alias(keyword, parser))
     }
 
     fn is_table_alias(&self, keyword: &Keyword, _parser: &mut Parser) -> bool {
@@ -405,9 +409,18 @@ impl Dialect for FelderaDialect {
     fn supports_unicode_string_literal(&self) -> bool {
         true
     }
-    fn supports_lambda_functions(&self) -> bool {
-        true
+    fn supports_long_arrow_operator(&self) -> bool {
+        false
     }
+
+    fn supports_expression_collation(&self) -> bool {
+        false
+    }
+
+    fn supports_groups_window_frame(&self) -> bool {
+        false
+    }
+
     fn uses_calcite_numeric_tokens(&self) -> bool {
         true
     }

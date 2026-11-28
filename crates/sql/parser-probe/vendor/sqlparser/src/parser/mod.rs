@@ -1484,7 +1484,10 @@ impl<'a> Parser<'a> {
         // Parse an optional collation cast operator following `expr`.
         //
         // For example (MSSQL): t1.a COLLATE Latin1_General_CI_AS
-        if !self.in_column_definition_state() && self.parse_keyword(Keyword::COLLATE) {
+        if self.dialect.supports_expression_collation()
+            && !self.in_column_definition_state()
+            && self.parse_keyword(Keyword::COLLATE)
+        {
             expr = Expr::Collate {
                 expr: Box::new(expr),
                 collation: self.parse_object_name(false)?,
@@ -2800,7 +2803,7 @@ impl<'a> Parser<'a> {
             Token::Word(w) => match w.keyword {
                 Keyword::ROWS => Ok(WindowFrameUnits::Rows),
                 Keyword::RANGE => Ok(WindowFrameUnits::Range),
-                Keyword::GROUPS => Ok(WindowFrameUnits::Groups),
+                Keyword::GROUPS if self.dialect.supports_groups_window_frame() => Ok(WindowFrameUnits::Groups),
                 _ => self.expected("ROWS, RANGE, GROUPS", next_token)?,
             },
             _ => self.expected("ROWS, RANGE, GROUPS", next_token),
@@ -22230,8 +22233,7 @@ impl<'a> Parser<'a> {
                         | Keyword::ORDER
                         | Keyword::ROWS
                         | Keyword::RANGE
-                        | Keyword::GROUPS
-                ) =>
+                ) && (w.keyword != Keyword::GROUPS || !self.dialect.supports_groups_window_frame()) =>
             {
                 self.parse_optional_ident()?
             }

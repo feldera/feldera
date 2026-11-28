@@ -12,19 +12,8 @@ use sqlparser_064::{
 };
 
 fn operand(parser: &mut Parser) -> Result<Expr, ParserError> {
-    let start = parser.index();
     let expr = parser.parse_expr()?;
     super::reject::validate_non_query(&expr, Some(parser))?;
-    if matches!(expr, Expr::Lambda(_)) {
-        // A lambda may be an argument of a nested routine call, but SQL/JSON
-        // consumes ordinary value expressions at this level.
-        if let Some(arrow) = (start..parser.index())
-            .map(|i| parser.token_at(i))
-            .find(|t| t.token == Token::Arrow)
-        {
-            return parser.expected_ref("a JSON operand", arrow);
-        }
-    }
     Ok(expr)
 }
 

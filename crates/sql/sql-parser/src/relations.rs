@@ -187,6 +187,10 @@ pub(super) fn function_argument(parser: &mut Parser) -> Option<Result<FunctionAr
     }
     let named = matches!(parser.peek_token().token, Token::Word(_))
         && parser.peek_nth_token(1).token == Token::RArrow;
+    match super::lambda::argument(parser, named) {
+        Ok(None) => {}
+        result => return result.transpose(),
+    }
     let offset = if named { 2 } else { 0 };
     let first = parser.peek_nth_token_ref(offset);
     if matches!(first.token, Token::Plus | Token::Minus)

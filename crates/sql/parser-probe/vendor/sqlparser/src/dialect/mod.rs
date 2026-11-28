@@ -672,6 +672,21 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Whether `->>` is one operator token. Otherwise `->` and `>` are separate tokens.
+    fn supports_long_arrow_operator(&self) -> bool {
+        true
+    }
+
+    /// Whether COLLATE may follow a value expression.
+    fn supports_expression_collation(&self) -> bool {
+        true
+    }
+
+    /// Whether GROUPS introduces a window frame.
+    fn supports_groups_window_frame(&self) -> bool {
+        true
+    }
+
     /// Returns true if the dialect supports lambda functions, for example:
     ///
     /// ```sql

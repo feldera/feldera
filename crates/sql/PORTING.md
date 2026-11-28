@@ -283,6 +283,14 @@ All 152 directed verdicts matched Java. All 75 accepted cases and all 8,571
 frozen programs retained their Java AST. The shared rejection suite reached
 1,036 of 1,061 matching diagnostics.
 
+The parser recognizes lambda parameters at the start of a routine argument,
+including an empty parameter list. On 162 directed cases all verdicts matched
+Java, and all 52 shared acceptances retained their AST. Rejection starts
+matched on 108 of the 110 rejected inputs. The parser also recognizes GROUPS
+as a window name and COLLATE and OPERATOR as projection aliases. The shared
+rejection suite reached 1,047 of 1,061 matching diagnostics, and all 8,571
+frozen programs retained their Java AST after formatting.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

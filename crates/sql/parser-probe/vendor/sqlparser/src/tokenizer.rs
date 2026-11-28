@@ -1785,7 +1785,9 @@ impl<'a> Tokenizer<'a> {
                         Some('>') => {
                             chars.next();
                             match chars.peek() {
-                                Some('>') => self.consume_for_binop(chars, "->>", Token::LongArrow),
+                                Some('>') if self.dialect.supports_long_arrow_operator() => {
+                                    self.consume_for_binop(chars, "->>", Token::LongArrow)
+                                }
                                 _ => self.start_binop(chars, "->", Token::Arrow),
                             }
                         }

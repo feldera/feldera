@@ -236,3 +236,44 @@ fn implicit_aliases_end_the_predicate_in_select_lists() {
         );
     }
 }
+
+#[test]
+fn lambdas_are_direct_call_arguments_with_untyped_parameters() {
+    for sql in [
+        "SELECT f(() -> 1)",
+        "SELECT f(fn_arg => (x, y) -> g(x, z -> z + y))",
+        "SELECT f(x -> 1 + (SELECT 2))",
+    ] {
+        let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(
+            emit_statements(&parse(&formatted[0]).unwrap()).unwrap(),
+            formatted
+        );
+    }
+    for sql in [
+        "SELECT x -> x",
+        "SELECT f((x -> x))",
+        "SELECT f(x INT -> x)",
+        "SELECT f(x -> (SELECT 1))",
+        "SELECT f(x ->> y)",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn words_that_introduce_foreign_operators_can_be_names() {
+    for (source, expected) in [
+        ("SELECT x COLLATE FROM t", "SELECT x AS COLLATE FROM t"),
+        ("SELECT x OPERATOR FROM t", "SELECT x AS OPERATOR FROM t"),
+        (
+            "SELECT sum(x) OVER (GROUPS) FROM t",
+            "SELECT sum(x) OVER (GROUPS) FROM t",
+        ),
+    ] {
+        assert_eq!(
+            emit_statements(&parse(source).unwrap()).unwrap(),
+            [expected]
+        );
+    }
+}

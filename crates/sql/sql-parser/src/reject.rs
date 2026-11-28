@@ -2,16 +2,13 @@
 
 use sqlparser_064::{
     ast::{
-        DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart,
-        ObjectType, Query, Select, Set, Spanned, Statement, TableFactor, Visit, Visitor,
+        DataType, Expr, ObjectNamePart, ObjectType, Query, Select, Set, Spanned, Statement,
+        TableFactor, Visit, Visitor,
     },
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan},
 };
-use std::{
-    collections::{HashMap, HashSet},
-    ops::ControlFlow,
-};
+use std::{collections::HashMap, ops::ControlFlow};
 
 struct NoQueries<'a, 'sql>(Option<&'a Parser<'sql>>);
 
@@ -47,7 +44,7 @@ pub(super) fn validate_non_query(
         Expr::Tuple(fields) => {
             return fields
                 .iter()
-                .try_for_each(|field| validate_non_query(field, parser))
+                .try_for_each(|field| validate_non_query(field, parser));
         }
         Expr::Function(_)
         | Expr::Case { .. }
@@ -97,7 +94,6 @@ impl Visitor for NoQueries<'_, '_> {
 
 pub(super) struct ScopedChecks {
     ambiguous_table_arguments: HashMap<Location, Location>,
-    lambda_arguments: HashSet<(u64, u64)>,
     typed_literal_context: Vec<bool>,
     pub(super) statement_start: Location,
 }
@@ -106,23 +102,8 @@ impl ScopedChecks {
     pub(super) fn new(tokens: &[TokenWithSpan]) -> Self {
         Self {
             ambiguous_table_arguments: super::grammar::ambiguous_table_arguments(tokens),
-            lambda_arguments: HashSet::new(),
             typed_literal_context: Vec::new(),
             statement_start: Location::new(0, 0),
-        }
-    }
-
-    fn allow_lambda_arguments(&mut self, args: &[FunctionArg]) {
-        for arg in args {
-            let (FunctionArg::Unnamed(arg)
-            | FunctionArg::Named { arg, .. }
-            | FunctionArg::ExprNamed { arg, .. }) = arg;
-            if let FunctionArgExpr::Expr(Expr::Lambda(lambda)) = arg {
-                if let Some(parameter) = lambda.params.first() {
-                    let start = parameter.name.span.start;
-                    self.lambda_arguments.insert((start.line, start.column));
-                }
-            }
         }
     }
 }
@@ -132,13 +113,6 @@ impl Visitor for ScopedChecks {
 
     fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
         super::grammar::table_factor(table)?;
-        match table {
-            TableFactor::Table {
-                args: Some(args), ..
-            } => self.allow_lambda_arguments(&args.args),
-            TableFactor::Function { args, .. } => self.allow_lambda_arguments(args),
-            _ => (),
-        }
         if let TableFactor::Table {
             name,
             with_hints,
@@ -258,27 +232,6 @@ impl Visitor for ScopedChecks {
         self.typed_literal_context
             .push(matches!(expression, Expr::TypedString(_)));
         super::grammar::expression(expression)?;
-        // Calcite admits lambdas as direct function arguments, not as arbitrary
-        // value expressions. Token locations identify these original AST nodes.
-        if let Expr::Lambda(lambda) = expression {
-            let start = lambda
-                .params
-                .first()
-                .map_or(self.statement_start, |p| p.name.span.start);
-            if !self.lambda_arguments.contains(&(start.line, start.column)) {
-                return ControlFlow::Break(super::diagnostic::at(
-                    "lambda expressions require a direct function argument context",
-                    start,
-                ));
-            }
-        }
-        if let Expr::Function(function) = expression {
-            for arguments in [&function.args, &function.parameters] {
-                if let FunctionArguments::List(arguments) = arguments {
-                    self.allow_lambda_arguments(&arguments.args);
-                }
-            }
-        }
         if let Expr::TypedString(literal) = expression {
             if matches!(
                 literal.data_type,
@@ -336,7 +289,7 @@ mod tests {
         for (sql, line, column) in [
             ("SELECT 1;\n -- prior statement\n COMMIT", 3, 2),
             ("SELECT 1;\nSELECT EXTRACT(YEAR FROMx)", 2, 21),
-            ("SELECT 1;\nSELECT transform(a, b INT -> b+1)", 2, 21),
+            ("SELECT 1;\nSELECT transform(a, b INT -> b+1)", 2, 23),
             ("SELECT 1;\nSET x = 1 + 2", 2, 11),
             ("SELECT '🦀';\nSELECT U&\"broken\\\"", 2, 8),
             ("DECLARE RECURSIVE VIEW v(x INT) trailing", 1, 33),
