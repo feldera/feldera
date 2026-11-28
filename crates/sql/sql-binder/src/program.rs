@@ -13,9 +13,10 @@ mod names;
 mod order;
 mod rounding;
 mod source;
+mod string_scalar;
 mod string_slice;
 mod table;
-mod temporal_text;
+mod text_function;
 mod timestamp_diff;
 
 pub use table::bind_table_program;
@@ -416,12 +417,15 @@ fn constant_call(
         )
         .map(Some);
     }
+    if let Some(function) = string_scalar::Function::named(&name) {
+        return function.bind(program, &name, &arguments, fold).map(Some);
+    }
     if matches!(name.as_str(), "LEFT" | "RIGHT" | "SUBSTR" | "SUBSTRING") {
         return string_slice::bind(program, &name, &arguments, fold).map(Some);
     }
     let position = || tokens.call_position(function.name.span(), enclosing);
-    if let Some(function) = feldera_sql_rel_model::operators::TemporalTextFunction::named(&name) {
-        return temporal_text::bind(program, function, &arguments, tokens, position()?, fold)
+    if let Some(function) = feldera_sql_rel_model::operators::TextFunction::named(&name) {
+        return text_function::bind(program, function, &arguments, tokens, position()?, fold)
             .map(Some);
     }
     if matches!(name.as_str(), "ARRAY_LENGTH" | "ARRAY_SIZE" | "CARDINALITY") {

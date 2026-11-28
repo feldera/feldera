@@ -1,9 +1,9 @@
-//! The Feldera datetime text functions stay as calls in the relational plan.
+//! Feldera text functions that remain calls in the relational plan.
 
 use super::OperatorObject;
 use crate::{
     source::Origin,
-    types::{CharacterMetadata, Precision, SqlType, TimeZone, TypeKind},
+    types::{CharacterMetadata, IntegerWidth, Precision, SqlType, TimeZone, TypeKind},
 };
 
 const CLASS_PREFIX: &str =
@@ -57,10 +57,11 @@ impl TemporalKind {
 enum Operation {
     Parse(TemporalKind),
     Format(TemporalKind),
+    SplitPart,
 }
 
 /// One SQL signature and its matching identity in the S1 operator registry.
-pub struct TemporalTextFunction {
+pub struct TextFunction {
     pub sql_name: &'static str,
     registry_suffix: &'static str,
     operation: Operation,
@@ -69,32 +70,37 @@ pub struct TemporalTextFunction {
 use Operation::{Format, Parse};
 use TemporalKind::{Date, Time, Timestamp};
 
-const FUNCTIONS: &[TemporalTextFunction] = &[
-    TemporalTextFunction::new(
+const FUNCTIONS: &[TextFunction] = &[
+    TextFunction::new(
+        "SPLIT_PART",
+        "SplitPartFunction#split_part",
+        Operation::SplitPart,
+    ),
+    TextFunction::new(
         "FORMAT_DATE",
         "FormatDateFunction#format_date",
         Format(Date),
     ),
-    TemporalTextFunction::new(
+    TextFunction::new(
         "FORMAT_TIME",
         "FormatTimeFunction#format_time",
         Format(Time),
     ),
-    TemporalTextFunction::new(
+    TextFunction::new(
         "FORMAT_TIMESTAMP",
         "FormatTimestampFunction#format_timestamp",
         Format(Timestamp),
     ),
-    TemporalTextFunction::new("PARSE_DATE", "ParseDateFunction#parse_date", Parse(Date)),
-    TemporalTextFunction::new("PARSE_TIME", "ParseTimeFunction#parse_time", Parse(Time)),
-    TemporalTextFunction::new(
+    TextFunction::new("PARSE_DATE", "ParseDateFunction#parse_date", Parse(Date)),
+    TextFunction::new("PARSE_TIME", "ParseTimeFunction#parse_time", Parse(Time)),
+    TextFunction::new(
         "PARSE_TIMESTAMP",
         "ParseTimestampFunction#parse_timestamp",
         Parse(Timestamp),
     ),
 ];
 
-impl TemporalTextFunction {
+impl TextFunction {
     const fn new(
         sql_name: &'static str,
         registry_suffix: &'static str,
@@ -138,7 +144,7 @@ impl TemporalTextFunction {
                 "TIME(9)",
             ),
             Format(Timestamp) => (Timestamp.result(), "TIMESTAMP(6)"),
-            Parse(_) => return None,
+            Parse(_) | Operation::SplitPart => return None,
         })
     }
 
@@ -146,23 +152,43 @@ impl TemporalTextFunction {
         matches!(self.operation, Parse(_))
     }
 
-    pub fn result(&self, pattern: &SqlType, value: &SqlType) -> Option<SqlType> {
-        let text = |kind: &TypeKind| matches!(kind, TypeKind::Character { .. } | TypeKind::Null {});
-        if !text(&pattern.kind) {
-            return None;
-        }
-        let (kind, nullable) = match self.operation {
-            Parse(temporal) if text(&value.kind) => (temporal.result(), true),
-            Format(temporal)
-                if temporal.matches(&value.kind) || matches!(value.kind, TypeKind::Null {}) =>
+    pub fn is_split_part(&self) -> bool {
+        matches!(self.operation, Operation::SplitPart)
+    }
+
+    /// Infer the Rex result from the operands after SQL validation and coercion.
+    pub fn result(&self, args: &[&SqlType]) -> Option<SqlType> {
+        let text = |ty: &SqlType| matches!(ty.kind, TypeKind::Character { .. } | TypeKind::Null {});
+        let varchar = || TypeKind::Character {
+            fixed: false,
+            length: Precision::Unspecified,
+            metadata: CharacterMetadata::implicit(),
+        };
+        let (kind, nullable) = match (self.operation, args) {
+            (Parse(temporal), [pattern, value]) if text(pattern) && text(value) => {
+                (temporal.result(), true)
+            }
+            (Format(temporal), [pattern, value])
+                if text(pattern)
+                    && (temporal.matches(&value.kind)
+                        || matches!(value.kind, TypeKind::Null {})) =>
+            {
+                (varchar(), pattern.nullable || value.nullable)
+            }
+            (Operation::SplitPart, [input, delimiter, index])
+                if text(input)
+                    && text(delimiter)
+                    && matches!(
+                        index.kind,
+                        TypeKind::Integer {
+                            width: IntegerWidth::I32,
+                            signed: true
+                        } | TypeKind::Null {}
+                    ) =>
             {
                 (
-                    TypeKind::Character {
-                        fixed: false,
-                        length: Precision::Unspecified,
-                        metadata: CharacterMetadata::implicit(),
-                    },
-                    pattern.nullable || value.nullable,
+                    varchar(),
+                    input.nullable || delimiter.nullable || index.nullable,
                 )
             }
             _ => return None,

@@ -5,9 +5,9 @@
 //! Object IDs preserve sharing without interning equal declarations by name.
 
 mod date_diff;
-mod temporal_text;
+mod text_function;
 pub use date_diff::DateDiffUnit;
-pub use temporal_text::TemporalTextFunction;
+pub use text_function::TextFunction;
 
 use crate::{
     TypeId, TypeTable, ValidationError,
@@ -135,8 +135,7 @@ pub enum ComponentPositions {
 }
 
 /// Registry key used at S1 for Feldera's ABS function.
-pub const ABS_KEY: &str =
-    "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$AbsFunction#abs";
+pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$AbsFunction#abs";
 
 impl OperatorObject {
     pub fn array_constructor() -> Self {

@@ -1,4 +1,4 @@
-//! Lower Feldera's datetime formatting and parsing calls over literal operands.
+//! Lower Feldera text functions over literal operands.
 
 use super::literal::ProjectedLiteral;
 use crate::{
@@ -11,51 +11,36 @@ use feldera_sql_rel_model::{
     expression_objects::ObjectKind,
     expressions::ExprId,
     literals::LiteralValue,
-    operators::TemporalTextFunction,
+    operators::TextFunction,
     program::Program,
     types::{SqlType, TypeKind},
 };
 use serde_json::Value;
 
-fn lower_argument(literal: &ProjectedLiteral, ids: &mut Ids, parse: bool) -> Result<Value, Error> {
-    let value = literal.lower(ids)?;
-    if parse && matches!(literal.ty.kind, TypeKind::Null {}) {
-        let mut cast = ids.generated("DBSPCastExpression");
-        cast["source"] = value;
-        cast["type"] = ids.singleton(CircuitType::String, "STRING", true);
-        cast["safe"] = "SqlUnsafe".into();
-        return Ok(cast);
-    }
-    Ok(value)
-}
-
-pub(super) struct TemporalCall {
-    function: &'static TemporalTextFunction,
-    arguments: [ProjectedLiteral; 2],
+pub(super) struct TextCall {
+    function: &'static TextFunction,
+    arguments: Vec<ProjectedLiteral>,
     result: SqlType,
 }
 
-impl TemporalCall {
+impl TextCall {
     pub(super) fn resolve(
         program: &Program,
-        function: &'static TemporalTextFunction,
+        function: &'static TextFunction,
         args: &[ExprId],
         result: &SqlType,
     ) -> Result<Self, Error> {
-        let &[pattern, value] = args else {
-            return Err(Error("datetime text functions require two operands".into()));
-        };
         let ty = |id: ExprId| {
             &program.table.type_table.types
                 [program.expressions.expressions[id.0 as usize].ty.0 as usize]
         };
         if !function
-            .result(ty(pattern), ty(value))
+            .result(&args.iter().copied().map(ty).collect::<Vec<_>>())
             .is_some_and(|inferred| {
                 inferred.kind == result.kind && inferred.nullable == result.nullable
             })
         {
-            return Err(Error("invalid datetime text function signature".into()));
+            return Err(Error(format!("invalid {} signature", function.sql_name)));
         }
         let literal = |id| match ProjectedLiteral::wrapped(program, id)? {
             Some(value) => Ok(value),
@@ -63,27 +48,33 @@ impl TemporalCall {
         };
         Ok(Self {
             function,
-            arguments: [literal(pattern)?, literal(value)?],
+            arguments: args
+                .iter()
+                .copied()
+                .map(literal)
+                .collect::<Result<_, _>>()?,
             result: result.clone(),
         })
     }
 
-    pub(super) fn sql(&self) -> String {
-        let [a, b] = &self.arguments;
-        format!(
-            "{}({}, {})",
-            self.function.sql_name, a.value.sql, b.value.sql
-        )
-    }
-
-    pub(super) fn digest(&self) -> String {
-        let [a, b] = &self.arguments;
-        format!(
-            "{}({}, {})",
-            self.function.sql_name.to_ascii_lowercase(),
-            a.digest,
-            b.digest
-        )
+    pub(super) fn render(&self, sql: bool) -> String {
+        let args = self
+            .arguments
+            .iter()
+            .map(|arg| {
+                if sql {
+                    arg.value.sql.as_str()
+                } else {
+                    arg.digest.as_str()
+                }
+            })
+            .collect::<Vec<_>>();
+        let name = self.function.sql_name;
+        if sql {
+            format!("{name}({})", args.join(", "))
+        } else {
+            format!("{}({})", name.to_ascii_lowercase(), args.join(", "))
+        }
     }
 
     pub(super) fn lower(
@@ -104,18 +95,24 @@ impl TemporalCall {
             let mut ty = ColumnLayout::scalar(&self.result)?.node(ids);
             return literal.expression(ids, &self.result, &mut ty, None);
         }
-        let [a, b] = &self.arguments;
-        let suffix = |arg: &ProjectedLiteral| if arg.ty.nullable { "N" } else { "_" };
-        let name = format!(
-            "{}{}{}",
-            self.function.sql_name.to_ascii_lowercase(),
-            suffix(a),
-            suffix(b)
-        );
-        let args = vec![
-            lower_argument(a, ids, parse)?,
-            lower_argument(b, ids, parse)?,
-        ];
+        let mut name = self.function.sql_name.to_ascii_lowercase();
+        let mut args = Vec::with_capacity(self.arguments.len());
+        for (index, literal) in self.arguments.iter().enumerate() {
+            name.push(if literal.ty.nullable { 'N' } else { '_' });
+            let mut value = literal.lower(ids)?;
+            if matches!(literal.ty.kind, TypeKind::Null {}) {
+                if self.function.is_split_part() && index == 2 {
+                    value = expression.cast_null_index(ids, value);
+                } else if parse || self.function.is_split_part() {
+                    let mut cast = ids.generated("DBSPCastExpression");
+                    cast["source"] = value;
+                    cast["type"] = ids.singleton(CircuitType::String, "STRING", true);
+                    cast["safe"] = "SqlUnsafe".into();
+                    value = cast;
+                }
+            }
+            args.push(value);
+        }
         Ok(expression.apply(ids, &name, args))
     }
 }
@@ -146,7 +143,7 @@ pub(super) fn check_format(
     };
     if registry != "feldera-s1-builtins"
         || registry_version != "1"
-        || TemporalTextFunction::from_key(key).is_none()
+        || TextFunction::from_key(key).is_none()
     {
         return;
     }

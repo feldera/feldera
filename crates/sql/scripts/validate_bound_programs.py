@@ -172,6 +172,22 @@ ROUNDING_CASES = {
     "round_array_projection": "CREATE VIEW v AS SELECT ARRAY[1,2], ROUND(1.555), TRUNCATE(19,-1);",
 }
 
+STRING_FUNCTION_CASES = {
+    "split_part_index": "CREATE VIEW v AS SELECT SPLIT_PART('a~~b~~', '~~', -2), "
+                       "SPLIT_PART('abc', '', 0), SPLIT_PART('abc', 'abc', 2);",
+    "split_part_null": "CREATE VIEW v AS SELECT SPLIT_PART(NULL, 'x', 1), SPLIT_PART('x', NULL, 1), "
+                      "SPLIT_PART('x', 'y', NULL), SPLIT_PART('x', 'y', CAST(NULL AS INTEGER));",
+    "split_part_unicode": "CREATE VIEW v AS SELECT SPLIT_PART('猫🐍猫', '🐍', 2);",
+    "string_length_aliases": "CREATE VIEW v AS SELECT LEN('é '), LENGTH(''), CHAR_LENGTH(NULL), "
+                            "CHARACTER_LENGTH(CAST(NULL AS CHAR(7))), ASCII('猫'), ASCII('');",
+    "string_case": "CREATE VIEW v AS SELECT REVERSE('é a'), UPPER('a-Z'), LOWER('ABC '), "
+                   "INITCAP('99HELLO éWORLD'), REVERSE(CAST(NULL AS CHAR(2)));",
+    "string_hash_bytes": "CREATE VIEW v AS SELECT MD5('Féldera'), MD5(X'FFAB'), MD5(NULL), "
+                         "OCTET_LENGTH(X'00FF'), OCTET_LENGTH('é'), OCTET_LENGTH(CAST(NULL AS VARCHAR(4)));",
+    "string_binary_coercion": "CREATE VIEW v AS SELECT LENGTH(X'01AB'), REVERSE(X'FF01'), "
+                              "UPPER(X'9A'), ASCII(X'03');",
+}
+
 STRING_SLICE_CASES = {
     "slice_unicode": "CREATE VIEW v AS SELECT LEFT('éhéllo', 2), RIGHT('éhéllo', 3),"
                      " SUBSTRING('éhéllo' FROM -1 FOR 4), SUBSTR('éhéllo', -2, 1);",
@@ -257,6 +273,7 @@ CASES = {
     **NULL_AND_COMPARISON_CASES,
     "aggregate_known_null": "CREATE TABLE t(a INT, b INT); CREATE VIEW v AS SELECT SUM(a) AS s FROM t WHERE a IS NULL;",
     **GROUPING_CASES,
+    **STRING_FUNCTION_CASES,
     **STRING_SLICE_CASES,
     **ROUNDING_CASES,
     **TEMPORAL_TEXT_CASES,

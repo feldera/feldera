@@ -1,7 +1,6 @@
 //! Bounded byte operations. Binary indices count bytes, not Unicode characters.
 
 use crate::model::{Refusal, Result, SqlType, Value, unsupported};
-use md5::{Digest, Md5};
 use std::fmt::Write;
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -25,7 +24,8 @@ pub(crate) fn parse(text: &str) -> Result<Vec<u8>> {
         .collect())
 }
 
-pub(crate) fn format(bytes: &[u8]) -> String {
+/// Lowercase hexadecimal used by the SQL binary-to-character cast.
+pub fn hex_bytes(bytes: &[u8]) -> String {
     let mut result = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         write!(result, "{byte:02x}").expect("writing to String cannot fail");
@@ -100,8 +100,8 @@ pub(crate) fn evaluate(name: &str, values: &[Value]) -> Result<Value> {
             Ok(Value::Binary(result))
         }
         ("OCTET_LENGTH", [Value::Binary(bytes)]) => Ok(Value::Int(bytes.len() as i128)),
-        ("TO_HEX", [Value::Binary(bytes)]) => Ok(Value::String(format(bytes))),
-        ("MD5", [Value::Binary(bytes)]) => Ok(Value::String(format!("{:x}", Md5::digest(bytes)))),
+        ("TO_HEX", [Value::Binary(bytes)]) => Ok(Value::String(hex_bytes(bytes))),
+        ("MD5", [Value::Binary(bytes)]) => Ok(Value::String(crate::strings::md5_hex(bytes))),
         ("STARTS_WITH", [Value::Binary(bytes), Value::Binary(prefix)]) => {
             Ok(Value::Bool(bytes.starts_with(prefix)))
         }

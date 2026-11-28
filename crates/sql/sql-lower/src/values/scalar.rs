@@ -84,14 +84,9 @@ impl ScalarLiteral {
                 value.to_string(),
                 value.to_string().to_uppercase(),
             ),
-            (
-                TypeKind::Character {
-                    length: Precision::Specified(_),
-                    metadata,
-                    ..
-                },
-                LiteralValue::Character { value },
-            ) if *metadata == CharacterMetadata::implicit() => {
+            (TypeKind::Character { metadata, .. }, LiteralValue::Character { value })
+                if *metadata == CharacterMetadata::implicit() =>
+            {
                 let text = format!("_UTF-8'{}'", value.replace('\'', "''"));
                 (
                     payload("DBSPStringLiteral", value.as_str().into(), true),

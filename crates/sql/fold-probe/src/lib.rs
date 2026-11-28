@@ -22,9 +22,11 @@ mod temporal;
 mod temporal_rounding;
 mod uuid;
 
+pub use binary::hex_bytes;
 pub use math::trigonometric_kernel;
 pub use model::{Expression, Refusal, SqlType};
 pub use profile::SemanticsProfile;
+pub use strings::{initcap_ascii, md5_hex};
 pub use substring::StringSlice;
 
 /// Evaluate only explicitly registered pure operations, under a fixed node/depth

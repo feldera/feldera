@@ -5,7 +5,7 @@ use super::{
     date_diff::DateDiff,
     interval_count::{cast, IntervalCount},
     rounding::RoundingCall,
-    temporal_text::TemporalCall,
+    text_function::TextCall,
     trigonometric::TrigonometricArgument,
 };
 use crate::{
@@ -144,7 +144,7 @@ enum Call {
     DateDiff(Box<DateDiff>),
     Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
-    TemporalText(Box<TemporalCall>),
+    TextFunction(Box<TextCall>),
     ArrayLength {
         name: &'static str,
         argument: ArrayLengthArgument,
@@ -452,10 +452,9 @@ impl Computed {
                 }
             }
             ("feldera-s1-builtins", key, args) if key != ABS_KEY => {
-                let function =
-                    feldera_sql_rel_model::operators::TemporalTextFunction::from_key(key)
-                        .ok_or_else(|| Error("unsupported Feldera projection function".into()))?;
-                Call::TemporalText(Box::new(TemporalCall::resolve(
+                let function = feldera_sql_rel_model::operators::TextFunction::from_key(key)
+                    .ok_or_else(|| Error("unsupported Feldera projection function".into()))?;
+                Call::TextFunction(Box::new(TextCall::resolve(
                     program, function, args, result,
                 )?))
             }
@@ -532,7 +531,7 @@ impl Computed {
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
-            Call::TemporalText(ref call) => call.digest(),
+            Call::TextFunction(ref call) => call.render(false),
             Call::IntervalCount(ref count) => count.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
             Call::Abs { ref argument, .. } => format!("abs({})", argument.digest()),
@@ -593,7 +592,7 @@ impl Computed {
             Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
-            Call::TemporalText(ref call) => call.sql(),
+            Call::TextFunction(ref call) => call.render(true),
             Call::IntervalCount(ref count) => count.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
             Call::Abs { ref argument, .. } => format!("ABS({})", argument.sql(column, 0)?),
@@ -681,7 +680,7 @@ impl Computed {
             }
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
-            Call::TemporalText(ref call) => call.lower(ids, self)?,
+            Call::TextFunction(ref call) => call.lower(ids, self)?,
             Call::IntervalCount(ref count) => {
                 let ty = self.result.node(ids);
                 count.lower(ids, ty)?
@@ -720,6 +719,15 @@ impl Computed {
         } else {
             expr
         })
+    }
+
+    pub(super) fn cast_null_index(&self, ids: &mut Ids, value: Value) -> Value {
+        let mut ty = ids.generated("DBSPTypeInteger");
+        ty["width"] = 32.into();
+        ty["signed"] = true.into();
+        ty["code"] = "INT32".into();
+        ty["mayBeNull"] = true.into();
+        cast(ids, &self.position, value, ty)
     }
 
     pub(super) fn apply(&self, ids: &mut Ids, identifier: &str, arguments: Vec<Value>) -> Value {

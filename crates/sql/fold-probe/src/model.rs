@@ -97,7 +97,7 @@ impl Value {
             Self::Float(v) => ("float", json!(format!("{:016x}", v.to_bits()))),
             Self::Decimal(v) => ("decimal", json!(v.to_string())),
             Self::String(v) => ("string", json!(v)),
-            Self::Binary(v) => ("binary", json!(crate::binary::format(v))),
+            Self::Binary(v) => ("binary", json!(crate::binary::hex_bytes(v))),
             Self::Uuid(v) => ("uuid", json!(crate::uuid::format(*v))),
             Self::Date(v) => ("date", json!(v.to_string())),
             Self::Time(v) => ("time", json!(v.to_string())),

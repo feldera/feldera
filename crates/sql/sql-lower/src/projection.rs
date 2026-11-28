@@ -8,7 +8,7 @@ mod field;
 mod interval_count;
 mod literal;
 mod rounding;
-mod temporal_text;
+mod text_function;
 mod trigonometric;
 pub(super) use field::{aliased, quote, Field};
 
@@ -80,7 +80,7 @@ pub(super) fn expression_warnings(
                 }
             }
             Visit::LeaveCall => {
-                temporal_text::check_format(program, expr, context, messages);
+                text_function::check_format(program, expr, context, messages);
                 rounding::warn_null_scale(program, expr, context, messages)?;
             }
             Visit::Enter => {}

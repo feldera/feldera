@@ -473,6 +473,14 @@ Nine directed programs also covered nullable scales, REAL and DOUBLE, and signed
 integer casts. Three more checked scientific notation through emission, including
 subnormal values, underflow, and the scale of the original SQL spelling.
 
+Rust binds and lowers 1,970 of the 8,571 frozen submissions in the default
+Gen-2 profile. All 64 additions matched direct Java emission, independent Java
+S2 lowering, and replay from the Rust checkpoint. SPLIT_PART remains a runtime
+call, including for literal arguments. The binder folds literal character lengths,
+byte lengths, MD5, ASCII, REVERSE and selected case conversions. Seven directed
+programs cover null indexes and delimiters, supplementary characters, binary
+coercions, empty strings and typed NULLs.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

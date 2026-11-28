@@ -5,6 +5,27 @@ use md5::{Digest, Md5};
 
 const MAX_STRING_BYTES: usize = 1024 * 1024;
 
+/// SQL MD5 returns lowercase hexadecimal for either character or binary input.
+pub fn md5_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Md5::digest(bytes))
+}
+
+/// Calcite treats only ASCII letters and digits as parts of words for INITCAP.
+pub fn initcap_ascii(text: &str) -> String {
+    let mut start = true;
+    text.chars()
+        .map(|c| {
+            let value = if start {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            };
+            start = !c.is_ascii_alphanumeric();
+            value
+        })
+        .collect()
+}
+
 pub(crate) fn evaluate(
     name: &str,
     values: &[Value],
@@ -60,9 +81,7 @@ pub(crate) fn evaluate(
             split_with_profile(text, separator, profile)
         }
         ("PI", []) => Ok(Value::Float(std::f64::consts::PI)),
-        ("MD5", [Value::String(s)]) => {
-            Ok(Value::String(format!("{:x}", Md5::digest(s.as_bytes()))))
-        }
+        ("MD5", [Value::String(s)]) => Ok(Value::String(md5_hex(s.as_bytes()))),
         ("CHAR_LENGTH" | "CHARACTER_LENGTH", [Value::String(v)]) => {
             Ok(Value::Int(v.chars().count() as i128))
         }
@@ -74,17 +93,7 @@ pub(crate) fn evaluate(
             if !text.is_ascii() {
                 return Err(unsupported("INITCAP Unicode word boundaries"));
             }
-            let mut start = true;
-            let mut result = String::with_capacity(text.len());
-            for c in text.chars() {
-                result.push(if start {
-                    c.to_ascii_uppercase()
-                } else {
-                    c.to_ascii_lowercase()
-                });
-                start = !c.is_ascii_alphanumeric();
-            }
-            Ok(Value::String(result))
+            Ok(Value::String(initcap_ascii(text)))
         }
         ("CONCAT", parts) if parts.len() >= 2 => {
             let mut result = String::with_capacity(bytes);
