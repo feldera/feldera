@@ -291,6 +291,10 @@ impl<'a> RowLayout<'a> {
         self.columns[index].0.node(ids)
     }
 
+    pub(super) fn matches_scalar(&self, index: usize, ty: &ColumnLayout) -> bool {
+        self.columns[index].0.same_scalar_type(ty)
+    }
+
     pub(super) fn descriptors(&self) -> impl Iterator<Item = &Value> {
         self.columns.iter().map(|(_, descriptor)| descriptor)
     }

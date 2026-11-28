@@ -329,7 +329,7 @@ pub(super) fn lower(
         || !root.collation.is_empty()
         || !matches!(
             root.kind.as_str(),
-            "SELECT" | "UNION" | "INTERSECT" | "EXCEPT"
+            "SELECT" | "VALUES" | "UNION" | "INTERSECT" | "EXCEPT"
         )
         || schema.properties.is_some()
         || schema

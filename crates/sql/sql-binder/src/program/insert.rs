@@ -6,20 +6,16 @@ mod value;
 
 use super::{
     StatementText, append_boundary,
-    graph::{append_literal, append_project, append_values, insert_row_fields, insert_type},
-    literal::{Cell, CellText},
-    literal_type::widen,
+    graph::{append_project, insert_row_fields},
+    literal::Cell,
     source::DeclarationTokens,
 };
 use crate::{Failure, SetExpr, local_name, query_body, unsupported};
 use feldera_sql_rel_model::{
     catalog::Name,
     literal_insert,
-    literals::{DecimalRounding, LiteralValue},
     program::Program,
-    source::Origin,
     statements::{Statement, TargetColumn},
-    types::{SqlType, TypeKind},
 };
 use sqlparser_064::ast::{Insert, TableObject};
 use value::InsertValue;
@@ -72,7 +68,7 @@ pub(super) fn bind(
         .map(|row| row.iter().map(InsertValue::literal).collect())
         .collect();
     let relation = if let Some(literals) = literals {
-        bind_values(program, &literals)?
+        super::values::bind_literals(program, &literals)?.relation
     } else {
         let [cells] = rows.as_slice() else {
             return Err(unsupported(
@@ -119,18 +115,8 @@ pub(super) fn bind(
                 .collect::<Vec<_>>();
             header.push_str(&format!(" ({})", names.join(", ")));
         }
-        let prefix = if quoted { "ROW" } else { "" };
-        let rows = rows
-            .iter()
-            .map(|row| {
-                let fields = row
-                    .iter()
-                    .map(|cell| cell.render(quoted))
-                    .collect::<Vec<_>>();
-                format!("{prefix}({})", fields.join(", "))
-            })
-            .collect::<Vec<_>>();
-        format!("{header}\nVALUES {}", rows.join(",\n"))
+        let values = super::values::render(&rows, quoted, |cell| cell.render(quoted));
+        format!("{header}\n{values}")
     };
     let text = StatementText {
         position: tokens.range()?,
@@ -147,91 +133,4 @@ pub(super) fn bind(
         columns,
     });
     Ok(())
-}
-
-fn bind_values(program: &mut Program, rows: &[Vec<&Cell>]) -> Result<u32, Failure> {
-    let width = rows.first().map_or(0, Vec::len);
-    if width == 0 || rows.iter().any(|row| row.len() != width) {
-        return Err(unsupported(
-            "INSERT VALUES rows must have the same positive width",
-        ));
-    }
-    let mut columns = Vec::with_capacity(width);
-    for i in 0..width {
-        let mut kind = TypeKind::Null {};
-        let mut nullable = false;
-        for row in rows {
-            let cell = &row[i];
-            nullable |= matches!(cell.value, LiteralValue::Null {});
-            widen(&mut kind, &cell.kind)?;
-        }
-        let ty = insert_type(
-            &mut program.table.type_table,
-            SqlType {
-                kind,
-                nullable,
-                origin: Origin::Absent {},
-            },
-        );
-        columns.push((format!("EXPR${i}"), ty));
-    }
-    let row = insert_row_fields(
-        program,
-        columns.iter().map(|(name, ty)| (name.as_str(), *ty)),
-    );
-    // A CAST makes Calcite convert VALUES rows to projections before
-    // reducing them back to literals. All cells inherit their column's
-    // common type, including bare NULL and fields in other columns.
-    let has_cast = rows
-        .iter()
-        .flatten()
-        .any(|cell| matches!(cell.text, CellText::CastNull(_)));
-    let mut roots = Vec::new();
-    for cells in rows {
-        for (cell, (_, column_type)) in cells.iter().zip(&columns) {
-            let kind = if has_cast
-                || matches!(
-                    cell.kind,
-                    TypeKind::Integer { .. } | TypeKind::Decimal { .. }
-                ) {
-                &program.table.type_table.types[column_type.0 as usize].kind
-            } else {
-                &cell.kind
-            };
-            let is_null = matches!(cell.value, LiteralValue::Null {});
-            if !is_null
-                && matches!(kind, TypeKind::Integer { signed: false, .. })
-                && matches!(cell.kind, TypeKind::Integer { signed: true, .. })
-            {
-                return Err(unsupported(
-                    "signed VALUES literal requires a projected unsigned cast",
-                ));
-            }
-            let value = if let TypeKind::Decimal { scale, .. } = kind
-                && !is_null
-            {
-                let decimal = cell
-                    .value
-                    .as_exact_decimal()
-                    .ok_or_else(|| unsupported("non-numeric decimal VALUES element"))?;
-                LiteralValue::Decimal {
-                    value: decimal
-                        .at_sql_scale(*scale, DecimalRounding::HalfUp)
-                        .ok_or_else(|| {
-                            unsupported("decimal VALUES element exceeds its common type")
-                        })?,
-                }
-            } else {
-                cell.value.clone()
-            };
-            let ty = SqlType {
-                kind: kind.clone(),
-                nullable: is_null,
-                origin: Origin::Absent {},
-            };
-            let ty = insert_type(&mut program.table.type_table, ty);
-            roots.push(append_literal(program, ty, value));
-        }
-    }
-    append_values(program, row, rows.len() as u32, roots)
 }

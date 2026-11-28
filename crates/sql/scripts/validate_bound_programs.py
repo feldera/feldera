@@ -234,6 +234,15 @@ LITERAL_ARRAY_CASES = {
 }
 
 
+VALUES_CASES = {
+    "values_aliased_duplicates": "CREATE VIEW v(i, s) AS VALUES (1,'aa'), (2,'bb'), (1,'aa');",
+    "values_nullable_weights": "CREATE VIEW v AS VALUES (1), (NULL), (1), (NULL);",
+    "values_unequal_widths": "CREATE VIEW v AS VALUES ('a',X'AB'), ('abc',X'AB12');",
+    "values_time_precision": "CREATE VIEW v AS VALUES (TIME '12:34:56'), (TIME '12:34:56.123');",
+    "values_uuid_null": "CREATE VIEW v AS VALUES (UUID 'abcdef01-0000-0000-0000-000000000000'), (NULL);",
+    "values_after_table": "CREATE TABLE t(i INT); CREATE VIEW v AS VALUES (1), (3000000000);",
+}
+
 GROUPING_CASES = {
     "distinct_constants": "CREATE VIEW v AS SELECT DISTINCT SIN(1), SIN(2) AS x, 1+2 AS y;",
     "select_all": "CREATE TABLE t(a INT); CREATE VIEW v AS SELECT ALL a, a FROM t;",
@@ -292,6 +301,7 @@ CASES = {
     **NULL_AND_COMPARISON_CASES,
     "aggregate_known_null": "CREATE TABLE t(a INT, b INT); CREATE VIEW v AS SELECT SUM(a) AS s FROM t WHERE a IS NULL;",
     **GROUPING_CASES,
+    **VALUES_CASES,
     **STRING_FUNCTION_CASES,
     **PATTERN_CASES,
     **STRING_SLICE_CASES,

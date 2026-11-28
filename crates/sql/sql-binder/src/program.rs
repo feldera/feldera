@@ -19,6 +19,7 @@ mod string_slice;
 mod table;
 mod text_function;
 mod timestamp_diff;
+mod values;
 
 pub use table::bind_table_program;
 
@@ -154,10 +155,6 @@ fn append_constant_view(
     let Upstream::CreateView(view) = statement.as_ref() else {
         return Err(unsupported("expected one constant view"));
     };
-    let select = select_without_modifiers(&view.query, false)?;
-    if !select.from.is_empty() {
-        return Err(unsupported("expected a view over one constant row"));
-    }
     super::validate_plain_view(view)?;
     let declaration = ViewDeclaration::new(view)?;
     if super::system_relation(&declaration.name.name)
@@ -168,6 +165,14 @@ fn append_constant_view(
             .any(|schema| schema.name == declaration.name)
     {
         return Err(unsupported("view name already exists"));
+    }
+    if let crate::SetExpr::Values(rows) = crate::query_body(&view.query)? {
+        let query = values::query(program, rows)?;
+        return append_view(program, tokens.range()?, declaration, query);
+    }
+    let select = select_without_modifiers(&view.query, false)?;
+    if !select.from.is_empty() {
+        return Err(unsupported("expected a view over one constant row"));
     }
 
     let mut fields = Vec::new();

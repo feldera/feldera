@@ -258,9 +258,22 @@ pub fn lower_program(
                     .as_array_mut()
                     .expect("system diagnostics"),
             );
-            if matches!(statement, Statement::CreateTable { .. }) {
-                let values = program.catalog.schemas[*schema as usize].values;
-                let roots = &program.expressions.value_uses[values as usize].roots;
+            let roots = match statement {
+                Statement::CreateTable { .. } => {
+                    let values = program.catalog.schemas[*schema as usize].values;
+                    &program.expressions.value_uses[values as usize].roots[..]
+                }
+                Statement::CreateView { root, .. }
+                    if matches!(
+                        program.properties.relations[root.relation as usize].fields,
+                        feldera_sql_rel_model::relation_properties::Properties::Values { .. }
+                    ) =>
+                {
+                    projection::expressions(program, root.relation)?
+                }
+                _ => &[],
+            };
+            if !roots.is_empty() {
                 source_table::precision_warnings(
                     roots
                         .iter()

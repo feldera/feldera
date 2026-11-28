@@ -512,6 +512,13 @@ Java S2 lowering and replay from Rust S2. Eight directed programs also
 covered wildcard escapes, NULL operands, exact decimal result scales and
 the runtime calls retained for approximate numbers.
 
+Standalone literal VALUES views use the same column type inference as INSERT.
+The Rust lowerer retains input order in the relational plan and emits weights
+for repeated literal tuples. Six directed programs matched Java through
+binding, independent S2 lowering and emission. They cover explicit view
+columns, nullable rows, UUIDs, integer and binary widening, and TIME precision
+warnings. Rust also reproduced Java S2 on 22 detached multirow fixtures.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

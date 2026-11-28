@@ -123,11 +123,12 @@ pub(super) fn bind_parsed_table(
                 declare_table(&mut program, table, tokens, &aliases, &mut defaults)?;
             }
             Upstream::CreateView(view)
-                if view
-                    .query
-                    .body
-                    .as_select()
-                    .is_some_and(|select| select.from.is_empty()) =>
+                if matches!(view.query.body.as_ref(), crate::SetExpr::Values(_))
+                    || view
+                        .query
+                        .body
+                        .as_select()
+                        .is_some_and(|select| select.from.is_empty()) =>
             {
                 super::append_constant_view(
                     &mut program,

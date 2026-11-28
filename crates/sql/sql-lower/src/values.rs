@@ -1,4 +1,4 @@
-//! Lower empty and single-row VALUES relations to weighted collections.
+//! Lower VALUES relations to weighted collections.
 
 pub(super) mod interval;
 mod null;
@@ -8,15 +8,16 @@ pub(super) mod type_name;
 
 use super::{
     projection::expressions,
-    source_table::{range, statement_position, stream_type, Ids, RowLayout},
+    source_table::{range, statement_position, stream_type, ColumnLayout, Ids, RowLayout},
     view::{reference, Stream},
     Error,
 };
 use feldera_sql_rel_model::{
-    catalog::CatalogSchema, expression_objects::ObjectKind, program::Program,
-    relation_properties::Properties, statements::StatementSource,
+    catalog::CatalogSchema, expression_objects::ObjectKind, literals::LiteralValue,
+    program::Program, relation_properties::Properties, statements::StatementSource,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -31,12 +32,10 @@ pub(super) fn lower(
     let Properties::Values { tuples } = rel.fields else {
         return Err(Error("expected a VALUES relation".into()));
     };
-    let empty = tuples == 0;
-    let expected_cells = if empty { 0 } else { schema.columns.len() };
-    if tuples > 1
+    let width = schema.columns.len();
+    if width.checked_mul(tuples as usize) != Some(roots.len())
         || !rel.metadata.traits.is_empty()
         || !rel.metadata.hints.is_empty()
-        || roots.len() != expected_cells
     {
         return Err(Error("unsupported VALUES metadata".into()));
     }
@@ -47,41 +46,52 @@ pub(super) fn lower(
     let output = stream_type(ids, element, &unknown)?;
     let output_type = reference(&output)?;
 
-    let row = if empty {
-        None
-    } else {
-        Some(lower_row(
+    let mut data = Vec::new();
+    let mut weights = Vec::<u32>::new();
+    let mut indices = HashMap::<Vec<Value>, usize>::new();
+    let mut digests = Vec::new();
+    let mut sql_rows = Vec::new();
+    for i in 0..tuples as usize {
+        let row = lower_row(
             program,
             ids,
-            roots,
+            &roots[i * width..(i + 1) * width],
             schema,
             &layout,
             &output["elementType"]["tupFields"],
-        )?)
-    };
+        )?;
+        digests.push(format!("{{ {} }}", row.digest));
+        sql_rows.push(format!("({})", row.sql));
+        // DBSPZSetExpression compares literal tuples by value. A tuple
+        // containing a cast has no constant value until a later pass.
+        if let Some(key) = row.key {
+            let index = *indices.entry(key).or_insert(data.len());
+            if index < data.len() {
+                weights[index] += 1;
+                continue;
+            }
+        }
+        data.push(row.tuple);
+        weights.push(1);
+    }
+    let tuples_text = digests.join(", ");
     let aliases = schema
         .columns
         .iter()
         .map(|field| format!("`{}`", field.name.name.replace('`', "``")))
         .collect::<Vec<_>>()
         .join(", ");
-    let (data, tuples_text, sql) = match row {
-        Some(row) => (
-            vec![row.tuple],
-            format!("{{ {} }}", row.digest),
-            format!("SELECT *\nFROM (VALUES ({})) AS `t` ({aliases})", row.sql),
-        ),
-        None => {
-            let nulls = vec!["NULL"; schema.columns.len()].join(", ");
-            (
-                vec![],
-                String::new(),
-                format!("SELECT *\nFROM (VALUES ({nulls})) AS `t` ({aliases})\nWHERE 1 = 0"),
-            )
-        }
+    let sql = if sql_rows.is_empty() {
+        let nulls = vec!["NULL"; width].join(", ");
+        format!("SELECT *\nFROM (VALUES ({nulls})) AS `t` ({aliases})\nWHERE 1 = 0")
+    } else {
+        format!(
+            "SELECT *\nFROM (VALUES {}) AS `t` ({aliases})",
+            sql_rows.join(",\n")
+        )
     };
     let mut zset = ids.generated("DBSPZSetExpression");
-    zset["weights"] = vec![1; data.len()].into();
+    zset["weights"] = weights.into();
     zset["data"] = data.into();
     zset["type"] = output_type.clone();
     zset["elementType"] = element_ref;
@@ -112,6 +122,7 @@ pub(super) fn lower(
 }
 
 struct ConstantRow {
+    key: Option<Vec<Value>>,
     tuple: Value,
     digest: String,
     sql: String,
@@ -125,26 +136,63 @@ fn lower_row(
     layout: &RowLayout<'_>,
     element_fields: &Value,
 ) -> Result<ConstantRow, Error> {
-    let mut scalars = layout.column_types(ids);
+    let mut scalars = Vec::with_capacity(roots.len());
+    let mut key = Some(Vec::with_capacity(roots.len()));
     let mut fields = Vec::with_capacity(roots.len());
     let mut values = Vec::with_capacity(roots.len());
     let mut sql_values = Vec::with_capacity(roots.len());
-    for (index, ((&expr_id, column), scalar)) in roots
-        .iter()
-        .zip(&schema.columns)
-        .zip(&mut scalars)
-        .enumerate()
-    {
+    for (index, (&expr_id, column)) in roots.iter().zip(&schema.columns).enumerate() {
         let expr = &program.expressions.expressions[expr_id.0 as usize];
-        if expr.ty != column.ty {
-            return Err(Error("VALUES column differs from SELECT output".into()));
-        }
         let ObjectKind::Literal { literal } = &expr.kind else {
             return Err(Error("expected a VALUES literal".into()));
         };
-        let ty = &program.table.type_table.types[column.ty.0 as usize];
+        let types = &program.table.type_table;
+        let target = &types.types[column.ty.0 as usize];
+        let is_null = matches!(literal.value, LiteralValue::Null {});
+        let ty = if is_null {
+            target
+        } else {
+            &types.types[expr.ty.0 as usize]
+        };
         let cell = scalar::ScalarLiteral::resolve(ty, &literal.value)?;
-        fields.push(cell.expression(ids, ty, scalar, Some(&element_fields[index]))?);
+        let output_field = &element_fields[index];
+        let source_layout = if is_null || expr.ty == column.ty {
+            None
+        } else {
+            Some(ColumnLayout::scalar(ty)?).filter(|source| !layout.matches_scalar(index, source))
+        };
+        let (field, scalar) = if let Some(source_layout) = source_layout {
+            let mut source_type = source_layout.node(ids);
+            let input = cell.expression(ids, ty, &mut source_type, None)?;
+            let mut cast = match input.get("position") {
+                Some(position) => ids.node("DBSPCastExpression", position),
+                None => ids.generated("DBSPCastExpression"),
+            };
+            cast["source"] = input;
+            let scalar = reference(output_field)?;
+            cast["type"] = scalar.clone();
+            cast["safe"] = "SqlUnsafe".into();
+            key = None;
+            (cast, scalar)
+        } else {
+            let mut scalar = layout.column_type(ids, index);
+            let field = cell.expression(ids, ty, &mut scalar, Some(output_field))?;
+            (field, scalar)
+        };
+        if let Some(key) = &mut key {
+            // Java boxed floats compare all NaNs equal and distinguish signed zero.
+            key.push(match literal.value {
+                LiteralValue::Float32 { bits } if f32::from_bits(bits).is_nan() => {
+                    Value::from(f32::NAN.to_bits())
+                }
+                LiteralValue::Float64 { bits } if f64::from_bits(bits).is_nan() => {
+                    Value::from(f64::NAN.to_bits())
+                }
+                _ => field["value"].clone(),
+            });
+        }
+        scalars.push(scalar);
+        fields.push(field);
         values.push(cell.digest);
         sql_values.push(cell.sql);
     }
@@ -156,6 +204,7 @@ fn lower_row(
     row["type"] = tuple;
     row["fields"] = fields.into();
     Ok(ConstantRow {
+        key,
         tuple: row,
         digest: values.join(", "),
         sql: sql_values.join(", "),
