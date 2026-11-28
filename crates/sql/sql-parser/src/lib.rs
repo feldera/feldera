@@ -408,7 +408,7 @@ impl Dialect for FelderaDialect {
     fn supports_lambda_functions(&self) -> bool {
         true
     }
-    fn supports_numeric_prefix(&self) -> bool {
+    fn uses_calcite_numeric_tokens(&self) -> bool {
         true
     }
     fn supports_projection_trailing_commas(&self) -> bool {

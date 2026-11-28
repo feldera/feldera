@@ -102,3 +102,59 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod token_tests {
+    use crate::{emit_statements, parse, source_tokens};
+    use sqlparser_064::tokenizer::Token;
+
+    #[test]
+    fn numbers_win_ties_with_digit_leading_identifiers() {
+        for (sql, expected) in [
+            ("1e2", vec![Token::Number("1e2".into(), false)]),
+            ("1e2x", vec![Token::make_word("1e2x", None)]),
+            ("0xAF", vec![Token::make_word("0xAF", None)]),
+            ("0L", vec![Token::make_word("0L", None)]),
+            ("1e+", vec![Token::make_word("1e", None), Token::Plus]),
+            (
+                "1e-2x",
+                vec![
+                    Token::Number("1e-2".into(), false),
+                    Token::make_word("x", None),
+                ],
+            ),
+            (
+                ".1x",
+                vec![
+                    Token::Number(".1".into(), false),
+                    Token::make_word("x", None),
+                ],
+            ),
+        ] {
+            let actual: Vec<_> = source_tokens(sql)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn formatting_preserves_digit_leading_parts_of_qualified_names() {
+        for sql in [
+            "SELECT a. 001abc FROM t",
+            "SELECT * FROM a. 1e2x",
+            "CREATE TABLE a. 1L (x INT)",
+        ] {
+            let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+            assert_eq!(
+                emit_statements(&parse(&formatted[0]).unwrap()).unwrap(),
+                formatted
+            );
+        }
+        for sql in ["SELECT a.001abc", "SELECT a.1e+3", "SELECT * FROM a.1L"] {
+            assert!(parse(sql).is_err(), "{sql}");
+        }
+    }
+}

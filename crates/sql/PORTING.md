@@ -276,6 +276,13 @@ position on 126 directed cases across projections, function arguments, filters,
 arithmetic, settings and LATENESS. All 34 accepted cases and all 8,571 frozen
 programs retained the original Java AST after Rust formatting.
 
+Numeric tokens follow Calcite's longest-match rule for digit-leading names.
+For example, `1e2` is a number and `1e2x` is a column name. The formatter
+retains the space in `t. 1abc` so the period cannot begin a decimal literal.
+All 152 directed verdicts matched Java. All 75 accepted cases and all 8,571
+frozen programs retained their Java AST. The shared rejection suite reached
+1,036 of 1,061 matching diagnostics.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

@@ -1595,6 +1595,9 @@ impl<'a> Tokenizer<'a> {
                         Some(quote_start),
                     )))
                 }
+                '0'..='9' | '.' if self.dialect.uses_calcite_numeric_tokens() => {
+                    Ok(Some(self.calcite_numeric_token(chars)))
+                }
                 // numbers and period
                 '0'..='9' | '.' => {
                     // ._ after a word is a field access, not a decimal point
@@ -2328,6 +2331,52 @@ impl<'a> Tokenizer<'a> {
             message: message.into(),
             location: loc,
         })
+    }
+
+    fn calcite_numeric_token(&self, chars: &mut State) -> Token {
+        let mut text = peeking_take_while(chars, |ch| ch.is_ascii_digit());
+        let mut can_be_identifier = true;
+        if chars.peek() == Some(&'.') {
+            chars.next();
+            text.push('.');
+            text += &peeking_take_while(chars, |ch| ch.is_ascii_digit());
+            if text == "." {
+                return Token::Period;
+            }
+            can_be_identifier = false;
+        }
+
+        if matches!(chars.peek(), Some('e' | 'E')) {
+            let mut exponent = chars.clone();
+            let marker = exponent.next().unwrap();
+            let sign = exponent
+                .peek()
+                .copied()
+                .filter(|ch| matches!(ch, '+' | '-'));
+            if sign.is_some() {
+                exponent.next();
+            }
+            if exponent.peek().is_some_and(char::is_ascii_digit) {
+                text.push(marker);
+                text.extend(sign);
+                text += &peeking_take_while(&mut exponent, |ch| ch.is_ascii_digit());
+                *chars = exponent;
+                can_be_identifier &= sign.is_none();
+            }
+        }
+
+        // 1e2 is a number. 1e2x is one identifier, while 1e+2x and
+        // 1.0x each leave x for the next token.
+        if can_be_identifier
+            && chars
+                .peek()
+                .is_some_and(|&ch| self.dialect.is_identifier_part(ch))
+        {
+            text += &peeking_take_while(chars, |ch| self.dialect.is_identifier_part(ch));
+            Token::make_word_owned(text, None)
+        } else {
+            Token::Number(text, false)
+        }
     }
 
     fn tokenize_number_part(

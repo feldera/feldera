@@ -610,6 +610,12 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Whether digit-leading identifiers compete with decimal literals by
+    /// longest match, with numbers winning ties (Calcite's lexer).
+    fn uses_calcite_numeric_tokens(&self) -> bool {
+        false
+    }
+
     /// Returns true if a period directly after an identifier starts a tuple
     /// element access such as `t.1`, instead of the number `.1`.
     fn supports_tuple_element_access(&self) -> bool {
