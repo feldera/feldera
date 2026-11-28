@@ -14,7 +14,6 @@ pub(super) struct SelectSql {
     expressions: Vec<SqlExpression>,
     from: String,
     grouped: bool,
-    table: String,
     aliases: usize,
 }
 
@@ -39,19 +38,14 @@ impl SelectSql {
             expressions: names(schema),
             from,
             grouped: false,
-            table: schema.name.name.clone(),
             aliases: usize::from(filtered),
         })
     }
 
     fn alias(&self) -> String {
-        // Calcite reserves the table name, then allocates t, t0, t1, ... for
-        // the intermediate relations. Skip a candidate already used by the scan.
-        std::iter::once("t".to_owned())
-            .chain((0..).map(|i| format!("t{i}")))
-            .filter(|name| !name.eq_ignore_ascii_case(&self.table))
-            .nth(self.aliases - 1)
-            .expect("unbounded alias sequence")
+        // The hinted scan is itself a SELECT. Calcite assigns it the first
+        // derived-table alias, t, before visiting the filter and projection.
+        format!("t{}", self.aliases - 1)
     }
 
     fn wrap(&mut self, input: &CatalogSchema) -> Result<(), Error> {
@@ -103,11 +97,16 @@ impl SelectSql {
         Ok(())
     }
 
-    pub(super) fn group(&mut self, keys: &[u32], input: &CatalogSchema) -> Result<(), Error> {
+    pub(super) fn group(
+        &mut self,
+        keys: &[u32],
+        counts: &[Option<u32>],
+        input: &CatalogSchema,
+    ) -> Result<(), Error> {
         if self.grouped {
             self.wrap(input)?;
         }
-        self.expressions = keys
+        let mut outputs: Vec<_> = keys
             .iter()
             .map(|&i| {
                 self.expressions
@@ -116,15 +115,33 @@ impl SelectSql {
                     .ok_or_else(|| Error("grouping key outside input".into()))
             })
             .collect::<Result<_, _>>()?;
-        self.from.push_str("\nGROUP BY ");
-        self.from.push_str(
-            &self
-                .expressions
-                .iter()
-                .map(|e| e.text.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
+        if !keys.is_empty() {
+            self.from.push_str("\nGROUP BY ");
+            self.from.push_str(
+                &outputs
+                    .iter()
+                    .map(|e| e.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        for column in counts {
+            let argument = match column {
+                Some(i) => {
+                    &self
+                        .expressions
+                        .get(*i as usize)
+                        .ok_or_else(|| Error("COUNT argument outside input".into()))?
+                        .text
+                }
+                None => "*",
+            };
+            outputs.push(SqlExpression {
+                text: format!("COUNT({argument})"),
+                precedence: u8::MAX,
+            });
+        }
+        self.expressions = outputs;
         self.grouped = true;
         self.aliases += 1;
         Ok(())

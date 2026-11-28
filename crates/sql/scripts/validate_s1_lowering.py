@@ -17,6 +17,14 @@ from validate_bound_programs import (
 
 CASES = {
     **NULL_AND_COMPARISON_CASES,
+    **{name: BINDING_CASES[name] for name in ("count", "count_star", "filtered_count_star")},
+    "group_counts": "CREATE TABLE t(a VARCHAR, b BIGINT);"
+                    " CREATE VIEW v AS SELECT a, COUNT(*) AS rows_seen, COUNT(b) AS present FROM t GROUP BY a;",
+    "distinct_counts": "CREATE TABLE records(a INT NOT NULL, b VARCHAR);"
+                       " CREATE VIEW v AS SELECT COUNT(DISTINCT a) FROM records;"
+                       " CREATE VIEW w AS SELECT COUNT(DISTINCT b) FROM records;",
+    "multiple_counts": "CREATE TABLE t(a VARCHAR, b BIGINT); CREATE VIEW v AS SELECT COUNT(a),COUNT(b) FROM t;",
+
     **GROUPING_CASES,
     **STRING_SLICE_CASES,
     **ROUNDING_CASES,

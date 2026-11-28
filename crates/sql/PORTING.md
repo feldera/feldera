@@ -110,9 +110,9 @@ python3 crates/sql/scripts/benchmark_bound_gen2.py query.sql /tmp/gen2-bench \
   --classpath "$classpath" --revision "$(git rev-parse HEAD)" --rust-lowering --rust-optimizer-passes
 ```
 
-Use a fresh output directory. For projections and filters supported by the Rust lowerer,
-pass `--rust-lowering` to either runner. Omit it to measure Java lowering for supported
-aggregates. Pass `--rust-optimizer-passes` to either runner to load the Rust circuit
+Use a fresh output directory. For programs supported by the Rust lowerer,
+pass `--rust-lowering` to either runner. Omit it to measure Java lowering. Rust supports global and grouped COUNT,
+including COUNT(DISTINCT column) through its input grouping. Pass `--rust-optimizer-passes` to either runner to load the Rust circuit
 passes through JNI. The JVM runs the remaining optimizer code. The benchmark
 records the stage implementations and JNI library digest in `profile.json`,
 and the candidate stage timings for each pair in `samples.jsonl`.
@@ -352,6 +352,13 @@ Ten directed programs matched Java binding, schema preview and Gen-2 emission.
 Nine also matched independent S2 lowering. They cover nullable self-comparisons,
 projection of known NULLs, and casts to nested and named record types. The
 tenth checks the aggregate input of SUM after an IS NULL filter.
+
+Rust lowering of COUNT added 10 frozen S2 checkpoints. Each matched independent
+Java lowering and resumed through Gen-2 emission. The previous 1,516 checkpoints
+remained byte-identical. Of 1,567 bound programs, 1,526 now lower in Rust. Six
+directed programs also matched Java from SQL through emission. These exercise
+global and grouped counts, multiple calls, COUNT over a filtered input, and
+distinct nullable and required columns.
 
 Eight directed programs exercise literal ARRAY element coercion, typed and
 untyped NULLs, temporal precision warnings, length functions and project-wide

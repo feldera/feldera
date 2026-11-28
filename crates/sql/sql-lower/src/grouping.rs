@@ -1,5 +1,8 @@
-//! Lower a single grouping set without aggregate calls. Calcite represents
+//! Lower a single grouping set. Calcite represents
 //! DISTINCT as a projection of its keys followed by a set-valued stream.
+
+mod count;
+mod operators;
 
 use super::{
     projection,
@@ -34,18 +37,15 @@ pub(super) fn lower(
     let [input] = program.producers.relations[root as usize].inputs.as_slice() else {
         return Err(Error("expected one grouping input".into()));
     };
-    if !calls.is_empty()
-        || group.is_empty()
+    if (calls.is_empty() && group.is_empty())
         || groups.as_slice() != [group.as_slice()]
         || !properties.metadata.traits.is_empty()
         || !properties.metadata.hints.is_empty()
     {
-        return Err(Error(
-            "expected one nonempty grouping set without aggregate calls".into(),
-        ));
+        return Err(Error("expected one grouping set".into()));
     }
     let child_schema = projection::input_schema(program, *input, schema)?;
-    if group.len() != schema.columns.len()
+    if group.len() + calls.len() != schema.columns.len()
         || group.iter().zip(&schema.columns).any(|(&i, c)| {
             child_schema
                 .columns
@@ -59,7 +59,12 @@ pub(super) fn lower(
     let mut select = child
         .select
         .ok_or_else(|| Error("unsupported grouping input for relational SQL".into()))?;
-    select.group(group, &child_schema)?;
+    let counts = calls
+        .iter()
+        .map(|call| count::Count::from_call(program, call))
+        .collect::<Result<Vec<_>, _>>()?;
+    let columns: Vec<_> = counts.iter().map(|c| c.argument).collect();
+    select.group(group, &columns, &child_schema)?;
     let id = ids.relation(root);
     let input_id = ids.relation(*input);
     let text = child.origin["text"]
@@ -71,14 +76,46 @@ pub(super) fn lower(
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let mut digest = format!("LogicalAggregate.(input={form:?}#{input_id},group={{{keys}}}");
+    let mut description = format!("LogicalAggregate(group=[{{{keys}}}]");
+    for (i, count) in counts.iter().enumerate() {
+        use std::fmt::Write;
+        let name = &schema.columns[group.len() + i].name.name;
+        let arg = count.argument.map_or_else(String::new, |i| format!("${i}"));
+        write!(digest, ",{name}=COUNT({arg})").expect("string write");
+        write!(description, ", {name}=[COUNT({arg})]").expect("string write");
+    }
     let origin = json!({"id":id,"relId":id,"planId":ids.plan(root)?,"tableScan":false,
-        "digest":format!("LogicalAggregate.(input={form:?}#{input_id},group={{{keys}}})"),
-        "text":format!("LogicalAggregate(group=[{{{keys}}}])\n  {}",text.replace('\n',"\n  ")),
-        "sql":select.sql(schema)?, "statefulSqlName":"a DISTINCT","origin":child.origin["origin"]});
+        "digest":format!("{digest})"),
+        "text":format!("{description})\n  {}",text.replace('\n',"\n  ")),
+        "sql":select.sql(schema)?, "statefulSqlName":if calls.is_empty() { "a DISTINCT" } else { "an aggregate" },
+        "origin":child.origin["origin"]});
     let source_op = child
         .operator
         .as_u64()
         .ok_or_else(|| Error("missing grouping input".into()))?;
+    if !counts.is_empty() {
+        let aggregation = operators::Grouping {
+            keys: group,
+            calls: &counts,
+            input: &child_schema,
+            output: schema,
+        };
+        let (operator, output_type) = aggregation.lower(
+            checkpoint,
+            ids,
+            &program.table.type_table,
+            source_op,
+            &origin,
+        )?;
+        return Ok(Stream {
+            select: Some(select),
+            origin,
+            operator: operator.into(),
+            relation: json!({"ref":id}),
+            output_type: json!({"node":output_type}),
+        });
+    }
     let graph = Circuit::from_json(checkpoint["circuit"].clone())?;
     let body = graph.root_id();
     let mut editor = CircuitEditor::new(graph.clone());
