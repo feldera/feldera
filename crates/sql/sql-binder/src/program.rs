@@ -11,6 +11,7 @@ mod literal_type;
 mod math;
 mod names;
 mod order;
+mod pattern;
 mod rounding;
 mod source;
 mod string_scalar;
@@ -377,6 +378,29 @@ fn constant_call(
 ) -> Result<Option<ConstantOperand>, Failure> {
     use super::{Expr, Spanned};
     let (expr, enclosing) = without_parentheses(expr);
+    if let Expr::Floor { expr: value, field } | Expr::Ceil { expr: value, field } = expr
+        && matches!(
+            field,
+            sqlparser_064::ast::CeilFloorKind::DateTimeField(
+                sqlparser_064::ast::DateTimeField::NoDateTime
+            )
+        )
+    {
+        use sqlparser_064::keywords::Keyword;
+        let name = if matches!(expr, Expr::Floor { .. }) {
+            "FLOOR"
+        } else {
+            "CEIL"
+        };
+        let keyword = tokens.prefix_keyword(
+            value.span(),
+            &[Keyword::CEIL, Keyword::CEILING, Keyword::FLOOR],
+        )?;
+        return rounding::bind(program, tokens, keyword, enclosing, name, &[value], fold).map(Some);
+    }
+    if let Some(operand) = pattern::bind(program, expr, fold)? {
+        return Ok(Some(operand));
+    }
     if let Expr::Array(array) = expr {
         return array::LiteralArray::parse(array)?
             .projection(program, tokens, expr.span(), enclosing, fold)

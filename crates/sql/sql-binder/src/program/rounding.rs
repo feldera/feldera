@@ -1,4 +1,4 @@
-//! Constant reduction for ROUND and TRUNCATE over exact and approximate numeric literals.
+//! Bind numeric rounding calls over exact and approximate literals.
 
 use super::{
     ConstantOperand, graph,
@@ -57,11 +57,6 @@ pub(super) fn bind(
             value.display = SqlDisplay::literal(&scale.text);
         }
     }
-    let rounding = if name == "ROUND" {
-        DecimalRounding::HalfUp
-    } else {
-        DecimalRounding::Truncate
-    };
     let render = |quoted| {
         let operand = if quoted {
             &value.display.pretty
@@ -75,7 +70,10 @@ pub(super) fn bind(
     };
     let mut display = SqlDisplay::atom(render(true));
     display.diagnostic = render(false);
-    if matches!(value.kind, TypeKind::Float { .. }) {
+    let integral = matches!(name, "CEIL" | "FLOOR");
+    if matches!(value.kind, TypeKind::Float { .. })
+        && !(integral && matches!(value.value, LiteralValue::Null {}))
+    {
         // Rex reduces the numeric cast but retains the floating-point call.
         let nullable = matches!(value.value, LiteralValue::Null {});
         let operand_ty = graph::insert_type(
@@ -123,7 +121,21 @@ pub(super) fn bind(
             display,
         });
     }
-    let literal = round(&value, digits, rounding)?;
+    let literal = if integral {
+        let direction = if name == "CEIL" {
+            DecimalRounding::Ceiling
+        } else {
+            DecimalRounding::Floor
+        };
+        integral_literal(&mut value.kind, value.value, direction)?
+    } else {
+        let direction = if name == "ROUND" {
+            DecimalRounding::HalfUp
+        } else {
+            DecimalRounding::Truncate
+        };
+        round(&value, digits, direction)?
+    };
     let ty = graph::insert_type(
         &mut program.table.type_table,
         SqlType {
@@ -139,6 +151,30 @@ pub(super) fn bind(
         reduction_changed: true,
         display,
     })
+}
+
+/// Both functions retain a decimal's precision and return scale zero.
+fn integral_literal(
+    kind: &mut TypeKind,
+    value: LiteralValue,
+    direction: DecimalRounding,
+) -> Result<LiteralValue, Failure> {
+    match kind {
+        TypeKind::Decimal { scale, .. } => *scale = 0,
+        TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Null {} => {}
+        _ => return Err(unsupported("expected a numeric FLOOR or CEIL operand")),
+    }
+    match value {
+        LiteralValue::Decimal { value } => Ok(LiteralValue::Decimal {
+            value: value
+                .at_sql_scale(0, direction)
+                .ok_or_else(|| unsupported("decimal exceeds numeric rounding range"))?,
+        }),
+        LiteralValue::Integer { .. } | LiteralValue::Null {} => Ok(value),
+        _ => Err(unsupported(
+            "expected an integer, decimal or NULL after constant reduction",
+        )),
+    }
 }
 
 fn builtin(name: &str) -> OperatorObject {

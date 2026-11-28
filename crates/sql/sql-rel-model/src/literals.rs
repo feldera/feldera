@@ -113,21 +113,24 @@ pub struct ExactDecimal {
     pub scale: i32,
 }
 
-/// The VALUES common type rounds ties away from zero. Destination casts
-/// discard excess fractional digits.
+/// SQL operations select the rounding direction when discarding fractional digits.
 #[derive(Clone, Copy)]
 pub enum DecimalRounding {
     HalfUp,
     Truncate,
+    Floor,
+    Ceiling,
 }
 
 impl DecimalRounding {
     fn divide(self, coefficient: i128, factor: i128) -> i128 {
         let quotient = coefficient / factor;
-        if matches!(self, Self::HalfUp) && (coefficient % factor).abs() >= factor / 2 {
-            quotient + coefficient.signum()
-        } else {
-            quotient
+        let remainder = coefficient % factor;
+        match self {
+            Self::HalfUp if remainder.abs() >= factor / 2 => quotient + coefficient.signum(),
+            Self::Floor if remainder < 0 => quotient - 1,
+            Self::Ceiling if remainder > 0 => quotient + 1,
+            _ => quotient,
         }
     }
 }
@@ -278,6 +281,11 @@ impl ExactDecimal {
             1..=38 => {
                 let factor = 10_i128.pow(discarded as u32);
                 rounding.divide(n, factor).checked_mul(factor)?
+            }
+            _ if matches!(rounding, DecimalRounding::Floor) && n < 0
+                || matches!(rounding, DecimalRounding::Ceiling) && n > 0 =>
+            {
+                return None;
             }
             _ => 0,
         };

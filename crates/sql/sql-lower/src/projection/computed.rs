@@ -216,13 +216,17 @@ impl Computed {
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
             (
                 "calcite-s1-fixture",
-                key @ ("SqlStdOperatorTable.ROUND" | "SqlStdOperatorTable.TRUNCATE"),
+                key @ ("SqlStdOperatorTable.ROUND"
+                | "SqlStdOperatorTable.TRUNCATE"
+                | "SqlStdOperatorTable.CEIL"
+                | "SqlStdOperatorTable.FLOOR"),
                 args,
             ) => {
-                let name = if key == "SqlStdOperatorTable.ROUND" {
-                    "ROUND"
-                } else {
-                    "TRUNCATE"
+                let name = match key {
+                    "SqlStdOperatorTable.ROUND" => "ROUND",
+                    "SqlStdOperatorTable.TRUNCATE" => "TRUNCATE",
+                    "SqlStdOperatorTable.CEIL" => "CEIL",
+                    _ => "FLOOR",
                 };
                 Call::Rounding(Box::new(RoundingCall::resolve(
                     program, name, args, result,

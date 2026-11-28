@@ -151,6 +151,14 @@ TEMPORAL_TEXT_CASES = {
 }
 
 ROUNDING_CASES = {
+    "floor_ceil_integers": "CREATE VIEW v AS SELECT FLOOR(3), CEILING(-2147483648),"
+                           " FLOOR(2147483648), CEIL(CAST(12 AS TINYINT));",
+    "floor_ceil_decimals": "CREATE VIEW v AS SELECT CEIL(999.99), FLOOR(-0.010),"
+                           " CEILING(-0.99), FLOOR(1.01::DECIMAL(5,2)), CEIL(9.00);",
+    "floor_ceil_floats": "CREATE VIEW v AS SELECT FLOOR(2.67e0), CEIL(3.005::REAL),"
+                         " (CEILING(CAST(-1.22 AS DOUBLE))), FLOOR(-(1.5::DOUBLE));",
+    "floor_ceil_nulls": "CREATE VIEW v AS SELECT CEILING(NULL), FLOOR(CAST(NULL AS REAL)),"
+                        " CEIL(CAST(NULL AS DECIMAL(6,3))), FLOOR(CAST(NULL AS INTEGER));",
     "round_float_widths": "CREATE VIEW v AS SELECT ROUND(15.15::REAL), ROUND(-15.15::DOUBLE,1),"
                           " TRUNCATE(CAST(-2.675 AS REAL),2), TRUNCATE((-(2.675::DOUBLE)),2);",
     "round_float_nulls": "CREATE VIEW v AS SELECT ROUND(CAST(3 AS DOUBLE), NULL),"
@@ -186,6 +194,17 @@ STRING_FUNCTION_CASES = {
                          "OCTET_LENGTH(X'00FF'), OCTET_LENGTH('é'), OCTET_LENGTH(CAST(NULL AS VARCHAR(4)));",
     "string_binary_coercion": "CREATE VIEW v AS SELECT LENGTH(X'01AB'), REVERSE(X'FF01'), "
                               "UPPER(X'9A'), ASCII(X'03');",
+}
+
+PATTERN_CASES = {
+    "like_wildcards": "CREATE VIEW v AS SELECT 'indio' LIKE 'in__o', '' NOT LIKE '_%',"
+                      " 'abc' NOT LIKE 'a%d', 'a''b' LIKE 'a''_';",
+    "like_escapes": "CREATE VIEW v AS SELECT 'h%eye' LIKE 'h#%%' ESCAPE '#',"
+                    " 'a_b' NOT LIKE 'a!_b' ESCAPE '!', '!!' LIKE '!!!!' ESCAPE '!';",
+    "like_nulls": "CREATE VIEW v AS SELECT NULL LIKE NULL, 'x' NOT ILIKE NULL,"
+                  " 'x' LIKE 'x' ESCAPE NULL, CAST(NULL AS VARCHAR) LIKE 'abc';",
+    "like_case": "CREATE VIEW v AS SELECT '猫é' LIKE '_é', 'Hawkeye' ILIKE 'h%EYE',"
+                 " 'ABC' NOT ILIKE '_z_' AS \"true\";",
 }
 
 STRING_SLICE_CASES = {
@@ -274,6 +293,7 @@ CASES = {
     "aggregate_known_null": "CREATE TABLE t(a INT, b INT); CREATE VIEW v AS SELECT SUM(a) AS s FROM t WHERE a IS NULL;",
     **GROUPING_CASES,
     **STRING_FUNCTION_CASES,
+    **PATTERN_CASES,
     **STRING_SLICE_CASES,
     **ROUNDING_CASES,
     **TEMPORAL_TEXT_CASES,

@@ -1,4 +1,4 @@
-//! Lower approximate ROUND and TRUNCATE calls retained by constant reduction.
+//! Lower approximate rounding calls retained by constant reduction.
 
 use super::{computed::Computed, literal::ProjectedLiteral};
 use crate::{
@@ -55,7 +55,9 @@ impl RoundingCall {
         let value = ProjectedLiteral::resolve(program, value)?;
         let scale = match tail {
             [] => None,
-            [arg] => Some(ProjectedLiteral::resolve(program, *arg)?),
+            [arg] if matches!(name, "ROUND" | "TRUNCATE") => {
+                Some(ProjectedLiteral::resolve(program, *arg)?)
+            }
             _ => return Err(Error("expected an optional rounding scale".into())),
         };
         if scale.as_ref().is_some_and(|s| {
@@ -134,6 +136,11 @@ impl RoundingCall {
             expr["source"] = value;
             value = expr;
         }
+        let nullable = if self.value.ty.nullable { "N" } else { "" };
+        let function = format!("{}_{suffix}{nullable}", self.name.to_ascii_lowercase());
+        if matches!(self.name, "FLOOR" | "CEIL") {
+            return Ok(call.apply(ids, &function, vec![value]));
+        }
         let scale = match &self.scale {
             Some(scale) => scale.lower(ids)?,
             None => SignedInteger {
@@ -142,9 +149,7 @@ impl RoundingCall {
             }
             .lower(ids),
         };
-        let nullable = if self.value.ty.nullable { "N" } else { "" };
-        let function = format!("{}_{suffix}{nullable}_i32", self.name.to_ascii_lowercase());
-        Ok(call.apply(ids, &function, vec![value, scale]))
+        Ok(call.apply(ids, &format!("{function}_i32"), vec![value, scale]))
     }
 }
 

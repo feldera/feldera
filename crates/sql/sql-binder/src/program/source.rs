@@ -285,13 +285,23 @@ impl<'a> DeclarationTokens<'a> {
         child: Span,
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
+        self.call_position(self.prefix_keyword(child, &[Keyword::CAST])?, enclosing)
+    }
+
+    /// Some AST operators record only their operand span. Find the keyword
+    /// before that operand to recover the original call's delimiters.
+    pub(super) fn prefix_keyword(
+        &self,
+        child: Span,
+        keywords: &[Keyword],
+    ) -> Result<Span, Failure> {
         let end = self.tokens.partition_point(|t| t.span.start < child.start);
-        let name = self.tokens[..end]
+        self.tokens[..end]
             .iter()
             .rev()
-            .find(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::CAST))
-            .ok_or_else(|| unsupported("missing CAST before its literal operand"))?;
-        self.call_position(name.span, enclosing)
+            .find(|t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && keywords.contains(&w.keyword)))
+            .map(|t| t.span)
+            .ok_or_else(|| unsupported("missing function keyword before its literal operand"))
     }
 
     /// The AST for a negated postfix cast omits the sign and target type.

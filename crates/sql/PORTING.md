@@ -493,6 +493,13 @@ byte lengths, MD5, ASCII, REVERSE and selected case conversions. Seven directed
 programs cover null indexes and delimiters, supplementary characters, binary
 coercions, empty strings and typed NULLs.
 
+Literal LIKE and ILIKE predicates, including negation and explicit escapes,
+brought the count to 2,080. Numeric FLOOR, CEIL and CEILING brought it to
+2,116 of 8,571. All 146 additions matched direct Gen-2 emission, independent
+Java S2 lowering and replay from Rust S2. Eight directed programs also
+covered wildcard escapes, NULL operands, exact decimal result scales and
+the runtime calls retained for approximate numbers.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,
