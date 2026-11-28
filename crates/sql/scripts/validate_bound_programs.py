@@ -56,6 +56,13 @@ TRIGONOMETRIC_CASES = {
 }
 
 INTERVAL_ARITHMETIC_CASES = {
+    "interval_numeric_calendar": "CREATE VIEW v AS SELECT TIMESTAMP '2024-01-31 10:23:45' + INTERVAL -10 MONTHS,"
+                                 " INTERVAL 1.5 QUARTER + DATE '2023-10-31' AS d;",
+    "interval_numeric_units": "CREATE VIEW v AS SELECT INTERVAL 1.5 WEEK + DATE '2000-01-01',"
+                              " DATE '2024-01-01' - INTERVAL -1.5 DAY(1);",
+    "interval_numeric_second": "CREATE VIEW v AS SELECT TIMESTAMP '2000-01-01 00:00:00.123456' +"
+                               " INTERVAL (-1.23456789) SECOND(2,1),"
+                               " TIMESTAMP '1960-01-01 00:00:00' - INTERVAL +00001 HOUR;",
     "interval_calendar": "CREATE VIEW v AS SELECT DATE '2024-02-29' + INTERVAL '1' YEAR AS y,"
                          " DATE '2024-03-31' + INTERVAL '-1' MONTH AS m;",
     "interval_partial_day": "CREATE VIEW v AS SELECT DATE '2001-01-01' - INTERVAL '23' HOURS AS a,"

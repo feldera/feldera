@@ -437,6 +437,11 @@ newly bound frozen programs matched direct Java through Gen-2 emission and
 matched Java's independent S2 lowering. The default Gen-2 audit reached
 1,729 of 8,571 programs bound and lowered in Rust.
 
+Unquoted, exact numeric interval operands brought this to 1,761 of 8,571.
+All 32 additions matched Java lowering and direct Gen-2 emission. Three
+directed programs also cover fractional weeks, quarters and seconds, explicit
+qualifier precision, and the SQL spelling of unary signs.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

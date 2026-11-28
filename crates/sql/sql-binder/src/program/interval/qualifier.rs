@@ -7,12 +7,6 @@ use sqlparser_064::ast::{DateTimeField, Interval, Value};
 use std::fmt::Write;
 
 pub(super) fn parse(interval: &Interval) -> Result<(Amount, SqlDisplay), Failure> {
-    let Expr::Value(value) = interval.value.as_ref() else {
-        return Err(unsupported("expected a quoted interval literal"));
-    };
-    let Value::SingleQuotedString(original) = &value.value else {
-        return Err(unsupported("expected a quoted interval literal"));
-    };
     let start = interval
         .leading_field
         .as_ref()
@@ -30,24 +24,35 @@ pub(super) fn parse(interval: &Interval) -> Result<(Amount, SqlDisplay), Failure
     if !(1..=10).contains(&leading) || fractional > 9 {
         return Err(unsupported("invalid interval precision"));
     }
-    let text = original.trim_matches(|c: char| c <= ' ');
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let magnitude = magnitude(unsigned, fields, leading, fractional)
-        .ok_or_else(|| unsupported("invalid interval value or precision"))?;
-    let signed = if text.starts_with('-') {
-        -magnitude
-    } else {
-        magnitude
+    let qualifier = spelling(interval, start, end);
+    let (signed, display) = match interval.value.as_ref() {
+        Expr::Value(value) if let Value::SingleQuotedString(original) = &value.value => {
+            let text = original.trim_matches(|c: char| c <= ' ');
+            let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+            let magnitude = magnitude(unsigned, fields, leading, fractional)
+                .ok_or_else(|| unsupported("invalid interval value or precision"))?;
+            let signed = if text.starts_with('-') {
+                -magnitude
+            } else {
+                magnitude
+            };
+            (
+                signed,
+                SqlDisplay::atom(format!("INTERVAL '{original}' {qualifier}")),
+            )
+        }
+        operand if end.is_none() => super::numeric::parse(operand, start, &qualifier)?,
+        _ => return Err(unsupported("a compound interval requires a quoted literal")),
     };
-    let amount = if matches!(
-        start,
-        IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month
-    ) {
-        Amount::Months(signed)
-    } else {
-        Amount::Micros(signed)
+    let amount = match start {
+        IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month => Amount::Months(signed),
+        _ => Amount::Micros(signed),
     };
-    let mut sql = format!("INTERVAL '{original}' {}", name(start));
+    Ok((amount, display))
+}
+
+fn spelling(interval: &Interval, start: IntervalUnit, end: Option<IntervalUnit>) -> String {
+    let mut sql = name(start).to_owned();
     if let Some(p) = interval.leading_precision {
         match (end, interval.fractional_seconds_precision) {
             (None, Some(f)) => write!(sql, "({p}, {f})"),
@@ -61,7 +66,7 @@ pub(super) fn parse(interval: &Interval) -> Result<(Amount, SqlDisplay), Failure
             write!(sql, "({f})").expect("writing to a String");
         }
     }
-    Ok((amount, SqlDisplay::atom(sql)))
+    sql
 }
 
 fn unit(field: &DateTimeField) -> Option<IntervalUnit> {
@@ -151,17 +156,7 @@ fn magnitude(text: &str, fields: &[IntervalUnit], leading: u64, fractional: u64)
                 return None;
             }
         }
-        let factor = match unit {
-            Year => 12,
-            Quarter => 3,
-            Month => 1,
-            Week => 7 * MICROS_PER_DAY,
-            Day => MICROS_PER_DAY,
-            Hour => 3600 * MICROS_PER_SECOND,
-            Minute => 60 * MICROS_PER_SECOND,
-            Second => MICROS_PER_SECOND,
-        };
-        sum = sum.checked_add(i64::from(n).checked_mul(factor)?)?;
+        sum = sum.checked_add(i64::from(n).checked_mul(factor(unit))?)?;
         if !fraction.is_empty() {
             if fraction.len() as u64 > fractional || !fraction.bytes().all(|c| c.is_ascii_digit()) {
                 return None;
@@ -179,4 +174,18 @@ fn magnitude(text: &str, fields: &[IntervalUnit], leading: u64, fractional: u64)
         }
     }
     Some(sum)
+}
+
+pub(super) fn factor(unit: IntervalUnit) -> i64 {
+    use IntervalUnit::*;
+    match unit {
+        Year => 12,
+        Quarter => 3,
+        Month => 1,
+        Week => 7 * MICROS_PER_DAY,
+        Day => MICROS_PER_DAY,
+        Hour => 3600 * MICROS_PER_SECOND,
+        Minute => 60 * MICROS_PER_SECOND,
+        Second => MICROS_PER_SECOND,
+    }
 }

@@ -107,7 +107,7 @@ impl Cell {
         }
     }
 
-    fn number(text: &str, negative: bool) -> Result<Self, Failure> {
+    pub(super) fn number(text: &str, negative: bool) -> Result<Self, Failure> {
         let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
         if whole.is_empty() && fraction.is_empty()
             || !whole

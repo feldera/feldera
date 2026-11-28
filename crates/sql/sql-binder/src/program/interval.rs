@@ -1,5 +1,6 @@
 //! Fold DATE and TIMESTAMP literal arithmetic at the precision of the Rex result.
 
+mod numeric;
 mod qualifier;
 
 use super::{ConstantOperand, graph, literal::Cell, source::SqlDisplay, without_parentheses};
@@ -118,7 +119,7 @@ impl Amount {
         let direction = if subtract { -1 } else { 1 };
         let (day, time) = match *self {
             Self::Months(n) => {
-                let n = n * direction;
+                let n = n.checked_mul(direction)?;
                 let months = Months::new(n.unsigned_abs().try_into().ok()?);
                 let date = NaiveDate::from_epoch_days(day)?;
                 let shifted = if n < 0 {
