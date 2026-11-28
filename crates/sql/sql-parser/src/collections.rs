@@ -122,7 +122,7 @@ pub(super) fn parse_row(parser: &mut Parser) -> Result<Expr, ParserError> {
             first = false;
             return Ok(ExprWithAlias { expr: Expr::DefaultValue(parser.next_token().span), alias: None });
         }
-        let expr = if first && matches!(parser.peek_token().token, Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE)) {
+        let expr = if first && matches!(parser.peek_token().token, Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE | Keyword::FROM)) {
             Expr::Subquery(parser.parse_query()?)
         } else {
             row_operand(parser)?

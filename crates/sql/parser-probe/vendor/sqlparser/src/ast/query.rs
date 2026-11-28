@@ -165,6 +165,15 @@ pub enum SetExpr {
         /// Right operand of the set operation.
         right: Box<SetExpr>,
     },
+    /// Standalone FROM query, without a SELECT list.
+    From {
+        /// Location of the FROM keyword.
+        from_token: AttachedToken,
+        /// The relations in the FROM clause.
+        tables: Vec<TableWithJoins>,
+    },
+    /// A scalar expression following a WITH list.
+    Scalar(Box<Expr>),
     /// `VALUES (...)`
     Values(Values),
     /// `INSERT` statement
@@ -200,6 +209,8 @@ impl fmt::Display for SetExpr {
                 q.fmt(f)?;
                 f.write_str(")")
             }
+            SetExpr::From { tables, .. } => write!(f, "FROM {}", display_comma_separated(tables)),
+            SetExpr::Scalar(expr) => expr.fmt(f),
             SetExpr::Values(v) => v.fmt(f),
             SetExpr::Insert(v) => v.fmt(f),
             SetExpr::Update(v) => v.fmt(f),

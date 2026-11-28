@@ -235,7 +235,7 @@ fn insert_source(parser: &mut Parser) -> Result<Box<sqlparser_064::ast::Query>, 
         index += 1;
     };
     if matches!(&primary.token, Token::Word(w) if matches!(w.keyword,
-        Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE))
+        Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE | Keyword::FROM))
     {
         return parser.parse_query();
     }

@@ -61,7 +61,12 @@ fn operand(parser: &mut Parser, first_ordinary: bool) -> Result<FunctionArg, Par
     };
     let start = parser.peek_token_ref().span;
     let bare_query = parser
-        .peek_one_of_keywords(&[Keyword::SELECT, Keyword::VALUES, Keyword::WITH])
+        .peek_one_of_keywords(&[
+            Keyword::SELECT,
+            Keyword::VALUES,
+            Keyword::WITH,
+            Keyword::FROM,
+        ])
         .is_some();
     let table = parser.peek_keyword(Keyword::TABLE);
     let previous = parser.get_current_token();
@@ -89,7 +94,12 @@ fn operand(parser: &mut Parser, first_ordinary: bool) -> Result<FunctionArg, Par
                 start,
             ));
         };
-        value
+        match value {
+            FunctionArgExpr::Expr(expr) if first_ordinary => {
+                FunctionArgExpr::Expr(super::query::set_operand(parser, expr, false)?)
+            }
+            arg => arg,
+        }
     };
     // DEFAULT and lambda operands have their own production without table clauses.
     let input = if matches!(

@@ -32,6 +32,12 @@ import static org.apache.calcite.util.Static.RESOURCE;
 public final class ParserProbe {
     private static final ObjectMapper MAPPER = Utilities.deterministicObjectMapper();
 
+    private static final Set<String> FROM_CLAUSE_ERRORS = Set.of(
+            RESOURCE.fromQueryClauseNotAllowed("ORDER BY").ex().getMessage(),
+            RESOURCE.fromQueryClauseNotAllowed("LIMIT").ex().getMessage(),
+            RESOURCE.fromQueryClauseNotAllowed("OFFSET").ex().getMessage(),
+            RESOURCE.fromQueryClauseNotAllowed("FETCH").ex().getMessage());
+
     static ObjectNode parse(DBSPCompiler compiler, JsonNode submission) throws IOException {
         JsonNode sql = submission.get("sql");
         JsonNode many = submission.get("many");
@@ -141,6 +147,7 @@ public final class ParserProbe {
                     || RESOURCE.illegalQueryExpression().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.illegalNonQueryExpression().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.expectedQueryOrJoinExpression().ex().getMessage().equals(cause.getMessage())
+                    || FROM_CLAUSE_ERRORS.contains(cause.getMessage())
                     || RESOURCE.fromQueryInSetOpNotAllowed().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.pipeClauseNotAllowed("WHERE", "|> WHERE").ex().getMessage()
                         .equals(cause.getMessage())

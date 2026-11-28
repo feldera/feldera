@@ -71,10 +71,11 @@ pub(super) fn row(
                 Keyword::WITH,
                 Keyword::VALUES,
                 Keyword::TABLE,
+                Keyword::FROM,
             ])
             .is_some()
         {
-            vec![Expr::Subquery(parser.parse_query()?)]
+            vec![Expr::Subquery(parser.parse_query_or_with_scalar()?)]
         } else {
             let mut fields = vec![field(parser, row, wrapped_row)?];
             while parser.consume_token(&Token::Comma) {
@@ -155,6 +156,7 @@ fn field(parser: &mut Parser, explicit_row: bool, wrapped_row: bool) -> Result<E
     } else {
         value_expression(parser)?
     };
+    let expr = super::query::set_operand(parser, expr, true)?;
     if wrapped_row {
         return Ok(expr);
     }

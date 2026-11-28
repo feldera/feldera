@@ -931,6 +931,16 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Whether a standalone FROM clause is a query primary.
+    fn supports_standalone_from(&self) -> bool {
+        false
+    }
+
+    /// Parse a dialect-specific WITH body in its enclosing expression context.
+    fn parse_with_body(&self, _parser: &mut Parser, _scalar_allowed: bool) -> Option<Result<crate::ast::SetExpr, ParserError>> {
+        None
+    }
+
     /// Return true if the dialect supports "FROM-first" inserts.
     ///
     /// Example:
@@ -2004,7 +2014,7 @@ pub trait Dialect: Debug + Any {
 
     /// Whether this keyword after FROM ( can only start a query. For such
     /// prefixes the parser can report the query error without retrying a join.
-    fn starts_unambiguous_derived_query(&self, _keyword: Keyword) -> bool {
+    fn starts_unambiguous_query(&self, _parser: &Parser) -> bool {
         false
     }
 

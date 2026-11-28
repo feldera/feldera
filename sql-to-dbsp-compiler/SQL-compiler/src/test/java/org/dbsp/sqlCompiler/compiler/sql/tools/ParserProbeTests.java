@@ -78,6 +78,16 @@ public class ParserProbeTests {
     }
 
     @Test
+    public void standaloneFromRejectsOrderingAndPagination() throws IOException {
+        for (String clause: new String[]{"ORDER BY i", "LIMIT 1", "OFFSET 1", "FETCH NEXT ROW ONLY"}) {
+            ObjectNode parsed = ParserProbe.parse(new DBSPCompiler(new CompilerOptions()),
+                    submission("FROM t " + clause));
+            Assert.assertEquals("rejected", parsed.path("verdict").asText());
+            Assert.assertEquals(8, parsed.path("column").asInt());
+        }
+    }
+
+    @Test
     public void integerPrecisionOverflowIsAParserRejection() throws IOException {
         for (String type: new String[]{"VARCHAR(2147483648)", "DECIMAL(10,-2147483648)",
                 "TIMESTAMP(2147483648)"}) {

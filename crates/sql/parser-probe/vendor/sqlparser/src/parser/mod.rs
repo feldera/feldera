@@ -683,7 +683,7 @@ impl<'a> Parser<'a> {
                 }
                 Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::FROM => {
                     self.prev_token();
-                    self.parse_query().map(Into::into)
+                    self.parse_query_or_with_scalar().map(Into::into)
                 }
                 Keyword::TRUNCATE => self.parse_truncate().map(Into::into),
                 Keyword::ATTACH => {
@@ -1673,7 +1673,7 @@ impl<'a> Parser<'a> {
                 && !dialect_of!(self is ClickHouseDialect | DatabricksDialect) =>
                 {
                     self.expect_token(&Token::LParen)?;
-                    let query = self.parse_query()?;
+                    let query = self.parse_query_or_with_scalar()?;
                     self.expect_token(&Token::RParen)?;
                     Ok(Some(Expr::Function(Function {
                         name: ObjectName::from(vec![w.to_ident(w_span)]),
@@ -2473,7 +2473,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
 
-        Ok(Some(Expr::Subquery(self.parse_query()?)))
+        Ok(Some(Expr::Subquery(self.parse_query_or_with_scalar()?)))
     }
 
     fn try_parse_lambda(&mut self) -> Result<Option<Expr>, ParserError> {
@@ -2638,7 +2638,7 @@ impl<'a> Parser<'a> {
         // Snowflake permits a subquery to be passed as an argument without
         // an enclosing set of parens if it's the only argument.
         if self.dialect.supports_subquery_as_function_arg() && self.peek_sub_query() {
-            let subquery = self.parse_query()?;
+            let subquery = self.parse_query_or_with_scalar()?;
             self.expect_token(&Token::RParen)?;
             return Ok(Function {
                 name,
@@ -3097,7 +3097,7 @@ impl<'a> Parser<'a> {
         self.expect_token(&Token::LParen)?;
         let exists_node = Expr::Exists {
             negated,
-            subquery: self.parse_query()?,
+            subquery: self.parse_query_or_with_scalar()?,
         };
         self.expect_token(&Token::RParen)?;
         Ok(exists_node)
@@ -4643,6 +4643,11 @@ impl<'a> Parser<'a> {
         self.expect_token(&Token::LParen)?;
         // A leading query is the whole subquery only when `)` follows it,
         // otherwise it is the first item of a list, as in `IN ((SELECT 1), 2)`.
+        if self.dialect.starts_unambiguous_query(self) {
+            let query = self.parse_query_or_with_scalar()?;
+            self.expect_token(&Token::RParen)?;
+            return Ok(InTarget::Subquery(query));
+        }
         let start = self.index;
         // Where a parsed query lacked its `)`. Reported if the list fails no
         // further in, since that error would sit inside the query.
@@ -15643,16 +15648,25 @@ impl<'a> Parser<'a> {
     /// by `ORDER BY`. Unlike some other parse_... methods, this one doesn't
     /// expect the initial keyword to be already consumed
     pub fn parse_query(&mut self) -> Result<Box<Query>, ParserError> {
-        self.parse_query_with_suffix(true)
+        self.parse_query_with_suffix(true, false)
+    }
+
+    /// Parse a query in a context that can also accept a WITH-qualified scalar.
+    pub fn parse_query_or_with_scalar(&mut self) -> Result<Box<Query>, ParserError> {
+        self.parse_query_with_suffix(true, true)
     }
 
     /// Parse a query whose enclosing production owns ORDER BY and pagination.
     pub fn parse_unordered_query(&mut self) -> Result<Box<Query>, ParserError> {
-        self.parse_query_with_suffix(false)
+        self.parse_query_with_suffix(false, true)
     }
 
     #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
-    fn parse_query_with_suffix(&mut self, include_suffix: bool) -> Result<Box<Query>, ParserError> {
+    fn parse_query_with_suffix(
+        &mut self,
+        include_suffix: bool,
+        scalar_allowed: bool,
+    ) -> Result<Box<Query>, ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
         let with = if self.parse_keyword(Keyword::WITH) {
             let with_token = self.get_current_token();
@@ -15721,77 +15735,103 @@ impl<'a> Parser<'a> {
             }
             .into())
         } else {
-            let body = self.parse_query_body(self.dialect.prec_unknown())?;
-
-            let mut query = Query {
-                with,
-                body,
-                order_by: None,
-                limit_clause: None,
-                fetch: None,
-                locks: vec![],
-                for_clause: None,
-                settings: None,
-                format_clause: None,
-                pipe_operators: vec![],
+            let precedence = self.dialect.prec_unknown();
+            let body = match with
+                .as_ref()
+                .and_then(|_| self.dialect.parse_with_body(self, scalar_allowed))
+            {
+                Some(body) => self.parse_remaining_set_exprs(body?, precedence)?,
+                None => self.parse_query_body(precedence)?,
             };
-            if !include_suffix {
-                return Ok(Box::new(query));
-            }
-            query.order_by = self.parse_optional_order_by()?;
-            if let Some(suffix) = self.dialect.parse_query_suffix(self, &mut query) {
-                suffix?;
-                return Ok(Box::new(query));
-            }
 
+            self.complete_query(with, body, include_suffix)
+        }
+    }
+
+    /// Continue a set expression whose left operand was parsed inside parentheses.
+    pub fn parse_set_query(
+        &mut self,
+        left: SetExpr,
+        include_suffix: bool,
+    ) -> Result<Box<Query>, ParserError> {
+        let body = self.parse_remaining_set_exprs(left, self.dialect.prec_unknown())?;
+        self.complete_query(None, body, include_suffix)
+    }
+
+    fn complete_query(
+        &mut self,
+        with: Option<With>,
+        body: Box<SetExpr>,
+        include_suffix: bool,
+    ) -> Result<Box<Query>, ParserError> {
+        let mut query = Query {
+            with,
+            body,
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: vec![],
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: vec![],
+        };
+        if !include_suffix {
+            return Ok(Box::new(query));
+        }
+        query.order_by = self.parse_optional_order_by()?;
+        if let Some(suffix) = self.dialect.parse_query_suffix(self, &mut query) {
+            suffix?;
+            return Ok(Box::new(query));
+        }
+
+        query.limit_clause = self.parse_optional_limit_clause()?;
+
+        query.settings = self.parse_settings()?;
+
+        query.fetch = if self.parse_keyword(Keyword::FETCH) {
+            Some(self.parse_fetch()?)
+        } else {
+            None
+        };
+
+        while self.parse_keyword(Keyword::FOR) {
+            if let Some(parsed_for_clause) = self.parse_for_clause()? {
+                query.for_clause = Some(parsed_for_clause);
+                break;
+            } else {
+                query.locks.push(self.parse_lock()?);
+            }
+        }
+
+        // Some databases (e.g. PostgreSQL) accept `LIMIT`/`OFFSET` after the
+        // row-locking clause (`... FOR UPDATE SKIP LOCKED LIMIT 5`) as well
+        // as before it. The locking clause above is parsed for every
+        // dialect, so accept a trailing limit here too rather than gating it
+        // behind a dialect flag.
+        if query.limit_clause.is_none() {
             query.limit_clause = self.parse_optional_limit_clause()?;
+        }
 
-            query.settings = self.parse_settings()?;
-
-            query.fetch = if self.parse_keyword(Keyword::FETCH) {
-                Some(self.parse_fetch()?)
+        query.format_clause =
+            if self.dialect.supports_select_format() && self.parse_keyword(Keyword::FORMAT) {
+                if self.parse_keyword(Keyword::NULL) {
+                    Some(FormatClause::Null)
+                } else {
+                    let ident = self.parse_identifier()?;
+                    Some(FormatClause::Identifier(ident))
+                }
             } else {
                 None
             };
 
-            while self.parse_keyword(Keyword::FOR) {
-                if let Some(parsed_for_clause) = self.parse_for_clause()? {
-                    query.for_clause = Some(parsed_for_clause);
-                    break;
-                } else {
-                    query.locks.push(self.parse_lock()?);
-                }
-            }
+        query.pipe_operators = if self.dialect.supports_pipe_operator() {
+            self.parse_pipe_operators()?
+        } else {
+            Vec::new()
+        };
 
-            // Some databases (e.g. PostgreSQL) accept `LIMIT`/`OFFSET` after the
-            // row-locking clause (`... FOR UPDATE SKIP LOCKED LIMIT 5`) as well
-            // as before it. The locking clause above is parsed for every
-            // dialect, so accept a trailing limit here too rather than gating it
-            // behind a dialect flag.
-            if query.limit_clause.is_none() {
-                query.limit_clause = self.parse_optional_limit_clause()?;
-            }
-
-            query.format_clause =
-                if self.dialect.supports_select_format() && self.parse_keyword(Keyword::FORMAT) {
-                    if self.parse_keyword(Keyword::NULL) {
-                        Some(FormatClause::Null)
-                    } else {
-                        let ident = self.parse_identifier()?;
-                        Some(FormatClause::Identifier(ident))
-                    }
-                } else {
-                    None
-                };
-
-            query.pipe_operators = if self.dialect.supports_pipe_operator() {
-                self.parse_pipe_operators()?
-            } else {
-                Vec::new()
-            };
-
-            Ok(Box::new(query))
-        }
+        Ok(Box::new(query))
     }
 
     fn parse_pipe_operators(&mut self) -> Result<Vec<PipeOperator>, ParserError> {
@@ -16219,13 +16259,42 @@ impl<'a> Parser<'a> {
     ///   set_operation ::= query_body { 'UNION' | 'EXCEPT' | 'INTERSECT' } [ 'ALL' ] query_body
     /// ```
     pub fn parse_query_body(&mut self, precedence: u8) -> Result<Box<SetExpr>, ParserError> {
+        if precedence > self.dialect.prec_unknown()
+            && self.dialect.supports_standalone_from()
+            && self.peek_keyword(Keyword::FROM)
+        {
+            return self.expected_ref(
+                "a parenthesized FROM query after a set operator",
+                self.peek_token_ref(),
+            );
+        }
         let expr = self.parse_query_primary()?;
         self.parse_remaining_set_exprs(expr, precedence)
     }
 
     /// Parse one SELECT, VALUES, TABLE or parenthesized query before set operators.
     pub fn parse_query_primary(&mut self) -> Result<SetExpr, ParserError> {
-        let expr = if self.peek_keyword(Keyword::SELECT)
+        let expr = if self.dialect.supports_standalone_from() && self.peek_keyword(Keyword::FROM) {
+            let from_token = self.next_token().into();
+            let tables = self.parse_table_with_joins()?;
+            if self
+                .peek_one_of_keywords(&[
+                    Keyword::WHERE,
+                    Keyword::ORDER,
+                    Keyword::LIMIT,
+                    Keyword::OFFSET,
+                    Keyword::FETCH,
+                ])
+                .is_some()
+                || self
+                    .parse_set_operator(&self.peek_token_ref().token)
+                    .is_some()
+            {
+                return self
+                    .expected_ref("the end of a standalone FROM query", self.peek_token_ref());
+            }
+            SetExpr::From { from_token, tables }
+        } else if self.peek_keyword(Keyword::SELECT)
             || (self.peek_keyword(Keyword::FROM) && self.dialect.supports_from_first_select())
         {
             SetExpr::Select(self.parse_select().map(Box::new)?)
@@ -16292,7 +16361,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a set operator token into its `SetOperator` variant.
-    pub fn parse_set_operator(&mut self, token: &Token) -> Option<SetOperator> {
+    pub fn parse_set_operator(&self, token: &Token) -> Option<SetOperator> {
         match token {
             Token::Word(w) if w.keyword == Keyword::UNION => Some(SetOperator::Union),
             Token::Word(w) if w.keyword == Keyword::EXCEPT => Some(SetOperator::Except),
@@ -17682,8 +17751,7 @@ impl<'a> Parser<'a> {
             // `FROM ((((...`, where the nested-join fallback recurses back into
             // `parse_table_factor` and re-attempts the same speculative parse.
             let derived_pos = self.index;
-            let unambiguous = matches!(&self.peek_token_ref().token, Token::Word(word)
-                if self.dialect.starts_unambiguous_derived_query(word.keyword));
+            let unambiguous = self.dialect.starts_unambiguous_query(self);
             let derived = if unambiguous {
                 Some(self.parse_derived_table_factor(NotLateral)?)
             } else if self
@@ -18764,7 +18832,7 @@ impl<'a> Parser<'a> {
         &mut self,
         lateral: IsLateral,
     ) -> Result<TableFactor, ParserError> {
-        let subquery = self.parse_query()?;
+        let subquery = self.parse_query_or_with_scalar()?;
         self.expect_token(&Token::RParen)?;
         let alias = self.maybe_parse_table_alias()?;
 
@@ -22744,8 +22812,8 @@ impl<'a> Parser<'a> {
 
     /// Returns true if the next keyword indicates a sub query, i.e. SELECT or WITH
     fn peek_sub_query(&mut self) -> bool {
-        self.peek_one_of_keywords(&[Keyword::SELECT, Keyword::WITH])
-            .is_some()
+        self.peek_one_of_keywords(&[Keyword::SELECT, Keyword::WITH]).is_some()
+            || self.dialect.starts_unambiguous_query(self)
     }
 
     pub(crate) fn parse_show_stmt_options(&mut self) -> Result<ShowStatementOptions, ParserError> {

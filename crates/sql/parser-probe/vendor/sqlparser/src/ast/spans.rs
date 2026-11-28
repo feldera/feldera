@@ -238,6 +238,8 @@ impl Spanned for SetExpr {
         match self {
             SetExpr::Select(select) => select.span(),
             SetExpr::Query(query) => query.span(),
+            SetExpr::From { from_token, tables } => from_token.0.span.union(&union_spans(tables.iter().map(Spanned::span))),
+            SetExpr::Scalar(expr) => expr.span(),
             SetExpr::SetOperation {
                 op: _,
                 set_quantifier: _,

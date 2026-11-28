@@ -33,6 +33,7 @@ mod predicates;
 mod projection;
 mod reject;
 mod relations;
+mod query;
 pub(crate) mod reserved;
 mod settings;
 mod sql_json;
@@ -312,8 +313,29 @@ impl Dialect for FelderaDialect {
         false
     }
 
-    fn starts_unambiguous_derived_query(&self, keyword: Keyword) -> bool {
-        matches!(keyword, Keyword::SELECT | Keyword::WITH)
+    fn starts_unambiguous_query(&self, parser: &Parser) -> bool {
+        parser
+            .peek_one_of_keywords(&[
+                Keyword::SELECT,
+                Keyword::WITH,
+                Keyword::VALUES,
+                Keyword::FROM,
+            ])
+            .is_some()
+            || (parser.peek_keyword(Keyword::TABLE)
+                && reserved::starts_identifier(&parser.peek_nth_token_ref(1).token))
+    }
+
+    fn supports_standalone_from(&self) -> bool {
+        true
+    }
+
+    fn parse_with_body(
+        &self,
+        parser: &mut Parser,
+        scalar_allowed: bool,
+    ) -> Option<Result<sqlparser_064::ast::SetExpr, ParserError>> {
+        query::with_body(parser, scalar_allowed)
     }
 
     fn supports_string_escape_constant(&self) -> bool {
@@ -334,6 +356,17 @@ impl Dialect for FelderaDialect {
         expr: Expr,
         opening_index: usize,
     ) -> Result<Expr, ParserError> {
+        // A subquery supplies its own parentheses. A set operation parsed as a
+        // parenthesized field must not gain another pair on every format pass.
+        let expr = match expr {
+            Expr::Nested(inner)
+                if matches!(&*inner, Expr::Subquery(query)
+                if matches!(query.body.as_ref(), sqlparser_064::ast::SetExpr::SetOperation { .. })) =>
+            {
+                *inner
+            }
+            other => other,
+        };
         datetime_difference::parse(parser, expr, opening_index)
     }
 
@@ -701,7 +734,7 @@ impl Dialect for FelderaDialect {
         }
         if parser.peek_keyword(Keyword::MAP)
             && parser.peek_nth_token(1).token == Token::LParen
-            && matches!(parser.peek_nth_token(2).token, Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE))
+            && matches!(parser.peek_nth_token(2).token, Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE | Keyword::FROM))
         {
             let start = parser.next_token().span;
             parser.next_token();

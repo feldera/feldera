@@ -55,6 +55,7 @@ pub(super) fn ends_expression(parser: &Parser) -> bool {
     let next = parser.peek_nth_token_ref(1);
     match first {
         Keyword::AND | Keyword::OR => !super::grammar::starts_operand(parser, 1),
+        Keyword::BETWEEN => matches!(next.token, Token::EOF | Token::SemiColon | Token::RParen | Token::Comma),
         Keyword::AT | Keyword::REGEXP | Keyword::COLLATE | Keyword::OPERATOR => true,
         Keyword::NOT => keyword(next) == Keyword::REGEXP,
         Keyword::IS => {
@@ -78,6 +79,46 @@ pub(super) fn ends_expression(parser: &Parser) -> bool {
         }
         _ => false,
     }
+}
+
+/// Expression2 checks the query-only context before a pattern, range or
+/// quantified comparison. IS DISTINCT FROM checks after reading its operator.
+pub(super) fn query_only_error<'a>(parser: &'a Parser) -> Option<&'a TokenWithSpan> {
+    let first = parser.peek_token_ref();
+    let next = parser.peek_nth_token_ref(1);
+    let predicate = match keyword(first) {
+        Keyword::IS => {
+            let offset = 1 + usize::from(keyword(next) == Keyword::NOT);
+            if keyword(parser.peek_nth_token_ref(offset)) == Keyword::DISTINCT
+                && keyword(parser.peek_nth_token_ref(offset + 1)) == Keyword::FROM
+            {
+                return Some(parser.peek_nth_token_ref(offset + 1));
+            }
+            !ends_expression(parser)
+        }
+        Keyword::NOT => matches!(
+            keyword(next),
+            Keyword::IN
+                | Keyword::BETWEEN
+                | Keyword::LIKE
+                | Keyword::ILIKE
+                | Keyword::RLIKE
+                | Keyword::SIMILAR
+        ),
+        Keyword::IN => next.token == Token::LParen,
+        Keyword::BETWEEN | Keyword::LIKE | Keyword::ILIKE | Keyword::RLIKE => {
+            super::grammar::starts_value_expression(&next.token)
+                || matches!(keyword(next), Keyword::SYMMETRIC | Keyword::ASYMMETRIC)
+        }
+        Keyword::SIMILAR => keyword(next) == Keyword::TO,
+        _ => {
+            matches!(
+                first.token,
+                Token::Eq | Token::Neq | Token::Gt | Token::GtEq | Token::Lt | Token::LtEq
+            ) && matches!(keyword(next), Keyword::ANY | Keyword::SOME | Keyword::ALL)
+        }
+    };
+    predicate.then(|| parser.get_current_token())
 }
 
 pub(super) fn after_is(
