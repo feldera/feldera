@@ -1,8 +1,10 @@
 //! Bind table properties in declaration order and retain their source positions.
 
-use super::super::{StatementText, source::DeclarationTokens, source_origin};
+use super::super::{source::DeclarationTokens, source_origin};
 use crate::{CompilerDiagnostic, DiagnosticKind, Failure, projection_diagnostic, unsupported};
+use feldera_sql_catalog::{ConfigDocument, Direction};
 use feldera_sql_rel_model::catalog::{Property, PropertyError, TableProperties};
+use feldera_sql_rel_model::{diagnostics::FrontendWarning, source::Origin};
 use sqlparser_064::{
     ast::{CreateTableOptions, Expr, Ident, ObjectNamePart, SqlOption, Value, ValueWithSpan},
     tokenizer::Span,
@@ -46,7 +48,112 @@ impl<'a> Entry<'a> {
     }
 }
 
-fn validate(entries: &[Entry<'_>], sql: &str) -> Result<(), Failure> {
+fn connector_diagnostics(
+    entry: &Entry<'_>,
+    tokens: &DeclarationTokens<'_>,
+    direction: Direction,
+    name: &str,
+    local: bool,
+) -> Result<Vec<FrontendWarning>, Failure> {
+    let document = ConfigDocument::parse(entry.text).map_err(unsupported)?;
+    if local && !document.is_empty() {
+        return Err(unsupported("nonempty connectors on a local view"));
+    }
+    let diagnostics = document
+        .validate_connectors(direction, name)
+        .map_err(unsupported)?;
+    let origin = tokens.coordinates(entry.value.span)?;
+    let context = source_origin(&tokens.range()?);
+    let mut warnings = Vec::new();
+    let has_errors = diagnostics.iter().any(|d| !d.warning);
+    let mut messages = Vec::new();
+    let lines: Vec<_> = tokens.sql.split('\n').collect();
+    for d in diagnostics {
+        let point = d.position;
+        let range = if point.start_line_number == 0 {
+            feldera_sql_source::SourceRange::default()
+        } else {
+            let line = origin.line as i32 + point.start_line_number as i32 - 1;
+            let col = point.start_column as i32
+                + if point.start_line_number == 1 {
+                    origin.column as i32
+                } else {
+                    0
+                };
+            feldera_sql_source::SourceRange {
+                start_line_number: line,
+                end_line_number: line,
+                start_column: col,
+                end_column: col,
+            }
+        };
+        if has_errors {
+            messages.push(
+                CompilerDiagnostic::at(range, &lines, d.warning, d.category, &d.message)
+                    .map_err(unsupported)?,
+            );
+        } else {
+            let position = if range.start_line_number == 0 {
+                Origin::Absent {}
+            } else {
+                let point = feldera_sql_rel_model::source::Position {
+                    line: range.start_line_number as u32,
+                    column: range.start_column as u32,
+                };
+                Origin::Source {
+                    source: super::super::USER,
+                    start: point,
+                    end: point,
+                }
+            };
+            warnings.push(FrontendWarning {
+                context: context.clone(),
+                range: position,
+                continuation: false,
+                category: d.category.into(),
+                message: d.message,
+            });
+        }
+    }
+    if has_errors {
+        messages.push(
+            CompilerDiagnostic::at(
+                Default::default(),
+                &[],
+                false,
+                "Compilation error",
+                "Stopping compilation due to errors",
+            )
+            .map_err(unsupported)?,
+        );
+        let message = messages
+            .iter()
+            .find(|d| !d.warning)
+            .expect("reported connector error")
+            .message
+            .clone();
+        let mut messages = messages.into_iter();
+        return Err(Failure {
+            category: "invalid_connector",
+            message,
+            span: Some(crate::span(entry.value.span)),
+            compiler_diagnostic: messages.next().map(Box::new),
+            related_diagnostics: messages.collect(),
+            diagnostic_span: None,
+        });
+    }
+    Ok(warnings)
+}
+
+fn validate(
+    entries: &[Entry<'_>],
+    tokens: &DeclarationTokens<'_>,
+    direction: Direction,
+    name: &str,
+    local: bool,
+) -> Result<Vec<FrontendWarning>, Failure> {
+    let sql = tokens.sql;
+    let mut warnings = Vec::new();
     let mut messages = Vec::new();
     let mut first_span = None;
     let mut report = |span, kind, text: &str| {
@@ -83,6 +190,15 @@ fn validate(entries: &[Entry<'_>], sql: &str) -> Result<(), Failure> {
     let mut settings = TableProperties::default();
     let mut invalid_value = false;
     for entry in entries {
+        if entry.key.value == "connectors" {
+            warnings.extend(connector_diagnostics(
+                entry, tokens, direction, name, local,
+            )?);
+            continue;
+        }
+        if direction == Direction::Output {
+            return Err(unsupported("unsupported view property"));
+        }
         match settings.apply(&entry.key.value, entry.text) {
             Ok(()) => (),
             Err(PropertyError::Unsupported(message)) => return Err(unsupported(message)),
@@ -94,7 +210,7 @@ fn validate(entries: &[Entry<'_>], sql: &str) -> Result<(), Failure> {
         }
     }
     let Some(span) = first_span else {
-        return Ok(());
+        return Ok(warnings);
     };
     if !invalid_value {
         messages.push(
@@ -120,13 +236,27 @@ fn validate(entries: &[Entry<'_>], sql: &str) -> Result<(), Failure> {
     })
 }
 
-pub(super) fn bind(
+pub(in crate::program) struct BoundProperties {
+    pub(in crate::program) entries: Option<Vec<Property>>,
+    pub(in crate::program) suffix: String,
+    pub(in crate::program) warnings: Vec<FrontendWarning>,
+}
+
+pub(in crate::program) fn bind(
     options: &CreateTableOptions,
     tokens: &DeclarationTokens<'_>,
-    statement: &mut StatementText,
-) -> Result<Option<Vec<Property>>, Failure> {
+    direction: Direction,
+    name: &str,
+    local: bool,
+) -> Result<BoundProperties, Failure> {
     let options = match options {
-        CreateTableOptions::None => return Ok(None),
+        CreateTableOptions::None => {
+            return Ok(BoundProperties {
+                entries: None,
+                suffix: String::new(),
+                warnings: Vec::new(),
+            });
+        }
         CreateTableOptions::With(options) => options,
         _ => return Err(unsupported("expected table WITH properties")),
     };
@@ -134,19 +264,21 @@ pub(super) fn bind(
         .iter()
         .map(Entry::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    validate(&entries, tokens.sql)?;
+    let warnings = validate(&entries, tokens, direction, name, local)?;
     let clauses = entries
         .iter()
         .map(|e| format!("{} = {}", e.key, e.value))
         .collect::<Vec<_>>();
     let suffix = format!(" WITH ({})", clauses.join(", "));
-    statement.pretty.push_str(&suffix);
-    statement.diagnostic.push_str(&suffix);
     // The S1 writer orders the catalog map by name after printing the SQL.
     let mut properties = entries
         .iter()
         .map(|e| e.catalog_property(tokens))
         .collect::<Result<Vec<_>, _>>()?;
     properties.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    Ok(Some(properties))
+    Ok(BoundProperties {
+        entries: Some(properties),
+        suffix,
+        warnings,
+    })
 }

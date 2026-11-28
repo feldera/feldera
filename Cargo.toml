@@ -25,6 +25,7 @@ members = [
   "crates/pipeline-manager",
   "crates/sqllib",
   "crates/sql/sql-binder",
+  "crates/sql/sql-catalog",
   "crates/sql/sql-difftest",
   "crates/sql/sql-ir",
   "crates/sql/sql-lower",

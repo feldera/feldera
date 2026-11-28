@@ -5,6 +5,7 @@ use crate::{decode::blank, duration};
 use serde_json::{Map, Value};
 
 pub(crate) struct Diagnostic {
+    pub warning: bool,
     /// None points at the configuration value; Some points at a field key.
     pub field: Option<String>,
     pub message: String,
@@ -12,6 +13,7 @@ pub(crate) struct Diagnostic {
 
 fn warn(out: &mut Vec<Diagnostic>, field: Option<&str>, message: impl Into<String>) {
     out.push(Diagnostic {
+        warning: true,
         field: field.map(str::to_owned),
         message: message.into(),
     });
@@ -89,11 +91,12 @@ pub(crate) fn validate(
         "AvroParserConfig" | "AvroEncoderConfig" => {
             if name == "AvroParserConfig" {
                 if config["registry_urls"].is_null() {
-                    warn(
-                        &mut out,
-                        Some("registry_urls"),
-                        "\"registry_urls\" cannot be null; remove it to use the default",
-                    );
+                    out.push(Diagnostic {
+                        warning: false,
+                        field: Some("registry_urls".into()),
+                        message: "\"registry_urls\" cannot be null. Remove it to use the default"
+                            .into(),
+                    });
                 } else if !config["schema"].is_null()
                     && config["registry_urls"]
                         .as_array()

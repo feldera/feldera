@@ -311,7 +311,6 @@ pub fn lower_program(
             )?;
             continue;
         }
-        let graph = &mut checkpoint["circuit"];
         let Statement::CreateTable {
             source,
             schema,
@@ -329,8 +328,15 @@ pub fn lower_program(
                 schema.name.name
             )));
         }
-        let (operator, metadata) =
-            source_table::lower(schema, program, source, name_diagnostic, &mut ids)?;
+        let (operator, metadata) = source_table::lower(
+            schema,
+            program,
+            source,
+            name_diagnostic,
+            &mut ids,
+            &mut checkpoint["diagnostics"],
+        )?;
+        let graph = &mut checkpoint["circuit"];
         graph["allOperators"]
             .as_array_mut()
             .expect("system circuit")

@@ -1,0 +1,12 @@
+[package]
+name = "feldera-sql-catalog"
+description = "SQL compiler validation of connector configuration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }

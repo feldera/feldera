@@ -9,5 +9,6 @@ publish = false
 [workspace]
 
 [dependencies]
+feldera-sql-catalog = { path = "../sql-catalog" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }

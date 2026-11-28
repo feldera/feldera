@@ -80,6 +80,37 @@ COLUMN_VALUE_CASES = {
                          " CREATE VIEW v AS SELECT * FROM t;",
 }
 
+def connector_sql(connectors, *, output=False, settings=""):
+    prop = json.dumps(connectors, ensure_ascii=False, indent=2).replace("'", "''")
+    if output:
+        return ("CREATE TABLE t(i INT); CREATE VIEW v WITH ('connectors' = '"
+                + prop + "') AS SELECT * FROM t;")
+    return ("CREATE TABLE t(i INT) WITH ('connectors' = '" + prop + "'" + settings
+            + "); CREATE VIEW v AS SELECT * FROM t;")
+
+
+CONNECTOR_CASES = {
+    "connectors_pg": connector_sql([{"name": "input", "transport": {"name": "postgres_input",
+        "config": {"uri": "postgres://host", "query": "SELECT '🦀'"}}}]),
+    "connectors_invalid_pg": connector_sql([{"name": "input", "transport": {
+        "name": "postgres_input", "config": {"uri": "", "query": ""}}}]),
+    "connectors_kafka_avro": connector_sql([{"name": "stream", "transport": {
+        "name": "kafka_input", "config": {"topic": "events", "extra": [1, {}]}},
+        "format": {"name": "avro", "config": {"schema": "fixed", "registry_urls": ["url"]}}}]),
+    "connectors_iceberg": connector_sql([{"name": "lake", "transport": {
+        "name": "iceberg_input", "config": {"snapshot_id": 2, "datetime": "today"}}}]),
+    "connectors_missing_name": connector_sql([{}, {"transport": [], "format": {}}]),
+    "connectors_skip_unused": connector_sql([{"name": "a", "transport": {"name": "datagen",
+        "config": {"skip_unused_columns": True}}}, {"name": "b", "transport": {"name": "datagen",
+        "config": {"skip_unused_columns": False}}}], settings=", 'skip_unused_columns' = 'false'"),
+    "connectors_output": connector_sql([{"name": "out", "transport": {
+        "name": "http_output", "config": {"backpressur": True}},
+        "format": {"name": "avro", "config": {}}}], output=True),
+    "connectors_empty_view": connector_sql([], output=True),
+    "connectors_omitted_config": connector_sql([{"name": "events", "transport": {
+        "name": "kafka_input"}, "format": {"name": "json"}}]),
+}
+
 TABLE_PROPERTY_CASES = {
     "table_properties": "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, extra VARCHAR) WITH ("
                         "'materialized' = 'TrUe', 'append_only' = 'true', 'expected_size' = '101',"
@@ -431,6 +462,7 @@ CASES = {
     **TEMPORAL_TRUNCATION_CASES,
     **INTERVAL_ARITHMETIC_CASES,
     **TABLE_PROPERTY_CASES,
+    **CONNECTOR_CASES,
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,

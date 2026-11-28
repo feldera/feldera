@@ -11,6 +11,7 @@ from run_determinism import OutputBudget, classpath_digest, file_digest, run_pro
 
 ROOT = Path(__file__).resolve().parents[3]
 PROBE = ROOT / "crates/sql/connector-probe"
+CATALOG = ROOT / "crates/sql/sql-catalog"
 JAVA = ROOT / "sql-to-dbsp-compiler/SQL-compiler/src"
 
 
@@ -91,6 +92,9 @@ def compare(requests, expected, observed):
 def source_digests():
     paths = (
         list(PROBE.glob("*.json"))
+        + list(CATALOG.glob("*.json"))
+        + list(CATALOG.glob("src/*.rs"))
+        + [CATALOG / "Cargo.toml"]
         + list(PROBE.glob("Cargo.*"))
         + list(PROBE.glob("src/*.rs"))
     )
@@ -182,7 +186,7 @@ def main():
         "inventory",
     )
     inventory = json.loads(inventory_path.read_text())
-    if inventory != json.loads((PROBE / "java-inventory.json").read_text()):
+    if inventory != json.loads((CATALOG / "java-inventory.json").read_text()):
         raise ValueError(
             "Java configuration contract drift: review and refresh the compiler schema"
         )

@@ -19,6 +19,9 @@ impl Locations {
         let mut scanner = Scanner {
             raw,
             offset: 0,
+            positioned: 0,
+            line: 1,
+            column: 1,
             locations: BTreeMap::new(),
         };
         scanner.value("", None, 0)?;
@@ -36,6 +39,9 @@ impl Locations {
 struct Scanner<'a> {
     raw: &'a str,
     offset: usize,
+    positioned: usize,
+    line: usize,
+    column: usize,
     locations: BTreeMap<String, (Position, Position)>,
 }
 
@@ -51,21 +57,22 @@ impl Scanner<'_> {
         }
     }
 
-    fn position(&self) -> Position {
-        let prefix = &self.raw[..self.offset];
-        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
-        let column = prefix
-            .rsplit('\n')
-            .next()
-            .unwrap_or("")
-            .encode_utf16()
-            .count()
-            + 1;
+    fn position(&mut self) -> Position {
+        // Positions are requested in token order. Count each UTF-16 code unit once.
+        for ch in self.raw[self.positioned..self.offset].chars() {
+            if ch == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += ch.len_utf16();
+            }
+        }
+        self.positioned = self.offset;
         Position {
-            start_line_number: line,
-            end_line_number: line,
-            start_column: column,
-            end_column: column,
+            start_line_number: self.line,
+            end_line_number: self.line,
+            start_column: self.column,
+            end_column: self.column,
         }
     }
 

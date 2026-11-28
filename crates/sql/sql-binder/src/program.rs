@@ -158,7 +158,7 @@ fn bind_view(
     aliases: &table::Aliases,
 ) -> Result<(), Failure> {
     super::validate_plain_view(view)?;
-    let declaration = ViewDeclaration::new(view)?;
+    let declaration = ViewDeclaration::new(view, tokens)?;
     if super::system_relation(&declaration.name.name)
         || program
             .catalog
@@ -606,13 +606,17 @@ fn column(name: Name, index: usize, ty: TypeId, diagnostic: DiagnosticSource) ->
 }
 
 struct ViewDeclaration {
+    properties: table::properties::BoundProperties,
     name: Name,
     kind: ViewKind,
     columns: Vec<Name>,
 }
 
 impl ViewDeclaration {
-    fn new(view: &sqlparser_064::ast::CreateView) -> Result<Self, Failure> {
+    fn new(
+        view: &sqlparser_064::ast::CreateView,
+        tokens: &DeclarationTokens<'_>,
+    ) -> Result<Self, Failure> {
         let kind = if view.local.is_some() {
             ViewKind::Local
         } else if view.materialized {
@@ -640,7 +644,15 @@ impl ViewDeclaration {
                 quoted: false,
             });
         }
+        let properties = table::properties::bind(
+            &view.options,
+            tokens,
+            feldera_sql_catalog::Direction::Output,
+            &name.name,
+            kind == ViewKind::Local,
+        )?;
         Ok(Self {
+            properties,
             name,
             kind,
             columns,
@@ -665,6 +677,7 @@ impl ViewDeclaration {
                 .join(", ");
             header.push_str(&format!(" ({columns})"));
         }
+        header.push_str(&self.properties.suffix);
         header
     }
 }
@@ -742,6 +755,7 @@ fn append_view(
         diagnostic: format!("{} AS\n{}", declaration.sql(false), text.diagnostic),
     };
     let ViewDeclaration {
+        properties,
         name,
         kind: view_kind,
         columns,
@@ -770,12 +784,14 @@ fn append_view(
                 column(name, index, *ty, diagnostic.clone())
             })
             .collect(),
-        None,
+        properties.entries,
     )?;
     program.producers.roots.push(relation);
+    let mut messages = properties.warnings;
+    messages.extend(warnings);
     program.diagnostics.before.push(DiagnosticBoundary {
         context: source_origin(&statement.position),
-        messages: warnings,
+        messages,
     });
     program.statements.push(Statement::CreateView {
         source: statement.source("CREATE_VIEW"),

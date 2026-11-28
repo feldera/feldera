@@ -3,12 +3,12 @@ import json
 import unittest
 
 from connector_cases import cases, sql_cases
-from run_connector_probe import PROBE, compare, runtime_fields
+from run_connector_probe import CATALOG, compare, runtime_fields
 
 
 class ConnectorProbeTests(unittest.TestCase):
     def test_matrix_is_unique_and_every_input_has_all_sql_policies(self):
-        selected = cases(json.loads((PROBE / "java-inventory.json").read_text()))
+        selected = cases(json.loads((CATALOG / "java-inventory.json").read_text()))
         self.assertEqual(len({x["id"] for x in selected}), len(selected))
         sql = list(sql_cases(selected))
         self.assertEqual(len(sql), 4 * len(selected))

@@ -1,16 +1,10 @@
 //! Disposable P0 experiment in compiler-local connector decoding. This is not
 //! runtime configuration validation and does not connect to external services.
 
-mod decode;
-mod duration;
-mod locations;
 mod source;
-mod validate;
 
-use decode::Inventory;
-use locations::{Locations, Position};
+use feldera_sql_catalog::{ConfigDocument, Position};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,24 +37,10 @@ pub struct Warning {
     pub snippet: Option<String>,
 }
 
-fn warning(message: String, position: Position) -> Warning {
-    Warning {
-        warning: true,
-        continuation: false,
-        error_type: "Invalid configuration",
-        message,
-        position,
-        snippet: None,
-    }
-}
-
-pub struct Validator(Inventory);
-
+pub struct Validator;
 impl Validator {
     pub fn new() -> Result<Self, String> {
-        serde_json::from_str(include_str!("../java-inventory.json"))
-            .map(Self)
-            .map_err(|e| e.to_string())
+        Ok(Self)
     }
 
     pub fn validate(&self, request: Request) -> Result<Response, String> {
@@ -79,38 +59,19 @@ impl Validator {
         }) {
             return Err("invalid or oversized SQL source origin".into());
         }
-        let schema = self
-            .0
-            .classes
-            .iter()
-            .find(|schema| schema.prototype && schema.class == request.config_class)
-            .ok_or("unsupported configuration class")?;
-        let document: Value = serde_json::from_str(&request.json).map_err(|e| e.to_string())?;
-        let config = document
-            .pointer(&request.pointer)
-            .and_then(Value::as_object)
-            .ok_or("pointer must select a configuration object")?;
-        let locations = Locations::parse(&request.json)?;
-        let mut warnings = match schema.decode(config) {
-            Err(error) => {
-                let position = locations
-                    .key(&format!("{}/{}", request.pointer, error.path))
-                    .or_else(|| locations.value(&request.pointer))
-                    .unwrap_or_default();
-                vec![warning(error.message, position)]
-            }
-            Ok(decoded) => validate::validate(&request.config_class, &decoded, config)
-                .into_iter()
-                .map(|diagnostic| {
-                    let position = match diagnostic.field {
-                        Some(field) => locations.key(&format!("{}/{field}", request.pointer)),
-                        None => locations.value(&request.pointer),
-                    }
-                    .unwrap_or_default();
-                    warning(diagnostic.message, position)
-                })
-                .collect(),
-        };
+        let document = ConfigDocument::parse(&request.json)?;
+        let mut warnings: Vec<_> = document
+            .validate_config(&request.config_class, &request.pointer)?
+            .into_iter()
+            .map(|d| Warning {
+                warning: d.warning,
+                continuation: false,
+                error_type: d.category,
+                message: d.message,
+                position: d.position,
+                snippet: None,
+            })
+            .collect();
         let accepted = request.source.map(|source| source.apply(&mut warnings));
         Ok(Response {
             id: request.id,

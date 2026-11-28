@@ -9,6 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+feldera-sql-catalog = { path = "../sql-catalog" }
 chrono.workspace = true
 feldera-sql-source = { path = "../sql-source" }
 feldera-fold-probe = { path = "../fold-probe", default-features = false }

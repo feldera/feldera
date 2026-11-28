@@ -32,7 +32,7 @@ fn nulls_produce_diagnostics_instead_of_panics() {
             "AvroParserConfig",
             json!({"schema": "schema", "registry_urls": null})
         )["warnings"][0]["message"],
-        "\"registry_urls\" cannot be null; remove it to use the default"
+        "\"registry_urls\" cannot be null. Remove it to use the default"
     );
 }
 

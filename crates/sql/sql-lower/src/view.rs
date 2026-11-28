@@ -331,7 +331,11 @@ pub(super) fn lower(
             root.kind.as_str(),
             "SELECT" | "VALUES" | "UNION" | "INTERSECT" | "EXCEPT"
         )
-        || schema.properties.is_some()
+        || schema
+            .properties
+            .iter()
+            .flatten()
+            .any(|p| p.name != "connectors")
         || schema
             .columns
             .iter()
@@ -396,9 +400,16 @@ pub(super) fn lower(
         columns.push(json!({"position":position,"viewName":name(&schema.name),
                             "columnName":name(&column.name),"type":ty}));
     }
+    let properties = schema.public_properties();
+    let with_properties = |mut relation: Value| {
+        if let Some(properties) = &properties {
+            relation["properties"] = properties.clone();
+        }
+        relation
+    };
     let metadata = |columns: &[Value]| {
-        json!({"viewName":name(&schema.name),"viewKind":kind,
-        "emitFinalColumn":-1,"recursive":false,"system":false,"columns":columns})
+        with_properties(json!({"viewName":name(&schema.name),"viewKind":kind,
+        "emitFinalColumn":-1,"recursive":false,"system":false,"columns":columns}))
     };
     let view_id = ids.next_operator();
     let origin = |id: u64, kind: &str, relation: &Value| json!({"id":id,"kind":kind,"position":position,"positions":[position],"relation":relation});
@@ -426,10 +437,10 @@ pub(super) fn lower(
     graph["metadata"]["outputs"]
         .as_array_mut()
         .expect("system outputs")
-        .push(
+        .push(with_properties(
             json!({"name":schema.name.name,"case_sensitive":schema.name.quoted,
                      "fields":fields,"materialized":kind == ViewKind::Materialized}),
-        );
+        ));
     Ok(())
 }
 

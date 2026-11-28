@@ -9,7 +9,8 @@ pub struct TableProperties {
     pub materialized: bool,
     pub append_only: bool,
     pub expected_size: Option<i64>,
-    pub skip_unused_columns: Option<bool>,
+    table_skip_unused: Option<bool>,
+    pub connector_skip_unused: Option<bool>,
 }
 
 pub enum PropertyError {
@@ -26,6 +27,13 @@ impl PropertyError {
 }
 
 impl TableProperties {
+    pub fn skip_unused_columns(&self) -> Option<bool> {
+        match (self.table_skip_unused, self.connector_skip_unused) {
+            (Some(table), Some(connector)) => Some(table || connector),
+            (table, connector) => table.or(connector),
+        }
+    }
+
     /// Interpret one SQL property. Unsupported values need further validation
     /// before the compiler can issue a verdict.
     pub fn apply(&mut self, name: &str, value: &str) -> Result<(), PropertyError> {
@@ -47,7 +55,7 @@ impl TableProperties {
         match name {
             "materialized" => self.materialized = boolean()?,
             "append_only" => self.append_only = boolean()?,
-            "skip_unused_columns" => self.skip_unused_columns = Some(boolean()?),
+            "skip_unused_columns" => self.table_skip_unused = Some(boolean()?),
             "expected_size" if value.is_ascii() => {
                 self.expected_size = Some(value.parse().map_err(|_| {
                     PropertyError::Invalid(format!(
@@ -59,19 +67,16 @@ impl TableProperties {
                 return Err(PropertyError::Unsupported("non-ASCII table size".into()));
             }
             "connectors" => {
-                // A nonempty list needs connector-specific validation and can
-                // contribute skip_unused_columns to the circuit metadata.
-                let whitespace = [' ', '\n', '\r', '\t'];
-                if !value
-                    .trim_matches(whitespace)
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .is_some_and(|s| s.trim_matches(whitespace).is_empty())
-                {
-                    return Err(PropertyError::Unsupported(
-                        "connector list requires configuration validation".into(),
-                    ));
-                }
+                let connectors: Vec<Value> = serde_json::from_str(value).map_err(|_| {
+                    PropertyError::Invalid("Expected a JSON array for 'connectors'".into())
+                })?;
+                self.connector_skip_unused = connectors
+                    .iter()
+                    .filter_map(|c| {
+                        c.pointer("/transport/config/skip_unused_columns")?
+                            .as_bool()
+                    })
+                    .reduce(|a, b| a || b);
             }
             _ => {
                 return Err(PropertyError::Invalid(format!(

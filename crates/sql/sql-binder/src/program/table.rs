@@ -8,7 +8,7 @@ mod declarations;
 pub(super) mod derived;
 mod filter;
 mod grouping;
-mod properties;
+pub(super) mod properties;
 use constants::apply_filtered_projection;
 pub(super) mod sets;
 mod types;
@@ -259,7 +259,15 @@ fn declare_table(
             .partition_point(|col| col.name.span.start < pos)
     });
     let mut table_source = render_table(tokens.range()?, &table_name, &columns, key_index, &key);
-    let properties = properties::bind(&table.table_options, tokens, &mut table_source)?;
+    let properties = properties::bind(
+        &table.table_options,
+        tokens,
+        feldera_sql_catalog::Direction::Input,
+        &table_name.name,
+        false,
+    )?;
+    table_source.pretty.push_str(&properties.suffix);
+    table_source.diagnostic.push_str(&properties.suffix);
     let table_columns = columns
         .iter()
         .zip(&positions)
@@ -284,11 +292,17 @@ fn declare_table(
         &table_name,
         table_source.description(),
         table_columns,
-        properties,
+        properties.entries,
     )?;
     let values = program.catalog.schemas[schema as usize].values;
     program.expressions.value_uses[values as usize].roots = roots;
     append_boundary(program, &table_source);
+    program
+        .diagnostics
+        .before
+        .last_mut()
+        .expect("table boundary")
+        .messages = properties.warnings;
     program.statements.push(Statement::CreateTable {
         source: table_source.source("CREATE_TABLE"),
         schema,

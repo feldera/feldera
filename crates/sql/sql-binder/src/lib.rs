@@ -885,7 +885,6 @@ fn validate_plain_view(view: &sqlparser_064::ast::CreateView) -> Result<(), Fail
         || view.or_replace
         || view.secure
         || view.name_before_not_exists
-        || !matches!(view.options, CreateTableOptions::None)
         || !view.cluster_by.is_empty()
         || view.comment.is_some()
         || view.with_no_schema_binding
@@ -941,6 +940,9 @@ fn bind_query_projection(
         }
     } else {
         validate_plain_view(view)?;
+        if !matches!(view.options, CreateTableOptions::None) {
+            return Err(unsupported("view properties require catalog binding"));
+        }
     }
     let select = plain_select(&view.query)?;
     let input = projection_input(select, generated)?;

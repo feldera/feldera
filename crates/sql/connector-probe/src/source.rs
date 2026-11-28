@@ -28,11 +28,10 @@ impl Source {
             self.policy,
             Policy::Suppressed | Policy::SuppressedAndPromoted
         ) {
-            warnings.clear();
-            return true;
+            warnings.retain(|d| !d.warning);
         }
         for warning in warnings.iter_mut() {
-            warning.warning = !matches!(self.policy, Policy::Promoted);
+            warning.warning &= !matches!(self.policy, Policy::Promoted);
             let pos = &mut warning.position;
             if pos.start_line_number != 0 {
                 if pos.start_line_number == 1 {

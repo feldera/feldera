@@ -373,6 +373,7 @@ pub(super) fn lower(
     source: &StatementSource,
     identifier: &DiagnosticSource,
     ids: &mut Ids,
+    diagnostics: &mut Value,
 ) -> Result<(Value, Value), Error> {
     let position = statement_position(source);
     let table_name = name(&schema.name);
@@ -383,6 +384,23 @@ pub(super) fn lower(
     let settings = schema
         .table_properties()
         .map_err(|err| Error(err.message()))?;
+    if settings.connector_skip_unused.is_some() {
+        let property = schema
+            .properties
+            .iter()
+            .flatten()
+            .find(|p| p.name == "connectors")
+            .expect("per-connector setting came from the connectors property");
+        let warning = json!({
+            "context": diagnostics["context"], "range": location(&property.key_position),
+            "warning": true, "continuation": false, "type": "Deprecated connector property",
+            "message": "The per-connector property 'skip_unused_columns' is deprecated; the property can be specified for an entire table",
+        });
+        diagnostics["messages"]
+            .as_array_mut()
+            .expect("system diagnostics")
+            .push(warning);
+    }
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     for (col, (ty, descriptor)) in schema.columns.iter().zip(&layout.columns) {
@@ -399,7 +417,7 @@ pub(super) fn lower(
             "isPrimaryKey": col.primary_key,
             "interned": false,
         });
-        if settings.skip_unused_columns.is_some() {
+        if settings.skip_unused_columns().is_some() {
             column["unused"] = col.unused.into();
         }
         attributes::lower(program, ids, schema, col, &mut field, &mut column)?;
@@ -436,7 +454,7 @@ pub(super) fn lower(
     if let Some(size) = settings.expected_size {
         operator["metadata"]["expected_size"] = size.into();
     }
-    if let Some(skip) = settings.skip_unused_columns {
+    if let Some(skip) = settings.skip_unused_columns() {
         operator["metadata"]["skip_unused_columns"] = skip.into();
     }
     ids.operator += 1;
