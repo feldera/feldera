@@ -671,6 +671,14 @@ public views exposed interval columns that the default I/O profile rejects.
 All 71 matched Java's complete diagnostic sequence when replayed with their
 original submission boundaries, including preceding INSERT warnings.
 
+Folding ARRAY_REVERSE, ARRAY_DISTINCT and ARRAY_COMPACT on literal inputs
+brought the default Gen-2 total to 2,487 of 8,571. All 46 additional frozen
+programs matched direct Java compilation and independent S2 lowering. The
+previous 2,441 bindings stayed byte-identical. Another 32 directed inputs
+matched both comparisons, including typed NULL arrays and decimal elements
+that become equal after coercion. Array calls that require runtime evaluation
+remain outside this binder path.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

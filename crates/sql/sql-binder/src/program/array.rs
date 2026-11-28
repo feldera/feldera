@@ -1,5 +1,8 @@
 //! Type and render scalar literal ARRAY constructors before folding their consumers.
 
+mod transform;
+pub(super) use transform::ArrayTransform;
+
 use super::{
     ConstantOperand, graph,
     literal::Cell,
@@ -128,16 +131,7 @@ impl LiteralArray {
                     ..self.element.clone()
                 },
             );
-            let value = if !nullable && let TypeKind::Decimal { scale, .. } = self.element.kind {
-                let value = cell
-                    .value
-                    .as_exact_decimal()
-                    .and_then(|n| n.at_sql_scale(scale, DecimalRounding::HalfUp))
-                    .ok_or_else(|| unsupported("ARRAY element exceeds the common decimal type"))?;
-                LiteralValue::Decimal { value }
-            } else {
-                cell.value.clone()
-            };
+            let value = element_value(&self.element.kind, &cell.value)?;
             arguments.push(graph::append_literal(program, literal_type, value));
         }
         let root = graph::append_constant_call(
@@ -177,6 +171,20 @@ impl LiteralArray {
                     .any(|c| matches!(c.value, LiteralValue::Uuid { .. })),
             display,
         })
+    }
+}
+
+fn element_value(kind: &TypeKind, value: &LiteralValue) -> Result<LiteralValue, Failure> {
+    if let TypeKind::Decimal { scale, .. } = *kind
+        && !matches!(value, LiteralValue::Null {})
+    {
+        let value = value
+            .as_exact_decimal()
+            .and_then(|n| n.at_sql_scale(scale, DecimalRounding::HalfUp))
+            .ok_or_else(|| unsupported("ARRAY element exceeds the common decimal type"))?;
+        Ok(LiteralValue::Decimal { value })
+    } else {
+        Ok(value.clone())
     }
 }
 

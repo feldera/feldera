@@ -453,6 +453,14 @@ STRING_SLICE_CASES = {
 }
 
 LITERAL_ARRAY_CASES = {
+    "array_reverse_values": "CREATE VIEW v AS SELECT ARRAY_REVERSE(ARRAY[3, NULL, -1, 3]),"
+                            " ARRAY_REVERSE(ARRAY[X'01', X'AB']);",
+    "array_distinct_values": "CREATE VIEW v AS SELECT ARRAY_DISTINCT(ARRAY[1.0, 2.00, 1.00]),"
+                             " ARRAY_DISTINCT(ARRAY['zzz','a','zzz',NULL,NULL]);",
+    "array_compact_values": "CREATE VIEW v AS SELECT ARRAY_COMPACT(ARRAY[NULL,1,2,NULL]),"
+                            " ARRAY_COMPACT(ARRAY[TRUE, FALSE]);",
+    "array_transform_nulls": "CREATE VIEW v AS SELECT ARRAY_REVERSE(CAST(NULL AS INTEGER ARRAY)),"
+                             " ARRAY_DISTINCT(NULL), ARRAY_COMPACT(CAST(NULL AS INTEGER ARRAY));",
     "array_numeric_coercion": "CREATE VIEW v AS SELECT ARRAY[1.25, NULL, 3000000000] AS a;",
     "array_string_widths": "CREATE VIEW v AS SELECT ARRAY['a', 'hello', NULL] AS a;",
     "array_all_null": "CREATE VIEW v AS SELECT ARRAY[NULL, NULL] AS a;",

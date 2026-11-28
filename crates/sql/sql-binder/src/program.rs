@@ -322,35 +322,7 @@ fn constant_operand(
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     use sqlparser_064::ast::Spanned;
-    if let super::Expr::Cast {
-        kind,
-        expr: inner,
-        data_type,
-        format: None,
-    } = without_parentheses(expr).0
-        && matches!(
-            kind,
-            sqlparser_064::ast::CastKind::Cast | sqlparser_064::ast::CastKind::DoubleColon
-        )
-        && literal::is_null_literal(inner)
-        && matches!(
-            data_type,
-            super::DataType::Struct(..)
-                | super::DataType::Map(..)
-                | super::DataType::Array(..)
-                | super::DataType::Custom(..)
-        )
-    {
-        let (ty, spelling) =
-            table::bind_null_cast(&mut program.table.type_table, aliases, data_type)?;
-        let cast = |quoted| match kind {
-            sqlparser_064::ast::CastKind::Cast => {
-                format!("CAST(NULL AS {})", spelling.spelling(quoted))
-            }
-            _ => format!("(NULL :: {})", spelling.spelling(quoted)),
-        };
-        let mut display = source::SqlDisplay::atom(cast(true));
-        display.diagnostic = cast(false);
+    if let Some((ty, display)) = composite_null_cast(program, aliases, expr)? {
         return Ok(ConstantOperand {
             root: graph::append_literal(
                 program,
@@ -392,7 +364,7 @@ fn constant_operand(
     if let Some(operand) = interval::bind(program, expr, fold)? {
         return Ok(operand);
     }
-    if let Some(operand) = constant_call(program, tokens, expr, fold)? {
+    if let Some(operand) = constant_call(program, tokens, aliases, expr, fold)? {
         return Ok(operand);
     }
     let (bound, range, warning) = super::bind_projection_value(scope, expr, expr.span(), fold)?;
@@ -414,6 +386,46 @@ fn constant_operand(
     })
 }
 
+/// Resolve a NULL cast that needs the program's collection types or type aliases.
+fn composite_null_cast(
+    program: &mut Program,
+    aliases: &table::Aliases,
+    expr: &super::Expr,
+) -> Result<Option<(feldera_sql_rel_model::TypeId, source::SqlDisplay)>, Failure> {
+    if let super::Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        format: None,
+    } = without_parentheses(expr).0
+        && matches!(
+            kind,
+            sqlparser_064::ast::CastKind::Cast | sqlparser_064::ast::CastKind::DoubleColon
+        )
+        && literal::is_null_literal(inner)
+        && matches!(
+            data_type,
+            super::DataType::Struct(..)
+                | super::DataType::Map(..)
+                | super::DataType::Array(..)
+                | super::DataType::Custom(..)
+        )
+    {
+        let (ty, spelling) =
+            table::bind_null_cast(&mut program.table.type_table, aliases, data_type)?;
+        let cast = |quoted| match kind {
+            sqlparser_064::ast::CastKind::Cast => {
+                format!("CAST(NULL AS {})", spelling.spelling(quoted))
+            }
+            _ => format!("(NULL :: {})", spelling.spelling(quoted)),
+        };
+        let mut display = source::SqlDisplay::atom(cast(true));
+        display.diagnostic = cast(false);
+        return Ok(Some((ty, display)));
+    }
+    Ok(None)
+}
+
 fn without_parentheses(mut expr: &super::Expr) -> (&super::Expr, usize) {
     let mut count = 0;
     while let super::Expr::Nested(inner) = expr {
@@ -426,6 +438,7 @@ fn without_parentheses(mut expr: &super::Expr) -> (&super::Expr, usize) {
 fn constant_call(
     program: &mut Program,
     tokens: &DeclarationTokens<'_>,
+    aliases: &table::Aliases,
     expr: &super::Expr,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
@@ -517,6 +530,9 @@ fn constant_call(
     }
     if matches!(name.as_str(), "ARRAY_LENGTH" | "ARRAY_SIZE" | "CARDINALITY") {
         return array::length(program, tokens, &name, &arguments, position()?, fold).map(Some);
+    }
+    if let Some(operation) = array::ArrayTransform::named(&name) {
+        return operation.bind(program, aliases, &arguments, fold).map(Some);
     }
     if name == "DATEDIFF" {
         return date_diff::bind(program, tokens, &arguments, position()?).map(Some);
