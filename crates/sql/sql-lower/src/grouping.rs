@@ -72,6 +72,13 @@ pub(super) fn lower(
                 .ok_or_else(|| Error("missing empty VALUES SQL".into()))?;
             super::select_sql::SelectSql::derived(sql, &child_schema)
         }
+        None if matches!(
+            program.properties.relations[*input as usize].fields,
+            Properties::Values { .. }
+        ) =>
+        {
+            super::select_sql::SelectSql::scan(&child.origin, &child_schema, false)?
+        }
         None => {
             return Err(Error(
                 "unsupported grouping input for relational SQL".into(),

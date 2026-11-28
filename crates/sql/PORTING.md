@@ -525,6 +525,13 @@ rows. It retains the source column type of a projected NULL and shares repeated
 reads within a row. Six directed cases matched the Java schema, diagnostics,
 query plan, circuit and emitted artifacts through binding and replay.
 
+Set operations over literal tables brought default Gen-2 coverage to 2,198
+of 8,571 frozen programs. All 82 additions matched Java emission, independent
+S2 lowering and replay from Rust S2. The binder shares identical operands
+and simplifies duplicate elimination and empty differences. Nine directed
+programs cover shared inputs, three-way INTERSECT ALL and the order of TIME
+precision warnings across operands.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

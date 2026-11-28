@@ -32,7 +32,7 @@ impl SelectSql {
         let from = origin["sql"]
             .as_str()
             .and_then(|s| s.strip_prefix("SELECT *\n"))
-            .ok_or_else(|| Error("missing FROM clause for scan".into()))?
+            .ok_or_else(|| Error("missing FROM clause for relational input".into()))?
             .to_owned();
         Ok(Self {
             expressions: names(schema),

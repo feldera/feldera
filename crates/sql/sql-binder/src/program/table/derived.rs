@@ -21,11 +21,29 @@ pub(in crate::program) fn has_derived_input(select: &Select) -> bool {
     )
 }
 
-pub(in crate::program) fn bind(
+pub(super) struct ValuesQuery {
+    pub rows: values::LiteralRows,
+    pub fields: Vec<(Name, TypeId)>,
+    pub text: QueryText,
+}
+
+impl ValuesQuery {
+    pub fn append(self, program: &mut Program) -> Result<BoundQuery, Failure> {
+        Ok(BoundQuery {
+            kind: "SELECT",
+            text: self.text,
+            fields: self.fields,
+            warnings: Vec::new(),
+            relation: self.rows.append(program)?,
+        })
+    }
+}
+
+pub(super) fn prepare(
     program: &mut Program,
     select: &Select,
     tokens: &DeclarationTokens<'_>,
-) -> Result<BoundQuery, Failure> {
+) -> Result<ValuesQuery, Failure> {
     crate::check_select_clauses(select, false)?;
     let [
         TableWithJoins {
@@ -90,8 +108,7 @@ pub(in crate::program) fn bind(
         };
         selected.push((column.field as usize, field.name.clone()));
     }
-    let values::BoundValues { relation, fields } =
-        values::bind_rows(program, &cells, input, Some(&selected))?;
+    let (literal_rows, fields) = values::bind_rows(program, &cells, input, Some(&selected))?;
     let render = |quoted| {
         let columns = render_projection(&projection, quoted);
         let constructor = values::render(&rows, quoted, |cell| cell.text.render(quoted));
@@ -109,15 +126,13 @@ pub(in crate::program) fn bind(
         }
         text
     };
-    Ok(BoundQuery {
-        kind: "SELECT",
+    Ok(ValuesQuery {
         text: QueryText {
             pretty: render(true),
             diagnostic: render(false),
         },
-        warnings: Vec::new(),
         fields,
-        relation,
+        rows: literal_rows,
     })
 }
 

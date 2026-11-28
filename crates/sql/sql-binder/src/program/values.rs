@@ -15,7 +15,7 @@ use feldera_sql_rel_model::{
     types::{SqlType, TypeKind},
 };
 use sqlparser_064::ast::Values;
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 pub(super) fn render<T>(
     rows: &[Vec<T>],
@@ -77,7 +77,11 @@ pub(super) fn bind_literals(
     rows: &[Vec<&Cell>],
 ) -> Result<BoundValues, Failure> {
     let fields = column_types(program, rows)?;
-    bind_rows(program, rows, fields, None)
+    let (rows, fields) = bind_rows(program, rows, fields, None)?;
+    Ok(BoundValues {
+        relation: rows.append(program)?,
+        fields,
+    })
 }
 
 pub(super) fn column_types(
@@ -116,6 +120,44 @@ pub(super) fn column_types(
     Ok(columns)
 }
 
+/// Keep the expression identities of repeated reads while comparing the
+/// actual typed literals when the optimizer checks for equal VALUES inputs.
+pub(super) struct LiteralRows {
+    pub row: TypeId,
+    width: usize,
+    literals: Vec<(TypeId, LiteralValue)>,
+    cells: Vec<usize>,
+}
+
+impl LiteralRows {
+    pub fn same_rows(&self, other: &Self) -> bool {
+        self.row == other.row
+            && self
+                .cells
+                .iter()
+                .map(|&i| &self.literals[i])
+                .eq(other.cells.iter().map(|&i| &other.literals[i]))
+    }
+
+    pub fn unique(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.cells
+            .chunks_exact(self.width)
+            .all(|row| seen.insert(row.iter().map(|&i| &self.literals[i].1).collect::<Vec<_>>()))
+    }
+
+    pub fn append(self, program: &mut Program) -> Result<u32, Failure> {
+        let tuples = (self.cells.len() / self.width) as u32;
+        let ids = self
+            .literals
+            .into_iter()
+            .map(|(ty, value)| append_literal(program, ty, value))
+            .collect::<Vec<_>>();
+        let roots = self.cells.into_iter().map(|i| ids[i]).collect();
+        append_values(program, self.row, tuples, roots)
+    }
+}
+
 /// Reduce a projection over literal rows after inferring all input columns.
 /// An unselected CAST can affect coercion of the selected literals.
 pub(super) fn bind_rows(
@@ -123,7 +165,7 @@ pub(super) fn bind_rows(
     rows: &[Vec<&Cell>],
     input: Vec<(Name, TypeId)>,
     projection: Option<&[(usize, Name)]>,
-) -> Result<BoundValues, Failure> {
+) -> Result<(LiteralRows, Vec<(Name, TypeId)>), Failure> {
     let projected = projection.is_some();
     let (ordinals, fields): (Vec<_>, Vec<_>) = match projection {
         Some(columns) => columns
@@ -145,11 +187,16 @@ pub(super) fn bind_rows(
         selected[index] = true;
     }
     let mut roots = Vec::new();
+    let mut literals = Vec::new();
     for cells in rows {
         let mut row_roots = Vec::with_capacity(input.len());
         for (i, (cell, (_, column_type))) in cells.iter().zip(&input).enumerate() {
             let (ty, value) = coerce(program, cell, *column_type, has_cast, projected)?;
-            row_roots.push(selected[i].then(|| append_literal(program, ty, value)));
+            row_roots.push(selected[i].then(|| {
+                let id = literals.len();
+                literals.push((ty, value));
+                id
+            }));
         }
         roots.extend(
             ordinals
@@ -157,8 +204,15 @@ pub(super) fn bind_rows(
                 .map(|&index| row_roots[index].expect("selected column")),
         );
     }
-    let relation = append_values(program, row, rows.len() as u32, roots)?;
-    Ok(BoundValues { relation, fields })
+    Ok((
+        LiteralRows {
+            row,
+            width: fields.len(),
+            literals,
+            cells: roots,
+        },
+        fields,
+    ))
 }
 
 fn coerce(

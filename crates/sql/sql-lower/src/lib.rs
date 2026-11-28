@@ -239,6 +239,18 @@ pub fn lower_program(
         if let Statement::CreateTable { source, schema, .. }
         | Statement::CreateView { source, schema, .. } = statement
         {
+            let messages = checkpoint["diagnostics"]["messages"]
+                .as_array_mut()
+                .expect("system diagnostics");
+            if let Statement::CreateView { root, .. } = statement {
+                values::precision_warnings(
+                    program,
+                    root.relation,
+                    &context,
+                    &mut precision_warnings,
+                    messages,
+                )?;
+            }
             let position = match statement {
                 Statement::CreateView { root, .. } if has_values_input(program, root.relation) => {
                     source_table::range(0, 0, 0, 0)
@@ -254,26 +266,11 @@ pub fn lower_program(
                 &position,
                 &context,
                 &mut precision_warnings,
-                checkpoint["diagnostics"]["messages"]
-                    .as_array_mut()
-                    .expect("system diagnostics"),
+                messages,
             );
-            let roots = match statement {
-                Statement::CreateTable { .. } => {
-                    let values = program.catalog.schemas[*schema as usize].values;
-                    &program.expressions.value_uses[values as usize].roots[..]
-                }
-                Statement::CreateView { root, .. }
-                    if matches!(
-                        program.properties.relations[root.relation as usize].fields,
-                        feldera_sql_rel_model::relation_properties::Properties::Values { .. }
-                    ) =>
-                {
-                    projection::expressions(program, root.relation)?
-                }
-                _ => &[],
-            };
-            if !roots.is_empty() {
+            if matches!(statement, Statement::CreateTable { .. }) {
+                let values = program.catalog.schemas[*schema as usize].values;
+                let roots = &program.expressions.value_uses[values as usize].roots;
                 source_table::precision_warnings(
                     roots
                         .iter()
@@ -282,9 +279,7 @@ pub fn lower_program(
                     &source_table::range(0, 0, 0, 0),
                     &context,
                     &mut precision_warnings,
-                    checkpoint["diagnostics"]["messages"]
-                        .as_array_mut()
-                        .expect("system diagnostics"),
+                    messages,
                 );
             }
         }

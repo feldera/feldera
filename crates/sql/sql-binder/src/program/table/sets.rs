@@ -1,8 +1,8 @@
 //! Bind positional set operations. The SQL result takes its field names from
 //! the left operand, even when an identity projection disappears from the plan.
 
-use super::{BoundQuery, DeclarationTokens, Failure, bind_select, unsupported};
-use crate::{SetExpr, program::graph::append_set};
+use super::{BoundQuery, DeclarationTokens, Failure, bind_select, derived, unsupported};
+use crate::{Select, SetExpr, program::graph::append_set};
 use feldera_sql_rel_model::{ValidationLimits, input_producers::SetKind, program::Program};
 use sqlparser_064::ast::{SetOperator, SetQuantifier};
 use std::collections::HashSet;
@@ -39,6 +39,14 @@ pub(in crate::program) fn bind(
         return Err(unsupported("set expression exceeds the validation depth"));
     }
     match body {
+        SetExpr::Select(select) if derived::has_derived_input(select) => {
+            if depth != 0 {
+                return Err(unsupported(
+                    "mixed literal and nonliteral set operands require relational simplification",
+                ));
+            }
+            derived::prepare(program, select, tokens)?.append(program)
+        }
         SetExpr::Select(select) => bind_select(program, select, tokens),
         SetExpr::SetOperation {
             op, set_quantifier, ..
@@ -74,7 +82,20 @@ fn bind_set(
         operands.push(right.as_ref());
         left = child;
     }
+    let values_select = |expr: &SetExpr| expr.as_select().is_some_and(derived::has_derived_input);
+    if values_select(left) && operands.iter().all(|operand| values_select(operand)) {
+        if depth != 1 {
+            return Err(unsupported(
+                "nested sets over VALUES require relational simplification",
+            ));
+        }
+        let selects = std::iter::once(left)
+            .chain(operands.into_iter().rev())
+            .map(|expr| expr.as_select().expect("VALUES select"));
+        return literal_set(program, operation, selects, tokens);
+    }
     let first_scan = program.catalog.tables.len();
+
     let mut result = bind(program, left, tokens, depth)?;
     let mut inputs = vec![result.relation];
     let keyword = operation.kind.keyword();
@@ -106,7 +127,81 @@ fn bind_set(
             "set operation over a repeated source requires relational simplification",
         ));
     }
+
     result.kind = keyword;
     result.relation = append_set(program, operation.kind.form(), operation.all, inputs)?;
     Ok(result)
+}
+
+/// Equal literal inputs share one relation. A DISTINCT operation on that
+/// relation can discard the set operator, or group if it contains duplicates.
+fn literal_set<'a>(
+    program: &mut Program,
+    op: SetOperation,
+    mut selects: impl Iterator<Item = &'a Select>,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<BoundQuery, Failure> {
+    use crate::program::graph::{append_aggregate, append_values};
+    let first = derived::prepare(program, selects.next().expect("left set operand"), tokens)?;
+    let mut text = first.text;
+    let fields = first.fields;
+    let keyword = op.kind.keyword();
+    let separator = format!("\n{keyword}{}\n", if op.all { " ALL" } else { "" });
+    let mut rows = vec![first.rows];
+    let mut indices = vec![0];
+    for select in selects {
+        let right = derived::prepare(program, select, tokens)?;
+        if !fields
+            .iter()
+            .map(|f| f.1)
+            .eq(right.fields.iter().map(|f| f.1))
+        {
+            return Err(unsupported("set inputs require column type coercion"));
+        }
+        indices.push(
+            if let Some(index) = rows.iter().position(|left| left.same_rows(&right.rows)) {
+                index
+            } else {
+                rows.push(right.rows);
+                rows.len() - 1
+            },
+        );
+        text.pretty.push_str(&separator);
+        text.pretty.push_str(&right.text.pretty);
+        text.diagnostic.push_str(&separator);
+        text.diagnostic.push_str(&right.text.diagnostic);
+    }
+    let relation = if !op.all && rows.len() != indices.len() {
+        if indices.len() != 2 {
+            return Err(unsupported(
+                "DISTINCT set chain over a repeated VALUES input",
+            ));
+        }
+        let left = rows.pop().expect("common VALUES input");
+        let row = left.row;
+        if op.kind == SetKind::Except {
+            append_values(program, row, 0, Vec::new())?
+        } else if left.unique() {
+            left.append(program)?
+        } else {
+            let keys = (0..fields.len() as u32).collect();
+            let aggregate = append_aggregate(program, row, row, keys, Vec::new());
+            left.append(program)?;
+            aggregate
+        }
+    } else {
+        let relations = rows
+            .into_iter()
+            .map(|rows| rows.append(program))
+            .collect::<Result<Vec<_>, _>>()?;
+        let inputs = indices.into_iter().map(|i| relations[i]).collect();
+        append_set(program, op.kind.form(), op.all, inputs)?
+    };
+    Ok(BoundQuery {
+        kind: keyword,
+        fields,
+        warnings: Vec::new(),
+        relation,
+        text,
+    })
 }

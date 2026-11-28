@@ -254,6 +254,28 @@ DERIVED_VALUES_CASES = {
     "derived_values_wildcard": "CREATE VIEW v AS SELECT ALL x, r.* FROM (VALUES 1, 1, 2) r(x);",
 }
 
+VALUES_SET_CASES = {
+    "values_set_" + name: f"CREATE VIEW v AS SELECT * FROM (VALUES {left}) t(x)"
+                          f" {op} SELECT * FROM (VALUES {right}) r(x);"
+    for name, left, op, right in (
+        ("union", "(1),(1)", "UNION", "(1),(3)"),
+        ("union_all_shared", "(1),(2),(1)", "UNION ALL", "(1),(2),(1)"),
+        ("union_shared_unique", "(1),(2)", "UNION", "(1),(2)"),
+        ("except_shared", "(CAST(NULL AS INT)),(1)", "EXCEPT", "(CAST(NULL AS INT)),(1)"),
+        ("except_all_shared", "(1),(2),(1)", "EXCEPT ALL", "(1),(2),(1)"),
+        ("intersect_shared_duplicates", "(1),(1),(2)", "INTERSECT", "(1),(1),(2)"),
+        ("intersect_all_shared", "(NULL),(2),(NULL)", "INTERSECT ALL", "(NULL),(2),(NULL)"),
+        ("time_precision", "(TIME '12:00:00'),(TIME '12:00:00.123')", "UNION ALL",
+         "(TIME '12:00:00.12'),(TIME '12:00:00.456')"),
+    )
+}
+
+VALUES_SET_CASES["values_set_shared_chain"] = (
+    "CREATE VIEW v AS SELECT * FROM (VALUES (1),(2)) a(x)"
+    " INTERSECT ALL SELECT * FROM (VALUES (3),(1)) b(x)"
+    " INTERSECT ALL SELECT * FROM (VALUES (1),(2)) c(x);"
+)
+
 GROUPING_CASES = {
     "distinct_constants": "CREATE VIEW v AS SELECT DISTINCT SIN(1), SIN(2) AS x, 1+2 AS y;",
     "select_all": "CREATE TABLE t(a INT); CREATE VIEW v AS SELECT ALL a, a FROM t;",
@@ -314,6 +336,7 @@ CASES = {
     **GROUPING_CASES,
     **VALUES_CASES,
     **DERIVED_VALUES_CASES,
+    **VALUES_SET_CASES,
     **STRING_FUNCTION_CASES,
     **PATTERN_CASES,
     **STRING_SLICE_CASES,

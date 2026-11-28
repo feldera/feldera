@@ -12,7 +12,10 @@ use feldera_sql_rel_model::{
     relation_properties::Properties, statements::StatementSource, types::TypeKind,
 };
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -25,15 +28,15 @@ pub(super) fn lower(
     let mut query = SetQuery {
         program,
         source,
-        seen: HashSet::new(),
+        streams: HashMap::new(),
     };
-    query.stream(checkpoint, ids, schema, relation)
+    query.build(checkpoint, ids, schema, relation)
 }
 
 struct SetQuery<'a> {
     program: &'a Program,
     source: &'a StatementSource,
-    seen: HashSet<u32>,
+    streams: HashMap<u32, Rc<Stream>>,
 }
 
 impl SetQuery<'_> {
@@ -43,12 +46,22 @@ impl SetQuery<'_> {
         ids: &mut Ids,
         schema: &CatalogSchema,
         relation: u32,
-    ) -> Result<Stream, Error> {
-        if !self.seen.insert(relation) {
-            return Err(Error(
-                "shared input inside a set operation requires stream reuse".into(),
-            ));
+    ) -> Result<Rc<Stream>, Error> {
+        if let Some(stream) = self.streams.get(&relation) {
+            return Ok(Rc::clone(stream));
         }
+        let stream = Rc::new(self.build(checkpoint, ids, schema, relation)?);
+        self.streams.insert(relation, Rc::clone(&stream));
+        Ok(stream)
+    }
+
+    fn build(
+        &mut self,
+        checkpoint: &mut Value,
+        ids: &mut Ids,
+        schema: &CatalogSchema,
+        relation: u32,
+    ) -> Result<Stream, Error> {
         let program = self.program;
         let properties = &program.properties.relations[relation as usize];
         let Properties::Set { all } = properties.fields else {
@@ -211,7 +224,7 @@ impl SetWriter<'_> {
         &mut self,
         kind: SetKind,
         all: bool,
-        inputs: &'a [Stream],
+        inputs: &'a [Rc<Stream>],
         facts: &Multiplicities,
     ) -> Result<Port<'a>, Error> {
         let first = self.input(&inputs[0], facts)?;
@@ -255,7 +268,7 @@ fn provenance(id: u64, last: bool, relation: Value) -> Value {
 
 fn set_origin(
     kind: SetKind,
-    inputs: &[Stream],
+    inputs: &[Rc<Stream>],
     all: bool,
     id: usize,
     plan: u64,

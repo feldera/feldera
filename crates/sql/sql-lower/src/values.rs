@@ -17,7 +17,45 @@ use feldera_sql_rel_model::{
     program::Program, relation_properties::Properties, statements::StatementSource,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Each VALUES input converts its tuple type, then its literals, before the
+/// enclosing view converts the output schema. Shared inputs are visited once.
+pub(super) fn precision_warnings(
+    program: &Program,
+    root: u32,
+    context: &Value,
+    seen: &mut HashSet<(&'static str, u32)>,
+    messages: &mut Vec<Value>,
+) -> Result<(), Error> {
+    let mut pending = vec![root];
+    let mut visited = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let rel = &program.producers.relations[id as usize];
+        if matches!(
+            program.properties.relations[id as usize].fields,
+            Properties::Values { .. }
+        ) {
+            let cells = expressions(program, id)?
+                .iter()
+                .map(|id| program.expressions.expressions[id.0 as usize].ty);
+            super::source_table::precision_warnings(
+                std::iter::once(rel.row).chain(cells),
+                &program.table.type_table,
+                &range(0, 0, 0, 0),
+                context,
+                seen,
+                messages,
+            );
+        } else {
+            pending.extend(rel.inputs.iter().rev());
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn lower(
     checkpoint: &mut Value,

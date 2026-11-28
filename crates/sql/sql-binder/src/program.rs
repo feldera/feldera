@@ -172,9 +172,6 @@ fn bind_view(
         crate::SetExpr::Select(select) if select.from.is_empty() => {
             constant_select(program, select, tokens, aliases)?
         }
-        crate::SetExpr::Select(select) if table::derived::has_derived_input(select) => {
-            table::derived::bind(program, select, tokens)?
-        }
         _ => table::sets::bind(program, body, tokens, 0)?,
     };
     append_view(program, tokens.range()?, declaration, query)
