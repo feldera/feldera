@@ -244,8 +244,9 @@ ranges. All 68 shared acceptances preserved the Java AST. The comparator
 now checks substitution names case-sensitively. All 8,571 frozen programs
 preserved the Java AST after formatting. In the larger rejection suite,
 1,001 of 1,061 structured diagnostics matched. A separate binary sample
-name, `TABLESAMPLE SUBSTITUTE(X'AB')`, triggers an assertion in the Java
-parser. Rust rejects it at the binary literal.
+name, `TABLESAMPLE SUBSTITUTE(X'AB')`, now produces a syntax diagnostic
+in both compilers at the same source range. Character names, including
+continued strings, still parse.
 
 The join parser locates a missing or misplaced MATCH_CONDITION after parsing
 the ON expression. Of 132 directed join cases, 124 matched the Java syntax
