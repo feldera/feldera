@@ -18,6 +18,18 @@
 // This file is adapted from Calcite:
 // https://github.com/apache/calcite/tree/main/babel/src/main/codegen/includes/parserImpls.ftl
 
+/** A named sample accepts the character forms of StringLiteral, including continuations. */
+SqlNode SampleNameLiteral() :
+{
+    final SqlNode sample;
+}
+{
+    LOOKAHEAD(<BINARY_STRING_LITERAL>)
+    <BINARY_STRING_LITERAL> { throw SqlUtil.newContextException(getPos(), RESOURCE.expectedCharacter()); }
+|
+    sample = StringLiteral() { return sample; }
+}
+
 JoinType LeftSemiJoin() :
 {
 }

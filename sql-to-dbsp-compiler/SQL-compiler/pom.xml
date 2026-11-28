@@ -190,6 +190,11 @@
                         </goals>
                         <configuration>
                             <target>
+                                <!-- Calcite shares StringLiteral between character and binary strings.
+                                     A substitution sample requires a character name. -->
+                                <replace file="${project.build.directory}/fmpp-generated/javacc/Parser.jj"
+                                         token="&lt;SUBSTITUTE&gt; &lt;LPAREN&gt; sample = StringLiteral()"
+                                         value="&lt;SUBSTITUTE&gt; &lt;LPAREN&gt; sample = SampleNameLiteral()"/>
                                 <copy todir="${project.build.directory}/generated-sources" overwrite="true">
                                     <fileset dir="${project.build.directory}/fmpp-generated">
                                         <different targetdir="${project.build.directory}/generated-sources"
