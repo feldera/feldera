@@ -320,7 +320,10 @@ impl BoundAggregate {
         columns: &[TableColumn],
         predicate: Option<&filter::Predicate>,
     ) -> Result<(u32, bool), Failure> {
-        let empty = matches!(predicate, Some(filter::Predicate::Constant(false)));
+        let empty = matches!(
+            predicate,
+            Some(filter::Predicate::Constant { value: false, .. })
+        );
         if empty && !self.group_columns.is_empty() {
             return Err(unsupported("grouped aggregate with an empty input"));
         }
@@ -369,7 +372,7 @@ impl BoundAggregate {
                 .enumerate()
                 .any(|(index, input)| !matches!(input, Input::Column(column) if *column == index))
         {
-            let projection = self
+            let mut projection = self
                 .inputs
                 .iter()
                 .map(|input| match input {
@@ -380,6 +383,11 @@ impl BoundAggregate {
                     Input::Filter { value, .. } => value.clone(),
                 })
                 .collect::<Vec<_>>();
+            super::apply_filtered_projection(
+                &mut program.table.type_table,
+                &mut projection,
+                predicate,
+            );
             append_table_project(program, input_row, scan_row, projection.iter());
         }
         Ok((root, !empty))

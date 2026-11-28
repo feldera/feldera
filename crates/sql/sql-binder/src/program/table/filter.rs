@@ -17,7 +17,11 @@ use feldera_sql_rel_model::{
 };
 
 pub(super) enum Predicate {
-    Constant(bool),
+    Constant {
+        value: bool,
+        pretty: String,
+        diagnostic: String,
+    },
     Expression {
         value: ProjectValue,
         pretty: String,
@@ -28,9 +32,10 @@ pub(super) enum Predicate {
 impl Predicate {
     pub(super) fn render(&self) -> (&str, &str) {
         match self {
-            Self::Constant(true) => ("TRUE", "TRUE"),
-            Self::Constant(false) => ("FALSE", "FALSE"),
-            Self::Expression {
+            Self::Constant {
+                pretty, diagnostic, ..
+            }
+            | Self::Expression {
                 pretty, diagnostic, ..
             } => (pretty, diagnostic),
         }
@@ -67,12 +72,46 @@ pub(super) fn bind(
     };
     let (value, pretty, diagnostic) = match expression {
         Expr::Value(value) => match value.value {
-            Value::Boolean(value) => return Ok(Predicate::Constant(value)),
+            Value::Boolean(value) => {
+                let text = if value { "TRUE" } else { "FALSE" };
+                return Ok(Predicate::Constant {
+                    value,
+                    pretty: text.into(),
+                    diagnostic: text.into(),
+                });
+            }
             _ => return Err(unsupported("table predicate requires a BOOLEAN literal")),
         },
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             let (input, pretty, diagnostic) = boolean_column(expression)?;
             (ProjectValue::Column(input), pretty, diagnostic)
+        }
+        Expr::IsNull(operand) | Expr::IsNotNull(operand) => {
+            let negated = matches!(expression, Expr::IsNotNull(_));
+            let (inner, _) = crate::program::without_parentheses(operand);
+            let (input, pretty, diagnostic) = column(inner)?;
+            let suffix = if negated { "IS NOT NULL" } else { "IS NULL" };
+            let pretty = format!("{pretty} {suffix}");
+            let diagnostic = format!("({diagnostic} {suffix})");
+            if !types.types[input.ty.0 as usize].nullable {
+                return Ok(Predicate::Constant {
+                    value: negated,
+                    pretty,
+                    diagnostic,
+                });
+            }
+            let value = ProjectValue::Call {
+                registry: CALCITE,
+                key: if negated {
+                    "SqlStdOperatorTable.IS_NOT_NULL"
+                } else {
+                    "SqlStdOperatorTable.IS_NULL"
+                },
+                arguments: vec![TableOperand::Column(input)],
+                ty: insert_type(types, boolean(false)),
+                position: ObjectPosition::user(tokens.null_test_position(operand, negated)?),
+            };
+            (value, pretty, diagnostic)
         }
         Expr::IsTrue(operand) => {
             let (input, pretty, diagnostic) = boolean_column(operand)?;

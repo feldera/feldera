@@ -8,10 +8,26 @@ use feldera_sql_rel_model::{
 use std::fmt::Write;
 
 pub(crate) fn render(types: &TypeTable, id: TypeId) -> Result<String, Error> {
+    format_type(types, id, Spelling::Compact)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spelling {
+    Compact,
+    LiteralDigest,
+    CastSql,
+}
+
+pub(crate) fn format_type(
+    types: &TypeTable,
+    id: TypeId,
+    spelling: Spelling,
+) -> Result<String, Error> {
     let mut text = String::new();
     write_type(
         types,
         id,
+        spelling,
         &mut text,
         &mut ValidationLimits::default().references,
     )?;
@@ -23,6 +39,7 @@ pub(crate) fn render(types: &TypeTable, id: TypeId) -> Result<String, Error> {
 fn write_type(
     types: &TypeTable,
     id: TypeId,
+    spelling: Spelling,
     text: &mut String,
     budget: &mut usize,
 ) -> Result<(), Error> {
@@ -30,24 +47,43 @@ fn write_type(
         .checked_sub(1)
         .ok_or_else(|| Error("expanded VALUES row type exceeds the reference limit".into()))?;
     let ty = &types.types[id.0 as usize];
+    let child = |id: TypeId, show_sql_null: bool, text: &mut String, budget: &mut usize| {
+        write_type(types, id, spelling, text, budget)?;
+        match (spelling, types.types[id.0 as usize].nullable) {
+            (Spelling::LiteralDigest, false) => text.push_str(" NOT NULL"),
+            (Spelling::CastSql, true) if show_sql_null => text.push_str(" NULL"),
+            _ => {}
+        }
+        Ok::<(), Error>(())
+    };
     match &ty.kind {
         TypeKind::Row {
             fields,
             struct_kind,
         } => {
-            text.push_str(match struct_kind {
-                StructKind::FullyQualified => "RecordType(",
-                StructKind::PeekFields => "RecordType:peek(",
-                StructKind::PeekFieldsDefault => "RecordType:peek_default(",
-                StructKind::PeekFieldsNoExpand => "RecordType:peek_no_expand(",
+            text.push_str(if spelling == Spelling::CastSql {
+                "ROW("
+            } else {
+                match struct_kind {
+                    StructKind::FullyQualified => "RecordType(",
+                    StructKind::PeekFields => "RecordType:peek(",
+                    StructKind::PeekFieldsDefault => "RecordType:peek_default(",
+                    StructKind::PeekFieldsNoExpand => "RecordType:peek_no_expand(",
+                }
             });
             for (i, field) in fields.iter().enumerate() {
                 if i != 0 {
                     text.push_str(", ");
                 }
-                write_type(types, field.ty, text, budget)?;
-                text.push(' ');
-                text.push_str(&field.name.name);
+                if spelling == Spelling::CastSql {
+                    text.push_str(&crate::projection::quote(&field.name.name));
+                    text.push(' ');
+                    child(field.ty, true, text, budget)?;
+                } else {
+                    child(field.ty, false, text, budget)?;
+                    text.push(' ');
+                    text.push_str(&field.name.name);
+                }
             }
             text.push(')');
         }
@@ -55,15 +91,16 @@ fn write_type(
             element,
             cardinality: Cardinality::Unbounded,
         } => {
-            write_type(types, *element, text, budget)?;
+            child(*element, false, text, budget)?;
             text.push_str(" ARRAY");
         }
         TypeKind::Map { key, value } => {
-            text.push('(');
-            write_type(types, *key, text, budget)?;
+            let sql = spelling == Spelling::CastSql;
+            text.push_str(if sql { "MAP< " } else { "(" });
+            child(*key, true, text, budget)?;
             text.push_str(", ");
-            write_type(types, *value, text, budget)?;
-            text.push_str(") MAP");
+            child(*value, true, text, budget)?;
+            text.push_str(if sql { " >" } else { ") MAP" });
         }
         _ => {
             let descriptor = ty
@@ -88,6 +125,13 @@ fn write_type(
                     write!(text, "({precision}, {scale})").expect("string write");
                 } else {
                     write!(text, "({precision})").expect("string write");
+                }
+            }
+            if matches!(ty.kind, TypeKind::Character { .. }) {
+                match spelling {
+                    Spelling::Compact => {}
+                    Spelling::LiteralDigest => text.push_str(" CHARACTER SET \"UTF-8\""),
+                    Spelling::CastSql => text.push_str(" CHARACTER SET `UTF-8`"),
                 }
             }
         }

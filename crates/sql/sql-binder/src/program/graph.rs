@@ -164,6 +164,7 @@ pub(super) struct ProjectInput {
 
 #[derive(Clone)]
 pub(super) enum ProjectValue {
+    Null(TypeId),
     Column(ProjectInput),
     Integer {
         ty: TypeId,
@@ -180,6 +181,7 @@ pub(super) enum ProjectValue {
 
 #[derive(Clone)]
 pub(super) enum TableOperand {
+    Null(TypeId),
     Column(ProjectInput),
     Integer { ty: TypeId, value: i64 },
     Computed(Box<ProjectValue>),
@@ -188,6 +190,7 @@ pub(super) enum TableOperand {
 impl TableOperand {
     fn ty(&self) -> TypeId {
         match self {
+            Self::Null(ty) => *ty,
             Self::Column(input) => input.ty,
             Self::Integer { ty, .. } => *ty,
             Self::Computed(expression) => expression.ty(),
@@ -198,6 +201,7 @@ impl TableOperand {
 impl ProjectValue {
     pub(super) fn ty(&self) -> TypeId {
         match self {
+            Self::Null(ty) => *ty,
             Self::Column(input) => input.ty,
             Self::Call { ty, .. } | Self::Integer { ty, .. } => *ty,
         }
@@ -363,6 +367,7 @@ fn append_table_expression(
     value: &ProjectValue,
 ) -> ExprId {
     match value {
+        ProjectValue::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
         ProjectValue::Column(column) => append_input_ref(program, input, *column),
         ProjectValue::Integer { ty, value } => append_integer(program, *ty, *value),
         ProjectValue::Call {
@@ -398,6 +403,7 @@ fn append_table_expression(
             let mut operands = Vec::with_capacity(arguments.len());
             for argument in arguments {
                 operands.push(match argument {
+                    TableOperand::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
                     TableOperand::Column(column) => append_input_ref(program, input, *column),
                     TableOperand::Integer { ty, value } => append_integer(program, *ty, *value),
                     TableOperand::Computed(expression) => {

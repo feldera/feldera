@@ -1,7 +1,7 @@
-//! Propagate integer constants across filters and grouping keys. A projection
+//! Propagate known column values across filters and grouping keys. A projection
 //! keeps its declared type even when substitution proves its value non-null.
 
-use super::{ProjectInput, ProjectValue, Projection, TableOperand, TypeId, filter};
+use super::{ProjectInput, ProjectValue, TableOperand, TypeId, filter};
 use crate::program::graph::insert_type;
 use feldera_sql_rel_model::{
     TypeTable,
@@ -10,29 +10,35 @@ use feldera_sql_rel_model::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) struct Integer {
-    ty: TypeId,
-    value: i64,
+pub(super) enum KnownValue {
+    Null(TypeId),
+    Integer { ty: TypeId, value: i64 },
 }
 
 fn fixed_column(
     types: &mut TypeTable,
     predicate: Option<&filter::Predicate>,
-) -> Option<(u32, Integer)> {
+) -> Option<(u32, KnownValue)> {
     let Some(filter::Predicate::Expression {
-        value:
-            ProjectValue::Call {
-                key: "SqlStdOperatorTable.EQUALS",
-                arguments,
-                ..
-            },
+        value: ProjectValue::Call { key, arguments, .. },
         ..
     }) = predicate
     else {
         return None;
     };
-    let [left, TableOperand::Integer { ty, value }] = arguments.as_slice() else {
+    if *key == "SqlStdOperatorTable.IS_NULL" {
+        let [TableOperand::Column(input)] = arguments.as_slice() else {
+            return None;
+        };
+        return Some((input.field, KnownValue::Null(input.ty)));
+    }
+    if *key != "SqlStdOperatorTable.EQUALS" {
         return None;
+    }
+    let (left, ty, value) = match arguments.as_slice() {
+        [column, TableOperand::Integer { ty, value }]
+        | [TableOperand::Integer { ty, value }, column] => (column, ty, value),
+        _ => return None,
     };
     let (column, literal_ty) = match left {
         TableOperand::Column(column) => (column, *ty),
@@ -74,28 +80,28 @@ fn fixed_column(
     };
     Some((
         column.field,
-        Integer {
+        KnownValue::Integer {
             ty: literal_ty,
             value: *value,
         },
     ))
 }
 
-pub(super) fn apply_filtered_projection(
+pub(super) fn apply_filtered_projection<'a>(
     types: &mut TypeTable,
-    projection: &mut [Projection],
+    projection: impl IntoIterator<Item = &'a mut ProjectValue>,
     predicate: Option<&filter::Predicate>,
 ) {
     if let Some((field, literal)) = fixed_column(types, predicate) {
-        let values = projection.iter_mut().map(|p| &mut p.value);
-        substitute(types, values, |i| (i == field).then_some(literal));
+        substitute(types, projection, |i| (i == field).then_some(literal));
     }
 }
 
-impl Integer {
+impl KnownValue {
     pub(super) fn from_project(value: &ProjectValue) -> Option<Self> {
         match value {
-            ProjectValue::Integer { ty, value } => Some(Self {
+            ProjectValue::Null(ty) => Some(Self::Null(*ty)),
+            ProjectValue::Integer { ty, value } => Some(Self::Integer {
                 ty: *ty,
                 value: *value,
             }),
@@ -107,7 +113,7 @@ impl Integer {
                 let [TableOperand::Integer { ty, value }] = arguments.as_slice() else {
                     return None;
                 };
-                Some(Self {
+                Some(Self::Integer {
                     ty: *ty,
                     value: *value,
                 })
@@ -117,9 +123,9 @@ impl Integer {
     }
 
     fn operand(self) -> TableOperand {
-        TableOperand::Integer {
-            ty: self.ty,
-            value: self.value,
+        match self {
+            Self::Null(ty) => TableOperand::Null(ty),
+            Self::Integer { ty, value } => TableOperand::Integer { ty, value },
         }
     }
 }
@@ -131,6 +137,7 @@ fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue {
             value: *value,
         },
         TableOperand::Column(column) => ProjectValue::Column(*column),
+        TableOperand::Null(ty) => ProjectValue::Null(*ty),
         TableOperand::Computed(value) => *value.clone(),
     };
     if value.ty() == output {
@@ -148,10 +155,10 @@ fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue {
 pub(super) fn substitute<'a>(
     types: &TypeTable,
     values: impl IntoIterator<Item = &'a mut ProjectValue>,
-    known: impl Fn(u32) -> Option<Integer>,
+    known: impl Fn(u32) -> Option<KnownValue>,
 ) {
     let mut folded = Vec::new();
-    let mut overflow = false;
+    let mut evaluation_failed = false;
     for value in values {
         match value {
             ProjectValue::Column(ProjectInput { field, ty }) => {
@@ -176,6 +183,23 @@ pub(super) fn substitute<'a>(
                 let [left, right] = arguments.as_slice() else {
                     continue;
                 };
+                if matches!(left, TableOperand::Null(_)) || matches!(right, TableOperand::Null(_)) {
+                    // All binary table projections supported here are strict arithmetic.
+                    if matches!(
+                        *key,
+                        "SqlStdOperatorTable.CHECKED_PLUS"
+                            | "SqlStdOperatorTable.CHECKED_MINUS"
+                            | "SqlStdOperatorTable.CHECKED_MULTIPLY"
+                            | "SqlStdOperatorTable.CHECKED_DIVIDE"
+                            | "SqlStdOperatorTable.PLUS"
+                            | "SqlStdOperatorTable.MINUS"
+                            | "SqlStdOperatorTable.MULTIPLY"
+                            | "SqlStdOperatorTable.DIVIDE"
+                    ) {
+                        *value = ProjectValue::Null(*ty);
+                    }
+                    continue;
+                }
                 let literal = |arg: &TableOperand| match arg {
                     TableOperand::Integer { value, .. } => Some(*value),
                     _ => None,
@@ -238,15 +262,15 @@ pub(super) fn substitute<'a>(
                     );
                     folded.push((value, replacement));
                 } else {
-                    overflow = true;
+                    evaluation_failed = true;
                 }
             }
-            ProjectValue::Integer { .. } => {}
+            ProjectValue::Null(_) | ProjectValue::Integer { .. } => {}
         }
     }
     // Calcite evaluates a projection's reducible constants together. A
     // checked arithmetic error leaves that batch for runtime evaluation.
-    if !overflow {
+    if !evaluation_failed {
         for (field, replacement) in folded {
             *field = replacement;
         }

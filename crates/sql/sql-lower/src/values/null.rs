@@ -65,6 +65,9 @@ pub(super) fn lower(
             literal["isSqlNull"] = false.into();
             literal
         }
+        TypeKind::Array { .. } => ids.generated("DBSPArrayExpression"),
+        TypeKind::Map { .. } => ids.generated("DBSPMapExpression"),
+        TypeKind::Row { .. } => ids.node("DBSPTupleExpression", &position),
         _ => return Err(Error("unsupported typed NULL in VALUES".into())),
     };
     Ok(literal)

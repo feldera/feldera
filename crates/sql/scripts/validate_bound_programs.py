@@ -160,7 +160,32 @@ GROUPING_CASES = {
     "distinct_nested": "CREATE TABLE t(a INT ARRAY, b ROW(x REAL, y VARCHAR)); CREATE VIEW v AS SELECT DISTINCT * FROM t;",
 }
 
+NULL_AND_COMPARISON_CASES = {
+    "literal_left": "CREATE TABLE t(a SMALLINT, b INT);"
+                    " CREATE VIEW v AS SELECT b FROM t WHERE /* threshold */ ('5'::BIGINT) <= a;",
+    "constant_filters": "CREATE TABLE t(a INT); CREATE VIEW v AS SELECT a FROM t WHERE 1 < 2;"
+                        " CREATE VIEW w AS SELECT a FROM t WHERE 2 = 1;",
+    "self_comparison": "CREATE TABLE t(a INT, b INT NOT NULL);"
+                       " CREATE VIEW v AS SELECT a FROM t WHERE a = a;"
+                       " CREATE VIEW w AS SELECT b FROM t WHERE b <> b;",
+    "known_null": "CREATE TABLE t(a INT, b INT);"
+                  " CREATE VIEW v AS SELECT ABS(a) AS x, b, a+b AS y FROM t WHERE a IS NULL;",
+    "required_null_test": "CREATE TABLE t(a INT NOT NULL, b BOOLEAN);"
+                          " CREATE VIEW v AS SELECT * FROM t WHERE a IS NULL;"
+                          " CREATE VIEW w AS SELECT a FROM t WHERE ((t.b)) IS NOT NULL;",
+    "nullable_row_casts": "CREATE VIEW v AS SELECT CAST(NULL AS ROW(x INT NOT NULL) ARRAY) AS a,"
+                          " CAST(NULL AS MAP<INT, ROW(x INT NOT NULL)>) AS m;",
+    "nested_nullable_cast": "CREATE VIEW v AS SELECT CAST(NULL AS ROW(a ROW(k INT) NULL) ARRAY) AS a;",
+    "nullable_record_alias": "CREATE TYPE r AS (v VARCHAR NOT NULL); CREATE TYPE s AS (a r);"
+                             " CREATE LOCAL VIEW v AS SELECT NULL::s AS result;",
+    "named_null_casts": "CREATE TYPE r AS (x INT NOT NULL); CREATE TYPE s AS (a r NOT NULL);"
+                        " CREATE VIEW v AS SELECT CAST(NULL AS s) AS u, CAST(NULL AS s ARRAY) AS v,"
+                        " CAST(NULL AS MAP<INT, r>) AS w;",
+}
+
 CASES = {
+    **NULL_AND_COMPARISON_CASES,
+    "aggregate_known_null": "CREATE TABLE t(a INT, b INT); CREATE VIEW v AS SELECT SUM(a) AS s FROM t WHERE a IS NULL;",
     **GROUPING_CASES,
     **STRING_SLICE_CASES,
     **ROUNDING_CASES,

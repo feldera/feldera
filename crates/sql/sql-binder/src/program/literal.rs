@@ -31,7 +31,7 @@ impl CellText {
     }
 }
 
-fn is_null_literal(mut expr: &Expr) -> bool {
+pub(super) fn is_null_literal(mut expr: &Expr) -> bool {
     while let Expr::Nested(inner) = expr {
         expr = inner;
     }

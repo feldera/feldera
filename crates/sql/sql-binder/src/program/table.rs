@@ -10,9 +10,9 @@ use constants::apply_filtered_projection;
 mod sets;
 mod types;
 
-pub(super) use declarations::identifier;
+pub(super) use declarations::{Aliases, identifier};
 use types::declare_type;
-pub(super) use types::{TypeSpelling, null_cast_type};
+pub(super) use types::{TypeSpelling, bind_null_cast, null_cast_type};
 
 use super::{
     BoundQuery, QueryText, StatementText, ViewDeclaration, append_boundary, append_schema,
@@ -129,6 +129,7 @@ pub(super) fn bind_parsed_table(
                     &mut program,
                     std::slice::from_ref(parsed_statement),
                     tokens,
+                    &aliases,
                 )?;
             }
             Upstream::CreateView(view) => bind_view(&mut program, view, tokens)?,
@@ -413,7 +414,7 @@ fn bind_select(
     if aggregate.is_none() && grouping.is_none() {
         apply_filtered_projection(
             &mut program.table.type_table,
-            &mut projection,
+            projection.iter_mut().map(|p| &mut p.value),
             predicate.as_ref(),
         );
     }
@@ -449,7 +450,10 @@ fn bind_select(
             append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
         }
         root
-    } else if matches!(predicate, Some(filter::Predicate::Constant(false))) {
+    } else if matches!(
+        predicate,
+        Some(filter::Predicate::Constant { value: false, .. })
+    ) {
         append_values(program, view_row, 0, Vec::new())?
     } else {
         let project = if let Some(grouping) = &mut grouping {

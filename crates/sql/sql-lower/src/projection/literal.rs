@@ -17,7 +17,9 @@ use serde_json::Value;
 pub(crate) struct ProjectedLiteral {
     pub(super) ty: SqlType,
     pub(super) value: ScalarLiteral,
+    cast_type: String,
     type_text: String,
+    composite_layout: Option<Box<ColumnLayout>>,
     wrapper_position: Option<Value>,
     pub(super) digest: String,
 }
@@ -31,10 +33,22 @@ impl ProjectedLiteral {
         let types = &program.table.type_table;
         let ty = &types.types[expr.ty.0 as usize];
         let value = ScalarLiteral::resolve(ty, &literal.value)?;
-        let mut type_text = type_name::render(types, expr.ty)?;
-        if matches!(ty.kind, TypeKind::Character { .. }) {
-            type_text.push_str(" CHARACTER SET \"UTF-8\"");
-        }
+        let type_text = type_name::format_type(types, expr.ty, type_name::Spelling::LiteralDigest)?;
+        let composite = matches!(
+            ty.kind,
+            TypeKind::Row { .. } | TypeKind::Array { .. } | TypeKind::Map { .. }
+        );
+        let (cast_type, composite_layout) = if composite {
+            let column = types
+                .column_type(expr.ty)
+                .ok_or_else(|| Error("unsupported nested literal type".into()))?;
+            (
+                type_name::format_type(types, expr.ty, type_name::Spelling::CastSql)?,
+                Some(Box::new(ColumnLayout::lower(&column)?)),
+            )
+        } else {
+            (type_text.replace('"', "`"), None)
+        };
         let skip_type = !ty.nullable
             && match (&ty.kind, &literal.value) {
                 (
@@ -73,6 +87,8 @@ impl ProjectedLiteral {
             ty: ty.clone(),
             value,
             type_text,
+            cast_type,
+            composite_layout,
             wrapper_position: None,
             digest,
         })
@@ -103,8 +119,7 @@ impl ProjectedLiteral {
     }
 
     pub(super) fn cast_sql(&self) -> String {
-        let ty = self.type_text.replace('"', "`");
-        format!("CAST({} AS {ty})", self.value.sql)
+        format!("CAST({} AS {})", self.value.sql, self.cast_type)
     }
 
     pub(super) fn cast_digest(&self) -> String {
@@ -112,7 +127,10 @@ impl ProjectedLiteral {
     }
 
     pub(super) fn lower(&self, ids: &mut Ids) -> Result<Value, Error> {
-        let mut ty = ColumnLayout::scalar(&self.ty)?.node(ids);
+        let mut ty = match &self.composite_layout {
+            Some(layout) => layout.node(ids),
+            None => ColumnLayout::scalar(&self.ty)?.node(ids),
+        };
         let mut value = self.value.expression(ids, &self.ty, &mut ty, None)?;
         if let Some(position) = &self.wrapper_position {
             value["sourceEmpty"] = false.into();

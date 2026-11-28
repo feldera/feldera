@@ -342,6 +342,17 @@ ordinals and aliases, a second DISTINCT over a group, floating-point equality
 warnings, and projections simplified by integer equality filters. Each matched
 Java through binding, independent S2 lowering, and Gen-2 emission.
 
+Reversed integer comparisons, comparisons between constants, and NULL tests
+raised frozen coverage to 1,567 bound programs and 1,516 Rust S2 checkpoints.
+All 25 additions matched direct Java through Gen-2 emission. Independent Java
+lowering matched all 25 checkpoints, and Java resumed each one. All 1,542
+previous bindings and 1,491 previous checkpoints remained byte-identical.
+
+Ten directed programs matched Java binding, schema preview and Gen-2 emission.
+Nine also matched independent S2 lowering. They cover nullable self-comparisons,
+projection of known NULLs, and casts to nested and named record types. The
+tenth checks the aggregate input of SUM after an IS NULL filter.
+
 Eight directed programs exercise literal ARRAY element coercion, typed and
 untyped NULLs, temporal precision warnings, length functions and project-wide
 folding. A checked division by zero keeps sibling array and trigonometric calls

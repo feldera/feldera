@@ -33,6 +33,7 @@ pub(crate) struct Computed {
 enum Operand {
     Column(usize),
     Integer(SignedInteger),
+    Null(Box<super::literal::ProjectedLiteral>),
     Call(Box<Computed>),
 }
 
@@ -47,6 +48,16 @@ impl Operand {
             ObjectKind::InputRef { object } => Ok(Self::Column(
                 program.table.objects[object.0 as usize].field as usize,
             )),
+            ObjectKind::Literal { ref literal }
+                if matches!(
+                    literal.value,
+                    feldera_sql_rel_model::literals::LiteralValue::Null {}
+                ) =>
+            {
+                super::literal::ProjectedLiteral::resolve(program, id)
+                    .map(Box::new)
+                    .map(Self::Null)
+            }
             ObjectKind::Literal { .. } => SignedInteger::resolve(program, id).map(Self::Integer),
             ObjectKind::Call { .. } => Computed::from_expr(program, id, budget, depth)
                 .map(Box::new)
@@ -61,6 +72,7 @@ impl Operand {
         match self {
             Self::Column(index) => format!("${index}"),
             Self::Integer(integer) => integer.digest(),
+            Self::Null(value) => value.digest.clone(),
             Self::Call(call) => call.digest(),
         }
     }
@@ -84,6 +96,7 @@ impl Operand {
         match self {
             Self::Column(index) => field(*index, min_precedence),
             Self::Integer(integer) => Ok(integer.value.to_string()),
+            Self::Null(_) => Ok("NULL".into()),
             Self::Call(call) => {
                 let sql = call.sql(field)?;
                 if call.precedence() < min_precedence {
@@ -99,6 +112,7 @@ impl Operand {
         match self {
             Self::Column(index) => parameter.read(ids, *index),
             Self::Integer(integer) => Ok(integer.lower(ids)),
+            Self::Null(value) => value.lower(ids),
             Self::Call(call) => call.lower(ids, parameter),
         }
     }

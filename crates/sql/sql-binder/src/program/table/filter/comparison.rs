@@ -1,7 +1,7 @@
 //! Signed integer comparisons retain validated SQL spelling even when a cast folds.
 use super::{Predicate, ProjectInput, ProjectValue, TableOperand, boolean};
 use crate::{
-    BinaryOperator, CastKind, Expr, Failure, Spanned,
+    BinaryOperator, CastKind, Expr, Failure,
     frel::CALCITE,
     program::{
         graph::insert_type, literal::Cell, source::DeclarationTokens, table::null_cast_type,
@@ -12,7 +12,6 @@ use feldera_sql_rel_model::{
     TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    relation_metadata::Coordinates,
     source::Origin,
     types::{IntegerWidth, SqlType, TypeKind},
 };
@@ -114,7 +113,7 @@ impl Operand {
                 op: UnaryOperator::Minus,
                 expr,
             } if matches!(
-                **expr,
+                crate::program::without_parentheses(expr).0,
                 Expr::Cast {
                     kind: CastKind::DoubleColon,
                     ..
@@ -158,10 +157,13 @@ impl Operand {
         })
     }
 
-    fn widen(&mut self, types: &mut TypeTable, width: IntegerWidth, position: Coordinates) {
-        if self.width == width {
-            return;
-        }
+    fn widen(
+        &mut self,
+        types: &mut TypeTable,
+        width: IntegerWidth,
+        expr: &Expr,
+        tokens: &DeclarationTokens<'_>,
+    ) -> Result<(), Failure> {
         let name = width.signed_sql_name();
         self.pretty = format!("CAST({} AS {name})", self.pretty);
         self.diagnostic = format!("CAST({} AS {name})", self.diagnostic);
@@ -175,13 +177,14 @@ impl Operand {
                     arguments: vec![column.clone()],
                     ty,
                     position: ObjectPosition::Present {
-                        position,
+                        position: tokens.literal_position(expr)?,
                         internal: None,
                     },
                 }));
             }
         }
         self.width = width;
+        Ok(())
     }
 }
 
@@ -202,34 +205,71 @@ pub(super) fn bind(
         BinaryOperator::GtEq => ("SqlStdOperatorTable.GREATER_THAN_OR_EQUAL", ">="),
         _ => return Err(unsupported("predicate outside the table filter slice")),
     };
-    let mut lhs = Operand::column(types, column(left)?)?;
-    let mut rhs = match right {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            Operand::column(types, column(right)?)?
+    let mut operand = |expr: &Expr| {
+        let (inner, _) = crate::program::without_parentheses(expr);
+        match inner {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                Operand::column(types, column(inner)?)
+            }
+            _ => Operand::literal(types, inner),
         }
-        _ => Operand::literal(types, right)?,
     };
-    if matches!((&lhs.value, &rhs.value), (TableOperand::Column(a), TableOperand::Column(b)) if a.field == b.field)
-    {
-        return Err(unsupported(
-            "self-comparison requires separate simplification",
-        ));
-    }
+    let mut lhs = operand(left)?;
+    let mut rhs = operand(right)?;
     if lhs.width.bits() < rhs.width.bits() {
-        lhs.widen(types, rhs.width, tokens.coordinates(left.span())?);
+        lhs.widen(types, rhs.width, left, tokens)?;
     } else if rhs.width.bits() < lhs.width.bits() {
-        rhs.widen(types, lhs.width, tokens.coordinates(right.span())?);
+        rhs.widen(types, lhs.width, right, tokens)?;
     }
+    let pretty = format!("{} {token} {}", lhs.pretty, rhs.pretty);
+    let diagnostic = format!("({} {token} {})", lhs.diagnostic, rhs.diagnostic);
+    let constant = |ord: std::cmp::Ordering| {
+        use BinaryOperator::*;
+        match op {
+            Eq => ord.is_eq(),
+            NotEq => ord.is_ne(),
+            Lt => ord.is_lt(),
+            LtEq => ord.is_le(),
+            Gt => ord.is_gt(),
+            GtEq => ord.is_ge(),
+            _ => unreachable!("comparison checked above"),
+        }
+    };
+    let (key, arguments, nullable) = match (&lhs.value, &rhs.value) {
+        (TableOperand::Integer { value: a, .. }, TableOperand::Integer { value: b, .. }) => {
+            return Ok(Predicate::Constant {
+                value: constant(a.cmp(b)),
+                pretty,
+                diagnostic,
+            });
+        }
+        (TableOperand::Column(a), TableOperand::Column(b)) if a.field == b.field => {
+            let equal = constant(std::cmp::Ordering::Equal);
+            if !equal || !lhs.nullable {
+                return Ok(Predicate::Constant {
+                    value: equal,
+                    pretty,
+                    diagnostic,
+                });
+            }
+            ("SqlStdOperatorTable.IS_NOT_NULL", vec![lhs.value], false)
+        }
+        _ => (
+            key,
+            vec![lhs.value, rhs.value],
+            lhs.nullable || rhs.nullable,
+        ),
+    };
     let position = ObjectPosition::user(tokens.comparison_position(left, right)?);
     Ok(Predicate::Expression {
         value: ProjectValue::Call {
             registry: CALCITE,
             key,
-            arguments: vec![lhs.value, rhs.value],
-            ty: insert_type(types, boolean(lhs.nullable || rhs.nullable)),
+            arguments,
+            ty: insert_type(types, boolean(nullable)),
             position,
         },
-        pretty: format!("{} {token} {}", lhs.pretty, rhs.pretty),
-        diagnostic: format!("({} {token} {})", lhs.diagnostic, rhs.diagnostic),
+        pretty,
+        diagnostic,
     })
 }

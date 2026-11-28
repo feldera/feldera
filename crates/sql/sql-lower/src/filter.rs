@@ -149,6 +149,10 @@ pub(super) struct Predicate {
 
 enum Condition {
     Field(BooleanField),
+    NullTest {
+        field: usize,
+        negated: bool,
+    },
     Comparison {
         left: Operand,
         right: Operand,
@@ -239,6 +243,34 @@ impl Predicate {
                 condition: Condition::Field(BooleanField::resolve(program, *argument, true)?),
             });
         }
+        if matches!(
+            key.as_str(),
+            "SqlStdOperatorTable.IS_NULL" | "SqlStdOperatorTable.IS_NOT_NULL"
+        ) {
+            let [arg] = arguments.as_slice() else {
+                return Err(Error("null test requires one operand".into()));
+            };
+            let ObjectKind::InputRef { object } =
+                program.expressions.expressions[arg.0 as usize].kind
+            else {
+                return Err(Error("expected a column in the null test".into()));
+            };
+            if !type_of(*arg).nullable
+                || !matches!(type_of(root).kind, TypeKind::Boolean {})
+                || type_of(root).nullable
+            {
+                return Err(Error(
+                    "expected a nullable input and a required Boolean result".into(),
+                ));
+            }
+            return Ok(Self {
+                position,
+                condition: Condition::NullTest {
+                    field: program.table.objects[object.0 as usize].field as usize,
+                    negated: key == "SqlStdOperatorTable.IS_NOT_NULL",
+                },
+            });
+        }
         let (symbol, opcode) = match key.as_str() {
             "SqlStdOperatorTable.EQUALS" => ("=", "EQ"),
             "SqlStdOperatorTable.NOT_EQUALS" => ("<>", "NEQ"),
@@ -292,6 +324,11 @@ impl Predicate {
                 )
             }
             Condition::Field(field) => field.render(input),
+            Condition::NullTest { field, negated } => {
+                let op = if *negated { "IS NOT NULL" } else { "IS NULL" };
+                let (field, sql) = Operand::Column(*field).render(input);
+                (format!("{op}({field})"), format!("{sql} {op}"))
+            }
         };
         let child = scan["text"].as_str().expect("scan text");
         let sql = scan["sql"].as_str().expect("scan SQL");
@@ -310,6 +347,27 @@ impl Predicate {
         let mut parameter = RowParameter::new(ids, layout, ordinal)?;
         let (result, body) = match &self.condition {
             Condition::Field(field) => field.lower(ids, &mut parameter, &self.position)?,
+            Condition::NullTest { field, negated } => {
+                let mut ty = ids.generated("DBSPTypeBool");
+                ty["code"] = "BOOL".into();
+                ty["mayBeNull"] = false.into();
+                let mut test = ids.generated("DBSPIsNullExpression");
+                test["expression"] = parameter.read(ids, *field)?;
+                if *negated {
+                    test["type"] = ty;
+                    let mut result = ids.node("DBSPTypeBool", &range(0, 0, 0, 0));
+                    result["code"] = "BOOL".into();
+                    result["mayBeNull"] = false.into();
+                    let mut negate = ids.node("DBSPUnaryExpression", &self.position);
+                    negate["opcode"] = "NOT".into();
+                    negate["type"] = reference(&result)?;
+                    negate["source"] = test;
+                    (result, negate)
+                } else {
+                    test["type"] = reference(&ty)?;
+                    (ty, test)
+                }
+            }
             Condition::Comparison {
                 left,
                 right,

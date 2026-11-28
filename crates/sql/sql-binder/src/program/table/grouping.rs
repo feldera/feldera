@@ -2,7 +2,7 @@
 //! to the aggregate contains one field per key. A separate projection restores
 //! the SELECT order when it drops, reorders or repeats keys.
 
-use super::constants::{Integer, substitute};
+use super::constants::{KnownValue, substitute};
 use super::{
     DeclarationTokens, Expr, Failure, ProjectInput, ProjectValue, Projection, QueryText,
     SelectItem, TableColumn, TypeId, apply_filtered_projection, bind_projection, filter,
@@ -181,7 +181,11 @@ impl Grouping {
         // An explicit group over the whole input drops its identity projection
         // before predicate constants are substituted. DISTINCT substitutes
         // constants in the SELECT list before introducing the aggregate.
-        apply_filtered_projection(&mut program.table.type_table, &mut self.keys, predicate);
+        apply_filtered_projection(
+            &mut program.table.type_table,
+            self.keys.iter_mut().map(|p| &mut p.value),
+            predicate,
+        );
         let project_keys = !(explicit && identity_keys) && !identity_projection(width, &self.keys);
         let key_row = if project_keys || (!explicit && !output_identity) {
             let fields = self
@@ -196,7 +200,7 @@ impl Grouping {
         let aggregate_input = if project_keys { key_row } else { scan_row };
         let root = program.table.relations;
         let mut values = self.outputs.clone();
-        let known = |i: u32| Integer::from_project(&self.keys[i as usize].value);
+        let known = |i: u32| KnownValue::from_project(&self.keys[i as usize].value);
         substitute(&program.table.type_table, &mut values, known);
         let projected_row = if let Some(distinct) = &self.distinct_outputs {
             distinct.append(program, view_row, &values);
@@ -210,7 +214,7 @@ impl Grouping {
             && self
                 .keys
                 .iter()
-                .any(|key| Integer::from_project(&key.value).is_some());
+                .any(|key| KnownValue::from_project(&key.value).is_some());
         if !output_identity || renamed_constant {
             if let Some(distinct) = &self.distinct_outputs {
                 append_table_project(
@@ -311,7 +315,7 @@ impl DistinctOutputs {
         if self.unique.len() != self.outputs.len() {
             let mut outputs = self.outputs.clone();
             substitute(&program.table.type_table, &mut outputs, |i| {
-                Integer::from_project(&values[self.unique[i as usize]])
+                KnownValue::from_project(&values[self.unique[i as usize]])
             });
             append_table_project(program, view_row, self.row, &outputs);
         }
@@ -378,13 +382,13 @@ fn remap_inputs(value: &mut ProjectValue, keys: &HashMap<u32, u32>) -> Result<()
     };
     match value {
         ProjectValue::Column(input) => remap(input),
-        ProjectValue::Integer { .. } => Ok(()),
+        ProjectValue::Null(_) | ProjectValue::Integer { .. } => Ok(()),
         ProjectValue::Call { arguments, .. } => {
             arguments
                 .iter_mut()
                 .try_for_each(|argument| match argument {
                     TableOperand::Column(input) => remap(input),
-                    TableOperand::Integer { .. } => Ok(()),
+                    TableOperand::Null(_) | TableOperand::Integer { .. } => Ok(()),
                     TableOperand::Computed(value) => remap_inputs(value, keys),
                 })
         }

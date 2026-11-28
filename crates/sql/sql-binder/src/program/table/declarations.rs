@@ -18,7 +18,7 @@ use sqlparser_064::{
 };
 use std::collections::HashMap;
 
-pub(super) type Aliases = HashMap<String, TypeId>;
+pub(in crate::program) type Aliases = HashMap<String, TypeId>;
 
 pub(super) fn type_name(name: &ObjectName) -> Result<(Span, Name, TypeSpelling), Failure> {
     let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {

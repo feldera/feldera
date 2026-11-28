@@ -134,7 +134,7 @@ fn bind_parsed_constant(
     let lines: Vec<_> = sql.split('\n').collect();
     let tokens = DeclarationTokens::single(sql, &lines)?;
     set_source(&mut program, id, sql, many);
-    append_constant_view(&mut program, parsed, &tokens)?;
+    append_constant_view(&mut program, parsed, &tokens, &table::Aliases::new())?;
     finish(program)
 }
 
@@ -142,6 +142,7 @@ fn append_constant_view(
     program: &mut Program,
     parsed: &[ParsedStatement],
     tokens: &DeclarationTokens<'_>,
+    aliases: &table::Aliases,
 ) -> Result<(), Failure> {
     let [ParsedStatement::Upstream(statement)] = parsed else {
         return Err(unsupported("expected one constant view"));
@@ -203,7 +204,7 @@ fn append_constant_view(
             folded,
             mut display,
             reduction_changed,
-        } = constant_operand(program, &scope, tokens, expr, fold)?;
+        } = constant_operand(program, &scope, tokens, aliases, expr, fold)?;
         reduced |= reduction_changed;
         let field = match alias {
             Some(ident) => projection_alias(ident, &mut display.pretty, &mut display.diagnostic),
@@ -262,10 +263,52 @@ fn constant_operand(
     program: &mut Program,
     scope: &super::ColumnScope<'_>,
     tokens: &DeclarationTokens<'_>,
+    aliases: &table::Aliases,
     expr: &super::Expr,
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     use sqlparser_064::ast::Spanned;
+    if let super::Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        format: None,
+    } = without_parentheses(expr).0
+        && matches!(
+            kind,
+            sqlparser_064::ast::CastKind::Cast | sqlparser_064::ast::CastKind::DoubleColon
+        )
+        && literal::is_null_literal(inner)
+        && matches!(
+            data_type,
+            super::DataType::Struct(..)
+                | super::DataType::Map(..)
+                | super::DataType::Array(..)
+                | super::DataType::Custom(..)
+        )
+    {
+        let (ty, spelling) =
+            table::bind_null_cast(&mut program.table.type_table, aliases, data_type)?;
+        let cast = |quoted| match kind {
+            sqlparser_064::ast::CastKind::Cast => {
+                format!("CAST(NULL AS {})", spelling.spelling(quoted))
+            }
+            _ => format!("(NULL :: {})", spelling.spelling(quoted)),
+        };
+        let mut display = source::SqlDisplay::atom(cast(true));
+        display.diagnostic = cast(false);
+        return Ok(ConstantOperand {
+            root: graph::append_literal(
+                program,
+                ty,
+                feldera_sql_rel_model::literals::LiteralValue::Null {},
+            ),
+            ty,
+            folded: true,
+            reduction_changed: false,
+            display,
+        });
+    }
     if let Ok(cell) = literal::Cell::parse(expr) {
         let folded = !cell.needs_non_bmp_wrapper();
         let (root, ty) = cell.emit(program, tokens, expr)?;

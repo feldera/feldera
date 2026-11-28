@@ -110,6 +110,63 @@ pub(super) fn declare_type(
     nullable: bool,
     depth: usize,
 ) -> Result<(TypeId, TypeSpelling), Failure> {
+    bind_type(
+        types,
+        aliases,
+        data_type,
+        nullable,
+        depth,
+        TypeUse::Declaration,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TypeUse {
+    Declaration,
+    NullCast,
+    /// Array elements become nullable without changing their row fields.
+    NullCastArrayElement,
+}
+
+impl TypeUse {
+    fn child(self) -> Self {
+        match self {
+            Self::Declaration => Self::Declaration,
+            _ => Self::NullCast,
+        }
+    }
+
+    fn array_element(self) -> Self {
+        match self {
+            Self::Declaration => Self::Declaration,
+            _ => Self::NullCastArrayElement,
+        }
+    }
+}
+
+pub(in crate::program) fn bind_null_cast(
+    types: &mut TypeTable,
+    aliases: &super::declarations::Aliases,
+    data_type: &DataType,
+) -> Result<(TypeId, TypeSpelling), Failure> {
+    bind_type(
+        types,
+        aliases,
+        data_type,
+        true,
+        feldera_sql_rel_model::ValidationLimits::default().depth,
+        TypeUse::NullCast,
+    )
+}
+
+fn bind_type(
+    types: &mut TypeTable,
+    aliases: &super::declarations::Aliases,
+    data_type: &DataType,
+    nullable: bool,
+    depth: usize,
+    usage: TypeUse,
+) -> Result<(TypeId, TypeSpelling), Failure> {
     let child_depth = depth
         .checked_sub(1)
         .ok_or_else(|| unsupported("table type nesting exceeds the validation limit"))?;
@@ -121,15 +178,35 @@ pub(super) fn declare_type(
                     .field_name
                     .as_ref()
                     .ok_or_else(|| unsupported("expected a named ROW field"))?;
-                let nullable = field.nullable.unwrap_or(false);
-                let (ty, spelling) =
-                    declare_type(types, aliases, &field.field_type, nullable, child_depth)?;
-                record.push(name, ty, spelling, if nullable { " NULL" } else { "" })?;
+                let declared_nullable = field.nullable.unwrap_or(false);
+                let field_nullable =
+                    declared_nullable || (nullable && matches!(usage, TypeUse::NullCast));
+                let (ty, spelling) = bind_type(
+                    types,
+                    aliases,
+                    &field.field_type,
+                    field_nullable,
+                    child_depth,
+                    usage.child(),
+                )?;
+                record.push(
+                    name,
+                    ty,
+                    spelling,
+                    if declared_nullable { " NULL" } else { "" },
+                )?;
             }
             record.finish("ROW")
         }
         DataType::Array(ArrayElemTypeDef::Qualified(element, None)) => {
-            let (element, spelling) = declare_type(types, aliases, element, true, child_depth)?;
+            let (element, spelling) = bind_type(
+                types,
+                aliases,
+                element,
+                true,
+                child_depth,
+                usage.array_element(),
+            )?;
             (
                 TypeKind::Array {
                     element,
@@ -139,11 +216,13 @@ pub(super) fn declare_type(
             )
         }
         DataType::Map(key, value, MapBracketKind::AngleBrackets) => {
-            let (key, key_spelling) = declare_type(types, aliases, key, false, child_depth)?;
+            let (key, key_spelling) =
+                bind_type(types, aliases, key, false, child_depth, usage.child())?;
             if !types.types[key.0 as usize].kind.can_be_map_key() {
                 return Err(unsupported("MAP keys cannot have type MAP or NULL"));
             }
-            let (value, value_spelling) = declare_type(types, aliases, value, true, child_depth)?;
+            let (value, value_spelling) =
+                bind_type(types, aliases, value, true, child_depth, usage.child())?;
             (
                 TypeKind::Map { key, value },
                 TypeSpelling::render(|quoted| {
@@ -165,7 +244,11 @@ pub(super) fn declare_type(
                 let id = aliases
                     .get(&name.name)
                     .ok_or_else(|| unsupported(format!("unknown type {}", spelling.diagnostic)))?;
-                (types.types[id.0 as usize].kind.clone(), spelling)
+                let mut kind = types.types[id.0 as usize].kind.clone();
+                if nullable && matches!(usage, TypeUse::NullCast) {
+                    make_fields_nullable(types, &mut kind, &mut Default::default(), child_depth)?;
+                }
+                (kind, spelling)
             } else {
                 scalar_type(data_type, nullable)?
             }
@@ -180,6 +263,39 @@ pub(super) fn declare_type(
         },
     );
     Ok((ty, spelling))
+}
+
+/// Calcite propagates a nullable cast through the fields of a named record.
+fn make_fields_nullable(
+    types: &mut TypeTable,
+    kind: &mut TypeKind,
+    resolved: &mut std::collections::HashMap<TypeId, TypeId>,
+    depth: usize,
+) -> Result<(), Failure> {
+    let TypeKind::Row { fields, .. } = kind else {
+        return Ok(());
+    };
+    let child_depth = depth
+        .checked_sub(1)
+        .ok_or_else(|| unsupported("record cast nesting exceeds the validation limit"))?;
+    for field in fields {
+        let original = field.ty;
+        // Calcite reuses a field that already has the requested nullability,
+        // including required fields nested inside an already-nullable record.
+        if types.types[original.0 as usize].nullable {
+            continue;
+        }
+        if let Some(&ty) = resolved.get(&original) {
+            field.ty = ty;
+            continue;
+        }
+        let mut ty = types.types[original.0 as usize].clone();
+        ty.nullable = true;
+        make_fields_nullable(types, &mut ty.kind, resolved, child_depth)?;
+        field.ty = insert_type(types, ty);
+        resolved.insert(original, field.ty);
+    }
+    Ok(())
 }
 
 pub(super) fn warn_decimal(

@@ -332,13 +332,40 @@ impl<'a> DeclarationTokens<'a> {
         right: &Expr,
     ) -> Result<Coordinates, Failure> {
         use sqlparser_064::ast::Spanned;
-        let left = left.span();
-        let first = self.tokens.partition_point(|t| t.span.start < left.start);
-        let operator = self.tokens.partition_point(|t| t.span.start < left.end);
+        let anchor = self
+            .tokens
+            .partition_point(|t| t.span.start < left.span().start);
+        let start = self.tokens[..anchor]
+            .iter()
+            .rposition(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::WHERE))
+            .ok_or_else(|| unsupported("missing WHERE before integer comparison"))?
+            + 1;
+        let operator = self.tokens[start..]
+            .iter()
+            .position(|t| {
+                matches!(
+                    t.token,
+                    Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+                )
+            })
+            .ok_or_else(|| unsupported("missing comparison operator"))?
+            + start;
         let rhs_end = right.span().end;
-        let mut end = operator + 1;
         let mut depth = 0usize;
         let mut bare_postfix = false;
+        for token in &self.tokens[start..operator] {
+            match token.token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        unsupported("unexpected closing parenthesis in comparison")
+                    })?
+                }
+                Token::DoubleColon => bare_postfix |= depth == 0,
+                _ => {}
+            }
+        }
+        let mut end = operator + 1;
         while let Some(token) = self.tokens.get(end) {
             if token.token == Token::DoubleColon {
                 bare_postfix |= depth == 0;
@@ -360,19 +387,38 @@ impl<'a> DeclarationTokens<'a> {
             }
             end += 1;
         }
-        let start = if bare_postfix
-            && first > 0
-            && matches!(&self.tokens[first - 1].token, Token::Word(w) if w.keyword == Keyword::WHERE)
-        {
-            first - 1
-        } else {
-            first
-        };
+        let start = if bare_postfix { start - 1 } else { start };
         self.token_range(
             self.tokens
                 .get(start..end)
                 .ok_or_else(|| unsupported("missing integer comparison operand"))?,
         )
+    }
+
+    pub(super) fn null_test_position(
+        &self,
+        operand: &Expr,
+        negated: bool,
+    ) -> Result<Coordinates, Failure> {
+        use sqlparser_064::ast::Spanned;
+        let (field, enclosing) = super::without_parentheses(operand);
+        let span = field.span();
+        let first = self
+            .tokens
+            .partition_point(|t| t.span.start < span.start)
+            .checked_sub(enclosing)
+            .ok_or_else(|| unsupported("missing parenthesized null test operand"))?;
+        let suffix = self.tokens.partition_point(|t| t.span.start < span.end) + enclosing;
+        let last = suffix + if negated { 2 } else { 1 };
+        let tokens = self
+            .tokens
+            .get(first..=last)
+            .ok_or_else(|| unsupported("missing null test suffix"))?;
+        if !matches!(&tokens.last().expect("nonempty predicate").token,Token::Word(w) if w.keyword == Keyword::NULL)
+        {
+            return Err(unsupported("missing NULL keyword in predicate"));
+        }
+        self.token_range(tokens)
     }
 
     pub(super) fn end_at_is_true(&self, operand: Span) -> Result<Coordinates, Failure> {
