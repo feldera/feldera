@@ -470,6 +470,17 @@ LITERAL_ARRAY_CASES = {
                             " ARRAY_REVERSE(ARRAY[1e0, NULL]);",
     "array_retained_after_division": "CREATE VIEW v AS SELECT 3 / 0, ARRAY_REVERSE(ARRAY[1,2]),"
                               " ARRAY_DISTINCT(ARRAY[2,2]), ARRAY_COMPACT(ARRAY[NULL,2]);",
+    "array_column_nullable": "CREATE TABLE t(a INT ARRAY, b INT ARRAY NOT NULL);"
+                             " CREATE VIEW v AS SELECT ARRAY_COMPACT(a), ARRAY_DISTINCT(b), ARRAY_REVERSE(a),"
+                             " ARRAY_COMPACT(b), ARRAY_DISTINCT(a), ARRAY_REVERSE(b) FROM t;",
+    "array_column_nested": "CREATE TABLE t(a DOUBLE ARRAY ARRAY NOT NULL, b VARCHAR ARRAY);"
+                           " CREATE VIEW v AS SELECT ARRAY_DISTINCT(a), ARRAY_COMPACT(b) FROM t;",
+    "array_column_identity": "CREATE VIEW t AS SELECT ARRAY[1,2,3] AS a;"
+                             " CREATE VIEW v AS SELECT ARRAY_COMPACT(a) FROM t;",
+    "array_column_null_elements": "CREATE VIEW t AS SELECT ARRAY[NULL, NULL] AS a;"
+                                  " CREATE VIEW v AS SELECT ARRAY_COMPACT(a) FROM t;",
+    "array_column_warning_ordinal": "CREATE VIEW t AS SELECT 1 AS id, ARRAY[2,3] AS a;"
+                                    " CREATE VIEW v AS SELECT ARRAY_COMPACT(a) AS compacted FROM t;",
     "array_numeric_coercion": "CREATE VIEW v AS SELECT ARRAY[1.25, NULL, 3000000000] AS a;",
     "array_string_widths": "CREATE VIEW v AS SELECT ARRAY['a', 'hello', NULL] AS a;",
     "array_all_null": "CREATE VIEW v AS SELECT ARRAY[NULL, NULL] AS a;",

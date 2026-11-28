@@ -117,7 +117,7 @@ impl Field {
         Ok(match self {
             Self::Column(i) => quote(column_name(schema, *i)?),
             Self::Computed(call) => call.sql(&|index, _| column_name(schema, index).map(quote))?,
-            Self::ArrayTransform(call) => call.sql(),
+            Self::ArrayTransform(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Array(array) => array.sql.clone(),
             Self::Literal(value) => value.sql(),
             Self::NullableLiteral(value) => value.cast_sql(),
@@ -139,7 +139,7 @@ impl Field {
     ) -> Result<Value, Error> {
         match self {
             Self::Computed(call) => call.lower(ids, parameter),
-            Self::ArrayTransform(call) => call.lower(ids),
+            Self::ArrayTransform(call) => call.lower(ids, parameter),
             Self::Array(array) => array.lower(ids),
             Self::Literal(value) => value.lower(ids),
             Self::NullableLiteral(value) => {
@@ -156,7 +156,6 @@ impl Field {
                 }
             }
             Self::Column(i) => {
-                let field = parameter.read(ids, *i)?;
                 if matches!(
                     ty,
                     TypeKind::Character { .. }
@@ -167,12 +166,9 @@ impl Field {
                         | TypeKind::Uuid {}
                         | TypeKind::Variant {}
                 ) {
-                    let mut clone = ids.generated("DBSPCloneExpression");
-                    clone["type"] = field["type"].clone();
-                    clone["expression"] = field;
-                    Ok(clone)
+                    parameter.read_cloned(ids, *i)
                 } else {
-                    Ok(field)
+                    parameter.read(ids, *i)
                 }
             }
         }

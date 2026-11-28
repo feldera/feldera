@@ -44,18 +44,29 @@ impl RowParameter {
         })
     }
 
-    pub(super) fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
-        let field_type = self
-            .fields
+    pub(super) fn field_type(&self, index: usize) -> Result<&Value, Error> {
+        self.fields
             .get(index)
-            .ok_or_else(|| Error("field outside input row".into()))?;
+            .ok_or_else(|| Error("field outside input row".into()))
+    }
+
+    pub(super) fn read_cloned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        let field = self.read(ids, index)?;
+        let mut clone = ids.generated("DBSPCloneExpression");
+        clone["type"] = field["type"].clone();
+        clone["expression"] = field;
+        Ok(clone)
+    }
+
+    pub(super) fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        let field_type = self.field_type(index)?.clone();
         let mut deref = ids.generated("DBSPDerefExpression");
         let var_ref = reference(&self.variable)?;
         deref["expression"] = std::mem::replace(&mut self.variable, var_ref);
         deref["type"] = self.tuple.clone();
         let mut field = ids.generated("DBSPFieldExpression");
         field["expression"] = deref;
-        field["type"] = field_type.clone();
+        field["type"] = field_type;
         field["fieldNo"] = index.into();
         Ok(field)
     }

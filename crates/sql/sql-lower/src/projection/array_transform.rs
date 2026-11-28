@@ -1,23 +1,32 @@
 //! Array transformations retained by Calcite's constant reduction.
 use super::{array::ArrayConstructor, computed::function_path};
 use crate::{
+    closure::RowParameter,
     source_table::{expression_range, ColumnLayout, Ids},
     Error,
 };
 use feldera_sql_rel_model::{
+    diagnostics::{floating_equality_message, floating_subject, floating_type},
     expression_objects::{ExpressionObject, ObjectKind},
     operators::ArrayTransform,
     program::Program,
     types::TypeKind,
+    TypeId,
 };
 use serde_json::{json, Value};
 
 pub(crate) struct ArrayCall {
     operation: ArrayTransform,
-    input: ArrayConstructor,
+    input: Input,
     result: ColumnLayout,
     position: Value,
     action: Action,
+    element: TypeId,
+}
+
+enum Input {
+    Constructor(Box<ArrayConstructor>),
+    Column(usize),
 }
 
 enum Action {
@@ -66,7 +75,8 @@ impl ArrayCall {
                 "array transformation requires an array argument and result".into(),
             ));
         };
-        let element = &types.types[element.0 as usize];
+        let element_id = *element;
+        let element = &types.types[element_id.0 as usize];
         let result_element = &types.types[result_element.0 as usize];
         let compact = operation == ArrayTransform::Compact;
         let nullable = element.nullable && (!compact || matches!(element.kind, TypeKind::Null {}));
@@ -79,76 +89,129 @@ impl ArrayCall {
                 "array transformation has an incompatible result type".into(),
             ));
         }
-        let action = match operation {
-            ArrayTransform::Compact if !element.nullable => Action::CompactIdentity,
-            ArrayTransform::Compact if matches!(element.kind, TypeKind::Null {}) => {
+        let action = match (operation, arg_ty.nullable) {
+            (ArrayTransform::Compact, _) if !element.nullable => Action::CompactIdentity,
+            (ArrayTransform::Compact, _) if matches!(element.kind, TypeKind::Null {}) => {
                 Action::CompactEmpty
             }
-            ArrayTransform::Compact => Action::Apply("array_compact_"),
-            ArrayTransform::Distinct => Action::Apply("array_distinct"),
-            ArrayTransform::Reverse => Action::Apply("array_reverse_"),
+            (ArrayTransform::Compact, true) => Action::Apply("array_compactN"),
+            (ArrayTransform::Compact, false) => Action::Apply("array_compact_"),
+            (ArrayTransform::Distinct, true) => Action::Apply("array_distinctN"),
+            (ArrayTransform::Distinct, false) => Action::Apply("array_distinct"),
+            (ArrayTransform::Reverse, true) => Action::Apply("array_reverseN"),
+            (ArrayTransform::Reverse, false) => Action::Apply("array_reverse_"),
+        };
+        let input = match graph.expressions[arg.0 as usize].kind {
+            ObjectKind::InputRef { object } => {
+                Input::Column(program.table.objects[object.0 as usize].field as usize)
+            }
+            _ => Input::Constructor(Box::new(ArrayConstructor::resolve(program, arg)?)),
         };
         let column = types
             .column_type(expr.ty)
             .ok_or_else(|| Error("unsupported array transformation result".into()))?;
         Ok(Some(Self {
             operation,
-            input: ArrayConstructor::resolve(program, arg)?,
+            input,
             result: ColumnLayout::lower(&column)?,
             position: expression_range(&expr.position),
             action,
+            element: element_id,
         }))
     }
 
     pub(super) fn digest(&self) -> String {
-        format!("{}({})", self.operation.name(), self.input.digest)
+        let argument = match &self.input {
+            Input::Constructor(array) => array.digest.clone(),
+            Input::Column(index) => format!("${index}"),
+        };
+        format!("{}({argument})", self.operation.name())
     }
 
-    pub(super) fn sql(&self) -> String {
-        format!("{}({})", self.operation.name(), self.input.sql)
+    pub(crate) fn sql(
+        &self,
+        column: impl FnOnce(usize) -> Result<String, Error>,
+    ) -> Result<String, Error> {
+        let argument = match &self.input {
+            Input::Constructor(array) => array.sql.clone(),
+            Input::Column(index) => column(*index)?,
+        };
+        Ok(format!("{}({argument})", self.operation.name()))
     }
 
-    pub(super) fn lower(&self, ids: &mut Ids) -> Result<Value, Error> {
-        match self.action {
-            Action::CompactIdentity => self.input.lower(ids),
-            Action::CompactEmpty => Ok(self.input.empty(ids)),
-            Action::Apply(function) => {
-                let mut expr = ids.node("DBSPApplyExpression", &self.position);
-                expr["type"] = self.result.node(ids);
-                expr["function"] = function_path(ids, function);
-                expr["arguments"] = vec![self.input.lower(ids)?].into();
-                Ok(expr)
-            }
+    pub(super) fn lower(
+        &self,
+        ids: &mut Ids,
+        parameter: &mut RowParameter,
+    ) -> Result<Value, Error> {
+        if matches!(self.action, Action::CompactEmpty) {
+            return match &self.input {
+                Input::Constructor(array) => Ok(array.empty(ids)),
+                Input::Column(index) => {
+                    let mut array = ids.generated("DBSPArrayExpression");
+                    array["type"] = parameter.field_type(*index)?.clone();
+                    array["data"] = json!([]);
+                    Ok(array)
+                }
+            };
+        }
+        let input = match &self.input {
+            Input::Constructor(array) => array.lower(ids)?,
+            Input::Column(index) => parameter.read_cloned(ids, *index)?,
+        };
+        if let Action::Apply(function) = self.action {
+            let mut expr = ids.node("DBSPApplyExpression", &self.position);
+            expr["type"] = self.result.node(ids);
+            expr["function"] = function_path(ids, function);
+            expr["arguments"] = vec![input].into();
+            Ok(expr)
+        } else {
+            Ok(input)
         }
     }
 
-    pub(super) fn warn(&self, context: &Value, messages: &mut Vec<Value>) {
+    pub(super) fn warn(
+        &self,
+        program: &Program,
+        relation: u32,
+        context: &Value,
+        messages: &mut Vec<Value>,
+    ) {
+        let types = &program.table.type_table;
         let (category, message) = match self.action {
-            Action::Apply(_) => {
-                let (ArrayTransform::Distinct, Some(TypeKind::Float { flavor })) =
-                    (self.operation, self.input.element_kind())
-                else {
+            Action::Apply(_) if self.operation == ArrayTransform::Distinct => {
+                let Some(name) = floating_type(types, self.element) else {
                     return;
                 };
-                let subject = format!("floating point values of type {}", flavor.sql_name());
                 (
                     "Floating point equality",
-                    feldera_sql_rel_model::diagnostics::floating_equality_message(
-                        self.operation.name(),
-                        &subject,
-                    ),
+                    floating_equality_message(self.operation.name(), &floating_subject(name)),
                 )
             }
+            Action::Apply(_) => return,
             Action::CompactEmpty | Action::CompactIdentity => {
                 let reason = if matches!(self.action, Action::CompactEmpty) {
                     "all elements are null; result is always an empty array"
                 } else {
                     "no null elements in the array"
                 };
-                let location = super::line_suffix(&self.position);
+                // CalciteRexNode renders the operand in the enclosing Project's output
+                // row. When that row has no field at the input ordinal it prints the Rex digest.
+                let row = program.producers.relations[relation as usize].row;
+                let sql = self
+                    .sql(|index| {
+                        let TypeKind::Row { fields, .. } = &types.types[row.0 as usize].kind else {
+                            return Err(Error("expected a projection row".into()));
+                        };
+                        fields
+                            .get(index)
+                            .map(|f| super::quote(&f.name.name))
+                            .ok_or_else(|| Error("column outside projection row".into()))
+                    })
+                    .unwrap_or_else(|_| self.digest());
                 (
                     "unnecessary function call",
-                    format!("{}{location}: {reason}", self.sql()),
+                    format!("{sql}{}: {reason}", super::line_suffix(&self.position)),
                 )
             }
         };

@@ -9,7 +9,7 @@ use crate::program::{
 };
 use crate::{Expr, Failure, unsupported};
 use feldera_sql_rel_model::{
-    TypeId,
+    TypeId, TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
     operators::ArrayTransform,
@@ -54,7 +54,7 @@ pub(in crate::program) fn bind(
         } else {
             let location = tokens.scalar_array_position(arg.span(), enclosing)?;
             let (argument, input) = array.emit(program, ObjectPosition::user(location))?;
-            let ty = result_type(operation, program, input)?;
+            let ty = result_type(operation, &mut program.table.type_table, input)?;
             let root = graph::append_constant_call(
                 program,
                 operation.operator(),
@@ -89,7 +89,7 @@ pub(in crate::program) fn bind(
         composite_null_cast(program, aliases, arg)?
             .ok_or_else(|| unsupported("expected an ARRAY constructor or NULL"))?
     };
-    let ty = result_type(operation, program, ty)?;
+    let ty = result_type(operation, &mut program.table.type_table, ty)?;
     Ok(ConstantOperand {
         root: graph::append_literal(program, ty, LiteralValue::Null {}),
         ty,
@@ -122,12 +122,11 @@ fn apply(operation: ArrayTransform, array: &mut LiteralArray) -> Result<(), Fail
     Ok(())
 }
 
-fn result_type(
+pub(in crate::program) fn result_type(
     operation: ArrayTransform,
-    program: &mut Program,
+    types: &mut TypeTable,
     ty: TypeId,
 ) -> Result<TypeId, Failure> {
-    let types = &mut program.table.type_table;
     let array = types.types[ty.0 as usize].clone();
     match (operation, &array.kind) {
         (

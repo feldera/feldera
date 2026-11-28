@@ -85,6 +85,10 @@ impl SelectSql {
             .map(|field| {
                 Ok(match field {
                     Field::Column(i) => input(*i)?.clone(),
+                    Field::ArrayTransform(call) => SqlExpression {
+                        text: call.sql(|i| Ok(input(i)?.text.clone()))?,
+                        precedence: u8::MAX,
+                    },
                     Field::Computed(call) => SqlExpression {
                         text: call.sql(&|i, precedence| {
                             let expr = input(i)?;

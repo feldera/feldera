@@ -695,6 +695,15 @@ constructor and a located warning. Four additional programs cover mixed
 projections, time and timestamp elements, floating-point equality warnings,
 and a division by zero that prevents sibling calls from folding.
 
+The same functions accept array-valued table and view columns. Five directed
+programs matched direct Java compilation, detached S2 lowering and Gen-2
+emission. They cover nullable and required arrays, nested floating-point
+elements, repeated column reads, and the warning when a compacted view
+column cannot contain a non-NULL value. Together the retained constructors
+and column operations raised default Gen-2 coverage to 2,490 of 8,571. All
+three additional frozen cases matched Java binding and independent lowering.
+The previous 2,487 programs retained byte-identical bindings.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

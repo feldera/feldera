@@ -1,7 +1,7 @@
 //! Type and render scalar literal ARRAY constructors before folding their consumers.
 
 mod transform;
-pub(super) use transform::bind as transform;
+pub(super) use transform::{bind as transform, result_type as transform_result_type};
 
 use super::{
     ConstantOperand, graph,

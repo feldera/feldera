@@ -14,7 +14,7 @@ use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::{ABS_KEY, Truncation},
+    operators::{ABS_KEY, ArrayTransform, Truncation},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -137,7 +137,34 @@ pub(super) fn projection(
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
-            if let Some(truncation) = Truncation::named(&name.to_ascii_uppercase()) {
+            let name = name.to_ascii_uppercase();
+            if let Some(operation) = ArrayTransform::named(&name) {
+                let &[arg] = arguments.as_slice() else {
+                    return Err(unsupported("expected one array argument"));
+                };
+                let input = argument(arg)?;
+                if !matches!(
+                    types.types[input.ty.0 as usize].kind,
+                    TypeKind::Array { .. }
+                ) {
+                    return Err(unsupported("expected an ARRAY column"));
+                }
+                let ty = crate::program::array::transform_result_type(operation, types, input.ty)?;
+                let (pretty, diagnostic) = render(input);
+                (
+                    ProjectValue::Call {
+                        registry: CALCITE,
+                        key: operation.key(),
+                        arguments: vec![TableOperand::Column(input)],
+                        ty,
+                        position: ObjectPosition::user(
+                            tokens.call_position(function.name.span(), 0)?,
+                        ),
+                    },
+                    format!("{name}({pretty})"),
+                    format!("({name}({diagnostic}))"),
+                )
+            } else if let Some(truncation) = Truncation::named(&name) {
                 let &[value, unit] = arguments.as_slice() else {
                     return Err(unsupported(
                         "expected a temporal column and truncation unit",
@@ -158,7 +185,7 @@ pub(super) fn projection(
                 };
                 let input = argument(source)?;
                 let ty = input.ty;
-                if !name.eq_ignore_ascii_case("ABS")
+                if name != "ABS"
                     || !matches!(
                         types.types[ty.0 as usize].kind,
                         TypeKind::Integer { .. }

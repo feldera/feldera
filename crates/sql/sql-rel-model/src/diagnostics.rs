@@ -1,7 +1,7 @@
 //! Accepted frontend warnings interleaved with statement lowering. The timeline
 //! contains no lowering diagnostics: those must be produced by the consumer.
 use crate::{
-    TypeTable, ValidationError, ValidationLimits,
+    TypeId, TypeTable, ValidationError, ValidationLimits,
     source::{Origin, SourceId},
 };
 use schemars::JsonSchema;
@@ -42,6 +42,44 @@ pub struct FrontendWarning {
     #[serde(rename = "type")]
     pub category: String,
     pub message: String,
+}
+
+pub fn floating_type(types: &TypeTable, ty: TypeId) -> Option<&'static str> {
+    use crate::types::TypeKind;
+    use std::collections::HashSet;
+
+    // Multiple fields can reference the same type. Visit each definition once
+    // even when nested map keys and values share their entire representation.
+    let mut pending = vec![ty];
+    let mut seen = HashSet::new();
+    while let Some(next) = pending.pop() {
+        if !seen.insert(next) {
+            continue;
+        }
+        match &types.types[next.0 as usize].kind {
+            TypeKind::Float { .. } => {
+                return Some(match &types.types[ty.0 as usize].kind {
+                    TypeKind::Float { flavor } => flavor.sql_name(),
+                    TypeKind::Map { .. } => "MAP",
+                    TypeKind::Array { .. } => "ARRAY",
+                    _ => "ROW",
+                });
+            }
+            TypeKind::Row { fields, .. } => pending.extend(fields.iter().map(|f| f.ty)),
+            TypeKind::Array { element, .. } => pending.push(*element),
+            TypeKind::Map { key, value } => pending.extend([key, value]),
+            TypeKind::Named { representation, .. } => pending.push(*representation),
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn floating_subject(name: &str) -> String {
+    match name {
+        "ARRAY" | "ROW" | "MAP" => format!("{name} values containing floating point values"),
+        _ => format!("floating point values of type {name}"),
+    }
 }
 
 pub fn floating_equality_message(construct: &str, subject: &str) -> String {

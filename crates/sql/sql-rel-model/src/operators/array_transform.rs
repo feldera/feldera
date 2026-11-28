@@ -26,11 +26,19 @@ impl ArrayTransform {
         }
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Compact => "SqlLibraryOperators.ARRAY_COMPACT",
+            Self::Distinct => "SqlLibraryOperators.ARRAY_DISTINCT",
+            Self::Reverse => "SqlLibraryOperators.ARRAY_REVERSE",
+        }
+    }
+
     pub fn operator(self) -> OperatorObject {
         OperatorObject::Builtin {
             registry: "calcite-s1-fixture".into(),
             registry_version: "1".into(),
-            key: format!("SqlLibraryOperators.{}", self.name()),
+            key: self.key().into(),
         }
     }
 

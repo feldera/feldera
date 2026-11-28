@@ -5,49 +5,10 @@ use crate::{Failure, Select};
 use feldera_sql_rel_model::{
     TypeId, TypeTable,
     catalog::Name,
-    diagnostics::FrontendWarning,
+    diagnostics::{FrontendWarning, floating_subject, floating_type},
     relation_metadata::Coordinates,
-    types::{FloatFlavor, TypeKind},
 };
 use sqlparser_064::ast::Distinct;
-
-fn floating_type(types: &TypeTable, ty: TypeId) -> Option<&'static str> {
-    use std::collections::HashSet;
-
-    // Multiple fields can reference the same type. Visit each definition once
-    // even when nested map keys and values share their entire representation.
-    let mut pending = vec![ty];
-    let mut seen = HashSet::new();
-    while let Some(next) = pending.pop() {
-        if !seen.insert(next) {
-            continue;
-        }
-        match &types.types[next.0 as usize].kind {
-            TypeKind::Float { .. } => {
-                return Some(match &types.types[ty.0 as usize].kind {
-                    TypeKind::Float {
-                        flavor: FloatFlavor::Real,
-                    } => "REAL",
-                    TypeKind::Float {
-                        flavor: FloatFlavor::Float,
-                    } => "FLOAT",
-                    TypeKind::Float {
-                        flavor: FloatFlavor::Double,
-                    } => "DOUBLE",
-                    TypeKind::Map { .. } => "MAP",
-                    TypeKind::Array { .. } => "ARRAY",
-                    _ => "ROW",
-                });
-            }
-            TypeKind::Row { fields, .. } => pending.extend(fields.iter().map(|f| f.ty)),
-            TypeKind::Array { element, .. } => pending.push(*element),
-            TypeKind::Map { key, value } => pending.extend([key, value]),
-            TypeKind::Named { representation, .. } => pending.push(*representation),
-            _ => {}
-        }
-    }
-    None
-}
 
 fn warning(
     tokens: &DeclarationTokens<'_>,
@@ -74,10 +35,7 @@ pub(super) fn key(
     let Some(name) = floating_type(types, ty) else {
         return Ok(None);
     };
-    let subject = match name {
-        "ARRAY" | "ROW" | "MAP" => format!("{name} values containing floating point values"),
-        _ => format!("floating point values of type {name}"),
-    };
+    let subject = floating_subject(name);
     warning(tokens, position()?, construct, &subject).map(Some)
 }
 

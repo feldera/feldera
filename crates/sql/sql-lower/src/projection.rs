@@ -94,7 +94,7 @@ pub(super) fn expression_warnings(
             }
             Visit::LeaveCall => {
                 if let Some(call) = array_transform::ArrayCall::resolve(program, expr)? {
-                    call.warn(context, messages);
+                    call.warn(program, root, context, messages);
                 }
                 text_function::check_arguments(program, expr, context, messages);
                 rounding::warn_null_scale(program, expr, context, messages)?;
