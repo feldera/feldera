@@ -608,6 +608,18 @@ previous 2,342 bindings stayed byte-identical. Nine directed programs cover
 calendar boundaries, fractional seconds, nullable columns, implicit promotion
 of DATE to TIMESTAMP and the source range of precision warnings.
 
+The Rust schema preview matched Java's verdict, diagnostic count, classes,
+severity, start positions and snippets on all 26,176 connector fixtures in
+section 6.3. End positions matched throughout. Message wording matched for
+21,884 programs. The fixtures cover six configuration classes and four SQL
+warning policies. A boolean warning setting applies to the whole submission,
+including declarations before the SET. Six directed programs matched direct
+Java compilation and S2 replay with the settings restored. The connector
+changes brought default Gen-2 binding and lowering to 2,398 of 8,571 frozen
+programs. The added program matched direct Java emission and checkpoint replay,
+and the previous 2,397 bindings stayed byte-identical.
+[Connector preview comparison](scripts/compare_connector_preview.py)
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

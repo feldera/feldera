@@ -14,6 +14,7 @@ mod names;
 mod order;
 mod pattern;
 mod rounding;
+mod settings;
 mod source;
 mod string_scalar;
 mod string_slice;
@@ -116,7 +117,7 @@ fn bind_statements(
         [ParsedStatement::Upstream(statement), ..]
             if matches!(
                 statement.as_ref(),
-                Upstream::CreateTable(_) | Upstream::CreateView(_)
+                Upstream::CreateTable(_) | Upstream::CreateView(_) | Upstream::Set(_)
             ) =>
         {
             table::bind_parsed_table(id, prelude, statements, starts, sql, many)

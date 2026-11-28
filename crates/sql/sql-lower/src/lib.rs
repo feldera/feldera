@@ -13,6 +13,7 @@ mod plan;
 mod projection;
 mod select_sql;
 mod set;
+mod settings;
 mod source_table;
 mod system;
 mod values;
@@ -104,6 +105,8 @@ pub fn lower_program(
     checkpoint["producer_commit"] = producer.into();
     checkpoint["runtime_abi"] = runtime.into();
 
+    let (settings, warning_policy) = settings::lower(program)?;
+    checkpoint["settings"] = settings;
     let has_query = program
         .statements
         .iter()
@@ -116,7 +119,7 @@ pub fn lower_program(
     for (index, statement) in program.statements.iter().enumerate() {
         let diagnostics = &mut checkpoint["diagnostics"];
         apply_boundary(diagnostics, &program.diagnostics.before[index]);
-        if !statement.source().visible {
+        if !statement.source().visible || matches!(statement, Statement::SetOption { .. }) {
             continue;
         }
         // Scalar and collection aliases have already been resolved at each
@@ -353,7 +356,17 @@ pub fn lower_program(
     diagnostics["messages"]
         .as_array_mut()
         .expect("system diagnostics")
-        .retain(|warning| reported.insert(warning.clone()));
+        .retain(|warning| {
+            let class = warning["type"].as_str().expect("diagnostic type");
+            !warning_policy.suppresses(class) && reported.insert(warning.clone())
+        });
+    if let Some(first) = diagnostics["messages"]
+        .as_array()
+        .and_then(|m| m.first())
+        .filter(|_| warning_policy.promotes())
+    {
+        return Err(Error(format!("{}: {}", first["type"], first["message"])));
+    }
     let graph = &mut checkpoint["circuit"];
     origin_order::assign(graph)?;
     let circuit = Circuit::from_json(graph.take()).map_err(|e| Error(e.to_string()))?;

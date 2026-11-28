@@ -111,6 +111,19 @@ CONNECTOR_CASES = {
         "name": "kafka_input"}, "format": {"name": "json"}}]),
 }
 
+WARNING_SETTING_CASES = {
+    "suppress_connector_warning": CONNECTOR_CASES["connectors_invalid_pg"]
+        + " SET FELDERA_IGNORE_WARNING_INVALID_CONFIGURATION = true;",
+    "keep_connector_warning": "SET FELDERA_WARNINGS_ARE_ERRORS = false;"
+        + CONNECTOR_CASES["connectors_invalid_pg"],
+    "silence_before_promotion": "SET FELDERA_WARNINGS_ARE_ERRORS = true;"
+        + CONNECTOR_CASES["connectors_invalid_pg"]
+        + " SET FELDERA_IGNORE_WARNING_INVALID_CONFIGURATION = true;",
+    "suppress_deprecated_connector_property": "SET FELDERA_IGNORE_WARNING_DEPRECATED_CONNECTOR_PROPERTY = true;"
+        + CONNECTOR_CASES["connectors_skip_unused"],
+}
+
+
 TABLE_PROPERTY_CASES = {
     "table_properties": "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, extra VARCHAR) WITH ("
                         "'materialized' = 'TrUe', 'append_only' = 'true', 'expected_size' = '101',"
@@ -463,6 +476,7 @@ CASES = {
     **INTERVAL_ARITHMETIC_CASES,
     **TABLE_PROPERTY_CASES,
     **CONNECTOR_CASES,
+    **WARNING_SETTING_CASES,
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,

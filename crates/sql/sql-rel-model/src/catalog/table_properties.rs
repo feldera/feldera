@@ -97,6 +97,25 @@ impl CatalogSchema {
         Ok(settings)
     }
 
+    /// Lowering emits one deprecation warning at the SQL key even when several
+    /// connectors set the option. Schema preview also exposes this diagnostic.
+    pub fn connector_warning(
+        &self,
+        settings: &TableProperties,
+    ) -> Option<crate::diagnostics::FrontendWarning> {
+        settings.connector_skip_unused?;
+        let property = self
+            .properties
+            .as_ref()?
+            .iter()
+            .find(|p| p.name == "connectors")?;
+        Some(crate::diagnostics::FrontendWarning {
+            context: self.diagnostic.origin.clone(), range: property.key_position.clone(),
+            continuation: false, category: "Deprecated connector property".into(),
+            message: "The per-connector property 'skip_unused_columns' is deprecated; the property can be specified for an entire table".into(),
+        })
+    }
+
     /// Property values and inclusive source ranges in public schema JSON.
     pub fn public_properties(&self) -> Option<Value> {
         let range = |origin: &Origin| {

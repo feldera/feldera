@@ -30,27 +30,54 @@ pub fn preview_schema_and_diagnostics(
         .map(String::as_str)
         .collect();
     let mut warnings = Vec::new();
-    for boundary in program
-        .diagnostics
-        .before
-        .iter()
-        .chain([&program.diagnostics.after])
-    {
+    let mut policy = feldera_sql_rel_model::diagnostics::WarningPolicy::default();
+    for (statement, boundary) in program.statements.iter().zip(&program.diagnostics.before) {
         for message in &boundary.messages {
-            let [line, col, end_line, end_col] = message.range.coordinates();
-            let range = feldera_sql_source::SourceRange {
-                start_line_number: line as i32,
-                start_column: col as i32,
-                end_line_number: end_line as i32,
-                end_column: end_col as i32,
-            };
-            warnings.push(
-                CompilerDiagnostic::at(range, &lines, true, &message.category, &message.message)
-                    .map_err(unsupported)?,
-            );
+            warnings.push(render_warning(message, &lines, true)?);
+        }
+        match statement {
+            Statement::SetOption { name, values, .. } => {
+                policy.set(
+                    &name.name,
+                    program
+                        .warning_setting(&name.name, *values)
+                        .map_err(unsupported)?,
+                );
+            }
+            Statement::CreateTable { schema, .. } => {
+                let schema = &program.catalog.schemas[*schema as usize];
+                let properties = schema
+                    .table_properties()
+                    .map_err(|e| unsupported(e.message()))?;
+                if let Some(warning) = schema.connector_warning(&properties)
+                    && !policy.suppresses(&warning.category)
+                {
+                    warnings.push(render_warning(&warning, &lines, true)?);
+                }
+            }
+            _ => {}
         }
     }
+    for message in &program.diagnostics.after.messages {
+        warnings.push(render_warning(message, &lines, true)?);
+    }
     Ok((schema, warnings))
+}
+
+pub(crate) fn render_warning(
+    message: &feldera_sql_rel_model::diagnostics::FrontendWarning,
+    lines: &[&str],
+    warning: bool,
+) -> Result<CompilerDiagnostic, Failure> {
+    let [line, col, end_line, end_col] = message.range.coordinates();
+    let range = feldera_sql_source::SourceRange {
+        start_line_number: line as i32,
+        start_column: col as i32,
+        end_line_number: end_line as i32,
+        end_column: end_col as i32,
+    };
+    CompilerDiagnostic::at(range, lines, warning, &message.category, &message.message)
+        .map_err(unsupported)
 }
 
 fn bound_schema(program: &Program) -> Result<Value, Failure> {
@@ -95,7 +122,9 @@ fn bound_schema(program: &Program) -> Result<Value, Failure> {
                 view["materialized"] = (*view_kind == ViewKind::Materialized).into();
                 outputs.push(view);
             }
-            Statement::ModifyTable { .. } | Statement::CreateType { .. } => continue,
+            Statement::SetOption { .. }
+            | Statement::ModifyTable { .. }
+            | Statement::CreateType { .. } => continue,
             _ => return Err(unsupported("schema preview for this statement")),
         }
     }

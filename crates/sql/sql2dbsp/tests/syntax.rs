@@ -147,14 +147,12 @@ fn insert_array_retains_its_element_values_and_source_range() {
         })
         .collect();
     assert_eq!(values, ["5", "-2", "5"]);
-    assert!(
-        !invoke(
-            "--emit-s1",
-            "CREATE TABLE t(v INT); INSERT INTO t VALUES (ARRAY[1]);"
-        )
-        .status
-        .success()
-    );
+    assert!(!invoke(
+        "--emit-s1",
+        "CREATE TABLE t(v INT); INSERT INTO t VALUES (ARRAY[1]);"
+    )
+    .status
+    .success());
 }
 
 #[test]
@@ -162,20 +160,31 @@ fn supplementary_literals_share_the_operator_but_keep_their_positions() {
     use serde_json::Value;
     let sql = "CREATE VIEW v AS SELECT 'é' AS a, '😀' AS b, ('🐕') AS c;";
     let output = invoke("--emit-s1", sql);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let bound: Value = serde_json::from_slice(&output.stdout).unwrap();
     let graph = &bound["expressions"];
     let objects = graph["operator_objects"].as_array().unwrap();
     assert_eq!(objects.len(), 1);
     assert_eq!(objects[0]["key"], "non-bmp-literal");
-    let calls: Vec<_> = graph["expressions"].as_array().unwrap().iter()
-        .filter(|e| e["kind"]["kind"] == "call").collect();
+    let calls: Vec<_> = graph["expressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"]["kind"] == "call")
+        .collect();
     assert_eq!(calls.len(), 2);
     for (call, spelling) in calls.iter().zip(["'😀'", "('🐕')"]) {
         let offset = sql[..sql.find(spelling).unwrap()].encode_utf16().count();
         let position = &call["position"]["position"];
         assert_eq!(position["column"], offset + 1);
-        assert_eq!(position["end_column"], offset + spelling.encode_utf16().count());
+        assert_eq!(
+            position["end_column"],
+            offset + spelling.encode_utf16().count()
+        );
     }
 }
 
@@ -188,7 +197,11 @@ fn insert_values_keep_submission_ranges_and_destination_order() {
         {"sql":"CREATE VIEW v AS SELECT * FROM t", "many":false, "batch":0}
     ]});
     let result = invoke("--bind-submissions", &request.to_string());
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let bound: Value = serde_json::from_slice(&result.stdout).unwrap();
     let insert = &bound["statements"][4];
     assert_eq!(insert["source"]["position"]["line"], 3);
@@ -197,13 +210,22 @@ fn insert_values_keep_submission_ranges_and_destination_order() {
     let id = insert["relation"].as_u64().unwrap() as usize;
     assert_eq!(bound["properties"]["relations"][id]["fields"]["tuples"], 2);
     let roots = &bound["expressions"]["relation_uses"][id]["roots"];
-    let literals: Vec<_> = roots.as_array().unwrap().iter().map(|id| {
-        &bound["expressions"]["expressions"][id.as_u64().unwrap() as usize]["kind"]["literal"]["value"]
-    }).collect();
-    assert_eq!(json!(literals), json!([
-        {"kind":"boolean","value":true}, {"kind":"null"}, {"kind":"boolean","value":false},
-        {"kind":"integer","value":"9"}
-    ]));
+    let literals: Vec<_> = roots
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            &bound["expressions"]["expressions"][id.as_u64().unwrap() as usize]["kind"]["literal"]
+                ["value"]
+        })
+        .collect();
+    assert_eq!(
+        json!(literals),
+        json!([
+            {"kind":"boolean","value":true}, {"kind":"null"}, {"kind":"boolean","value":false},
+            {"kind":"integer","value":"9"}
+        ])
+    );
     for invalid in [
         "INSERT INTO missing VALUES (1, TRUE)",
         "INSERT INTO t(a,a) VALUES (1, 2)",
@@ -388,4 +410,30 @@ fn worker_publishes_resource_limits_without_artifacts() {
         .unwrap()
         .contains("Optimizer input exceeds the limit"));
     assert_eq!(std::fs::read_dir(result).unwrap().count(), 1);
+}
+
+#[test]
+fn warning_promotion_preserves_validation_order() {
+    fn messages(sql: &str) -> Vec<serde_json::Value> {
+        let response = invoke("--preview", sql);
+        let result: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+        assert_eq!(result["status"], "error");
+        result["messages"].as_array().unwrap().clone()
+    }
+    let connectors =
+        r#" WITH ('connectors' = '[{"transport":{"name":"postgres_input","config":{}}}]')"#;
+    let sql = format!("CREATE TABLE t(x INT){connectors}; CREATE TABLE u(x INT){connectors}; SET FELDERA_WARNINGS_ARE_ERRORS = TRUE;");
+    let result = messages(&sql);
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0]["error_type"], "Unnamed connector");
+    assert_eq!(result[1]["error_type"], "Invalid configuration");
+    assert_eq!(result[2]["message"], "aborting.");
+    assert!(result.iter().all(|message| message["warning"] == false));
+
+    let result = messages("CREATE TABLE t(x DECIMAL); SET FELDERA_WARNINGS_ARE_ERRORS = TRUE;");
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        result[0]["error_type"],
+        "DECIMAL precision and scale unspecified"
+    );
 }

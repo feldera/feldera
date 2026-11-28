@@ -103,3 +103,78 @@ impl FrontendDiagnostics {
         Ok(())
     }
 }
+
+/// SQL warning controls apply to a whole compilation batch. Silencing a class
+/// takes precedence over promoting warnings to errors.
+#[derive(Default)]
+pub struct WarningPolicy {
+    promote: bool,
+    suppressed: std::collections::HashSet<String>,
+}
+
+impl WarningPolicy {
+    const PREFIX: &str = "feldera_ignore_warning_";
+    const PROMOTE: &str = "feldera_warnings_are_errors";
+
+    pub fn supports(name: &str) -> bool {
+        name == Self::PROMOTE || name.starts_with(Self::PREFIX)
+    }
+
+    pub fn set(&mut self, name: &str, enabled: bool) {
+        if name == Self::PROMOTE {
+            self.promote = enabled;
+        } else if let Some(class) = name.strip_prefix(Self::PREFIX) {
+            if enabled {
+                self.suppressed.insert(class.to_owned());
+            } else {
+                self.suppressed.remove(class);
+            }
+        }
+    }
+
+    pub fn suppresses(&self, category: &str) -> bool {
+        !self.suppressed.is_empty()
+            && self
+                .suppressed
+                .contains(&category.to_lowercase().replace(' ', "_"))
+    }
+
+    pub fn promotes(&self) -> bool {
+        self.promote
+    }
+}
+
+impl crate::program::Program {
+    /// The lowerer can replay boolean warning controls from a validated S1 program.
+    pub fn warning_setting(
+        &self,
+        name: &str,
+        values: u32,
+    ) -> std::result::Result<bool, &'static str> {
+        use crate::{expression_objects::ObjectKind, literals::LiteralValue};
+        if !WarningPolicy::supports(name) {
+            return Err("unsupported SQL setting");
+        }
+        let root = &self
+            .expressions
+            .value_uses
+            .get(values as usize)
+            .ok_or("invalid SET value reference")?
+            .roots;
+        let [root] = root.as_slice() else {
+            return Err("expected a single SET value");
+        };
+        let Some(ObjectKind::Literal { literal }) = self
+            .expressions
+            .expressions
+            .get(root.0 as usize)
+            .map(|e| &e.kind)
+        else {
+            return Err("expected a literal SET value");
+        };
+        match literal.value {
+            LiteralValue::Boolean { value } => Ok(value),
+            _ => Err("expected a boolean warning setting"),
+        }
+    }
+}

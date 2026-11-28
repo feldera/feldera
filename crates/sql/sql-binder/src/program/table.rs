@@ -93,6 +93,7 @@ pub(super) fn bind_parsed_table(
     }
     set_source(&mut program, id, sql, many);
     let aliases = declarations::register(&mut program, parsed, &declarations)?;
+    let policy = super::settings::register(&mut program, parsed, &declarations)?;
     let mut defaults = attributes::DefaultLiterals::new();
     for (parsed_statement, tokens) in parsed.iter().zip(&declarations) {
         if let ParsedStatement::CreateType(declaration) = parsed_statement {
@@ -119,19 +120,24 @@ pub(super) fn bind_parsed_table(
         let ParsedStatement::Upstream(statement) = parsed_statement else {
             return Err(unsupported("expected CREATE TABLE or CREATE VIEW"));
         };
-        match statement.as_ref() {
+        let bound = match statement.as_ref() {
+            Upstream::Set(_) => continue,
             Upstream::CreateTable(table) => {
-                declare_table(&mut program, table, tokens, &aliases, &mut defaults)?;
+                declare_table(&mut program, table, tokens, &aliases, &mut defaults)
             }
-            Upstream::CreateView(view) => super::bind_view(&mut program, view, tokens, &aliases)?,
-            Upstream::Insert(insert) => super::insert::bind(&mut program, insert, tokens)?,
+            Upstream::CreateView(view) => super::bind_view(&mut program, view, tokens, &aliases),
+            Upstream::Insert(insert) => super::insert::bind(&mut program, insert, tokens),
             _ => {
                 return Err(unsupported(
                     "expected a table, a view, or INSERT INTO ... VALUES",
                 ));
             }
+        };
+        if let Err(failure) = bound {
+            super::settings::apply(&mut program, &policy, Some(failure))?;
         }
     }
+    super::settings::apply(&mut program, &policy, None)?;
     finish(program)
 }
 

@@ -18,6 +18,31 @@ CASES = {
 }
 
 
+def canonical_settings(settings):
+    """Settings have an independent inner-node ID space in CircuitReplay.readSettings."""
+    ids = {}
+
+    def visit(value):
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        if "node" in value:
+            return dict(value, node=ids[value["node"]])
+        result = dict(value)
+        if "class" in value and "id" in value:
+            identity = value["id"]
+            if identity in ids:
+                raise ValueError(f"Duplicate settings node {identity}")
+            result["id"] = ids[identity] = len(ids)
+        for key in sorted(value):
+            if isinstance(value[key], (dict, list)):
+                result[key] = visit(value[key])
+        return result
+
+    return visit(settings)
+
+
 def compare_checkpoints(directory, golden, actual, comparator):
     graphs = []
     envelopes = []
@@ -26,6 +51,7 @@ def compare_checkpoints(directory, golden, actual, comparator):
         graph = directory / (checkpoint.stem + "-graph.json")
         graph.write_text(json.dumps(envelope.pop("circuit")))
         graphs.append(graph)
+        envelope["settings"] = canonical_settings(envelope["settings"])
         envelopes.append(envelope)
     if envelopes[0] != envelopes[1]:
         raise ValueError(f"{directory.name}: S2 compiler state differs")

@@ -384,22 +384,12 @@ pub(super) fn lower(
     let settings = schema
         .table_properties()
         .map_err(|err| Error(err.message()))?;
-    if settings.connector_skip_unused.is_some() {
-        let property = schema
-            .properties
-            .iter()
-            .flatten()
-            .find(|p| p.name == "connectors")
-            .expect("per-connector setting came from the connectors property");
-        let warning = json!({
-            "context": diagnostics["context"], "range": location(&property.key_position),
-            "warning": true, "continuation": false, "type": "Deprecated connector property",
-            "message": "The per-connector property 'skip_unused_columns' is deprecated; the property can be specified for an entire table",
-        });
-        diagnostics["messages"]
-            .as_array_mut()
-            .expect("system diagnostics")
-            .push(warning);
+    if let Some(warning) = schema.connector_warning(&settings) {
+        let diagnostics_context = diagnostics["context"].clone();
+        diagnostics["messages"].as_array_mut().expect("system diagnostics").push(json!({
+            "context": diagnostics_context, "range": location(&warning.range),
+            "warning":true, "continuation":false, "type":warning.category, "message":warning.message,
+        }));
     }
     let mut fields = Vec::new();
     let mut columns = Vec::new();
