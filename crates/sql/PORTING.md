@@ -271,6 +271,11 @@ recognizes END-EXEC as a single reserved token. Structured diagnostics
 matched on 1,035 of 1,061 shared rejections. All 8,571 frozen programs and
 all 1,073 shared adversarial acceptances kept their Java AST after formatting.
 
+Prefix NOT and its operands now match the Java verdict and rejection start
+position on 126 directed cases across projections, function arguments, filters,
+arithmetic, settings and LATENESS. All 34 accepted cases and all 8,571 frozen
+programs retained the original Java AST after Rust formatting.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

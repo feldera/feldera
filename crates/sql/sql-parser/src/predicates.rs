@@ -19,6 +19,34 @@ fn keyword(token: &TokenWithSpan) -> Keyword {
     }
 }
 
+pub(super) fn prefix_not(parser: &mut Parser) -> Result<Expr, ParserError> {
+    if super::grammar::starts_value_expression(&parser.peek_nth_token_ref(1).token) {
+        parser.advance_token();
+        return parser.parse_not();
+    }
+
+    // JavaCC's projection and argument lookahead fails at NOT. In a
+    // required expression, the parser consumes NOT and expects an operand.
+    let previous = (0..=parser.get_current_index())
+        .rev()
+        .map(|index| parser.token_at(index))
+        .find(|token| !matches!(token.token, Token::Whitespace(_)));
+    if previous.is_some_and(|token| {
+        matches!(token.token, Token::LParen | Token::Comma)
+            || matches!(
+                keyword(token),
+                Keyword::SELECT | Keyword::ALL | Keyword::DISTINCT
+            )
+    }) {
+        return Err(super::diagnostic::located(
+            "expected an operand of NOT",
+            parser.peek_token_ref().span,
+        ));
+    }
+    parser.advance_token();
+    parser.expected_ref("an operand of NOT", parser.peek_token_ref())
+}
+
 pub(super) fn ends_expression(parser: &Parser) -> bool {
     let first = keyword(parser.peek_token_ref());
     let next = parser.peek_nth_token_ref(1);

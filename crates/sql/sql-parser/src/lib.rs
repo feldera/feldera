@@ -157,7 +157,7 @@ impl Dialect for FelderaDialect {
         if matches!(
             parser.peek_token_ref().token,
             Token::Mul | Token::Plus | Token::Minus | Token::Div
-        ) && !grammar::starts_value_expression(next)
+        ) && !grammar::starts_operand(parser, 1)
         {
             return Some(Err(diagnostic::located(
                 "expected an arithmetic operand",
@@ -510,6 +510,9 @@ impl Dialect for FelderaDialect {
                 "expected an expression inside parentheses",
                 parser.peek_token_ref().span,
             )));
+        }
+        if parser.peek_keyword(Keyword::NOT) {
+            return Some(predicates::prefix_not(parser));
         }
         if parser.peek_keyword(Keyword::INTERVAL) {
             return Some(temporal_types::interval_expression(parser));

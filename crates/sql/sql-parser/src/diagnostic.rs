@@ -239,6 +239,12 @@ mod span_tests {
     #[test]
     fn operator_and_clause_errors_preserve_the_original_token() {
         for (sql, line, column, width) in [
+            ("SELECT NOT.x", 1, 8, 3),
+            ("SELECT a, /* gap */ NOT FROM t", 1, 21, 3),
+            ("SELECT a + NOT FROM t", 1, 10, 1),
+            ("SELECT f(NOT IN)", 1, 10, 3),
+            ("SELECT * FROM t WHERE NOT IN", 1, 27, 2),
+            ("SELECT NOT NOT.x", 1, 15, 1),
             ("SELECT @name", 1, 8, 1),
             ("SELECT :name", 1, 8, 1),
             ("SELECT a == b", 1, 10, 1),

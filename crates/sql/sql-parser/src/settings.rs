@@ -79,10 +79,10 @@ fn assignment(parser: &mut Parser) -> Result<Statement, ParserError> {
     parser.expect_token(&Token::Eq)?;
     let value_start = parser.peek_token().span.start;
     // A simple identifier ends before a dot, and a literal ends before an
-    // infix operator. The statement parser diagnoses any remaining tokens.
-    let value = if matches!(parser.peek_token_ref().token, Token::Word(_))
-        && parser.peek_nth_token_ref(1).token == Token::Period
-        && super::reserved::starts_identifier(&parser.peek_token_ref().token)
+    // infix operator. NOT is a simple identifier in this production.
+    let value = if parser.peek_keyword(Keyword::NOT)
+        || (parser.peek_nth_token_ref(1).token == Token::Period
+            && super::reserved::starts_identifier(&parser.peek_token_ref().token))
     {
         Expr::Identifier(super::statements::identifier(parser)?)
     } else {
@@ -135,6 +135,7 @@ mod tests {
         for sql in [
             "SET x = ON",
             "SET x = OFF",
+            "SET x = NOT",
             "SET x = true",
             "SET x = -1",
             "SET x = 'text'",
@@ -150,6 +151,7 @@ mod tests {
             "SET TIME ZONE 'UTC'",
             "SET x TO 1",
             "SET x = 1 + 2",
+            "SET x = NOT TRUE",
             "SET x = a.b",
             "SET x = (1)",
             "SET x = 1, 2",

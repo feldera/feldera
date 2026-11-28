@@ -10,7 +10,7 @@ use sqlparser_064::{
         TableFactor, UnaryOperator, Value, WindowFrameUnits, WindowSpec, WindowType,
     },
     keywords::Keyword,
-    parser::ParserError,
+    parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan},
 };
 use std::{collections::HashMap, ops::ControlFlow};
@@ -53,6 +53,13 @@ pub(super) fn dedicated_call(word: &sqlparser_064::tokenizer::Word) -> bool {
                 | "JSON_ARRAY"
                 | "JSON_ARRAYAGG"
         )
+}
+
+pub(super) fn starts_operand(parser: &Parser, offset: usize) -> bool {
+    let token = &parser.peek_nth_token_ref(offset).token;
+    starts_value_expression(token)
+        && (!matches!(token, Token::Word(w) if w.keyword == Keyword::NOT)
+            || starts_value_expression(&parser.peek_nth_token_ref(offset + 1).token))
 }
 
 /// First token of a value expression in a two-token JavaCC lookahead.
