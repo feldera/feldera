@@ -20,6 +20,7 @@ mod json;
 mod live;
 pub use live::FullSnapshotRequired;
 mod mir;
+pub mod numeric_text;
 mod operator;
 pub mod provenance;
 mod wire;

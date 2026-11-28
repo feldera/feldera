@@ -1,6 +1,6 @@
 //! Scalar literal spellings and circuit constructors shared by VALUES and projections.
 
-use super::{double_spelling, null, range, reference, temporal::TemporalLiteral, Error, Ids};
+use super::{float_spelling, null, range, reference, temporal::TemporalLiteral, Error, Ids};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use feldera_sql_rel_model::{
     literals::LiteralValue,
@@ -121,13 +121,8 @@ impl ScalarLiteral {
                 LiteralValue::Float32 { bits },
             ) => {
                 let value = f32::from_bits(*bits);
-                let (digest, _) = double_spelling(f64::from(value));
-                let sql = if value.is_finite() {
-                    super::finite_float_spelling(value).1
-                } else {
-                    let (_, sql) = double_spelling(f64::from(value));
-                    sql.replace(" AS DOUBLE)", " AS REAL)")
-                };
+                let printed = feldera_sql_ir::numeric_text::floating_text(value);
+                let (digest, sql) = float_spelling(f64::from(value), &printed, "REAL");
                 (
                     payload("DBSPRealLiteral", (*bits as i32).into(), true),
                     digest,
@@ -140,7 +135,9 @@ impl ScalarLiteral {
                 },
                 LiteralValue::Float64 { bits },
             ) => {
-                let (digest, sql) = double_spelling(f64::from_bits(*bits));
+                let value = f64::from_bits(*bits);
+                let printed = feldera_sql_ir::numeric_text::floating_text(value);
+                let (digest, sql) = float_spelling(value, &printed, "DOUBLE");
                 (
                     payload("DBSPDoubleLiteral", (*bits as i64).into(), true),
                     digest,

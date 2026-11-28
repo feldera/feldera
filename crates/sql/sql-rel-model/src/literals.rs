@@ -8,6 +8,46 @@ use crate::{TypeId, source::Origin};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Format a decimal token as Calcite prints an approximate SQL literal. Its
+/// SQL spelling preserves the input scale, independently of its binary value.
+pub fn scientific_notation(text: &str) -> Option<String> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let unsigned = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    if whole.is_empty() && fraction.is_empty() || !digits.clone().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let scale = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
+    let Some(leading_zeroes) = digits.position(|b| b != b'0') else {
+        return Some("0E0".into());
+    };
+    let power = i64::from(exponent) + i64::try_from(whole.len()).ok()?
+        - i64::try_from(leading_zeroes).ok()?
+        - 1;
+    // The SQL writer displays at most twenty significant digits, without rounding.
+    let mut shown: String = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .skip(leading_zeroes)
+        .take(20)
+        .map(char::from)
+        .collect();
+    if scale == 0 {
+        shown.truncate(shown.trim_end_matches('0').len());
+    }
+    if shown.len() > 1 {
+        shown.insert(1, '.');
+    }
+    if mantissa.starts_with('-') {
+        shown.insert(0, '-');
+    }
+    Some(format!("{shown}E{power}"))
+}
+
 /// Calcite DATE literals use four unsigned year digits and the proleptic
 /// Gregorian calendar. Its DATE range starts at 0001-01-01.
 pub fn date_from_text(text: &str) -> Option<i32> {

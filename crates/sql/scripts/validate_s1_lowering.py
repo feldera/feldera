@@ -12,7 +12,7 @@ from run_determinism import file_digest
 from validate_table_lowering import compare_checkpoints
 from validate_bound_programs import (
     CASES as BINDING_CASES, COLUMN_VALUE_CASES, GROUPING_CASES, INTEGER_COMPARISONS, LITERAL_ARRAY_CASES, NULL_AND_COMPARISON_CASES, NUMERIC_COLUMN_CASES,
-    INTERVAL_ARITHMETIC_CASES, ROUNDING_CASES, STRING_SLICE_CASES, TABLE_PROPERTY_CASES, TEMPORAL_TEXT_CASES, TIMESTAMP_DIFF_CASES, TRIGONOMETRIC_CASES,
+    APPROXIMATE_LITERAL_CASES, INTERVAL_ARITHMETIC_CASES, ROUNDING_CASES, STRING_SLICE_CASES, TABLE_PROPERTY_CASES, TEMPORAL_TEXT_CASES, TIMESTAMP_DIFF_CASES, TRIGONOMETRIC_CASES,
 )
 
 CASES = {
@@ -69,6 +69,7 @@ CASES = {
     **NUMERIC_COLUMN_CASES,
     **INTEGER_COMPARISONS,
     **TRIGONOMETRIC_CASES,
+    **APPROXIMATE_LITERAL_CASES,
     **{name: BINDING_CASES[name] for name in (
         "array_insert_permutation", "array_insert_elements", "array_insert_decimal", "array_insert_multiline",
         "qualified_wildcard", "overlapping_wildcards", "duplicate_constant_names",

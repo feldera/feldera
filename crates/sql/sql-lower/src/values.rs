@@ -185,45 +185,18 @@ fn clock_text(nanos: u64, precision: u32) -> Result<(String, String), Error> {
     Ok((sql, digest))
 }
 
-// The relational digest uses Calcite's Double spelling with an explicit
-// exponent. SQL rendering goes through its BigDecimal scientific formatter.
-pub(super) fn double_spelling(n: f64) -> (String, String) {
-    if !n.is_finite() {
-        let spelling = if n.is_nan() {
-            "NaN"
-        } else if n.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        };
-        return (spelling.into(), format!("CAST('{spelling}' AS DOUBLE)"));
-    }
-    finite_float_spelling(n)
-}
-
-fn finite_float_spelling(n: impl std::fmt::LowerExp + std::fmt::Display) -> (String, String) {
-    let scientific = format!("{n:e}");
-    let (mantissa, exponent) = scientific.split_once('e').expect("scientific float");
-    let exponent: i32 = exponent.parse().expect("finite float exponent");
-    let zero = matches!(mantissa, "0" | "-0");
-    let (mut digits, power) = if zero || (-3..7).contains(&exponent) {
-        (n.to_string(), 0)
+// The digest uses Java Double.toString and adds an exponent for plain numbers.
+// SQL uses Calcite's decimal formatter on the original floating-point width.
+fn float_spelling(wide: f64, printed: &str, sql_type: &str) -> (String, String) {
+    let mut digest = feldera_sql_ir::numeric_text::floating_text(wide);
+    let sql = if wide.is_finite() {
+        if !digest.contains('E') {
+            digest.push_str("E0");
+        }
+        feldera_sql_rel_model::literals::scientific_notation(printed)
+            .expect("a finite Java floating-point spelling is decimal")
     } else {
-        (mantissa.to_string(), exponent)
+        format!("CAST('{digest}' AS {sql_type})")
     };
-    if !digits.contains('.') {
-        digits.push_str(".0");
-    }
-    // Calcite normalizes BigDecimal.valueOf(double) to scientific notation.
-    // Its scale is observable: 10.0 has three significant digits, 1.00E1.
-    let sql = if zero {
-        "0E0".into()
-    } else {
-        let decimal = digits.trim_start_matches('-').replace('.', "");
-        let (first, rest) = decimal.trim_start_matches('0').split_at(1);
-        let sign = if digits.starts_with('-') { "-" } else { "" };
-        let point = if rest.is_empty() { "" } else { "." };
-        format!("{sign}{first}{point}{rest}E{exponent}")
-    };
-    (format!("{digits}E{power}"), sql)
+    (digest, sql)
 }

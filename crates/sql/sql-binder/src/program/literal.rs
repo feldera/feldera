@@ -8,11 +8,11 @@ use feldera_sql_rel_model::{
     TypeId,
     expression_objects::ObjectPosition,
     expressions::ExprId,
-    literals::{ExactDecimal, LiteralValue},
+    literals::{ExactDecimal, LiteralValue, scientific_notation},
     operators::OperatorObject,
     program::Program,
     source::Origin,
-    types::{CharacterMetadata, IntegerWidth, Precision, SqlType, TypeKind},
+    types::{CharacterMetadata, FloatFlavor, IntegerWidth, Precision, SqlType, TypeKind},
 };
 use sqlparser_064::ast::{CastKind, UnaryOperator};
 use std::borrow::Cow;
@@ -108,6 +108,32 @@ impl Cell {
     }
 
     pub(super) fn number(text: &str, negative: bool) -> Result<Self, Failure> {
+        if text.contains(['e', 'E']) {
+            let sql = scientific_notation(text)
+                .ok_or_else(|| unsupported("invalid approximate numeric literal"))?;
+            let value: f64 = text
+                .parse()
+                .map_err(|_| unsupported("invalid DOUBLE literal"))?;
+            if !value.is_finite() || negative && value == 0.0 {
+                return Err(unsupported(
+                    "approximate literal requires a runtime expression",
+                ));
+            }
+            let (value, sql) = if negative {
+                (-value, format!("-{sql}"))
+            } else {
+                (value, sql)
+            };
+            return Ok(Self {
+                value: LiteralValue::Float64 {
+                    bits: value.to_bits(),
+                },
+                kind: TypeKind::Float {
+                    flavor: FloatFlavor::Double,
+                },
+                text: CellText::Literal(sql),
+            });
+        }
         let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
         if whole.is_empty() && fraction.is_empty()
             || !whole

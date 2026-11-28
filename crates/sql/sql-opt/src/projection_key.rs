@@ -2,14 +2,13 @@
 //! window and map fusion passes use printed closures, so cast safety and call result types do
 //! not distinguish keys, while operand nullability in a binary expression does.
 mod comparators;
-mod numbers;
 mod types;
+use feldera_sql_ir::numeric_text::{decimal_text, floating_text};
 use feldera_sql_ir::{
     BinaryOp, CircuitEditor, Error, ExpressionId, ExpressionKind as Expr, InnerKind, Node, NodeId,
     OutputPort, TypeId,
 };
 use indexmap::IndexSet;
-use numbers::{decimal_text, floating_text};
 use std::collections::{HashMap, HashSet};
 use types::{scalar_spelling, type_term};
 

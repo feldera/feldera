@@ -44,6 +44,13 @@ INTEGER_COMPARISONS = {
     )
 }
 
+APPROXIMATE_LITERAL_CASES = {
+    "approximate_literals": "CREATE VIEW v AS SELECT 2e0, 10.00e-1, -15.15e2, +010.50e1,"
+                            " 10000000000000000000e0, 999999999999999999999999999999e0;",
+    "approximate_extremes": "CREATE VIEW v AS SELECT 1e308, 1e-323, 1e-324, 0.000e13;",
+    "approximate_rounding": "CREATE VIEW v AS SELECT ROUND(2.675e0,2), TRUNCATE(-2.675e0,1);",
+}
+
 TRIGONOMETRIC_CASES = {
     "exact_trigonometry": "CREATE VIEW v AS SELECT SIN(-0.5), TAN(1), COS(0), ACOS(-0.75),"
                           " ASIN(2), COT(0), ATAN(NULL), DEGREES(1), RADIANS(90);",
@@ -262,6 +269,7 @@ CASES = {
     **NUMERIC_COLUMN_CASES,
     **INTEGER_COMPARISONS,
     **TRIGONOMETRIC_CASES,
+    **APPROXIMATE_LITERAL_CASES,
     "array_insert_permutation": "CREATE TABLE t(a BIGINT ARRAY,b INT);"
                                 " INSERT INTO t(b,a) VALUES(5, ARRAY[(-3),-2,0]);"
                                 " INSERT INTO t VALUES(ARRAY[9223372036854775807], 4);"

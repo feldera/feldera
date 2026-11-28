@@ -1,10 +1,9 @@
-//! Window sharing compares Java's printed literals. Decimal scale, signed zero
-//! and the different exponent conventions of BigDecimal and Double are visible.
+//! Java numeric spellings shared by circuit lowering and optimizer comparisons.
 use std::{fmt::LowerExp, str::FromStr};
 
 /// BigDecimal.toString preserves trailing zeroes. In scientific notation it
 /// prefixes a positive exponent with '+', unlike Float.toString and Double.toString.
-pub(super) fn decimal_text(coefficient: &str, scale: i64) -> String {
+pub fn decimal_text(coefficient: &str, scale: i64) -> String {
     let digits = coefficient.trim_start_matches('-');
     let exponent = digits.len() as i128 - 1 - i128::from(scale);
     let mut text = if scale >= 0 && exponent >= -6 {
@@ -53,7 +52,7 @@ fn significand(text: &str) -> (String, i32) {
 
 /// Java chooses the closest shortest round-tripping decimal. If one digit
 /// suffices it also considers two-digit decimals (notably for subnormals).
-pub(super) fn floating_text<F>(value: F) -> String
+pub fn floating_text<F>(value: F) -> String
 where
     F: ryu::Float + Into<f64> + LowerExp + FromStr + PartialEq,
 {
