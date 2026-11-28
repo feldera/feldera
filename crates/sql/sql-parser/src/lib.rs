@@ -274,6 +274,17 @@ impl Dialect for FelderaDialect {
         false
     }
 
+    fn validate_table_factor_start(&self, parser: &Parser) -> Result<(), ParserError> {
+        relations::validate_start(parser)
+    }
+
+    fn parse_table_factor_name(
+        &self,
+        parser: &mut Parser,
+    ) -> Result<sqlparser_064::ast::ObjectName, ParserError> {
+        statements::relation_name(parser)
+    }
+
     fn validate_table_call(
         &self, parser: &Parser, name: &sqlparser_064::ast::ObjectName,
     ) -> Result<(), ParserError> {
@@ -547,6 +558,11 @@ impl Dialect for FelderaDialect {
                 "expected an expression inside parentheses",
                 parser.peek_token_ref().span,
             )));
+        }
+        if parser.peek_keyword(Keyword::GROUPING)
+            && parser.peek_nth_token_ref(1).token != Token::LParen
+        {
+            return Some(parser.expected_ref("a GROUPING call", parser.peek_token_ref()));
         }
         if parser.peek_keyword(Keyword::NOT) {
             return Some(predicates::prefix_not(parser));

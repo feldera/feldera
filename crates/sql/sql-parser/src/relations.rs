@@ -11,7 +11,77 @@ use sqlparser_064::{
 };
 use std::ops::ControlFlow;
 
+/// Calcite chooses a table production with two tokens of lookahead. Inside
+/// JoinTable, the join type shares its four-token lookahead with the operand.
+fn starts_relation(parser: &Parser, offset: usize, available: usize) -> bool {
+    if available == 0 {
+        return true;
+    }
+    let token = &parser.peek_nth_token_ref(offset).token;
+    let next = &parser.peek_nth_token_ref(offset + 1).token;
+    match token {
+        Token::Word(word) if matches!(word.keyword, Keyword::TABLE | Keyword::UNNEST) => {
+            available == 1 || *next == Token::LParen
+        }
+        Token::Word(word) if word.keyword == Keyword::LATERAL => {
+            available == 1
+                || *next == Token::LParen
+                || super::reserved::starts_identifier(next)
+                || matches!(next, Token::Word(w) if matches!(w.keyword, Keyword::TABLE | Keyword::UNNEST))
+        }
+        Token::LParen => {
+            available == 1
+                || matches!(next, Token::Word(w) if matches!(w.keyword,
+                    Keyword::SELECT | Keyword::FROM | Keyword::TABLE | Keyword::WITH | Keyword::VALUES))
+                || starts_relation(parser, offset + 1, available - 1)
+        }
+        _ => super::reserved::starts_identifier(token),
+    }
+}
+
+pub(super) fn validate_start(parser: &Parser) -> Result<(), ParserError> {
+    if starts_relation(parser, 0, 2) {
+        return Ok(());
+    }
+    let previous = parser.get_current_token();
+    let starts_from_clause =
+        matches!(&previous.token, Token::Word(w) if w.keyword == Keyword::FROM);
+    let token = if starts_from_clause && !starts_relation(parser, 0, 1) {
+        previous
+    } else {
+        parser.peek_token_ref()
+    };
+    parser.expected_ref("a table reference or a parenthesized query or join", token)
+}
+
+fn join_operand_offset(parser: &Parser) -> Option<usize> {
+    for offset in 0..4 {
+        match &parser.peek_nth_token_ref(offset).token {
+            Token::Word(w) if w.keyword == Keyword::JOIN => return Some(offset + 1),
+            Token::Word(w)
+                if matches!(
+                    w.keyword,
+                    Keyword::NATURAL
+                        | Keyword::INNER
+                        | Keyword::LEFT
+                        | Keyword::RIGHT
+                        | Keyword::FULL
+                        | Keyword::CROSS
+                        | Keyword::ASOF
+                        | Keyword::OUTER
+                ) => {}
+            _ => break,
+        }
+    }
+    None
+}
+
 pub(super) fn join(parser: &mut Parser) -> Option<Result<Join, ParserError>> {
+    if join_operand_offset(parser)
+        .is_some_and(|offset| !starts_relation(parser, offset, 4 - offset))
+    {
+        return Some(parser.expected_ref("a join with a table reference", parser.peek_token_ref()));
+    }
     let first = parser.peek_token_ref().span;
     let natural = parser.parse_keyword(Keyword::NATURAL);
     if natural && parser.parse_keywords(&[Keyword::CROSS, Keyword::JOIN]) {

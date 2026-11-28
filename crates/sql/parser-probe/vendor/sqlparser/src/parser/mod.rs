@@ -17629,6 +17629,7 @@ impl<'a> Parser<'a> {
     #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
     pub fn parse_table_factor(&mut self) -> Result<TableFactor, ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
+        self.dialect.validate_table_factor_start(self)?;
         if self.parse_keyword(Keyword::LATERAL) {
             // LATERAL must always be followed by a subquery or table function.
             if self.consume_token(&Token::LParen) {
@@ -17720,6 +17721,7 @@ impl<'a> Parser<'a> {
 
             // Inside the parentheses we expect to find an (A) table factor
             // followed by some joins or (B) another level of nesting.
+            let relation_start = self.peek_token_ref().span;
             let mut table_and_joins = self.parse_table_and_joins()?;
 
             if !table_and_joins.joins.is_empty() {
@@ -17794,7 +17796,15 @@ impl<'a> Parser<'a> {
             } else {
                 // The SQL spec prohibits derived tables and bare tables from
                 // appearing alone in parentheses (e.g. `FROM (mytable)`)
-                self.expected_ref("joined table", self.peek_token_ref())
+                if self.peek_token_ref().token == Token::RParen {
+                    Err(ParserError::Located {
+                        message: "expected a query or joined table inside parentheses".into(),
+                        diagnostic_class: None,
+                        span: relation_start,
+                    })
+                } else {
+                    self.expected_ref("joined table", self.peek_token_ref())
+                }
             }
         } else if self.dialect.supports_values_as_table_factor()
             && matches!(
@@ -17918,7 +17928,7 @@ impl<'a> Parser<'a> {
                 return self.expected_ref("table name", self.peek_token_ref());
             }
 
-            let name = self.parse_object_name(true)?;
+            let name = self.dialect.parse_table_factor_name(self)?;
 
             let inheritance = if only {
                 if only_parenthesized {

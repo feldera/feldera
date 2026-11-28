@@ -306,6 +306,12 @@ and rejection start. All 37 and 119 formatted acceptances, respectively,
 preserved the Java AST. The shared rejection suite reached 1,055 of 1,061
 structured diagnostic matches.
 
+Table references now apply Calcite's join lookahead and preserve the location
+of invalid qualified names and parenthesized operands. All 233 directed cases
+matched the Java verdict and rejection start. All 85 accepted cases and all
+8,571 frozen programs preserved their Java AST after formatting. Structured
+diagnostics matched on 1,059 of the 1,061 shared rejections.
+
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned
 Forge reader loaded all seventeen circuits with their profiler reports. The cases include

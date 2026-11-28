@@ -85,9 +85,21 @@ pub(crate) fn compound_name(parser: &mut Parser) -> Result<ObjectName, ParserErr
 }
 
 pub(super) fn compound_identifiers(parser: &mut Parser) -> Result<Vec<Ident>, ParserError> {
+    name_parts(parser, true)
+}
+
+pub(super) fn relation_name(parser: &mut Parser) -> Result<ObjectName, ParserError> {
+    // The table-factor parser models UNNEST as a named table function.
+    if parser.peek_keyword(Keyword::UNNEST) {
+        return Ok(ObjectName::from(vec![parser.parse_identifier()?]));
+    }
+    name_parts(parser, false).map(ObjectName::from)
+}
+
+fn name_parts(parser: &mut Parser, allow_wildcard: bool) -> Result<Vec<Ident>, ParserError> {
     let mut parts = vec![identifier(parser)?];
     while parser.consume_token(&Token::Period) {
-        if parser.peek_token_ref().token == Token::Mul {
+        if allow_wildcard && parser.peek_token_ref().token == Token::Mul {
             let star = parser.next_token();
             parts.push(Ident::with_span(star.span, "*"));
             break;

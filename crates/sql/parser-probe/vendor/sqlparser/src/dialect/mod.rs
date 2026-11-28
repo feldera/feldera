@@ -1971,6 +1971,16 @@ pub trait Dialect: Debug + Any {
         true
     }
 
+    /// Check the beginning of a table reference, including parenthesized queries or joins.
+    fn validate_table_factor_start(&self, _parser: &Parser) -> Result<(), ParserError> {
+        Ok(())
+    }
+
+    /// Parse the name at the start of a named FROM or JOIN operand.
+    fn parse_table_factor_name(&self, parser: &mut Parser) -> Result<crate::ast::ObjectName, ParserError> {
+        parser.parse_object_name(true)
+    }
+
     /// Check the tokens between a named table and its opening argument list.
     fn validate_table_call(&self, _parser: &Parser, _name: &crate::ast::ObjectName) -> Result<(), ParserError> {
         Ok(())

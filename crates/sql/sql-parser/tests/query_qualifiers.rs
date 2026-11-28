@@ -298,3 +298,33 @@ fn pivot_distinguishes_row_fields_from_value_aliases() {
         assert_eq!(diagnostic.span.unwrap().start.column, column, "{sql}");
     }
 }
+
+#[test]
+fn relation_lookahead_locates_the_failed_production() {
+    for (sql, column) in [
+        ("SELECT * FROM a LEFT ASOF JOIN qualify", 17),
+        ("SELECT * FROM a NATURAL LEFT ASOF JOIN qualify", 40),
+        ("SELECT * FROM a JOIN ({sql})", 17),
+        ("SELECT * FROM ({sql}) AS q", 15),
+        ("SELECT * FROM (({sql})) AS q", 16),
+        ("SELECT * FROM (t)", 16),
+        ("SELECT * FROM qualify", 10),
+        ("SELECT * FROM schema_name.*", 26),
+        ("SELECT * FROM (SELECT GROUPING SETS ((x)) FROM t) AS q", 23),
+    ] {
+        let diagnostic = feldera_sql_parser::syntax_diagnostic(sql).unwrap().unwrap();
+        assert_eq!(diagnostic.span.unwrap().start.column, column, "{sql}");
+    }
+    for sql in [
+        "SELECT GROUPING(x) FROM t GROUP BY GROUPING SETS ((x), ())",
+        "SELECT * FROM (TABLE t) AS q",
+        "SELECT * FROM (a LEFT JOIN b ON a.k = b.k) AS q",
+        "SELECT * FROM a ASOF JOIN \"QUALIFY\" MATCH_CONDITION (a.t >= \"QUALIFY\".t) ON TRUE",
+    ] {
+        let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(
+            emit_statements(&parse(&formatted[0]).unwrap()).unwrap(),
+            formatted
+        );
+    }
+}
