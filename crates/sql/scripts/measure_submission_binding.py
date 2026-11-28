@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure the default Gen-2 binder and lowerer on original SQL submission boundaries."""
+"""Measure the default-profile binder and lowerer on original SQL submission boundaries."""
 
 import argparse
 from collections import Counter
@@ -10,19 +10,20 @@ import subprocess
 from run_determinism import file_digest
 
 
-def measure(corpus, output, compiler):
+def measure(corpus, output, compiler, engine="gen2"):
     output.mkdir()
     counts = Counter()
     reasons = Counter()
     profile = json.loads((Path(__file__).resolve().parents[1] / "sql-binder/src/system_catalog.json").read_bytes())
     options = profile["context"]["options"]
+    options["ioOptions"]["gen2"] = engine == "gen2"
     with (corpus.open() as cases, (output / "cases.jsonl").open("x") as records,
           (output / "bound.jsonl").open("xb") as bound,
           (output / "accepted.jsonl").open("x") as accepted):
         for line in cases:
             case = json.loads(line)
             request = {"id": case["id"], "submissions": case["submissions"]}
-            result = subprocess.run([compiler, "--bind-submissions", "-"], input=json.dumps(request).encode(),
+            result = subprocess.run([compiler, "--engine", engine, "--bind-submissions", "-"], input=json.dumps(request).encode(),
                                     capture_output=True)
             if result.returncode not in (0, 1) or b"panicked" in result.stderr:
                 raise RuntimeError(f"Binder failed for {case['id']}: {result.stderr!r}")
@@ -48,7 +49,7 @@ def measure(corpus, output, compiler):
                 record["binding_error"] = message
                 reasons[message.partition(":")[0]] += 1
             records.write(json.dumps(record) + "\n")
-    report = {"scope": "Default Gen-2 options, original submission boundaries; availability before Java comparison",
+    report = {"scope": f"Default {engine} options, original submission boundaries; availability before Java comparison",
               "corpus_sha256": file_digest(corpus), "compiler_sha256": file_digest(compiler),
               **counts, "binder_refusals_by_category": reasons}
     (output / "complete.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -59,5 +60,6 @@ if __name__ == "__main__":
     parser.add_argument("corpus", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--compiler", required=True, type=Path)
+    parser.add_argument("--engine", choices=("classic", "gen2"), default="gen2")
     args = parser.parse_args()
-    measure(args.corpus, args.output, args.compiler)
+    measure(args.corpus, args.output, args.compiler, args.engine)

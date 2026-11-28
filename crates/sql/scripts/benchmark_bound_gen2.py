@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time fresh processes from SQL source to Gen-2 circuit, schema and dataflow files."""
+"""Time SQL compilation through classic Rust source or Gen-2 circuit emission."""
 
 import argparse
 import json
@@ -14,14 +14,16 @@ from compile_bound_gen2 import compile_program, optimizer_library, stages
 from run_determinism import classpath_digest, file_digest
 
 
-def direct(source, output, classpath):
+def direct(source, output, classpath, engine="gen2"):
     output.mkdir()
+    engine_flags = ["--gen2"] if engine == "gen2" else []
+    circuit = "circuit.json" if engine == "gen2" else "circuit.rs"
     start = time.perf_counter_ns()
     subprocess.run([
-        "java", "-ea", "-cp", classpath, "org.dbsp.sqlCompiler.CompilerMain", "--gen2",
+        "java", "-ea", "-cp", classpath, "org.dbsp.sqlCompiler.CompilerMain", *engine_flags,
         "--je", "--errors", output / "diagnostics.json",
         "--js", output / "schema.json", "--dataflow", output / "dataflow.json",
-        "-o", output / "circuit.json", source,
+        "-o", output / circuit, source,
     ], check=True)
     return time.perf_counter_ns() - start
 
@@ -39,8 +41,17 @@ def replay_diagnostic(diagnostic):
     return diagnostic
 
 
-def compare(reference, candidate, comparator):
-    subprocess.run([comparator, reference / "circuit.json", candidate / "circuit.json"], check=True)
+def compare_circuit(reference, candidate, comparator, engine):
+    if engine == "gen2":
+        subprocess.run([comparator, reference / "circuit.json", candidate / "circuit.json"], check=True)
+    else:
+        for name in ("circuit.rs", "stubs.rs"):
+            if (reference / name).read_bytes() != (candidate / name).read_bytes():
+                raise ValueError(f"{candidate}: {name} differs from direct Java compilation")
+
+
+def compare(reference, candidate, comparator, engine="gen2"):
+    compare_circuit(reference, candidate, comparator, engine)
     for name in ("schema.json", "dataflow.json"):
         expected = json.loads((reference / name).read_bytes())
         actual = json.loads((candidate / "lowered" / name).read_bytes())
@@ -66,10 +77,11 @@ def benchmark(args):
         "java": subprocess.run(["java", "-version"], capture_output=True, check=True, text=True).stderr,
         "samples": args.samples, "warmups": args.warmups,
         "lowering": "Rust" if args.rust_lowering else "Java",
-        "tail": "sql2dbsp --s3-worker",
-        "scope": "Fresh process per stage, warmed filesystem, Gen-2 default nonincremental options",
+        "engine": args.engine,
+        "tail": "sql2dbsp --s3-worker" if args.engine == "gen2" else "sql2dbsp --s3-worker and Java printer",
+        "scope": "Fresh process per stage, warmed filesystem, default nonincremental options; ends at artifact emission",
     }
-    profile["stages"] = stages(args.rust_lowering, args.rust_optimizer_passes)
+    profile["stages"] = stages(args.rust_lowering, args.rust_optimizer_passes, args.engine)
     if args.rust_optimizer_passes:
         library = optimizer_library(args.driver)
         profile["optimizer_library"] = {"path": str(library), "sha256": file_digest(library)}
@@ -87,14 +99,14 @@ def benchmark(args):
             elapsed = {}
             for mode in order:
                 if mode == "direct_java":
-                    elapsed[mode] = direct(source, reference, args.classpath)
+                    elapsed[mode] = direct(source, reference, args.classpath, args.engine)
                 else:
                     candidate_times = compile_program(
                         source, candidate, args.driver, args.classpath, args.revision,
-                        args.rust_lowering, args.rust_optimizer_passes
+                        args.rust_lowering, args.rust_optimizer_passes, args.engine
                     )
                     elapsed[mode] = candidate_times["end_to_end"]
-            compare(reference, candidate, args.comparator)
+            compare(reference, candidate, args.comparator, args.engine)
             warmup = index < args.warmups
             record = {"pair": index, "warmup": warmup, "order": order, "elapsed_ns": elapsed}
             record["mixed_stage_ns"] = {k: v for k, v in candidate_times.items() if k != "end_to_end"}
@@ -115,6 +127,7 @@ if __name__ == "__main__":
     parser.add_argument("--comparator", required=True, type=Path)
     parser.add_argument("--classpath", required=True)
     parser.add_argument("--revision", required=True)
+    parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--rust-lowering", action="store_true", help="time Rust lowering through S2")
     parser.add_argument("--rust-optimizer-passes", action="store_true",

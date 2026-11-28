@@ -6,6 +6,7 @@ mod diagnostics;
 mod hybrid;
 mod worker;
 
+use feldera_sql_binder::Engine;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -16,9 +17,10 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --preview | --schema | --emit-s1 | --emit-plan) FILE
-       sql2dbsp --bind-submissions FILE.json
-       sql2dbsp (--emit-s2 | --lower-s1) PRODUCER RUNTIME_ABI FILE
+    "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --preview | --schema | --emit-plan) FILE
+       sql2dbsp [--engine classic|gen2] (--emit-s1 | --bind-submissions) FILE
+       sql2dbsp [--engine classic|gen2] --emit-s2 PRODUCER RUNTIME_ABI FILE
+       sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
        sql2dbsp --s3-worker PRODUCER RUNTIME_ABI CHECKPOINT NEW_ATTEMPT_DIR
        sql2dbsp (--incrementalize | --propagate-empty-sources | --remove-constant-filters | --merge-sums | --remove-i-after-d | --remove-deindex | --remove-noops | --optimize-noops | --fuse-array-agg | --cse) NEXT_GENERATED_NAME CIRCUIT.json
@@ -64,11 +66,11 @@ enum Command<'a> {
     Format,
     Preview,
     Schema,
-    Bind,
-    Submissions,
+    Bind(Engine),
+    Submissions(Engine),
     Plan,
     Lower {
-        detached: bool,
+        source_engine: Option<Engine>,
         producer: &'a str,
         runtime: &'a str,
     },
@@ -77,6 +79,23 @@ enum Command<'a> {
 
 impl<'a> Command<'a> {
     fn parse(args: &'a [OsString]) -> Option<(Self, &'a OsStr)> {
+        let (engine, args) = match args {
+            [flag, value, mode, ..] if flag == "--engine" => {
+                if !matches!(
+                    mode.to_str(),
+                    Some("--emit-s1" | "--emit-s2" | "--bind-submissions")
+                ) {
+                    return None;
+                }
+                let engine = match value.to_str()? {
+                    "classic" => Engine::Classic,
+                    "gen2" => Engine::Gen2,
+                    _ => return None,
+                };
+                (engine, &args[2..])
+            }
+            _ => (Engine::Gen2, args),
+        };
         match args {
             [mode, state, file] if mode == "--insert-limiters" => {
                 Some((Self::Limiters(state), file))
@@ -100,7 +119,7 @@ impl<'a> Command<'a> {
             [mode, producer, runtime, file] if mode == "--emit-s2" || mode == "--lower-s1" => {
                 Some((
                     Self::Lower {
-                        detached: mode == "--lower-s1",
+                        source_engine: (mode == "--emit-s2").then_some(engine),
                         producer: producer.to_str()?,
                         runtime: runtime.to_str()?,
                     },
@@ -123,8 +142,8 @@ impl<'a> Command<'a> {
                     "--check-syntax" => Self::Syntax,
                     "--format" => Self::Format,
                     "--schema" => Self::Schema,
-                    "--bind-submissions" => Self::Submissions,
-                    "--emit-s1" => Self::Bind,
+                    "--bind-submissions" => Self::Submissions(engine),
+                    "--emit-s1" => Self::Bind(engine),
                     "--emit-plan" => Self::Plan,
                     _ => Self::Checkpoint(checkpoint::Output::from_flag(mode)?),
                 };
@@ -150,7 +169,7 @@ impl<'a> Command<'a> {
                     status = ExitCode::FAILURE;
                 }
                 let messages: Vec<_> = diagnostic.into_iter().collect();
-                write_json(&mut output, &messages.into())?;
+                write_json(&mut output, &serde_json::Value::from(messages))?;
             }
             Self::Limiters(state) => {
                 let graph = feldera_sql_ir::Circuit::from_json(feldera_sql_ir::parse_json(
@@ -267,33 +286,32 @@ impl<'a> Command<'a> {
                 let program = feldera_sql_binder::bind_sql(name(), source)?;
                 write_json(&mut output, &feldera_sql_lower::query_plan(&program)?)?;
             }
-            Self::Bind | Self::Submissions => {
-                let program = if matches!(self, Self::Submissions) {
-                    let request: SubmissionRequest = serde_json::from_str(source)?;
-                    feldera_sql_binder::bind_submissions(request.id, &request.submissions)?
-                } else {
-                    feldera_sql_binder::bind_sql(name(), source)?
-                };
-                serde_json::to_writer(&mut output, &program)?;
-                writeln!(output)?;
+            Self::Bind(engine) => write_json(&mut output, &engine.bind_sql(name(), source)?)?,
+            Self::Submissions(engine) => {
+                let request: SubmissionRequest = serde_json::from_str(source)?;
+                write_json(
+                    &mut output,
+                    &engine.bind_submissions(request.id, &request.submissions)?,
+                )?;
             }
             Self::Lower {
-                detached,
+                source_engine,
                 producer,
                 runtime,
             } => {
                 let filename = filename.map(|f| f.to_string_lossy());
-                let (program, input) = if detached {
-                    let wire = feldera_sql_ir::parse_json(source.as_bytes())?;
-                    (
-                        serde_json::from_value(wire)?,
-                        feldera_sql_lower::Input::Checkpoint,
-                    )
-                } else {
-                    (
-                        feldera_sql_binder::bind_sql(name(), source)?,
+                let (program, input) = match source_engine {
+                    Some(engine) => (
+                        engine.bind_sql(name(), source)?,
                         feldera_sql_lower::Input::Sql(filename.as_deref()),
-                    )
+                    ),
+                    None => {
+                        let wire = feldera_sql_ir::parse_json(source.as_bytes())?;
+                        (
+                            serde_json::from_value(wire)?,
+                            feldera_sql_lower::Input::Checkpoint,
+                        )
+                    }
                 };
                 let circuit = feldera_sql_lower::lower_program(&program, input, producer, runtime)?;
                 write_json(&mut output, &circuit)?;
@@ -305,7 +323,7 @@ impl<'a> Command<'a> {
     }
 }
 
-fn write_json(mut output: impl Write, value: &serde_json::Value) -> io::Result<()> {
+fn write_json(mut output: impl Write, value: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut output, value)?;
     writeln!(output)
 }

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 
 from run_determinism import file_digest
+from benchmark_bound_gen2 import compare_circuit
 
 CASES = {
     "nullable": "CREATE TABLE abc (n INT NOT NULL, label VARCHAR);",
@@ -46,9 +47,9 @@ def canonical_settings(settings):
 def compare_checkpoints(directory, golden, actual, comparator):
     graphs = []
     envelopes = []
-    for checkpoint in (golden, actual):
+    for side, checkpoint in (("java", golden), ("rust", actual)):
         envelope = json.loads(checkpoint.read_bytes())
-        graph = directory / (checkpoint.stem + "-graph.json")
+        graph = directory / (side + "-graph.json")
         graph.write_text(json.dumps(envelope.pop("circuit")))
         graphs.append(graph)
         envelope["settings"] = canonical_settings(envelope["settings"])
@@ -59,7 +60,9 @@ def compare_checkpoints(directory, golden, actual, comparator):
 
 
 
-def validate(output, compiler, comparator, jar):
+def validate(output, compiler, comparator, jar, engine="gen2"):
+    engine_flags = ["--gen2"] if engine == "gen2" else []
+    circuit = "circuit.json" if engine == "gen2" else "circuit.rs"
     output.mkdir()
     records = []
     for name, sql in CASES.items():
@@ -68,12 +71,12 @@ def validate(output, compiler, comparator, jar):
         source = directory / "input.sql"
         source.write_text(sql)
         producer, runtime = "sql-lower-comparison", "local-abi"
-        flags = ["java", "-ea", "-jar", jar, "--gen2", "--dump-producer-commit", producer,
+        flags = ["java", "-ea", "-jar", jar, *engine_flags, "--dump-producer-commit", producer,
                  "--dump-runtime-abi", runtime]
         golden = directory / "java.s2"
         actual = directory / "rust.s2"
         with actual.open("xb") as stream:
-            subprocess.run([compiler, "--emit-s2", producer, runtime, source], stdout=stream, check=True)
+            subprocess.run([compiler, "--engine", engine, "--emit-s2", producer, runtime, source], stdout=stream, check=True)
         subprocess.run([*flags, "--input_circuit", "--noRust", "--write-s2", golden, source], check=True)
         compare_checkpoints(directory, golden, actual, comparator)
         for label, tail in (("direct", [source]), ("resumed", ["--read-s2", actual])):
@@ -81,18 +84,18 @@ def validate(output, compiler, comparator, jar):
             target.mkdir()
             subprocess.run([*flags, "--errors", target / "diagnostics.txt", "--js",
                             target / "schema.json", "--dataflow", target / "dataflow.json",
-                            "-o", target / "circuit.json", *tail], check=True)
+                            "-o", target / circuit, *tail], check=True)
         direct, resumed = directory / "direct", directory / "resumed"
         for artifact in ("schema.json", "dataflow.json"):
             if json.loads((direct / artifact).read_bytes()) != json.loads((resumed / artifact).read_bytes()):
                 raise ValueError(f"{name}: downstream {artifact} differs")
         if (direct / "diagnostics.txt").read_bytes() != (resumed / "diagnostics.txt").read_bytes():
             raise ValueError(f"{name}: downstream diagnostics differ")
-        subprocess.run([comparator, direct / "circuit.json", resumed / "circuit.json"], check=True)
+        compare_circuit(direct, resumed, comparator, engine)
         records.append({"case": name, "source_sha256": hashlib.sha256(sql.encode()).hexdigest(),
                         "java_s2_sha256": file_digest(golden), "rust_s2_sha256": file_digest(actual)})
     (output / "complete.json").write_text(json.dumps({
-        "equal": True, "cases": records, "driver_sha256": file_digest(compiler),
+        "equal": True, "engine": engine, "cases": records, "driver_sha256": file_digest(compiler),
         "jar_sha256": file_digest(jar),
     }, indent=2) + "\n")
 
@@ -103,5 +106,6 @@ if __name__ == "__main__":
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--comparator", type=Path, required=True)
     parser.add_argument("--jar", type=Path, required=True)
+    parser.add_argument("--engine", choices=("classic", "gen2"), default="gen2")
     args = parser.parse_args()
-    validate(args.output, args.compiler, args.comparator, args.jar)
+    validate(args.output, args.compiler, args.comparator, args.jar, args.engine)

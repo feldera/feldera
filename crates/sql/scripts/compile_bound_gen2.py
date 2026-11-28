@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile raw SQL with Rust binding and Gen-2 emission and the selected optimizer passes."""
+"""Compile SQL from Rust binding through classic or Gen-2 artifact emission."""
 
 import argparse
 import json
@@ -15,17 +15,23 @@ def optimizer_library(driver):
     return driver.resolve().with_name("libfeldera_sql_opt_jni" + suffix).resolve(strict=True)
 
 
-def stages(rust_lowering, rust_optimizer_passes):
-    return {
+def stages(rust_lowering, rust_optimizer_passes, engine="gen2"):
+    pipeline = {
         "parse_and_bind": "Rust",
         "lower": "Rust" if rust_lowering else "Java",
         "optimize": "Java with Rust passes via JNI" if rust_optimizer_passes else "Java",
-        "gen2_emission": "Rust",
     }
+    if engine == "gen2":
+        pipeline["gen2_emission"] = "Rust"
+    else:
+        pipeline.update(s3_serialization="Rust", classic_emission="Java")
+    return pipeline
 
 
 def compile_program(source, output, driver, classpath, revision, rust_lowering=False,
-                    rust_optimizer_passes=False):
+                    rust_optimizer_passes=False, engine="gen2"):
+    if engine not in {"gen2", "classic"}:
+        raise ValueError(f"Unknown compiler engine: {engine}")
     library = optimizer_library(driver) if rust_optimizer_passes else None
     output.mkdir()
     timings = {}
@@ -41,11 +47,13 @@ def compile_program(source, output, driver, classpath, revision, rust_lowering=F
 
     start = time.perf_counter_ns()
     bound = output / "bound.json"
-    run("rust_parse_and_bind", [driver, "--emit-s1", source], bound)
+    run("rust_parse_and_bind", [driver, "--engine", engine, "--emit-s1", source], bound)
     middle = output / "lowered"
     lowered = middle / "s2.json"
     java = ["java", "-ea", "-cp", classpath]
     replay = [*java, "org.dbsp.sqlCompiler.compiler.sql.tools.BoundProgramReplay", bound, middle, revision]
+    identity = ["--dump-producer-commit", revision, "--dump-runtime-abi", revision]
+    engine_flags = ["--gen2"] if engine == "gen2" else []
     if rust_lowering:
         middle.mkdir()
         run("rust_lower", [driver, "--lower-s1", revision, revision, bound], lowered)
@@ -61,29 +69,34 @@ def compile_program(source, output, driver, classpath, revision, rust_lowering=F
             pass_options = ["--rust-optimizer-passes"]
         run("java_rust_optimize" if rust_optimizer_passes else "java_optimize",
             [*java, *jvm_options, "org.dbsp.sqlCompiler.CompilerMain", *pass_options,
-             "--gen2", "--noRust", "--read-s2", lowered, "--write-s3", middle / "s3.json",
-             "--dump-producer-commit", revision, "--dump-runtime-abi", revision])
+             *engine_flags, "--noRust", "--read-s2", lowered, "--write-s3", middle / "s3.json", *identity])
     emit_start = time.perf_counter_ns()
     attempt = output / "tail"
     completed = subprocess.run([driver, "--s3-worker", revision, revision, middle / "s3.json", attempt])
     ready = attempt / "result"
     status_file = ready / "result.json"
     if not status_file.is_file():
-        raise RuntimeError(f"Gen-2 worker exited with status {completed.returncode} before publishing a result")
+        raise RuntimeError(f"S3 worker exited with status {completed.returncode} before publishing a result")
     result = json.loads(status_file.read_bytes())
     if (result["status"] != "ok" or completed.returncode != 0
             or result["producer_commit"] != revision or result["runtime_abi"] != revision):
-        raise RuntimeError(f"Gen-2 worker failed: {result}")
+        raise RuntimeError(f"S3 worker failed: {result}")
     # Preserve the public layout while keeping the published attempt intact.
-    for name, target in (("circuit", output), ("dataflow", middle), ("schema", middle), ("diagnostics", middle)):
+    for name in ("dataflow", "schema", "diagnostics"):
         filename = name + ".json"
-        os.link(ready / filename, target / filename)
-    timings["rust_gen2_emission"] = time.perf_counter_ns() - emit_start
+        os.link(ready / filename, middle / filename)
+    if engine == "gen2":
+        os.link(ready / "circuit.json", output / "circuit.json")
+        timings["rust_gen2_emission"] = time.perf_counter_ns() - emit_start
+    else:
+        timings["rust_s3_serialization"] = time.perf_counter_ns() - emit_start
+        run("java_classic_emission", [*java, "org.dbsp.sqlCompiler.CompilerMain", *identity,
+            "--read-s3", ready / "s3.json", "-o", output / "circuit.rs"])
     timings["end_to_end"] = time.perf_counter_ns() - start
-    pipeline = stages(rust_lowering, rust_optimizer_passes)
+    pipeline = stages(rust_lowering, rust_optimizer_passes, engine)
     (output / "complete.json").write_text(json.dumps({
-        "compiler": f"Rust binder and Gen-2 writer, optimizer: {pipeline['optimize']}" if rust_optimizer_passes
-                    else "Rust binder and Gen-2 writer, Java optimizer",
+        "compiler": f"Rust binder, {engine} output, optimizer: {pipeline['optimize']}",
+        "engine": engine,
         "stages": pipeline,
         "lowering": "Rust" if rust_lowering else "Java",
         "source": str(source), "revision": revision, "elapsed_ns": timings,
@@ -98,9 +111,10 @@ if __name__ == "__main__":
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--classpath", required=True, help="Java compiler jar and test classes")
     parser.add_argument("--revision", required=True)
+    parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
     parser.add_argument("--rust-lowering", action="store_true", help="run the Rust S1-to-S2 lowerer")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="load the sql-opt-jni library beside the driver for circuit optimization")
     args = parser.parse_args()
     compile_program(args.source, args.output, args.driver, args.classpath, args.revision,
-                    args.rust_lowering, args.rust_optimizer_passes)
+                    args.rust_lowering, args.rust_optimizer_passes, args.engine)

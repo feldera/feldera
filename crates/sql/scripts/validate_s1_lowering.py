@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from benchmark_bound_gen2 import compare, direct
+from benchmark_bound_gen2 import compare, compare_circuit, direct
 from compile_bound_gen2 import compile_program
 from run_determinism import file_digest
 from validate_table_lowering import compare_checkpoints
@@ -185,8 +185,10 @@ CASES = {
 }
 
 
-def validate(output, compiler, comparator, classpath):
+def validate(output, compiler, comparator, classpath, engine="gen2"):
     output.mkdir()
+    engine_flags = ["--gen2"] if engine == "gen2" else []
+    circuit = "circuit.json" if engine == "gen2" else "circuit.rs"
     records = []
     for case, sql in CASES.items():
         directory = output / case
@@ -195,7 +197,7 @@ def validate(output, compiler, comparator, classpath):
         source.write_text(sql)
         bound = directory / "input.s1.json"
         with bound.open("xb") as stream:
-            subprocess.run([compiler, "--emit-s1", source], stdout=stream, check=True)
+            subprocess.run([compiler, "--engine", engine, "--emit-s1", source], stdout=stream, check=True)
         revision = "detached-lowering"
         java = ["java", "-ea", "-cp", classpath]
         golden = directory / "java"
@@ -209,7 +211,7 @@ def validate(output, compiler, comparator, classpath):
             alias = directory / "alias.s2.json"
             alias.symlink_to(actual.name)
             before = file_digest(actual)
-            collision = subprocess.run([*java, "org.dbsp.sqlCompiler.CompilerMain", "--gen2",
+            collision = subprocess.run([*java, "org.dbsp.sqlCompiler.CompilerMain", *engine_flags,
                                         "--dump-producer-commit", revision, "--dump-runtime-abi", revision,
                                         "--read-s2", actual, "--write-s3", alias],
                                        capture_output=True)
@@ -220,13 +222,13 @@ def validate(output, compiler, comparator, classpath):
                             ("rust-resumed", ["--read-s2", actual])):
             artifacts = directory / label
             artifacts.mkdir()
-            subprocess.run([*java, "org.dbsp.sqlCompiler.CompilerMain", "--gen2",
+            subprocess.run([*java, "org.dbsp.sqlCompiler.CompilerMain", *engine_flags,
                             "--dump-producer-commit", revision, "--dump-runtime-abi", revision,
-                            "--errors", artifacts / "diagnostics.txt", "-o", artifacts / "circuit.json",
+                            "--errors", artifacts / "diagnostics.txt", "-o", artifacts / circuit,
                             "--js", artifacts / "schema.json", "--dataflow", artifacts / "dataflow.json",
                             *args], check=True)
         expected, resumed = directory / "direct", directory / "rust-resumed"
-        subprocess.run([comparator, expected / "circuit.json", resumed / "circuit.json"], check=True)
+        compare_circuit(expected, resumed, comparator, engine)
         for artifact in ("schema.json", "dataflow.json"):
             if json.loads((expected / artifact).read_bytes()) != json.loads((resumed / artifact).read_bytes()):
                 raise ValueError(f"{case}: {artifact} differs after Rust lowering")
@@ -234,12 +236,12 @@ def validate(output, compiler, comparator, classpath):
             raise ValueError(f"{case}: diagnostics differ after Rust lowering")
         reference = directory / "java-compiled"
         candidate = directory / "rust-lowered"
-        direct(source, reference, classpath)
-        compile_program(source, candidate, compiler, classpath, revision, rust_lowering=True)
-        compare(reference, candidate, comparator)
+        direct(source, reference, classpath, engine)
+        compile_program(source, candidate, compiler, classpath, revision, rust_lowering=True, engine=engine)
+        compare(reference, candidate, comparator, engine)
         records.append({"case": case, "source_sha256": file_digest(source), "s1_sha256": file_digest(bound),
                         "rust_s2_sha256": file_digest(actual), "java_s2_sha256": file_digest(golden / "s2.json")})
-    (output / "complete.json").write_text(json.dumps({"equal": True, "cases": records}, indent=2) + "\n")
+    (output / "complete.json").write_text(json.dumps({"equal": True, "engine": engine, "cases": records}, indent=2) + "\n")
 
 
 if __name__ == "__main__":
@@ -248,5 +250,6 @@ if __name__ == "__main__":
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--comparator", type=Path, required=True)
     parser.add_argument("--classpath", required=True)
+    parser.add_argument("--engine", choices=("classic", "gen2"), default="gen2")
     args = parser.parse_args()
-    validate(args.output, args.compiler, args.comparator, args.classpath)
+    validate(args.output, args.compiler, args.comparator, args.classpath, args.engine)

@@ -24,7 +24,8 @@ def compare(audit, output, compiler, comparator, classpath, binding_report=None)
     checked = []
     with (audit / "bound.jsonl").open() as source:
         for line in source:
-            case_id = json.loads(line)["id"]
+            program = json.loads(line)
+            case_id = program["id"]
             if case_id not in requested:
                 continue
             requested.remove(case_id)
@@ -42,8 +43,9 @@ def compare(audit, output, compiler, comparator, classpath, binding_report=None)
             compare_checkpoints(directory, golden / "s2.json", actual, comparator)
             # The structural oracle follows graph edges irrespective of definition order.
             # The runtime decoder must also resolve references while reading the checkpoint.
+            engine_flags = ["--gen2"] if program["context"]["options"]["ioOptions"]["gen2"] else []
             command = ["java", "-ea", "-cp", classpath, "org.dbsp.sqlCompiler.CompilerMain",
-                       "--gen2", "--noRust", "--dump-producer-commit", revision,
+                       *engine_flags, "--noRust", "--dump-producer-commit", revision,
                        "--dump-runtime-abi", revision, "--read-s2"]
             destination = directory / "resumed.s3.json"
             if case_id in rejections:
@@ -63,7 +65,7 @@ def compare(audit, output, compiler, comparator, classpath, binding_report=None)
             checked.append(case_id)
     if requested or not checked or len(checked) != json.loads((audit / "complete.json").read_bytes())["lowered"]:
         raise ValueError("Incomplete S2 comparison")
-    report = {"scope": "Detached lowering of all available cases in the default Gen-2 submission audit",
+    report = {"scope": "Detached lowering of all available cases in the default-profile submission audit",
               "equal": True, "cases": checked, "matched_engine_rejections": sorted(set(checked) & rejections.keys())}
     (output / "complete.json").write_text(json.dumps(report, indent=2) + "\n")
 

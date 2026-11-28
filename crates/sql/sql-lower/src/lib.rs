@@ -1,4 +1,4 @@
-//! Lower the catalog declarations in a bound default-profile Gen-2 program.
+//! Lower the catalog declarations in a bound default-profile program.
 //! The initial circuit contains only compiler-owned operators. Each user table
 //! is built from its validated S1 schema, statement and original source spans.
 
@@ -67,6 +67,9 @@ pub fn lower_program(
         .map_err(|e| Error(e.to_string()))?;
     let mut checkpoint: Value = serde_json::from_str(include_str!("system.s2.json"))
         .map_err(|e| Error(format!("invalid compiler system circuit: {e}")))?;
+    // Both engines share the initial system circuit. The selected target travels
+    // with S2 so that the optimizer and printer use the corresponding conventions.
+    checkpoint["options"]["ioOptions"]["gen2"] = program.context.options.io.gen2.into();
     system::check_catalog(program, &checkpoint["circuit"])?;
     let options =
         serde_json::to_value(&program.context.options).map_err(|e| Error(e.to_string()))?;

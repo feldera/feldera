@@ -67,48 +67,72 @@ pub fn bind_constant_program(
     bind_parsed_constant(id, program, &parsed, sql, submission.many)
 }
 
-/// Compile one SQL submission using the built-in system catalog in the Gen-2 profile.
-/// The bootstrap contains only compiler-generated objects and an empty user source.
-pub fn bind_sql(id: String, source: &str) -> Result<Program, Failure> {
-    let sql = source.trim_end_matches('\n');
-    let mut starts = Vec::new();
-    let statements = feldera_sql_parser::parse_at_with_starts(sql, 0, |loc| starts.push(loc))
-        .map_err(parse_failure)?;
-    bind_statements(id, &statements, &starts, sql, true)
+/// Execution target recorded in the bound program and its circuit checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Classic,
+    Gen2,
 }
 
-/// Bind a batch of API submissions, preserving per-call statement boundaries
-/// and source lines even when adjacent submissions omit their semicolon.
+/// Bind with the default Gen-2 system catalog.
+pub fn bind_sql(id: String, source: &str) -> Result<Program, Failure> {
+    Engine::Gen2.bind_sql(id, source)
+}
+
 pub fn bind_submissions(id: String, submissions: &[Submission]) -> Result<Program, Failure> {
-    let mut starts = Vec::new();
-    let (statements, source) = super::parse_submissions(submissions, |loc| starts.push(loc))?;
-    let mut program = bind_statements(
-        id,
-        &statements,
-        &starts,
-        &source,
-        submissions.iter().any(|s| s.many),
-    )?;
-    // The API retains each submitted string verbatim in its whole-program buffer.
-    // Its separate line index drops trailing empty lines from each append.
-    let text = &mut program.context.sources.program;
-    text.clear();
-    for submission in submissions {
-        text.push_str(&submission.sql);
-        text.push('\n');
+    Engine::Gen2.bind_submissions(id, submissions)
+}
+
+impl Engine {
+    /// Bind a file or the whole contents of standard input.
+    pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
+        let sql = source.trim_end_matches('\n');
+        let mut starts = Vec::new();
+        let statements = feldera_sql_parser::parse_at_with_starts(sql, 0, |loc| starts.push(loc))
+            .map_err(parse_failure)?;
+        bind_statements(self, id, &statements, &starts, sql, true)
     }
-    Ok(program)
+
+    /// Preserve per-call statement boundaries and source lines across a batch.
+    pub fn bind_submissions(
+        self,
+        id: String,
+        submissions: &[Submission],
+    ) -> Result<Program, Failure> {
+        let mut starts = Vec::new();
+        let (statements, source) = super::parse_submissions(submissions, |loc| starts.push(loc))?;
+        let mut program = bind_statements(
+            self,
+            id,
+            &statements,
+            &starts,
+            &source,
+            submissions.iter().any(|s| s.many),
+        )?;
+        // The API retains each submitted string verbatim in its whole-program buffer.
+        // Its separate line index drops trailing empty lines from each append.
+        let text = &mut program.context.sources.program;
+        text.clear();
+        for submission in submissions {
+            text.push_str(&submission.sql);
+            text.push('\n');
+        }
+        Ok(program)
+    }
 }
 
 fn bind_statements(
+    engine: Engine,
     id: String,
     statements: &[ParsedStatement],
     starts: &[crate::Location],
     sql: &str,
     many: bool,
 ) -> Result<Program, Failure> {
-    let prelude: Program = serde_json::from_str(include_str!("system_catalog.json"))
+    let mut prelude: Program = serde_json::from_str(include_str!("system_catalog.json"))
         .map_err(|e| unsupported(format!("invalid compiler system catalog: {e}")))?;
+    prelude.context.options.io.gen2 = engine == Engine::Gen2;
     match statements {
         [ParsedStatement::Upstream(statement)]
             if matches!(statement.as_ref(), Upstream::CreateView(_)) =>

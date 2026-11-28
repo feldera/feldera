@@ -41,7 +41,7 @@ def compare(audit, output, comparator, classpath):
                 mismatches.append({"id": a["id"], "different": fields})
     if not count or count != json.loads((audit / "complete.json").read_bytes())["bound"]:
         raise ValueError("Incomplete subset comparison")
-    report = {"scope": "Original submission boundaries, default Gen-2 profile; all captured downstream observations",
+    report = {"scope": "Original submission boundaries and captured engine profile; all captured downstream observations",
               "cases": count, "matched": count-len(mismatches), "mismatches": mismatches,
               "matched_engine_rejections": rejections}
     (output / "complete.json").write_text(json.dumps(report, indent=2) + "\n")

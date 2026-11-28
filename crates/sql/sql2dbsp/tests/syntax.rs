@@ -4,8 +4,12 @@ use std::{
 };
 
 fn invoke(mode: &str, source: &str) -> Output {
+    invoke_with_args(&[mode, "-"], source)
+}
+
+fn invoke_with_args(args: &[&str], source: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
-        .args([mode, "-"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -18,6 +22,38 @@ fn invoke(mode: &str, source: &str) -> Output {
         .write_all(source.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn engine_selection_survives_detached_lowering() {
+    let sql = "CREATE VIEW v AS SELECT 1 AS value;";
+    let run = |args: &[&str], input: &str| {
+        let output = invoke_with_args(args, input);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let default = run(&["--emit-s1", "-"], sql);
+    for (engine, gen2) in [("gen2", true), ("classic", false)] {
+        let bound = run(&["--engine", engine, "--emit-s1", "-"], sql);
+        assert_eq!(bound["context"]["options"]["ioOptions"]["gen2"], gen2);
+        if gen2 {
+            assert_eq!(bound, default);
+        }
+        let input = bound.to_string();
+        let resumed = run(&["--lower-s1", "build", "abi", "-"], &input);
+        let direct = run(&["--engine", engine, "--emit-s2", "build", "abi", "-"], sql);
+        assert_eq!(resumed, direct);
+        assert_eq!(resumed["options"]["ioOptions"]["gen2"], gen2);
+    }
+    let invalid = invoke_with_args(
+        &["--engine", "classic", "--lower-s1", "build", "abi", "-"],
+        "",
+    );
+    assert_eq!(invalid.status.code(), Some(2));
 }
 
 #[test]

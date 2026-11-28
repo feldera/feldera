@@ -5,7 +5,8 @@ mod supervise;
 
 use self::supervise::Supervisor;
 use crate::worker::Failure;
-use serde::{Deserialize, Serialize};
+use feldera_sql_binder::Engine;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,13 +18,6 @@ use std::{
     process::{Command, ExitCode, ExitStatus},
     time::Duration,
 };
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Engine {
-    Classic,
-    Gen2,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

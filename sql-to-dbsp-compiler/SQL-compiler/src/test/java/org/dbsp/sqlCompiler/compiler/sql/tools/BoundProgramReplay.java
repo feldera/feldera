@@ -8,7 +8,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Local differential driver for the portion between the Rust binder and the Gen-2 writer. */
+/** Lower a bound program with the Java compiler using the engine recorded in S1. */
 public final class BoundProgramReplay {
     private BoundProgramReplay() {}
 
@@ -19,8 +19,6 @@ public final class BoundProgramReplay {
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
         var decoded = S1Program.decode(mapper.readTree(Path.of(args[0]).toFile()), new S1BuiltinOperatorRegistry());
         var options = decoded.context().options().ioOptions;
-        if (!options.gen2)
-            throw new IllegalArgumentException("Expected a Gen-2 bound program");
         var stage = CircuitReplay.Stage.valueOf(args[3]);
         options.inputCircuit = stage == CircuitReplay.Stage.S2;
         options.dumpProducerCommit = args[2];

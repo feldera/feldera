@@ -119,6 +119,17 @@ and the candidate stage timings for each pair in `samples.jsonl`.
 The Rust worker reads S3 and publishes its status and files together
 under `tail/result/`. An interrupted worker leaves the attempt unpublished.
 
+Both runners accept `--engine classic` or `--engine gen2` (the default).
+In classic mode, the Rust S3 worker writes the optimized checkpoint and the
+Java printer consumes it to produce `circuit.rs` and `stubs.rs`. The timer
+ends when the printer exits. Building the pipeline executable with Cargo is a
+separate step. The benchmark checks both Rust files byte for byte, along with
+the schema, dataflow and diagnostics. The classic binder and lowerer accepted
+2,490 of the 8,571 frozen programs under default options. Twenty directed
+programs also matched independent Java lowering of the same S1 and the public
+outputs from direct Java, including CTEs, derived tables, aggregates and array
+projections.
+
 The runner writes `circuit.json`, the bound S1
 and optimized S3 checkpoints, `lowered/schema.json`, `lowered/dataflow.json`, structured diagnostics in `lowered/diagnostics.json` and per-stage wall times. The benchmark alternates fresh-process Java and mixed
 compilations of the same file. It compares the circuits structurally and the
