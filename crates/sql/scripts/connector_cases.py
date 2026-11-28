@@ -484,6 +484,11 @@ def declaration_cases():
                 }
 
 
+def all_sql_cases(inventory):
+    """Exercise the original probe classes, all remaining validators and outer declarations."""
+    return itertools.chain(sql_cases(cases(inventory)), extended_sql_cases(inventory), declaration_cases())
+
+
 if __name__ == "__main__":
     import argparse
     from pathlib import Path
@@ -492,6 +497,7 @@ if __name__ == "__main__":
     parser.add_argument("inventory", type=Path)
     parser.add_argument("output", type=Path)
     variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--all-sql", action="store_true", help="emit the full SQL connector corpus")
     variant.add_argument(
         "--declarations", action="store_true", help="emit SQL declaration fixtures"
     )
@@ -500,11 +506,14 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     inventory = json.loads(args.inventory.read_text())
-    records = (
-        declaration_cases()
-        if args.declarations
-        else (extended_sql_cases(inventory) if args.extended else cases(inventory))
-    )
+    if args.all_sql:
+        records = all_sql_cases(inventory)
+    elif args.declarations:
+        records = declaration_cases()
+    elif args.extended:
+        records = extended_sql_cases(inventory)
+    else:
+        records = cases(inventory)
     with args.output.open("x") as output:
         for case in records:
             output.write(json.dumps(case, ensure_ascii=False) + "\n")

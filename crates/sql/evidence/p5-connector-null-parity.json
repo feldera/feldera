@@ -1,0 +1,58 @@
+{
+  "java_fix": "9012d4f535d70776bcf34fae48af2045cf43bca9",
+  "archived_population": {
+    "inputs_sha256": "de9df2f0db00fcc05f69940078c4cc3af59d11be3ee865750199896175ffac3b",
+    "java_before_sha256": "099e872a96f625297afaeeea0d9923250eabb7e8e6b2be842190f51c55682f9c",
+    "java_after_sha256": "eb33f130371151a0d3b2d95da3d6dfbce7f1c5fd15b83131b8f0a00bd19d9215",
+    "cases": 94600,
+    "changed_java_records": 72,
+    "java_internal_errors_before": 72,
+    "java_internal_errors_after": 0,
+    "corrected_cases": {
+      "matched": 72,
+      "matched_by_policy": {
+        "enabled": 18,
+        "suppressed": 18,
+        "promoted": 18,
+        "suppressed_and_promoted": 18
+      },
+      "equal_ends": 72,
+      "equal_message_text": 72
+    },
+    "corrected_fields": [
+      "DynamoDBWriterConfig/region/0",
+      "DynamoDBWriterConfig/table/0",
+      "KafkaOutputConfig/topic/0",
+      "NatsInputConfig/NatsConnectOptionsConfig/server_url/0",
+      "NatsInputConfig/stream_name/0",
+      "PostgresCdcReaderConfig/batch/0",
+      "PostgresCdcReaderConfig/memory_backpressure/0",
+      "PostgresWriterConfig/cdc_op_column/0",
+      "PostgresWriterConfig/cdc_ts_column/0",
+      "PostgresWriterConfig/mode/0",
+      "S2InputConfig/auth_token/0",
+      "S2InputConfig/basin/0",
+      "S2InputConfig/stream/0",
+      "S2OutputConfig/auth_token/0",
+      "S2OutputConfig/basin/0",
+      "S2OutputConfig/stream/0",
+      "S3InputConfig/bucket_name/0",
+      "S3InputConfig/region/0"
+    ]
+  },
+  "full_sql_replay": {
+    "generator": "crates/sql/scripts/connector_cases.py --all-sql",
+    "inputs_sha256": "20300d9168dc814a534ac46144d1fc2bd9f457ccfbb1a98d1670855817f6f7aa",
+    "java_sha256": "daa563541937411c0399cb31dea6878804ba07196775f1e03307508e9fa89a00",
+    "rust_binary_sha256": "67b1d874272830be55e8d353cc5fd0e0f5aa75e005ffeed20393e9539633eec3",
+    "matched": 94672,
+    "matched_by_policy": {
+      "enabled": 23833,
+      "suppressed": 23503,
+      "promoted": 23833,
+      "suppressed_and_promoted": 23503
+    },
+    "equal_ends": 94672,
+    "equal_message_text": 77744
+  }
+}

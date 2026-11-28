@@ -745,6 +745,10 @@ matched on 77,694 fixtures. A separate replay of the 72 corrected cases
 matched message text and end positions for every case, with 18 cases per policy.
 All 34 directed connector programs
 matched direct Java compilation, independent S2 lowering and Gen-2 emission.
+The full SQL fixture generator now includes another 72 PostgreSQL CDC numeric
+cases. All 94,672 matched the corrected Java reference on the structured
+diagnostic fields and end positions. [Replay instructions](connector-probe/VALIDATION.md) ·
+[Results and corpus digests](evidence/p5-connector-null-parity.json)
 
 Literal CHAR, VARCHAR, BINARY and VARBINARY casts and the STARTSWITH and
 ENDSWITH predicates brought Rust binding and lowering to 2,418 of 8,571

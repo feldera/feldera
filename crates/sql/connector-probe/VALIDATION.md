@@ -52,8 +52,25 @@ validating the class. SET suppression runs before promotion. Full SQL differenti
 fixtures exercise the actual outer path for the six selected classes and all four
 policy combinations.
 
-The other 23 classes are inventoried, not covered by the Rust prototype. Several
-still dereference nullable Jackson values without guards (for example DynamoDB
-table/region, NATS server URL, Postgres CDC nested objects, and Postgres output
-mode). These require generated regressions before extending the oracle population;
-their crashes must not become expected rejections.
+The P5 SQL compiler exercises all 29 configuration classes through schema
+preview. Its decoder reads the explicit-null policy from the Java field
+inventory. Java and Rust report a configuration diagnostic at each of the 18
+transport fields that previously caused an internal Java error. The four
+warning policies determine whether compilation emits, suppresses, or promotes
+that diagnostic. [P5 replay results](../evidence/p5-connector-null-parity.json)
+
+To replay the full SQL population, build the Java compiler and its test
+classes from the same checkout as `sql2dbsp`. Set `classpath` to the test
+classes and compiler dependency JAR as in the
+[compiler build instructions](../PORTING.md#local-compiler-and-phase-status).
+Run the following from the repository root with a fresh output directory.
+
+```sh
+out=$(mktemp -d)
+python3 crates/sql/scripts/connector_cases.py crates/sql/sql-catalog/java-inventory.json \
+    "$out/cases.jsonl" --all-sql
+java -ea -Xmx1g -cp "$classpath" org.dbsp.sqlCompiler.compiler.sql.tools.ConnectorProbe \
+    "$out/cases.jsonl" "$out/java.jsonl"
+python3 crates/sql/scripts/compare_connector_preview.py "$out/cases.jsonl" "$out/java.jsonl" \
+    "$out/comparison.json" --compiler target/release/sql2dbsp
+```
