@@ -263,6 +263,16 @@ SPLIT_CASES = {
 }
 
 STRING_CAST_CASES = {
+    "escaped_encodings": r"CREATE VIEW v AS SELECT E'a\nb', U&'x!0027y' UESCAPE '!',"
+                         r" E'\uD800\uDC00', CAST(E'aé' AS VARBINARY),"
+                         r" CAST(U&'\0041' AS BINARY(3)), OCTET_LENGTH(E'猫'), OCTET_LENGTH('猫');",
+    "escaped_columns": r"CREATE TABLE t(i INT, s VARCHAR DEFAULT E'a\nb');"
+                       r" INSERT INTO t VALUES (1, U&'x\0027y');"
+                       r" CREATE VIEW v AS SELECT i, E'abc', U&'\D83D\DC00' FROM t;",
+    "escaped_array": r"CREATE VIEW v AS SELECT ARRAY[E'\x41', U&'bb'], E'x' LIKE U&'x';",
+    "escaped_rows": r"CREATE VIEW v AS VALUES (E'a'), (U&'bb'), (NULL);",
+    "escaped_comparisons": "CREATE VIEW v AS SELECT 'a' = 'a ', 'a' <> 'A', E'a' <= U&'a ',"
+                           " E'aa' > E'a', E'é' >= E'z', NULL < E'z', 'a' <> NULL;",
     "concat_nulls": "CREATE VIEW v AS SELECT CONCAT('x', NULL), CONCAT(NULL, NULL),"
                     " CONCAT_WS(NULL, 'x', 'y'), CONCAT_WS('.', NULL, NULL),"
                     " CONCAT_WS('.', '', NULL, '', 'x', '');",
@@ -297,6 +307,10 @@ STRING_CAST_CASES = {
 
 
 TABLE_PROPERTY_CASES = {
+    "property_bucket_order": "CREATE TABLE t(id INT NOT NULL PRIMARY KEY, n INT DEFAULT 3)"
+                             " WITH ('skip_unused_columns'='false','materialized'='true',"
+                             " 'expected_size'='2','append_only'='true');"
+                             " CREATE VIEW v AS SELECT n FROM t;",
     "table_properties": "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, extra VARCHAR) WITH ("
                         "'materialized' = 'TrUe', 'append_only' = 'true', 'expected_size' = '101',"
                         " 'skip_unused_columns' = 'false'); CREATE VIEW v AS SELECT id FROM t;",

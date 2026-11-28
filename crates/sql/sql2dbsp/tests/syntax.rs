@@ -585,6 +585,29 @@ fn public_view_reports_each_interval_column() {
 }
 
 #[test]
+fn character_set_mismatches_have_located_validation_errors() {
+    for (expression, start, end) in [
+        ("E'abc' RLIKE 'a'", 25, 40),
+        ("E'abc' LIKE 'a%'", 25, 40),
+        ("E'abc' = 'abc'", 25, 38),
+        ("CAST(E'abc' AS VARCHAR(2))", 25, 50),
+        ("E'x'::CHAR(1)", 18, 37),
+    ] {
+        let sql = format!("CREATE VIEW v AS SELECT {expression};");
+        let result: serde_json::Value =
+            serde_json::from_slice(&invoke("--preview", &sql).stdout).unwrap();
+        assert_eq!(result["status"], "error", "{sql}");
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{sql}");
+        let message = &messages[0];
+        assert_eq!(message["error_type"], "Compilation error");
+        assert_eq!(message["start_column"], start);
+        assert_eq!(message["end_column"], end);
+        assert!(message["snippet"].as_str().unwrap().contains(expression));
+    }
+}
+
+#[test]
 fn unpaired_utf16_parses_and_has_a_located_validation_error() {
     for (sql, line, start, end, unit) in [
         (r"CREATE VIEW v AS SELECT E'\uD800';", 1, 25, 33, "D800"),

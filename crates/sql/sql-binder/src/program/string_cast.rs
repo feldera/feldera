@@ -3,7 +3,7 @@
 use super::{
     ConstantOperand, graph,
     literal::{Cell, CellText},
-    source::SqlDisplay,
+    source::{DeclarationTokens, SqlDisplay},
     table::{MAX_STRING_PRECISION, null_cast_type},
     without_parentheses,
 };
@@ -15,7 +15,7 @@ use feldera_sql_rel_model::{
     source::Origin,
     types::{CharacterMetadata, Precision, SqlType, TypeKind},
 };
-use sqlparser_064::ast::CastKind;
+use sqlparser_064::ast::{CastKind, Spanned};
 
 /// A cast which changes a Rex literal also triggers replacement of sibling
 /// reducible expressions. Widening VARCHAR without changing its value does not.
@@ -24,13 +24,14 @@ struct FoldedString {
     changed: bool,
 }
 
-fn cast(expr: &Expr) -> Result<Option<FoldedString>, Failure> {
+fn cast(expr: &Expr, tokens: &DeclarationTokens) -> Result<Option<FoldedString>, Failure> {
+    let (inner, enclosing) = without_parentheses(expr);
     let Expr::Cast {
         kind,
         expr,
         data_type,
         format: None,
-    } = without_parentheses(expr).0
+    } = inner
     else {
         return Ok(None);
     };
@@ -51,7 +52,22 @@ fn cast(expr: &Expr) -> Result<Option<FoldedString>, Failure> {
         Precision::Specified(n) if i32::try_from(n).is_ok() => Some(n as usize),
         _ => return Err(unsupported("string width exceeds SQL type range")),
     };
-    let FoldedString { cell, mut changed } = operand(expr)?;
+    let FoldedString { cell, mut changed } = operand(expr, tokens)?;
+    if target.has_different_charset(&cell.kind) {
+        let wrapped = cell.value.non_bmp_result_type(&cell.sql_type());
+        let source_kind = wrapped.as_ref().map_or(&cell.kind, |ty| &ty.kind);
+        let message = format!(
+            "Cast function cannot convert value of type {} to type {}",
+            character_digest(source_kind, &cell.value),
+            character_digest(&target, &cell.value),
+        );
+        let position = if matches!(kind, CastKind::Cast) {
+            tokens.cast_position(expr.span(), enclosing)?
+        } else {
+            tokens.postfix_character_cast_position(expr, enclosing)?
+        };
+        return Err(tokens.compilation_error(position, message));
+    }
     if cell.needs_non_bmp_wrapper() {
         return Err(unsupported(
             "supplementary character cast requires a runtime expression",
@@ -82,7 +98,17 @@ fn cast(expr: &Expr) -> Result<Option<FoldedString>, Failure> {
             let bytes = match source {
                 LiteralValue::Character { value } => {
                     changed = true;
-                    value.into_bytes()
+                    match cell.kind.charset() {
+                        Some("UTF-8") => value.into_bytes(),
+                        Some("UTF-16LE") => {
+                            value.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "unsupported character encoding for binary CAST",
+                            ));
+                        }
+                    }
                 }
                 LiteralValue::Binary { value } => value,
                 _ => return Err(unsupported("expected character or binary CAST operand")),
@@ -113,8 +139,31 @@ fn cast(expr: &Expr) -> Result<Option<FoldedString>, Failure> {
     }))
 }
 
-fn operand(expr: &Expr) -> Result<FoldedString, Failure> {
-    match cast(expr)? {
+fn character_digest(kind: &TypeKind, value: &LiteralValue) -> String {
+    let TypeKind::Character {
+        fixed,
+        length,
+        metadata,
+    } = kind
+    else {
+        unreachable!("character sets differ only on character operands")
+    };
+    let name = if *fixed { "CHAR" } else { "VARCHAR" };
+    let width = match length {
+        Precision::Unspecified => String::new(),
+        Precision::Specified(n) => format!("({n})"),
+    };
+    let charset = metadata.charset().expect("checked character set");
+    let nullability = if matches!(value, LiteralValue::Null {}) {
+        ""
+    } else {
+        " NOT NULL"
+    };
+    format!(r#"{name}{width} CHARACTER SET "{charset}"{nullability}"#)
+}
+
+fn operand(expr: &Expr, tokens: &DeclarationTokens) -> Result<FoldedString, Failure> {
+    match cast(expr, tokens)? {
         Some(value) => Ok(value),
         None => Ok(FoldedString {
             cell: Cell::parse(expr)?,
@@ -123,11 +172,11 @@ fn operand(expr: &Expr) -> Result<FoldedString, Failure> {
     }
 }
 
-pub(super) fn literal_operand(expr: &Expr) -> Result<Cell, Failure> {
-    Ok(operand(expr)?.cell)
+pub(super) fn literal_operand(expr: &Expr, tokens: &DeclarationTokens) -> Result<Cell, Failure> {
+    Ok(operand(expr, tokens)?.cell)
 }
 
-fn folded(
+pub(super) fn folded(
     program: &mut Program,
     kind: TypeKind,
     value: LiteralValue,
@@ -154,8 +203,9 @@ fn folded(
 pub(super) fn projection(
     program: &mut Program,
     expr: &Expr,
+    tokens: &DeclarationTokens,
 ) -> Result<Option<ConstantOperand>, Failure> {
-    Ok(cast(expr)?.map(|FoldedString { cell, changed }| {
+    Ok(cast(expr, tokens)?.map(|FoldedString { cell, changed }| {
         let display = SqlDisplay::literal(&cell.text);
         folded(program, cell.kind, cell.value, display, changed)
     }))
@@ -165,12 +215,16 @@ pub(super) fn affix(
     program: &mut Program,
     name: &str,
     args: &[&Expr],
+    tokens: &DeclarationTokens,
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     let &[text, pattern] = args else {
         return Err(unsupported(format!("{name} expects two arguments")));
     };
-    let (text, pattern) = (literal_operand(text)?, literal_operand(pattern)?);
+    let (text, pattern) = (
+        literal_operand(text, tokens)?,
+        literal_operand(pattern, tokens)?,
+    );
     if !fold || text.needs_non_bmp_wrapper() || pattern.needs_non_bmp_wrapper() {
         return Err(unsupported(format!("{name} requires runtime evaluation")));
     }
@@ -222,6 +276,7 @@ pub(super) fn concat(
     program: &mut Program,
     name: &str,
     args: &[&Expr],
+    tokens: &DeclarationTokens,
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     let separated = name == "CONCAT_WS";
@@ -239,7 +294,7 @@ pub(super) fn concat(
     let mut pretty = Vec::with_capacity(args.len());
     let mut diagnostic = Vec::with_capacity(args.len());
     for (index, expr) in args.iter().enumerate() {
-        let cell = literal_operand(expr)?;
+        let cell = literal_operand(expr, tokens)?;
         if cell.needs_non_bmp_wrapper() {
             return Err(unsupported(format!("{name} requires runtime evaluation")));
         }

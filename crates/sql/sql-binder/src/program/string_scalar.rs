@@ -87,6 +87,11 @@ impl Function {
             _ => {}
         }
         let value = match &cell.value {
+            LiteralValue::Character { value }
+                if matches!(self, Self::Octets) && cell.kind.charset() == Some("UTF-16LE") =>
+            {
+                integer(value.encode_utf16().count() * 2)
+            }
             LiteralValue::Character { value } => self.fold_text(value)?,
             LiteralValue::Binary { value } => match self {
                 Self::Md5 => LiteralValue::Character {

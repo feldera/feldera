@@ -18,6 +18,7 @@ mod settings;
 mod source;
 mod split;
 mod string_cast;
+mod string_comparison;
 mod string_scalar;
 mod string_slice;
 mod table;
@@ -451,7 +452,7 @@ fn constant_operand(
         });
     }
 
-    if fold && let Some(operand) = string_cast::projection(program, expr)? {
+    if fold && let Some(operand) = string_cast::projection(program, expr, tokens)? {
         return Ok(operand);
     }
     if let Some(operand) = interval::bind(program, expr, fold)? {
@@ -537,6 +538,9 @@ fn constant_call(
 ) -> Result<Option<ConstantOperand>, Failure> {
     use super::{Expr, Spanned};
     let (expr, enclosing) = without_parentheses(expr);
+    if let Some(comparison) = string_comparison::bind(program, expr, tokens, enclosing, fold)? {
+        return Ok(Some(comparison));
+    }
     if let Expr::Extract { field, expr, .. } = expr {
         return extract::bind(program, tokens, field, expr, enclosing, fold).map(Some);
     }
@@ -578,7 +582,7 @@ fn constant_call(
         )
         .map(Some);
     }
-    if let Some(operand) = pattern::bind(program, expr, fold)? {
+    if let Some(operand) = pattern::bind(program, expr, tokens, enclosing, fold)? {
         return Ok(Some(operand));
     }
     if let Expr::Array(array) = expr {
@@ -622,10 +626,10 @@ fn constant_call(
         .map(Some);
     }
     if matches!(name.as_str(), "CONCAT" | "CONCAT_WS") {
-        return string_cast::concat(program, &name, &arguments, fold).map(Some);
+        return string_cast::concat(program, &name, &arguments, tokens, fold).map(Some);
     }
     if matches!(name.as_str(), "STARTSWITH" | "ENDSWITH") {
-        return string_cast::affix(program, &name, &arguments, fold).map(Some);
+        return string_cast::affix(program, &name, &arguments, tokens, fold).map(Some);
     }
     if let Some(function) = string_scalar::Function::named(&name) {
         return function.bind(program, &name, &arguments, fold).map(Some);

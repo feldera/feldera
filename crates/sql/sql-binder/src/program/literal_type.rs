@@ -7,6 +7,11 @@ pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure>
     if *kind == *next || matches!(next, TypeKind::Null {}) {
         return Ok(());
     }
+    if kind.has_different_charset(next) {
+        return Err(unsupported(
+            "cannot combine literals with different character sets",
+        ));
+    }
     match (kind, next) {
         (current @ TypeKind::Null {}, next) => *current = next.clone(),
         (

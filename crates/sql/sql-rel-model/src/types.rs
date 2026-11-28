@@ -465,18 +465,74 @@ impl Precision {
 }
 
 impl CharacterMetadata {
+    const DEFAULT_COLLATION: &'static str = "ISO-8859-1$en_US$primary";
+
     /// Default charset and collation of Calcite character columns and VALUES literals.
     pub fn implicit() -> Self {
         Self::Present {
             charset: "UTF-8".into(),
-            collation: "ISO-8859-1$en_US$primary".into(),
+            collation: Self::DEFAULT_COLLATION.into(),
             coercibility: Coercibility::Implicit,
             identity: CollationIdentity::BuiltinImplicit,
+        }
+    }
+
+    /// Calcite assigns a coercible UTF-16LE character type to E and U& literals.
+    pub fn utf16_literal() -> Self {
+        Self::Present {
+            charset: "UTF-16LE".into(),
+            collation: Self::DEFAULT_COLLATION.into(),
+            coercibility: Coercibility::Coercible,
+            identity: CollationIdentity::BuiltinCoercible,
+        }
+    }
+
+    /// Charset carried by the SQL type, including types read from a Java checkpoint.
+    pub fn charset(&self) -> Option<&str> {
+        match self {
+            Self::Present { charset, .. } => Some(charset),
+            Self::Absent {} => None,
+        }
+    }
+
+    /// Literal digests with named collations require additional spelling.
+    pub fn builtin_literal_charset(&self) -> Option<&str> {
+        let Self::Present {
+            charset,
+            collation,
+            coercibility,
+            identity,
+        } = self
+        else {
+            return None;
+        };
+        match (charset.as_str(), coercibility, identity) {
+            ("UTF-8", Coercibility::Implicit, CollationIdentity::BuiltinImplicit)
+            | ("UTF-16LE", Coercibility::Coercible, CollationIdentity::BuiltinCoercible)
+                if collation == Self::DEFAULT_COLLATION =>
+            {
+                Some(charset)
+            }
+            _ => None,
         }
     }
 }
 
 impl TypeKind {
+    /// Encoding of character values for comparisons and casts to binary.
+    pub fn charset(&self) -> Option<&str> {
+        match self {
+            Self::Character { metadata, .. } => metadata.charset(),
+            _ => None,
+        }
+    }
+
+    pub fn has_different_charset(&self, other: &Self) -> bool {
+        self.charset()
+            .zip(other.charset())
+            .is_some_and(|(a, b)| a != b)
+    }
+
     /// Select the common kind for native-width arithmetic on equal numeric types
     /// or signed integers of different widths. Rex retains the original operands.
     pub fn common_numeric_operand<'a>(&'a self, other: &'a Self) -> Option<&'a Self> {

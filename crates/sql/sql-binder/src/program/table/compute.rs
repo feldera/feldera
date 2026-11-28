@@ -116,6 +116,7 @@ pub(super) fn projection(
                     &arguments,
                     argument,
                     render,
+                    tokens,
                     tokens.call_position(function.name.span(), 0)?,
                 )?
             } else if let Some(operation) = ArrayTransform::named(&name) {

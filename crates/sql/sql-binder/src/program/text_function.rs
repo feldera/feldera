@@ -32,6 +32,19 @@ pub(super) fn bind(
         .iter()
         .map(|arg| Cell::parse(arg))
         .collect::<Result<Vec<_>, _>>()?;
+    if matches!(syntax, Syntax::RlikePredicate { .. })
+        && let [input, pattern] = cells.as_slice()
+        && input.kind.has_different_charset(&pattern.kind)
+    {
+        return Err(tokens.compilation_error(
+            position,
+            format!(
+                "Operands {}, {} not comparable to each other",
+                input.text.render(false),
+                pattern.text.render(false),
+            ),
+        ));
+    }
     let wrapped = cells.iter().any(Cell::needs_non_bmp_wrapper);
     let mut cast = None;
     let mut reduction_changed = false;

@@ -434,13 +434,14 @@ pub(super) fn lower(
         "provenance":origin(ids.next_origin(),"LastRel",&relation_ref),"inputs":[{"outputNumber":0,"operator":{"node":view_id}}],
         "originalRowType":row_ref,"outputType":output_type,"viewName":name(&schema.name),
         "query":source.statement_text,"metadata":metadata(&columns)}));
+    let mut output = with_properties(json!({
+        "name": schema.name.name, "case_sensitive": schema.name.quoted, "fields": fields,
+    }));
+    output["materialized"] = (kind == ViewKind::Materialized).into();
     graph["metadata"]["outputs"]
         .as_array_mut()
         .expect("system outputs")
-        .push(with_properties(
-            json!({"name":schema.name.name,"case_sensitive":schema.name.quoted,
-                     "fields":fields,"materialized":kind == ViewKind::Materialized}),
-        ));
+        .push(output);
     Ok(())
 }
 

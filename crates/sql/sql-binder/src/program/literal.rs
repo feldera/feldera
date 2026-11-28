@@ -71,6 +71,18 @@ pub(super) struct Cell {
 }
 
 impl Cell {
+    fn character(text: &str, prefix: &str, metadata: CharacterMetadata) -> Self {
+        Self {
+            value: LiteralValue::Character { value: text.into() },
+            kind: TypeKind::Character {
+                fixed: true,
+                length: Precision::Specified(text.encode_utf16().count() as u32),
+                metadata,
+            },
+            text: CellText::Literal(format!("{prefix}'{}'", text.replace('\'', "''"))),
+        }
+    }
+
     pub(super) fn as_nullable_integer(&self) -> Result<Option<i32>, Failure> {
         match (&self.kind, &self.value) {
             (
@@ -99,17 +111,21 @@ impl Cell {
         self.value.contains_supplementary_character()
     }
 
+    pub(super) fn sql_type(&self) -> SqlType {
+        SqlType {
+            nullable: matches!(self.value, LiteralValue::Null {}),
+            kind: self.kind.clone(),
+            origin: Origin::Absent {},
+        }
+    }
+
     pub(super) fn emit(
         &self,
         program: &mut Program,
         tokens: &DeclarationTokens<'_>,
         expr: &Expr,
     ) -> Result<(ExprId, TypeId), Failure> {
-        let source = SqlType {
-            nullable: matches!(self.value, LiteralValue::Null {}),
-            kind: self.kind.clone(),
-            origin: Origin::Absent {},
-        };
+        let source = self.sql_type();
         let wrapped = self.value.non_bmp_result_type(&source);
         let ty = graph::insert_type(&mut program.table.type_table, source);
         let literal = graph::append_literal(program, ty, self.value.clone());
@@ -289,17 +305,14 @@ impl Cell {
                     Value::SingleQuotedString(text)
                         if text.bytes().all(|b| !b.is_ascii_control()) =>
                     {
-                        (
-                            LiteralValue::Character {
-                                value: text.clone(),
-                            },
-                            TypeKind::Character {
-                                fixed: true,
-                                length: Precision::Specified(text.encode_utf16().count() as u32),
-                                metadata: CharacterMetadata::implicit(),
-                            },
-                            format!("'{}'", text.replace('\'', "''")),
-                        )
+                        return Ok(Self::character(text, "", CharacterMetadata::implicit()));
+                    }
+                    Value::EscapedStringLiteral(text) | Value::UnicodeStringLiteral(text) => {
+                        return Ok(Self::character(
+                            text,
+                            "_UTF16",
+                            CharacterMetadata::utf16_literal(),
+                        ));
                     }
                     Value::HexStringLiteral(text)
                         if text.len().is_multiple_of(2)

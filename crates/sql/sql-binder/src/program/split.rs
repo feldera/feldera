@@ -36,8 +36,11 @@ pub(super) fn bind(
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     let (input, delimiter) = match args {
-        [input] => (literal_operand(input)?, None),
-        [input, delimiter] => (literal_operand(input)?, Some(literal_operand(delimiter)?)),
+        [input] => (literal_operand(input, tokens)?, None),
+        [input, delimiter] => (
+            literal_operand(input, tokens)?,
+            Some(literal_operand(delimiter, tokens)?),
+        ),
         _ => return Err(unsupported("SPLIT expects one or two arguments")),
     };
     let cells = || std::iter::once(&input).chain(&delimiter);
@@ -157,6 +160,7 @@ pub(super) fn column_call(
     args: &[&Expr],
     column: impl Fn(&Expr) -> Result<ProjectInput, Failure>,
     render: impl Fn(ProjectInput) -> (String, String),
+    tokens: &DeclarationTokens,
     position: Coordinates,
 ) -> Result<(ProjectValue, String, String), Failure> {
     if !(1..=2).contains(&args.len()) {
@@ -182,7 +186,7 @@ pub(super) fn column_call(
                 (TableOperand::Column(input), sql, diagnostic)
             }
             expr => {
-                let cell = literal_operand(expr)?;
+                let cell = literal_operand(expr, tokens)?;
                 let is_null = text(&cell)?.is_none();
                 if cell.needs_non_bmp_wrapper() {
                     return Err(unsupported(

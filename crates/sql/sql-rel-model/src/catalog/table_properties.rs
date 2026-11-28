@@ -1,6 +1,6 @@
 //! Table properties shared by SQL binding, schema preview, and S1 lowering.
 
-use super::CatalogSchema;
+use super::{CatalogSchema, Property};
 use crate::source::Origin;
 use serde_json::{Value, json};
 
@@ -124,9 +124,8 @@ impl CatalogSchema {
                    "end_line_number": end_line, "end_column": end_column})
         };
         Some(Value::Object(
-            self.properties
-                .as_ref()?
-                .iter()
+            java_property_order(self.properties.as_deref()?)
+                .into_iter()
                 .map(|p| {
                     (
                         p.name.clone(),
@@ -137,4 +136,26 @@ impl CatalogSchema {
                 .collect(),
         ))
     }
+}
+
+/// Java's Properties.asJson iterates a HashMap. The classic compiler embeds
+/// those bytes in Rust source. S1 stores the keys by name, so recover their
+/// declaration order within each bucket, just as the Java S1 reader does.
+fn java_property_order(properties: &[Property]) -> Vec<&Property> {
+    let mut entries: Vec<_> = properties.iter().collect();
+    let positioned = entries.iter().all(|p| p.key_position.coordinates()[0] > 0);
+    // HashMap starts with 16 buckets and grows at a load factor of 0.75.
+    let capacity = (properties.len() + properties.len().div_ceil(3))
+        .next_power_of_two()
+        .max(16);
+    entries.sort_by_cached_key(|p| {
+        let hash = p
+            .name
+            .encode_utf16()
+            .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
+        let bucket = (hash ^ (hash >> 16)) as usize & (capacity - 1);
+        let [line, column, ..] = p.key_position.coordinates();
+        (bucket, positioned.then_some((line, column)))
+    });
+    entries
 }

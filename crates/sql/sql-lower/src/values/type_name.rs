@@ -141,11 +141,15 @@ fn write_type(
                     write!(text, "({precision})").expect("string write");
                 }
             }
-            if matches!(ty.kind, TypeKind::Character { .. }) {
+            if let Some(charset) = ty.kind.charset() {
                 match spelling {
                     Spelling::Compact => {}
-                    Spelling::LiteralDigest => text.push_str(" CHARACTER SET \"UTF-8\""),
-                    Spelling::CastSql => text.push_str(" CHARACTER SET `UTF-8`"),
+                    Spelling::LiteralDigest => {
+                        write!(text, " CHARACTER SET \"{charset}\"").expect("string write")
+                    }
+                    Spelling::CastSql => {
+                        write!(text, " CHARACTER SET `{charset}`").expect("string write")
+                    }
                 }
             }
         }

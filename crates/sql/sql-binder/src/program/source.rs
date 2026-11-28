@@ -205,6 +205,30 @@ impl<'a> DeclarationTokens<'a> {
         })
     }
 
+    pub(super) fn compilation_error(&self, position: Coordinates, message: String) -> Failure {
+        let range = feldera_sql_source::SourceRange {
+            start_line_number: position.line as i32,
+            start_column: position.column as i32,
+            end_line_number: position.end_line as i32,
+            end_column: position.end_column as i32,
+        };
+        let diagnostic = match crate::CompilerDiagnostic::at(
+            range,
+            self.lines,
+            false,
+            "Compilation error",
+            &message,
+        ) {
+            Ok(diagnostic) => diagnostic,
+            Err(error) => return unsupported(error),
+        };
+        Failure {
+            category: "type_error",
+            compiler_diagnostic: Some(Box::new(diagnostic)),
+            ..unsupported(message)
+        }
+    }
+
     pub(super) fn relation_position(
         &self,
         relation: &crate::TableFactor,
@@ -399,6 +423,46 @@ impl<'a> DeclarationTokens<'a> {
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
         self.call_position(self.prefix_keyword(child, &[Keyword::CAST])?, enclosing)
+    }
+
+    /// The postfix CAST span omits its target in sqlparser. Calcite starts a bare
+    /// postfix cast at the preceding token. Wrapping parentheses supply their own range.
+    pub(super) fn postfix_character_cast_position(
+        &self,
+        operand: &Expr,
+        enclosing: usize,
+    ) -> Result<Coordinates, Failure> {
+        let source = self.literal_span(operand)?;
+        let colon = self.tokens.partition_point(|t| t.span.start < source.end);
+        let target = self
+            .tokens
+            .get(colon..)
+            .ok_or_else(|| unsupported("missing cast target"))?;
+        let [cast, name, rest @ ..] = target else {
+            return Err(unsupported("incomplete postfix cast"));
+        };
+        if cast.token != Token::DoubleColon || !matches!(name.token, Token::Word(_)) {
+            return Err(unsupported("missing postfix cast target"));
+        }
+        let (last, rest) = match rest {
+            [varying, rest @ ..] if matches!(&varying.token, Token::Word(w) if w.keyword == Keyword::VARYING) => {
+                (varying, rest)
+            }
+            _ => (name, rest),
+        };
+        let last = match rest {
+            [open, _, close, ..] if open.token == Token::LParen && close.token == Token::RParen => {
+                close
+            }
+            _ => last,
+        };
+        let span = source.union(&last.span);
+        if enclosing > 0 {
+            return self.coordinates(self.parenthesized_span(span, enclosing)?);
+        }
+        let first = self.tokens.partition_point(|t| t.span.start < source.start);
+        let preceding = first.checked_sub(1).and_then(|i| self.tokens.get(i));
+        self.coordinates(preceding.map_or(span, |token| token.span.union(&span)))
     }
 
     /// Some AST operators record only their operand span. Find the keyword

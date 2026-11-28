@@ -24,11 +24,14 @@ pub(super) fn lower(
     metadata: &mut Value,
 ) -> Result<(), Error> {
     let roots = &program.expressions.value_uses[schema.values as usize].roots;
-    if let Some(slot) = column.lateness {
+    // Circuit IDs follow expression-lowering order. Public schema text writes DEFAULT first.
+    let lateness = if let Some(slot) = column.lateness {
         let (sql, expression) = lower_value(program, ids, roots[slot as usize], None)?;
-        field["lateness"] = sql.into();
         metadata["lateness"] = expression;
-    }
+        Some(sql)
+    } else {
+        None
+    };
     if let Some(slot) = column.default_value {
         let target = &program.table.type_table.types[column.ty.0 as usize];
         let (sql, expression) = lower_value(
@@ -39,6 +42,9 @@ pub(super) fn lower(
         )?;
         field["default"] = sql.into();
         metadata["defaultValue"] = expression;
+    }
+    if let Some(lateness) = lateness {
+        field["lateness"] = lateness.into();
     }
     if let Some(origin) = &column.default_position {
         metadata["defaultValuePosition"] = location(origin);

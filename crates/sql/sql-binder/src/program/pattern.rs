@@ -1,6 +1,10 @@
 //! Bind constant LIKE predicates and preserve their validated SQL spelling.
 
-use super::{ConstantOperand, graph, literal::Cell, source::SqlDisplay};
+use super::{
+    ConstantOperand, graph,
+    literal::Cell,
+    source::{DeclarationTokens, SqlDisplay},
+};
 use crate::{Expr, Failure, unsupported};
 use feldera_fold_probe::LikeOperator;
 use feldera_sql_rel_model::{
@@ -13,6 +17,8 @@ use feldera_sql_rel_model::{
 pub(super) fn bind(
     program: &mut Program,
     expression: &Expr,
+    tokens: &DeclarationTokens<'_>,
+    enclosing: usize,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
     let (operator, negated, text, pattern, escape) = match expression {
@@ -35,9 +41,25 @@ pub(super) fn bind(
     if !fold {
         return Err(unsupported("unreduced LIKE expression"));
     }
+    let last = escape.as_deref().unwrap_or(pattern);
+    let position = || tokens.infix_literal_position(text, last, enclosing);
     let text = Cell::parse(text)?;
     let pattern = Cell::parse(pattern)?;
     let escape = escape.as_deref().map(Cell::parse).transpose()?;
+    let operands = [&text, &pattern].into_iter().chain(&escape);
+    let mut charsets = operands.clone().filter_map(|cell| cell.kind.charset());
+    if let Some(first) = charsets.next()
+        && charsets.any(|next| next != first)
+    {
+        let args = operands
+            .map(|cell| cell.text.render(false))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(tokens.compilation_error(
+            position()?,
+            format!("Operands {args} not comparable to each other"),
+        ));
+    }
     let text_value = character(&text)?;
     let pattern_value = character(&pattern)?;
     let escape_value = escape.as_ref().map(character).transpose()?;

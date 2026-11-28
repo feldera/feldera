@@ -398,7 +398,6 @@ pub(super) fn lower(
             "name": col.name.name,
             "case_sensitive": col.name.quoted,
             "columntype": descriptor,
-            "unused": false,
         });
         let mut column = json!({
             "name": name(&col.name),
@@ -411,20 +410,24 @@ pub(super) fn lower(
             column["unused"] = col.unused.into();
         }
         attributes::lower(program, ids, schema, col, &mut field, &mut column)?;
+        field["unused"] = false.into();
         fields.push(field);
         columns.push(column);
     }
+    // The classic printer embeds this JSON verbatim in the generated Rust workspace.
     let mut metadata = json!({
         "name": schema.name.name, "case_sensitive": schema.name.quoted,
-        "fields": fields, "materialized": settings.materialized, "foreign_keys": [],
+        "fields": fields,
     });
-    if let Some(properties) = schema.public_properties() {
-        metadata["properties"] = properties;
-    }
     let key = schema.primary_key();
     if !key.is_empty() {
         metadata["primary_key"] = json!(key);
     }
+    if let Some(properties) = schema.public_properties() {
+        metadata["properties"] = properties;
+    }
+    metadata["materialized"] = settings.materialized.into();
+    metadata["foreign_keys"] = json!([]);
     let mut operator = json!({
         "class": "DBSPSourceMultisetOperator", "id": ids.operator,
         "provenance": {

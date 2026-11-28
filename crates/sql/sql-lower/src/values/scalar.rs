@@ -4,7 +4,7 @@ use super::{float_spelling, null, range, reference, temporal::TemporalLiteral, E
 use base64::{engine::general_purpose::STANDARD, Engine};
 use feldera_sql_rel_model::{
     literals::LiteralValue,
-    types::{CharacterMetadata, FloatFlavor, SqlType, TypeKind},
+    types::{FloatFlavor, SqlType, TypeKind},
 };
 use serde_json::Value;
 
@@ -100,10 +100,11 @@ impl ScalarLiteral {
                 value.to_string(),
                 value.to_string().to_uppercase(),
             ),
-            (TypeKind::Character { metadata, .. }, LiteralValue::Character { value })
-                if *metadata == CharacterMetadata::implicit() =>
-            {
-                let text = format!("_UTF-8'{}'", value.replace('\'', "''"));
+            (TypeKind::Character { metadata, .. }, LiteralValue::Character { value }) => {
+                let charset = metadata.builtin_literal_charset().ok_or_else(|| {
+                    Error("unsupported character literal collation or charset".into())
+                })?;
+                let text = format!("_{charset}'{}'", value.replace('\'', "''"));
                 (
                     payload("DBSPStringLiteral", value.as_str().into(), true),
                     text.clone(),

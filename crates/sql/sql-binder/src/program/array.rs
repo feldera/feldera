@@ -212,11 +212,17 @@ fn cast_type(kind: &TypeKind, quoted: bool) -> Result<String, Failure> {
         TypeKind::Character {
             fixed,
             length: Precision::Specified(n),
-            ..
+            metadata,
         } => {
             let name = if *fixed { "CHAR" } else { "VARCHAR" };
-            let charset = if quoted { " CHARACTER SET `UTF-8`" } else { "" };
-            format!("{name}({n}){charset}")
+            if quoted {
+                let charset = metadata
+                    .charset()
+                    .ok_or_else(|| unsupported("ARRAY character element has no charset"))?;
+                format!("{name}({n}) CHARACTER SET `{charset}`")
+            } else {
+                format!("{name}({n})")
+            }
         }
         TypeKind::Binary {
             fixed,
