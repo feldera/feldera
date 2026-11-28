@@ -49,18 +49,24 @@ def runtime_environment(classpath):
             "java": version(["java", "-version"])}
 
 
-def create_test_project(project, package="temp"):
-    (project / "src").mkdir()
-    # Anchor the SQL test crate's local dependencies when building outside the workspace.
+def standalone_manifest(package):
+    """Anchor the generated circuit's local dependencies outside the workspace."""
     manifest = re.sub(r'(\{ path = ")(\.\./[^"]+)', lambda m: m[1] + str((TEMPLATE / m[2]).resolve()),
                       (TEMPLATE / "Cargo.toml").read_text())
-    def rename_root(text):
-        original = 'name = "temp"'
-        if text.count(original) != 1:
-            raise ValueError("Expected exactly one temp package in the test crate")
-        return text.replace(original, f'name = "{package}"')
-    (project / "Cargo.toml").write_text(rename_root(manifest) + "\n[workspace]\n")
-    (project / "Cargo.lock").write_text(rename_root((TEMPLATE / "Cargo.lock").read_text()))
+    return rename_test_package(manifest, package) + "\n[workspace]\n"
+
+
+def rename_test_package(text, package):
+    original = 'name = "temp"'
+    if text.count(original) != 1:
+        raise ValueError("Expected exactly one temp package in the test crate")
+    return text.replace(original, f'name = "{package}"')
+
+
+def create_test_project(project, package="temp"):
+    (project / "src").mkdir()
+    (project / "Cargo.toml").write_text(standalone_manifest(package))
+    (project / "Cargo.lock").write_text(rename_test_package((TEMPLATE / "Cargo.lock").read_text(), package))
 
 
 def inventory(population, corpus):

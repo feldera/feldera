@@ -9,6 +9,7 @@ import re
 import subprocess
 import time
 
+import benchmark_classic_build
 from benchmark_java_baseline import latency
 from compile_bound_gen2 import compile_program, optimizer_library, stages
 from run_determinism import classpath_digest, file_digest
@@ -67,6 +68,8 @@ def compare(reference, candidate, comparator, engine="gen2"):
 def benchmark(args):
     if args.samples < 1 or args.warmups < 0:
         raise ValueError("Expected at least one sample and a nonnegative warmup count")
+    if args.classic_build_target and args.engine != "classic":
+        raise ValueError("--classic-build-target requires --engine classic")
     args.output.mkdir()
     source = args.output / "input.sql"
     source.write_bytes(args.source.read_bytes())
@@ -82,6 +85,18 @@ def benchmark(args):
         "scope": "Fresh process per stage, warmed filesystem, default nonincremental options; ends at artifact emission",
     }
     profile["stages"] = stages(args.rust_lowering, args.rust_optimizer_passes, args.engine)
+    if args.classic_build_target:
+        template = args.output / "build-template"
+        benchmark_classic_build.prepare_template(template)
+        profile.update(
+            scope="Fresh compiler processes through Cargo linking, single-crate classic pipeline",
+            cargo_build={
+                "profile": args.cargo_profile, "target_dir": str(args.classic_build_target.resolve()),
+                "incremental": False, "features": ["catalog"], "lock_sha256": file_digest(template / "Cargo.lock"),
+                "rustc": subprocess.check_output(["rustc", "-Vv"], text=True),
+                "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
+            },
+        )
     if args.rust_optimizer_passes:
         library = optimizer_library(args.driver)
         profile["optimizer_library"] = {"path": str(library), "sha256": file_digest(library)}
@@ -97,7 +112,9 @@ def benchmark(args):
             if index % 2:
                 order.reverse()
             elapsed = {}
+            builds = {}
             for mode in order:
+                start = time.perf_counter_ns()
                 if mode == "direct_java":
                     elapsed[mode] = direct(source, reference, args.classpath, args.engine)
                 else:
@@ -106,10 +123,19 @@ def benchmark(args):
                         args.rust_lowering, args.rust_optimizer_passes, args.engine
                     )
                     elapsed[mode] = candidate_times["end_to_end"]
+                if args.classic_build_target:
+                    artifacts = reference if mode == "direct_java" else candidate
+                    finished, builds[mode] = benchmark_classic_build.build(
+                        template, artifacts, args.classic_build_target, args.cargo_profile
+                    )
+                    builds[mode]["sql_compilation_ns"] = elapsed[mode]
+                    elapsed[mode] = finished - start
             compare(reference, candidate, args.comparator, args.engine)
             warmup = index < args.warmups
             record = {"pair": index, "warmup": warmup, "order": order, "elapsed_ns": elapsed}
             record["mixed_stage_ns"] = {k: v for k, v in candidate_times.items() if k != "end_to_end"}
+            if builds:
+                record["classic_builds"] = builds
             print(json.dumps(record), file=records, flush=True)
             if not warmup:
                 for mode, duration in elapsed.items():
@@ -128,6 +154,10 @@ if __name__ == "__main__":
     parser.add_argument("--classpath", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
+    parser.add_argument("--classic-build-target", type=Path,
+                        help="include Cargo linking, using this target directory for shared dependencies")
+    parser.add_argument("--cargo-profile", choices=("dev", "release"), default="release",
+                        help="Cargo profile for the linked classic binary (default: release)")
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--rust-lowering", action="store_true", help="time Rust lowering through S2")
     parser.add_argument("--rust-optimizer-passes", action="store_true",

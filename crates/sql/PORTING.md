@@ -122,8 +122,24 @@ under `tail/result/`. An interrupted worker leaves the attempt unpublished.
 Both runners accept `--engine classic` or `--engine gen2` (the default).
 In classic mode, the Rust S3 worker writes the optimized checkpoint and the
 Java printer consumes it to produce `circuit.rs` and `stubs.rs`. The timer
-ends when the printer exits. Building the pipeline executable with Cargo is a
-separate step. The benchmark checks both Rust files byte for byte, along with
+ends when the printer exits by default. To include the Cargo build and link,
+run the benchmark with a shared dependency directory. For example,
+
+```sh
+python3 crates/sql/scripts/benchmark_bound_gen2.py query.sql /tmp/classic-bench \
+  --engine classic --classic-build-target /tmp/feldera-cargo --cargo-profile dev \
+  --driver "$compiler" --comparator target/release/sql-difftest --classpath "$classpath" \
+  --revision "$(git rev-parse HEAD)" --rust-lowering --rust-optimizer-passes
+```
+
+Each side builds a fresh single-crate pipeline against the checkout's static
+connector server, with the SQL test crate's `catalog` feature. The runner
+resolves a shared lockfile before timing and disables incremental compilation.
+It verifies that Cargo compiled the generated library and linked the binary
+in each trial. The sample records the dependency rebuild count, SQL compiler
+time and Cargo time for both sides. Use `--cargo-profile release` for an
+optimized executable. The final executable path is in `samples.jsonl`.
+The benchmark checks both Rust files byte for byte, along with
 the schema, dataflow and diagnostics. The classic binder and lowerer accepted
 2,490 of the 8,571 frozen programs under default options. Twenty directed
 programs also matched independent Java lowering of the same S1 and the public
