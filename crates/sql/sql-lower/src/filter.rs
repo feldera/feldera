@@ -271,15 +271,8 @@ impl Predicate {
                 },
             });
         }
-        let (symbol, opcode) = match key.as_str() {
-            "SqlStdOperatorTable.EQUALS" => ("=", "EQ"),
-            "SqlStdOperatorTable.NOT_EQUALS" => ("<>", "NEQ"),
-            "SqlStdOperatorTable.LESS_THAN" => ("<", "LT"),
-            "SqlStdOperatorTable.LESS_THAN_OR_EQUAL" => ("<=", "LTE"),
-            "SqlStdOperatorTable.GREATER_THAN" => (">", "GT"),
-            "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL" => (">=", "GTE"),
-            _ => return Err(Error("unsupported comparison operator".into())),
-        };
+        let (symbol, opcode) = super::integer::comparison(key)
+            .ok_or_else(|| Error("unsupported comparison operator".into()))?;
         let [left, right] = arguments.as_slice() else {
             return Err(Error("comparison requires two operands".into()));
         };
@@ -348,25 +341,10 @@ impl Predicate {
         let (result, body) = match &self.condition {
             Condition::Field(field) => field.lower(ids, &mut parameter, &self.position)?,
             Condition::NullTest { field, negated } => {
-                let mut ty = ids.generated("DBSPTypeBool");
-                ty["code"] = "BOOL".into();
-                ty["mayBeNull"] = false.into();
-                let mut test = ids.generated("DBSPIsNullExpression");
-                test["expression"] = parameter.read(ids, *field)?;
-                if *negated {
-                    test["type"] = ty;
-                    let mut result = ids.node("DBSPTypeBool", &range(0, 0, 0, 0));
-                    result["code"] = "BOOL".into();
-                    result["mayBeNull"] = false.into();
-                    let mut negate = ids.node("DBSPUnaryExpression", &self.position);
-                    negate["opcode"] = "NOT".into();
-                    negate["type"] = reference(&result)?;
-                    negate["source"] = test;
-                    (result, negate)
-                } else {
-                    test["type"] = reference(&ty)?;
-                    (ty, test)
-                }
+                let mut test = null_test(ids, &mut parameter, *field, *negated, &self.position)?;
+                let result = reference(&test["type"])?;
+                let ty = std::mem::replace(&mut test["type"], result);
+                (ty, test)
             }
             Condition::Comparison {
                 left,
@@ -400,4 +378,32 @@ impl Predicate {
         };
         parameter.close(ids, result, body, &self.position)
     }
+}
+
+/// IS NULL produces a Boolean at an empty origin. The NOT wrapper carries
+/// the SQL predicate's position and its own Boolean type.
+pub(super) fn null_test(
+    ids: &mut Ids,
+    parameter: &mut RowParameter,
+    field: usize,
+    negated: bool,
+    position: &Value,
+) -> Result<Value, Error> {
+    let mut ty = ids.generated("DBSPTypeBool");
+    ty["code"] = "BOOL".into();
+    ty["mayBeNull"] = false.into();
+    let mut test = ids.generated("DBSPIsNullExpression");
+    test["expression"] = parameter.read(ids, field)?;
+    test["type"] = ty;
+    if !negated {
+        return Ok(test);
+    }
+    let mut result = ids.node("DBSPTypeBool", &range(0, 0, 0, 0));
+    result["code"] = "BOOL".into();
+    result["mayBeNull"] = false.into();
+    let mut negate = ids.node("DBSPUnaryExpression", position);
+    negate["opcode"] = "NOT".into();
+    negate["type"] = result;
+    negate["source"] = test;
+    Ok(negate)
 }

@@ -18,6 +18,22 @@ from validate_bound_programs import (
 CASES = {
     **NULL_AND_COMPARISON_CASES,
     **{name: BINDING_CASES[name] for name in ("count", "count_star", "filtered_count_star")},
+    "count_duplicate_names": "CREATE TABLE t(a INT, b INT NOT NULL);"
+                             " CREATE VIEW v AS SELECT COUNT(a) AS x, COUNT(a) AS y FROM t;"
+                             " CREATE VIEW w AS SELECT b, COUNT(a), COUNT(a) FROM t WHERE FALSE GROUP BY b;",
+    "count_trimmed_arguments": "CREATE TABLE t(a INT, b INT NOT NULL, c INT NOT NULL);"
+                               " CREATE VIEW v AS SELECT COUNT(b) FILTER (WHERE (a > 1)),"
+                               " COUNT(c) FILTER (WHERE (a > 1)) FROM t;",
+    "count_constant_filters": "CREATE TABLE t(a INT NOT NULL); CREATE VIEW v AS SELECT"
+                              " COUNT(a) FILTER (WHERE a IS NULL), COUNT(a) FILTER (WHERE TRUE) FROM t;",
+    "aggregate_comparison_filter": "CREATE TABLE t(a INT, b INT NOT NULL);"
+                                   " CREATE VIEW v AS SELECT COUNT(*) FILTER (WHERE b > 1),"
+                                   " COUNT(a) FILTER (WHERE a <= b) FROM t;",
+    "aggregate_boolean_filter": "CREATE TABLE t(a INT, b BOOLEAN, c BOOLEAN NOT NULL);"
+                                " CREATE VIEW v AS SELECT c, COUNT(*) FILTER (WHERE b),"
+                                " COUNT(a) FILTER (WHERE c) FROM t GROUP BY c;",
+    "aggregate_null_filter": "CREATE TABLE t(a INT, b VARCHAR); CREATE VIEW v AS SELECT"
+                             " COUNT(*) FILTER (WHERE a IS NOT NULL), COUNT(b) FILTER (WHERE a IS NULL) FROM t;",
     "group_counts": "CREATE TABLE t(a VARCHAR, b BIGINT);"
                     " CREATE VIEW v AS SELECT a, COUNT(*) AS rows_seen, COUNT(b) AS present FROM t GROUP BY a;",
     "distinct_counts": "CREATE TABLE records(a INT NOT NULL, b VARCHAR);"

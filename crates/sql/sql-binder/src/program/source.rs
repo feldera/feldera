@@ -395,48 +395,41 @@ impl<'a> DeclarationTokens<'a> {
         )
     }
 
-    pub(super) fn null_test_position(
+    /// The parser spans the operand. Calcite includes the postfix predicate
+    /// and the parentheses around both the operand and the complete test.
+    pub(super) fn postfix_predicate(
         &self,
         operand: &Expr,
-        negated: bool,
+        suffix: &[Keyword],
+        enclosing: usize,
     ) -> Result<Coordinates, Failure> {
         use sqlparser_064::ast::Spanned;
-        let (field, enclosing) = super::without_parentheses(operand);
+        let (field, inner) = super::without_parentheses(operand);
         let span = field.span();
         let first = self
             .tokens
             .partition_point(|t| t.span.start < span.start)
-            .checked_sub(enclosing)
-            .ok_or_else(|| unsupported("missing parenthesized null test operand"))?;
-        let suffix = self.tokens.partition_point(|t| t.span.start < span.end) + enclosing;
-        let last = suffix + if negated { 2 } else { 1 };
+            .checked_sub(inner + enclosing)
+            .ok_or_else(|| unsupported("missing start of predicate"))?;
+        let suffix_start = self.tokens.partition_point(|t| t.span.start < span.end) + inner;
+        let suffix_end = suffix_start + suffix.len();
+        if self
+            .tokens
+            .get(suffix_start..suffix_end)
+            .is_none_or(|tokens| {
+                !tokens
+                    .iter()
+                    .zip(suffix)
+                    .all(|(t, k)| matches!(&t.token, Token::Word(w) if w.keyword == *k))
+            })
+        {
+            return Err(unsupported("missing predicate suffix"));
+        }
         let tokens = self
             .tokens
-            .get(first..=last)
-            .ok_or_else(|| unsupported("missing null test suffix"))?;
-        if !matches!(&tokens.last().expect("nonempty predicate").token,Token::Word(w) if w.keyword == Keyword::NULL)
-        {
-            return Err(unsupported("missing NULL keyword in predicate"));
-        }
+            .get(first..suffix_end + enclosing)
+            .ok_or_else(|| unsupported("missing end of predicate"))?;
         self.token_range(tokens)
-    }
-
-    pub(super) fn end_at_is_true(&self, operand: Span) -> Result<Coordinates, Failure> {
-        let index = self
-            .tokens
-            .partition_point(|token| token.span.start < operand.end);
-        let [is, truth, ..] = &self.tokens[index..] else {
-            return Err(unsupported("missing IS TRUE predicate suffix"));
-        };
-        if !matches!(&is.token, Token::Word(w) if w.keyword == Keyword::IS)
-            || !matches!(&truth.token, Token::Word(w) if w.keyword == Keyword::TRUE)
-        {
-            return Err(unsupported("missing IS TRUE predicate suffix"));
-        }
-        self.coordinates(Span {
-            start: operand.start,
-            end: truth.span.end,
-        })
     }
 
     pub(super) fn range(&self) -> Result<Coordinates, Failure> {

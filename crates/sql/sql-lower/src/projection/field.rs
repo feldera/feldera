@@ -62,11 +62,6 @@ impl Field {
                     .map(Box::new)
                     .map(Self::Array)
             }
-            ObjectKind::Call { .. } if matches!(expr.position, ObjectPosition::Present { .. }) => {
-                Computed::resolve(program, id)
-                    .map(Box::new)
-                    .map(Self::Computed)
-            }
             ObjectKind::Call {
                 operator,
                 arguments,
@@ -95,6 +90,9 @@ impl Field {
                 }
                 Err(Error("unsupported projection cast".into()))
             }
+            ObjectKind::Call { .. } => Computed::resolve(program, id)
+                .map(Box::new)
+                .map(Self::Computed),
             _ => Err(Error("unsupported projection expression".into())),
         }
     }

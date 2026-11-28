@@ -119,6 +119,18 @@ impl Operand {
 }
 
 enum Call {
+    Comparison {
+        left: Operand,
+        right: Operand,
+        symbol: &'static str,
+        opcode: &'static str,
+        nullable: bool,
+    },
+    IsTrue(Operand),
+    NullTest {
+        field: usize,
+        negated: bool,
+    },
     Arithmetic {
         left: Operand,
         right: Operand,
@@ -166,8 +178,9 @@ impl Computed {
             Error("expanded projection exceeds the expression reference limit".into())
         })?;
         let expr = &program.expressions.expressions[id.0 as usize];
-        let ObjectPosition::Present { position, .. } = &expr.position else {
-            return Err(Error("missing scalar call position".into()));
+        let position = match &expr.position {
+            ObjectPosition::Present { position, .. } => Some(position),
+            ObjectPosition::Absent {} => None,
         };
         let ObjectKind::Call {
             operator,
@@ -190,6 +203,9 @@ impl Computed {
             return Err(Error(
                 "unsupported projection operator registry version".into(),
             ));
+        }
+        if position.is_none() && key != "SqlStdOperatorTable.IS_TRUE" {
+            return Err(Error("missing scalar call position".into()));
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
@@ -221,6 +237,63 @@ impl Computed {
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_]) => {
                 Call::IntervalCount(Box::new(IntervalCount::resolve(program, id)?))
+            }
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlStdOperatorTable.IS_NULL" | "SqlStdOperatorTable.IS_NOT_NULL"),
+                &[arg],
+            ) => {
+                let source = &program.expressions.expressions[arg.0 as usize];
+                let ObjectKind::InputRef { object } = source.kind else {
+                    return Err(Error("null test requires a projected column".into()));
+                };
+                if !program.table.type_table.types[source.ty.0 as usize].nullable
+                    || result.nullable
+                    || !matches!(result.kind, TypeKind::Boolean {})
+                {
+                    return Err(Error("expected a nullable column in the null test".into()));
+                }
+                Call::NullTest {
+                    field: program.table.objects[object.0 as usize].field as usize,
+                    negated: key == "SqlStdOperatorTable.IS_NOT_NULL",
+                }
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.IS_TRUE", &[arg])
+                if matches!(result.kind, TypeKind::Boolean {}) && !result.nullable =>
+            {
+                let source = &program.table.type_table.types
+                    [program.expressions.expressions[arg.0 as usize].ty.0 as usize];
+                if !matches!(source.kind, TypeKind::Boolean {}) || !source.nullable {
+                    return Err(Error("expected a nullable Boolean in IS TRUE".into()));
+                }
+                Call::IsTrue(Operand::resolve(program, arg, budget, child_depth)?)
+            }
+            ("calcite-s1-fixture", op, &[left, right])
+                if matches!(result.kind, TypeKind::Boolean {}) =>
+            {
+                let (symbol, opcode) = crate::integer::comparison(op)
+                    .ok_or_else(|| Error("unsupported Boolean binary projection".into()))?;
+                let ty = |id: ExprId| {
+                    &program.table.type_table.types
+                        [program.expressions.expressions[id.0 as usize].ty.0 as usize]
+                };
+                let lhs = ty(left);
+                let rhs = ty(right);
+                if !matches!(lhs.kind, TypeKind::Integer { signed: true, .. })
+                    || lhs.kind != rhs.kind
+                    || result.nullable != (lhs.nullable || rhs.nullable)
+                {
+                    return Err(Error(
+                        "projected comparison requires matching signed integers".into(),
+                    ));
+                }
+                Call::Comparison {
+                    left: Operand::resolve(program, left, budget, child_depth)?,
+                    right: Operand::resolve(program, right, budget, child_depth)?,
+                    symbol,
+                    opcode,
+                    nullable: result.nullable,
+                }
             }
             ("calcite-s1-fixture", op, &[left, right]) => {
                 let name = match result.kind {
@@ -384,11 +457,9 @@ impl Computed {
             nullable_output: (result.nullable != operation_nullable)
                 .then(|| ColumnLayout::scalar(result))
                 .transpose()?,
-            position: range(
-                position.line,
-                position.column,
-                position.end_line,
-                position.end_column,
+            position: position.map_or_else(
+                || range(0, 0, 0, 0),
+                |p| range(p.line, p.column, p.end_line, p.end_column),
             ),
         })
     }
@@ -406,6 +477,21 @@ impl Computed {
                 left.arithmetic_digest(right, !widen_right),
                 right.arithmetic_digest(left, !widen_right)
             ),
+            Call::Comparison {
+                ref left,
+                ref right,
+                symbol,
+                ..
+            } => format!(
+                "{symbol}({}, {})",
+                left.arithmetic_digest(right, true),
+                right.arithmetic_digest(left, true)
+            ),
+            Call::NullTest { field, negated } => format!(
+                "{}(${field})",
+                if negated { "IS NOT NULL" } else { "IS NULL" }
+            ),
+            Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
             Call::TemporalText(ref call) => call.digest(),
             Call::IntervalCount(ref count) => count.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
@@ -423,8 +509,10 @@ impl Computed {
             Call::Arithmetic {
                 opcode: BinaryOp::Add | BinaryOp::Sub,
                 ..
-            } => 1,
-            Call::Arithmetic { .. } => 2,
+            } => 3,
+            Call::Arithmetic { .. } => 4,
+            Call::Comparison { .. } => 2,
+            Call::IsTrue(_) | Call::NullTest { .. } => 1,
             _ => u8::MAX,
         }
     }
@@ -439,11 +527,23 @@ impl Computed {
                 ref right,
                 symbol,
                 ..
+            }
+            | Call::Comparison {
+                ref left,
+                ref right,
+                symbol,
+                ..
             } => format!(
                 "{} {symbol} {}",
                 left.sql(column, self.precedence())?,
                 right.sql(column, self.precedence() + 1)?
             ),
+            Call::NullTest { field, negated } => format!(
+                "{} {}",
+                column(field, self.precedence())?,
+                if negated { "IS NOT NULL" } else { "IS NULL" }
+            ),
+            Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
             Call::TemporalText(ref call) => call.sql(),
             Call::IntervalCount(ref count) => count.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
@@ -464,6 +564,37 @@ impl Computed {
         parameter: &mut RowParameter,
     ) -> Result<Value, Error> {
         let expr = match self.call {
+            Call::Comparison {
+                ref left,
+                ref right,
+                opcode,
+                nullable,
+                ..
+            } => {
+                let mut expr = ids.node("DBSPBinaryExpression", &self.position);
+                expr["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
+                expr["left"] = left.lower(ids, parameter)?;
+                expr["right"] = right.lower(ids, parameter)?;
+                expr["opcode"] = opcode.into();
+                expr
+            }
+            Call::NullTest { field, negated } => {
+                crate::filter::null_test(ids, parameter, field, negated, &self.position)?
+            }
+            Call::IsTrue(ref argument) => {
+                let mut expr = ids.node("DBSPUnaryExpression", &self.position);
+                let mut ty = if matches!(argument, Operand::Column(_)) {
+                    ids.node("DBSPTypeBool", &range(0, 0, 0, 0))
+                } else {
+                    ids.generated("DBSPTypeBool")
+                };
+                ty["mayBeNull"] = false.into();
+                ty["code"] = "BOOL".into();
+                expr["type"] = ty;
+                expr["opcode"] = "IS_TRUE".into();
+                expr["source"] = argument.lower(ids, parameter)?;
+                expr
+            }
             Call::Arithmetic {
                 ref left,
                 ref right,

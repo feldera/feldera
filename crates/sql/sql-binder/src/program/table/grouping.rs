@@ -382,7 +382,9 @@ fn remap_inputs(value: &mut ProjectValue, keys: &HashMap<u32, u32>) -> Result<()
     };
     match value {
         ProjectValue::Column(input) => remap(input),
-        ProjectValue::Null(_) | ProjectValue::Integer { .. } => Ok(()),
+        ProjectValue::Null(_) | ProjectValue::Integer { .. } | ProjectValue::Boolean { .. } => {
+            Ok(())
+        }
         ProjectValue::Call { arguments, .. } => {
             arguments
                 .iter_mut()

@@ -2,6 +2,7 @@
 //! DISTINCT as a projection of its keys followed by a set-valued stream.
 
 mod count;
+pub(crate) use count::Count;
 mod operators;
 
 use super::{
@@ -63,8 +64,7 @@ pub(super) fn lower(
         .iter()
         .map(|call| count::Count::from_call(program, call))
         .collect::<Result<Vec<_>, _>>()?;
-    let columns: Vec<_> = counts.iter().map(|c| c.argument).collect();
-    select.group(group, &columns, &child_schema)?;
+    select.group(group, &counts, &child_schema)?;
     let id = ids.relation(root);
     let input_id = ids.relation(*input);
     let text = child.origin["text"]
@@ -81,9 +81,9 @@ pub(super) fn lower(
     for (i, count) in counts.iter().enumerate() {
         use std::fmt::Write;
         let name = &schema.columns[group.len() + i].name.name;
-        let arg = count.argument.map_or_else(String::new, |i| format!("${i}"));
-        write!(digest, ",{name}=COUNT({arg})").expect("string write");
-        write!(description, ", {name}=[COUNT({arg})]").expect("string write");
+        let call = count.digest();
+        write!(digest, ",{name}={call}").expect("string write");
+        write!(description, ", {name}=[{call}]").expect("string write");
     }
     let origin = json!({"id":id,"relId":id,"planId":ids.plan(root)?,"tableScan":false,
         "digest":format!("{digest})"),

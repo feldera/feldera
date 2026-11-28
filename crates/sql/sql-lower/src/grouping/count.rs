@@ -14,8 +14,9 @@ use feldera_sql_rel_model::{
 };
 use serde_json::Value;
 
-pub(super) struct Count {
-    pub(super) argument: Option<u32>,
+pub(crate) struct Count {
+    argument: Option<u32>,
+    filter: Option<u32>,
     position: Value,
 }
 
@@ -28,7 +29,6 @@ impl Count {
             || call.distinct
             || call.approximate
             || call.ignore_nulls
-            || !matches!(call.filter, OptionalField::Absent {})
             || !matches!(call.distinct_keys, OptionalFields::Absent {})
             || !call.collation.is_empty()
             || call.direct_arguments != 0
@@ -47,8 +47,32 @@ impl Count {
         let pos = &call.position;
         Ok(Self {
             argument: call.arguments.first().copied(),
+            filter: match call.filter {
+                OptionalField::Absent {} => None,
+                OptionalField::Present { field } => Some(field),
+            },
             position: range(pos.line, pos.column, pos.end_line, pos.end_column),
         })
+    }
+
+    pub(super) fn digest(&self) -> String {
+        let arg = self.argument.map_or_else(String::new, |i| format!("${i}"));
+        let filter = self
+            .filter
+            .map_or_else(String::new, |i| format!(" FILTER ${i}"));
+        format!("COUNT({arg}){filter}")
+    }
+
+    pub(crate) fn sql<'a>(
+        &self,
+        column: impl Fn(u32) -> Result<&'a str, Error>,
+    ) -> Result<String, Error> {
+        let argument = self.argument.map(&column).transpose()?.unwrap_or("*");
+        let mut sql = format!("COUNT({argument})");
+        if let Some(filter) = self.filter {
+            sql.push_str(&format!(" FILTER (WHERE {})", column(filter)?));
+        }
+        Ok(sql)
     }
 
     pub(super) fn linear(
@@ -59,25 +83,45 @@ impl Count {
         next: &mut u64,
     ) -> Result<(NodeId, ExpressionId), Error> {
         let one = weight(edit, row, 1)?;
-        let (body, finish) = if let Some(index) = self.argument {
-            let input = edit.dereference(row)?;
-            let field = edit.tuple_field(input, index as usize)?;
-            let indicator = if edit.nullable(edit.expression_type(field)?)? {
-                let field = edit.clone_if_needed(field)?;
-                let borrowed = edit.borrow_value(field)?;
-                let indicator = edit.make_expr(
+        let zero = weight(edit, row, 0)?;
+        let (body, finish) = if self.argument.is_some() || self.filter.is_some() {
+            let mut indicator = if let Some(index) = self.argument {
+                let input = edit.dereference(row)?;
+                let field = edit.tuple_field(input, index as usize)?;
+                if edit.nullable(edit.expression_type(field)?)? {
+                    let field = edit.clone_if_needed(field)?;
+                    let borrowed = edit.borrow_value(field)?;
+                    let indicator = edit.make_expr(
+                        row.into(),
+                        Expr::Unary,
+                        result,
+                        [
+                            ("source", edge(borrowed)),
+                            ("opcode", Field::Data("INDICATOR".into())),
+                        ],
+                    )?;
+                    located(edit, indicator, &self.position)?
+                } else {
+                    weight(edit, row, 1)?
+                }
+            } else {
+                one
+            };
+            if let Some(filter) = self.filter {
+                let input = edit.dereference(row)?;
+                let condition = edit.tuple_field(input, filter as usize)?;
+                let selected = edit.make_expr(
                     row.into(),
-                    Expr::Unary,
-                    result,
+                    Expr::If,
+                    edit.expression_type(indicator)?,
                     [
-                        ("source", edge(borrowed)),
-                        ("opcode", Field::Data("INDICATOR".into())),
+                        ("condition", edge(condition)),
+                        ("positive", edge(indicator)),
+                        ("negative", edge(zero)),
                     ],
                 )?;
-                located(edit, indicator, &self.position)?
-            } else {
-                weight(edit, row, 1)?
-            };
+                indicator = located(edit, selected, &self.position)?;
+            }
             let body = edit.tuple_expr(row.into(), false, &[indicator, one])?;
             let pair_type = edit.expression_type(body)?;
             let pair = edit.variable(pair_type, next)?;
@@ -90,7 +134,6 @@ impl Count {
         };
         let map = edit.closure_from_variables(body, &[row])?;
         let map = located(edit, map, &self.position)?;
-        let zero = weight(edit, row, 0)?;
         let linear = edit.inner_at(
             map.into(),
             InnerKind::Expression(Expr::LinearAggregate),

@@ -4,7 +4,7 @@ mod comparison;
 
 use super::{ProjectInput, ProjectValue, TableColumn, TableOperand, column_ordinal, render_column};
 use crate::{
-    Expr, Failure, Spanned, Value,
+    Expr, Failure, Value,
     frel::CALCITE,
     program::{graph::insert_type, source::DeclarationTokens},
     unsupported,
@@ -70,6 +70,8 @@ pub(super) fn bind(
         }
         Ok((input, pretty, diagnostic))
     };
+    let (expression, enclosing) = crate::program::without_parentheses(expression);
+    use sqlparser_064::keywords::Keyword;
     let (value, pretty, diagnostic) = match expression {
         Expr::Value(value) => match value.value {
             Value::Boolean(value) => {
@@ -87,7 +89,10 @@ pub(super) fn bind(
             (ProjectValue::Column(input), pretty, diagnostic)
         }
         Expr::IsNull(operand) | Expr::IsNotNull(operand) => {
-            let negated = matches!(expression, Expr::IsNotNull(_));
+            let negated = matches!(
+                crate::program::without_parentheses(expression).0,
+                Expr::IsNotNull(_)
+            );
             let (inner, _) = crate::program::without_parentheses(operand);
             let (input, pretty, diagnostic) = column(inner)?;
             let suffix = if negated { "IS NOT NULL" } else { "IS NULL" };
@@ -109,19 +114,32 @@ pub(super) fn bind(
                 },
                 arguments: vec![TableOperand::Column(input)],
                 ty: insert_type(types, boolean(false)),
-                position: ObjectPosition::user(tokens.null_test_position(operand, negated)?),
+                position: ObjectPosition::user(tokens.postfix_predicate(
+                    operand,
+                    if negated {
+                        &[Keyword::IS, Keyword::NOT, Keyword::NULL]
+                    } else {
+                        &[Keyword::IS, Keyword::NULL]
+                    },
+                    enclosing,
+                )?),
             };
             (value, pretty, diagnostic)
         }
         Expr::IsTrue(operand) => {
-            let (input, pretty, diagnostic) = boolean_column(operand)?;
+            let (input, pretty, diagnostic) =
+                boolean_column(crate::program::without_parentheses(operand).0)?;
             let value = if types.types[input.ty.0 as usize].nullable {
                 ProjectValue::Call {
                     registry: CALCITE,
                     key: "SqlStdOperatorTable.IS_TRUE",
                     arguments: vec![TableOperand::Column(input)],
                     ty: insert_type(types, boolean(false)),
-                    position: ObjectPosition::user(tokens.end_at_is_true(operand.span())?),
+                    position: ObjectPosition::user(tokens.postfix_predicate(
+                        operand,
+                        &[Keyword::IS, Keyword::TRUE],
+                        enclosing,
+                    )?),
                 }
             } else {
                 ProjectValue::Column(input)

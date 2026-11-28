@@ -135,6 +135,9 @@ impl BoundAggregate {
             plan.projection
                 .push(column_projection(column, &columns[column], qualifier, None));
         }
+        // SQL validation resolves each repeated expression to its last output
+        // alias. Later COUNT normalization can merge different SQL expressions.
+        let mut validated_calls = Vec::new();
         for (index, item) in items.iter().enumerate().skip(groups.len()) {
             let (expression, alias) = projection_item(item)?;
             let Expr::Function(call) = expression else {
@@ -223,36 +226,51 @@ impl BoundAggregate {
                 diagnostic: format!("{name}({distinct_text}{diagnostic})"),
             };
             // Calcite rewrites a non-distinct COUNT of a guaranteed non-null field to COUNT(*).
+            // SQL-to-Rel assigns projection names before removing unused COUNT
+            // arguments. A later FILTER keeps its original synthetic field name.
+            let input = column.map(|index| plan.add_column(index));
             let arguments = column
-                .filter(|&index| {
+                .zip(input)
+                .filter(|&(index, _)| {
                     name != "COUNT"
                         || distinct
                         || program.table.type_table.types[columns[index].ty.0 as usize].nullable
                 })
-                .map(|index| plan.add_column(index))
+                .map(|(_, input)| input)
                 .into_iter()
                 .collect();
             let filter = if let Some(predicate) = &call.filter {
-                let filter::Predicate::Expression {
-                    mut value,
-                    pretty,
-                    diagnostic,
-                } = filter::bind(program, predicate, columns, qualifier, tokens)?
-                else {
-                    return Err(unsupported(
-                        "literal aggregate FILTER is outside the table slice",
-                    ));
-                };
-                let ProjectValue::Call { .. } = value else {
-                    return Err(unsupported(
-                        "expected a comparison for the aggregate FILTER",
-                    ));
-                };
+                let (mut value, pretty, diagnostic) =
+                    match filter::bind(program, predicate, columns, qualifier, tokens)? {
+                        filter::Predicate::Expression {
+                            value,
+                            pretty,
+                            diagnostic,
+                        } => (value, pretty, diagnostic),
+                        filter::Predicate::Constant {
+                            value,
+                            pretty,
+                            diagnostic,
+                        } => (
+                            ProjectValue::Boolean {
+                                ty: insert_type(
+                                    &mut program.table.type_table,
+                                    filter::boolean(false),
+                                ),
+                                value,
+                            },
+                            pretty,
+                            diagnostic,
+                        ),
+                    };
                 if program.table.type_table.types[value.ty().0 as usize].nullable {
                     value = ProjectValue::Call {
                         registry: CALCITE,
                         key: "SqlStdOperatorTable.IS_TRUE",
-                        arguments: vec![TableOperand::Computed(Box::new(value))],
+                        arguments: vec![match value {
+                            ProjectValue::Column(col) => TableOperand::Column(col),
+                            other => TableOperand::Computed(Box::new(other)),
+                        }],
                         ty: insert_type(&mut program.table.type_table, filter::boolean(false)),
                         position: ObjectPosition::Absent {},
                     };
@@ -262,11 +280,15 @@ impl BoundAggregate {
                     .diagnostic
                     .push_str(&format!(" FILTER (WHERE {diagnostic})"));
                 OptionalField::Present {
-                    field: plan.add_filter(pretty, value),
+                    field: match value {
+                        ProjectValue::Column(col) => plan.add_column(col.field as usize),
+                        expression => plan.add_filter(pretty, expression),
+                    },
                 }
             } else {
                 OptionalField::Absent {}
             };
+            validated_calls.push(output.pretty.clone());
             output.apply_alias(alias);
             if plan.projection.iter().any(|item| item.name == output.name) {
                 return Err(unsupported("aggregate output name repeated"));
@@ -281,7 +303,52 @@ impl BoundAggregate {
             });
             plan.projection.push(output);
         }
+        let last_names: std::collections::HashMap<_, _> = validated_calls
+            .iter()
+            .zip(&plan.projection[groups.len()..])
+            .map(|(text, output)| (text, &output.name.name))
+            .collect();
+        for (call, text) in plan.calls.iter_mut().zip(&validated_calls) {
+            call.name.clone_from(last_names[text]);
+        }
+        plan.trim_unused_inputs();
         Ok(Some(plan))
+    }
+
+    fn trim_unused_inputs(&mut self) {
+        let mut used = vec![false; self.inputs.len()];
+        used[..self.group_columns.len()].fill(true);
+        for call in &self.calls {
+            for &argument in &call.arguments {
+                used[argument as usize] = true;
+            }
+            if let OptionalField::Present { field } = call.filter {
+                used[field as usize] = true;
+            }
+        }
+        if used.iter().all(|used| *used) {
+            return;
+        }
+        let mut renumber = vec![0; used.len()];
+        self.inputs = self
+            .inputs
+            .drain(..)
+            .enumerate()
+            .filter(|(i, _)| used[*i])
+            .enumerate()
+            .map(|(new, (old, input))| {
+                renumber[old] = new as u32;
+                input
+            })
+            .collect();
+        for call in &mut self.calls {
+            for argument in &mut call.arguments {
+                *argument = renumber[*argument as usize];
+            }
+            if let OptionalField::Present { field } = &mut call.filter {
+                *field = renumber[*field as usize];
+            }
+        }
     }
 
     fn add_column(&mut self, column: usize) -> u32 {
@@ -312,6 +379,54 @@ impl BoundAggregate {
         index
     }
 
+    /// Equivalent calls share a result slot. An outer projection restores the
+    /// names and order of the original SELECT list.
+    fn project_unique_calls(
+        &self,
+        program: &mut Program,
+        columns: &[TableColumn],
+        view_row: TypeId,
+    ) -> (Vec<&Call>, TypeId) {
+        let mut unique: Vec<&Call> = Vec::new();
+        let mut fields: Vec<_> = self
+            .group_columns
+            .iter()
+            .map(|&i| (columns[i].name.name.as_str(), columns[i].ty))
+            .collect();
+        let mut indices: Vec<_> = (0..fields.len()).collect();
+        for call in &self.calls {
+            let same = unique.iter().position(|other| {
+                other.key == call.key
+                    && other.ty == call.ty
+                    && other.arguments == call.arguments
+                    && other.filter == call.filter
+            });
+            let index = same.unwrap_or_else(|| {
+                fields.push((&call.name, call.ty));
+                unique.push(call);
+                unique.len() - 1
+            });
+            indices.push(self.group_columns.len() + index);
+        }
+        let aggregate_row = if unique.len() == self.calls.len() {
+            view_row
+        } else {
+            let row = insert_row_fields(program, fields.iter().copied());
+            let select: Vec<_> = indices
+                .iter()
+                .map(|&i| {
+                    ProjectValue::Column(ProjectInput {
+                        field: i as u32,
+                        ty: fields[i].1,
+                    })
+                })
+                .collect();
+            append_table_project(program, view_row, row, &select);
+            row
+        };
+        (unique, aggregate_row)
+    }
+
     pub(super) fn append(
         &self,
         program: &mut Program,
@@ -324,23 +439,23 @@ impl BoundAggregate {
             predicate,
             Some(filter::Predicate::Constant { value: false, .. })
         );
+        let root = program.table.relations;
+        let (unique, aggregate_row) = self.project_unique_calls(program, columns, view_row);
         if empty && !self.group_columns.is_empty() {
-            return Err(unsupported("grouped aggregate with an empty input"));
+            append_values(program, aggregate_row, 0, Vec::new())?;
+            return Ok((root, false));
         }
         if self.inputs.is_empty() {
-            let [call] = self.calls.as_slice() else {
-                return Err(unsupported("COUNT(*) without a projected argument"));
+            let [call] = unique.as_slice() else {
+                return Err(unsupported("expected an argument-free COUNT"));
             };
             if empty {
                 let expression = append_integer(program, call.ty, 0);
-                return Ok((
-                    append_values(program, view_row, 1, vec![expression])?,
-                    false,
-                ));
+                append_values(program, aggregate_row, 1, vec![expression])?;
+                return Ok((root, false));
             }
-            // COUNT(*) consumes rows directly, even when no column is referenced.
             let call = call.transport(program);
-            let root = append_aggregate(program, view_row, scan_row, Vec::new(), vec![call]);
+            append_aggregate(program, aggregate_row, scan_row, Vec::new(), vec![call]);
             return Ok((root, true));
         }
         let input_row = insert_row_fields(
@@ -350,13 +465,12 @@ impl BoundAggregate {
                 Input::Filter { name, value, .. } => (name.as_str(), value.ty()),
             }),
         );
-        let calls = self
-            .calls
-            .iter()
+        let calls = unique
+            .into_iter()
             .map(|call| call.transport(program))
             .collect();
         let group = (0..self.group_columns.len() as u32).collect();
-        let root = append_aggregate(program, view_row, input_row, group, calls);
+        append_aggregate(program, aggregate_row, input_row, group, calls);
         if self.distinct {
             if empty {
                 return Err(unsupported("COUNT(DISTINCT column) over an empty relation"));

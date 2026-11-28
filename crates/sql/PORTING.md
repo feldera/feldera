@@ -360,6 +360,14 @@ directed programs also matched Java from SQL through emission. These exercise
 global and grouped counts, multiple calls, COUNT over a filtered input, and
 distinct nullable and required columns.
 
+Filtered COUNT added three frozen S2 checkpoints, bringing independent Rust
+lowering to 1,529 of the 1,567 bound programs. All 13 checkpoints added since
+the integer-comparison build matched Java lowering and resumed through Gen-2
+emission. The earlier 1,516 checkpoints and all 1,567 bindings remained
+byte-identical. Six directed programs matched through emission. They cover
+nullable Boolean filters, comparisons, NULL tests, constant filters, aliases
+for repeated calls, and removal of unused aggregate inputs.
+
 Eight directed programs exercise literal ARRAY element coercion, typed and
 untyped NULLs, temporal precision warnings, length functions and project-wide
 folding. A checked division by zero keeps sibling array and trigonometric calls

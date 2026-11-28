@@ -265,7 +265,8 @@ pub(super) fn substitute<'a>(
                     evaluation_failed = true;
                 }
             }
-            ProjectValue::Null(_) | ProjectValue::Integer { .. } => {}
+            ProjectValue::Null(_) | ProjectValue::Integer { .. } | ProjectValue::Boolean { .. } => {
+            }
         }
     }
     // Calcite evaluates a projection's reducible constants together. A

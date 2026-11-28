@@ -63,3 +63,15 @@ impl SignedInteger {
         literal
     }
 }
+
+pub(super) fn comparison(key: &str) -> Option<(&'static str, &'static str)> {
+    Some(match key {
+        "SqlStdOperatorTable.EQUALS" => ("=", "EQ"),
+        "SqlStdOperatorTable.NOT_EQUALS" => ("<>", "NEQ"),
+        "SqlStdOperatorTable.LESS_THAN" => ("<", "LT"),
+        "SqlStdOperatorTable.LESS_THAN_OR_EQUAL" => ("<=", "LTE"),
+        "SqlStdOperatorTable.GREATER_THAN" => (">", "GT"),
+        "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL" => (">=", "GTE"),
+        _ => return None,
+    })
+}

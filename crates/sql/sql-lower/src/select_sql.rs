@@ -100,7 +100,7 @@ impl SelectSql {
     pub(super) fn group(
         &mut self,
         keys: &[u32],
-        counts: &[Option<u32>],
+        counts: &[super::grouping::Count],
         input: &CatalogSchema,
     ) -> Result<(), Error> {
         if self.grouped {
@@ -125,19 +125,15 @@ impl SelectSql {
                     .join(", "),
             );
         }
-        for column in counts {
-            let argument = match column {
-                Some(i) => {
-                    &self
-                        .expressions
-                        .get(*i as usize)
-                        .ok_or_else(|| Error("COUNT argument outside input".into()))?
-                        .text
-                }
-                None => "*",
-            };
+        for count in counts {
+            let text = count.sql(|i| {
+                self.expressions
+                    .get(i as usize)
+                    .map(|expr| expr.text.as_str())
+                    .ok_or_else(|| Error("COUNT column outside input".into()))
+            })?;
             outputs.push(SqlExpression {
-                text: format!("COUNT({argument})"),
+                text,
                 precedence: u8::MAX,
             });
         }
