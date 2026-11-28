@@ -178,6 +178,24 @@ WARNING_SETTING_CASES = {
         + CONNECTOR_CASES["connectors_skip_unused"],
 }
 
+COMPILER_SETTING_CASES = {
+    "flat_variant_on": "SET feldera_flat_variant = 'on';"
+                       " CREATE TABLE t(v VARIANT); CREATE VIEW q AS SELECT * FROM t;",
+    "flat_variant_off": "SET feldera_flat_variant = 'off';"
+                        " CREATE TABLE t(v VARIANT); CREATE VIEW q AS SELECT * FROM t;",
+    "positive_inputs": "SET ENFORCE_POSITIVE_INPUTS = TRUE;"
+                       " CREATE TABLE t(x INT); CREATE VIEW q AS SELECT * FROM t;",
+    "mixed_settings": "SET FELDERA_AVOID_STAR_JOINS = ON; SET FELDERA_LAZY_UPSERT = OFF;"
+                      " SET FELDERA_WINDOW_SHARING_THRESHOLD = 3;"
+                      " CREATE TABLE t(id INT NOT NULL PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t;",
+    "disabled_optimizations": "SET FELDERA_DISABLE_OPTIMIZATIONS = 'CreateStarJoins';"
+                              " CREATE VIEW v AS SELECT 1 AS x;",
+    "string_warning_policy": "SET FELDERA_WARNINGS_ARE_ERRORS = 'oFf';"
+                             + CONNECTOR_CASES["connectors_invalid_pg"],
+    "numeric_warning_policy": "SET FELDERA_IGNORE_WARNING_INVALID_CONFIGURATION = 1;"
+                              + CONNECTOR_CASES["connectors_invalid_pg"],
+}
+
 STRING_CAST_CASES = {
     "character_width": "CREATE VIEW v AS SELECT CAST('éabc' AS CHAR(2)), CAST('é' AS CHAR(3)),"
                        " 'abc'::VARCHAR(0), CAST(('a'::CHAR(3)) AS VARCHAR);",
@@ -551,6 +569,7 @@ CASES = {
     **CONNECTOR_CASES,
     **STRING_CAST_CASES,
     **WARNING_SETTING_CASES,
+    **COMPILER_SETTING_CASES,
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **NUMERIC_COLUMN_CASES,

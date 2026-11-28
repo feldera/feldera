@@ -644,6 +644,13 @@ byte-identical. Nine directed comparisons covered UTF-8 encoding, hex text,
 zero and unbounded widths, null operands, and the source position of a
 sibling ARRAY constructor when the optimizer reduces a cast.
 
+Boolean, integer and string SET values now survive S1 binding and S2 replay.
+Seven directed programs exercise warning policies, VARIANT representation,
+input weights, lazy upserts and optimizer options. All matched direct Java
+compilation and independent lowering. Four additional frozen programs passed
+both comparisons, bringing default Gen-2 coverage to 2,422 of 8,571. The
+preceding 2,418 programs retained byte-identical Rust S1 output.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

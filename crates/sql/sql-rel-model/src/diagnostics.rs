@@ -151,30 +151,9 @@ impl crate::program::Program {
         name: &str,
         values: u32,
     ) -> std::result::Result<bool, &'static str> {
-        use crate::{expression_objects::ObjectKind, literals::LiteralValue};
         if !WarningPolicy::supports(name) {
             return Err("unsupported SQL setting");
         }
-        let root = &self
-            .expressions
-            .value_uses
-            .get(values as usize)
-            .ok_or("invalid SET value reference")?
-            .roots;
-        let [root] = root.as_slice() else {
-            return Err("expected a single SET value");
-        };
-        let Some(ObjectKind::Literal { literal }) = self
-            .expressions
-            .expressions
-            .get(root.0 as usize)
-            .map(|e| &e.kind)
-        else {
-            return Err("expected a literal SET value");
-        };
-        match literal.value {
-            LiteralValue::Boolean { value } => Ok(value),
-            _ => Err("expected a boolean warning setting"),
-        }
+        Ok(self.setting_value(name, values)?.enabled())
     }
 }

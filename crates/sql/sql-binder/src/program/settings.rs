@@ -1,9 +1,9 @@
-//! Compile warning controls before binding any of the batch's declarations.
+//! Compile SQL settings before binding the declarations in a batch.
 use super::{
     DeclarationTokens, Failure, ParsedStatement, Program, StatementText, Upstream, graph, table,
     unsupported,
 };
-use crate::{CompilerDiagnostic, Expr, Value};
+use crate::{CompilerDiagnostic, Expr};
 use feldera_sql_rel_model::{
     diagnostics::{DiagnosticBoundary, WarningPolicy},
     expression_objects::ValueUse,
@@ -42,25 +42,13 @@ pub(super) fn register(
         };
         let ident = crate::local_name(variable)?;
         let (name, spelling) = table::identifier(ident);
-        if !WarningPolicy::supports(&name.name) || !assigned.insert(name.name.clone()) {
-            return Err(unsupported("expected a distinct warning setting"));
+        if !assigned.insert(name.name.clone()) {
+            return Err(unsupported("repeated SQL setting"));
         }
-        let [Expr::Value(literal)] = values.as_slice() else {
-            return Err(unsupported("expected a boolean warning setting"));
+        let [expr] = values.as_slice() else {
+            return Err(unsupported("expected a single SET value"));
         };
-        let Value::Boolean(enabled) = literal.value else {
-            return Err(unsupported("expected a boolean warning setting"));
-        };
-        policy.set(&name.name, enabled);
-        let ty = graph::insert_type(
-            &mut program.table.type_table,
-            SqlType {
-                kind: TypeKind::Boolean {},
-                nullable: false,
-                origin: Origin::Absent {},
-            },
-        );
-        let root = graph::append_literal(program, ty, LiteralValue::Boolean { value: enabled });
+        let (root, pretty, diagnostic) = setting_literal(program, tokens, expr)?;
         let environment =
             graph::reserve_environment(program, |owner| matches!(owner, InputOwner::Constant {}))?;
         let values = program.expressions.value_uses.len() as u32;
@@ -68,11 +56,15 @@ pub(super) fn register(
             environment,
             roots: vec![root],
         });
-        let sql_value = if enabled { "TRUE" } else { "FALSE" };
+        let enabled = program
+            .setting_value(&name.name, values)
+            .map_err(unsupported)?
+            .enabled();
+        policy.set(&name.name, enabled);
         let mut source = StatementText {
             position: tokens.range()?,
-            pretty: format!("SET {} = {sql_value}", spelling.spelling(true)),
-            diagnostic: format!("SET {} = {sql_value}", spelling.spelling(false)),
+            pretty: format!("SET {} = {pretty}", spelling.spelling(true)),
+            diagnostic: format!("SET {} = {diagnostic}", spelling.spelling(false)),
         }
         .source("SET_OPTION");
         source.position_internal = None;
@@ -91,6 +83,38 @@ pub(super) fn register(
     );
     program.statements.splice(0..0, settings);
     Ok(policy)
+}
+
+fn setting_literal(
+    program: &mut Program,
+    tokens: &DeclarationTokens<'_>,
+    expr: &Expr,
+) -> Result<(feldera_sql_rel_model::expressions::ExprId, String, String), Failure> {
+    if let Expr::Identifier(ident) = expr {
+        // ON is a keyword in the Calcite grammar. OFF is an ordinary identifier.
+        let (enabled, text) = match ident.value.to_ascii_lowercase().as_str() {
+            "on" if ident.quote_style.is_none() => (true, "ON"),
+            "off" if ident.quote_style.is_none() => (false, "off"),
+            _ => return Err(unsupported("expected ON or OFF in SET")),
+        };
+        let ty = graph::insert_type(
+            &mut program.table.type_table,
+            SqlType {
+                kind: TypeKind::Boolean {},
+                nullable: false,
+                origin: Origin::Absent {},
+            },
+        );
+        let root = graph::append_literal(program, ty, LiteralValue::Boolean { value: enabled });
+        return Ok((root, format!("`{text}`"), text.to_owned()));
+    }
+    let cell = super::literal::Cell::parse(expr)?;
+    let (root, _) = cell.emit(program, tokens, expr)?;
+    Ok((
+        root,
+        cell.text.render(true).into_owned(),
+        cell.text.render(false).into_owned(),
+    ))
 }
 
 /// Apply SET to the warnings emitted at each phase of binding, keeping the

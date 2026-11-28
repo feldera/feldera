@@ -40,8 +40,9 @@ pub fn preview_schema_and_diagnostics(
                 policy.set(
                     &name.name,
                     program
-                        .warning_setting(&name.name, *values)
-                        .map_err(unsupported)?,
+                        .setting_value(&name.name, *values)
+                        .map_err(unsupported)?
+                        .enabled(),
                 );
             }
             Statement::CreateTable { schema, .. } => {

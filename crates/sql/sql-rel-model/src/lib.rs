@@ -26,6 +26,7 @@ pub mod program;
 pub mod relation_metadata;
 pub mod relation_properties;
 pub mod search;
+pub mod settings;
 pub mod source;
 pub mod statements;
 mod typed_literals;
