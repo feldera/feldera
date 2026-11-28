@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 from benchmark_bound_gen2 import compare, compare_circuit, direct
-from compile_bound_gen2 import compile_program
+from compile_bound_gen2 import CompilationProfile, add_profile_options, compile_program
 from run_determinism import file_digest
 from validate_table_lowering import compare_checkpoints
 from validate_bound_programs import (
@@ -187,12 +187,11 @@ CASES = {
 }
 
 
-def validate(output, compiler, comparator, classpath, engine="gen2", incremental=False):
+def validate(output, compiler, comparator, classpath, engine="gen2", incremental=False, pipeline_profile=False):
+    profile = CompilationProfile(engine, incremental, pipeline_profile)
     output.mkdir()
     engine_flags = ["--gen2"] if engine == "gen2" else []
-    mode_flags = ["-i"] if incremental else []
-    engine_flags.extend(mode_flags)
-    circuit = "circuit.json" if engine == "gen2" else "circuit.rs"
+    engine_flags.extend(profile.flags(rust=False))
     records = []
     for case, sql in CASES.items():
         directory = output / case
@@ -201,7 +200,7 @@ def validate(output, compiler, comparator, classpath, engine="gen2", incremental
         source.write_text(sql)
         bound = directory / "input.s1.json"
         with bound.open("xb") as stream:
-            subprocess.run([compiler, "--engine", engine, *mode_flags, "--emit-s1", source], stdout=stream, check=True)
+            subprocess.run([compiler, "--engine", engine, *profile.flags(rust=True), "--emit-s1", source], stdout=stream, check=True)
         revision = "detached-lowering"
         java = ["java", "-ea", "-cp", classpath]
         golden = directory / "java"
@@ -228,11 +227,11 @@ def validate(output, compiler, comparator, classpath, engine="gen2", incremental
             artifacts.mkdir()
             subprocess.run([*java, "org.dbsp.sqlCompiler.CompilerMain", *engine_flags,
                             "--dump-producer-commit", revision, "--dump-runtime-abi", revision,
-                            "--errors", artifacts / "diagnostics.txt", "-o", artifacts / circuit,
+                            "--errors", artifacts / "diagnostics.txt", "-o", profile.circuit_output(artifacts),
                             "--js", artifacts / "schema.json", "--dataflow", artifacts / "dataflow.json",
                             *args], check=True)
         expected, resumed = directory / "direct", directory / "rust-resumed"
-        compare_circuit(expected, resumed, comparator, engine)
+        compare_circuit(expected, resumed, comparator, engine, profile.workspace)
         for artifact in ("schema.json", "dataflow.json"):
             if json.loads((expected / artifact).read_bytes()) != json.loads((resumed / artifact).read_bytes()):
                 raise ValueError(f"{case}: {artifact} differs after Rust lowering")
@@ -240,12 +239,14 @@ def validate(output, compiler, comparator, classpath, engine="gen2", incremental
             raise ValueError(f"{case}: diagnostics differ after Rust lowering")
         reference = directory / "java-compiled"
         candidate = directory / "rust-lowered"
-        direct(source, reference, classpath, engine, incremental)
-        compile_program(source, candidate, compiler, classpath, revision, rust_lowering=True, engine=engine, incremental=incremental)
-        compare(reference, candidate, comparator, engine)
+        direct(source, reference, classpath, engine, incremental, pipeline_profile)
+        compile_program(source, candidate, compiler, classpath, revision, rust_lowering=True, engine=engine,
+                        incremental=incremental, pipeline_profile=pipeline_profile)
+        compare(reference, candidate, comparator, engine, profile.workspace)
         records.append({"case": case, "source_sha256": file_digest(source), "s1_sha256": file_digest(bound),
                         "rust_s2_sha256": file_digest(actual), "java_s2_sha256": file_digest(golden / "s2.json")})
-    (output / "complete.json").write_text(json.dumps({"equal": True, "engine": engine, "incremental": incremental, "cases": records}, indent=2) + "\n")
+    (output / "complete.json").write_text(json.dumps({"equal": True, "engine": engine, "incremental": incremental or pipeline_profile,
+                                                      "pipeline_profile": pipeline_profile, "cases": records}, indent=2) + "\n")
 
 
 if __name__ == "__main__":
@@ -254,7 +255,7 @@ if __name__ == "__main__":
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--comparator", type=Path, required=True)
     parser.add_argument("--classpath", required=True)
-    parser.add_argument("-i", "--incremental", action="store_true")
+    add_profile_options(parser)
     parser.add_argument("--engine", choices=("classic", "gen2"), default="gen2")
     args = parser.parse_args()
-    validate(args.output, args.compiler, args.comparator, args.classpath, args.engine, args.incremental)
+    validate(args.output, args.compiler, args.comparator, args.classpath, args.engine, args.incremental, args.pipeline_profile)

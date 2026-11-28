@@ -9,7 +9,8 @@ mod schema;
 pub use schema::{preview_schema, preview_schema_and_diagnostics};
 
 pub use program::{
-    CompilationMode, Engine, bind_constant_program, bind_sql, bind_submissions, bind_table_program,
+    CompilationMode, Engine, SqlProfile, WorkspaceOutput, bind_constant_program, bind_sql,
+    bind_submissions, bind_table_program,
 };
 
 use feldera_sql_parser::{Statement, parse as parse_feldera};

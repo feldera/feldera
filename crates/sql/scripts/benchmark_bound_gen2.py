@@ -11,22 +11,25 @@ import time
 
 import benchmark_classic_build
 from benchmark_java_baseline import latency
-from compile_bound_gen2 import compile_program, optimizer_library, stages
+from benchmark_live_optimizer import artifact_json
+from compile_bound_gen2 import CompilationProfile, add_profile_options, compile_program, optimizer_library, stages
 from run_determinism import classpath_digest, file_digest
 
 
-def direct(source, output, classpath, engine="gen2", incremental=False):
+def direct(source, output, classpath, engine="gen2", incremental=False, pipeline_profile=False):
+    profile = CompilationProfile(engine, incremental, pipeline_profile)
     output.mkdir()
     engine_flags = ["--gen2"] if engine == "gen2" else []
-    if incremental:
-        engine_flags.append("-i")
-    circuit = "circuit.json" if engine == "gen2" else "circuit.rs"
+    engine_flags.extend(profile.flags(rust=False))
+    if not pipeline_profile:
+        engine_flags.append("--je")
+    circuit = profile.circuit_output(output)
     start = time.perf_counter_ns()
     subprocess.run([
         "java", "-ea", "-cp", classpath, "org.dbsp.sqlCompiler.CompilerMain", *engine_flags,
-        "--je", "--errors", output / "diagnostics.json",
+        "--errors", output / "diagnostics.json",
         "--js", output / "schema.json", "--dataflow", output / "dataflow.json",
-        "-o", output / circuit, source,
+        "-o", circuit, source,
     ], check=True)
     return time.perf_counter_ns() - start
 
@@ -44,20 +47,31 @@ def replay_diagnostic(diagnostic):
     return diagnostic
 
 
-def compare_circuit(reference, candidate, comparator, engine):
+def compare_circuit(reference, candidate, comparator, engine, workspace=False):
     if engine == "gen2":
         subprocess.run([comparator, reference / "circuit.json", candidate / "circuit.json"], check=True)
+    elif workspace:
+        def files(root):
+            return {p.relative_to(root): file_digest(p) for p in root.rglob("*") if p.is_file()}
+        expected = files(reference / "rust")
+        actual = files(candidate / "rust")
+        if (Path("Cargo.toml") not in expected or not any(p.name == "stubs.rs" for p in expected)
+                or not any(p.name == "main.rs" for p in expected)):
+            raise ValueError(f"{reference}: incomplete generated Cargo workspace")
+        if expected != actual:
+            differences = sorted(p for p in expected.keys() | actual.keys() if expected.get(p) != actual.get(p))
+            raise ValueError(f"{candidate}: generated workspace differs in {differences}")
     else:
         for name in ("circuit.rs", "stubs.rs"):
             if (reference / name).read_bytes() != (candidate / name).read_bytes():
                 raise ValueError(f"{candidate}: {name} differs from direct Java compilation")
 
 
-def compare(reference, candidate, comparator, engine="gen2"):
-    compare_circuit(reference, candidate, comparator, engine)
+def compare(reference, candidate, comparator, engine="gen2", workspace=False):
+    compare_circuit(reference, candidate, comparator, engine, workspace)
     for name in ("schema.json", "dataflow.json"):
-        expected = json.loads((reference / name).read_bytes())
-        actual = json.loads((candidate / "lowered" / name).read_bytes())
+        expected = artifact_json((reference / name).read_bytes())
+        actual = artifact_json((candidate / "lowered" / name).read_bytes())
         if expected != actual:
             raise ValueError(f"{candidate}: {name} differs from direct Java compilation")
     messages = (reference / "diagnostics.json").read_bytes().strip()
@@ -72,6 +86,9 @@ def benchmark(args):
         raise ValueError("Expected at least one sample and a nonnegative warmup count")
     if args.classic_build_target and args.engine != "classic":
         raise ValueError("--classic-build-target requires --engine classic")
+    compilation = CompilationProfile(args.engine, args.incremental, args.pipeline_profile)
+    if args.classic_build_target and not compilation.workspace and args.cargo_profile not in {"dev", "release"}:
+        raise ValueError(f"The generated multi-crate workspace defines the {args.cargo_profile} profile; use --pipeline-profile")
     args.output.mkdir()
     source = args.output / "input.sql"
     source.write_bytes(args.source.read_bytes())
@@ -83,19 +100,26 @@ def benchmark(args):
         "samples": args.samples, "warmups": args.warmups,
         "lowering": "Rust" if args.rust_lowering else "Java",
         "engine": args.engine,
-        "incremental": args.incremental,
+        "incremental": args.incremental or args.pipeline_profile,
+        "pipeline_profile": args.pipeline_profile,
         "tail": "sql2dbsp --s3-worker" if args.engine == "gen2" else "sql2dbsp --s3-worker and Java printer",
         "scope": "Fresh process per stage, warmed filesystem, ends at artifact emission",
     }
     profile["stages"] = stages(args.rust_lowering, args.rust_optimizer_passes, args.engine)
     if args.classic_build_target:
-        template = args.output / "build-template"
-        benchmark_classic_build.prepare_template(template)
+        if compilation.workspace:
+            template = None
+            lock = benchmark_classic_build.TEMPLATE.parents[1] / "Cargo.lock"
+        else:
+            template = args.output / "build-template"
+            benchmark_classic_build.prepare_template(template)
+            lock = template / "Cargo.lock"
         profile.update(
-            scope="Fresh compiler processes through Cargo linking, single-crate classic pipeline",
+            scope="Fresh compiler processes through Cargo linking",
             cargo_build={
                 "profile": args.cargo_profile, "shared_build_dir": str(args.classic_build_target.resolve()),
-                "incremental": False, "features": ["catalog"], "lock_sha256": file_digest(template / "Cargo.lock"),
+                "incremental": False, "generated_workspace": compilation.workspace,
+                "features": [] if compilation.workspace else ["catalog"], "seed_lock_sha256": file_digest(lock),
                 "rustc": subprocess.check_output(["rustc", "-Vv"], text=True),
                 "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
             },
@@ -119,11 +143,11 @@ def benchmark(args):
             for mode in order:
                 start = time.perf_counter_ns()
                 if mode == "direct_java":
-                    elapsed[mode] = direct(source, reference, args.classpath, args.engine, args.incremental)
+                    elapsed[mode] = direct(source, reference, args.classpath, args.engine, args.incremental, args.pipeline_profile)
                 else:
                     candidate_times = compile_program(
                         source, candidate, args.driver, args.classpath, args.revision,
-                        args.rust_lowering, args.rust_optimizer_passes, args.engine, args.incremental
+                        args.rust_lowering, args.rust_optimizer_passes, args.engine, args.incremental, args.pipeline_profile
                     )
                     elapsed[mode] = candidate_times["end_to_end"]
                 if args.classic_build_target:
@@ -134,7 +158,9 @@ def benchmark(args):
                     )
                     builds[mode]["sql_compilation_ns"] = elapsed[mode]
                     elapsed[mode] = finished - start
-            compare(reference, candidate, args.comparator, args.engine)
+            compare(reference, candidate, args.comparator, args.engine, compilation.workspace)
+            if builds and builds["direct_java"]["lock_sha256"] != builds["mixed"]["lock_sha256"]:
+                raise ValueError("Cargo selected different dependencies for the two builds")
             warmup = index < args.warmups
             record = {"pair": index, "warmup": warmup, "order": order, "elapsed_ns": elapsed}
             record["mixed_stage_ns"] = {k: v for k, v in candidate_times.items() if k != "end_to_end"}
@@ -157,11 +183,11 @@ if __name__ == "__main__":
     parser.add_argument("--comparator", required=True, type=Path)
     parser.add_argument("--classpath", required=True)
     parser.add_argument("--revision", required=True)
-    parser.add_argument("-i", "--incremental", action="store_true", help="generate an incremental circuit")
+    add_profile_options(parser)
     parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
     parser.add_argument("--classic-build-target", type=Path,
                         help="include Cargo linking, using this target directory for shared dependencies")
-    parser.add_argument("--cargo-profile", choices=("dev", "release"), default="release",
+    parser.add_argument("--cargo-profile", choices=("dev", "release", "optimized", "unoptimized", "optimized_symbols"), default="release",
                         help="Cargo profile for the linked classic binary (default: release)")
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--rust-lowering", action="store_true", help="time Rust lowering through S2")

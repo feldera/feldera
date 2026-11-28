@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import time
 
-from run_p2_runtime import TEMPLATE, standalone_manifest
+from run_p2_runtime import TEMPLATE, file_hash, standalone_manifest
 
 
 def prepare_template(directory):
@@ -28,35 +28,52 @@ def prepare_template(directory):
 def build(template, artifacts, shared_build_dir, target_dir, profile):
     start = time.perf_counter_ns()
     project = artifacts / "package"
-    shutil.copytree(template, project)
-    for output, source in (("circuit.rs", "lib.rs"), ("stubs.rs", "stubs.rs")):
-        shutil.copyfile(artifacts / output, project / "src" / source)
+    if template is None:
+        shutil.copytree(artifacts / "rust", project)
+        shutil.copyfile(TEMPLATE.parents[1] / "Cargo.lock", project / "Cargo.lock")
+        # The manager seeds a fresh workspace with the runtime lock. Cargo adds
+        # the generated, query-specific packages when resolving the workspace.
+        flags = ["--workspace"]
+        generated = {p.resolve() for p in project.glob("crates/*/Cargo.toml")}
+    else:
+        shutil.copytree(template, project)
+        for output, source in (("circuit.rs", "lib.rs"), ("stubs.rs", "stubs.rs")):
+            shutil.copyfile(artifacts / output, project / "src" / source)
+        flags = ["--locked", "--features", "catalog", "--bin", "sql_pipeline"]
+        generated = {(project / "Cargo.toml").resolve()}
     manifest = (project / "Cargo.toml").resolve()
     log = artifacts / "cargo.jsonl"
     with log.open("xb") as stream:
-        subprocess.run(["cargo", "build", "--locked", "--offline", "--features", "catalog",
-                        "--bin", "sql_pipeline", "--profile", profile, "--manifest-path", manifest,
+        subprocess.run(["cargo", "build", "--offline", *flags, "--profile", profile, "--manifest-path", manifest,
                         "--target-dir", target_dir, "--message-format=json-render-diagnostics"], check=True,
                        env={**os.environ, "CARGO_INCREMENTAL": "0",
                             "CARGO_BUILD_BUILD_DIR": str(shared_build_dir.resolve())}, stdout=stream)
     finished = time.perf_counter_ns()
-    targets = {}
+    built = set()
+    executables = []
+    libraries = 0
     rebuilt_dependencies = 0
     with log.open() as stream:
         for line in stream:
             record = json.loads(line)
             if record["reason"] != "compiler-artifact":
                 continue
-            if Path(record["manifest_path"]) == manifest:
+            package = Path(record["manifest_path"])
+            if package in generated:
                 if record["fresh"]:
                     raise ValueError(f"Cargo reused the measured pipeline target: {record['target']['name']}")
-                for kind in record["target"]["kind"]:
-                    targets[kind] = record["executable"]
+                built.add(package)
+                if "bin" in record["target"]["kind"]:
+                    executables.append(Path(record["executable"]))
+                elif "lib" in record["target"]["kind"]:
+                    libraries += 1
             elif not record["fresh"]:
                 rebuilt_dependencies += 1
-    if (set(targets) != {"bin", "lib"} or not targets["bin"]
-            or not Path(targets["bin"]).is_relative_to(target_dir.resolve())
-            or not Path(targets["bin"]).is_file()):
-        raise ValueError(f"Cargo did not compile and link the measured pipeline: {targets}")
+    if built != generated or libraries == 0 or len(executables) != 1:
+        raise ValueError(f"Incomplete pipeline build: missing crates {generated - built}, binaries {executables}")
+    executable = executables[0]
+    if not executable.is_relative_to(target_dir.resolve()) or not executable.is_file():
+        raise ValueError(f"Missing pipeline executable at {executable}")
     return finished, {"cargo_build_ns": finished - start, "rebuilt_dependency_artifacts": rebuilt_dependencies,
-                      "executable": targets["bin"]}
+                      "generated_crates": len(built), "lock_sha256": file_hash(project / "Cargo.lock"),
+                      "executable": str(executable)}

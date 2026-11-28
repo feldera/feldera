@@ -2,12 +2,53 @@
 """Compile SQL from Rust binding through classic or Gen-2 artifact emission."""
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+
+
+@dataclass(frozen=True)
+class CompilationProfile:
+    engine: str = "gen2"
+    incremental: bool = False
+    pipeline: bool = False
+
+    def __post_init__(self):
+        if self.engine not in {"classic", "gen2"}:
+            raise ValueError(f"Unknown compiler engine: {self.engine}")
+
+    @property
+    def workspace(self):
+        return self.pipeline and self.engine == "classic"
+
+    def flags(self, *, rust):
+        if self.pipeline:
+            flags = ["--pipeline-profile"] if rust else ["-i", "--alltables", "--ignoreOrder", "--je"]
+        else:
+            flags = ["-i"] if self.incremental else []
+        if self.workspace:
+            runtime = Path(__file__).resolve().parents[3]
+            flags += (["--workspace", "sql_pipeline", runtime] if rust
+                      else ["--crates", "sql_pipeline", "--runtime", runtime])
+        return flags
+
+    def circuit_output(self, directory):
+        if self.workspace:
+            output = directory / "rust"
+            (output / "crates").mkdir(parents=True)
+            return output
+        return directory / ("circuit.json" if self.engine == "gen2" else "circuit.rs")
+
+
+def add_profile_options(parser):
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("-i", "--incremental", action="store_true", help="generate an incremental circuit")
+    modes.add_argument("--pipeline-profile", action="store_true",
+                       help="use the pipeline manager's SQL flags and classic multi-crate output")
 
 
 def optimizer_library(driver):
@@ -29,9 +70,8 @@ def stages(rust_lowering, rust_optimizer_passes, engine="gen2"):
 
 
 def compile_program(source, output, driver, classpath, revision, rust_lowering=False,
-                    rust_optimizer_passes=False, engine="gen2", incremental=False):
-    if engine not in {"gen2", "classic"}:
-        raise ValueError(f"Unknown compiler engine: {engine}")
+                    rust_optimizer_passes=False, engine="gen2", incremental=False, pipeline_profile=False):
+    profile = CompilationProfile(engine, incremental, pipeline_profile)
     library = optimizer_library(driver) if rust_optimizer_passes else None
     output.mkdir()
     timings = {}
@@ -47,15 +87,14 @@ def compile_program(source, output, driver, classpath, revision, rust_lowering=F
 
     start = time.perf_counter_ns()
     bound = output / "bound.json"
-    mode_flags = ["-i"] if incremental else []
-    run("rust_parse_and_bind", [driver, "--engine", engine, *mode_flags, "--emit-s1", source], bound)
+    run("rust_parse_and_bind", [driver, "--engine", engine, *profile.flags(rust=True), "--emit-s1", source], bound)
     middle = output / "lowered"
     lowered = middle / "s2.json"
     java = ["java", "-ea", "-cp", classpath]
     replay = [*java, "org.dbsp.sqlCompiler.compiler.sql.tools.BoundProgramReplay", bound, middle, revision]
     identity = ["--dump-producer-commit", revision, "--dump-runtime-abi", revision]
     engine_flags = ["--gen2"] if engine == "gen2" else []
-    engine_flags.extend(mode_flags)
+    engine_flags.extend(profile.flags(rust=False))
     if rust_lowering:
         middle.mkdir()
         run("rust_lower", [driver, "--lower-s1", revision, revision, bound], lowered)
@@ -93,13 +132,14 @@ def compile_program(source, output, driver, classpath, revision, rust_lowering=F
     else:
         timings["rust_s3_serialization"] = time.perf_counter_ns() - emit_start
         run("java_classic_emission", [*java, "org.dbsp.sqlCompiler.CompilerMain", *identity,
-            *mode_flags, "--read-s3", ready / "s3.json", "-o", output / "circuit.rs"])
+            *engine_flags, "--read-s3", ready / "s3.json", "-o", profile.circuit_output(output)])
     timings["end_to_end"] = time.perf_counter_ns() - start
     pipeline = stages(rust_lowering, rust_optimizer_passes, engine)
     (output / "complete.json").write_text(json.dumps({
         "compiler": f"Rust binder, {engine} output, optimizer: {pipeline['optimize']}",
         "engine": engine,
-        "incremental": incremental,
+        "incremental": incremental or pipeline_profile,
+        "pipeline_profile": pipeline_profile,
         "stages": pipeline,
         "lowering": "Rust" if rust_lowering else "Java",
         "source": str(source), "revision": revision, "elapsed_ns": timings,
@@ -114,11 +154,11 @@ if __name__ == "__main__":
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--classpath", required=True, help="Java compiler jar and test classes")
     parser.add_argument("--revision", required=True)
-    parser.add_argument("-i", "--incremental", action="store_true", help="generate an incremental circuit")
+    add_profile_options(parser)
     parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
     parser.add_argument("--rust-lowering", action="store_true", help="run the Rust S1-to-S2 lowerer")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="load the sql-opt-jni library beside the driver for circuit optimization")
     args = parser.parse_args()
     compile_program(args.source, args.output, args.driver, args.classpath, args.revision,
-                    args.rust_lowering, args.rust_optimizer_passes, args.engine, args.incremental)
+                    args.rust_lowering, args.rust_optimizer_passes, args.engine, args.incremental, args.pipeline_profile)

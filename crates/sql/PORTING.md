@@ -132,7 +132,24 @@ python3 crates/sql/scripts/benchmark_bound_gen2.py query.sql /tmp/classic-bench 
   --revision "$(git rev-parse HEAD)" --rust-lowering --rust-optimizer-passes
 ```
 
-Each side builds a fresh single-crate pipeline against the checkout's static
+Pass `--pipeline-profile` to benchmark the pipeline manager's SQL options, including
+incremental circuits, retained unused inputs, ignored output ordering and
+structured diagnostics. On classic it also selects the generated multi-crate
+workspace. The runner compares every generated source and manifest, seeds
+each workspace with the runtime lockfile, then builds all generated crates.
+The two resolved lockfiles must match. On Gen-2 this profile emits the circuit
+JSON that the runtime consumes.
+
+```sh
+python3 crates/sql/scripts/benchmark_bound_gen2.py query.sql /tmp/classic-pipeline-bench \
+  --engine classic --pipeline-profile --classic-build-target /tmp/feldera-cargo \
+  --cargo-profile optimized --rust-lowering --rust-optimizer-passes \
+  --driver "$compiler" --comparator target/release/sql-difftest \
+  --classpath "$classpath" --revision "$(git rev-parse HEAD)"
+```
+
+Use `-i` for an incremental circuit with the standalone compiler defaults.
+In the single-crate benchmark, each side builds a fresh pipeline against the checkout's static
 connector server, with the SQL test crate's `catalog` feature. The runner
 resolves a shared lockfile before timing and disables incremental compilation.
 It verifies that Cargo compiled the generated library and linked the binary

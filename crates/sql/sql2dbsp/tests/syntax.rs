@@ -84,8 +84,72 @@ fn engine_selection_survives_detached_lowering() {
 }
 
 #[test]
+fn pipeline_profile_retains_input_and_workspace_options_on_replay() {
+    let sql = "CREATE TABLE spare(x INT); CREATE VIEW v AS SELECT 1;";
+    let args = [
+        "--engine",
+        "classic",
+        "--pipeline-profile",
+        "--workspace",
+        "pipeline",
+        "/runtime folder",
+        "--bind-submissions",
+        "-",
+    ];
+    let request =
+        serde_json::json!({"id": "test", "submissions": [{"sql": sql, "batch": 0, "many": true}]});
+    let bound = invoke_with_args(&args, &request.to_string());
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let s2 = invoke_with_args(
+        &["--lower-s1", "build", "abi", "-"],
+        std::str::from_utf8(&bound.stdout).unwrap(),
+    );
+    assert!(
+        s2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    let s2: serde_json::Value = serde_json::from_slice(&s2.stdout).unwrap();
+    let options = &s2["options"];
+    for flag in [
+        "incrementalize",
+        "generateInputForEveryTable",
+        "ignoreOrderBy",
+    ] {
+        assert_eq!(options["languageOptions"][flag], true);
+    }
+    assert_eq!(options["ioOptions"]["multiCrates"], true);
+    assert_eq!(options["ioOptions"]["emitJsonErrors"], true);
+    assert_eq!(options["ioOptions"]["runtimePath"], "/runtime folder");
+    assert_eq!(
+        invoke_with_args(
+            &[
+                "--engine",
+                "gen2",
+                "--workspace",
+                "pipeline",
+                "/runtime",
+                "--emit-s1",
+                "-"
+            ],
+            sql
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+}
+
+#[test]
 fn checks_full_submissions_and_reports_the_original_error_line() {
-    let valid = invoke("--check-syntax", "CREATE TABLE readings (sensor INT, temp INT);\nCREATE VIEW hot AS SELECT sensor FROM readings WHERE temp > 20;");
+    let valid = invoke(
+        "--check-syntax",
+        "CREATE TABLE readings (sensor INT, temp INT);\nCREATE VIEW hot AS SELECT sensor FROM readings WHERE temp > 20;",
+    );
     assert!(
         valid.status.success(),
         "{}",
@@ -138,10 +202,12 @@ fn advisory_preview_distinguishes_sql_errors_from_unsupported_programs() {
         let error = preview(sql);
         assert_eq!(error["status"], "error");
         assert_eq!(error["messages"][0]["error_type"], class);
-        assert!(error["messages"][0]["snippet"]
-            .as_str()
-            .unwrap()
-            .contains('^'));
+        assert!(
+            error["messages"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains('^')
+        );
     }
     let unsupported = preview("CREATE VIEW v AS SELECT * FROM a JOIN b ON a.x = b.x;");
     assert_eq!(unsupported["status"], "unsupported");
@@ -210,12 +276,14 @@ fn insert_array_retains_its_element_values_and_source_range() {
         })
         .collect();
     assert_eq!(values, ["5", "-2", "5"]);
-    assert!(!invoke(
-        "--emit-s1",
-        "CREATE TABLE t(v INT); INSERT INTO t VALUES (ARRAY[1]);"
-    )
-    .status
-    .success());
+    assert!(
+        !invoke(
+            "--emit-s1",
+            "CREATE TABLE t(v INT); INSERT INTO t VALUES (ARRAY[1]);"
+        )
+        .status
+        .success()
+    );
 }
 
 #[test]
@@ -253,7 +321,7 @@ fn supplementary_literals_share_the_operator_but_keep_their_positions() {
 
 #[test]
 fn insert_values_keep_submission_ranges_and_destination_order() {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     let request = json!({"id":"insert", "submissions":[
         {"sql":"CREATE TABLE t(a INT, b BOOLEAN NOT NULL)", "many":false, "batch":0},
         {"sql":"-- load rows\nINSERT INTO t(B,A) VALUES (TRUE, NULL), (FALSE, 9)", "many":false, "batch":0},
@@ -330,9 +398,11 @@ fn refuses_the_wrong_stage_version_and_engine_before_emission() {
     let artifacts: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(artifacts["checkpoint"], classic);
     assert!(artifacts.get("circuit").is_none());
-    assert!(!invoke("--s3-to-gen2", &classic.to_string())
-        .status
-        .success());
+    assert!(
+        !invoke("--s3-to-gen2", &classic.to_string())
+            .status
+            .success()
+    );
     for (path, value) in [
         ("/stage", "S2-subset".into()),
         ("/schema_version", 3.into()),
@@ -414,7 +484,7 @@ fn deep_checkpoint_artifacts_preserve_definitions_and_exact_literals() {
 
 #[test]
 fn binding_submissions_preserves_the_api_source_and_batch_boundary() {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     let mut request = json!({"id":"separate-calls", "submissions":[
         {"sql":"CREATE TABLE readings (v INT)\n", "many":false, "batch":0},
@@ -430,8 +500,10 @@ fn binding_submissions_preserves_the_api_source_and_batch_boundary() {
     );
     let bound: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(bound["id"], "separate-calls");
-    assert_eq!(bound["context"]["sources"]["program"],
-        "CREATE TABLE readings (v INT)\n\nCREATE VIEW result AS SELECT v FROM readings; CREATE VIEW fixed AS SELECT 5 AS x\n");
+    assert_eq!(
+        bound["context"]["sources"]["program"],
+        "CREATE TABLE readings (v INT)\n\nCREATE VIEW result AS SELECT v FROM readings; CREATE VIEW fixed AS SELECT 5 AS x\n"
+    );
     assert_eq!(bound["statements"][4]["source"]["position"]["line"], 2);
     request["submissions"][1]["batch"] = 1.into();
     let output = run(&request);
@@ -468,10 +540,12 @@ fn worker_publishes_resource_limits_without_artifacts() {
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(result.join("result.json")).unwrap()).unwrap();
     assert_eq!(record["status"], "resource_limit", "{record}");
-    assert!(record["reason"]
-        .as_str()
-        .unwrap()
-        .contains("Optimizer input exceeds the limit"));
+    assert!(
+        record["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Optimizer input exceeds the limit")
+    );
     assert_eq!(std::fs::read_dir(result).unwrap().count(), 1);
 }
 
@@ -517,7 +591,12 @@ fn public_view_reports_each_interval_column() {
         assert_eq!(message["warning"], false);
         assert_eq!(message["start_line_number"], 1);
         assert_eq!(message["start_column"], 13);
-        assert_eq!(message["message"], format!("Column '{name}' of view 'v' has type 'INTERVAL {unit} NOT NULL' which is currently not allowed in a view."));
+        assert_eq!(
+            message["message"],
+            format!(
+                "Column '{name}' of view 'v' has type 'INTERVAL {unit} NOT NULL' which is currently not allowed in a view."
+            )
+        );
     }
     assert_eq!(messages[2]["error_type"], "Compilation error");
     assert_eq!(messages[2]["message"], "Stopping compilation due to errors");
@@ -552,7 +631,9 @@ fn warning_promotion_preserves_validation_order() {
     }
     let connectors =
         r#" WITH ('connectors' = '[{"transport":{"name":"postgres_input","config":{}}}]')"#;
-    let sql = format!("CREATE TABLE t(x INT){connectors}; CREATE TABLE u(x INT){connectors}; SET FELDERA_WARNINGS_ARE_ERRORS = TRUE;");
+    let sql = format!(
+        "CREATE TABLE t(x INT){connectors}; CREATE TABLE u(x INT){connectors}; SET FELDERA_WARNINGS_ARE_ERRORS = TRUE;"
+    );
     let result = messages(&sql);
     assert_eq!(result.len(), 3);
     assert_eq!(result[0]["error_type"], "Unnamed connector");

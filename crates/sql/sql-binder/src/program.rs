@@ -78,9 +78,25 @@ pub enum Engine {
 
 /// SQL compilation options carried through binding and circuit generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CompilationMode {
+pub struct CompilationMode<'a> {
     pub engine: Engine,
-    pub incremental: bool,
+    pub profile: SqlProfile,
+    pub workspace: Option<WorkspaceOutput<'a>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlProfile {
+    Batch,
+    Incremental,
+    /// The pipeline manager requests incremental circuits, all inputs, unordered output
+    /// and structured diagnostics.
+    Pipeline,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceOutput<'a> {
+    pub crate_name: &'a str,
+    pub runtime_path: &'a str,
 }
 
 /// Bind with the default Gen-2 system catalog.
@@ -97,7 +113,8 @@ impl Engine {
     pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
         CompilationMode {
             engine: self,
-            incremental: false,
+            profile: SqlProfile::Batch,
+            workspace: None,
         }
         .bind_sql(id, source)
     }
@@ -109,13 +126,14 @@ impl Engine {
     ) -> Result<Program, Failure> {
         CompilationMode {
             engine: self,
-            incremental: false,
+            profile: SqlProfile::Batch,
+            workspace: None,
         }
         .bind_submissions(id, submissions)
     }
 }
 
-impl CompilationMode {
+impl CompilationMode<'_> {
     /// Bind a file or the whole contents of standard input.
     pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
         let sql = source.trim_end_matches('\n');
@@ -154,7 +172,7 @@ impl CompilationMode {
 }
 
 fn bind_statements(
-    mode: CompilationMode,
+    mode: CompilationMode<'_>,
     id: String,
     statements: &[ParsedStatement],
     starts: &[crate::Location],
@@ -163,8 +181,26 @@ fn bind_statements(
 ) -> Result<Program, Failure> {
     let mut prelude: Program = serde_json::from_str(include_str!("system_catalog.json"))
         .map_err(|e| unsupported(format!("invalid compiler system catalog: {e}")))?;
-    prelude.context.options.io.gen2 = mode.engine == Engine::Gen2;
-    prelude.context.options.language.incrementalize = mode.incremental;
+    let options = &mut prelude.context.options;
+    options.io.gen2 = mode.engine == Engine::Gen2;
+    options.language.incrementalize = mode.profile != SqlProfile::Batch;
+    if mode.profile == SqlProfile::Pipeline {
+        options.language.generate_input_for_every_table = true;
+        options.language.ignore_order_by = true;
+        options.io.emit_json_errors = true;
+    }
+    if let Some(workspace) = mode.workspace {
+        if mode.engine != Engine::Classic
+            || workspace.crate_name.is_empty()
+            || workspace.runtime_path.is_empty()
+        {
+            return Err(unsupported(
+                "workspace output requires a classic engine, crate name and runtime path",
+            ));
+        }
+        options.io.crates = workspace.crate_name.into();
+        options.io.runtime_path = workspace.runtime_path.into();
+    }
     match statements {
         [ParsedStatement::Upstream(statement)]
             if matches!(statement.as_ref(), Upstream::CreateView(_)) =>

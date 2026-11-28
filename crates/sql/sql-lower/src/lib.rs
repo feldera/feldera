@@ -67,27 +67,30 @@ pub fn lower_program(
         .map_err(|e| Error(e.to_string()))?;
     let mut checkpoint: Value = serde_json::from_str(include_str!("system.s2.json"))
         .map_err(|e| Error(format!("invalid compiler system circuit: {e}")))?;
-    // Both engines share the initial system circuit. The selected target travels
-    // with S2 so that the optimizer and printer use the corresponding conventions.
-    checkpoint["options"]["ioOptions"]["gen2"] = program.context.options.io.gen2.into();
-    // S2 precedes incrementalization. The optimizer reads the requested mode
-    // from these options before it constructs the incremental circuit at S3.
-    checkpoint["options"]["languageOptions"]["incrementalize"] =
-        program.context.options.language.incrementalize.into();
     system::check_catalog(program, &checkpoint["circuit"])?;
     let options =
         serde_json::to_value(&program.context.options).map_err(|e| Error(e.to_string()))?;
+    // These options select the optimizer and emitter behavior after S2. Ordered
+    // queries that need sort operators still go through the normal relation checks.
+    for key in [
+        "incrementalize",
+        "generateInputForEveryTable",
+        "ignoreOrderBy",
+    ] {
+        checkpoint["options"]["languageOptions"][key] = options["languageOptions"][key].clone();
+    }
+    for key in ["gen2", "runtimePath", "emitJsonErrors"] {
+        checkpoint["options"]["ioOptions"][key] = options["ioOptions"][key].clone();
+    }
+    let multi_crates = !program.context.options.io.crates.is_empty();
+    checkpoint["options"]["ioOptions"]["multiCrates"] = multi_crates.into();
     for group in ["languageOptions", "ioOptions"] {
         for (key, expected) in checkpoint["options"][group]
             .as_object()
             .expect("system profile")
         {
             let actual = if key == "multiCrates" {
-                Value::Bool(
-                    options[group]["crates"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty()),
-                )
+                Value::Bool(multi_crates)
             } else {
                 options[group][key].clone()
             };

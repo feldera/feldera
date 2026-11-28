@@ -6,7 +6,7 @@ mod diagnostics;
 mod hybrid;
 mod worker;
 
-use feldera_sql_binder::{CompilationMode, Engine};
+use feldera_sql_binder::{CompilationMode, Engine, SqlProfile, WorkspaceOutput};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -18,8 +18,8 @@ use std::{
 
 const USAGE: &str =
     "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --preview | --schema | --emit-plan) FILE
-       sql2dbsp [--engine classic|gen2] [-i] (--emit-s1 | --bind-submissions) FILE
-       sql2dbsp [--engine classic|gen2] [-i] --emit-s2 PRODUCER RUNTIME_ABI FILE
+       sql2dbsp [--engine classic|gen2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions) FILE
+       sql2dbsp [--engine classic|gen2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
        sql2dbsp --s3-worker PRODUCER RUNTIME_ABI CHECKPOINT NEW_ATTEMPT_DIR
@@ -66,11 +66,11 @@ enum Command<'a> {
     Format,
     Preview,
     Schema,
-    Bind(CompilationMode),
-    Submissions(CompilationMode),
+    Bind(CompilationMode<'a>),
+    Submissions(CompilationMode<'a>),
     Plan,
     Lower {
-        source_mode: Option<CompilationMode>,
+        source_mode: Option<CompilationMode<'a>>,
         producer: &'a str,
         runtime: &'a str,
     },
@@ -81,7 +81,8 @@ impl<'a> Command<'a> {
     fn parse(args: &'a [OsString]) -> Option<(Self, &'a OsStr)> {
         let mut remaining = args;
         let mut engine = None;
-        let mut incremental = false;
+        let mut profile = None;
+        let mut workspace = None;
         loop {
             match remaining {
                 [flag, value, rest @ ..] if flag == "--engine" && engine.is_none() => {
@@ -92,14 +93,25 @@ impl<'a> Command<'a> {
                     });
                     remaining = rest;
                 }
-                [flag, rest @ ..] if flag == "-i" && !incremental => {
-                    incremental = true;
+                [flag, rest @ ..] if flag == "-i" && profile.is_none() => {
+                    profile = Some(SqlProfile::Incremental);
+                    remaining = rest;
+                }
+                [flag, rest @ ..] if flag == "--pipeline-profile" && profile.is_none() => {
+                    profile = Some(SqlProfile::Pipeline);
+                    remaining = rest;
+                }
+                [flag, name, path, rest @ ..] if flag == "--workspace" && workspace.is_none() => {
+                    workspace = Some(WorkspaceOutput {
+                        crate_name: name.to_str()?,
+                        runtime_path: path.to_str()?,
+                    });
                     remaining = rest;
                 }
                 _ => break,
             }
         }
-        if (engine.is_some() || incremental)
+        if remaining.len() != args.len()
             && !matches!(
                 remaining.first()?.to_str()?,
                 "--emit-s1" | "--emit-s2" | "--bind-submissions"
@@ -107,9 +119,13 @@ impl<'a> Command<'a> {
         {
             return None;
         }
+        if workspace.is_some() && engine != Some(Engine::Classic) {
+            return None;
+        }
         let compilation = CompilationMode {
             engine: engine.unwrap_or(Engine::Gen2),
-            incremental,
+            profile: profile.unwrap_or(SqlProfile::Batch),
+            workspace,
         };
         match remaining {
             [mode, state, file] if mode == "--insert-limiters" => {
