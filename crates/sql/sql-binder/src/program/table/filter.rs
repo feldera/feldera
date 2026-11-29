@@ -4,9 +4,7 @@ mod comparison;
 mod points;
 pub(super) mod range;
 
-use super::{
-    ProjectInput, ProjectValue, QueryText, TableColumn, TableOperand, column_ordinal, render_column,
-};
+use super::{ProjectInput, ProjectValue, QueryText, TableOperand};
 use crate::{
     Expr, Failure, Value,
     frel::CALCITE,
@@ -15,7 +13,6 @@ use crate::{
 };
 use feldera_sql_rel_model::{
     expression_objects::ObjectPosition,
-    program::Program,
     source::Origin,
     types::{SqlType, TypeKind},
 };
@@ -110,29 +107,6 @@ pub(super) fn render_terms(
             operand(right, rhs.pretty, true)
         ),
     })
-}
-
-pub(super) fn bind(
-    program: &mut Program,
-    expression: &Expr,
-    columns: &[TableColumn],
-    qualifier: &str,
-    tokens: &DeclarationTokens<'_>,
-) -> Result<Predicate, Failure> {
-    let column = |expression: &Expr| {
-        let field = column_ordinal(expression, columns, qualifier)?;
-        let column = &columns[field];
-        let (pretty, diagnostic) = render_column(qualifier, &column.name.name);
-        Ok::<_, Failure>((
-            ProjectInput {
-                field: field as u32,
-                ty: column.ty,
-            },
-            pretty,
-            diagnostic,
-        ))
-    };
-    bind_columns(&mut program.table.type_table, expression, tokens, column)
 }
 
 pub(super) fn bind_columns(

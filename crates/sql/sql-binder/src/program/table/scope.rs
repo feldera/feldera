@@ -127,9 +127,14 @@ impl<'a> Scope<'a> {
         ordinal: usize,
     ) -> Result<Projection, Failure> {
         match self {
-            Self::Table(columns, qualifier) => {
-                bind_field(program, expr, alias, columns, qualifier, tokens, ordinal)
-            }
+            Self::Table(columns, qualifier) => bind_field(
+                program,
+                expr,
+                alias,
+                super::ColumnReferences::validated(columns, qualifier),
+                tokens,
+                ordinal,
+            ),
             Self::Join(fields) => Ok(resolve(fields, expr, tokens)?.project(alias)),
         }
     }

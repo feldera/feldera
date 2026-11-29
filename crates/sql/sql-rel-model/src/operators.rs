@@ -9,12 +9,14 @@ mod arrays_overlap;
 mod date_diff;
 mod extract;
 mod float_predicate;
+mod json;
 mod text_function;
 mod truncation;
 pub use array_transform::ArrayTransform;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
 pub use float_predicate::FloatPredicate;
+pub use json::JsonFunction;
 pub use text_function::TextFunction;
 pub use truncation::Truncation;
 
@@ -164,6 +166,7 @@ pub const MAKE_TIMESTAMP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.cal
 /// Feldera scalar calls that keep their validated argument types until runtime lowering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeFunction {
+    Json(JsonFunction),
     ArraysOverlap,
     ArraySlice,
     Blackbox,
@@ -181,12 +184,13 @@ impl RuntimeFunction {
             "MAKE_DATE" => Some(Self::MakeDate),
             "MAKE_TIME" => Some(Self::MakeTime),
             "MAKE_TIMESTAMP" => Some(Self::MakeTimestamp),
-            _ => None,
+            _ => JsonFunction::named(name).map(Self::Json),
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Json(function) => function.name(),
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
             Self::Blackbox => "BLACKBOX",
@@ -198,6 +202,7 @@ impl RuntimeFunction {
 
     pub fn key(self) -> &'static str {
         match self {
+            Self::Json(function) => function.key(),
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
             Self::Blackbox => BLACKBOX_KEY,
@@ -222,7 +227,7 @@ impl RuntimeFunction {
 
     pub fn arity(self) -> usize {
         match self {
-            Self::Blackbox => 1,
+            Self::Blackbox | Self::Json(_) => 1,
             Self::ArraysOverlap => 2,
             Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,
             Self::MakeTimestamp => 6,
@@ -240,6 +245,7 @@ impl RuntimeFunction {
             return None;
         }
         match self {
+            Self::Json(function) => function.result(types.types.get(arguments[0].0 as usize)?),
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
             Self::Blackbox => types.types.get(arguments[0].0 as usize).cloned(),

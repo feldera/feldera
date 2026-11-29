@@ -22,6 +22,24 @@ use feldera_sql_rel_model::{
 use sqlparser_064::ast::{CastKind, UnaryOperator};
 use std::borrow::Cow;
 
+/// The Java parser wraps supplementary character literals before validation.
+/// An enclosing call copied by that rewrite retains its unresolved SQL spelling.
+pub(super) fn has_supplementary_string(expression: &impl sqlparser_064::ast::Visit) -> bool {
+    use std::ops::ControlFlow;
+    sqlparser_064::ast::visit_expressions(expression, |expr| {
+        if let Expr::Value(literal) = expr
+            && let Value::SingleQuotedString(text)
+            | Value::UnicodeStringLiteral(text)
+            | Value::EscapedStringLiteral(text) = &literal.value
+            && text.chars().any(|c| c.len_utf16() == 2)
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .is_break()
+}
+
 pub(super) enum CellText {
     Literal(String),
     NumericInterval(super::source::SqlDisplay),

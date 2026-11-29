@@ -1,9 +1,6 @@
 //! Bind scalar projections over a table row.
 
-use super::{
-    ProjectInput, ProjectValue, Projection, TableColumn, TableOperand, column_ordinal,
-    render_column,
-};
+use super::{ColumnReferences, ProjectValue, Projection, TableOperand};
 use crate::{
     Expr, Failure, Spanned,
     frel::{CALCITE, FELDERA},
@@ -24,27 +21,12 @@ pub(super) fn projection(
     program: &mut Program,
     expression: &Expr,
     alias: Option<&Ident>,
-    columns: &[TableColumn],
-    qualifier: &str,
+    references: ColumnReferences,
     tokens: &DeclarationTokens<'_>,
     ordinal: usize,
 ) -> Result<Projection, Failure> {
     let (inner, enclosing) = crate::program::without_parentheses(expression);
-    let argument = |value: &Expr| {
-        let index = column_ordinal(value, columns, qualifier)?;
-        let column = &columns[index];
-        Ok(ProjectInput {
-            field: index as u32,
-            ty: column.ty,
-        })
-    };
-    let render =
-        |value: ProjectInput| render_column(qualifier, &columns[value.field as usize].name.name);
-    let column = |expr: &Expr| {
-        let input = argument(expr)?;
-        let (pretty, diagnostic) = render(input);
-        Ok((input, pretty, diagnostic))
-    };
+    let column = |expr: &Expr| references.bind(expr);
     let types = &mut program.table.type_table;
     let (value, pretty, diagnostic) = match inner {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
@@ -57,7 +39,7 @@ pub(super) fn projection(
             data_type,
             format: None,
         } => {
-            let input = argument(crate::program::without_parentheses(expr).0)?;
+            let (input, pretty, diagnostic) = column(crate::program::without_parentheses(expr).0)?;
             let (target, spelling) = super::null_cast_type(data_type)?;
             let source = &types.types[input.ty.0 as usize];
             if !source.kind.supports_column_cast_to(&target) {
@@ -107,7 +89,6 @@ pub(super) fn projection(
                     cast
                 }
             };
-            let (pretty, diagnostic) = render(input);
             let sql = |column: &str, quoted| {
                 let target = spelling.spelling(quoted);
                 if postfix {
@@ -121,13 +102,12 @@ pub(super) fn projection(
             (value, sql(&pretty, true), sql(&diagnostic, false))
         }
         Expr::Extract { field, expr, .. } => {
-            let input = argument(expr)?;
+            let (input, pretty, diagnostic) = column(expr)?;
             let field = extract::field_name(field)?;
             let operand = types.types[input.ty.0 as usize].clone();
             let ty = extract::result_type(types, &field, &operand.kind, operand.nullable)?;
             let keyword =
                 tokens.prefix_keyword(expr.span(), &[sqlparser_064::keywords::Keyword::EXTRACT])?;
-            let (pretty, diagnostic) = render(input);
             let display = |column| format!("EXTRACT({field} FROM {column})");
             let (pretty, diagnostic) = (display(pretty), display(diagnostic));
             let flag = TableOperand::time_unit(types, field);
@@ -160,8 +140,7 @@ pub(super) fn projection(
                 crate::program::split::column_call(
                     types,
                     &arguments,
-                    argument,
-                    render,
+                    column,
                     tokens,
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
@@ -171,8 +150,7 @@ pub(super) fn projection(
                     runtime,
                     program,
                     &arguments,
-                    argument,
-                    render,
+                    &column,
                     tokens.call_position(function.name.span(), enclosing)?,
                     tokens,
                 )?
@@ -180,7 +158,7 @@ pub(super) fn projection(
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));
                 };
-                let input = argument(arg)?;
+                let (input, pretty, diagnostic) = column(arg)?;
                 if !matches!(
                     types.types[input.ty.0 as usize].kind,
                     TypeKind::Array { .. }
@@ -188,7 +166,6 @@ pub(super) fn projection(
                     return Err(unsupported("expected an ARRAY column"));
                 }
                 let ty = crate::program::array::transform_result_type(operation, types, input.ty)?;
-                let (pretty, diagnostic) = render(input);
                 (
                     ProjectValue::Call {
                         registry: CALCITE,
@@ -206,12 +183,11 @@ pub(super) fn projection(
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported(format!("{name} expects one argument")));
                 };
-                let input = argument(arg)?;
+                let (input, pretty, diagnostic) = column(arg)?;
                 let result =
                     FloatPredicate::result(&types.types[input.ty.0 as usize]).ok_or_else(|| {
                         unsupported("expected a numeric floating-point predicate operand")
                     })?;
-                let (pretty, diagnostic) = render(input);
                 (
                     ProjectValue::Call {
                         registry: CALCITE,
@@ -231,13 +207,13 @@ pub(super) fn projection(
                         "expected a temporal column and truncation unit",
                     ));
                 };
-                let input = argument(value)?;
+                let (input, pretty, diagnostic) = column(value)?;
                 crate::program::truncation::column(
                     types,
                     truncation,
                     unit,
                     input,
-                    render(input),
+                    (pretty, diagnostic),
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
             } else {
@@ -253,7 +229,7 @@ pub(super) fn projection(
                 let [source] = arguments.as_slice() else {
                     return Err(unsupported(format!("expected one {name} argument")));
                 };
-                let input = argument(source)?;
+                let (input, pretty, diagnostic) = column(source)?;
                 let ty = input.ty;
                 let kind = &types.types[ty.0 as usize].kind;
                 if !matches!(
@@ -266,7 +242,6 @@ pub(super) fn projection(
                 ) {
                     return Err(unsupported(format!("expected a numeric {name} column")));
                 }
-                let (pretty, diagnostic) = render(input);
                 let position =
                     ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
                 let mut call = ProjectValue::Call {

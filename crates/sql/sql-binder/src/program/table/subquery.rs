@@ -155,7 +155,12 @@ pub(super) fn project(
                 "grouping a derived query without aggregate calls",
             ));
         }
-        None => bind_projection(program, &select.projection, &columns, qualifier, tokens)?,
+        None => bind_projection(
+            program,
+            &select.projection,
+            super::ColumnReferences::validated(&columns, qualifier),
+            tokens,
+        )?,
     };
     let identity = identity_projection(columns.len(), &fields);
     if aggregate.is_none()

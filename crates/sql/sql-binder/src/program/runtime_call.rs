@@ -14,11 +14,12 @@ use crate::{
 };
 use feldera_sql_rel_model::{
     TypeId, TypeTable,
-    expression_objects::ObjectPosition,
-    operators::{OperatorObject, RuntimeFunction, TextFunction},
+    expression_objects::{ObjectKind, ObjectPosition},
+    literals::LiteralValue,
+    operators::{JsonFunction, OperatorObject, RuntimeFunction, TextFunction},
     program::Program,
     relation_metadata::Coordinates,
-    types::TypeKind,
+    types::{SqlType, TypeKind},
 };
 
 fn check_arity(function: RuntimeFunction, args: &[&Expr]) -> Result<(), Failure> {
@@ -64,6 +65,84 @@ fn display<'a>(name: &str, args: impl Iterator<Item = &'a str>) -> String {
     format!("{}({})", name, args.collect::<Vec<_>>().join(", "))
 }
 
+fn takes_json_text(function: RuntimeFunction) -> bool {
+    matches!(
+        function,
+        RuntimeFunction::Json(JsonFunction::Parse | JsonFunction::TryParse)
+    )
+}
+
+/// Coercion happens before the strict runtime function. Calcite keeps the
+/// implicit CAST in the SQL text even when Rex has folded its argument.
+fn json_text_type(types: &mut TypeTable, input: TypeId) -> Option<TypeId> {
+    let ty = &types.types[input.0 as usize];
+    if !matches!(
+        ty.kind,
+        TypeKind::Integer { .. } | TypeKind::Boolean {} | TypeKind::Decimal { .. }
+    ) {
+        return None;
+    }
+    let result = SqlType::varchar(ty.nullable);
+    Some(graph::insert_type(types, result))
+}
+
+fn json_text_literal(literal: &LiteralValue) -> Option<LiteralValue> {
+    let value = match literal {
+        LiteralValue::Integer { value } => value.clone(),
+        LiteralValue::Boolean { value } => if *value { "TRUE" } else { "FALSE" }.into(),
+        LiteralValue::Null {} => return Some(LiteralValue::Null {}),
+        _ => return None,
+    };
+    Some(LiteralValue::Character { value })
+}
+
+fn show_json_cast(pretty: &mut String, diagnostic: &mut String) {
+    *pretty = format!("CAST({pretty} AS VARCHAR CHARACTER SET `UTF-8`)");
+    *diagnostic = format!("CAST({diagnostic} AS VARCHAR)");
+}
+
+fn cast_position(tokens: &DeclarationTokens, expr: &Expr) -> Result<ObjectPosition, Failure> {
+    Ok(ObjectPosition::Present {
+        position: tokens.coordinates(tokens.literal_span(expr)?)?,
+        internal: None,
+    })
+}
+
+fn coerce_json_constant(
+    program: &mut Program,
+    value: &mut ConstantOperand,
+    tokens: &DeclarationTokens,
+    expr: &Expr,
+) -> Result<(), Failure> {
+    let Some(ty) = json_text_type(&mut program.table.type_table, value.ty) else {
+        return Ok(());
+    };
+    let argument = &mut program.expressions.expressions[value.root.0 as usize];
+    if let ObjectKind::Literal { literal } = &mut argument.kind
+        && let Some(text) = json_text_literal(&literal.value)
+    {
+        literal.value = text;
+        literal.ty = ty;
+        argument.ty = ty;
+        value.reduction_changed = true;
+    } else {
+        value.root = graph::append_constant_call(
+            program,
+            OperatorObject::Builtin {
+                registry: CALCITE.into(),
+                registry_version: "1".into(),
+                key: "SqlStdOperatorTable.CAST".into(),
+            },
+            vec![value.root],
+            ty,
+            cast_position(tokens, expr)?,
+        );
+    }
+    value.ty = ty;
+    show_json_cast(&mut value.display.pretty, &mut value.display.diagnostic);
+    Ok(())
+}
+
 pub(super) fn bind(
     function: RuntimeFunction,
     program: &mut Program,
@@ -75,7 +154,13 @@ pub(super) fn bind(
     check_arity(function, args)?;
     let values = args
         .iter()
-        .map(|arg| operand(program, arg))
+        .map(|arg| {
+            let mut value = operand(program, arg)?;
+            if takes_json_text(function) {
+                coerce_json_constant(program, &mut value, tokens, arg)?;
+            }
+            Ok::<_, Failure>(value)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let ty = result_type(
         function,
@@ -108,12 +193,16 @@ pub(super) fn bind(
             position,
         );
     }
+    let wrapped = matches!(function, RuntimeFunction::Json(_))
+        && args
+            .iter()
+            .any(|arg| super::literal::has_supplementary_string(*arg));
     let mut sql = SqlDisplay::atom(display(
-        function.name(),
+        &super::text_function::display_name(function.name(), wrapped, true),
         values.iter().map(|v| v.display.pretty.as_str()),
     ));
     sql.diagnostic = display(
-        function.name(),
+        &super::text_function::display_name(function.name(), wrapped, false),
         values.iter().map(|v| v.display.diagnostic.as_str()),
     );
     Ok(ConstantOperand {
@@ -144,21 +233,41 @@ pub(super) fn over_columns(
     function: ColumnFunction,
     program: &mut Program,
     args: &[&Expr],
-    column: impl Fn(&Expr) -> Result<ProjectInput, Failure>,
-    render: impl Fn(ProjectInput) -> (String, String),
+    column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
     position: Coordinates,
     tokens: &DeclarationTokens,
 ) -> Result<(ProjectValue, String, String), Failure> {
     if let ColumnFunction::Runtime(runtime) = function {
         check_arity(runtime, args)?;
     }
-    let mut wrapped = false;
+    let mut wrapped = matches!(function, ColumnFunction::Runtime(RuntimeFunction::Json(_)))
+        && args
+            .iter()
+            .any(|arg| super::literal::has_supplementary_string(*arg));
     let operand = |expr: &Expr| {
         let (expr, enclosing) = without_parentheses(expr);
         if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            let field = column(expr)?;
-            let (pretty, diagnostic) = render(field);
+            let (field, pretty, diagnostic) = column(expr)?;
             return Ok((TableOperand::Column(field), pretty, diagnostic));
+        }
+        if let Expr::Function(call) = expr
+            && matches!(function, ColumnFunction::Runtime(RuntimeFunction::Json(_)))
+        {
+            let (name, args) = crate::scalar_args(call)?;
+            if let Some(nested @ RuntimeFunction::Json(_)) =
+                RuntimeFunction::named(&name.to_ascii_uppercase())
+            {
+                use sqlparser_064::ast::Spanned;
+                let (value, pretty, diagnostic) = over_columns(
+                    ColumnFunction::Runtime(nested),
+                    program,
+                    &args,
+                    column,
+                    tokens.call_position(call.name.span(), enclosing)?,
+                    tokens,
+                )?;
+                return Ok((value.into(), pretty, diagnostic));
+            }
         }
         if let Expr::Array(array) = expr {
             return super::array::LiteralArray::parse(array)?.table_operand(
@@ -182,7 +291,11 @@ pub(super) fn over_columns(
             }
         }
         let cell = Cell::parse(expr)?;
-        if matches!(function, ColumnFunction::Format(_)) && cell.needs_non_bmp_wrapper() {
+        if matches!(
+            function,
+            ColumnFunction::Format(_) | ColumnFunction::Runtime(RuntimeFunction::Json(_))
+        ) && cell.needs_non_bmp_wrapper()
+        {
             wrapped = true;
             let (value, pretty, diagnostic) =
                 cell.into_projection(&mut program.table.type_table, tokens, expr)?;
@@ -199,12 +312,38 @@ pub(super) fn over_columns(
             sql.diagnostic,
         ))
     };
-    let values = args
+    let mut values = args
         .iter()
         .copied()
         .map(operand)
         .collect::<Result<Vec<_>, _>>()?;
     let types = &mut program.table.type_table;
+    if let ColumnFunction::Runtime(runtime) = function
+        && takes_json_text(runtime)
+        && let [(arg, pretty, diagnostic)] = values.as_mut_slice()
+        && let Some(ty) = json_text_type(types, arg.ty())
+    {
+        let folded = match &*arg {
+            TableOperand::Null(_) => Some(LiteralValue::Null {}),
+            TableOperand::Computed(value) => match value.as_ref() {
+                ProjectValue::Literal { value, .. } => json_text_literal(value),
+                _ => None,
+            },
+            _ => None,
+        };
+        *arg = match folded {
+            Some(value) => ProjectValue::Literal { ty, value }.into(),
+            None => ProjectValue::Call {
+                registry: CALCITE,
+                key: "SqlStdOperatorTable.CAST",
+                arguments: vec![std::mem::replace(arg, TableOperand::Null(ty))],
+                ty,
+                position: cast_position(tokens, args[0])?,
+            }
+            .into(),
+        };
+        show_json_cast(pretty, diagnostic);
+    }
     let argument_types = values.iter().map(|(arg, _, _)| arg.ty());
     let (name, key, ty) = match function {
         ColumnFunction::Runtime(runtime) => {

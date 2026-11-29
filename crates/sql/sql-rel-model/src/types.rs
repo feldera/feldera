@@ -33,6 +33,19 @@ pub struct SqlType {
 }
 
 impl SqlType {
+    /// VARCHAR with the database's implicit character set and collation.
+    pub fn varchar(nullable: bool) -> Self {
+        Self {
+            nullable,
+            origin: Origin::Absent {},
+            kind: TypeKind::Character {
+                fixed: false,
+                length: Precision::Unspecified,
+                metadata: CharacterMetadata::implicit(),
+            },
+        }
+    }
+
     /// Scalar column descriptor for the public schema. Keep the key order
     /// used by the Java writer because classic workspaces embed the schema.
     pub fn scalar_column_type(&self) -> Option<serde_json::Value> {

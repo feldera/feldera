@@ -1313,6 +1313,31 @@ CASES = {
         "FROM a, b WHERE a.k = b.k AND b.placed BETWEEN a.opens AND a.closes "
         "GROUP BY a.k, a.c) q GROUP BY q.c;"
     ),
+    "json_document_literals": (
+        "CREATE VIEW j AS SELECT TO_JSON(PARSE_JSON(42)) AS encoded_number, "
+        "TO_JSON(TRY_PARSE_JSON('invalid')) AS invalid, PARSE_JSON(NULL) AS missing, "
+        "PARSE_JSON('null') AS json_null;"
+    ),
+    "json_document_columns": (
+        "CREATE TABLE t(doc VARCHAR NOT NULL, opt VARCHAR, v VARIANT); "
+        "CREATE VIEW j AS SELECT PARSE_JSON(doc) AS parsed, "
+        "TO_JSON(TRY_PARSE_JSON(opt)) AS round_trip, TO_JSON(v) AS encoded FROM t;"
+    ),
+    "json_argument_coercions": (
+        "CREATE TABLE t(x DECIMAL(8,3), flag BOOLEAN NOT NULL); "
+        "CREATE VIEW j AS SELECT PARSE_JSON(x), TO_JSON(TRY_PARSE_JSON(flag)), "
+        "PARSE_JSON(4), TRY_PARSE_JSON(TRUE), PARSE_JSON(CAST(NULL AS INT)) FROM t;"
+    ),
+    "json_unicode_projection": (
+        "CREATE TABLE t(x INT, y INT, doc VARCHAR); "
+        "CREATE VIEW j AS SELECT * REPLACE (x AS y), "
+        "x + t.y AS total, TO_JSON(TRY_PARSE_JSON('😀')) AS encoded FROM t WHERE x > 0;"
+    ),
+    "legacy_json_documents": (
+        "SET feldera_flat_variant = 'off'; CREATE TABLE t(doc VARCHAR, v VARIANT NOT NULL); "
+        "CREATE VIEW j AS SELECT PARSE_JSON(doc) AS parsed, TRY_PARSE_JSON(doc) AS recovered, "
+        "TO_JSON(v) AS encoded FROM t;"
+    ),
     "hidden_self_join_group_keys": (
         "CREATE TABLE t(k INT, x BIGINT); CREATE VIEW v AS SELECT SUM(l.x), COUNT(r.x) "
         "FROM t l JOIN t r ON l.k = r.k GROUP BY l.k, r.k;"

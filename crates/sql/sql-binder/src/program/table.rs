@@ -47,7 +47,7 @@ use feldera_sql_rel_model::{
     types::TypeKind,
 };
 use sqlparser_064::ast::{
-    ColumnOption, GroupByExpr, Ident, SelectItemQualifiedWildcardKind, TableConstraint,
+    ColumnOption, GroupByExpr, Ident, SelectItemQualifiedWildcardKind, TableConstraint, TableFactor,
 };
 use std::collections::HashSet;
 
@@ -436,6 +436,12 @@ fn bind_select(
     };
     let (input, schema, columns) = resolve_table(program, select)?;
     let columns = columns.as_slice();
+    let copied_select = super::literal::has_supplementary_string(select);
+    let references = ColumnReferences {
+        columns,
+        qualifier: &input.qualifier,
+        written_only: copied_select,
+    };
     let report_expression_error =
         |failure: Failure| failure.with_compiler_diagnostic(tokens.sql, None);
     let mut aggregate = aggregate::BoundAggregate::bind(
@@ -449,14 +455,8 @@ fn bind_select(
     let mut projection = if let Some(aggregate) = &mut aggregate {
         std::mem::take(&mut aggregate.projection)
     } else {
-        bind_projection(
-            program,
-            &select.projection,
-            columns,
-            &input.qualifier,
-            tokens,
-        )
-        .map_err(report_expression_error)?
+        bind_projection(program, &select.projection, references, tokens)
+            .map_err(report_expression_error)?
     };
     if let Some(casts) = casts {
         sets::widen::apply(program, &mut projection, casts, tokens, groups.is_empty())?;
@@ -464,7 +464,11 @@ fn bind_select(
     let predicate = select
         .selection
         .as_ref()
-        .map(|expression| filter::bind(program, expression, columns, &input.qualifier, tokens))
+        .map(|expression| {
+            filter::bind_columns(&mut program.table.type_table, expression, tokens, |expr| {
+                references.bind(expr)
+            })
+        })
         .transpose()
         .map_err(report_expression_error)?;
     let distinct = matches!(
@@ -553,11 +557,23 @@ fn bind_select(
         let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
         project.or(filter).unwrap_or(scan)
     };
+    let rendered_projection = if copied_select {
+        wildcard::written_projection(&select.projection, &projection, columns, &input.qualifier)?
+    } else {
+        QueryText {
+            pretty: render_projection(&projection, true),
+            diagnostic: render_projection(&projection, false),
+        }
+    };
+    let implicit_alias = matches!(
+        &select.from[0].relation,
+        TableFactor::Table { alias: None, .. }
+    );
     let mut view_source = render_select(
         super::select_keyword(select),
         &input.name,
-        &input.qualifier,
-        &projection,
+        (!copied_select || !implicit_alias).then_some(input.qualifier.as_str()),
+        rendered_projection,
     );
     if let Some(predicate) = &predicate {
         let (pretty, diagnostic) = predicate.render();
@@ -600,13 +616,54 @@ fn append_projection(
         .then(|| append_table_project(program, output, input, fields.iter().map(|p| &p.value)))
 }
 
+/// Lookup always uses the table scope. Calcite's query copy for supplementary
+/// literals retains only the qualifiers written in the SQL.
+#[derive(Clone, Copy)]
+struct ColumnReferences<'a> {
+    columns: &'a [TableColumn],
+    qualifier: &'a str,
+    written_only: bool,
+}
+
+impl<'a> ColumnReferences<'a> {
+    fn validated(columns: &'a [TableColumn], qualifier: &'a str) -> Self {
+        Self {
+            columns,
+            qualifier,
+            written_only: false,
+        }
+    }
+
+    fn bind(self, expr: &Expr) -> Result<(ProjectInput, String, String), Failure> {
+        let expr = super::without_parentheses(expr).0;
+        let field = column_ordinal(expr, self.columns, self.qualifier)?;
+        let column = &self.columns[field];
+        let qualifier = if self.written_only && matches!(expr, Expr::Identifier(_)) {
+            ""
+        } else {
+            self.qualifier
+        };
+        let (pretty, diagnostic) = render_column(qualifier, &column.name.name);
+        Ok((
+            ProjectInput {
+                field: field as u32,
+                ty: column.ty,
+            },
+            pretty,
+            diagnostic,
+        ))
+    }
+}
+
 fn bind_projection(
     program: &mut Program,
     items: &[SelectItem],
-    columns: &[TableColumn],
-    qualifier: &str,
+    references: ColumnReferences<'_>,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Vec<Projection>, Failure> {
+    let ColumnReferences {
+        columns, qualifier, ..
+    } = references;
     let mut projection = Vec::new();
     let mut names = super::OutputNames::default();
     for item in items {
@@ -631,8 +688,7 @@ fn bind_projection(
                             program,
                             expr,
                             None,
-                            columns,
-                            qualifier,
+                            ColumnReferences::validated(columns, qualifier),
                             tokens,
                             projection.len(),
                         )?;
@@ -656,8 +712,7 @@ fn bind_projection(
             program,
             expression,
             alias,
-            columns,
-            qualifier,
+            references,
             tokens,
             projection.len(),
         )?;
@@ -671,8 +726,7 @@ fn bind_field(
     program: &mut Program,
     expression: &Expr,
     alias: Option<&Ident>,
-    columns: &[TableColumn],
-    qualifier: &str,
+    references: ColumnReferences,
     tokens: &DeclarationTokens<'_>,
     ordinal: usize,
 ) -> Result<Projection, Failure> {
@@ -688,13 +742,12 @@ fn bind_field(
             if let Some(failure) = unsupported_niladic(inner) {
                 return Err(failure);
             }
-            compute::projection(
-                program, expression, alias, columns, qualifier, tokens, ordinal,
-            )?
+            compute::projection(program, expression, alias, references, tokens, ordinal)?
         }
         _ => {
-            let input = column_ordinal(inner, columns, qualifier)?;
-            column_projection(input, &columns[input], qualifier, alias)
+            let (input, pretty, diagnostic) = references.bind(inner)?;
+            let name = references.columns[input.field as usize].name.clone();
+            make_column_projection(input, name, pretty, diagnostic, alias)
         }
     };
     Ok(field)
@@ -739,14 +792,24 @@ fn column_projection(
     alias: Option<&Ident>,
 ) -> Projection {
     let (pretty, diagnostic) = render_column(qualifier, &column.name.name);
-    let value = ProjectValue::Column(ProjectInput {
+    let input = ProjectInput {
         field: ordinal as u32,
         ty: column.ty,
-    });
+    };
+    make_column_projection(input, column.name.clone(), pretty, diagnostic, alias)
+}
+
+fn make_column_projection(
+    input: ProjectInput,
+    name: Name,
+    pretty: String,
+    diagnostic: String,
+    alias: Option<&Ident>,
+) -> Projection {
     let mut result = Projection {
         alias: None,
-        name: column.name.clone(),
-        value,
+        name,
+        value: ProjectValue::Column(input),
         pretty,
         diagnostic,
     };
@@ -784,6 +847,12 @@ impl Projection {
 }
 
 fn render_column(qualifier: &str, column: &str) -> (String, String) {
+    if qualifier.is_empty() {
+        return (
+            format!("`{}`", column.replace('`', "``")),
+            column.to_owned(),
+        );
+    }
     (
         format!(
             "`{}`.`{}`",
@@ -837,19 +906,16 @@ fn render_table(
 fn render_select(
     keyword: &str,
     table: &str,
-    table_alias: &str,
-    projection: &[Projection],
+    table_alias: Option<&str>,
+    projection: QueryText,
 ) -> QueryText {
-    QueryText {
-        pretty: format!(
-            "{keyword} {}\nFROM `schema`.`{table}` AS `{table_alias}`",
-            render_projection(projection, true)
-        ),
-        diagnostic: format!(
-            "{keyword} {}\nFROM schema.{table} AS {table_alias}",
-            render_projection(projection, false)
-        ),
+    let mut pretty = format!("{keyword} {}\nFROM `schema`.`{table}`", projection.pretty);
+    let mut diagnostic = format!("{keyword} {}\nFROM schema.{table}", projection.diagnostic);
+    if let Some(alias) = table_alias {
+        pretty.push_str(&format!(" AS `{alias}`"));
+        diagnostic.push_str(&format!(" AS {alias}"));
     }
+    QueryText { pretty, diagnostic }
 }
 
 fn render_projection(projection: &[Projection], quoted: bool) -> String {

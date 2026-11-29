@@ -89,8 +89,7 @@ pub(super) fn prepare(
     let projection = bind_projection(
         program,
         &select.projection,
-        &columns,
-        &qualifier.name,
+        super::ColumnReferences::validated(&columns, &qualifier.name),
         tokens,
     )?;
     let mut selected = Vec::with_capacity(projection.len());

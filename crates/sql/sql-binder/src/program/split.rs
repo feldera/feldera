@@ -158,8 +158,7 @@ fn result_type(types: &mut TypeTable, nullable: bool) -> (TypeId, TypeId) {
 pub(super) fn column_call(
     types: &mut TypeTable,
     args: &[&Expr],
-    column: impl Fn(&Expr) -> Result<ProjectInput, Failure>,
-    render: impl Fn(ProjectInput) -> (String, String),
+    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
     tokens: &DeclarationTokens,
     position: Coordinates,
 ) -> Result<(ProjectValue, String, String), Failure> {
@@ -175,14 +174,13 @@ pub(super) fn column_call(
         let (arg, _) = super::without_parentheses(arg);
         let (value, sql, diagnostic_sql) = match arg {
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-                let input = column(arg)?;
+                let (input, sql, diagnostic) = column(arg)?;
                 let ty = &types.types[input.ty.0 as usize];
                 if !matches!(ty.kind, TypeKind::Character { .. }) {
                     return Err(unsupported("SPLIT requires a character column"));
                 }
                 has_column = true;
                 nullable |= ty.nullable;
-                let (sql, diagnostic) = render(input);
                 (TableOperand::Column(input), sql, diagnostic)
             }
             expr => {

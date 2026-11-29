@@ -3,9 +3,11 @@
 mod arrays_overlap;
 mod datetime_constructor;
 mod float_predicate;
+mod json;
 mod remainder;
 mod search;
 mod text_points;
+use self::json::JsonCall;
 pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
 use datetime_constructor::DatetimeConstructor;
@@ -30,7 +32,7 @@ use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
-    operators::{OperatorObject, RuntimeFunction, Truncation, ABS_KEY, SIGN_KEY},
+    operators::{JsonFunction, OperatorObject, RuntimeFunction, Truncation, ABS_KEY, SIGN_KEY},
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
     ValidationLimits,
@@ -180,6 +182,7 @@ enum Call {
     IsTrue(Operand),
     Not(Operand),
     Blackbox(Operand),
+    Json(Box<JsonCall>),
     NullTest {
         argument: Operand,
         negated: bool,
@@ -295,7 +298,10 @@ impl Computed {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
                 let castable_literal = matches!(source.kind, ObjectKind::Literal { .. })
-                    && (safe || matches!(input.kind, TypeKind::Integer { signed: true, .. }));
+                    && (safe
+                        || matches!(input.kind, TypeKind::Integer { signed: true, .. })
+                        || (matches!(input.kind, TypeKind::Decimal { .. })
+                            && matches!(result.kind, TypeKind::Character { .. })));
                 (matches!(source.kind, ObjectKind::InputRef { .. })
                     || castable_literal
                     || (safe && program.non_bmp_literal_input(*arg).is_some()))
@@ -361,6 +367,18 @@ impl Computed {
                 };
                 Call::Rounding(Box::new(RoundingCall::resolve(
                     program, name, args, result,
+                )?))
+            }
+            ("feldera-s1-builtins", key, &[arg])
+                if let Some(function) = JsonFunction::from_key(key) =>
+            {
+                Call::Json(Box::new(JsonCall::resolve(
+                    program,
+                    function,
+                    arg,
+                    result,
+                    budget,
+                    child_depth,
                 )?))
             }
             ("feldera-s1-builtins", feldera_sql_rel_model::operators::BLACKBOX_KEY, &[arg]) => {
@@ -963,6 +981,7 @@ impl Computed {
             }
             Call::DatetimeConstructor(ref call) => call.digest(),
             Call::Blackbox(ref arg) => format!("blackbox({})", arg.digest()),
+            Call::Json(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateFloat(ref value) => format!("-({})", value.digest()),
@@ -1071,6 +1090,7 @@ impl Computed {
             }
             Call::DatetimeConstructor(ref call) => call.sql(column)?,
             Call::Blackbox(ref arg) => format!("BLACKBOX({})", arg.sql(column, 0)?),
+            Call::Json(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateFloat(ref value) => format!("- {}", value.sql(column, self.precedence())?),
@@ -1256,6 +1276,7 @@ impl Computed {
                 expr
             }
             Call::DatetimeConstructor(ref call) => call.lower(ids, self, parameter)?,
+            Call::Json(ref call) => call.lower(ids, self, parameter)?,
             Call::Blackbox(ref arg) => {
                 let mut value = arg.lower(ids, parameter)?;
                 if self.result.is_null_type() {
