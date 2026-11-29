@@ -22,7 +22,7 @@ use feldera_sql_rel_model::{
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
 };
-use sqlparser_064::ast::Ident;
+use sqlparser_064::ast::{CastKind, Ident};
 
 pub(super) fn projection(
     program: &mut Program,
@@ -87,6 +87,61 @@ pub(super) fn projection(
                 cell.text.render(true).into_owned(),
                 cell.text.render(false).into_owned(),
             )
+        }
+        Expr::Cast {
+            kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
+            expr,
+            data_type,
+            format: None,
+        } => {
+            let input = argument(crate::program::without_parentheses(expr).0)?;
+            let (target, spelling) = super::null_cast_type(data_type)?;
+            let source = &types.types[input.ty.0 as usize];
+            if !source.kind.supports_column_cast_to(&target) {
+                return Err(unsupported("unsupported column cast"));
+            }
+            let postfix = *kind == CastKind::DoubleColon;
+            let value = if source.kind == target {
+                ProjectValue::Column(input)
+            } else {
+                let annotate = matches!(target, TypeKind::Decimal { .. })
+                    && !source.kind.fits_decimal(&target);
+                let ty = insert_type(
+                    types,
+                    SqlType {
+                        kind: target,
+                        nullable: source.nullable,
+                        origin: Origin::Absent {},
+                    },
+                );
+                let position = ObjectPosition::user(if postfix {
+                    tokens.postfix_cast_position(expr, enclosing)?
+                } else {
+                    tokens.cast_position(expr.span(), enclosing)?
+                });
+                let cast = ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.CAST",
+                    arguments: vec![TableOperand::Column(input)],
+                    ty,
+                    position: position.clone(),
+                };
+                if annotate {
+                    cast.annotate_decimal(position)
+                } else {
+                    cast
+                }
+            };
+            let (pretty, diagnostic) = render(input);
+            let sql = |column, quoted| {
+                let target = spelling.spelling(quoted);
+                if postfix {
+                    format!("({column} :: {target})")
+                } else {
+                    format!("CAST({column} AS {target})")
+                }
+            };
+            (value, sql(pretty, true), sql(diagnostic, false))
         }
         Expr::Extract { field, expr, .. } => {
             let input = argument(expr)?;

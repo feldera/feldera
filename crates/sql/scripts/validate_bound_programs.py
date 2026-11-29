@@ -30,6 +30,23 @@ NUMERIC_COLUMN_CASES["decimal_sign_and_abs"] = (
     " CREATE VIEW v AS SELECT SIGN(a), SIGN(b), ABS(a), ABS(b) FROM t;"
 )
 
+COLUMN_CAST_CASES = {
+    **{f"inferred_column_cast_{label}":
+       "CREATE TABLE t(n INTEGER); CREATE VIEW v AS SELECT CAST(n AS TINYINT),"
+       " CAST(n AS REAL), CAST(n AS TINYINT UNSIGNED), CAST(n AS DECIMAL(5,2)),"
+       f" CAST(n AS VARCHAR), CAST(n AS CHAR(3)) FROM t WHERE {condition};"
+       for label, condition in (("null", "n IS NULL"), ("known", "n = 7"), ("overflow", "n = 1000"))},
+    "integer_column_casts": "CREATE TABLE t(n BIGINT NOT NULL, s SMALLINT);"
+                            " CREATE VIEW v AS SELECT CAST(n AS INT), CAST(t.s AS BIGINT),"
+                            " CAST(n AS BIGINT) AS ident, s::INT FROM t;",
+    "text_column_casts": "CREATE TABLE t(n INT NOT NULL, s VARCHAR, b BOOLEAN, f DOUBLE);"
+                         " CREATE VIEW v AS SELECT CAST(n AS VARCHAR), CAST(s AS INTEGER),"
+                         " CAST(b AS VARCHAR(9)), CAST(f AS VARCHAR), CAST(s AS CHAR(3)) FROM t;",
+    "numeric_column_casts": "CREATE TABLE t(n DECIMAL(8,2), s SMALLINT NOT NULL, f REAL);"
+                            " CREATE VIEW v AS SELECT CAST(s AS DECIMAL(8,2)), CAST(s AS DECIMAL(4)),"
+                            " CAST(n AS DOUBLE), CAST(f AS DECIMAL(38,20)), CAST(f AS INT) FROM t;",
+}
+
 INTEGER_PROJECTION_CASES = {
     name: f"CREATE TABLE t({columns}); CREATE VIEW v AS SELECT {projection} FROM t{predicate};"
     for name, columns, projection, predicate in (
@@ -883,6 +900,7 @@ CASES = {
     **SUBQUERY_CASES,
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
+    **COLUMN_CAST_CASES,
     **NUMERIC_COLUMN_CASES,
     **INTEGER_PROJECTION_CASES,
     **INTEGER_COMPARISONS,

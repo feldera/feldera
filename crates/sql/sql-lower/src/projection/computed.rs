@@ -146,7 +146,7 @@ impl Operand {
 
     fn lower(&self, ids: &mut Ids, parameter: &mut RowParameter) -> Result<Value, Error> {
         match self {
-            Self::Column(index) => parameter.read(ids, *index),
+            Self::Column(index) => parameter.read_owned(ids, *index),
             Self::Integer(integer) => Ok(integer.lower(ids)),
             Self::Literal(value) => value.lower(ids),
             Self::Array(array) => array.lower(ids),
@@ -220,7 +220,7 @@ enum Call {
         sql_type: String,
         required: bool,
     },
-    DecimalTypeAnnotation {
+    TypedCast {
         argument: Operand,
         sql_type: String,
         digest_type: String,
@@ -281,6 +281,18 @@ impl Computed {
         }
         let decimal_cast =
             key == "SqlStdOperatorTable.CAST" && matches!(result.kind, TypeKind::Decimal { .. });
+        let scalar_cast = match (key.as_str(), arguments.as_slice()) {
+            ("SqlStdOperatorTable.CAST", [arg]) => {
+                let source = &program.expressions.expressions[arg.0 as usize];
+                let input = &program.table.type_table.types[source.ty.0 as usize];
+                let substituted_integer = matches!(source.kind, ObjectKind::Literal { .. })
+                    && matches!(input.kind, TypeKind::Integer { signed: true, .. });
+                (matches!(source.kind, ObjectKind::InputRef { .. }) || substituted_integer)
+                    && (!input.nullable || result.nullable)
+                    && input.kind.supports_column_cast_to(&result.kind)
+            }
+            _ => false,
+        };
         if position.is_none() && key != "SqlStdOperatorTable.IS_TRUE" && !decimal_cast {
             return Err(Error("missing scalar call position".into()));
         }
@@ -402,6 +414,35 @@ impl Computed {
                 Call::NegateFloat(Operand::resolve(program, arg, budget, child_depth)?)
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
+                if decimal_cast || scalar_cast =>
+            {
+                let source = &program.expressions.expressions[arg.0 as usize];
+                let input = &program.table.type_table.types[source.ty.0 as usize];
+                if !scalar_cast
+                    && (input.kind.decimal_dimensions().is_none()
+                        || (input.nullable && !result.nullable))
+                {
+                    return Err(Error(
+                        "expected an exact numeric operand for decimal CAST".into(),
+                    ));
+                }
+                Call::TypedCast {
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    sql_type: crate::values::type_name::format_type(
+                        &program.table.type_table,
+                        expr.ty,
+                        crate::values::type_name::Spelling::CastSql,
+                    )?,
+                    digest_type: crate::values::type_name::format_type(
+                        &program.table.type_table,
+                        expr.ty,
+                        crate::values::type_name::Spelling::LiteralDigest,
+                    )?,
+                    required: !result.nullable,
+                    cast_operand: source.ty != expr.ty,
+                }
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
                 if matches!(
                     result.kind,
                     TypeKind::Float {
@@ -442,30 +483,6 @@ impl Computed {
                     argument: Operand::Integer(SignedInteger::resolve(program, arg)?),
                     sql_type: crate::values::type_name::render(&program.table.type_table, expr.ty)?,
                     required: true,
-                }
-            }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg]) if decimal_cast => {
-                let source = &program.expressions.expressions[arg.0 as usize];
-                let input = &program.table.type_table.types[source.ty.0 as usize];
-                if input.kind.decimal_dimensions().is_none() || (input.nullable && !result.nullable)
-                {
-                    return Err(Error(
-                        "expected an exact numeric operand for decimal CAST".into(),
-                    ));
-                }
-                Call::DecimalTypeAnnotation {
-                    argument: Operand::resolve(program, arg, budget, child_depth)?,
-                    sql_type: crate::values::type_name::format_type(
-                        &program.table.type_table,
-                        expr.ty,
-                        crate::values::type_name::Spelling::CastSql,
-                    )?,
-                    digest_type: crate::values::type_name::render(
-                        &program.table.type_table,
-                        expr.ty,
-                    )?,
-                    required: !result.nullable,
-                    cast_operand: source.ty != expr.ty,
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
@@ -900,7 +917,7 @@ impl Computed {
                 ref argument,
                 ..
             } => format!("{digest_name}({})", argument.digest()),
-            Call::DecimalTypeAnnotation {
+            Call::TypedCast {
                 ref argument,
                 digest_type: ref sql_type,
                 required,
@@ -1005,7 +1022,7 @@ impl Computed {
                 digest_name.to_ascii_uppercase(),
                 argument.sql(column, 0)?
             ),
-            Call::DecimalTypeAnnotation {
+            Call::TypedCast {
                 ref argument,
                 ref sql_type,
                 ..
@@ -1140,12 +1157,7 @@ impl Computed {
             }
             Call::DatetimeConstructor(ref call) => call.lower(ids, self, parameter)?,
             Call::Blackbox(ref arg) => {
-                let mut value = match arg {
-                    Operand::Column(i) if self.result.needs_clone() => {
-                        parameter.read_cloned(ids, *i)?
-                    }
-                    _ => arg.lower(ids, parameter)?,
-                };
+                let mut value = arg.lower(ids, parameter)?;
                 if self.result.is_null_type() {
                     value
                 } else {
@@ -1171,7 +1183,7 @@ impl Computed {
                 let ty = self.result.node(ids);
                 count.lower(ids, ty)?
             }
-            Call::DecimalTypeAnnotation {
+            Call::TypedCast {
                 ref argument,
                 cast_operand,
                 ..

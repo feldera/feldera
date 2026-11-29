@@ -560,6 +560,27 @@ impl TypeKind {
             .is_some_and(|(a, b)| a != b)
     }
 
+    /// Scalar conversions supported for CAST of an input column.
+    pub fn supports_column_cast_to(&self, target: &Self) -> bool {
+        let numeric = |ty: &Self| {
+            matches!(
+                ty,
+                Self::Integer { .. }
+                    | Self::Decimal { .. }
+                    | Self::Float {
+                        flavor: FloatFlavor::Real | FloatFlavor::Double
+                    }
+            )
+        };
+        match (self, target) {
+            (Self::Character { .. }, Self::Character { .. }) => !self.has_different_charset(target),
+            (Self::Character { .. }, ty) | (ty, Self::Character { .. }) => {
+                numeric(ty) || matches!(ty, Self::Boolean {})
+            }
+            _ => numeric(self) && numeric(target),
+        }
+    }
+
     /// Precision and scale of an exact numeric operand in Calcite.
     pub fn decimal_dimensions(&self) -> Option<(u32, u32)> {
         match *self {
@@ -577,6 +598,23 @@ impl TypeKind {
             )),
             _ => None,
         }
+    }
+
+    /// Whether the DECIMAL target preserves every integral and fractional digit
+    /// of the source type. A narrowing conversion retains Calcite's outer CAST.
+    pub fn fits_decimal(&self, target: &Self) -> bool {
+        let Self::Decimal {
+            precision, scale, ..
+        } = *target
+        else {
+            return false;
+        };
+        self.decimal_dimensions().is_some_and(|(p, s)| {
+            s <= scale
+                && precision
+                    .checked_sub(scale)
+                    .is_some_and(|digits| p - s <= digits)
+        })
     }
 
     /// Result type for a binary arithmetic expression before DBSP inserts casts.

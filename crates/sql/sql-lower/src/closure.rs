@@ -12,7 +12,12 @@ pub(super) struct RowParameter {
     ty: Value,
     tuple: Value,
     variable: Value,
-    fields: Vec<Value>,
+    fields: Vec<ParameterField>,
+}
+
+struct ParameterField {
+    ty: Value,
+    needs_clone: bool,
 }
 
 impl RowParameter {
@@ -24,8 +29,14 @@ impl RowParameter {
             .as_array()
             .expect("constructed tuple")
             .iter()
-            .map(reference)
-            .collect::<Result<_, _>>()?;
+            .enumerate()
+            .map(|(index, field)| {
+                Ok(ParameterField {
+                    ty: reference(field)?,
+                    needs_clone: layout.column_layout(index).needs_clone(),
+                })
+            })
+            .collect::<Result<_, Error>>()?;
         let mut ty = ids.node("DBSPTypeRef", &position);
         ty["type"] = tuple;
         ty["mutable"] = false.into();
@@ -47,6 +58,7 @@ impl RowParameter {
     pub(super) fn field_type(&self, index: usize) -> Result<&Value, Error> {
         self.fields
             .get(index)
+            .map(|field| &field.ty)
             .ok_or_else(|| Error("field outside input row".into()))
     }
 
@@ -54,6 +66,18 @@ impl RowParameter {
         self.ty["type"]["tupFields"][index]["typeArgs"]
             .get(0)
             .ok_or_else(|| Error("expected an array element in the parameter tuple".into()))
+    }
+
+    pub(super) fn read_owned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        let field = self
+            .fields
+            .get(index)
+            .ok_or_else(|| Error("field outside input row".into()))?;
+        if field.needs_clone {
+            self.read_cloned(ids, index)
+        } else {
+            self.read(ids, index)
+        }
     }
 
     pub(super) fn read_cloned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {

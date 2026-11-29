@@ -263,6 +263,14 @@ pub(super) fn substitute<'a>(
                 }
                 if replaced_column
                     && *key == "SqlStdOperatorTable.CAST"
+                    && matches!(arguments.as_slice(), [TableOperand::Null(_)])
+                {
+                    let replacement = ProjectValue::Null(*ty);
+                    folded.push((value, replacement));
+                    continue;
+                }
+                if replaced_column
+                    && *key == "SqlStdOperatorTable.CAST"
                     && let [TableOperand::Integer { value: number, .. }] = arguments.as_slice()
                     && let TypeKind::Integer {
                         width,

@@ -335,15 +335,8 @@ impl Projection<'_> {
         let input = RowLayout::new(self.input, types)?;
         let mut parameter = super::closure::RowParameter::new(ids, &input, name)?;
         let mut values = Vec::with_capacity(self.fields.len());
-        for (index, (field, column)) in self.fields.iter().zip(&self.output.columns).enumerate() {
-            values.push(field.lower(
-                ids,
-                &mut parameter,
-                &types.types[column.ty.0 as usize].kind,
-                &output_layout,
-                index,
-                &position,
-            )?);
+        for (index, field) in self.fields.iter().enumerate() {
+            values.push(field.lower(ids, &mut parameter, &output_layout, index, &position)?);
         }
         let mut body = ids.node("DBSPTupleExpression", &position);
         body["type"] = output_ref.clone();

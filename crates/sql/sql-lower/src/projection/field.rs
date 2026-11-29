@@ -171,12 +171,11 @@ impl Field {
         &self,
         ids: &mut Ids,
         parameter: &mut RowParameter,
-        ty: &TypeKind,
         output: &RowLayout<'_>,
         index: usize,
         position: &Value,
     ) -> Result<Value, Error> {
-        match self {
+        let expression = match self {
             Self::Computed(call) => call.lower(ids, parameter),
             Self::ArrayTransform(call) => call.lower(ids, parameter),
             Self::Array(array) => array.lower(ids),
@@ -186,23 +185,19 @@ impl Field {
             Self::NullableLiteral(value) => {
                 let literal = value.lower(ids)?;
                 let target = output.column_type(ids, index);
-                let expression = cast(ids, position, literal, target);
-                if matches!(ty, TypeKind::Character { .. } | TypeKind::Binary { .. }) {
-                    let mut clone = ids.node("DBSPCloneExpression", position);
-                    clone["type"] = reference(&expression["type"])?;
-                    clone["expression"] = expression;
-                    Ok(clone)
-                } else {
-                    Ok(expression)
-                }
+                Ok(cast(ids, position, literal, target))
             }
-            Self::Column(i) => {
-                if output.column_layout(index).needs_clone() {
-                    parameter.read_cloned(ids, *i)
-                } else {
-                    parameter.read(ids, *i)
-                }
-            }
+            Self::Column(i) => parameter.read_owned(ids, *i),
+        }?;
+        // The projected tuple owns the result of a cast to a non-Copy type.
+        if expression["class"] == "DBSPCastExpression" && output.column_layout(index).needs_clone()
+        {
+            let mut clone = ids.node("DBSPCloneExpression", &expression["position"]);
+            clone["type"] = reference(&expression["type"])?;
+            clone["expression"] = expression;
+            Ok(clone)
+        } else {
+            Ok(expression)
         }
     }
 }

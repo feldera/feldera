@@ -112,6 +112,29 @@ pub(super) fn simplify(
     else {
         return None;
     };
+    if *key == "SqlStdOperatorTable.CAST"
+        && let [TableOperand::Column(column)] = arguments.as_slice()
+    {
+        let replacement = known(column.field)?;
+        if matches!(replacement, KnownValue::Null(_)) {
+            return Some(ProjectValue::Null(*ty));
+        }
+        let operand = replacement.operand();
+        // If the number overflows, Rex retains both the conversion and its
+        // precision annotation, with the now-known number as the operand.
+        return folded(types, *ty, number(&operand)?).or_else(|| {
+            Some(
+                ProjectValue::Call {
+                    registry: crate::frel::CALCITE,
+                    key: "SqlStdOperatorTable.CAST",
+                    arguments: vec![operand],
+                    ty: *ty,
+                    position: inner_position.clone(),
+                }
+                .annotate_decimal(position.clone()),
+            )
+        });
+    }
     if !matches!(
         *key,
         "SqlStdOperatorTable.PLUS" | "SqlStdOperatorTable.MINUS" | "SqlStdOperatorTable.MULTIPLY"
@@ -186,11 +209,10 @@ pub(super) fn simplify(
     };
     // Rex simplifies a lossless identity conversion. At the precision limit
     // a change in scale can discard integral digits, so both casts survive.
-    let (p, s) = source.kind.decimal_dimensions()?;
-    let (target_p, target_s) = target.kind.decimal_dimensions()?;
-    Some(if p - s > target_p - target_s || s > target_s {
-        cast.annotate_decimal(ObjectPosition::Absent {})
-    } else {
+    source.kind.decimal_dimensions()?;
+    Some(if source.kind.fits_decimal(&target.kind) {
         cast
+    } else {
+        cast.annotate_decimal(ObjectPosition::Absent {})
     })
 }

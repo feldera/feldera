@@ -649,7 +649,8 @@ fn bind_field(
 ) -> Result<Projection, Failure> {
     let inner = super::without_parentheses(expression).0;
     let field = match inner {
-        Expr::Extract { .. }
+        Expr::Cast { .. }
+        | Expr::Extract { .. }
         | Expr::BinaryOp { .. }
         | Expr::Function(_)
         | Expr::TypedString(_)
