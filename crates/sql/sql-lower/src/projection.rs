@@ -147,7 +147,7 @@ pub(super) fn projected_fields(
 /// Lower a projection whose input is a computed relation.
 pub(super) fn has_relational_input(program: &Program, root: u32) -> bool {
     matches!(program.producers.relations[root as usize].inputs.as_slice(), &[input]
-        if matches!(program.properties.relations[input as usize].fields, Properties::Values { .. } | Properties::Aggregate { .. }))
+        if matches!(program.properties.relations[input as usize].fields, Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Join { .. }))
 }
 
 pub(super) fn over_input(

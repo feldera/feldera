@@ -306,6 +306,12 @@ in a projection. The 40 additional frozen bindings matched direct Java on all
 captured outputs in classic and Gen-2, bringing Gen-2 binding to 3,156 of
 8,571 programs. This comparison used Java to lower the bound join.
 
+Rust also lowers nonnullable equality joins and Cartesian products between
+scans. Seven of the 40 frozen joins matched Java's S2 and resumed through
+Java's S3 writer on both engines. Four directed comparisons per engine
+checked the emitted artifacts for a projected self-join, a comma join,
+`CROSS JOIN` and `JOIN ON TRUE`.
+
 Rust binds and lowers `MAKE_TIME` and `MAKE_TIMESTAMP` with integer,
 floating-point, decimal and NULL arguments. All 31 frozen programs that call
 these functions matched Java through S1 replay and S2 lowering in both engines.

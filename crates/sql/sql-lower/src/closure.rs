@@ -5,7 +5,27 @@ use super::{
     view::reference,
     Error,
 };
+use feldera_sql_ir::{CircuitEditor, ExpressionId, Field, NodeId};
 use serde_json::{json, Value};
+
+pub(super) fn edge(id: impl Into<NodeId>) -> Field {
+    Field::Reference(id.into())
+}
+
+pub(super) fn located(
+    edit: &mut CircuitEditor,
+    expr: ExpressionId,
+    position: &Value,
+) -> Result<ExpressionId, Error> {
+    let id = edit.derive_inner(
+        expr.into(),
+        [
+            ("sourceEmpty", Field::Data(false.into())),
+            ("position", Field::Data(position.clone())),
+        ],
+    )?;
+    Ok(edit.expression(id)?)
+}
 
 pub(super) struct RowParameter {
     name: String,

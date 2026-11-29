@@ -19,6 +19,9 @@ from validate_bound_programs import (
 )
 
 CASES = {
+    **{name: BINDING_CASES[name] for name in ("comma_join", "cross_join", "true_join")},
+    "projected_self_join": "CREATE TABLE t(k BIGINT NOT NULL, v VARCHAR); CREATE VIEW v AS "
+                           "SELECT l.v AS a, r.v AS b FROM t l JOIN t r ON r.k = l.k;",
     **SPLIT_CASES,
     **STRING_CAST_CASES,
     **NULL_AND_COMPARISON_CASES,

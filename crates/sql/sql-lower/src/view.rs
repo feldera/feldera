@@ -473,6 +473,9 @@ pub(super) fn lower_stream(
         Properties::Aggregate { .. } => {
             super::grouping::lower(checkpoint, program, ids, schema, root, source)
         }
+        Properties::Join { .. } => {
+            super::join::lower(checkpoint, program, ids, schema, root, source)
+        }
         Properties::Set { .. } => super::set::lower(checkpoint, program, ids, schema, root, source),
         _ => scan_stream(checkpoint, program, ids, schema, root, source),
     }

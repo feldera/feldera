@@ -8,6 +8,7 @@ mod closure;
 mod filter;
 mod grouping;
 mod integer;
+mod join;
 mod origin_order;
 mod plan;
 mod projection;

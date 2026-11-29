@@ -4,7 +4,10 @@
 
 use super::Error;
 use feldera_sql_rel_model::{
-    program::Program, relation_properties::Properties, statements::Statement, types::TypeKind,
+    program::Program,
+    relation_properties::{JoinKind, Properties},
+    statements::Statement,
+    types::TypeKind,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -90,6 +93,25 @@ fn describe(program: &Program, id: u32) -> Result<Value, Error> {
                 .into();
         }
         Properties::Filter { variables } if variables.is_empty() => {}
+        Properties::Join {
+            join_kind,
+            variables,
+            system_fields,
+            semi_join_done: false,
+        } if variables.is_empty() && system_fields.is_empty() => {
+            node["joinType"] = match join_kind {
+                JoinKind::Inner => "inner",
+                JoinKind::Left => "left",
+                JoinKind::Right => "right",
+                JoinKind::Full => "full",
+                JoinKind::Semi => "semi",
+                JoinKind::Anti => "anti",
+                JoinKind::Asof | JoinKind::LeftAsof => {
+                    return Err(Error("unsupported ASOF profiler plan".into()));
+                }
+            }
+            .into();
+        }
         Properties::Values { .. } => {
             let mut columns = Vec::with_capacity(fields.len());
             for field in fields {
@@ -112,7 +134,7 @@ fn describe(program: &Program, id: u32) -> Result<Value, Error> {
             return Err(Error(format!(
                 "unsupported profiler plan attributes for {:?}",
                 relation.form
-            )))
+            )));
         }
     }
     Ok(node)

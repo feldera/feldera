@@ -22,6 +22,7 @@ pub(super) struct SelectSql {
 struct SqlExpression {
     text: String,
     precedence: u8,
+    qualified_column: Option<String>,
 }
 
 impl SelectSql {
@@ -41,6 +42,25 @@ impl SelectSql {
             grouped: false,
             aliases: usize::from(filtered),
         })
+    }
+
+    pub(super) fn joined(from: String, inputs: [&CatalogSchema; 2]) -> Self {
+        let mut expressions = Vec::new();
+        for (schema, alias) in inputs.into_iter().zip(["t", "t0"]) {
+            for column in &schema.columns {
+                expressions.push(SqlExpression {
+                    text: format!("`{alias}`.{}", projection::quote(&column.name.name)),
+                    precedence: u8::MAX,
+                    qualified_column: Some(column.name.name.clone()),
+                });
+            }
+        }
+        Self {
+            expressions,
+            from,
+            grouped: false,
+            aliases: 2,
+        }
     }
 
     pub(super) fn derived(sql: &str, schema: &CatalogSchema) -> Self {
@@ -88,10 +108,12 @@ impl SelectSql {
                     Field::ArraySlice(call) => SqlExpression {
                         text: call.sql(|i| Ok(input(i)?.text.clone()))?,
                         precedence: u8::MAX,
+                        qualified_column: None,
                     },
                     Field::ArrayTransform(call) => SqlExpression {
                         text: call.sql(|i| Ok(input(i)?.text.clone()))?,
                         precedence: u8::MAX,
+                        qualified_column: None,
                     },
                     Field::Computed(call) => SqlExpression {
                         text: call.sql(&|i, precedence| {
@@ -103,10 +125,12 @@ impl SelectSql {
                             })
                         })?,
                         precedence: call.precedence(),
+                        qualified_column: None,
                     },
                     value => SqlExpression {
                         text: value.expression_sql(project.input)?,
                         precedence: u8::MAX,
+                        qualified_column: None,
                     },
                 })
             })
@@ -153,6 +177,7 @@ impl SelectSql {
             outputs.push(SqlExpression {
                 text,
                 precedence: u8::MAX,
+                qualified_column: None,
             });
         }
         self.expressions = outputs;
@@ -176,7 +201,9 @@ impl SelectSql {
             .map(|(expr, col)| {
                 let name = &col.name.name;
                 let quoted = projection::quote(name);
-                if derived_table && expr.text != quoted {
+                if expr.qualified_column.as_ref() == Some(name) {
+                    expr.text.clone()
+                } else if derived_table && expr.text != quoted {
                     format!("{} AS {quoted}", expr.text)
                 } else {
                     projection::aliased(expr.text.clone(), name)
@@ -195,6 +222,7 @@ fn names(schema: &CatalogSchema) -> Vec<SqlExpression> {
         .map(|col| SqlExpression {
             text: projection::quote(&col.name.name),
             precedence: u8::MAX,
+            qualified_column: None,
         })
         .collect()
 }
