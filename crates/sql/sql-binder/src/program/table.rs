@@ -10,6 +10,7 @@ mod declarations;
 pub(super) mod derived;
 mod filter;
 mod grouping;
+mod join;
 pub(super) mod properties;
 use constants::apply_filtered_projection;
 pub(super) mod sets;
@@ -387,6 +388,14 @@ fn resolve_table(
 ) -> Result<(crate::TableInput, u32, Vec<TableColumn>), Failure> {
     let input =
         projection_input(select, false)?.ok_or_else(|| unsupported("expected a table in FROM"))?;
+    let (schema, columns) = declared_columns(program, &input)?;
+    Ok((input, schema, columns))
+}
+
+fn declared_columns(
+    program: &Program,
+    input: &crate::TableInput,
+) -> Result<(u32, Vec<TableColumn>), Failure> {
     let (schema, relation) = program
         .catalog
         .schemas
@@ -408,7 +417,7 @@ fn resolve_table(
             ty: col.ty,
         })
         .collect();
-    Ok((input, schema, columns))
+    Ok((schema, columns))
 }
 
 fn bind_select(
@@ -417,6 +426,9 @@ fn bind_select(
     tokens: &DeclarationTokens<'_>,
     casts: Option<&[sets::widen::ColumnCast]>,
 ) -> Result<BoundQuery, Failure> {
+    if select.from.len() > 1 || select.from.iter().any(|input| !input.joins.is_empty()) {
+        return join::bind(program, select, tokens);
+    }
     crate::check_select_clauses(select, true)?;
     let GroupByExpr::Expressions(groups, _) = &select.group_by else {
         return Err(unsupported("expected ordinary grouping expressions"));

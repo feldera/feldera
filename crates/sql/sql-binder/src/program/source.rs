@@ -222,22 +222,26 @@ impl<'a> DeclarationTokens<'a> {
     }
 
     pub(super) fn compilation_error(&self, position: Coordinates, message: String) -> Failure {
+        self.located_error(position, "Compilation error", message)
+    }
+
+    pub(super) fn located_error(
+        &self,
+        position: Coordinates,
+        class: &str,
+        message: String,
+    ) -> Failure {
         let range = feldera_sql_source::SourceRange {
             start_line_number: position.line as i32,
             start_column: position.column as i32,
             end_line_number: position.end_line as i32,
             end_column: position.end_column as i32,
         };
-        let diagnostic = match crate::CompilerDiagnostic::at(
-            range,
-            self.lines,
-            false,
-            "Compilation error",
-            &message,
-        ) {
-            Ok(diagnostic) => diagnostic,
-            Err(error) => return unsupported(error),
-        };
+        let diagnostic =
+            match crate::CompilerDiagnostic::at(range, self.lines, false, class, &message) {
+                Ok(diagnostic) => diagnostic,
+                Err(error) => return unsupported(error),
+            };
         Failure {
             category: "type_error",
             compiler_diagnostic: Some(Box::new(diagnostic)),

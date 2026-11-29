@@ -269,7 +269,7 @@ fn bind_type(
     Ok((ty, spelling))
 }
 
-/// Calcite propagates a nullable cast through the fields of a named record.
+/// Calcite propagates newly nullable records through their required fields.
 fn make_fields_nullable(
     types: &mut TypeTable,
     kind: &mut TypeKind,
@@ -281,25 +281,32 @@ fn make_fields_nullable(
     };
     let child_depth = depth
         .checked_sub(1)
-        .ok_or_else(|| unsupported("record cast nesting exceeds the validation limit"))?;
+        .ok_or_else(|| unsupported("record nesting exceeds the validation limit"))?;
     for field in fields {
-        let original = field.ty;
-        // Calcite reuses a field that already has the requested nullability,
-        // including required fields nested inside an already-nullable record.
-        if types.types[original.0 as usize].nullable {
-            continue;
-        }
-        if let Some(&ty) = resolved.get(&original) {
-            field.ty = ty;
-            continue;
-        }
-        let mut ty = types.types[original.0 as usize].clone();
-        ty.nullable = true;
-        make_fields_nullable(types, &mut ty.kind, resolved, child_depth)?;
-        field.ty = insert_type(types, ty);
-        resolved.insert(original, field.ty);
+        field.ty = nullable_type(types, field.ty, resolved, child_depth)?;
     }
     Ok(())
+}
+
+pub(super) fn nullable_type(
+    types: &mut TypeTable,
+    original: TypeId,
+    resolved: &mut std::collections::HashMap<TypeId, TypeId>,
+    depth: usize,
+) -> Result<TypeId, Failure> {
+    // An already-nullable record retains its declared field nullability.
+    if types.types[original.0 as usize].nullable {
+        return Ok(original);
+    }
+    if let Some(&ty) = resolved.get(&original) {
+        return Ok(ty);
+    }
+    let mut ty = types.types[original.0 as usize].clone();
+    ty.nullable = true;
+    make_fields_nullable(types, &mut ty.kind, resolved, depth)?;
+    let nullable = insert_type(types, ty);
+    resolved.insert(original, nullable);
+    Ok(nullable)
 }
 
 pub(super) fn warn_decimal(

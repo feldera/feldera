@@ -1063,6 +1063,13 @@ fn projection_input(select: &Select, generated: bool) -> Result<Option<TableInpu
             Err(unsupported("expected at most one direct table input"))
         };
     };
+    if !input.joins.is_empty() {
+        return Err(unsupported("expected an unfiltered table scan"));
+    }
+    table_factor_input(&input.relation, generated).map(Some)
+}
+
+fn table_factor_input(factor: &TableFactor, generated: bool) -> Result<TableInput, Failure> {
     let TableFactor::Table {
         name,
         alias,
@@ -1076,12 +1083,11 @@ fn projection_input(select: &Select, generated: bool) -> Result<Option<TableInpu
         sample: None,
         index_directives,
         inheritance: None,
-    } = &input.relation
+    } = factor
     else {
         return Err(unsupported("expected a direct table input"));
     };
-    if !input.joins.is_empty()
-        || !with_hints.is_empty()
+    if !with_hints.is_empty()
         || !optimizer_hints.is_empty()
         || !partitions.is_empty()
         || !index_directives.is_empty()
@@ -1101,7 +1107,7 @@ fn projection_input(select: &Select, generated: bool) -> Result<Option<TableInpu
         }
         Some(_) => return Err(unsupported("expected a plain table alias")),
     };
-    Ok(Some(TableInput { name, qualifier }))
+    Ok(TableInput { name, qualifier })
 }
 
 fn bind_table_columns(

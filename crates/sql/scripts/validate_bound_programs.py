@@ -14,6 +14,21 @@ METERS = "CREATE TABLE meters (sensor INT NOT NULL, reading INT);\nCREATE VIEW t
 
 SET_TABLES = ("CREATE TABLE a(x INT, y BIGINT NOT NULL); CREATE TABLE b(p INT, q BIGINT NOT NULL);"
               " CREATE TABLE c(n INT, m BIGINT NOT NULL); CREATE VIEW v AS ")
+
+JOIN_TABLES = ("CREATE TABLE a(k INT NOT NULL, v BIGINT); CREATE TABLE b(k INT, v BIGINT NOT NULL); "
+               "CREATE VIEW v AS ")
+JOIN_CASES = {
+    **{f"binary_{kind.lower()}_join": JOIN_TABLES + f"SELECT a.*, b.* FROM a {kind} JOIN b ON (b.k = a.k);"
+       for kind in ("INNER", "LEFT", "RIGHT", "FULL")},
+    "right_self_join": JOIN_TABLES + "SELECT l.v, r.k FROM a AS l RIGHT JOIN a AS r ON l.k = r.k;",
+    "comma_join": JOIN_TABLES + "SELECT * FROM a, b;",
+    "cross_join": JOIN_TABLES + "SELECT * FROM a CROSS JOIN b;",
+    "true_join": JOIN_TABLES + "SELECT * FROM a JOIN b ON TRUE;",
+    "outer_record": "CREATE TABLE a(k INT); CREATE TABLE b(k INT, r ROW(i INT NOT NULL) NOT NULL); "
+                    "CREATE VIEW v AS SELECT * FROM a LEFT JOIN b ON a.k=b.k;",
+    "floating_join": "CREATE TABLE a(k REAL); CREATE TABLE b(k REAL); "
+                     "CREATE VIEW v AS SELECT a.k FROM a JOIN b ON a.k = b.k;",
+}
 # Exercise both orders of nullability. Division reuses its left operand's
 # type when it already has the inferred nullability.
 NUMERIC_COLUMN_CASES = {
@@ -957,6 +972,7 @@ NULL_AND_COMPARISON_CASES = {
 }
 
 CASES = {
+    **JOIN_CASES,
     **NULL_AND_COMPARISON_CASES,
     "aggregate_known_null": "CREATE TABLE t(a INT, b INT); CREATE VIEW v AS SELECT SUM(a) AS s FROM t WHERE a IS NULL;",
     **GROUPING_CASES,

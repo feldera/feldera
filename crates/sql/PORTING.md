@@ -298,6 +298,14 @@ Rust front end matched the expected multisets after the initial load and
 each of four inserts and deletions, including nullable and out-of-range
 right inputs and repeated rows.
 
+Rust binds two-table inner, left, right, full and Cartesian joins over scans.
+The ON clause sees the declared column types. The SELECT list sees the nullable
+columns added by outer joins, including fields of nested records. Calcite
+normalizes a right join to a left join and restores the declared column order
+in a projection. The 40 additional frozen bindings matched direct Java on all
+captured outputs in classic and Gen-2, bringing Gen-2 binding to 3,156 of
+8,571 programs. This comparison used Java to lower the bound join.
+
 Rust binds and lowers `MAKE_TIME` and `MAKE_TIMESTAMP` with integer,
 floating-point, decimal and NULL arguments. All 31 frozen programs that call
 these functions matched Java through S1 replay and S2 lowering in both engines.

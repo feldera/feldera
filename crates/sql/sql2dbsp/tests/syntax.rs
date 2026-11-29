@@ -225,6 +225,44 @@ fn advisory_preview_distinguishes_sql_errors_from_unsupported_programs() {
 }
 
 #[test]
+fn join_diagnostics_point_to_the_condition_or_ambiguous_column() {
+    let tables = "CREATE TABLE l(k ROW(i INT)); CREATE TABLE r(k ROW(i INT));";
+    for (query, class, token, count) in [
+        (
+            "SELECT * FROM l JOIN r ON l.k = r.k",
+            "Unsupported comparison",
+            "l.k = r.k",
+            2,
+        ),
+        (
+            "SELECT ((k)) FROM l CROSS JOIN r",
+            "Compilation error",
+            "((k))",
+            1,
+        ),
+        (
+            "SELECT * FROM l a CROSS JOIN r a",
+            "Compilation error",
+            "r a",
+            1,
+        ),
+    ] {
+        let sql = format!("{tables}\nCREATE VIEW v AS {query};");
+        let output = invoke("--preview", &sql);
+        let preview: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(preview["status"], "error", "{query}");
+        let messages = preview["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), count, "{query}");
+        let message = &messages[0];
+        assert_eq!(message["error_type"], class);
+        assert_eq!(message["start_line_number"], 2);
+        let column = sql.lines().nth(1).unwrap().find(token).unwrap() + 1;
+        assert_eq!(message["start_column"], column);
+        assert_eq!(message["end_column"], column + token.len() - 1);
+    }
+}
+
+#[test]
 fn preview_preserves_public_column_names_and_primary_key_order() {
     let sql = "CREATE TABLE t(a INT NOT NULL, PRIMARY KEY (b, a), b INT NOT NULL);
                CREATE LOCAL VIEW swapped(left_col, right_col) AS SELECT b, a FROM t;

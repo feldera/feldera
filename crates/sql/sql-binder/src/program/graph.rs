@@ -340,6 +340,38 @@ pub(super) fn append_aggregate(
     relation
 }
 
+pub(super) fn append_join(
+    program: &mut Program,
+    inputs: [u32; 2],
+    row: TypeId,
+    kind: feldera_sql_rel_model::relation_properties::JoinKind,
+    condition: &ProjectValue,
+) -> Result<u32, Failure> {
+    let context = combined_input_row(program, &inputs)?;
+    let (input, environment) = table_input(program, context, &inputs);
+    let root = append_table_expression(program, input, condition);
+    let relation = program.table.relations;
+    append_relation(
+        program,
+        InputProducer {
+            form: RelationForm::LogicalJoin,
+            row,
+            inputs: inputs.to_vec(),
+            constants: vec![],
+        },
+        Properties::Join {
+            join_kind: kind,
+            variables: vec![],
+            semi_join_done: false,
+            system_fields: vec![],
+        },
+        environment,
+        vec![root],
+        vec![],
+    );
+    Ok(relation)
+}
+
 /// Set operations expose the concatenated physical input rows to Rex. The
 /// relation itself inherits the first physical row when no coercion is needed.
 pub(super) fn append_set(
@@ -349,27 +381,7 @@ pub(super) fn append_set(
     row: TypeId,
     inputs: Vec<u32>,
 ) -> Result<u32, Failure> {
-    let mut fields = Vec::new();
-    for &input in &inputs {
-        let ty = program.producers.relations[input as usize].row;
-        let TypeKind::Row { fields: child, .. } =
-            &program.table.type_table.types[ty.0 as usize].kind
-        else {
-            return Err(unsupported("set operand requires a row type"));
-        };
-        fields.extend_from_slice(child);
-    }
-    let context = insert_type(
-        &mut program.table.type_table,
-        SqlType {
-            nullable: false,
-            origin: Origin::Absent {},
-            kind: TypeKind::Row {
-                struct_kind: StructKind::FullyQualified,
-                fields,
-            },
-        },
-    );
+    let context = combined_input_row(program, &inputs)?;
     let (_, environment) = table_input(program, context, &inputs);
     let relation = program.table.relations;
     append_relation(
@@ -386,6 +398,30 @@ pub(super) fn append_set(
         vec![],
     );
     Ok(relation)
+}
+
+fn combined_input_row(program: &mut Program, inputs: &[u32]) -> Result<TypeId, Failure> {
+    let mut fields = Vec::new();
+    for &input in inputs {
+        let ty = program.producers.relations[input as usize].row;
+        let TypeKind::Row { fields: child, .. } =
+            &program.table.type_table.types[ty.0 as usize].kind
+        else {
+            return Err(unsupported("relation input requires a row type"));
+        };
+        fields.extend_from_slice(child);
+    }
+    Ok(insert_type(
+        &mut program.table.type_table,
+        SqlType {
+            nullable: false,
+            origin: Origin::Absent {},
+            kind: TypeKind::Row {
+                struct_kind: StructKind::FullyQualified,
+                fields,
+            },
+        },
+    ))
 }
 
 fn table_input(
