@@ -1040,6 +1040,12 @@ CASES = {
                            "\nINSERT INTO t VALUES ('-0', '  +0002 '), ('4000000000', '03');",
     "assignment_dates": "CREATE TABLE t(d DATE); INSERT INTO t VALUES (DATE '2020-01-31'),"
                         " (DATE '1969-01-01'), (NULL); CREATE VIEW v AS SELECT * FROM t;",
+    "assignment_clock_strings": "CREATE TABLE t(i INT, tm TIME, ts TIMESTAMP);"
+                                " INSERT INTO t VALUES (1, ' 23:59:59.12500 ', '2020-02-30 00:00:00'),"
+                                " (2, '00:00:00.000000000001', '0097-02-16 17:32:01.000001');",
+    "assignment_invalid_clocks": "CREATE TABLE t(tm TIME, ts TIMESTAMP);"
+                                 " INSERT INTO t VALUES ('24:00:00', 'bad'), ('23:59:60', 'x.1234567'),"
+                                 " ('08:09:10.', 'bad.٢٢٢٢٢٢٢'), ('12:30', '2020-01-01T00:00:00');",
     "assignment_date_bounds": "CREATE VIEW v AS SELECT DATE '0001-01-01' AS first_day,"
                               " DATE '9999-12-31' AS last_day, DATE '2024-02-29' AS leap_day;",
     "collection_identity": "CREATE TABLE t(a INT ARRAY); CREATE VIEW v AS SELECT * FROM t;",

@@ -51,12 +51,11 @@ pub fn scientific_notation(text: &str) -> Option<String> {
 /// Calcite DATE literals use four unsigned year digits and the proleptic
 /// Gregorian calendar. Its DATE range starts at 0001-01-01.
 pub fn date_from_text(text: &str) -> Option<i32> {
-    use chrono::Datelike;
-    if text.len() != 10 {
+    let [year, month, day] = feldera_sql_source::temporal_text::date_fields(text)?;
+    if year == 0 {
         return None;
     }
-    let date: chrono::NaiveDate = text.parse().ok()?;
-    (date.year() > 0 && date.to_string() == text).then(|| date.to_epoch_days())
+    chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32).map(|date| date.to_epoch_days())
 }
 
 pub fn date_to_text(days: i32) -> Option<String> {

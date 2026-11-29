@@ -4,6 +4,7 @@
 
 mod decimal;
 pub mod numeric_text;
+pub mod temporal_text;
 pub use decimal::{ascii_decimal_characters, java_decimal_digit};
 
 use serde::{Deserialize, Serialize};

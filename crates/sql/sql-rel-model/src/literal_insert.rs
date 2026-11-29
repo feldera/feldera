@@ -327,6 +327,21 @@ fn assignment(
                 message: format!("String '{value}' cannot be interpreted as a DATE"),
             })
         }
+        (LiteralValue::Character { value }, TypeKind::Time { zone: TimeZone::None, .. }) => {
+            let text = value.trim_matches(|c: char| c <= ' ');
+            feldera_sql_source::temporal_text::time_literal(text).is_none().then(|| AssignmentWarning {
+                kind: "Not a TIME",
+                message: format!(" String '{value}' cannot be interpreted as a time"),
+            })
+        }
+        (LiteralValue::Character { value }, TypeKind::Timestamp { zone: TimeZone::None, .. }) => {
+            use feldera_sql_source::temporal_text::{timestamp_micros, timestamp_needs_runtime};
+            let text = value.trim_matches(|c: char| c <= ' ');
+            (!timestamp_needs_runtime(text) && timestamp_micros(text).is_none()).then(|| AssignmentWarning {
+                kind: "Not a TIMESTAMP",
+                message: format!(" String '{value}' cannot be interpreted as a timestamp"),
+            })
+        }
         (LiteralValue::Character { value }, TypeKind::Integer { width, signed }) => {
             let text = value.trim_matches(|c: char| c <= ' ');
             let fits = text.parse::<i64>().is_ok()

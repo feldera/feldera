@@ -117,6 +117,7 @@ CASES = {
         "type_aliases", "type_alias_collections", "type_standard_spellings", "type_unspecified_decimal",
         "decimal_projection", "decimal_strings", "decimal_widening", "decimal_bigint", "decimal_precision_cap", "decimal_assignment",
         "assignment_numeric", "assignment_warnings", "assignment_warning_order", "assignment_unsigned", "assignment_dates", "assignment_date_bounds",
+        "assignment_clock_strings", "assignment_invalid_clocks",
         "collection_identity", "collection_nested", "collection_project", "collection_shared", "collection_precision",
         "constant_after_insert", "constant_fields", "constant_literal_types", "constant_folded_fields", "constant_field_names",
         "constant_field_list", "local_constant", "materialized_constant", "view_kinds", "view_chain", "constant_view_input",

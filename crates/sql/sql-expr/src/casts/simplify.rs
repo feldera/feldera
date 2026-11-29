@@ -27,11 +27,7 @@ fn text_cast_warning(text: &str, target: Ty) -> Option<SimplifyWarning> {
         Ty::Date => ("Suspicious argument", "DATE", ""),
         Ty::Time => ("Not a TIME", "time", " "),
         Ty::Timestamp => {
-            if trimmed.is_ascii()
-                && trimmed.rsplit_once('.').is_some_and(|(_, fraction)| {
-                    fraction.len() > 6 && fraction.bytes().all(|b| b.is_ascii_digit())
-                })
-            {
+            if feldera_sql_source::temporal_text::timestamp_needs_runtime(trimmed) {
                 return None;
             }
             ("Not a TIMESTAMP", "timestamp", " ")

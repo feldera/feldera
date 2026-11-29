@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+feldera-sql-source = { path = "../sql-source" }
 bigdecimal = "0.4"
 chrono.workspace = true
 chrono-tz.workspace = true
