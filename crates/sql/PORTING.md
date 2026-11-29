@@ -240,6 +240,12 @@ The default Gen-2 profile lowered 3,888 programs. Of 378 directed
 comparisons, 370 matched. In the other eight, Java sorted a shared literal
 array in place, changing the value seen by a sibling expression.
 
+At `5d75f7a03`, all 684 directed comparisons matched Java at S2. They
+cover scalar inputs to JSON parsing, fractional-second spelling, and
+projection-wide folding when a sibling raises a division or array
+cardinality error. All 3,947 previously supported classic checkpoints
+kept identical bytes, and all 3,905 executable cases passed again.
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported

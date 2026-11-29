@@ -2,7 +2,7 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "bda352960e0cb5fa375df8c6c89d7a4c1bb171316f76f82e0a7a9c06fe4344e1",
+    "worker_sha256": "ad3ff9139a577201045ca7e545ea7f37d73f9b15e5ab66b921d5db946d10bbe0",
     "supported_sha256": "99810da4eb6021da2da1c2beb936cc09efc6eb805af097e495a883d1a0549159",
     "lowered": 3947,
     "refused": 4624
@@ -10,7 +10,7 @@
   "refusals_sha256": "55fe54e2c1164256c2677266975d57bbe6a5ccf16cca44cb6e3b920839fbbd0a",
   "runtime": {
     "population_sha256": "99810da4eb6021da2da1c2beb936cc09efc6eb805af097e495a883d1a0549159",
-    "worker_sha256": "bda352960e0cb5fa375df8c6c89d7a4c1bb171316f76f82e0a7a9c06fe4344e1",
+    "worker_sha256": "ad3ff9139a577201045ca7e545ea7f37d73f9b15e5ab66b921d5db946d10bbe0",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
@@ -24,7 +24,7 @@
     "expected_runtime_errors": 73,
     "catalog_cases": 0,
     "handle_cases": 3905,
-    "batch_receipts_sha256": "3f084ec500a1e6cde033488f2fa382d47219d16c666dbfc95d65c41ab45634df",
+    "batch_receipts_sha256": "643e34bfba8dd115c8d3481ea817068efb4bab80b47e997c68570559cc8a3af5",
     "environment": {
       "classpath_sha256": [
         "8baba9249019fabe69fe1896ee013dc4600e5907a23fa06373d1fe573409dbf8",
@@ -207,7 +207,7 @@
   "default_gen2": {
     "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
     "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "compiler_sha256": "bda352960e0cb5fa375df8c6c89d7a4c1bb171316f76f82e0a7a9c06fe4344e1",
+    "compiler_sha256": "ad3ff9139a577201045ca7e545ea7f37d73f9b15e5ab66b921d5db946d10bbe0",
     "cases": 8571,
     "bound": 3888,
     "lowered": 3888,
@@ -921,5 +921,39 @@
       }
     },
     "mismatch_scope": "At optimization level 2, the Java reference sorts a shared literal array in place. The four affected projections were each compared in classic and Gen-2."
+  },
+  "json_argument_coercion": {
+    "compiler_source": "5d75f7a03",
+    "previously_supported_byte_identical": 3947,
+    "java_s2_comparisons": {
+      "json-text-coercions-p5-v2": {
+        "inputs_sha256": "62ffb278b17ca30c76b15510e8439e8ba01066032c2f1d2c4361038bec1eccbc",
+        "matched": 72
+      },
+      "json-text-coercions-edges-p5-v1": {
+        "inputs_sha256": "8a4997a1cde7673ba896795297ce7733b9fcb66c3eb77cbf5903037fa7b49c90",
+        "matched": 152
+      },
+      "json-text-coercions-fraction-p5-v1": {
+        "inputs_sha256": "34276979840a4aa61f3100c1d531379721632ca35d8120c52002c6e52b880b49",
+        "matched": 34
+      },
+      "json-text-coercions-batch-p5-v1": {
+        "inputs_sha256": "471ecefac9fcda8b8e122c5594257dfe3586093c9d5073a80a98db22e032a337",
+        "matched": 88
+      },
+      "json-text-coercions-batch-divide-p5-v1": {
+        "inputs_sha256": "348f5a070123446572f06a3328af6cd12a964b38f3e32468e8b917ac648009c9",
+        "matched": 88
+      },
+      "json-text-coercions-nested-p5-v1": {
+        "inputs_sha256": "8a77c3b9238b2e32951483b8aada00d51697bb20ee66639042870db1714032eb",
+        "matched": 88
+      },
+      "table-array-reductions-p5-v1": {
+        "inputs_sha256": "80e19eb2bbc11d8881f2fd5fb4ac8330d67313e8dd32f5fa4306a7573c371c37",
+        "matched": 162
+      }
+    }
   }
 }
