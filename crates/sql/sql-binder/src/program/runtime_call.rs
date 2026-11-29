@@ -19,14 +19,10 @@ use feldera_sql_rel_model::{
 
 fn check_arity(function: RuntimeFunction, args: &[&Expr]) -> Result<(), Failure> {
     if args.len() != function.arity() {
-        let count = if function.arity() == 2 {
-            "two"
-        } else {
-            "three"
-        };
         return Err(unsupported(format!(
-            "{} expects {count} arguments",
-            function.name()
+            "{} expects {} arguments",
+            function.name(),
+            function.arity()
         )));
     }
     Ok(())

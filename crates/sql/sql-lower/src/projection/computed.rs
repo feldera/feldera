@@ -1,13 +1,13 @@
 //! Scalar calls over fields of a projected row.
 
 mod arrays_overlap;
+mod datetime_constructor;
 mod float_predicate;
-mod make_date;
 mod remainder;
 pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
+use datetime_constructor::DatetimeConstructor;
 use float_predicate::FloatTest;
-use make_date::MakeDate;
 
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
@@ -28,7 +28,7 @@ use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
-    operators::{OperatorObject, Truncation, ABS_KEY, MAKE_DATE_KEY, SIGN_KEY},
+    operators::{OperatorObject, RuntimeFunction, Truncation, ABS_KEY, SIGN_KEY},
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
     ValidationLimits,
@@ -176,7 +176,7 @@ enum Call {
     },
     DateDiff(Box<DateDiff>),
     Remainder(Box<remainder::Remainder>),
-    MakeDate(Box<MakeDate>),
+    DatetimeConstructor(Box<DatetimeConstructor>),
     FloatTest(Box<FloatTest>),
     ArraysOverlap(Box<ArraysOverlap>),
     NegateFloat(Operand),
@@ -348,10 +348,19 @@ impl Computed {
                 [left, right],
                 result,
             )?)),
-            ("feldera-s1-builtins", MAKE_DATE_KEY, &[year, month, day]) => {
-                Call::MakeDate(Box::new(MakeDate::resolve(
+            ("feldera-s1-builtins", key, args)
+                if let Some(function) = [
+                    RuntimeFunction::MakeDate,
+                    RuntimeFunction::MakeTime,
+                    RuntimeFunction::MakeTimestamp,
+                ]
+                .into_iter()
+                .find(|function| function.key() == key) =>
+            {
+                Call::DatetimeConstructor(Box::new(DatetimeConstructor::resolve(
                     program,
-                    [year, month, day],
+                    function,
+                    args,
                     result,
                     budget,
                     child_depth,
@@ -845,7 +854,7 @@ impl Computed {
                 let symbol = if opcode == BinaryOp::Add { '+' } else { '-' };
                 format!("{symbol}({}, {})", time.digest(), interval.digest())
             }
-            Call::MakeDate(ref call) => call.digest(),
+            Call::DatetimeConstructor(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateFloat(ref value) => format!("-({})", value.digest()),
@@ -945,7 +954,7 @@ impl Computed {
                     interval.sql(column, 0)?
                 )
             }
-            Call::MakeDate(ref call) => call.sql(column)?,
+            Call::DatetimeConstructor(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateFloat(ref value) => format!("- {}", value.sql(column, self.precedence())?),
@@ -1103,7 +1112,7 @@ impl Computed {
                 expr["opcode"] = opcode.wire_name().into();
                 expr
             }
-            Call::MakeDate(ref call) => call.lower(ids, self, parameter)?,
+            Call::DatetimeConstructor(ref call) => call.lower(ids, self, parameter)?,
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,
@@ -1180,11 +1189,21 @@ impl Computed {
     }
 
     pub(super) fn apply(&self, ids: &mut Ids, identifier: &str, arguments: Vec<Value>) -> Value {
+        self.apply_typed(ids, identifier, arguments, |ids| self.result.node(ids))
+    }
+
+    fn apply_typed(
+        &self,
+        ids: &mut Ids,
+        identifier: &str,
+        arguments: Vec<Value>,
+        ty: impl FnOnce(&mut Ids) -> Value,
+    ) -> Value {
         let function = function_path(ids, identifier);
         let mut expr = ids.node("DBSPApplyExpression", &self.position);
         expr["function"] = function;
         expr["arguments"] = arguments.into();
-        expr["type"] = self.result.node(ids);
+        expr["type"] = ty(ids);
         expr
     }
 }

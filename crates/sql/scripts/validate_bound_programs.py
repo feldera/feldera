@@ -529,6 +529,19 @@ MAKE_DATE_CASES = {
                        " MAKE_DATE(2020,1,CAST(NULL AS INTEGER));",
 }
 
+CLOCK_CONSTRUCTOR_CASES = {
+    "make_time_seconds": "CREATE VIEW v AS SELECT MAKE_TIME(10,20,30), MAKE_TIME(10,20,30.25), MAKE_TIME(1,2,3.5e0);",
+    "make_timestamp_literals": "CREATE VIEW v AS SELECT MAKE_TIMESTAMP(2024,2,29,1,2,3.5),"
+                               " MAKE_TIMESTAMP(0,12,31,24,59,3.5e0);",
+    "clock_constructor_columns": "CREATE TABLE t(y BIGINT, m TINYINT NOT NULL, d INT UNSIGNED, h INT, n INT NOT NULL, s REAL);"
+                                 " CREATE VIEW v AS SELECT MAKE_TIME(h,n,s), MAKE_TIMESTAMP(y,m,d,h,n,s) FROM t;",
+    "clock_constructor_nulls": "CREATE TABLE t(x BIGINT); CREATE VIEW v AS SELECT MAKE_TIME(x,1,NULL),"
+                               " MAKE_TIME(1,CAST(NULL AS INTEGER),x), MAKE_TIMESTAMP(1,2,3,4,5,NULL),"
+                               " MAKE_TIMESTAMP(NULL,2,3,4,5,x) FROM t;",
+    "clock_constructor_decimal": "CREATE TABLE t(d DECIMAL(38,18));"
+                                 " CREATE VIEW v AS SELECT MAKE_TIME(1,2,d), MAKE_TIMESTAMP(2024,2,29,1,2,d) FROM t;",
+}
+
 TIMESTAMP_DIFF_CASES = {
     **{f"datediff_{unit.lower()}": f"CREATE VIEW v AS SELECT DATEDIFF({unit}, DATE '2020-02-29', DATE '2019-03-01') AS d;"
        for unit in ("YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR",
@@ -845,6 +858,7 @@ CASES = {
     **INTEGER_MOD_CASES,
     **FLOAT_PREDICATE_CASES,
     **MAKE_DATE_CASES,
+    **CLOCK_CONSTRUCTOR_CASES,
     **TIMESTAMP_DIFF_CASES,
     **EXTRACT_CASES,
     **TEMPORAL_TRUNCATION_CASES,

@@ -157,6 +157,8 @@ pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calcit
 pub const ARRAYS_OVERLAP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraysOverlapFunction#arrays_overlap";
 
 pub const MAKE_DATE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeDateFunction#make_date";
+pub const MAKE_TIME_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeTimeFunction#make_time";
+pub const MAKE_TIMESTAMP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeTimestampFunction#make_timestamp";
 
 /// Feldera scalar calls that keep their validated argument types until runtime lowering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +166,8 @@ pub enum RuntimeFunction {
     ArraysOverlap,
     ArraySlice,
     MakeDate,
+    MakeTime,
+    MakeTimestamp,
 }
 
 impl RuntimeFunction {
@@ -172,6 +176,8 @@ impl RuntimeFunction {
             "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
             "ARRAY_SLICE" => Some(Self::ArraySlice),
             "MAKE_DATE" => Some(Self::MakeDate),
+            "MAKE_TIME" => Some(Self::MakeTime),
+            "MAKE_TIMESTAMP" => Some(Self::MakeTimestamp),
             _ => None,
         }
     }
@@ -181,6 +187,8 @@ impl RuntimeFunction {
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
             Self::MakeDate => "MAKE_DATE",
+            Self::MakeTime => "MAKE_TIME",
+            Self::MakeTimestamp => "MAKE_TIMESTAMP",
         }
     }
 
@@ -189,6 +197,8 @@ impl RuntimeFunction {
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
             Self::MakeDate => MAKE_DATE_KEY,
+            Self::MakeTime => MAKE_TIME_KEY,
+            Self::MakeTimestamp => MAKE_TIMESTAMP_KEY,
         }
     }
 
@@ -208,7 +218,8 @@ impl RuntimeFunction {
     pub fn arity(self) -> usize {
         match self {
             Self::ArraysOverlap => 2,
-            Self::ArraySlice | Self::MakeDate => 3,
+            Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,
+            Self::MakeTimestamp => 6,
         }
     }
 
@@ -217,7 +228,7 @@ impl RuntimeFunction {
         types: &TypeTable,
         arguments: impl AsRef<[TypeId]>,
     ) -> Option<crate::types::SqlType> {
-        use crate::types::{SqlType, TypeKind};
+        use crate::types::{Precision, SqlType, TimeZone, TypeKind};
         let arguments = arguments.as_ref();
         if arguments.len() != self.arity() {
             return None;
@@ -225,18 +236,31 @@ impl RuntimeFunction {
         match self {
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
-            Self::MakeDate => {
-                for id in arguments {
-                    if !matches!(
-                        types.types.get(id.0 as usize)?.kind,
-                        TypeKind::Integer { .. } | TypeKind::Null {}
-                    ) {
+            Self::MakeDate | Self::MakeTime | Self::MakeTimestamp => {
+                for (index, id) in arguments.iter().enumerate() {
+                    let kind = &types.types.get(id.0 as usize)?.kind;
+                    let seconds = self != Self::MakeDate && index + 1 == arguments.len();
+                    if !(matches!(kind, TypeKind::Integer { .. } | TypeKind::Null {})
+                        || seconds
+                            && matches!(kind, TypeKind::Decimal { .. } | TypeKind::Float { .. }))
+                    {
                         return None;
                     }
                 }
-                // An invalid calendar date returns NULL even with three required inputs.
+                // Out-of-range fields return NULL even when every input is required.
+                let kind = match self {
+                    Self::MakeTime => TypeKind::Time {
+                        precision: Precision::Specified(0),
+                        zone: TimeZone::None,
+                    },
+                    Self::MakeTimestamp => TypeKind::Timestamp {
+                        precision: Precision::Specified(6),
+                        zone: TimeZone::None,
+                    },
+                    _ => TypeKind::Date {},
+                };
                 Some(SqlType {
-                    kind: TypeKind::Date {},
+                    kind,
                     nullable: true,
                     origin: Origin::Absent {},
                 })
