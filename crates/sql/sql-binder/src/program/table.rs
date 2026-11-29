@@ -20,6 +20,7 @@ mod logic;
 mod map_lookup;
 pub(super) mod properties;
 mod scope;
+mod searched_case;
 use constants::apply_filtered_projection;
 pub(super) mod sets;
 pub(super) mod subquery;
@@ -115,6 +116,15 @@ pub(in crate::program) struct ProjectionExpression {
 }
 
 impl ProjectionExpression {
+    fn new(expression: (ProjectValue, String, String)) -> Self {
+        Self {
+            expression,
+            reduced: false,
+            before_evaluation: None,
+            evaluation_failed: false,
+        }
+    }
+
     fn into_field(self, ordinal: usize, alias: Option<&Ident>) -> Projection {
         let (value, pretty, diagnostic) = self.expression;
         let mut field = Projection {
@@ -828,7 +838,7 @@ fn append_projection(
 /// Lookup always uses the table scope. Calcite's query copy for supplementary
 /// literals retains only the qualifiers written in the SQL.
 #[derive(Clone, Copy)]
-struct ColumnReferences<'a> {
+pub(in crate::program) struct ColumnReferences<'a> {
     columns: &'a [TableColumn],
     qualifier: &'a str,
     written_only: bool,
@@ -883,7 +893,10 @@ impl<'a> ColumnReferences<'a> {
         }
     }
 
-    fn bind(self, expr: &Expr) -> Result<(ProjectInput, String, String), Failure> {
+    pub(in crate::program) fn bind(
+        self,
+        expr: &Expr,
+    ) -> Result<(ProjectInput, String, String), Failure> {
         let expr = super::without_parentheses(expr).0;
         let reference = ColumnRef::parse(expr)?;
         let field = reference.ordinal(self.columns, self.qualifier)?;
@@ -983,6 +996,22 @@ fn bind_projection_with_outer(
     Ok(projection)
 }
 
+pub(in crate::program) fn bind_operand(
+    program: &mut Program,
+    expression: &Expr,
+    references: ColumnReferences,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<ProjectionExpression, Failure> {
+    references.check_argument_names(&[expression], tokens)?;
+    let field = bind_field(program, expression, None, references, tokens, 0)?;
+    Ok(ProjectionExpression {
+        expression: (field.value, field.pretty, field.diagnostic),
+        reduced: field.reduced,
+        evaluation_failed: field.evaluation_failed,
+        before_evaluation: field.before_evaluation,
+    })
+}
+
 fn bind_field(
     program: &mut Program,
     expression: &Expr,
@@ -1030,6 +1059,7 @@ fn bind_table_field(
     }
     let field = match inner {
         Expr::CompoundFieldAccess { .. }
+        | Expr::Case { .. }
         | Expr::Cast { .. }
         | Expr::Extract { .. }
         | Expr::IsNull(_)

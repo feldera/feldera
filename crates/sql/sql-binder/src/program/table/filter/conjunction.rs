@@ -35,7 +35,7 @@ pub(super) fn same_operand(lhs: &TableOperand, rhs: &TableOperand) -> bool {
     }
 }
 
-fn same_value(lhs: &ProjectValue, rhs: &ProjectValue) -> bool {
+pub(in crate::program::table) fn same_value(lhs: &ProjectValue, rhs: &ProjectValue) -> bool {
     use ProjectValue::*;
     if lhs.ty() != rhs.ty() {
         return false;

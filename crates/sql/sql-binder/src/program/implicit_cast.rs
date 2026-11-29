@@ -1,5 +1,5 @@
 //! Implicit argument casts shared by constant and table projections.
-use super::ArgumentReduction;
+
 use crate::{
     Expr, Failure,
     frel::CALCITE,
@@ -18,9 +18,16 @@ use feldera_sql_rel_model::{
     types::{IntegerWidth, Precision, SqlType, TimeZone, TypeKind},
 };
 
+/// Retain the original argument when a sibling can cancel project-wide folding.
+pub(super) enum ArgumentReduction {
+    Unchanged,
+    Folded(TableOperand),
+    Failed,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ImplicitCast {
-    JsonText,
+    Varchar,
     BinaryInput,
     SequenceBound,
     DivisionOperand,
@@ -30,7 +37,7 @@ impl ImplicitCast {
     pub(super) fn for_function(function: RuntimeFunction) -> Option<Self> {
         match function {
             RuntimeFunction::Json(JsonFunction::Parse | JsonFunction::TryParse) => {
-                Some(Self::JsonText)
+                Some(Self::Varchar)
             }
             RuntimeFunction::BinaryText(_) => Some(Self::BinaryInput),
             RuntimeFunction::Sequence => Some(Self::SequenceBound),
@@ -53,7 +60,7 @@ impl ImplicitCast {
     fn target(self, types: &mut TypeTable, input: TypeId) -> Option<TypeId> {
         let source = &types.types[input.0 as usize];
         let target = match self {
-            Self::JsonText => {
+            Self::Varchar => {
                 let result = SqlType::varchar(source.nullable);
                 if matches!(
                     source.kind,
@@ -86,7 +93,7 @@ impl ImplicitCast {
     pub(super) fn display(self, pretty: &mut String, diagnostic: &mut String) {
         let (sql, diag) = match self {
             Self::BinaryInput => ("VARBINARY", "VARBINARY"),
-            Self::JsonText => ("VARCHAR CHARACTER SET `UTF-8`", "VARCHAR"),
+            Self::Varchar => ("VARCHAR CHARACTER SET `UTF-8`", "VARCHAR"),
             Self::SequenceBound => ("BIGINT", "BIGINT"),
             Self::DivisionOperand => ("DECIMAL(38, 19)", "DECIMAL(38, 19)"),
         };
@@ -126,7 +133,7 @@ impl ImplicitCast {
                 },
                 true,
             )),
-            (Self::JsonText, _) => json_text_literal(kind, literal, optimize),
+            (Self::Varchar, _) => varchar_literal(kind, literal, optimize),
             _ => None,
         }
     }
@@ -134,7 +141,7 @@ impl ImplicitCast {
 
 /// NULL and whole-second times convert during SQL-to-Rex conversion. DATE,
 /// integer and Boolean literals convert in the project-wide reduction.
-fn json_text_literal(
+fn varchar_literal(
     input: &TypeKind,
     literal: &LiteralValue,
     reduce: bool,
@@ -254,6 +261,13 @@ impl ImplicitCast {
         };
         let folded = match &input {
             TableOperand::Null(_) => Some((LiteralValue::Null {}, false)),
+            TableOperand::Integer { value, .. } => self.literal(
+                kind,
+                &LiteralValue::Integer {
+                    value: value.to_string(),
+                },
+                batch,
+            ),
             TableOperand::Computed(value) => match value.as_ref() {
                 ProjectValue::Literal { value, .. } => self.literal(kind, value, batch),
                 _ => None,

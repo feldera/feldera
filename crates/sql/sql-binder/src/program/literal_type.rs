@@ -1,7 +1,9 @@
 //! Common scalar types for VALUES columns and ARRAY elements.
 
+use super::graph;
 use crate::{Failure, unsupported};
-use feldera_sql_rel_model::types::{IntervalEnd, Precision, TypeKind};
+use feldera_sql_rel_model::types::{Cardinality, IntervalEnd, Precision, TypeKind};
+use feldera_sql_rel_model::{TypeId, TypeTable};
 
 pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure> {
     if *kind == *next || matches!(next, TypeKind::Null {}) {
@@ -126,4 +128,30 @@ pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure>
         _ => return Err(unsupported("incompatible literal types")),
     }
     Ok(())
+}
+
+pub(super) fn common_type(
+    types: &mut TypeTable,
+    left: TypeId,
+    right: TypeId,
+) -> Result<TypeId, Failure> {
+    let mut result = types.types[left.0 as usize].clone();
+    let other = types.types[right.0 as usize].clone();
+    result.nullable |= other.nullable;
+    match (&mut result.kind, &other.kind) {
+        (
+            TypeKind::Array {
+                element: a,
+                cardinality: Cardinality::Unbounded,
+            },
+            TypeKind::Array {
+                element: b,
+                cardinality: Cardinality::Unbounded,
+            },
+        ) if a != b => {
+            *a = common_type(types, *a, *b)?;
+        }
+        (kind, next) => widen(kind, next)?,
+    }
+    Ok(graph::insert_type(types, result))
 }

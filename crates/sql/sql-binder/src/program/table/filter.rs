@@ -34,6 +34,24 @@ pub(super) enum Predicate {
 }
 
 impl Predicate {
+    pub(super) fn into_scalar(
+        self,
+        types: &mut feldera_sql_rel_model::TypeTable,
+    ) -> (ProjectValue, String, String) {
+        match self {
+            Self::Constant {
+                value,
+                pretty,
+                diagnostic,
+            } => (conjunction::literal(types, value), pretty, diagnostic),
+            Self::Expression {
+                value,
+                pretty,
+                diagnostic,
+            } => (value, pretty, diagnostic),
+        }
+    }
+
     /// At low optimization levels the filter stays in the plan, but Calcite
     /// still knows that its input to duplicate elimination has zero rows.
     pub(super) fn is_false_literal(&self) -> bool {
@@ -168,19 +186,16 @@ pub(super) fn bind_integer_bounds(
     column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
 ) -> Result<(ProjectValue, QueryText), Failure> {
     let mut term = |expr: &Expr| {
-        let (Expr::BinaryOp { left, op, right }, parens) =
-            crate::program::without_parentheses(expr)
-        else {
-            return Err(unsupported("expected an integer comparison"));
-        };
-        match comparison::bind(
+        let (inner, parens) = crate::program::without_parentheses(expr);
+        let comparison = comparison::Comparison::parse(inner)
+            .ok_or_else(|| unsupported("expected an integer comparison"))?;
+        match comparison.bind(
             types,
-            [left, right],
-            op,
             column,
             arithmetic,
             parens,
             spelling,
+            comparison::Context::Match,
         )? {
             Predicate::Expression {
                 value,
@@ -470,30 +485,27 @@ fn bind_predicate(
             }
             let mut comparison = |expr: &Expr| {
                 let (expr, depth) = crate::program::without_parentheses(expr);
-                let Expr::BinaryOp { left, op, right } = expr else {
-                    return Err(unsupported("expected an integer comparison in AND"));
-                };
-                comparison::bind(
-                    types,
-                    [left, right],
-                    op,
-                    &column,
-                    &arithmetic,
-                    depth,
-                    spelling,
-                )
+                comparison::Comparison::parse(expr)
+                    .ok_or_else(|| unsupported("expected an integer comparison in AND"))?
+                    .bind(
+                        types,
+                        &column,
+                        &arithmetic,
+                        depth,
+                        spelling,
+                        comparison::Context::Match,
+                    )
             };
             return comparison(left)?.intersect(comparison(right)?, range::Context::Filter);
         }
-        Expr::BinaryOp { left, op, right } => {
-            return comparison::bind(
+        expr if let Some(comparison) = comparison::Comparison::parse(expr) => {
+            return comparison.bind(
                 types,
-                [left, right],
-                op,
                 &column,
                 &arithmetic,
                 enclosing,
                 spelling,
+                comparison::Context::Match,
             );
         }
         _ => return Err(unsupported("predicate outside the table filter slice")),

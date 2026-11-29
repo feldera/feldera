@@ -1676,6 +1676,12 @@ impl Computed {
         ids: &mut Ids,
         parameter: &mut RowParameter,
     ) -> Result<Value, Error> {
+        // Java lowers any call with SQL NULL as its result type to a NULL literal.
+        if self.result.is_null_type() {
+            let mut literal = ids.generated("DBSPNullLiteral");
+            literal["type"] = self.result.node(ids);
+            return Ok(literal);
+        }
         let expr = match self.call {
             Call::Search(ref range) => range.lower(ids, parameter, &self.position)?,
             Call::Pattern(ref pattern) => pattern.lower(ids, parameter, self)?,

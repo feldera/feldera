@@ -39,6 +39,24 @@ pub(super) fn projection(
     let mut evaluation_failed = false;
     let mut before_evaluation = None;
     let (value, pretty, diagnostic) = match inner {
+        Expr::Case {
+            operand: None,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let position =
+                tokens.coordinates(tokens.parenthesized_span(inner.span(), enclosing)?)?;
+            return super::searched_case::bind(
+                program,
+                references,
+                tokens,
+                conditions,
+                else_result.as_deref(),
+                position,
+            )
+            .map(|projection| projection.into_field(ordinal, alias));
+        }
         expr if let Some((array, index)) = crate::program::array::subscript(expr) => {
             let bound = super::array_item::projection(
                 program,
@@ -290,6 +308,18 @@ pub(super) fn projection(
             .bind(types, expression)?;
             (value, text.pretty, text.diagnostic)
         }
+        expr if let Some(comparison) = super::filter::comparison::Comparison::parse(expr) => {
+            comparison
+                .bind(
+                    types,
+                    &column,
+                    &arithmetic,
+                    enclosing,
+                    references.spelling(),
+                    super::filter::comparison::Context::Scalar,
+                )?
+                .into_scalar(types)
+        }
         Expr::BinaryOp { left, op, right } => {
             let bound = arithmetic.infix(types, [left, right], op, column, enclosing)?;
             evaluation_failed = bound.evaluation_failed;
@@ -333,7 +363,7 @@ pub(super) fn projection(
                     runtime,
                     program,
                     &arguments,
-                    &column,
+                    references,
                     tokens.call_position(function.name.span(), enclosing)?,
                     tokens,
                 )?;

@@ -1900,6 +1900,43 @@ fn array_reductions_preserve_nullable_results_and_element_cardinality_errors() {
 }
 
 #[test]
+fn searched_case_preserves_unknown_in_projection_and_skips_it_in_when() {
+    let sql = "CREATE TABLE t(k INT, b BOOLEAN);
+        CREATE VIEW v AS SELECT CASE WHEN k=k THEN 1 WHEN b THEN 2 END AS arm,
+        k=k AS eq, CASE WHEN b THEN TRUE ELSE FALSE END AS flag,
+        CASE WHEN b THEN NULL END AS empty FROM t;";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fields = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| {
+                op["function"]["body"]["fields"]
+                    .as_array()
+                    .filter(|fields| fields.len() == 4)
+            })
+            .unwrap();
+        assert_eq!(fields[0]["class"], "DBSPIfExpression");
+        assert_eq!(fields[0]["negative"]["condition"]["opcode"], "WRAP_BOOL");
+        assert_eq!(fields[3]["class"], "DBSPNullLiteral");
+        if level == "0" {
+            assert_eq!(fields[1]["opcode"], "EQ");
+            assert_eq!(fields[2]["class"], "DBSPIfExpression");
+        } else {
+            assert_eq!(fields[1]["opcode"], "OR");
+            assert_eq!(fields[2]["opcode"], "IS_TRUE");
+        }
+    }
+}
+
+#[test]
 fn flatten_keeps_null_inner_arrays_distinct_from_null_elements() {
     let sql = "CREATE VIEW v AS SELECT ARRAY_FLATTEN(ARRAY[ARRAY[1],NULL]) AS a,
                    ARRAY_FLATTEN(ARRAY[ARRAY[1],ARRAY[2,NULL]]) AS b,

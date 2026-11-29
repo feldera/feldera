@@ -358,7 +358,7 @@ pub(super) fn computed(
     let mut element = first;
     for arg in &elements[1..] {
         if nested {
-            element = nested::common_element_type(types, element, arg.ty)?;
+            element = super::literal_type::common_type(types, element, arg.ty)?;
         } else {
             let mut ty = types.types[element.0 as usize].clone();
             let other = &types.types[arg.ty.0 as usize];
@@ -456,6 +456,15 @@ pub(super) fn element_value(
         Ok(LiteralValue::Decimal { value })
     } else {
         Ok(value.clone())
+    }
+}
+
+pub(super) fn type_sql(types: &TypeTable, ty: TypeId, quoted: bool) -> Result<String, Failure> {
+    let kind = &types.types[ty.0 as usize].kind;
+    if let TypeKind::Array { element, .. } = kind {
+        Ok(format!("{} ARRAY", type_sql(types, *element, quoted)?))
+    } else {
+        cast_type(kind, quoted)
     }
 }
 

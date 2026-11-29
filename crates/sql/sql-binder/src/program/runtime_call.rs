@@ -1,14 +1,13 @@
 //! Bind calls that Feldera retains for evaluation by the SQL runtime.
 
-mod implicit_cast;
-use implicit_cast::ImplicitCast;
+use super::implicit_cast::{ArgumentReduction, ImplicitCast};
 
 use crate::{
     Expr, Failure,
     frel::{CALCITE, FELDERA},
     program::{
         ConstantFolding, ConstantOperand, graph,
-        graph::{ProjectInput, ProjectValue, TableOperand},
+        graph::{ProjectValue, TableOperand},
         literal::Cell,
         source::{DeclarationTokens, SqlDisplay},
         table::ProjectionExpression,
@@ -280,7 +279,7 @@ pub(super) fn over_columns(
     function: ColumnFunction,
     program: &mut Program,
     args: &[&Expr],
-    column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+    references: super::table::ColumnReferences,
     position: Coordinates,
     tokens: &DeclarationTokens,
 ) -> Result<ProjectionExpression, Failure> {
@@ -306,8 +305,17 @@ pub(super) fn over_columns(
     let operand = |(index, expr): (usize, &Expr)| {
         let (expr, enclosing) = without_parentheses(expr);
         if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            let (field, pretty, diagnostic) = column(expr)?;
+            let (field, pretty, diagnostic) = references.bind(expr)?;
             return Ok((TableOperand::Column(field), pretty, diagnostic));
+        }
+        if matches!(expr, Expr::Case { .. }) {
+            let nested = super::table::bind_operand(program, expr, references, tokens)?;
+            if let Some(original) = nested.before_evaluation {
+                original_args.push((index, original.into()));
+            }
+            evaluation_failed |= nested.evaluation_failed;
+            let (value, pretty, diagnostic) = nested.expression;
+            return Ok((value.into(), pretty, diagnostic));
         }
         if let Expr::Function(call) = expr
             && matches!(
@@ -324,7 +332,7 @@ pub(super) fn over_columns(
                     ColumnFunction::Runtime(nested),
                     program,
                     &args,
-                    column,
+                    references,
                     tokens.call_position(call.name.span(), enclosing)?,
                     tokens,
                 )?;
@@ -538,13 +546,6 @@ pub(super) fn over_columns(
         before_evaluation,
         evaluation_failed,
     })
-}
-
-/// Retain the original argument when a sibling can cancel project-wide folding.
-enum ArgumentReduction {
-    Unchanged,
-    Folded(TableOperand),
-    Failed,
 }
 
 fn coerce_format_input(

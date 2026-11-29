@@ -9,6 +9,7 @@ mod extract;
 mod float_cast;
 mod float_predicate;
 mod graph;
+mod implicit_cast;
 mod insert;
 mod integer_cast;
 mod interval;
