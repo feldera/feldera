@@ -1,6 +1,6 @@
 //! Read a Boolean field as a filter operand. A bare nullable field needs a
 //! WRAP_BOOL at the filter boundary, while IS TRUE is an explicit SQL call.
-use super::{range, reference, Error, Ids, Operand, RowParameter};
+use super::{field_name, range, reference, Error, Ids, RowParameter};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, expression_objects::ObjectKind, expressions::ExprId, program::Program,
     types::TypeKind,
@@ -29,13 +29,14 @@ impl BooleanField {
         Err(Error("expected a BOOLEAN field".into()))
     }
 
-    pub(super) fn render(&self, input: &CatalogSchema) -> (String, String) {
-        let (field, sql) = Operand::Column(self.index).render(input);
-        if self.is_true {
+    pub(super) fn render(&self, input: &CatalogSchema) -> Result<(String, String), Error> {
+        let field = format!("${}", self.index);
+        let sql = field_name(input, self.index)?;
+        Ok(if self.is_true {
             (format!("IS TRUE({field})"), format!("{sql} IS TRUE"))
         } else {
             (field, sql)
-        }
+        })
     }
 
     pub(super) fn lower(

@@ -581,6 +581,12 @@ impl TypeKind {
 
     /// Result type for a binary arithmetic expression before DBSP inserts casts.
     pub fn arithmetic_result(&self, operator: &str, other: &Self) -> Option<Self> {
+        if operator == "MOD" {
+            // Calcite's integral MOD inherits the divisor's SQL type.
+            let integral =
+                |ty: &Self| matches!(ty, Self::Integer { signed: true, .. } | Self::Null {});
+            return (integral(self) && integral(other)).then(|| other.clone());
+        }
         if !matches!(operator, "+" | "-" | "*" | "/") {
             return None;
         }

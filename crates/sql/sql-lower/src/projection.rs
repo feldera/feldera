@@ -15,6 +15,7 @@ mod split;
 mod temporal;
 mod text_function;
 mod trigonometric;
+pub(super) use computed::Computed;
 pub(super) use field::{aliased, quote, Field};
 
 use super::{

@@ -3,42 +3,78 @@ use super::{ProjectInput, ProjectValue, TableOperand};
 use crate::{
     BinaryOperator, Expr, Failure,
     frel::{CALCITE, arithmetic_key},
-    program::{graph::insert_type, literal::Cell},
+    program::{graph::insert_type, literal::Cell, source::DeclarationTokens},
     unsupported,
 };
 use feldera_sql_rel_model::{
     TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
+    relation_metadata::Coordinates,
     source::Origin,
     types::{SqlType, TypeKind},
 };
 
-pub(super) fn bind(
+pub(super) fn infix(
+    types: &mut TypeTable,
+    operands: [&Expr; 2],
+    op: &BinaryOperator,
+    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+    tokens: &DeclarationTokens<'_>,
+    enclosing: usize,
+) -> Result<(ProjectValue, String, String), Failure> {
+    let [left, right] = operands;
+    let position = if *op == BinaryOperator::Modulo {
+        // Calcite replaces the infix operator with a MOD call at parser
+        // position zero, then extends its range to cover the operands.
+        let mut range = tokens.arithmetic_position(left, right, 0)?;
+        range.line = 0;
+        range.column = 0;
+        ObjectPosition::Present {
+            position: range,
+            internal: None,
+        }
+    } else {
+        ObjectPosition::user(tokens.arithmetic_position(left, right, enclosing)?)
+    };
+    bind(types, left, &op.to_string(), right, column, position)
+}
+
+pub(super) fn modulo(
+    types: &mut TypeTable,
+    arguments: &[&Expr],
+    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+    position: Coordinates,
+) -> Result<(ProjectValue, String, String), Failure> {
+    let &[left, right] = arguments else {
+        return Err(unsupported("MOD expects two operands"));
+    };
+    bind(
+        types,
+        left,
+        "MOD",
+        right,
+        column,
+        ObjectPosition::user(position),
+    )
+}
+
+fn bind(
     types: &mut TypeTable,
     left: &Expr,
-    op: &BinaryOperator,
+    symbol: &str,
     right: &Expr,
-    argument: impl Fn(&Expr) -> Result<ProjectInput, Failure>,
-    render: impl Fn(ProjectInput) -> (String, String),
-    position: impl FnOnce() -> Result<feldera_sql_rel_model::relation_metadata::Coordinates, Failure>,
+    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+    position: ObjectPosition,
 ) -> Result<(ProjectValue, String, String), Failure> {
     let mut operand = |expr: &Expr| -> Result<_, Failure> {
         let (expr, _) = crate::program::without_parentheses(expr);
         if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            let input = argument(expr)?;
-            let (pretty, diagnostic) = render(input);
+            let (input, pretty, diagnostic) = column(expr)?;
             return Ok((TableOperand::Column(input), pretty, diagnostic));
         }
-        let cell = Cell::parse(expr)?;
-        let ty = insert_type(
-            types,
-            SqlType {
-                nullable: matches!(cell.value, LiteralValue::Null {}),
-                kind: cell.kind,
-                origin: Origin::Absent {},
-            },
-        );
+        let cell = Cell::numeric_operand(expr)?;
+        let ty = insert_type(types, cell.sql_type());
         let input = match cell.value {
             LiteralValue::Integer { value } => TableOperand::Integer {
                 ty,
@@ -67,13 +103,13 @@ pub(super) fn bind(
     }
     let left_type = &types.types[lhs.ty().0 as usize];
     let right_type = &types.types[rhs.ty().0 as usize];
-    let symbol = op.to_string();
     let kind = match (&left_type.kind, &right_type.kind) {
+        (left, right) if matches!(symbol, "MOD" | "%") => left.arithmetic_result("MOD", right),
         (TypeKind::Null {}, ty) | (ty, TypeKind::Null {}) => ty.common_numeric_operand(ty).cloned(),
-        (left, right) => left.arithmetic_result(&symbol, right),
+        (left, right) => left.arithmetic_result(symbol, right),
     }
     .ok_or_else(|| unsupported("arithmetic operands require compatible numeric types"))?;
-    let key = arithmetic_key(&symbol, matches!(kind, TypeKind::Integer { .. }))?;
+    let key = arithmetic_key(symbol, matches!(kind, TypeKind::Integer { .. }))?;
     let decimal = matches!(kind, TypeKind::Decimal { .. });
     let result = SqlType {
         kind,
@@ -81,7 +117,6 @@ pub(super) fn bind(
         origin: Origin::Absent {},
     };
     let ty = insert_type(types, result);
-    let position = ObjectPosition::user(position()?);
     let mut value = ProjectValue::Call {
         registry: CALCITE,
         key,
@@ -93,9 +128,16 @@ pub(super) fn bind(
         value = value.annotate_decimal(position);
     }
     super::constants::substitute(types, [&mut value], |_| None);
-    Ok((
-        value,
-        format!("{left_pretty} {op} {right_pretty}"),
-        format!("({left_diagnostic} {op} {right_diagnostic})"),
-    ))
+    let (pretty, diagnostic) = if symbol == "MOD" {
+        (
+            format!("MOD({left_pretty}, {right_pretty})"),
+            format!("(MOD({left_diagnostic}, {right_diagnostic}))"),
+        )
+    } else {
+        (
+            format!("{left_pretty} {symbol} {right_pretty}"),
+            format!("({left_diagnostic} {symbol} {right_diagnostic})"),
+        )
+    };
+    Ok((value, pretty, diagnostic))
 }

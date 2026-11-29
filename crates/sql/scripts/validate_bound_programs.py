@@ -429,6 +429,34 @@ EXTRACT_CASES = {
     "extract_unreduced": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM DATE '2000-01-01'), 3/0;",
 }
 
+INTEGER_MOD_CASES = {
+    "mod_widths": "CREATE TABLE t(i INT NOT NULL, j SMALLINT, b BIGINT);"
+                  " CREATE VIEW v AS SELECT MOD(i,3), b % 123, MOD(7,j), MOD(i,b), MOD(b,i) FROM t;",
+    "mod_filters": "CREATE TABLE bid(auction BIGINT, price BIGINT);"
+                   " CREATE VIEW q2 AS SELECT auction,price FROM bid WHERE MOD(auction,123)=0;",
+    "mod_null": "CREATE TABLE t(i INT NOT NULL, b BIGINT); CREATE VIEW v AS SELECT"
+                " MOD(NULL,i), MOD(i,NULL), MOD(i,CAST(NULL AS BIGINT)), MOD(NULL::SMALLINT,b) FROM t;",
+    "mod_fixed_input": "CREATE TABLE t(i INT NOT NULL, b BIGINT);"
+                       " CREATE VIEW v AS SELECT MOD(i,2) FROM t WHERE i=42;"
+                       " CREATE VIEW w AS SELECT MOD(b,2) FROM t WHERE b IS NULL;",
+    "mod_parentheses": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT"
+                       " (i % 3), ((i) % (123)), (i % (123)) FROM t;",
+    "mod_promoted_filter": "CREATE TABLE t(i INT, b BIGINT);"
+                           " CREATE VIEW v AS SELECT i FROM t WHERE (i % 3) < b;"
+                           " CREATE VIEW w AS SELECT i FROM t WHERE MOD(i,5) > b;",
+    "mod_constant_cast": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i FROM t"
+                         " WHERE MOD(i,CAST(3 AS BIGINT)) >= 4;",
+    "mod_self_test": "CREATE TABLE t(i INT, b BIGINT);"
+                     " CREATE VIEW v AS SELECT i FROM t WHERE MOD(b,i) >= b%i;"
+                     " CREATE VIEW w AS SELECT i FROM t WHERE MOD(i,3) <> i%3;",
+    "computed_self_test": "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i FROM t WHERE i+4 = 4+i;"
+                          " CREATE VIEW w AS SELECT i FROM t WHERE i+4 < i+4;",
+    "mod_comparison": "CREATE TABLE t(i INT NOT NULL,b BIGINT); CREATE VIEW v AS SELECT b FROM t"
+                      " WHERE MOD(i,2) > MOD(b,5);",
+    "computed_integer_filter": "CREATE TABLE t(i INT,j INT NOT NULL); CREATE VIEW v AS SELECT j FROM t"
+                               " WHERE i+3 >= j*4;",
+}
+
 DECIMAL_PROJECTION_CASES = {
     "decimal_price": "CREATE TABLE bid(price BIGINT);"
                      " CREATE VIEW v AS SELECT 0.908 * price AS price, price * 0.50 AS reversed FROM bid;",
@@ -814,6 +842,7 @@ CASES = {
     **LITERAL_ARRAY_CASES,
     **ARRAYS_OVERLAP_CASES,
     **DECIMAL_PROJECTION_CASES,
+    **INTEGER_MOD_CASES,
     **FLOAT_PREDICATE_CASES,
     **MAKE_DATE_CASES,
     **TIMESTAMP_DIFF_CASES,

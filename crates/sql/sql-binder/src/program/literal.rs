@@ -237,6 +237,53 @@ impl Cell {
         })
     }
 
+    /// Fold an integer or character literal explicitly cast to a signed integer.
+    /// Keep the cast in the validated SQL text even when its Rex value is a literal.
+    pub(super) fn numeric_operand(expr: &Expr) -> Result<Self, Failure> {
+        let Expr::Cast {
+            kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
+            expr: inner,
+            data_type,
+            format: None,
+        } = expr
+        else {
+            return Self::parse(expr);
+        };
+        if is_null_literal(inner) {
+            return Self::parse(expr);
+        }
+        let cell = Self::parse(inner)?;
+        let (target, spelling) = super::table::null_cast_type(data_type)?;
+        let TypeKind::Integer {
+            width,
+            signed: true,
+        } = target
+        else {
+            return Err(unsupported("expected a signed integer literal cast"));
+        };
+        let text = match &cell.value {
+            LiteralValue::Integer { value } => value.as_str(),
+            LiteralValue::Character { value } => value.trim_matches(' '),
+            _ => return Err(unsupported("expected integer or character cast operand")),
+        };
+        let number = text
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| width.contains_signed(n))
+            .ok_or_else(|| unsupported("integer cast requires runtime evaluation"))?;
+        Ok(Self {
+            kind: target,
+            value: LiteralValue::Integer {
+                value: number.to_string(),
+            },
+            text: CellText::Cast {
+                operand: Box::new(cell.text),
+                target: spelling,
+                postfix: *kind == CastKind::DoubleColon,
+            },
+        })
+    }
+
     pub(super) fn parse(expr: &Expr) -> Result<Self, Failure> {
         match expr {
             Expr::Nested(expr) => Self::parse(expr),

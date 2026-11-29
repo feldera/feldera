@@ -248,7 +248,7 @@ pub(super) fn scan_stream(
         relation = json!({"ref":relation_id});
         let layout = RowLayout::new(scan.input, &program.table.type_table)?;
         input_origin =
-            predicate.relation(scan.input, &input_origin, relation_id, ids.plan(*filter)?);
+            predicate.relation(scan.input, &input_origin, relation_id, ids.plan(*filter)?)?;
         let closure = predicate.closure(ids, &layout, generated)?;
         generated += 1;
         let filter_id = ids.next_operator();

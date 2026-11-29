@@ -3,9 +3,7 @@ use super::{Predicate, ProjectInput, ProjectValue, TableOperand, boolean};
 use crate::{
     BinaryOperator, CastKind, Expr, Failure,
     frel::CALCITE,
-    program::{
-        graph::insert_type, literal::Cell, source::DeclarationTokens, table::null_cast_type,
-    },
+    program::{graph::insert_type, literal::Cell, source::DeclarationTokens},
     unsupported,
 };
 use feldera_sql_rel_model::{
@@ -15,7 +13,7 @@ use feldera_sql_rel_model::{
     source::Origin,
     types::{IntegerWidth, SqlType, TypeKind},
 };
-use sqlparser_064::ast::UnaryOperator;
+use sqlparser_064::ast::{Spanned, UnaryOperator};
 
 struct Operand {
     value: TableOperand,
@@ -75,40 +73,6 @@ impl Operand {
             return Self::literal(types, inner);
         }
         let (number, width, pretty, diagnostic) = match expr {
-            Expr::Cast {
-                kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
-                expr,
-                data_type,
-                format: None,
-            } => {
-                let cell = Cell::parse(expr)?;
-                let number: i64 = match &cell.value {
-                    LiteralValue::Integer { value } => value.parse().expect("checked i64 literal"),
-                    LiteralValue::Character { value } => value
-                        .trim_matches(' ')
-                        .parse()
-                        .map_err(|_| unsupported("comparison cast requires runtime evaluation"))?,
-                    _ => {
-                        return Err(unsupported(
-                            "expected integer or character comparison literal",
-                        ));
-                    }
-                };
-                let (target, spelling) = null_cast_type(data_type)?;
-                let width = signed_width(&target)?;
-                if !width.contains_signed(number) {
-                    return Err(unsupported("comparison cast requires runtime evaluation"));
-                }
-                let render = |quoted| {
-                    let value = cell.text.render(quoted);
-                    let name = spelling.spelling(quoted);
-                    match kind {
-                        CastKind::Cast => format!("CAST({value} AS {name})"),
-                        _ => format!("({value} :: {name})"),
-                    }
-                };
-                (number, width, render(true), render(false))
-            }
             Expr::UnaryOp {
                 op: UnaryOperator::Minus,
                 expr,
@@ -133,15 +97,15 @@ impl Operand {
                 return Ok(inner);
             }
             _ => {
-                let cell = Cell::parse(expr)?;
+                let cell = Cell::numeric_operand(expr)?;
                 let LiteralValue::Integer { value } = cell.value else {
                     return Err(unsupported("expected signed integer comparison literal"));
                 };
                 (
                     value.parse().expect("checked i64 literal"),
                     signed_width(&cell.kind)?,
-                    value.clone(),
-                    value,
+                    cell.text.render(true).into_owned(),
+                    cell.text.render(false).into_owned(),
                 )
             }
         };
@@ -176,15 +140,68 @@ impl Operand {
                     key: "SqlStdOperatorTable.CAST",
                     arguments: vec![column.clone()],
                     ty,
-                    position: ObjectPosition::Present {
-                        position: tokens.literal_position(expr)?,
-                        internal: None,
+                    position: match crate::program::without_parentheses(expr) {
+                        (Expr::Function(call), depth) => {
+                            ObjectPosition::user(tokens.call_position(call.name.span(), depth)?)
+                        }
+                        (Expr::BinaryOp { left, right, .. }, depth) => {
+                            ObjectPosition::user(tokens.arithmetic_position(left, right, depth)?)
+                        }
+                        _ => ObjectPosition::Present {
+                            position: tokens.literal_position(expr)?,
+                            internal: None,
+                        },
                     },
                 }));
             }
         }
         self.width = width;
         Ok(())
+    }
+}
+
+/// Calcite compares Rex operands independently of their source positions. Its
+/// checked addition and multiplication also compare equal with reversed operands.
+fn same_integer_expression(left: &TableOperand, right: &TableOperand) -> bool {
+    if left.ty() != right.ty() {
+        return false;
+    }
+    match (left, right) {
+        (TableOperand::Column(a), TableOperand::Column(b)) => a.field == b.field,
+        (TableOperand::Integer { value: a, .. }, TableOperand::Integer { value: b, .. }) => a == b,
+        (TableOperand::Null(_), TableOperand::Null(_)) => true,
+        (TableOperand::Computed(a), TableOperand::Computed(b)) => {
+            let (
+                ProjectValue::Call {
+                    key: left_key,
+                    arguments: lhs,
+                    ..
+                },
+                ProjectValue::Call {
+                    key: right_key,
+                    arguments: rhs,
+                    ..
+                },
+            ) = (a.as_ref(), b.as_ref())
+            else {
+                return false;
+            };
+            left_key == right_key
+                && lhs.len() == rhs.len()
+                && (lhs
+                    .iter()
+                    .zip(rhs)
+                    .all(|(a, b)| same_integer_expression(a, b))
+                    || matches!(
+                        *left_key,
+                        "SqlStdOperatorTable.CHECKED_PLUS" | "SqlStdOperatorTable.CHECKED_MULTIPLY"
+                    ) && lhs
+                        .iter()
+                        .rev()
+                        .zip(rhs)
+                        .all(|(a, b)| same_integer_expression(a, b)))
+        }
+        _ => false,
     }
 }
 
@@ -206,13 +223,41 @@ pub(super) fn bind(
         _ => return Err(unsupported("predicate outside the table filter slice")),
     };
     let mut operand = |expr: &Expr| {
-        let (inner, _) = crate::program::without_parentheses(expr);
-        match inner {
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-                Operand::column(types, column(inner)?)
+        let (inner, enclosing) = crate::program::without_parentheses(expr);
+        let (value, pretty, diagnostic) = match inner {
+            Expr::Function(function) => {
+                let (name, args) = crate::scalar_args(function)?;
+                if !name.eq_ignore_ascii_case("MOD") {
+                    return Err(unsupported("unsupported comparison operand function"));
+                }
+                super::super::arithmetic::modulo(
+                    types,
+                    &args,
+                    column,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
             }
-            _ => Operand::literal(types, inner),
-        }
+            Expr::BinaryOp { left, op, right } => super::super::arithmetic::infix(
+                types,
+                [left, right],
+                op,
+                column,
+                tokens,
+                enclosing,
+            )?,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                return Operand::column(types, column(inner)?);
+            }
+            _ => return Operand::literal(types, inner),
+        };
+        let result = &types.types[value.ty().0 as usize];
+        Ok(Operand {
+            width: signed_width(&result.kind)?,
+            nullable: result.nullable,
+            value: value.into(),
+            pretty,
+            diagnostic,
+        })
     };
     let mut lhs = operand(left)?;
     let mut rhs = operand(right)?;
@@ -243,7 +288,7 @@ pub(super) fn bind(
                 diagnostic,
             });
         }
-        (TableOperand::Column(a), TableOperand::Column(b)) if a.field == b.field => {
+        (a, b) if same_integer_expression(a, b) => {
             let equal = constant(std::cmp::Ordering::Equal);
             if !equal || !lhs.nullable {
                 return Ok(Predicate::Constant {

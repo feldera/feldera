@@ -44,6 +44,11 @@ pub(super) fn projection(
     };
     let render =
         |value: ProjectInput| render_column(qualifier, &columns[value.field as usize].name.name);
+    let column = |expr: &Expr| {
+        let input = argument(expr)?;
+        let (pretty, diagnostic) = render(input);
+        Ok((input, pretty, diagnostic))
+    };
     let types = &mut program.table.type_table;
     let (value, pretty, diagnostic) = match inner {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
@@ -107,14 +112,19 @@ pub(super) fn projection(
             )
         }
         Expr::BinaryOp { left, op, right } => {
-            super::arithmetic::bind(types, left, op, right, argument, render, || {
-                tokens.infix_literal_position(left, right, enclosing)
-            })?
+            super::arithmetic::infix(types, [left, right], op, column, tokens, enclosing)?
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();
-            if name == "SPLIT" {
+            if name == "MOD" {
+                super::arithmetic::modulo(
+                    types,
+                    &arguments,
+                    column,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
+            } else if name == "SPLIT" {
                 crate::program::split::column_call(
                     types,
                     &arguments,

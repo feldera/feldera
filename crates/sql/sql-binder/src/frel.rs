@@ -26,6 +26,7 @@ pub(super) const FELDERA: &str = "feldera-s1-builtins";
 
 pub(super) fn arithmetic_key(symbol: &str, checked: bool) -> Result<&'static str, Failure> {
     match (symbol, checked) {
+        ("MOD" | "%", _) => Ok("SqlStdOperatorTable.MOD"),
         ("+", true) => Ok("SqlStdOperatorTable.CHECKED_PLUS"),
         ("-", true) => Ok("SqlStdOperatorTable.CHECKED_MINUS"),
         ("*", true) => Ok("SqlStdOperatorTable.CHECKED_MULTIPLY"),

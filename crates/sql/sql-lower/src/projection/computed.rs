@@ -3,6 +3,7 @@
 mod arrays_overlap;
 mod float_predicate;
 mod make_date;
+mod remainder;
 pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
 use float_predicate::FloatTest;
@@ -29,7 +30,7 @@ use feldera_sql_rel_model::{
     expressions::ExprId,
     operators::{OperatorObject, Truncation, ABS_KEY, MAKE_DATE_KEY, SIGN_KEY},
     program::Program,
-    types::{FloatFlavor, Precision, TimeZone, TypeKind},
+    types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
     ValidationLimits,
 };
 use serde_json::{json, Value};
@@ -161,7 +162,7 @@ enum Call {
     IsTrue(Operand),
     Not(Operand),
     NullTest {
-        field: usize,
+        argument: Operand,
         negated: bool,
     },
     Arithmetic {
@@ -174,6 +175,7 @@ enum Call {
         same_operand_type: bool,
     },
     DateDiff(Box<DateDiff>),
+    Remainder(Box<remainder::Remainder>),
     MakeDate(Box<MakeDate>),
     FloatTest(Box<FloatTest>),
     ArraysOverlap(Box<ArraysOverlap>),
@@ -221,7 +223,7 @@ enum Call {
 }
 
 impl Computed {
-    pub(super) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
+    pub(crate) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
         let mut limits = ValidationLimits::default();
         Self::from_expr(program, id, &mut limits.references, limits.depth)
     }
@@ -440,39 +442,14 @@ impl Computed {
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
-                if let ObjectKind::InputRef { object } =
-                    program.expressions.expressions[arg.0 as usize].kind =>
+                if let Some(sql_type) = scalar_cast_name(
+                    &program.table.type_table.types
+                        [program.expressions.expressions[arg.0 as usize].ty.0 as usize],
+                    result,
+                ) =>
             {
-                let source = &program.expressions.expressions[arg.0 as usize];
-                let input = &program.table.type_table.types[source.ty.0 as usize];
-                let sql_type = match (&input.kind, &result.kind) {
-                    (
-                        TypeKind::Integer {
-                            width,
-                            signed: true,
-                        },
-                        TypeKind::Integer {
-                            width: target,
-                            signed: true,
-                        },
-                    ) if (input.nullable == result.nullable && width.bits() < target.bits())
-                        || (!input.nullable && result.nullable && width == target) =>
-                    {
-                        target.signed_sql_name()
-                    }
-                    (
-                        TypeKind::Date {},
-                        TypeKind::Timestamp {
-                            precision: Precision::Specified(6),
-                            zone: TimeZone::None,
-                        },
-                    ) if input.nullable == result.nullable => "TIMESTAMP(6)",
-                    _ => return Err(Error("unsupported column cast".into())),
-                };
                 Call::Cast {
-                    argument: Operand::Column(
-                        program.table.objects[object.0 as usize].field as usize,
-                    ),
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
                     sql_type: sql_type.into(),
                     required: !result.nullable,
                 }
@@ -553,17 +530,14 @@ impl Computed {
                 &[arg],
             ) => {
                 let source = &program.expressions.expressions[arg.0 as usize];
-                let ObjectKind::InputRef { object } = source.kind else {
-                    return Err(Error("null test requires a projected column".into()));
-                };
                 if !program.table.type_table.types[source.ty.0 as usize].nullable
                     || result.nullable
                     || !matches!(result.kind, TypeKind::Boolean {})
                 {
-                    return Err(Error("expected a nullable column in the null test".into()));
+                    return Err(Error("expected a nullable operand and a required BOOLEAN result in the null test".into()));
                 }
                 Call::NullTest {
-                    field: program.table.objects[object.0 as usize].field as usize,
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
                     negated: key == "SqlStdOperatorTable.IS_NOT_NULL",
                 }
             }
@@ -633,6 +607,15 @@ impl Computed {
                         BinaryOp::Sub
                     },
                 }
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.MOD", &[left, right]) => {
+                Call::Remainder(Box::new(remainder::Remainder::resolve(
+                    program,
+                    [left, right],
+                    result,
+                    budget,
+                    child_depth,
+                )?))
             }
             ("calcite-s1-fixture", op, &[left, right]) => {
                 let name = match result.kind {
@@ -820,7 +803,7 @@ impl Computed {
         })
     }
 
-    pub(super) fn digest(&self) -> String {
+    pub(crate) fn digest(&self) -> String {
         match self.call {
             Call::Arithmetic {
                 ref left,
@@ -843,9 +826,13 @@ impl Computed {
                 left.arithmetic_digest(right, true),
                 right.arithmetic_digest(left, true)
             ),
-            Call::NullTest { field, negated } => format!(
-                "{}(${field})",
-                if negated { "IS NOT NULL" } else { "IS NULL" }
+            Call::NullTest {
+                ref argument,
+                negated,
+            } => format!(
+                "{}({})",
+                if negated { "IS NOT NULL" } else { "IS NULL" },
+                argument.digest()
             ),
             Call::Not(ref arg) => format!("NOT({})", arg.digest()),
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
@@ -862,6 +849,7 @@ impl Computed {
             Call::FloatTest(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateFloat(ref value) => format!("-({})", value.digest()),
+            Call::Remainder(ref call) => call.digest(),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
             Call::TextFunction(ref call) => call.render(false),
@@ -934,9 +922,12 @@ impl Computed {
                 left.sql(column, self.precedence())?,
                 right.sql(column, self.precedence() + 1)?
             ),
-            Call::NullTest { field, negated } => format!(
+            Call::NullTest {
+                ref argument,
+                negated,
+            } => format!(
                 "{} {}",
-                column(field, self.precedence())?,
+                argument.sql(column, self.precedence())?,
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::Not(ref arg) => format!("NOT {}", arg.sql(column, self.precedence())?),
@@ -958,6 +949,7 @@ impl Computed {
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateFloat(ref value) => format!("- {}", value.sql(column, self.precedence())?),
+            Call::Remainder(ref call) => call.sql(column)?,
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
             Call::TextFunction(ref call) => call.render(true),
@@ -995,7 +987,7 @@ impl Computed {
         })
     }
 
-    pub(super) fn lower(
+    pub(crate) fn lower(
         &self,
         ids: &mut Ids,
         parameter: &mut RowParameter,
@@ -1015,8 +1007,12 @@ impl Computed {
                 expr["opcode"] = opcode.into();
                 expr
             }
-            Call::NullTest { field, negated } => {
-                crate::filter::null_test(ids, parameter, field, negated, &self.position)?
+            Call::NullTest {
+                ref argument,
+                negated,
+            } => {
+                let value = argument.lower(ids, parameter)?;
+                null_test(ids, value, negated, &self.position)
             }
             Call::Not(ref argument) | Call::NegateFloat(ref argument) => {
                 let mut source = argument.lower(ids, parameter)?;
@@ -1110,6 +1106,7 @@ impl Computed {
             Call::MakeDate(ref call) => call.lower(ids, self, parameter)?,
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
+            Call::Remainder(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,
@@ -1202,4 +1199,56 @@ pub(super) fn function_path(ids: &mut Ids, identifier: &str) -> Value {
     function["path"] = path;
     function["type"] = ids.singleton(CircuitType::Any, "ANY", false);
     function
+}
+
+fn scalar_cast_name(input: &SqlType, result: &SqlType) -> Option<&'static str> {
+    match (&input.kind, &result.kind) {
+        (
+            TypeKind::Integer {
+                width,
+                signed: true,
+            },
+            TypeKind::Integer {
+                width: target,
+                signed: true,
+            },
+        ) if (input.nullable == result.nullable && width.bits() < target.bits())
+            || (!input.nullable && result.nullable && width == target) =>
+        {
+            Some(target.signed_sql_name())
+        }
+        (
+            TypeKind::Date {},
+            TypeKind::Timestamp {
+                precision: Precision::Specified(6),
+                zone: TimeZone::None,
+            },
+        ) if input.nullable == result.nullable => Some("TIMESTAMP(6)"),
+        _ => None,
+    }
+}
+
+/// IS NULL inherits its operand's position. The NOT wrapper carries the
+/// predicate's position and its own Boolean type.
+fn null_test(ids: &mut Ids, operand: Value, negated: bool, position: &Value) -> Value {
+    let mut ty = ids.generated("DBSPTypeBool");
+    ty["code"] = "BOOL".into();
+    ty["mayBeNull"] = false.into();
+    let mut test = match operand.get("position") {
+        Some(origin) => ids.node("DBSPIsNullExpression", origin),
+        None => ids.generated("DBSPIsNullExpression"),
+    };
+    test["expression"] = operand;
+    test["type"] = ty;
+    if !negated {
+        return test;
+    }
+    let mut result = ids.node("DBSPTypeBool", &range(0, 0, 0, 0));
+    result["code"] = "BOOL".into();
+    result["mayBeNull"] = false.into();
+    let mut negate = ids.node("DBSPUnaryExpression", position);
+    negate["opcode"] = "NOT".into();
+    negate["type"] = result;
+    negate["source"] = test;
+    negate
 }

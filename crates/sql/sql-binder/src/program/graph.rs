@@ -191,6 +191,17 @@ pub(super) enum TableOperand {
     Computed(Box<ProjectValue>),
 }
 
+impl From<ProjectValue> for TableOperand {
+    fn from(value: ProjectValue) -> Self {
+        match value {
+            ProjectValue::Column(input) => Self::Column(input),
+            ProjectValue::Integer { ty, value } => Self::Integer { ty, value },
+            ProjectValue::Null(ty) => Self::Null(ty),
+            other => Self::Computed(Box::new(other)),
+        }
+    }
+}
+
 impl TableOperand {
     pub(super) fn time_unit(types: &mut TypeTable, field: String) -> Self {
         let (ty, value) = time_unit_flag(types, field);

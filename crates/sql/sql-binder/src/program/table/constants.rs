@@ -278,6 +278,11 @@ pub(super) fn substitute<'a>(
                     continue;
                 };
                 if matches!(left, TableOperand::Null(_)) || matches!(right, TableOperand::Null(_)) {
+                    if replaced_column && *key == "SqlStdOperatorTable.MOD" {
+                        let replacement = ProjectValue::Null(*ty);
+                        folded.push((value, replacement));
+                        continue;
+                    }
                     // The executor reduces EXTRACT and DATE_TRUNC on a DATE
                     // proved null by a filter. TIME and TIMESTAMP stay calls.
                     let date_arg = match *key {
@@ -360,6 +365,7 @@ pub(super) fn substitute<'a>(
                     "SqlStdOperatorTable.CHECKED_MINUS" => l.checked_sub(r),
                     "SqlStdOperatorTable.CHECKED_MULTIPLY" => l.checked_mul(r),
                     "SqlStdOperatorTable.CHECKED_DIVIDE" => l.checked_div(r),
+                    "SqlStdOperatorTable.MOD" => l.checked_rem(r),
                     _ => continue,
                 };
                 if let Some(number) = result.filter(|n| width.contains_signed(*n)) {

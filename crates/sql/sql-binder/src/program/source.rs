@@ -386,6 +386,38 @@ impl<'a> DeclarationTokens<'a> {
         self.coordinates(self.parenthesized_span(operands, enclosing)?)
     }
 
+    /// A bare postfix cast extends Calcite's arithmetic range to the
+    /// preceding token. Parentheses around the cast or the call delimit it.
+    pub(super) fn arithmetic_position(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        enclosing: usize,
+    ) -> Result<Coordinates, Failure> {
+        let operand = |expr: &Expr| {
+            let (inner, depth) = super::without_parentheses(expr);
+            if let Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr: value,
+                ..
+            } = inner
+            {
+                let span = self.postfix_cast_span(value)?;
+                Ok((self.parenthesized_span(span, depth)?, depth == 0))
+            } else {
+                Ok::<_, Failure>((self.literal_span(expr)?, false))
+            }
+        };
+        let (lhs, left_postfix) = operand(left)?;
+        let (rhs, right_postfix) = operand(right)?;
+        let span = self.parenthesized_span(lhs.union(&rhs), enclosing)?;
+        self.coordinates(if enclosing == 0 && (left_postfix || right_postfix) {
+            self.include_preceding(span)
+        } else {
+            span
+        })
+    }
+
     /// Recover ordinary array brackets from the SQL. Quoted arrays carry
     /// positions from Calcite's separate input stream for the literal.
     pub(super) fn scalar_array_position(
