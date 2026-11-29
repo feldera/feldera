@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "ac4d3fe69f5ea1bbcd5b95bf4c8b9a477e49ff543eabc08691ed7df155a752dd",
-    "supported_sha256": "c4db1de8f7f964436de63dc178bb9912129c046bdac6e9b8212aad99e3f8f8fb",
-    "lowered": 4342,
-    "refused": 4229
+    "worker_sha256": "e2bfb9428f933519bbc4eb03fedfe62f9818df68c264e92627456092a2bf2f30",
+    "supported_sha256": "520321eb3c5f91c3f69a43643e0c62893ce47b0480a77bf017e03714bacc6e29",
+    "lowered": 4366,
+    "refused": 4205
   },
-  "refusals_sha256": "e39629b442d59d2de2be7580e23d57bcf953d725795ff2056f2ef4253de547ea",
+  "refusals_sha256": "420661ea35d92190c8a620c2ae47ce62e17d4497171a00271f804d40f65ee100",
   "runtime": {
-    "population_sha256": "c4db1de8f7f964436de63dc178bb9912129c046bdac6e9b8212aad99e3f8f8fb",
-    "worker_sha256": "ac4d3fe69f5ea1bbcd5b95bf4c8b9a477e49ff543eabc08691ed7df155a752dd",
+    "population_sha256": "520321eb3c5f91c3f69a43643e0c62893ce47b0480a77bf017e03714bacc6e29",
+    "worker_sha256": "e2bfb9428f933519bbc4eb03fedfe62f9818df68c264e92627456092a2bf2f30",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "d1ccf388a4b07ab7d6e043f8830a5262d249fb1ca0397a06fbd9843b4d8bc7e2",
-    "executed": 4296,
+    "executed": 4320,
     "compile_only": 46,
     "batches": 100,
-    "total_frozen_cases": 4342,
-    "input_commands": 4668,
-    "expected_runtime_errors": 101,
+    "total_frozen_cases": 4366,
+    "input_commands": 4692,
+    "expected_runtime_errors": 102,
     "catalog_cases": 0,
-    "handle_cases": 4296,
-    "batch_receipts_sha256": "0813c5237101f2acbec8ba2ea3d7bece4b69ff0e862ea80cf2c17b23e202b41a",
+    "handle_cases": 4320,
+    "batch_receipts_sha256": "34d6e48f39628d41faeab79fa4ca40d47d4d3fd54da0246566eb4b3ea7df9033",
     "environment": {
       "classpath_sha256": [
         "18e500953c645182c6e8d207da0da9a06f36e17522225340039647da3b9d1e8f",
@@ -1766,6 +1766,60 @@
         "input_commands": 8,
         "expected_runtime_errors": 0,
         "batch_receipts_sha256": "1b2be7638ccc8c33ee95ee66068fee706b580c34bf49b6f996a9ee8bc99a77ce"
+      }
+    }
+  },
+  "binary_text": {
+    "implementation_commit": "933da8f67",
+    "previously_supported_byte_identical": 4342,
+    "java_s2_comparisons": {
+      "binary-string-functions-n29-valid": {
+        "inputs_sha256": "418afe5b55d9970a3eae7f5de664d8afa6819201a9c8a890577d72cf41a549a4",
+        "matched": 104,
+        "refused": 0,
+        "imported_and_optimized_by_java": 104
+      },
+      "binary-text-coercion-n29": {
+        "inputs_sha256": "4d04c2ae53eb609ec83b816f07ec0c53a132e14cfb56057ef3cf9f6c6131fb99",
+        "matched": 80,
+        "refused": 0,
+        "imported_and_optimized_by_java": 80
+      },
+      "binary-text-n29": {
+        "inputs_sha256": "6ae361a92db1df9a0692ab2fed04b5f5ebf0c12d16a664cbc0215d476969c025",
+        "matched": 24,
+        "refused": 0,
+        "imported_and_optimized_by_java": 24
+      }
+    },
+    "gen2_availability": {
+      "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+      "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "compiler_sha256": "e2bfb9428f933519bbc4eb03fedfe62f9818df68c264e92627456092a2bf2f30",
+      "cases": 8571,
+      "bound": 4336,
+      "lowered": 4336,
+      "binder_refusals_by_category": {
+        "outside_scope": 4125,
+        "unsupported_column_type": 98,
+        "unresolved_column": 12
+      }
+    },
+    "executed": 4320,
+    "compile_only": 46,
+    "input_commands": 4692,
+    "expected_runtime_errors": 102,
+    "batch_receipts_sha256": "34d6e48f39628d41faeab79fa4ca40d47d4d3fd54da0246566eb4b3ea7df9033",
+    "diagnostics": {
+      "binary-text-c0-n29": {
+        "matched": 16,
+        "invalid": 14,
+        "report_sha256": "655b3939a088b03f8b3a2fdeaaf03f0e574ff9ad3d11755bd8b40d766fa5169b"
+      },
+      "binary-text-c0-extra-n29": {
+        "matched": 14,
+        "invalid": 12,
+        "report_sha256": "4cf8d7889aae1680a1b9c38de64ca2606935f5fdbda059b8d499f5df64305988"
       }
     }
   }
