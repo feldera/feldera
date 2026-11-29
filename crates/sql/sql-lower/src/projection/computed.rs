@@ -7,6 +7,7 @@ mod float_math;
 mod float_predicate;
 mod json;
 mod logic;
+mod pattern;
 mod remainder;
 mod rounding;
 mod search;
@@ -233,6 +234,7 @@ enum OperandCast {
 
 enum Call {
     Search(search::IntegerRange),
+    Pattern(Box<pattern::Pattern>),
     TextPoints(Box<text_points::TextPoints>),
     Comparison {
         left: Operand,
@@ -449,6 +451,25 @@ impl Computed {
                 Call::Logic(Box::new(logic::Logic::resolve(
                     op,
                     program,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlStdOperatorTable.LIKE" | "SqlLibraryOperators.ILIKE"),
+                args,
+            ) => {
+                let name = if key == "SqlStdOperatorTable.LIKE" {
+                    "LIKE"
+                } else {
+                    "ILIKE"
+                };
+                Call::Pattern(Box::new(pattern::Pattern::resolve(
+                    program,
+                    name,
                     args,
                     result,
                     budget,
@@ -1130,6 +1151,7 @@ impl Computed {
     pub(crate) fn digest(&self) -> String {
         match self.call {
             Call::Search(ref range) => range.digest(),
+            Call::Pattern(ref pattern) => pattern.digest(),
             Call::TextPoints(ref points) => points.digest(),
             Call::Arithmetic {
                 ref left,
@@ -1233,7 +1255,7 @@ impl Computed {
                 ..
             } => 3,
             Call::Arithmetic { .. } => 4,
-            Call::Comparison { .. } | Call::TextPoints(_) => 2,
+            Call::Comparison { .. } | Call::TextPoints(_) | Call::Pattern(_) => 2,
             Call::TruthTest { .. } | Call::NullTest { .. } => 1,
             Call::Not(_) | Call::Search(_) | Call::Logic(_) => 0,
             _ => u8::MAX,
@@ -1246,6 +1268,7 @@ impl Computed {
     ) -> Result<String, Error> {
         Ok(match self.call {
             Call::Search(ref range) => range.sql(column)?,
+            Call::Pattern(ref pattern) => pattern.sql(column, false)?,
             Call::TextPoints(ref points) => points.sql(column)?,
             Call::Arithmetic {
                 ref left,
@@ -1280,6 +1303,11 @@ impl Computed {
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::Not(ref arg) => {
+                if let Operand::Call(call) = arg {
+                    if let Call::Pattern(pattern) = &call.call {
+                        return pattern.sql(column, true);
+                    }
+                }
                 let sql = arg.sql(column, self.precedence())?;
                 if matches!(arg, Operand::Call(call) if matches!(call.call, Call::Logic(_))) {
                     format!("NOT ({sql})")
@@ -1362,6 +1390,7 @@ impl Computed {
     ) -> Result<Value, Error> {
         let expr = match self.call {
             Call::Search(ref range) => range.lower(ids, parameter, &self.position)?,
+            Call::Pattern(ref pattern) => pattern.lower(ids, parameter, self)?,
             Call::TextPoints(ref points) => points.lower(ids, parameter, &self.position)?,
             Call::Comparison {
                 ref left,

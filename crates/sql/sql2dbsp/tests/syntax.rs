@@ -863,6 +863,49 @@ fn filter_comparison_spans_follow_the_infix_expression_list() {
 }
 
 #[test]
+fn retained_patterns_distinguish_untyped_nulls_and_keep_escape_arguments() {
+    let sql = "CREATE VIEW v AS SELECT NULL LIKE '%' AS input_null, 'a' LIKE NULL AS pattern_null,
+               'abc' NOT ILIKE 'a#%' ESCAPE '#' AS escaped, '😀' LIKE '😀' AS supplementary;";
+    let result = invoke_with_args(&["-O", "0", "--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let map = checkpoint["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let fields = &map["function"]["body"]["fields"];
+    assert_eq!(
+        fields[0]["function"]["path"]["components"][0]["identifier"],
+        "like2N_"
+    );
+    assert_eq!(
+        fields[0]["arguments"][0]["source"]["class"],
+        "DBSPNullLiteral"
+    );
+    assert_eq!(fields[1]["class"], "DBSPBoolLiteral");
+    assert_eq!(fields[1]["type"]["mayBeNull"], true);
+    assert_eq!(fields[2]["opcode"], "NOT");
+    assert_eq!(
+        fields[2]["source"]["function"]["path"]["components"][0]["identifier"],
+        "ilike3___"
+    );
+    assert_eq!(fields[2]["source"]["arguments"][2]["value"], "#");
+    assert_eq!(fields[3]["arguments"][0]["value"], "😀");
+    assert!(
+        map["provenance"]["relation"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("(_UTF-8'😀') LIKE (_UTF-8'😀')")
+    );
+}
+
+#[test]
 fn binary_slice_uses_nullable_column_indices_and_preserves_cast_origin() {
     let sql = "CREATE TABLE t(b VARBINARY NOT NULL, i SMALLINT, j BIGINT NOT NULL); CREATE VIEW v AS SELECT SUBSTRING(b FROM i FOR j) AS s FROM t;";
     for level in ["0", "2"] {
