@@ -1,4 +1,4 @@
-//! Bind literal arguments of unary trigonometric functions.
+//! Bind approximate numeric functions and fold supported literal calls.
 
 use super::{
     ConstantOperand, graph,
@@ -11,7 +11,7 @@ use feldera_fold_probe::{SemanticsProfile, trigonometric_kernel};
 use feldera_sql_rel_model::{
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::OperatorObject,
+    operators::{FloatMath, OperatorObject},
     program::Program,
     relation_metadata::Coordinates,
     source::Origin,
@@ -133,4 +133,75 @@ pub(super) fn trigonometric_call(
         reduction_changed: folded || (fold && number.is_some()),
         display,
     }))
+}
+
+pub(super) fn bare_pi(expr: &Expr) -> Option<&sqlparser_064::ast::Ident> {
+    match super::without_parentheses(expr).0 {
+        Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("PI") => {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn bind_math(
+    program: &mut Program,
+    function: FloatMath<'_>,
+    arguments: &[&Expr],
+    position: ObjectPosition,
+    fold_pi: bool,
+    bind: impl Fn(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
+) -> Result<ConstantOperand, Failure> {
+    if !function.accepts_arity(arguments.len()) {
+        return Err(unsupported(format!(
+            "invalid number of arguments to {}",
+            function.name
+        )));
+    }
+    let mut operands = Vec::with_capacity(arguments.len());
+    let mut pretty = Vec::with_capacity(arguments.len());
+    let mut diagnostic = Vec::with_capacity(arguments.len());
+    let mut nullable = false;
+    for arg in arguments {
+        let bound = bind(program, arg)?;
+        let ty = &program.table.type_table.types[bound.ty.0 as usize];
+        if !FloatMath::accepts_type(&ty.kind) {
+            return Err(unsupported("expected a numeric math operand"));
+        }
+        nullable |= ty.nullable;
+        operands.push(bound.root);
+        pretty.push(bound.display.pretty);
+        diagnostic.push(bound.display.diagnostic);
+    }
+    let ty = graph::insert_type(
+        &mut program.table.type_table,
+        SqlType {
+            kind: TypeKind::Float {
+                flavor: FloatFlavor::Double,
+            },
+            nullable,
+            origin: Origin::Absent {},
+        },
+    );
+    let folded = fold_pi && function.name == "PI";
+    let root = if folded {
+        graph::append_literal(
+            program,
+            ty,
+            LiteralValue::Float64 {
+                bits: std::f64::consts::PI.to_bits(),
+            },
+        )
+    } else {
+        graph::append_constant_call(program, function.operator(), operands, ty, position)
+    };
+    let mut display = SqlDisplay::atom(format!("{}({})", function.name, pretty.join(", ")));
+    display.diagnostic = format!("{}({})", function.name, diagnostic.join(", "));
+    Ok(ConstantOperand {
+        root,
+        ty,
+        folded,
+        reduction_changed: folded,
+        display,
+    })
 }

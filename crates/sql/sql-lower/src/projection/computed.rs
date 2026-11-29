@@ -2,6 +2,7 @@
 
 mod arrays_overlap;
 mod datetime_constructor;
+mod float_math;
 mod float_predicate;
 mod json;
 mod remainder;
@@ -12,6 +13,7 @@ use self::json::JsonCall;
 pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
 use datetime_constructor::DatetimeConstructor;
+use float_math::MathCall;
 use float_predicate::FloatTest;
 pub(super) use rounding::warn_rounding;
 use rounding::RoundingCall;
@@ -22,7 +24,6 @@ use super::{
     interval_count::{cast, Datetime, IntervalCount},
     temporal::{Operation, TemporalCall},
     text_function::TextCall,
-    trigonometric::TrigonometricArgument,
 };
 use crate::{
     closure::RowParameter,
@@ -124,13 +125,20 @@ impl Operand {
             Self::Literal(value) => {
                 value.value.is_null() && !matches!(value.ty.kind, TypeKind::Variant {})
             }
-            Self::Call(call) => matches!(
-                &call.call,
+            Self::Call(call) => match &call.call {
                 Call::Arithmetic {
                     null_result: Some(_),
                     ..
-                }
-            ),
+                } => true,
+                Call::FloatMath(call) => call.always_null,
+                Call::Rounding(call) => call.returns_null_literal(),
+                Call::TypedCast {
+                    argument,
+                    cast_operand: false,
+                    ..
+                } => argument.is_null_literal(),
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -262,10 +270,7 @@ enum Call {
         name: &'static str,
         argument: ArrayLengthArgument,
     },
-    Trigonometric {
-        name: String,
-        argument: Box<TrigonometricArgument>,
-    },
+    FloatMath(Box<MathCall>),
     DatetimeCast(Box<Datetime>),
     Cast {
         argument: Operand,
@@ -397,6 +402,19 @@ impl Computed {
                     budget,
                     child_depth,
                 )?)
+            }
+            ("calcite-s1-fixture", key, args)
+                if let Some(function) =
+                    feldera_sql_rel_model::operators::FloatMath::from_key(key) =>
+            {
+                Call::FloatMath(Box::new(MathCall::resolve(
+                    function,
+                    program,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
             }
             ("calcite-s1-fixture", key, args) if let Some(name) = rounding::name(key) => {
                 Call::Rounding(Box::new(RoundingCall::resolve(
@@ -925,41 +943,6 @@ impl Computed {
                     function: format!("{}_{suffix}{nullable}", digest_name.to_ascii_lowercase()),
                 }
             }
-            ("calcite-s1-fixture", key, &[arg]) => {
-                let name = key
-                    .strip_prefix("SqlStdOperatorTable.")
-                    .filter(|name| {
-                        matches!(
-                            *name,
-                            "SIN"
-                                | "COS"
-                                | "TAN"
-                                | "COT"
-                                | "ASIN"
-                                | "ACOS"
-                                | "ATAN"
-                                | "DEGREES"
-                                | "RADIANS"
-                        )
-                    })
-                    .ok_or_else(|| Error("unsupported unary projection call".into()))?;
-                let argument = TrigonometricArgument::resolve(program, arg)?;
-                if !matches!(
-                    result.kind,
-                    TypeKind::Float {
-                        flavor: FloatFlavor::Double
-                    }
-                ) || result.nullable != argument.is_null()
-                {
-                    return Err(Error(
-                        "trigonometric result differs from its operand type".into(),
-                    ));
-                }
-                Call::Trigonometric {
-                    name: name.into(),
-                    argument: Box::new(argument),
-                }
-            }
             ("feldera-s1-builtins", key, args) if key != ABS_KEY => {
                 let function = feldera_sql_rel_model::operators::TextFunction::from_key(key)
                     .ok_or_else(|| Error("unsupported Feldera projection function".into()))?;
@@ -1094,10 +1077,7 @@ impl Computed {
                 let suffix = if required { " NOT NULL" } else { "" };
                 format!("CAST({}):{sql_type}{suffix}", argument.digest())
             }
-            Call::Trigonometric {
-                ref name,
-                ref argument,
-            } => format!("{name}({})", argument.digest()),
+            Call::FloatMath(ref call) => call.digest(),
         }
     }
 
@@ -1212,10 +1192,7 @@ impl Computed {
                 ref sql_type,
                 ..
             } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
-            Call::Trigonometric {
-                ref name,
-                ref argument,
-            } => format!("{name}({})", argument.sql()),
+            Call::FloatMath(ref call) => call.sql(column)?,
         })
     }
 
@@ -1444,21 +1421,7 @@ impl Computed {
                 let ty = self.result.node(ids);
                 cast(ids, &self.position, source, ty)
             }
-            Call::Trigonometric {
-                ref name,
-                ref argument,
-            } => {
-                let literal = argument.lower(ids, &self.position)?;
-                if argument.is_null() {
-                    literal
-                } else {
-                    self.apply(
-                        ids,
-                        &format!("{}_d", name.to_ascii_lowercase()),
-                        vec![literal],
-                    )
-                }
-            }
+            Call::FloatMath(ref call) => call.lower(ids, parameter, self)?,
         };
         Ok(if let Some(output) = &self.nullable_output {
             let ty = output.node(ids);

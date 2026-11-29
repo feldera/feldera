@@ -660,6 +660,35 @@ fn unreduced_rounding_preserves_decimal_type_nullability_and_source_ranges() {
 }
 
 #[test]
+fn retained_math_calls_keep_pi_names_overloads_and_strict_nulls() {
+    let sql = "CREATE VIEW v AS SELECT pi, LOG(2, PI) AS l, SINH('1'::DOUBLE) AS s, LN(ROUND(NULL, NULL)) AS n;";
+    let result = invoke_with_args(&["-O", "1", "--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let map = checkpoint["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let fields = &map["function"]["body"]["fields"];
+    let function = |field: &serde_json::Value| {
+        field["function"]["path"]["components"][0]["identifier"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(checkpoint["calcite_plan"]["v"]["rels"][1]["fields"][0], "pi");
+    assert_eq!(function(&fields[0]), "pi");
+    assert_eq!(function(&fields[1]), "log_d_d");
+    assert_eq!(fields[1]["arguments"][0]["class"], "DBSPCastExpression");
+    assert_eq!(function(&fields[2]), "sinh_d");
+    assert_eq!(fields[3]["class"], "DBSPDoubleLiteral");
+    assert!(fields[3].get("value").is_none());
+}
+
+#[test]
 fn except_all_chain_preserves_multiplicity_and_shared_inputs() {
     let a = "SELECT a FROM (VALUES (1,2), (1,3)) AS t(a,b)";
     let b = "SELECT b FROM (VALUES (1,2), (1,3)) AS t(a,b)";

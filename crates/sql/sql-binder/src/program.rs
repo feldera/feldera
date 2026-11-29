@@ -420,7 +420,7 @@ fn constant_select(
             reduction_changed,
         } = constant_operand(program, &scope, tokens, aliases, expr, fold)?;
         reduced |= reduction_changed;
-        let field = match alias {
+        let field = match alias.or_else(|| math::bare_pi(expr)) {
             Some(ident) => projection_alias(ident, &mut display.pretty, &mut display.diagnostic),
             None => Name {
                 name: format!("EXPR${index}"),
@@ -686,11 +686,33 @@ fn constant_call(
         )
         .map(Some);
     }
+    use feldera_sql_rel_model::{expression_objects::ObjectPosition, operators::FloatMath};
+    let math_call = |program: &mut Program, function, args: &[&Expr], position| {
+        math::bind_math(program, function, args, position, fold, |program, arg| {
+            if let Some(value) = float_predicate::literal_float_cast(program, tokens, arg, fold)? {
+                return Ok(value);
+            }
+            constant_operand(program, scope, tokens, aliases, arg, fold)
+        })
+    };
+    if let Some(id) = math::bare_pi(expr) {
+        let position = ObjectPosition::Present {
+            position: tokens.coordinates(tokens.parenthesized_span(id.span, enclosing)?)?,
+            internal: None,
+        };
+        return math_call(program, FloatMath::PI, &[], position).map(Some);
+    }
     let Expr::Function(function) = expr else {
         return Ok(None);
     };
     let (name, arguments) = super::scalar_args(function)?;
     let name = name.to_ascii_uppercase();
+    if (!fold || name == "PI")
+        && let Some(math) = FloatMath::named(&name)
+    {
+        let position = ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
+        return math_call(program, math, &arguments, position).map(Some);
+    }
     if matches!(name.as_str(), "ROUND" | "TRUNCATE") {
         return round(program, &name, &arguments, function.name.span()).map(Some);
     }
@@ -985,6 +1007,14 @@ fn projection_alias(
     pretty: &mut String,
     diagnostic: &mut String,
 ) -> Name {
+    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("PI") {
+        pretty.push_str(" AS PI");
+        diagnostic.push_str(" AS PI");
+        return Name {
+            name: "pi".into(),
+            quoted: false,
+        };
+    }
     let (mut name, spelling) = table::identifier(ident);
     pretty.push_str(" AS ");
     pretty.push_str(spelling.spelling(true));

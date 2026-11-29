@@ -139,16 +139,24 @@ impl RoundingCall {
         self.scale.as_ref().is_some_and(Operand::is_null_literal)
     }
 
+    fn simplifies_to_null(&self) -> bool {
+        matches!(self.result.kind, TypeKind::Null {})
+            || self.integral() && self.value.is_null_literal()
+            || self.null_scale() && !matches!(self.input.kind, TypeKind::Integer { .. })
+    }
+
+    pub(super) fn returns_null_literal(&self) -> bool {
+        self.simplifies_to_null()
+            || matches!(self.input.kind, TypeKind::Integer { .. }) && self.value.is_null_literal()
+    }
+
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
         parameter: &mut RowParameter,
         call: &Computed,
     ) -> Result<Value, Error> {
-        if matches!(self.result.kind, TypeKind::Null {})
-            || self.integral() && self.value.is_null_literal()
-            || self.null_scale() && !matches!(self.input.kind, TypeKind::Integer { .. })
-        {
+        if self.simplifies_to_null() {
             let null = ScalarLiteral::resolve(&self.result, &LiteralValue::Null {})?;
             let mut ty = call.result.node(ids);
             return null.expression(ids, &self.result, &mut ty, None);

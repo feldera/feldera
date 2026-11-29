@@ -137,6 +137,17 @@ pub(super) fn fold_fails(expr: &Expr) -> bool {
         })
 }
 
+pub(super) fn literal_float_cast(
+    program: &mut Program,
+    tokens: &DeclarationTokens<'_>,
+    expr: &Expr,
+    fold: bool,
+) -> Result<Option<ConstantOperand>, Failure> {
+    FloatCast::parse(expr)
+        .map(|cast| cast.bind(program, tokens, fold))
+        .transpose()
+}
+
 pub(super) fn argument(
     program: &mut Program,
     tokens: &DeclarationTokens<'_>,
@@ -144,8 +155,8 @@ pub(super) fn argument(
     function: sqlparser_064::tokenizer::Span,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
-    if let Some(cast) = FloatCast::parse(expr) {
-        return cast.bind(program, tokens, fold).map(Some);
+    if let Some(value) = literal_float_cast(program, tokens, expr, fold)? {
+        return Ok(Some(value));
     }
     if let Expr::UnaryOp {
         op: UnaryOperator::Minus,
