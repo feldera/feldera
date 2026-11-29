@@ -675,14 +675,15 @@ impl<'a> ColumnReferences<'a> {
 
     fn bind(self, expr: &Expr) -> Result<(ProjectInput, String, String), Failure> {
         let expr = super::without_parentheses(expr).0;
-        let field = column_ordinal(expr, self.columns, self.qualifier)?;
+        let reference = ColumnRef::parse(expr)?;
+        let field = reference.ordinal(self.columns, self.qualifier)?;
         let column = &self.columns[field];
         let qualifier = if self.written_only && matches!(expr, Expr::Identifier(_)) {
             ""
         } else {
             self.qualifier
         };
-        let (pretty, diagnostic) = render_column(qualifier, &column.name.name);
+        let (pretty, diagnostic) = reference.render(qualifier, &column.name.name);
         Ok((
             ProjectInput {
                 field: field as u32,
@@ -809,28 +810,71 @@ fn projection_item(item: &SelectItem) -> Result<(&Expr, Option<&Ident>), Failure
     }
 }
 
-fn column_ordinal(expr: &Expr, columns: &[TableColumn], qualifier: &str) -> Result<usize, Failure> {
-    if let Some(failure) = unsupported_niladic(expr) {
-        return Err(failure);
+/// The validator qualifies a reference with its input name. Diagnostics
+/// retain the quoting on each identifier that was present in the SQL.
+struct ColumnRef<'a> {
+    qualifier: Option<&'a Ident>,
+    column: &'a Ident,
+}
+
+impl<'a> ColumnRef<'a> {
+    fn parse(expr: &'a Expr) -> Result<Self, Failure> {
+        let expr = super::without_parentheses(expr).0;
+        if let Some(failure) = unsupported_niladic(expr) {
+            return Err(failure);
+        }
+        match expr {
+            Expr::Identifier(column) => Ok(Self {
+                qualifier: None,
+                column,
+            }),
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [qualifier, column] => Ok(Self {
+                    qualifier: Some(qualifier),
+                    column,
+                }),
+                _ => Err(unsupported("expected a column of the scanned table")),
+            },
+            _ => Err(unsupported("expected a direct column reference")),
+        }
     }
-    let ident = match expr {
-        Expr::Identifier(ident) => ident,
-        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [prefix, ident]
-                if prefix.quote_style.is_none() && prefix.value.to_lowercase() == qualifier =>
-            {
-                ident
-            }
-            _ => return Err(unsupported("expected a column of the scanned table")),
-        },
-        _ => return Err(unsupported("expected a direct column reference")),
-    };
-    let column = name(&ident.value);
-    columns
-        .iter()
-        .position(|field| field.name == column)
-        .filter(|_| ident.quote_style.is_none())
-        .ok_or_else(|| unsupported("expected a column of the scanned table"))
+
+    fn ordinal(&self, columns: &[TableColumn], qualifier: &str) -> Result<usize, Failure> {
+        if self
+            .qualifier
+            .is_some_and(|prefix| declarations::resolved_name(prefix) != qualifier)
+        {
+            return Err(unsupported("expected a column of the scanned table"));
+        }
+        let name = declarations::resolved_name(self.column);
+        columns
+            .iter()
+            .position(|field| field.name.name == name)
+            .ok_or_else(|| unsupported("expected a column of the scanned table"))
+    }
+
+    fn render(&self, qualifier: &str, column: &str) -> (String, String) {
+        let (pretty, diagnostic) = render_column(qualifier, column);
+        if self.column.quote_style.is_none()
+            && self.qualifier.is_none_or(|q| q.quote_style.is_none())
+        {
+            return (pretty, diagnostic);
+        }
+        let column = identifier(self.column).1.diagnostic;
+        let diagnostic = if qualifier.is_empty() {
+            column
+        } else {
+            let prefix = self
+                .qualifier
+                .map_or_else(|| qualifier.to_owned(), |q| identifier(q).1.diagnostic);
+            format!("{prefix}.{column}")
+        };
+        (pretty, diagnostic)
+    }
+}
+
+fn column_ordinal(expr: &Expr, columns: &[TableColumn], qualifier: &str) -> Result<usize, Failure> {
+    ColumnRef::parse(expr)?.ordinal(columns, qualifier)
 }
 
 fn column_projection(

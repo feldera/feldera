@@ -152,7 +152,8 @@ impl<'a> Scope<'a> {
             tokens,
             |expr| {
                 let field = self.field(self.ordinal(expr, tokens)?);
-                let (pretty, diagnostic) = field.render();
+                let (pretty, diagnostic) =
+                    super::ColumnRef::parse(expr)?.render(field.qualifier, &field.column.name.name);
                 Ok((field.input(), pretty, diagnostic))
             },
         )

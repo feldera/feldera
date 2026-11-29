@@ -216,14 +216,20 @@ impl BoundAggregate {
                 return Err(unsupported("expected COUNT(DISTINCT column) on its own"));
             }
             plan.distinct_argument |= distinct;
-            let column = match list.args.as_slice() {
+            let (column, (pretty, diagnostic)) = match list.args.as_slice() {
                 [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] => {
-                    Some(scope.ordinal(argument, tokens)?)
+                    let index = scope.ordinal(argument, tokens)?;
+                    let field = scope.field(index);
+                    (
+                        Some(index),
+                        super::ColumnRef::parse(argument)?
+                            .render(field.qualifier, &field.column.name.name),
+                    )
                 }
                 [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
                     if name == "COUNT" && !distinct =>
                 {
-                    None
+                    (None, ("*".into(), "*".into()))
                 }
                 _ => {
                     return Err(unsupported(
@@ -254,9 +260,6 @@ impl BoundAggregate {
                 column.map(|index| scope.field(index).output),
                 groups.is_empty() || call.filter.is_some(),
             )?;
-            let (pretty, diagnostic) = column
-                .map(|index| scope.field(index).render())
-                .unwrap_or_else(|| ("*".into(), "*".into()));
             let distinct_text = if distinct { "DISTINCT " } else { "" };
             let mut output = Projection {
                 reduced: false,

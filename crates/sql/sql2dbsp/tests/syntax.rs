@@ -1211,6 +1211,37 @@ fn null_typed_values_column_uses_a_null_literal_and_decimal_arithmetic() {
 }
 
 #[test]
+fn quoted_column_references_preserve_case_and_diagnostic_spelling() {
+    let sql = r#"CREATE LOCAL VIEW v AS SELECT "A" IS NULL, "S"."a""x" FROM (VALUES (NULL, 1)) AS "S"("A", "a""x");"#;
+    let output = invoke("--emit-s1", sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let source = &doc["statements"].as_array().unwrap().last().unwrap()["source"];
+    assert!(
+        source["diagnostic_text"]
+            .as_str()
+            .unwrap()
+            .contains(r#"SELECT (S."A" IS NULL), "S"."a""x""#)
+    );
+    assert!(
+        source["statement_text"]
+            .as_str()
+            .unwrap()
+            .contains(r#"SELECT `S`.`A` IS NULL, `S`.`a"x`"#)
+    );
+    for invalid in [
+        sql.replace(r#""A" IS"#, "a IS"),
+        sql.replace(r#""S"."a""x""#, r#"s."a""x""#),
+    ] {
+        assert!(!invoke("--emit-s1", &invalid).status.success());
+    }
+}
+
+#[test]
 fn variant_function_errors_point_to_the_call() {
     for (sql, expected) in [
         ("CREATE VIEW w AS SELECT TYPEOF(1);", "VARIANT"),
