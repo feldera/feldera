@@ -37,6 +37,12 @@ JOIN_CASES = {
     "null_safe_required_key": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b ON (a.k <=> b.k);",
     "null_safe_nullable_keys": "CREATE TABLE a(k INT); CREATE TABLE b(k INT); "
                                "CREATE VIEW j AS SELECT * FROM a FULL JOIN b ON b.k IS NOT DISTINCT FROM a.k;",
+    "composite_outer_join": "CREATE TABLE a(x INT, y INT NOT NULL, z VARCHAR); "
+                            "CREATE TABLE b(x INT, y INT, z VARCHAR); "
+                            "CREATE VIEW j AS SELECT * FROM a FULL JOIN b "
+                            "ON b.y=a.x AND (a.z IS NOT DISTINCT FROM b.z AND a.y=b.x);",
+    "composite_left_join": "CREATE TABLE a(x INT, y INT); CREATE TABLE b(x INT, y INT); "
+                           "CREATE VIEW j AS SELECT b.y, a.x FROM a LEFT JOIN b ON a.x=b.y AND a.y=b.x;",
     **{f"outer_join_boolean_{label}":
        "CREATE TABLE a(k INT); CREATE TABLE b(k INT, flag BOOLEAN NOT NULL); "
        f"CREATE VIEW v AS SELECT * FROM a LEFT JOIN b ON a.k=b.k WHERE {predicate};"

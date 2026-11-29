@@ -4,7 +4,7 @@ mod full;
 mod index;
 mod left;
 
-use index::{index, Index, IndexMode, Input, KeyFilter};
+use index::{index, Index, IndexMode, Input, KeyColumn, KeyFilter};
 
 use super::{KeyNulls, Predicate};
 use crate::{
@@ -122,7 +122,7 @@ fn matched_rows(
     operators.push(join);
     // The literal TRUE residual gets a row variable even though folding it
     // removes the post-join filter from the circuit.
-    if left.key_column.is_none() {
+    if left.key_width == 0 {
         CircuitEditor::next_variable_name(next)?;
     }
     let (last, output) = match result_row {
@@ -150,54 +150,40 @@ pub(super) fn lower(
     let graph = Circuit::from_json(checkpoint["circuit"].clone())?;
     let (arena, roots) = graph.clone().with_inner_roots(cast_types)?;
     let mut edit = CircuitEditor::new(arena);
-    let (result_row, common_key) = match roots.as_slice() {
-        [row, key] => (
-            Some(edit.type_id(*row)?),
-            Some(edit.with_nullability(edit.type_id(*key)?, false)?),
-        ),
-        [row] => (Some(edit.type_id(*row)?), None),
-        [] => (None, None),
-        _ => unreachable!("one row type and one key type per nullable equality"),
-    };
+    let mut roots = roots.into_iter();
+    let result_row = roots.next().map(|id| edit.type_id(id)).transpose()?;
+    let mut left_keys = Vec::with_capacity(predicate.keys.len());
+    let mut right_keys = Vec::with_capacity(predicate.keys.len());
+    for key in &predicate.keys {
+        let common_type = if key.nulls == KeyNulls::Filter {
+            let ty = edit.type_id(roots.next().expect("one type per narrowed key"))?;
+            Some(edit.with_nullability(ty, false)?)
+        } else {
+            None
+        };
+        let column = |index| KeyColumn {
+            index,
+            position: &key.position,
+            common_type,
+            match_nulls: key.nulls == KeyNulls::Match,
+        };
+        left_keys.push(column(key.left));
+        right_keys.push(column(key.right));
+    }
     let mut next = checkpoint["next_generated_name"]
         .as_u64()
         .ok_or_else(|| Error("missing generated name counter".into()))?;
     let position = &predicate.position;
     let mut operators = Vec::new();
-    let match_nulls = predicate
-        .equality
-        .is_some_and(|key| matches!(key.nulls, KeyNulls::Match));
-    let mut left = Input::read(
-        &edit,
-        inputs[0],
-        predicate.equality.map(|key| key.left),
-        match_nulls,
-    )?;
-    let mut right = Input::read(
-        &edit,
-        inputs[1],
-        predicate.equality.map(|key| key.right),
-        match_nulls,
-    )?;
+    let mut left = Input::read(&edit, inputs[0], &left_keys)?;
+    let mut right = Input::read(&edit, inputs[1], &right_keys)?;
     let original = [left, right];
     for input in [&mut left, &mut right] {
         operators.extend(input.filter_keys(&mut edit, KeyFilter::NonNull, position, &mut next)?);
     }
-    let left = index(
-        &mut edit,
-        &left,
-        IndexMode::Equality(common_key),
-        position,
-        &mut next,
-    )?;
+    let left = index(&mut edit, &left, IndexMode::Equality, position, &mut next)?;
     let filtered_right = right;
-    let right = index(
-        &mut edit,
-        &right,
-        IndexMode::Equality(common_key),
-        position,
-        &mut next,
-    )?;
+    let right = index(&mut edit, &right, IndexMode::Equality, position, &mut next)?;
     operators.extend([left.operator, right.operator]);
     let (last, output) = if kind == JoinKind::Left {
         left::lower(

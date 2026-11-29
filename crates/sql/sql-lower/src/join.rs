@@ -1,6 +1,8 @@
 //! Lower binary joins between scans. Equality uses an indexed key on each
 //! input. A Cartesian product uses the same circuit with an empty key.
 mod operators;
+mod predicate;
+use predicate::{KeyNulls, Predicate};
 
 use super::{
     projection::{expressions, input_schema, quote},
@@ -11,115 +13,12 @@ use super::{
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
-    expression_objects::ObjectKind,
     input_producers::RelationForm,
-    literals::LiteralValue,
-    operators::OperatorObject,
     program::Program,
     relation_properties::{JoinKind, Properties},
     statements::StatementSource,
 };
 use serde_json::{json, Value};
-
-#[derive(Clone, Copy)]
-enum KeyNulls {
-    Required,
-    Filter,
-    Match,
-}
-
-#[derive(Clone, Copy)]
-struct Equality {
-    left: usize,
-    right: usize,
-    symbol: &'static str,
-    nulls: KeyNulls,
-}
-
-struct Predicate {
-    equality: Option<Equality>,
-    digest: String,
-    position: Value,
-}
-
-impl Predicate {
-    fn read(program: &Program, root: u32, left_width: usize) -> Result<Self, Error> {
-        let [id] = expressions(program, root)? else {
-            return Err(Error("join requires one ON condition".into()));
-        };
-        let expr = &program.expressions.expressions[id.0 as usize];
-        let position = expression_range(&expr.position);
-        if matches!(&expr.kind, ObjectKind::Literal { literal } if literal.value == (LiteralValue::Boolean { value: true }))
-        {
-            return Ok(Self {
-                equality: None,
-                digest: "true".into(),
-                position,
-            });
-        }
-        let ObjectKind::Call {
-            operator,
-            arguments,
-        } = &expr.kind
-        else {
-            return Err(Error("expected an equality or a Cartesian join".into()));
-        };
-        let operator = &program.expressions.operators[operator.0 as usize];
-        let OperatorObject::Builtin {
-            registry,
-            registry_version,
-            key,
-        } = &program.expressions.operator_objects[operator.object.0 as usize]
-        else {
-            return Err(Error("unsupported join comparison".into()));
-        };
-        if registry != "calcite-s1-fixture" || registry_version != "1" {
-            return Err(Error("unsupported join operator registry".into()));
-        }
-        let symbol = match key.as_str() {
-            "SqlStdOperatorTable.EQUALS" => "=",
-            "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM" => "IS NOT DISTINCT FROM",
-            _ => return Err(Error("unsupported join comparison".into())),
-        };
-        let [a, b] = arguments.as_slice() else {
-            return Err(Error("equality requires two join operands".into()));
-        };
-        let field = |id: &feldera_sql_rel_model::expressions::ExprId| {
-            let column = &program.expressions.expressions[id.0 as usize];
-            let ObjectKind::InputRef { object } = column.kind else {
-                return Err(Error("expected direct join key columns".into()));
-            };
-            let reference = &program.table.objects[object.0 as usize];
-            Ok((
-                reference.field as usize,
-                &program.table.type_table.types[reference.ty.0 as usize],
-            ))
-        };
-        let ((a, a_type), (b, b_type)) = (field(a)?, field(b)?);
-        if a_type.kind != b_type.kind {
-            return Err(Error("join keys require a common scalar type".into()));
-        }
-        let (left, right) = (a.min(b), a.max(b));
-        if left >= left_width || right < left_width {
-            return Err(Error("expected a key from each join input".into()));
-        }
-        let equality = Equality {
-            left,
-            right: right - left_width,
-            symbol,
-            nulls: match (a_type.nullable, b_type.nullable) {
-                (false, false) => KeyNulls::Required,
-                (true, true) if symbol == "IS NOT DISTINCT FROM" => KeyNulls::Match,
-                _ => KeyNulls::Filter,
-            },
-        };
-        Ok(Self {
-            equality: Some(equality),
-            digest: format!("{symbol}(${a}, ${b})"),
-            position,
-        })
-    }
-}
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -197,20 +96,30 @@ pub(super) fn lower(
     let (left_sql, l) = from_input(&left, left_form)?;
     let (right_sql, r) = from_input(&right, right_form)?;
     let keyword = kind.to_ascii_uppercase();
-    let from = if let Some(key) = predicate.equality {
-        let left_key = lhs
-            .columns
-            .get(key.left)
-            .ok_or_else(|| Error("left join key outside input".into()))?;
-        let right_key = rhs
-            .columns
-            .get(key.right)
-            .ok_or_else(|| Error("right join key outside input".into()))?;
+    let from = if !predicate.keys.is_empty() {
+        let conditions = predicate
+            .keys
+            .iter()
+            .map(|key| {
+                let left_key = lhs
+                    .columns
+                    .get(key.left)
+                    .ok_or_else(|| Error("left join key outside input".into()))?;
+                let right_key = rhs
+                    .columns
+                    .get(key.right)
+                    .ok_or_else(|| Error("right join key outside input".into()))?;
+                Ok(format!(
+                    "`{l}`.{} {} `{r}`.{}",
+                    quote(&left_key.name.name),
+                    key.symbol,
+                    quote(&right_key.name.name)
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         format!(
-            "FROM {left_sql}\n{keyword} JOIN {right_sql} ON `{l}`.{} {} `{r}`.{}",
-            quote(&left_key.name.name),
-            key.symbol,
-            quote(&right_key.name.name)
+            "FROM {left_sql}\n{keyword} JOIN {right_sql} ON {}",
+            conditions.join(" AND ")
         )
     } else if *join_kind != JoinKind::Inner {
         format!("FROM {left_sql}\n{keyword} JOIN {right_sql} ON TRUE")
@@ -229,15 +138,17 @@ pub(super) fn lower(
         "digest":format!("LogicalJoin.(left={left_form:?}#{},right={right_form:?}#{},condition={digest},joinType={kind})",left.origin["relId"],right.origin["relId"]),
         "text":format!("LogicalJoin(condition=[{digest}], joinType=[{kind}])\n  {}\n  {}",scan_text(&left),scan_text(&right)),
         "sql":format!("SELECT *\n{from}"),"statefulSqlName":"a JOIN","origin":left.origin["origin"]});
-    let nullable = predicate
-        .equality
-        .filter(|k| matches!(k.nulls, KeyNulls::Filter));
+    let mut nullable = predicate
+        .keys
+        .iter()
+        .filter(|k| k.nulls == KeyNulls::Filter)
+        .peekable();
     let mut cast_types = Vec::new();
-    if nullable.is_some() || *join_kind != JoinKind::Inner {
+    if nullable.peek().is_some() || *join_kind != JoinKind::Inner {
         let output = input_schema(program, root, schema)?;
         let layout = RowLayout::new(&output, &program.table.type_table)?;
         cast_types.push(layout.tuple(ids, &range(0, 0, 0, 0), true));
-        if let Some(key) = nullable {
+        for key in nullable {
             // The condition operand and the join result own separate type objects.
             let (column, input) =
                 if program.table.type_table.types[lhs.columns[key.left].ty.0 as usize].nullable {

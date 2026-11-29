@@ -15,15 +15,23 @@ pub(super) struct Index {
     pub(super) key: TypeId,
     pub(super) payload: TypeId,
     pub(super) width: usize,
-    pub(super) key_column: Option<usize>,
+    pub(super) key_width: usize,
+    column_locations: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Input {
+pub(super) struct KeyColumn<'a> {
+    pub(super) index: usize,
+    pub(super) position: &'a Value,
+    pub(super) common_type: Option<TypeId>,
+    pub(super) match_nulls: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Input<'a> {
     pub(super) operator: NodeId,
     pub(super) row: TypeId,
-    pub(super) key_column: Option<usize>,
-    match_nulls: bool,
+    pub(super) keys: &'a [KeyColumn<'a>],
 }
 
 pub(super) enum KeyFilter {
@@ -31,12 +39,11 @@ pub(super) enum KeyFilter {
     NonNull,
 }
 
-impl Input {
+impl<'a> Input<'a> {
     pub(super) fn read(
         edit: &CircuitEditor,
         stream: &Stream,
-        key_column: Option<usize>,
-        match_nulls: bool,
+        keys: &'a [KeyColumn<'a>],
     ) -> Result<Self, Error> {
         let operator = NodeId::Outer(
             stream
@@ -49,8 +56,7 @@ impl Input {
         Ok(Self {
             operator,
             row,
-            key_column,
-            match_nulls,
+            keys,
         })
     }
 
@@ -64,17 +70,53 @@ impl Input {
         position: &Value,
         next: &mut u64,
     ) -> Result<Option<NodeId>, Error> {
-        let Some(column) = self.key_column else {
-            return Ok(None);
-        };
-        let ty = edit.tuple_field_type(self.row, column)?;
-        if self.match_nulls || !edit.nullable(ty)? {
+        let mut columns = self
+            .keys
+            .iter()
+            .filter(|key| !key.match_nulls)
+            .map(|key| key.index)
+            .collect::<Vec<_>>();
+        columns.sort_unstable();
+        let mut nullable = false;
+        for &column in &columns {
+            let ty = edit.tuple_field_type(self.row, column)?;
+            nullable |= edit.nullable(ty)?;
+        }
+        if !nullable {
             return Ok(None);
         }
+        // Java combines the NULL tests in input-column order. This can
+        // differ from conjunction order, which determines index key order.
         let path = variable(edit, self.row, next, position)?;
-        let row = edit.dereference(path)?;
-        let field = edit.tuple_field(row, column)?;
-        let null = edit.null_test(field)?;
+        let mut predicate = None;
+        for column in columns {
+            let row = edit.dereference(path)?;
+            let field = edit.tuple_field(row, column)?;
+            let test = edit.null_test(field)?;
+            predicate = Some(if let Some(previous) = predicate {
+                let boolean = edit.empty_origin_node(
+                    path.into(),
+                    feldera_sql_ir::InnerKind::Type(feldera_sql_ir::TypeKind::Bool),
+                    [
+                        ("code", Field::Data("BOOL".into())),
+                        ("mayBeNull", Field::Data(false.into())),
+                    ],
+                )?;
+                edit.make_expr(
+                    path.into(),
+                    ExpressionKind::Binary,
+                    edit.type_id(boolean)?,
+                    [
+                        ("opcode", Field::Data("OR".into())),
+                        ("left", edge(previous)),
+                        ("right", edge(test)),
+                    ],
+                )?
+            } else {
+                test
+            });
+        }
+        let null = predicate.expect("at least one nullable key");
         let keep = if matches!(filter, KeyFilter::Null) {
             null
         } else {
@@ -101,10 +143,10 @@ impl Input {
     }
 }
 
-pub(super) enum IndexMode {
-    Equality(Option<TypeId>),
+pub(super) enum IndexMode<'a> {
+    Equality,
     LeftJoin {
-        key: Option<TypeId>,
+        types: &'a [TypeId],
         optional_payload: bool,
     },
     NullRemainder {
@@ -124,47 +166,60 @@ pub(super) fn index(
     let Input {
         operator: source,
         row,
-        key_column,
-        ..
+        keys,
     } = *input;
     let width = edit.node(row.into())?.edges("tupFields")?.len();
+    let mut key_ordinals = vec![None; width];
+    for (ordinal, key) in keys.iter().enumerate() {
+        key_ordinals[key.index] = Some(ordinal);
+    }
     let path = if matches!(mode, IndexMode::NullRemainder { left: false, .. }) {
         let reference = edit.reference_type(row)?;
         edit.variable(reference, next)?
     } else {
         variable(edit, row, next, position)?
     };
-    let mut keys = Vec::new();
-    if let Some(i) = key_column {
-        let tuple = edit.dereference(path)?;
-        let field = edit.tuple_field(tuple, i)?;
-        let field = if matches!(mode, IndexMode::Equality(_)) {
-            located(edit, field, position)?
+    let mut key_fields = Vec::with_capacity(keys.len());
+    let shared_row = (!keys.is_empty() && !matches!(mode, IndexMode::Equality))
+        .then(|| edit.dereference(path))
+        .transpose()?;
+    for (ordinal, key) in keys.iter().enumerate() {
+        let tuple = match shared_row {
+            Some(tuple) => tuple,
+            None => edit.dereference(path)?,
+        };
+        let field = edit.tuple_field(tuple, key.index)?;
+        let field = if matches!(mode, IndexMode::Equality) {
+            located(edit, field, key.position)?
         } else {
             field
         };
         let field = edit.clone_if_needed(field)?;
-        let ty = match mode {
-            IndexMode::Equality(ty) => ty,
-            IndexMode::LeftJoin { key, .. } => key,
+        let target = match mode {
+            IndexMode::Equality => key.common_type,
+            IndexMode::LeftJoin { types, .. } => Some(types[ordinal]),
             IndexMode::NullRemainder { .. } => None,
         };
-        keys.push(if let Some(ty) = ty {
+        key_fields.push(if let Some(ty) = target {
             edit.cast(field.into(), field, ty)?
         } else {
             field
         });
     }
-    let key = edit.tuple_expr(path.into(), false, &keys)?;
-    let key = if matches!(mode, IndexMode::Equality(_)) {
+    let key = edit.tuple_expr(path.into(), false, &key_fields)?;
+    let key = if matches!(mode, IndexMode::Equality) {
         located(edit, key, position)?
     } else {
         key
     };
     let mut fields = Vec::new();
+    let mut column_locations = Vec::with_capacity(width);
     let tuple = edit.dereference(path)?;
-    for i in 0..width {
-        if Some(i) != key_column {
+    for (i, ordinal) in key_ordinals.into_iter().enumerate() {
+        if let Some(ordinal) = ordinal {
+            column_locations.push((0, ordinal));
+        } else {
+            column_locations.push((1, fields.len()));
             let field = edit.tuple_field(tuple, i)?;
             let field = edit.clone_if_needed(field)?;
             let field = if let IndexMode::NullRemainder { result, offset, .. } = mode {
@@ -205,23 +260,15 @@ pub(super) fn index(
         key,
         payload,
         width,
-        key_column,
+        key_width: keys.len(),
+        column_locations,
     })
 }
 
 impl Index {
     /// Reconstruct the original column order from the key and payload tuples.
     pub(super) fn columns(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let mut next_payload = 0;
-        (0..self.width).map(move |column| {
-            if Some(column) == self.key_column {
-                (0, 0)
-            } else {
-                let ordinal = next_payload;
-                next_payload += 1;
-                (1, ordinal)
-            }
-        })
+        self.column_locations.iter().copied()
     }
 
     pub(super) fn append_fields(

@@ -1,32 +1,29 @@
 //! Resolve the two input scopes of a binary table join. Its ON condition sees
 //! the declared types. Its SELECT list sees the null extension of outer joins.
+mod condition;
 mod selection;
 
 use super::{
     BoundQuery, DeclarationTokens, Failure, Projection, QueryText, TableColumn, append_table_scan,
-    column_projection, declared_columns, filter::boolean, identity_projection, insert_row_fields,
-    projection_item, render_column, render_projection, unsupported,
+    column_projection, declared_columns, identity_projection, insert_row_fields, projection_item,
+    render_column, render_projection, unsupported,
 };
 use crate::{
-    Expr, Select, SelectItem, Spanned, TableFactor, TableInput, Value,
+    Expr, Select, SelectItem, Spanned, TableFactor, TableInput,
     frel::CALCITE,
     local_name,
     program::{
         OutputNames,
-        graph::{
-            ProjectInput, ProjectValue, TableOperand, append_join, append_project_on,
-            append_values, insert_type,
-        },
+        graph::{ProjectInput, ProjectValue, append_join, append_project_on, append_values},
         projected_row, without_parentheses,
     },
 };
 use feldera_sql_rel_model::{
-    TypeId, diagnostics::FrontendWarning, expression_objects::ObjectPosition,
-    literals::LiteralValue, program::Program, relation_metadata::Hint,
-    relation_properties::JoinKind, types::TypeKind,
+    TypeId, expression_objects::ObjectPosition, program::Program, relation_metadata::Hint,
+    relation_properties::JoinKind,
 };
 use sqlparser_064::ast::{
-    BinaryOperator, JoinConstraint, JoinOperator, SelectItemQualifiedWildcardKind, TableWithJoins,
+    JoinConstraint, JoinOperator, SelectItemQualifiedWildcardKind, TableWithJoins,
     WildcardAdditionalOptions,
 };
 
@@ -179,133 +176,6 @@ fn projection(
     Ok(result)
 }
 
-struct Condition {
-    value: ProjectValue,
-    sql: QueryText,
-    warning: Option<FrontendWarning>,
-}
-
-fn condition(
-    program: &mut Program,
-    expr: Option<&Expr>,
-    fields: &[Field<'_>],
-    tokens: &DeclarationTokens<'_>,
-) -> Result<Condition, Failure> {
-    let types = &mut program.table.type_table;
-    let mut unconditional = |text: &str| Condition {
-        value: ProjectValue::Literal {
-            ty: insert_type(types, boolean(false)),
-            value: LiteralValue::Boolean { value: true },
-        },
-        sql: QueryText {
-            pretty: text.into(),
-            diagnostic: text.into(),
-        },
-        warning: None,
-    };
-    let (left, right, enclosing, spelling) = match expr.map(without_parentheses) {
-        None => return Ok(unconditional("")),
-        Some((Expr::Value(v), _)) if v.value == Value::Boolean(true) => {
-            return Ok(unconditional(" ON TRUE"));
-        }
-        Some((
-            Expr::BinaryOp {
-                left,
-                op: op @ (BinaryOperator::Eq | BinaryOperator::Spaceship),
-                right,
-            },
-            enclosing,
-        )) => (
-            left,
-            right,
-            enclosing,
-            if *op == BinaryOperator::Eq {
-                "="
-            } else {
-                "<=>"
-            },
-        ),
-        Some((Expr::IsNotDistinctFrom(left, right), enclosing)) => {
-            (left, right, enclosing, "IS NOT DISTINCT FROM")
-        }
-        _ => return Err(unsupported("expected equality between join columns")),
-    };
-    let lhs = resolve(fields, left, tokens)?;
-    let rhs = resolve(fields, right, tokens)?;
-    let a = &types.types[lhs.column.ty.0 as usize];
-    let b = &types.types[rhs.column.ty.0 as usize];
-    if lhs.qualifier == rhs.qualifier || a.kind != b.kind {
-        return Err(unsupported(
-            "join condition requires predicate pushdown or coercion",
-        ));
-    }
-    let position = tokens.infix_literal_position(left, right, enclosing)?;
-    let null_safe = spelling != "=";
-    if matches!(a.kind, TypeKind::Row { .. }) {
-        if null_safe {
-            return Err(unsupported(
-                "null-safe comparison of ROW join keys requires field expansion",
-            ));
-        }
-        let message = "ROW values cannot be compared using '='; consider using 'IS NOT DISTINCT FROM' (or its shorthand '<=>') instead.\nSee https://docs.feldera.com/sql/comparisons#comparing-row-values";
-        let mut failure = tokens.located_error(position, "Unsupported comparison", message.into());
-        failure.related_diagnostics.push(
-            crate::CompilerDiagnostic::at(
-                Default::default(),
-                &[],
-                false,
-                "Compilation error",
-                "Stopping compilation due to errors",
-            )
-            .map_err(unsupported)?,
-        );
-        return Err(failure);
-    }
-    let warning = crate::program::equality::key(types, lhs.column.ty, spelling, tokens, || {
-        Ok(position.clone())
-    })?;
-    let ty = insert_type(types, boolean(!null_safe && (a.nullable || b.nullable)));
-    let call_position = if spelling == "<=>" {
-        // Calcite rewrites the shorthand with an operator at ZERO and the
-        // original operands, excluding parentheses around the comparison.
-        let mut position = tokens.infix_literal_position(left, right, 0)?;
-        position.line = 0;
-        position.column = 0;
-        ObjectPosition::Present {
-            position,
-            internal: None,
-        }
-    } else {
-        ObjectPosition::user(position)
-    };
-    let args = [lhs, rhs].map(|f| {
-        TableOperand::Column(ProjectInput {
-            field: f.index as u32,
-            ty: f.column.ty,
-        })
-    });
-    let (l, ld) = render_column(lhs.qualifier, &lhs.column.name.name);
-    let (r, rd) = render_column(rhs.qualifier, &rhs.column.name.name);
-    Ok(Condition {
-        value: ProjectValue::Call {
-            registry: CALCITE,
-            key: if null_safe {
-                "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM"
-            } else {
-                "SqlStdOperatorTable.EQUALS"
-            },
-            arguments: args.into(),
-            ty,
-            position: call_position,
-        },
-        sql: QueryText {
-            pretty: format!(" ON {l} {spelling} {r}"),
-            diagnostic: format!(" ON ({ld} {spelling} {rd})"),
-        },
-        warning,
-    })
-}
-
 struct JoinClause<'a> {
     left: &'a TableFactor,
     right: &'a TableFactor,
@@ -431,7 +301,7 @@ pub(super) fn bind(
             });
         }
     }
-    let condition = condition(program, on, &fields, tokens)?;
+    let condition = condition::bind(program, on, &fields, tokens)?;
     let selection = select
         .selection
         .as_ref()
@@ -542,7 +412,7 @@ pub(super) fn bind(
         rewritten_project,
         kind: "SELECT",
         fields: output,
-        warnings: condition.warning.into_iter().collect(),
+        warnings: condition.warnings,
         relation,
         text: QueryText {
             pretty: sql(true),

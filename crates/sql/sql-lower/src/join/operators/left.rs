@@ -26,19 +26,24 @@ pub(super) fn lower(
 ) -> Result<(NodeId, TypeId), Error> {
     let [left, right] = inputs;
     // The reference compiler first constructs the unused inner-join closure.
-    for _ in 0..3 + usize::from(left.key_column.is_none()) {
+    for _ in 0..3 + usize::from(left.keys.is_empty()) {
         CircuitEditor::next_variable_name(next)?;
     }
-    let field = left
-        .key_column
-        .map(|i| edit.tuple_field_type(left.row, i))
-        .transpose()?;
-    let key = edit.tuple_type(left.row.into(), false, field.map(NodeId::from))?;
+    let types = left
+        .keys
+        .iter()
+        .map(|key| edit.tuple_field_type(left.row, key.index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = edit.tuple_type(
+        left.row.into(),
+        false,
+        types.iter().copied().map(NodeId::from),
+    )?;
     let mut l = index(
         edit,
         &left,
         IndexMode::LeftJoin {
-            key: field,
+            types: &types,
             optional_payload: false,
         },
         position,
@@ -48,7 +53,7 @@ pub(super) fn lower(
         edit,
         &right,
         IndexMode::LeftJoin {
-            key: field,
+            types: &types,
             optional_payload: true,
         },
         position,

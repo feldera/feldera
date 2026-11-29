@@ -142,7 +142,7 @@ fn at_input(
     columns: &[super::TableColumn],
     offset: usize,
 ) -> filter::Predicate {
-    use super::{ProjectValue, TableOperand};
+    use crate::program::graph::{ProjectValue, TableOperand};
 
     fn visit(value: &mut ProjectValue, rebase: &impl Fn(&mut ProjectInput)) {
         match value {
