@@ -2,7 +2,6 @@
 
 mod operand;
 use operand::Operand;
-pub(super) use operand::literal_cast;
 
 use super::{
     ConstantOperand, graph,

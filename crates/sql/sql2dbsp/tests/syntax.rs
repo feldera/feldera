@@ -1168,6 +1168,49 @@ fn variant_extraction_is_nullable_for_sql_null_json_null_and_failed_conversions(
 }
 
 #[test]
+fn decimal_projection_truncates_toward_zero_and_preserves_siblings_on_overflow() {
+    for (literal, fits) in [("-1.29", true), ("-100", false)] {
+        let sql = format!("CREATE VIEW v AS SELECT {literal}::DECIMAL(2,1), 2+3;");
+        let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let relation = doc["statements"].as_array().unwrap().last().unwrap()["root"]["relation"]
+            .as_u64()
+            .unwrap() as usize;
+        let graph = &doc["expressions"];
+        let roots = graph["relation_uses"][relation]["roots"]
+            .as_array()
+            .unwrap();
+        let kind = |ordinal: usize| {
+            &graph["expressions"][roots[ordinal].as_u64().unwrap() as usize]["kind"]
+        };
+        if fits {
+            assert_eq!(
+                kind(0)["literal"]["value"]["value"],
+                serde_json::json!({"coefficient":"-12","scale":1})
+            );
+            assert_eq!(kind(1)["literal"]["value"]["value"], "5");
+        } else {
+            for (ordinal, key) in [
+                "SqlStdOperatorTable.CAST",
+                "SqlStdOperatorTable.CHECKED_PLUS",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let signature = kind(ordinal)["operator"].as_u64().unwrap() as usize;
+                let operator = graph["operators"][signature]["object"].as_u64().unwrap() as usize;
+                assert_eq!(graph["operator_objects"][operator]["key"], *key);
+            }
+        }
+    }
+}
+
+#[test]
 fn safe_cast_to_required_variant_is_rejected_unless_the_cast_folds_away() {
     let sql = "CREATE VIEW w AS SELECT SAFE_CAST((PARSE_JSON('1')) AS VARIANT) AS v;";
     for (level, status) in [("0", "error"), ("1", "error"), ("2", "bound")] {

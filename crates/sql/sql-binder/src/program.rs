@@ -15,6 +15,7 @@ mod literal_type;
 mod math;
 mod names;
 mod null_test;
+mod numeric_cast;
 mod order;
 mod pattern;
 mod rounding;
@@ -416,6 +417,7 @@ fn constant_select(
                     inner = without_parentheses(operand).0;
                 }
                 table::Remainder::parse(inner).is_some_and(|op| op.prevents_batch_fold())
+                    || numeric_cast::decimal_overflows(inner)
                     || truncation::fold_overflows(inner)
                     || string_slice::fold_fails(inner)
                     || text_function::date_fold_fails(inner)
@@ -536,6 +538,11 @@ fn constant_operand(
         });
     }
 
+    if numeric_cast::decimal_projection(expr).is_some()
+        && let Some(operand) = numeric_cast::literal_cast(program, expr, tokens, fold)?
+    {
+        return Ok(operand);
+    }
     if let Some(operand) = integer_cast::unsigned_literal(program, tokens, expr)? {
         return Ok(operand);
     }
@@ -647,7 +654,7 @@ fn constant_call(
         } else {
             let position = tokens.call_position(function, enclosing)?;
             rounding::unreduced(program, name, arguments, position, |program, arg| {
-                if let Some(value) = rounding::literal_cast(program, arg, tokens)? {
+                if let Some(value) = numeric_cast::literal_cast(program, arg, tokens, false)? {
                     return Ok(value);
                 }
                 constant_operand(program, scope, tokens, aliases, arg, false)
