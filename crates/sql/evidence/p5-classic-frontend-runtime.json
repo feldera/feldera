@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "d2d605c42f9c2c8b894ecf84ab1816c72ddf1e7023f5a2f896857e517787a6da",
-    "supported_sha256": "20a82fc32e053bf36d80f3cf56bea4c138ee31f83b7e33e6fc7731a05bf26b12",
-    "lowered": 3900,
-    "refused": 4671
+    "worker_sha256": "cb8339ea3c3279a210dc713eaaa89020172c7ab63b9e6d024bbfdb8e56c53408",
+    "supported_sha256": "9005bf44e4bf9a7cc133d498acec17fe039a38078c85050212aaed92262fea49",
+    "lowered": 3909,
+    "refused": 4662
   },
-  "refusals_sha256": "0d2453828283358fb9dc624081d822125c26567ee7f8d336ebfc0a9b3c83fc73",
+  "refusals_sha256": "198c51dd495fbccf67a8c8d63948be1508ffdcb1ebaf8f8b7c4aa0e71080a716",
   "runtime": {
-    "population_sha256": "20a82fc32e053bf36d80f3cf56bea4c138ee31f83b7e33e6fc7731a05bf26b12",
-    "worker_sha256": "d2d605c42f9c2c8b894ecf84ab1816c72ddf1e7023f5a2f896857e517787a6da",
+    "population_sha256": "9005bf44e4bf9a7cc133d498acec17fe039a38078c85050212aaed92262fea49",
+    "worker_sha256": "cb8339ea3c3279a210dc713eaaa89020172c7ab63b9e6d024bbfdb8e56c53408",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 3858,
+    "executed": 3867,
     "compile_only": 42,
     "batches": 88,
-    "total_frozen_cases": 3900,
-    "input_commands": 4217,
+    "total_frozen_cases": 3909,
+    "input_commands": 4234,
     "expected_runtime_errors": 72,
     "catalog_cases": 0,
-    "handle_cases": 3858,
-    "batch_receipts_sha256": "7de2763a08bc98b33faedf017313b2fcf2730dd9c1adb38c808728d2f3a71875",
+    "handle_cases": 3867,
+    "batch_receipts_sha256": "46b795f8ac582eee2494c40b7cb52ecb798191523ae4f2e867d0c0fc7bb361c3",
     "environment": {
       "classpath_sha256": [
         "8baba9249019fabe69fe1896ee013dc4600e5907a23fa06373d1fe573409dbf8",
@@ -207,12 +207,12 @@
   "default_gen2": {
     "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
     "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "compiler_sha256": "d2d605c42f9c2c8b894ecf84ab1816c72ddf1e7023f5a2f896857e517787a6da",
+    "compiler_sha256": "cb8339ea3c3279a210dc713eaaa89020172c7ab63b9e6d024bbfdb8e56c53408",
     "cases": 8571,
-    "bound": 3841,
-    "lowered": 3841,
+    "bound": 3850,
+    "lowered": 3850,
     "binder_refusals_by_category": {
-      "outside_scope": 4621,
+      "outside_scope": 4612,
       "unsupported_column_type": 89,
       "unresolved_column": 20
     }
@@ -837,6 +837,33 @@
       "decimal-cast-position-shapes": {
         "inputs_sha256": "1a8d65c4e42a8fa3f6abeea7a8cbf118f946cca128583b7d7a8fa325fca9e480",
         "matched": 135
+      }
+    }
+  },
+  "array_subscripts": {
+    "compiler_source": "eca4267da",
+    "newly_supported": 9,
+    "previously_supported_byte_identical": 3900,
+    "java_s2_comparisons": {
+      "array-item-verified": {
+        "inputs_sha256": "f0ca91347e1095cc1c30a0c33e92d8fb23b51ac0ab336f66847b7649bd6915a8",
+        "matched": 9
+      },
+      "item-array-read-turn": {
+        "inputs_sha256": "62568030a435b6c091a24c179717c0067836545ff4f0cc0a7db01fea18c4c310",
+        "matched": 114
+      },
+      "item-array-types-turn": {
+        "inputs_sha256": "209eb775e7248afda735263742aec9fecec8427782dace6d5c46c01f7a261c8d",
+        "matched": 120
+      },
+      "item-array-edges-turn": {
+        "inputs_sha256": "539385b56d5d4434a48250dd22e054d1bd82e3bc53ba6283074338138122f533",
+        "matched": 144
+      },
+      "item-array-expressions-turn": {
+        "inputs_sha256": "4e3adc6b70e2cf807fcb1d822f52d044320efbc2efe0f126be22905cb2142f9b",
+        "matched": 120
       }
     }
   }
