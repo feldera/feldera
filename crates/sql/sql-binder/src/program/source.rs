@@ -82,6 +82,9 @@ pub(super) fn display_constant(expression: &Expr) -> Result<SqlDisplay, Failure>
             Value::Null => Ok(SqlDisplay::atom("NULL".into())),
             _ => display_integer(&value.value).map(SqlDisplay::atom),
         },
+        Expr::UnaryOp { .. } if let Some(value) = crate::signed_integer(expression) => {
+            Ok(SqlDisplay::atom(value.to_string()))
+        }
         Expr::Nested(expression) => display_constant(expression),
         Expr::BinaryOp { left, op, right } => {
             SqlDisplay::binary(display_constant(left)?, op, display_constant(right)?)

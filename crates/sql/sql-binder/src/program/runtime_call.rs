@@ -297,10 +297,13 @@ pub(super) fn over_columns(
             return Ok((TableOperand::Column(field), pretty, diagnostic));
         }
         if let Expr::Function(call) = expr
-            && matches!(function, ColumnFunction::Runtime(RuntimeFunction::Json(_)))
+            && matches!(
+                function,
+                ColumnFunction::Runtime(RuntimeFunction::Json(_) | RuntimeFunction::Abs)
+            )
         {
             let (name, args) = crate::scalar_args(call)?;
-            if let Some(nested @ RuntimeFunction::Json(_)) =
+            if let Some(nested @ (RuntimeFunction::Json(_) | RuntimeFunction::Abs)) =
                 RuntimeFunction::named(&name.to_ascii_uppercase())
             {
                 use sqlparser_064::ast::Spanned;

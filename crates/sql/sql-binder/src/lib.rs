@@ -25,8 +25,8 @@ use sqlparser_064::{
         BinaryOperator, CastKind, CeilFloorKind, ColumnOption, CreateTableOptions, DataType,
         DateTimeField, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
         FunctionArguments, GroupByExpr, Ident, ObjectName, ObjectNamePart, Query, Select,
-        SelectFlavor, SelectItem, SetExpr, Spanned, Statement as Upstream, TableFactor, Value,
-        helpers::stmt_create_table::CreateTableBuilder,
+        SelectFlavor, SelectItem, SetExpr, Spanned, Statement as Upstream, TableFactor,
+        UnaryOperator, Value, helpers::stmt_create_table::CreateTableBuilder,
     },
     keywords::Keyword,
     tokenizer::{Location, Span, Token, TokenWithSpan},
@@ -200,27 +200,33 @@ impl ColumnScope<'_> {
             })
     }
 
-    fn enclosing_parentheses(
-        &self,
-        [line, column, end_line, end_column]: [u64; 4],
-    ) -> Option<Span> {
+    fn significant_tokens(&self) -> &[TokenWithSpan] {
+        self.tokens.get_or_init(|| {
+            let mut tokens = feldera_sql_parser::source_tokens(self.sql).unwrap_or_default();
+            tokens.retain(|token| !matches!(token.token, Token::Whitespace(_)));
+            tokens
+        })
+    }
+
+    fn preceding_token(&self, span: Span) -> Option<&TokenWithSpan> {
+        let tokens = self.significant_tokens();
+        let index = tokens.partition_point(|token| token.span.end <= span.start);
+        index.checked_sub(1).map(|i| &tokens[i])
+    }
+
+    fn enclosing_parentheses(&self, range: [u64; 4]) -> Option<Span> {
         if !self.preserve_parentheses {
             return None;
         }
-        let tokens = self
-            .tokens
-            .get_or_init(|| feldera_sql_parser::source_tokens(self.sql).unwrap_or_default());
-        let nonspace = || {
-            tokens
-                .iter()
-                .filter(|item| !matches!(item.token, Token::Whitespace(_)))
-        };
-        let left = nonspace()
-            .rev()
-            .find(|item| (item.span.end.line, item.span.end.column) <= (line, column))?;
-        let right = nonspace().find(|item| {
-            (item.span.start.line, item.span.start.column) >= (end_line, end_column)
-        })?;
+        let span = from_span_array(range);
+        // A unary plus disappears from the operand's span during validation.
+        // It can still occur between that operand and its opening parenthesis.
+        let mut left = self.preceding_token(span)?;
+        while left.token == Token::Plus {
+            left = self.preceding_token(left.span)?;
+        }
+        let tokens = self.significant_tokens();
+        let right = tokens.get(tokens.partition_point(|token| token.span.start < span.end))?;
         if left.token == Token::LParen && right.token == Token::RParen {
             Some(Span {
                 start: left.span.start,
@@ -499,6 +505,29 @@ fn cast_literal(arg: &Expr, data_type: &DataType) -> Result<(SqlType, Expression
     ))
 }
 
+/// Calcite applies a literal sign before choosing INTEGER or BIGINT, including
+/// the minimum value whose unsigned magnitude does not fit in the target type.
+fn signed_integer(expr: &Expr) -> Option<i64> {
+    let Expr::UnaryOp {
+        op: op @ (UnaryOperator::Plus | UnaryOperator::Minus),
+        expr,
+    } = expr
+    else {
+        return None;
+    };
+    let Expr::Value(value) = program::without_parentheses(expr).0 else {
+        return None;
+    };
+    let Value::Number(digits, false) = &value.value else {
+        return None;
+    };
+    if *op == UnaryOperator::Minus {
+        format!("-{digits}").parse().ok()
+    } else {
+        digits.parse().ok()
+    }
+}
+
 fn plain_literal(node: &Expr, value: &Value) -> Result<(SqlType, ExpressionKind), Failure> {
     let (kind, literal) = match value {
         Value::Boolean(value) => (Kind::Boolean, value.to_string()),
@@ -648,6 +677,31 @@ fn bind(node: &Expr, scope: &ColumnScope<'_>, depth: usize) -> Result<BoundExpre
             data_type,
             format: None,
         } => cast_literal(expr, data_type)?,
+        Expr::UnaryOp { op, expr } if let Some(value) = signed_integer(node) => {
+            let (_, parentheses) = program::without_parentheses(expr);
+            for _ in 0..parentheses {
+                if let Some(enclosing) = scope.enclosing_parentheses(range) {
+                    range = span(enclosing);
+                }
+            }
+            if *op == UnaryOperator::Minus
+                && let Some(sign) = scope.preceding_token(from_span_array(range))
+                && sign.token == Token::Minus
+            {
+                range = span(sign.span.union(&from_span_array(range)));
+            }
+            let bits = if i32::try_from(value).is_ok() { 32 } else { 64 };
+            (
+                SqlType {
+                    kind: Kind::Integer { bits },
+                    nullable: false,
+                },
+                ExpressionKind::TypedLiteral {
+                    literal: value.to_string(),
+                    literal_span: range,
+                },
+            )
+        }
         Expr::Value(value) => plain_literal(node, &value.value)?,
         Expr::Nested(inner) => {
             let mut bound = bind(inner, scope, depth + 1)?;

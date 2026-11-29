@@ -3,14 +3,14 @@
 use super::{ColumnReferences, ProjectValue, Projection, TableOperand};
 use crate::{
     Expr, Failure, Spanned,
-    frel::{CALCITE, FELDERA},
+    frel::CALCITE,
     program::{extract, graph::insert_type, literal::Cell, source::DeclarationTokens},
     scalar_args, unsupported,
 };
 use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
-    operators::{ABS_KEY, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest},
+    operators::{ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -365,15 +365,11 @@ pub(super) fn projection(
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
             } else {
-                let (registry, key) = match name.as_str() {
-                    "ABS" => (FELDERA, ABS_KEY),
-                    "SIGN" => (CALCITE, SIGN_KEY),
-                    _ => {
-                        return Err(unsupported(format!(
-                            "unsupported projected function {name}"
-                        )));
-                    }
-                };
+                if name != "SIGN" {
+                    return Err(unsupported(format!(
+                        "unsupported projected function {name}"
+                    )));
+                }
                 let [source] = arguments.as_slice() else {
                     return Err(unsupported(format!("expected one {name} argument")));
                 };
@@ -393,8 +389,8 @@ pub(super) fn projection(
                 let position =
                     ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
                 let mut call = ProjectValue::Call {
-                    registry,
-                    key,
+                    registry: CALCITE,
+                    key: SIGN_KEY,
                     arguments: vec![TableOperand::Column(input)],
                     ty,
                     position: position.clone(),

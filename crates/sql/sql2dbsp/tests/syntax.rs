@@ -1352,6 +1352,52 @@ fn variant_function_errors_point_to_the_call() {
 }
 
 #[test]
+fn signed_literals_keep_their_width_and_source_range_in_arithmetic() {
+    let expression = "(+2 * -2) + -9223372036854775808";
+    let sql = format!("CREATE VIEW v AS SELECT {expression} AS x;");
+    let output = invoke_with_args(&["-O", "0", "--emit-s2", "test", "abi", "-"], &sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let s2: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let map = s2["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let sum = &map["function"]["body"]["fields"][0];
+    assert_eq!(
+        sum["position"]["start_column"],
+        sql.find(expression).unwrap() + 1
+    );
+    assert_eq!(sum["right"]["value"], i64::MIN.to_string());
+}
+
+#[test]
+fn absolute_value_keeps_checked_arithmetic_in_its_projection() {
+    let sql = "CREATE VIEW v AS SELECT ABS(ABS(3/0)) AS a, 2+3 AS b;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let s2: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let map = s2["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let fields = &map["function"]["body"]["fields"];
+    assert_eq!(fields[0]["class"], "DBSPApplyExpression");
+    assert_eq!(fields[1]["class"], "DBSPBinaryExpression");
+}
+
+#[test]
 fn control_characters_in_strings_survive_binding_and_temporal_coercion() {
     let value = "a\0\u{b}\u{1f}\u{7f}b";
     let sql = format!(

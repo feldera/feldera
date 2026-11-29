@@ -396,8 +396,21 @@ fn constant_select(
         && (projections.len() == 1
             || !projections.iter().any(|(expr, _)| {
                 let (mut inner, _) = without_parentheses(expr);
-                while let Some((_, arg)) = null_test::NullTest::parse(inner) {
-                    inner = without_parentheses(arg).0;
+                // Strict runtime calls retain their Rex node, but the reducer
+                // still evaluates their constant operands with the projection.
+                loop {
+                    let operand = if let Some((_, arg)) = null_test::NullTest::parse(inner) {
+                        arg
+                    } else if let super::Expr::Function(call) = inner
+                        && let Ok((name, args)) = super::scalar_args(call)
+                        && name.eq_ignore_ascii_case("ABS")
+                        && let [arg] = args.as_slice()
+                    {
+                        *arg
+                    } else {
+                        break;
+                    };
+                    inner = without_parentheses(operand).0;
                 }
                 table::Remainder::parse(inner).is_some_and(|op| op.prevents_batch_fold())
                     || truncation::fold_overflows(inner)
@@ -582,7 +595,7 @@ fn composite_null_cast(
     Ok(None)
 }
 
-fn without_parentheses(mut expr: &super::Expr) -> (&super::Expr, usize) {
+pub(super) fn without_parentheses(mut expr: &super::Expr) -> (&super::Expr, usize) {
     let mut count = 0;
     while let super::Expr::Nested(inner) = expr {
         count += 1;

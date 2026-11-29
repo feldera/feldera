@@ -172,6 +172,7 @@ pub const MAKE_TIMESTAMP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.cal
 /// Feldera scalar calls that keep their validated argument types until runtime lowering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeFunction {
+    Abs,
     Json(JsonFunction),
     ArraysOverlap,
     ArraySlice,
@@ -184,6 +185,7 @@ pub enum RuntimeFunction {
 impl RuntimeFunction {
     pub fn named(name: &str) -> Option<Self> {
         match name {
+            "ABS" => Some(Self::Abs),
             "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
             "ARRAY_SLICE" => Some(Self::ArraySlice),
             "BLACKBOX" => Some(Self::Blackbox),
@@ -197,6 +199,7 @@ impl RuntimeFunction {
     pub fn name(self) -> &'static str {
         match self {
             Self::Json(function) => function.name(),
+            Self::Abs => "ABS",
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
             Self::Blackbox => "BLACKBOX",
@@ -209,6 +212,7 @@ impl RuntimeFunction {
     pub fn key(self) -> &'static str {
         match self {
             Self::Json(function) => function.key(),
+            Self::Abs => ABS_KEY,
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
             Self::Blackbox => BLACKBOX_KEY,
@@ -242,7 +246,7 @@ impl RuntimeFunction {
         match self {
             Self::Json(JsonFunction::VariantNull) => 0,
             Self::Json(JsonFunction::Merge) | Self::ArraysOverlap => 2,
-            Self::Blackbox | Self::Json(_) => 1,
+            Self::Abs | Self::Blackbox | Self::Json(_) => 1,
             Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,
             Self::MakeTimestamp => 6,
         }
@@ -262,6 +266,19 @@ impl RuntimeFunction {
             Self::Json(function) => function.result(types, arguments),
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
+            Self::Abs => {
+                let operand = types.types.get(arguments[0].0 as usize)?;
+                matches!(
+                    operand.kind,
+                    TypeKind::Integer { .. }
+                        | TypeKind::Decimal { .. }
+                        | TypeKind::Float {
+                            flavor: crate::types::FloatFlavor::Real
+                                | crate::types::FloatFlavor::Double
+                        }
+                )
+                .then(|| operand.clone())
+            }
             Self::Blackbox => types.types.get(arguments[0].0 as usize).cloned(),
             Self::MakeDate | Self::MakeTime | Self::MakeTimestamp => {
                 for (index, id) in arguments.iter().enumerate() {
