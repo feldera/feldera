@@ -560,6 +560,53 @@ impl TypeKind {
             .is_some_and(|(a, b)| a != b)
     }
 
+    /// Precision and scale of an exact numeric operand in Calcite.
+    pub fn decimal_dimensions(&self) -> Option<(u32, u32)> {
+        match *self {
+            Self::Decimal {
+                precision, scale, ..
+            } if (1..=38).contains(&precision) && scale <= precision => Some((precision, scale)),
+            Self::Integer { width, .. } => Some((
+                match width {
+                    IntegerWidth::I8 => 3,
+                    IntegerWidth::I16 => 5,
+                    IntegerWidth::I32 => 10,
+                    IntegerWidth::I64 => 19,
+                },
+                0,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Result type for a binary arithmetic expression before DBSP inserts casts.
+    pub fn arithmetic_result(&self, operator: &str, other: &Self) -> Option<Self> {
+        if !matches!(operator, "+" | "-" | "*" | "/") {
+            return None;
+        }
+        if let Some(kind) = self.common_numeric_operand(other) {
+            return Some(kind.clone());
+        }
+        if !matches!(self, Self::Decimal { .. }) && !matches!(other, Self::Decimal { .. }) {
+            return None;
+        }
+        let (p1, s1) = self.decimal_dimensions()?;
+        let (p2, s2) = other.decimal_dimensions()?;
+        let (precision, scale) = match operator {
+            "+" | "-" => {
+                let scale = s1.max(s2);
+                ((p1 - s1).max(p2 - s2) + scale + 1, scale)
+            }
+            "*" => (p1 + p2, s1 + s2),
+            _ => return None,
+        };
+        Some(Self::Decimal {
+            precision: precision.min(38),
+            scale: scale.min(38),
+            explicit_scale: true,
+        })
+    }
+
     /// Select the common kind for native-width arithmetic on equal numeric types
     /// or signed integers of different widths. Rex retains the original operands.
     pub fn common_numeric_operand<'a>(&'a self, other: &'a Self) -> Option<&'a Self> {

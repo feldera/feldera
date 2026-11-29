@@ -208,6 +208,17 @@ impl TableOperand {
 }
 
 impl ProjectValue {
+    /// Calcite wraps a decimal call in a CAST to retain its inferred precision and scale.
+    pub(super) fn annotate_decimal(self, position: ObjectPosition) -> Self {
+        Self::Call {
+            registry: crate::frel::CALCITE,
+            key: "SqlStdOperatorTable.CAST",
+            ty: self.ty(),
+            arguments: vec![TableOperand::Computed(Box::new(self))],
+            position,
+        }
+    }
+
     pub(super) fn ty(&self) -> TypeId {
         match self {
             Self::Null(ty) => *ty,

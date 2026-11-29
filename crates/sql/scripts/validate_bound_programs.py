@@ -429,6 +429,24 @@ EXTRACT_CASES = {
     "extract_unreduced": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM DATE '2000-01-01'), 3/0;",
 }
 
+DECIMAL_PROJECTION_CASES = {
+    "decimal_price": "CREATE TABLE bid(price BIGINT);"
+                     " CREATE VIEW v AS SELECT 0.908 * price AS price, price * 0.50 AS reversed FROM bid;",
+    "decimal_arithmetic": "CREATE TABLE t(i INT NOT NULL, d DECIMAL(8,2), e DECIMAL(36,24));"
+                          " CREATE VIEW v AS SELECT d*i, d*e, d+i, 1.20-d, d*d FROM t;",
+    "decimal_required": "CREATE TABLE t(d DECIMAL(7,2) NOT NULL, i SMALLINT NOT NULL);"
+                        " CREATE VIEW v AS SELECT i+d, d-12, d*0.00 FROM t;",
+    "decimal_filter": "CREATE TABLE t(i BIGINT, d DECIMAL(4,2));"
+                      " CREATE VIEW v AS SELECT 0.908*i, i+d FROM t WHERE i=12;"
+                      " CREATE VIEW w AS SELECT 0.908*i FROM t WHERE i IS NULL;",
+    "decimal_identities": "CREATE TABLE t(d DECIMAL(5,2) NOT NULL, i INT);"
+                          " CREATE VIEW v AS SELECT d*1, 1.0*d, d+0.00, 0+d, d-0.00, d*0, i-0.0 FROM t;",
+    "decimal_boundary": "CREATE TABLE t(d DECIMAL(38,38), e DECIMAL(38,0), u BIGINT UNSIGNED);"
+                        " CREATE VIEW v AS SELECT d*d, d+e, e*9223372036854775807, u*0.1 FROM t;",
+    "decimal_identity_precision": "CREATE TABLE t(d DECIMAL(38,0));"
+                                  " CREATE VIEW v AS SELECT d+0, d+0.0, d*1 FROM t;",
+}
+
 ARRAYS_OVERLAP_CASES = {
     "overlap_nulls": "CREATE VIEW v AS SELECT ARRAYS_OVERLAP(NULL,NULL),"
                      " ARRAYS_OVERLAP(ARRAY[1,2],ARRAY[3,NULL]),"
@@ -795,6 +813,7 @@ CASES = {
     **TEMPORAL_TEXT_CASES,
     **LITERAL_ARRAY_CASES,
     **ARRAYS_OVERLAP_CASES,
+    **DECIMAL_PROJECTION_CASES,
     **FLOAT_PREDICATE_CASES,
     **MAKE_DATE_CASES,
     **TIMESTAMP_DIFF_CASES,

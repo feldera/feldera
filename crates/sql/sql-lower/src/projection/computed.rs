@@ -144,9 +144,10 @@ impl Operand {
 }
 
 #[derive(Clone, Copy)]
-struct WidenOperand {
-    field: &'static str,
-    share_result_type: bool,
+enum OperandCast {
+    None,
+    ResultType,
+    RequiredResultType,
 }
 
 enum Call {
@@ -169,7 +170,8 @@ enum Call {
         symbol: &'static str,
         opcode: BinaryOp,
         reuse_left_type: bool,
-        widening: Option<WidenOperand>,
+        casts: [OperandCast; 2],
+        same_operand_type: bool,
     },
     DateDiff(Box<DateDiff>),
     MakeDate(Box<MakeDate>),
@@ -207,7 +209,9 @@ enum Call {
     DecimalTypeAnnotation {
         argument: Operand,
         sql_type: String,
+        digest_type: String,
         required: bool,
+        cast_operand: bool,
     },
     NumericUnary {
         digest_name: &'static str,
@@ -261,7 +265,9 @@ impl Computed {
                 "unsupported projection operator registry version".into(),
             ));
         }
-        if position.is_none() && key != "SqlStdOperatorTable.IS_TRUE" {
+        let decimal_cast =
+            key == "SqlStdOperatorTable.CAST" && matches!(result.kind, TypeKind::Decimal { .. });
+        if position.is_none() && key != "SqlStdOperatorTable.IS_TRUE" && !decimal_cast {
             return Err(Error("missing scalar call position".into()));
         }
         let mut operation_nullable = result.nullable;
@@ -409,6 +415,30 @@ impl Computed {
                     required: true,
                 }
             }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg]) if decimal_cast => {
+                let source = &program.expressions.expressions[arg.0 as usize];
+                let input = &program.table.type_table.types[source.ty.0 as usize];
+                if input.kind.decimal_dimensions().is_none() || (input.nullable && !result.nullable)
+                {
+                    return Err(Error(
+                        "expected an exact numeric operand for decimal CAST".into(),
+                    ));
+                }
+                Call::DecimalTypeAnnotation {
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    sql_type: crate::values::type_name::format_type(
+                        &program.table.type_table,
+                        expr.ty,
+                        crate::values::type_name::Spelling::CastSql,
+                    )?,
+                    digest_type: crate::values::type_name::render(
+                        &program.table.type_table,
+                        expr.ty,
+                    )?,
+                    required: !result.nullable,
+                    cast_operand: source.ty != expr.ty,
+                }
+            }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
                 if let ObjectKind::InputRef { object } =
                     program.expressions.expressions[arg.0 as usize].kind =>
@@ -509,20 +539,6 @@ impl Computed {
                     )?,
                 }
             }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
-                if matches!(result.kind, TypeKind::Decimal { .. })
-                    && program.expressions.expressions[arg.0 as usize].ty == expr.ty
-                    && matches!(
-                        program.expressions.expressions[arg.0 as usize].kind,
-                        ObjectKind::Call { .. }
-                    ) =>
-            {
-                Call::DecimalTypeAnnotation {
-                    argument: Operand::resolve(program, arg, budget, child_depth)?,
-                    sql_type: crate::values::type_name::render(&program.table.type_table, expr.ty)?,
-                    required: !result.nullable,
-                }
-            }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_])
                 if matches!(result.kind, TypeKind::Timestamp { .. }) =>
             {
@@ -621,7 +637,8 @@ impl Computed {
             ("calcite-s1-fixture", op, &[left, right]) => {
                 let name = match result.kind {
                     TypeKind::Integer { .. } => op.strip_prefix("SqlStdOperatorTable.CHECKED_"),
-                    TypeKind::Float {
+                    TypeKind::Decimal { .. }
+                    | TypeKind::Float {
                         flavor: FloatFlavor::Real | FloatFlavor::Double,
                     } => op.strip_prefix("SqlStdOperatorTable."),
                     _ => None,
@@ -640,18 +657,29 @@ impl Computed {
                 let left_type = ty(left);
                 let right_type = ty(right);
                 operation_nullable = left_type.nullable || right_type.nullable;
-                if left_type.kind.common_numeric_operand(&right_type.kind) != Some(&result.kind) {
+                if left_type
+                    .kind
+                    .arithmetic_result(symbol, &right_type.kind)
+                    .as_ref()
+                    != Some(&result.kind)
+                {
                     return Err(Error(
-                        "arithmetic result differs from the common operand type".into(),
+                        "arithmetic result differs from its inferred SQL type".into(),
                     ));
                 }
-                let widening = [("left", left_type), ("right", right_type)]
-                    .into_iter()
-                    .find(|(_, ty)| ty.kind != result.kind)
-                    .map(|(field, ty)| WidenOperand {
-                        field,
-                        share_result_type: ty.nullable == operation_nullable,
-                    });
+                // DBSP permits different decimal precisions in a single operation.
+                // Mixed integer and decimal operands use the inferred result type.
+                let decimals = matches!(left_type.kind, TypeKind::Decimal { .. })
+                    && matches!(right_type.kind, TypeKind::Decimal { .. });
+                let casts = [left_type, right_type].map(|ty| {
+                    if decimals || ty.kind == result.kind {
+                        OperandCast::None
+                    } else if ty.nullable == operation_nullable {
+                        OperandCast::ResultType
+                    } else {
+                        OperandCast::RequiredResultType
+                    }
+                });
                 if !result.nullable && operation_nullable {
                     return Err(Error(
                         "nullable arithmetic requires a nullable result".into(),
@@ -662,9 +690,10 @@ impl Computed {
                     right: Operand::resolve(program, right, budget, child_depth)?,
                     symbol,
                     opcode,
-                    widening,
+                    casts,
+                    same_operand_type: left_type.kind == right_type.kind,
                     reuse_left_type: opcode == BinaryOp::Div
-                        && widening.is_none()
+                        && left_type.kind == right_type.kind
                         && left_type.nullable == operation_nullable,
                 }
             }
@@ -797,12 +826,12 @@ impl Computed {
                 ref left,
                 ref right,
                 symbol,
-                widening,
+                same_operand_type,
                 ..
             } => format!(
                 "{symbol}({}, {})",
-                left.arithmetic_digest(right, widening.is_none()),
-                right.arithmetic_digest(left, widening.is_none())
+                left.arithmetic_digest(right, same_operand_type),
+                right.arithmetic_digest(left, same_operand_type)
             ),
             Call::Comparison {
                 ref left,
@@ -851,8 +880,9 @@ impl Computed {
             } => format!("{digest_name}({})", argument.digest()),
             Call::DecimalTypeAnnotation {
                 ref argument,
-                ref sql_type,
+                digest_type: ref sql_type,
                 required,
+                ..
             }
             | Call::Cast {
                 ref argument,
@@ -1021,7 +1051,7 @@ impl Computed {
                 ref right,
                 opcode,
                 reuse_left_type,
-                widening,
+                casts,
                 ..
             } => {
                 let mut expr = ids.node("DBSPBinaryExpression", &self.position);
@@ -1041,20 +1071,22 @@ impl Computed {
                 } else {
                     self.result.type_node(ids)
                 };
-                if let Some(widen) = widening {
+                for (field, operand_cast) in ["left", "right"].into_iter().zip(casts) {
                     // The widened operand keeps its own nullability. A required
                     // operand in a nullable operation gets a distinct type object.
-                    let ty = if widen.share_result_type {
-                        crate::view::reference(&expr["type"])?
-                    } else {
-                        let mut ty = self
-                            .result
-                            .type_node_with_origin(ids, expr["type"]["sourceEmpty"] == true);
-                        ty["mayBeNull"] = false.into();
-                        ty
+                    let ty = match operand_cast {
+                        OperandCast::None => continue,
+                        OperandCast::ResultType => crate::view::reference(&expr["type"])?,
+                        OperandCast::RequiredResultType => {
+                            let mut ty = self
+                                .result
+                                .type_node_with_origin(ids, expr["type"]["sourceEmpty"] == true);
+                            ty["mayBeNull"] = false.into();
+                            ty
+                        }
                     };
-                    let source = expr[widen.field].take();
-                    expr[widen.field] = cast(ids, &self.position, source, ty);
+                    let source = expr[field].take();
+                    expr[field] = cast(ids, &self.position, source, ty);
                 }
                 expr
             }
@@ -1091,7 +1123,19 @@ impl Computed {
                 let ty = self.result.node(ids);
                 count.lower(ids, ty)?
             }
-            Call::DecimalTypeAnnotation { ref argument, .. } => argument.lower(ids, parameter)?,
+            Call::DecimalTypeAnnotation {
+                ref argument,
+                cast_operand,
+                ..
+            } => {
+                let source = argument.lower(ids, parameter)?;
+                if cast_operand {
+                    let ty = self.result.node(ids);
+                    cast(ids, &self.position, source, ty)
+                } else {
+                    source
+                }
+            }
             Call::NumericUnary {
                 ref argument,
                 ref function,

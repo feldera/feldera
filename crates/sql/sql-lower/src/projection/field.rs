@@ -98,12 +98,23 @@ impl Field {
                 {
                     return Err(Error("unsupported projection call".into()));
                 }
+                if matches!(ty.kind, TypeKind::Decimal { .. })
+                    && !matches!(
+                        program.expressions.expressions[input.0 as usize].kind,
+                        ObjectKind::Literal { .. }
+                    )
+                {
+                    return Computed::resolve(program, id)
+                        .map(Box::new)
+                        .map(Self::Computed);
+                }
                 let value = ProjectedLiteral::resolve(program, *input)?;
                 if value.ty.kind == ty.kind
                     && !value.ty.nullable
                     && matches!(
                         ty.kind,
                         TypeKind::Boolean {}
+                            | TypeKind::Decimal { .. }
                             | TypeKind::Character { .. }
                             | TypeKind::Binary { .. }
                             | TypeKind::Integer { signed: true, .. }

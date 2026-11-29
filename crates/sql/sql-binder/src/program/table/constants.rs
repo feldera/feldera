@@ -1,6 +1,8 @@
 //! Propagate known column values across filters and grouping keys. A projection
 //! keeps its declared type even when substitution proves its value non-null.
 
+mod decimal;
+
 use super::{ProjectInput, ProjectValue, TableOperand, TypeId, filter};
 use crate::program::graph::insert_type;
 use feldera_sql_rel_model::{
@@ -174,6 +176,10 @@ pub(super) fn substitute<'a>(
     let mut folded = Vec::new();
     let mut evaluation_failed = false;
     for value in values {
+        if let Some(replacement) = decimal::simplify(types, value, &known) {
+            folded.push((value, replacement));
+            continue;
+        }
         match value {
             ProjectValue::Column(ProjectInput { field, ty }) => {
                 if let Some(integer) = known(*field) {

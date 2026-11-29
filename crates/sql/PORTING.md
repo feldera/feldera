@@ -34,7 +34,7 @@ constructed from the SQL. [Bootstrap provenance](evidence/a-binder-constant-prog
 | P2 | Java imported Rust-written S3 for all [8,571 classic cases](evidence/p2-classic-worker.json) and reproduced the generated workspace and persistent-ID hash inputs. All [8,527 Gen-2 cases](evidence/p2-gen2-worker.json) matched the Java circuit after canonicalization. Both populations matched the Java dataflow. All [8,256 classic runtime cases](evidence/p2-classic-runtime.json) passed. The [hybrid driver](evidence/p2-hybrid-worker.json), checkpoint restores and [one-CPU-hour decoder campaign](evidence/p2-decoder-campaign.json) passed the local gates. | Independent maintainer acceptance under PLAN.md §4.1. |
 | P3 | Build `d325a41b8` matched all 17,098 frozen compilations through 6,996,738 ordered S4 observations and emission. Build `10a4d9029` passed all 8,256 executable classic cases. Build `084caac1d` matched 216 selected compilations, passed 352 nightly optimizer tests, and restored COUNT and LATENESS in both directions. [Full replay](evidence/p3-asof-window-keys.json) · [Runtime](evidence/p3-constant-views-and-static-windows.json) · [Selected replay and restores](evidence/p3-static-value-constructors.json) · [DATE defaults](evidence/p3-date-default-year-range.json) | Finish the remaining Java paths for window sharing and expression analysis, and run the exit checks on the finished build, including the three latency modes. Independent maintainer acceptance and 30 qualifying field-shadow days with at least 200 distinct programs per day remain open. [Demo comparisons](evidence/p3-product-demos.json) · [Cold compilation](BENCHMARKS.md#cold-compilation-across-output-modes-2026-11-25) |
 | P4 | Rust S1-to-S2 lowering for keyed and unkeyed tables, view chains, table scans, literal rows, column projections and selected integer comparisons. Java resumes Rust checkpoints. | Query operators and scalar expressions through S2, then corpus parity. |
-| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 2,826 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark can build and link supported classic pipelines. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
+| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 2,828 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark builds and links supported classic pipelines, including Nexmark Q1. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
 
 The P2 checkpoint test compiled the same grouped COUNT through Java and the hybrid driver,
 then built each generated Rust file as a separate executable. Each executable restored the
@@ -205,6 +205,18 @@ paired end-to-end difference was +0.025 s (95% paired bootstrap interval
 After linking, both executables produced the two expected groups. Deleting
 the row with the highest value retracted the old count and maximum and
 published the new ones.
+
+The same full-cycle benchmark ran the shipped Nexmark Q1 price conversion on
+macOS ARM64 with the decimal projection changes based on `ac6556089`. The
+input combined `benchmark/feldera-sql/benchmarks/nexmark/table.sql` (100,000
+events, two threads, empty lateness clause) and `queries/q1.sql`. After two
+warmup pairs, the 20 alternating pairs had p50/p95 times of 8.892/10.449 s
+for direct Java and 8.917/11.359 s for the mixed compiler. Each release
+build compiled nine generated crates and reused all dependencies. The median
+paired difference was +0.066 s with a 95% paired bootstrap interval of
+−0.015 to +0.241 s. Other compiler checks ran concurrently. After timing,
+both executables produced the expected prices for a positive, negative,
+NULL and maximum BIGINT input, then retracted the deleted bid.
 
 The runner writes `circuit.json`, the bound S1
 and optimized S3 checkpoints, `lowered/schema.json`, `lowered/dataflow.json`, structured diagnostics in `lowered/diagnostics.json` and per-stage wall times. The benchmark alternates fresh-process Java and mixed
@@ -994,6 +1006,12 @@ compilation and detached S2 lowering on classic and Gen-2. The previous
 exercised nullable arrays and elements, character widths, precision,
 floating-point warnings, nested rows and maps, and parenthesized projections.
 The classic comparison checks the bytes of the nested schema in generated Rust.
+
+Exact decimal addition, subtraction and multiplication in table projections
+added the frozen Nexmark Q1 and decimal multiplication regression programs.
+Both matched direct Java and detached S2 lowering on classic and Gen-2.
+Seven directed programs cover mixed integer widths, nullable columns,
+filter constants and loss of integral digits at the 38-digit precision limit.
 
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed

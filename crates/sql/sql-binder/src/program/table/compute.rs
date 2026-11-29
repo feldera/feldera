@@ -235,15 +235,8 @@ pub(super) fn projection(
                     ty,
                     position: position.clone(),
                 };
-                // Calcite makes the decimal result's precision and scale explicit in Rex.
                 if matches!(kind, TypeKind::Decimal { .. }) {
-                    call = ProjectValue::Call {
-                        registry: CALCITE,
-                        key: "SqlStdOperatorTable.CAST",
-                        arguments: vec![TableOperand::Computed(Box::new(call))],
-                        ty,
-                        position,
-                    };
+                    call = call.annotate_decimal(position);
                 }
                 (
                     call,

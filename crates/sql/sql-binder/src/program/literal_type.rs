@@ -1,7 +1,7 @@
 //! Common scalar types for VALUES columns and ARRAY elements.
 
 use crate::{Failure, unsupported};
-use feldera_sql_rel_model::types::{IntegerWidth, IntervalEnd, Precision, TypeKind};
+use feldera_sql_rel_model::types::{IntervalEnd, Precision, TypeKind};
 
 pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure> {
     if *kind == *next || matches!(next, TypeKind::Null {}) {
@@ -76,7 +76,7 @@ pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure>
         ) if left == right => *current = (*current).max(*next),
         (current, next)
             if let (Some((p1, s1)), Some((p2, s2))) =
-                (decimal_shape(current), decimal_shape(next)) =>
+                (current.decimal_dimensions(), next.decimal_dimensions()) =>
         {
             let integral = (p1 - s1).max(p2 - s2);
             let scale = s1.max(s2).min(38 - integral);
@@ -120,29 +120,4 @@ pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure>
         _ => return Err(unsupported("incompatible literal types")),
     }
     Ok(())
-}
-
-fn decimal_shape(kind: &TypeKind) -> Option<(u32, u32)> {
-    match kind {
-        TypeKind::Decimal {
-            precision, scale, ..
-        } => Some((*precision, *scale)),
-        TypeKind::Integer {
-            width: IntegerWidth::I8,
-            ..
-        } => Some((3, 0)),
-        TypeKind::Integer {
-            width: IntegerWidth::I16,
-            ..
-        } => Some((5, 0)),
-        TypeKind::Integer {
-            width: IntegerWidth::I32,
-            ..
-        } => Some((10, 0)),
-        TypeKind::Integer {
-            width: IntegerWidth::I64,
-            ..
-        } => Some((19, 0)),
-        _ => None,
-    }
 }

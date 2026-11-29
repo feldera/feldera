@@ -47,7 +47,10 @@ pub(super) fn bind(
                     .map_err(|_| unsupported("integer operand exceeds BIGINT"))?,
             },
             LiteralValue::Null {} => TableOperand::Null(ty),
-            _ => return Err(unsupported("expected an integer arithmetic literal")),
+            value @ LiteralValue::Decimal { .. } => {
+                TableOperand::Computed(Box::new(ProjectValue::Literal { ty, value }))
+            }
+            _ => return Err(unsupported("expected an exact numeric arithmetic literal")),
         };
         Ok((
             input,
@@ -64,25 +67,31 @@ pub(super) fn bind(
     }
     let left_type = &types.types[lhs.ty().0 as usize];
     let right_type = &types.types[rhs.ty().0 as usize];
+    let symbol = op.to_string();
     let kind = match (&left_type.kind, &right_type.kind) {
-        (TypeKind::Null {}, ty) | (ty, TypeKind::Null {}) => ty.common_numeric_operand(ty),
-        (left, right) => left.common_numeric_operand(right),
+        (TypeKind::Null {}, ty) | (ty, TypeKind::Null {}) => ty.common_numeric_operand(ty).cloned(),
+        (left, right) => left.arithmetic_result(&symbol, right),
     }
     .ok_or_else(|| unsupported("arithmetic operands require compatible numeric types"))?;
-    let key = arithmetic_key(&op.to_string(), matches!(kind, TypeKind::Integer { .. }))?;
+    let key = arithmetic_key(&symbol, matches!(kind, TypeKind::Integer { .. }))?;
+    let decimal = matches!(kind, TypeKind::Decimal { .. });
     let result = SqlType {
-        kind: kind.clone(),
+        kind,
         nullable: left_type.nullable || right_type.nullable,
         origin: Origin::Absent {},
     };
     let ty = insert_type(types, result);
+    let position = ObjectPosition::user(position()?);
     let mut value = ProjectValue::Call {
         registry: CALCITE,
         key,
         arguments: vec![lhs, rhs],
         ty,
-        position: ObjectPosition::user(position()?),
+        position: position.clone(),
     };
+    if decimal {
+        value = value.annotate_decimal(position);
+    }
     super::constants::substitute(types, [&mut value], |_| None);
     Ok((
         value,

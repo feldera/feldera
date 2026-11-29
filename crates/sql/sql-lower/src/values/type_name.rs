@@ -136,6 +136,12 @@ fn write_type(
                     ..
                 } = ty.kind
                 {
+                    // Calcite's SQL dialect caps DECIMAL casts in the rendered query plan.
+                    let (precision, scale) = if spelling == Spelling::CastSql {
+                        (precision.min(19), scale.min(19))
+                    } else {
+                        (precision, scale)
+                    };
                     write!(text, "({precision}, {scale})").expect("string write");
                 } else {
                     write!(text, "({precision})").expect("string write");

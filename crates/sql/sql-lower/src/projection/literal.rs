@@ -46,6 +46,11 @@ impl ProjectedLiteral {
                 type_name::format_type(types, expr.ty, type_name::Spelling::CastSql)?,
                 Some(Box::new(ColumnLayout::lower(&column)?)),
             )
+        } else if matches!(ty.kind, TypeKind::Decimal { .. }) {
+            (
+                type_name::format_type(types, expr.ty, type_name::Spelling::CastSql)?,
+                None,
+            )
         } else {
             (type_text.replace('"', "`"), None)
         };
