@@ -11,7 +11,7 @@ use feldera_sql_rel_model::{
     TypeId, TypeTable,
     expression_objects::ExpressionObjects,
     expressions::ExprId,
-    literals::{LiteralValue, compare_scalars},
+    literals::LiteralValue,
     operators::{ArrayReduction, ArrayTransform, OperatorObject},
     program::Program,
     relation_metadata::Coordinates,
@@ -101,14 +101,8 @@ fn evaluate(
             continue;
         }
         if let Some(previous) = selected {
-            let ordering = match (&literal.value, previous) {
-                // Calcite orders UUID array elements by their unsigned bytes.
-                (LiteralValue::Uuid { bytes: left }, LiteralValue::Uuid { bytes: right }) => {
-                    Some(left.cmp(right))
-                }
-                (left, right) => compare_scalars(left, right),
-            }
-            .ok_or_else(|| unsupported("array element ordering requires runtime evaluation"))?;
+            let ordering = super::compare_elements(&literal.value, previous)
+                .ok_or_else(|| unsupported("array element ordering requires runtime evaluation"))?;
             if (op == ArrayReduction::Minimum && ordering != Ordering::Less)
                 || (op == ArrayReduction::Maximum && ordering != Ordering::Greater)
             {

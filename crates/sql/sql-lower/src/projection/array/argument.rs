@@ -1,10 +1,13 @@
 use super::{ArrayConstructor, EmptyArrayCast};
-use crate::projection::array_transform::ArrayCall;
+use crate::projection::{array_transform::ArrayCall, computed::Computed};
 use crate::{
     closure::RowParameter, projection::literal::ProjectedLiteral, source_table::Ids, Error,
 };
 use feldera_sql_rel_model::{
-    expression_objects::ObjectKind, expressions::ExprId, program::Program,
+    expression_objects::ObjectKind,
+    expressions::ExprId,
+    operators::{OperatorObject, SORT_ARRAY_KEY},
+    program::Program,
 };
 use serde_json::Value;
 
@@ -13,6 +16,7 @@ pub(in crate::projection) enum ArrayArgument {
     Literal(Box<ProjectedLiteral>),
     Constructor(Box<ArrayConstructor>),
     EmptyCast(Box<EmptyArrayCast>),
+    Computed(Box<Computed>),
     Transform(Box<ArrayCall>),
 }
 
@@ -44,6 +48,9 @@ impl ArrayArgument {
             {
                 Self::Transform(Box::new(call))
             }
+            ObjectKind::Call { .. } if matches!(program.expressions.scalar_call(id), Some((OperatorObject::Builtin { key, .. }, _)) if key == SORT_ARRAY_KEY) => {
+                Self::Computed(Box::new(Computed::from_expr(program, id, budget, depth)?))
+            }
             _ => Self::Constructor(Box::new(ArrayConstructor::resolve_child(
                 program, id, budget, depth,
             )?)),
@@ -52,6 +59,7 @@ impl ArrayArgument {
 
     pub(in crate::projection) fn digest(&self) -> String {
         match self {
+            Self::Computed(call) => call.digest(),
             Self::Column(i) => format!("${i}"),
             Self::Literal(lit) => lit.digest.clone(),
             Self::Constructor(a) => a.digest.clone(),
@@ -62,9 +70,10 @@ impl ArrayArgument {
 
     pub(in crate::projection) fn sql(
         &self,
-        column: &impl Fn(usize) -> Result<String, Error>,
+        column: &dyn Fn(usize) -> Result<String, Error>,
     ) -> Result<String, Error> {
         match self {
+            Self::Computed(call) => call.sql(&|i, _| column(i)),
             Self::Column(i) => column(*i),
             Self::Literal(lit) => Ok(lit.value.sql.clone()),
             Self::Constructor(a) => Ok(a.sql.clone()),
@@ -80,6 +89,7 @@ impl ArrayArgument {
         owned: bool,
     ) -> Result<Value, Error> {
         match self {
+            Self::Computed(call) => call.lower(ids, row),
             Self::Column(i) if owned => row.read_cloned(ids, *i),
             Self::Column(i) => row.read(ids, *i),
             Self::Literal(lit) => lit.lower(ids),

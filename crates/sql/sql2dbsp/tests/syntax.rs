@@ -1260,6 +1260,53 @@ fn array_reductions_preserve_nullable_results_and_element_cardinality_errors() {
 }
 
 #[test]
+fn sort_array_preserves_shared_literals_and_null_ordering() {
+    let sql = "CREATE VIEW v AS SELECT SORT_ARRAY(ARRAY[2,NULL,-1]),
+               SORT_ARRAY(ARRAY[2,NULL,-1],FALSE), ARRAY[2,NULL,-1];";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let circuit: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fields = circuit["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| op["function"]["body"]["fields"].as_array())
+            .unwrap();
+        assert_eq!(fields.len(), 3);
+        let array_values = |field: &serde_json::Value| -> Vec<Option<i32>> {
+            field["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    item["source"]["value"]
+                        .as_str()
+                        .map(|text| text.parse().unwrap())
+                })
+                .collect()
+        };
+        assert_eq!(array_values(&fields[2]), [Some(2), None, Some(-1)]);
+        if level == "2" {
+            assert_eq!(array_values(&fields[0]), [None, Some(-1), Some(2)]);
+            assert_eq!(array_values(&fields[1]), [Some(2), Some(-1), None]);
+        } else {
+            for (call, ascending) in fields.iter().zip([true, false]) {
+                assert_eq!(
+                    call["function"]["path"]["components"][0]["identifier"],
+                    "sort_array"
+                );
+                assert_eq!(call["arguments"][1]["value"], ascending);
+            }
+        }
+    }
+}
+
+#[test]
 fn array_reduction_reports_the_argument_that_failed_validation() {
     for (expr, bad_sql) in [
         ("ELEMENT(NULL)", None),

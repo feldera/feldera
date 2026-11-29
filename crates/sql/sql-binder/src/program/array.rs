@@ -3,6 +3,7 @@
 pub(super) mod empty_cast;
 mod item;
 pub(super) mod reduction;
+pub(super) mod sort;
 pub(super) use item::{bind as item, fold_index, prevents_fold as item_prevents_fold, subscript};
 pub(super) use reduction::{bind as reduction, can_fold_null, display as reduction_display};
 mod transform;
@@ -144,24 +145,31 @@ impl LiteralArray {
         position: Coordinates,
     ) -> Result<(graph::TableOperand, String, String), Failure> {
         let (ty, elements) = self.typed_elements(types)?;
+        Ok((
+            Self::project_elements(ty, elements, ObjectPosition::user(position)).into(),
+            self.render(true, true)?,
+            self.render(false, true)?,
+        ))
+    }
+
+    fn project_elements(
+        ty: TypeId,
+        elements: Vec<(TypeId, LiteralValue)>,
+        position: ObjectPosition,
+    ) -> graph::ProjectValue {
         let arguments = elements
             .into_iter()
             .map(|(ty, value)| {
                 graph::TableOperand::Computed(Box::new(graph::ProjectValue::Literal { ty, value }))
             })
             .collect();
-        let value = graph::ProjectValue::Call {
+        graph::ProjectValue::Call {
             registry: crate::frel::CALCITE,
             key: feldera_sql_rel_model::operators::ARRAY_CONSTRUCTOR_KEY,
             arguments,
             ty,
-            position: ObjectPosition::user(position),
-        };
-        Ok((
-            graph::TableOperand::Computed(Box::new(value)),
-            self.render(true, true)?,
-            self.render(false, true)?,
-        ))
+            position,
+        }
     }
 
     pub(super) fn emit(
@@ -342,6 +350,18 @@ pub(super) fn computed(
         reduction_changed,
         display,
     })
+}
+
+/// Calcite orders NULL before any scalar and compares UUIDs by unsigned bytes.
+fn compare_elements(left: &LiteralValue, right: &LiteralValue) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (LiteralValue::Null {}, LiteralValue::Null {}) => Some(Ordering::Equal),
+        (LiteralValue::Null {}, _) => Some(Ordering::Less),
+        (_, LiteralValue::Null {}) => Some(Ordering::Greater),
+        (LiteralValue::Uuid { bytes: a }, LiteralValue::Uuid { bytes: b }) => Some(a.cmp(b)),
+        (a, b) => feldera_sql_rel_model::literals::compare_scalars(a, b),
+    }
 }
 
 fn element_value(kind: &TypeKind, value: &LiteralValue) -> Result<LiteralValue, Failure> {

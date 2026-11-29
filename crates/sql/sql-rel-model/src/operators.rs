@@ -161,6 +161,7 @@ pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompile
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 /// Registry key for Calcite's SPLIT function.
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
+pub const SORT_ARRAY_KEY: &str = "SqlLibraryOperators.SORT_ARRAY";
 pub const ITEM_KEY: &str = "SqlStdOperatorTable.ITEM";
 pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";

@@ -339,20 +339,7 @@ pub(super) fn projection(
             } else if let Some(operation) = ArrayReduction::named(&name) {
                 use crate::program::array::reduction;
                 let range = tokens.call_position(function.name.span(), enclosing)?;
-                // Name resolution precedes overload selection in the validator.
-                for arg in &arguments {
-                    let (operand, _) = crate::program::without_parentheses(arg);
-                    if let Expr::Identifier(name) = operand
-                        && crate::unsupported_niladic(operand).is_none()
-                        && crate::program::math::bare_pi(operand).is_none()
-                        && column(operand).is_err()
-                    {
-                        return Err(tokens.compilation_error(
-                            tokens.coordinates(name.span)?,
-                            format!("Column '{}' not found in any table", name.value),
-                        ));
-                    }
-                }
+                references.check_argument_names(&arguments, tokens)?;
                 let arg = reduction::argument(operation, &arguments, tokens, &range)?;
                 let (input, pretty, diagnostic) = column(arg)?;
                 let result = reduction::result_type(operation, types, input.ty, tokens, &range)?;
@@ -377,6 +364,22 @@ pub(super) fn projection(
                     display.pretty,
                     display.diagnostic,
                 )
+            } else if name == "SORT_ARRAY" {
+                references.check_argument_names(&arguments, tokens)?;
+                let bound = crate::program::array::sort::over_table(
+                    program,
+                    &arguments,
+                    tokens,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                    column,
+                    |p, expr| {
+                        super::bind_field(p, expr, None, references, tokens, ordinal)
+                            .map(|field| field.value.ty())
+                    },
+                )?;
+                reduced = bound.reduced;
+                before_evaluation = bound.before_evaluation;
+                bound.expression
             } else if let Some(operation) = ArrayTransform::named(&name) {
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));

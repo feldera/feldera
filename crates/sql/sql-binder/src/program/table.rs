@@ -758,6 +758,29 @@ impl<'a> ColumnReferences<'a> {
         }
     }
 
+    /// Resolve simple names before validating a function's argument count or types.
+    fn check_argument_names(
+        self,
+        args: &[&Expr],
+        tokens: &DeclarationTokens,
+    ) -> Result<(), Failure> {
+        for arg in args {
+            let (operand, _) = super::without_parentheses(arg);
+            if let Expr::Identifier(name) = operand
+                && unsupported_niladic(operand).is_none()
+                && super::math::bare_pi(operand).is_none()
+                && super::literal::Cell::parse(operand).is_err()
+                && self.bind(operand).is_err()
+            {
+                return Err(tokens.compilation_error(
+                    tokens.coordinates(name.span)?,
+                    format!("Column '{}' not found in any table", name.value),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn bind(self, expr: &Expr) -> Result<(ProjectInput, String, String), Failure> {
         let expr = super::without_parentheses(expr).0;
         let reference = ColumnRef::parse(expr)?;

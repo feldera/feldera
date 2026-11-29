@@ -2,6 +2,7 @@
 
 mod array_item;
 mod array_reduction;
+mod array_sort;
 mod arrays_overlap;
 mod case;
 mod datetime_constructor;
@@ -299,6 +300,7 @@ enum Call {
     FloatTest(Box<FloatTest>),
     ArrayItem(Box<array_item::ArrayItem>),
     ArrayReduction(Box<array_reduction::Reduction>),
+    ArraySort(Box<array_sort::ArraySort>),
     ArraysOverlap(Box<ArraysOverlap>),
     NegateNumber(Operand),
     TimeInterval {
@@ -454,6 +456,15 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            ("calcite-s1-fixture", feldera_sql_rel_model::operators::SORT_ARRAY_KEY, args) => {
+                Call::ArraySort(Box::new(array_sort::ArraySort::resolve(
+                    program,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
             ("calcite-s1-fixture", key, &[array])
                 if let Some(op) = ArrayReduction::from_key(key) =>
             {
@@ -1285,6 +1296,7 @@ impl Computed {
             Call::Json(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
             Call::ArrayItem(ref call) => call.digest(),
+            Call::ArraySort(ref call) => call.digest(),
             Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateNumber(ref value) => format!("-({})", value.digest()),
@@ -1429,6 +1441,7 @@ impl Computed {
             Call::Json(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArrayItem(ref call) => call.sql(column)?,
+            Call::ArraySort(ref call) => call.sql(column)?,
             Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateNumber(ref value) => format!("- {}", value.sql(column, self.precedence())?),
@@ -1714,6 +1727,7 @@ impl Computed {
             }
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayItem(ref call) => call.lower(ids, self, parameter)?,
+            Call::ArraySort(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,

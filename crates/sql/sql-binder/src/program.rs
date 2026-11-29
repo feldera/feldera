@@ -881,6 +881,22 @@ fn constant_call(
         )
         .map(Some);
     }
+    if name == "SORT_ARRAY" {
+        return array::sort::bind(
+            program,
+            &arguments,
+            tokens,
+            position()?,
+            fold,
+            |program, arg| {
+                if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
+                    return Ok(cast);
+                }
+                constant_operand(program, scope, tokens, aliases, arg, batch)
+            },
+        )
+        .map(Some);
+    }
     if matches!(name.as_str(), "ARRAY_LENGTH" | "ARRAY_SIZE" | "CARDINALITY") {
         return array::length(program, tokens, &name, &arguments, position()?, fold).map(Some);
     }
