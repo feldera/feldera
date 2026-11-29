@@ -89,12 +89,14 @@ impl IntervalLiteral {
         if unit == IntervalStorageUnit::Months {
             return format!("INTERVAL {} MONTHS", self.payload);
         }
-        let seconds = self.payload / 1_000_000;
-        let micros = self.payload % 1_000_000;
-        if micros > 0 {
-            format!("INTERVAL {seconds}.{micros:06} SECONDS")
+        let magnitude = self.payload.unsigned_abs();
+        let sign = if self.payload < 0 { "-" } else { "" };
+        let seconds = magnitude / 1_000_000;
+        let micros = magnitude % 1_000_000;
+        if micros != 0 {
+            format!("INTERVAL {sign}{seconds}.{micros:06} SECONDS")
         } else {
-            format!("INTERVAL {seconds} SECONDS")
+            format!("INTERVAL {sign}{seconds} SECONDS")
         }
     }
 

@@ -50,6 +50,16 @@ public class MapTests extends SqlIoTest {
     }
 
     @Test
+    public void duplicateIntervalKeyPreservesFraction() {
+        var compiler = this.compileQuery("", """
+                CREATE VIEW V AS SELECT MAP[
+                    INTERVAL '-0.25' SECOND, 1, INTERVAL '-0.25' SECOND, 2,
+                    INTERVAL '-1.75' SECOND, 3, INTERVAL '-1.75' SECOND, 4] AS m""");
+        TestUtil.assertMessagesContain(compiler, "identical keys: INTERVAL -0.250000 SECONDS");
+        TestUtil.assertMessagesContain(compiler.messages, "identical keys: INTERVAL -1.750000 SECONDS");
+    }
+
+    @Test
     public void mapLiteralTest() {
         this.qst("""
                  SELECT MAP['hi',2];

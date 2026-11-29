@@ -38,6 +38,7 @@ import org.dbsp.util.IIndentStream;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Objects;
 
@@ -136,10 +137,10 @@ public final class DBSPShortIntervalLiteral
     public String toSqlString() {
         if (this.value == null)
             return DBSPNullLiteral.NULL;
-        long us = this.value % 1000000L;
-        return "INTERVAL " + this.value / 1000000L +
-                ((us > 0) ? "." + String.format("%06d", us) : "") +
-                " SECONDS";
+        String seconds = this.value % 1_000_000L == 0
+                ? Long.toString(this.value / 1_000_000L)
+                : BigDecimal.valueOf(this.value, 6).toPlainString();
+        return "INTERVAL " + seconds + " SECONDS";
     }
 
     @Override

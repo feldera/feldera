@@ -1202,6 +1202,34 @@ fn map_folding_keeps_the_first_key_order_and_last_value() {
 }
 
 #[test]
+fn duplicate_interval_key_warning_preserves_fraction() {
+    let sql = "CREATE VIEW v AS SELECT MAP[
+        INTERVAL '-0.25' SECOND, 1, INTERVAL '-0.25' SECOND, 2,
+        INTERVAL '-1.75' SECOND, 3, INTERVAL '-1.75' SECOND, 4] AS m;";
+    let output = invoke_with_args(&["-O", "0", "--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let warnings: Vec<_> = doc["diagnostics"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["type"] == "Duplicate MAP key")
+        .map(|m| m["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "MAP constructor contains two identical keys: INTERVAL -0.250000 SECONDS",
+            "MAP constructor contains two identical keys: INTERVAL -1.750000 SECONDS",
+        ]
+    );
+}
+
+#[test]
 fn map_validation_reports_the_constructor_and_invalid_key_types() {
     for (expr, expected, located) in [
         ("MAP[]", "Map requires at least 2 arguments", true),
