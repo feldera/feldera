@@ -343,6 +343,8 @@ pub enum Commands {
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum LocalSqlAction {
+    /// Check SQL syntax and print located diagnostics as JSON.
+    Check,
     /// Print an advisory binding verdict, schema and available front-end diagnostics as JSON.
     Preview,
     /// Format SQL and write it to stdout.

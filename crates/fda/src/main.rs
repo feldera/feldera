@@ -4135,6 +4135,7 @@ fn main() {
             match cli.command {
                 Commands::Sql { action, file, compiler } => {
                     let mode = match action {
+                        LocalSqlAction::Check => "--syntax-diagnostics",
                         LocalSqlAction::Preview => "--preview",
                         LocalSqlAction::Format => "--format",
                     };

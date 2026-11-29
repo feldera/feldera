@@ -206,11 +206,16 @@ and select the build with `--compiler` or the `FELDERA_SQL2DBSP` environment var
 ```sh
 export FELDERA_SQL2DBSP="$PWD/target/release/sql2dbsp"
 fda sql preview pipeline.sql
+fda sql check pipeline.sql
 fda sql format pipeline.sql > formatted.sql
 ```
 
 The preview command exits successfully when it produces a verdict. File and
 compiler invocation failures produce a nonzero exit status.
+
+`fda sql check` checks syntax without binding tables or functions. It prints a
+JSON array of diagnostics and exits with status 1 for a syntax error. Valid SQL
+produces `[]` and exits with status 0.
 
 :::warning
 
