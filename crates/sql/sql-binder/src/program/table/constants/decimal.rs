@@ -110,6 +110,12 @@ pub(super) fn simplify(
     else {
         return None;
     };
+    if feldera_sql_rel_model::operators::ArrayReduction::from_key(key).is_some()
+        && let [TableOperand::Column(column)] = arguments.as_slice()
+        && matches!(known(column.field), Some(KnownValue::Null(_)))
+    {
+        return Some(ProjectValue::Null(*ty));
+    }
     if !matches!(
         *key,
         "SqlStdOperatorTable.PLUS" | "SqlStdOperatorTable.MINUS" | "SqlStdOperatorTable.MULTIPLY"

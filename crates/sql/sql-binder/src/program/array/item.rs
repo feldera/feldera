@@ -6,13 +6,12 @@ use crate::{
     unsupported,
 };
 use feldera_sql_rel_model::{
-    expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     literals::LiteralValue,
     operators::{ITEM_KEY, OperatorObject, array_item_result},
     program::Program,
     relation_metadata::Coordinates,
-    types::{IntegerWidth, SqlType, TypeKind},
+    types::{IntegerWidth, TypeKind},
 };
 use sqlparser_064::ast::{AccessExpr, Subscript};
 
@@ -64,27 +63,16 @@ pub(in crate::program) fn prevents_fold(
 /// Read only bound literal elements. Coercion has already selected their SQL types.
 fn folded_value(program: &Program, array: ExprId, index: ExprId) -> Option<LiteralValue> {
     let graph = &program.expressions;
-    let expr = |id: ExprId| &graph.expressions[id.0 as usize].kind;
-    let ObjectKind::Literal { literal } = expr(index) else {
-        return None;
-    };
-    let values = match expr(array) {
-        ObjectKind::Literal { literal } if matches!(literal.value, LiteralValue::Null {}) => {
-            return Some(LiteralValue::Null {});
-        }
-        ObjectKind::Call {
-            operator,
-            arguments,
-        } if graph.operator_objects[graph.operators[operator.0 as usize].object.0 as usize]
-            == OperatorObject::array_constructor() =>
-        {
-            arguments
-        }
-        _ => return None,
-    };
-    if !values
-        .iter()
-        .all(|id| matches!(expr(*id), ObjectKind::Literal { .. }))
+    let literal = graph.literal(index)?;
+    if graph
+        .literal(array)
+        .is_some_and(|lit| matches!(lit.value, LiteralValue::Null {}))
+    {
+        return Some(LiteralValue::Null {});
+    }
+    let (op, values) = graph.scalar_call(array)?;
+    if op != &OperatorObject::array_constructor()
+        || !values.iter().all(|id| graph.literal(*id).is_some())
     {
         return None;
     }
@@ -98,10 +86,7 @@ fn folded_value(program: &Program, array: ExprId, index: ExprId) -> Option<Liter
     let Some(id) = offset.and_then(|i| values.get(i)) else {
         return Some(LiteralValue::Null {});
     };
-    let ObjectKind::Literal { literal } = expr(*id) else {
-        return None;
-    };
-    Some(literal.value.clone())
+    Some(graph.literal(*id)?.value.clone())
 }
 
 pub(in crate::program) fn bind(
@@ -112,66 +97,26 @@ pub(in crate::program) fn bind(
     fold: bool,
     mut operand: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
-    let start = program.expressions.expressions.len();
-    let signatures = program.expressions.operators.len();
-    let objects = program.expressions.operator_objects.len();
+    let checkpoint = graph::ExpressionCheckpoint::new(program);
     let array = operand(program, array)?;
     let index = operand(program, index)?;
     let types = &mut program.table.type_table;
     let result = array_item_result(types, array.ty, index.ty)
         .ok_or_else(|| unsupported("expected an array and integer subscript"))?;
     let reduce = fold && can_fold_elements(&result.kind);
-    let ty = graph::insert_type(types, result.clone());
     let value = reduce
         .then(|| folded_value(program, array.root, index.root))
         .flatten();
     let changed = value.is_some() || array.reduction_changed || index.reduction_changed;
-    let (root, folded) = if let Some(value) = value {
-        program.expressions.expressions.truncate(start);
-        program.expressions.operators.truncate(signatures);
-        program.expressions.operator_objects.truncate(objects);
-        if matches!(value, LiteralValue::Null {}) {
-            (graph::append_literal(program, ty, value), true)
-        } else {
-            let required = graph::insert_type(
-                &mut program.table.type_table,
-                SqlType {
-                    nullable: false,
-                    ..result
-                },
-            );
-            let literal = graph::append_literal(program, required, value);
-            (
-                graph::append_calcite_call(
-                    program,
-                    "SqlStdOperatorTable.CAST",
-                    vec![literal],
-                    ty,
-                    ObjectPosition::Absent {},
-                ),
-                false,
-            )
-        }
-    } else {
-        let position = ObjectPosition::user(position);
-        let mut item = graph::append_calcite_call(
-            program,
-            ITEM_KEY,
-            vec![array.root, index.root],
-            ty,
-            position.clone(),
-        );
-        if matches!(result.kind, TypeKind::Decimal { .. }) {
-            item = graph::append_calcite_call(
-                program,
-                "SqlStdOperatorTable.CAST",
-                vec![item],
-                ty,
-                position,
-            );
-        }
-        (item, false)
-    };
+    let (root, ty, folded) = super::finish_read(
+        program,
+        checkpoint,
+        result,
+        value,
+        ITEM_KEY,
+        vec![array.root, index.root],
+        position,
+    );
     let mut display = SqlDisplay::atom(format!(
         "{}[{}]",
         array.display.pretty, index.display.pretty

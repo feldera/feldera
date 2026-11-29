@@ -4,6 +4,9 @@
 //! decimal coefficients, collection ordering and nested type identities. These
 //! definitions still need projection tests against Calcite before S1 adoption.
 
+mod ordering;
+pub use ordering::compare_scalars;
+
 use crate::{TypeId, source::Origin};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -49,6 +49,14 @@ pub(in crate::program) fn bind(
         false,
         feldera_sql_rel_model::ValidationLimits::default().depth,
     )?;
+    let name = function.name.span();
+    let cast_name = tokens.prefix_keyword(name, &[Keyword::CAST])?;
+    if matches!(types.types[component.0 as usize].kind, TypeKind::Uuid {}) {
+        return Err(tokens.compilation_error(
+            tokens.call_position(cast_name, 0)?,
+            "Cast function cannot convert value of type UNKNOWN NOT NULL ARRAY NOT NULL to type UUID ARRAY NOT NULL".into(),
+        ));
+    }
     let array = |element| SqlType {
         kind: TypeKind::Array {
             element,
@@ -67,7 +75,6 @@ pub(in crate::program) fn bind(
         },
     );
     let untyped = graph::insert_type(types, array(unknown));
-    let name = function.name.span();
     let input = graph::append_constant_call(
         program,
         OperatorObject::empty_array(),
@@ -84,9 +91,7 @@ pub(in crate::program) fn bind(
         },
         vec![input],
         ty,
-        ObjectPosition::user(
-            tokens.call_position(tokens.prefix_keyword(name, &[Keyword::CAST])?, outer)?,
-        ),
+        ObjectPosition::user(tokens.call_position(cast_name, outer)?),
     );
     let show = |quoted| format!("CAST(ARRAY() AS {} ARRAY)", spelling.spelling(quoted));
     let mut display = SqlDisplay::atom(show(true));

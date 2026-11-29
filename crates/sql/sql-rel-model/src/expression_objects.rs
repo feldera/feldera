@@ -36,6 +36,28 @@ pub struct ExpressionObjects {
     pub value_uses: Vec<ValueUse>,
 }
 
+impl ExpressionObjects {
+    /// Resolve an ordinary scalar call to its operator and ordered arguments.
+    pub fn scalar_call(&self, id: ExprId) -> Option<(&OperatorObject, &[ExprId])> {
+        let ObjectKind::Call {
+            operator,
+            arguments,
+        } = &self.expressions.get(id.0 as usize)?.kind
+        else {
+            return None;
+        };
+        let object = self.operators.get(operator.0 as usize)?.object;
+        Some((self.operator_objects.get(object.0 as usize)?, arguments))
+    }
+
+    pub fn literal(&self, id: ExprId) -> Option<&Literal> {
+        match &self.expressions.get(id.0 as usize)?.kind {
+            ObjectKind::Literal { literal } => Some(literal),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {

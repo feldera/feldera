@@ -4,6 +4,7 @@
 //! objects: their qualified names and declared types are transported explicitly.
 //! Object IDs preserve sharing without interning equal declarations by name.
 
+mod array_reduction;
 mod array_transform;
 mod arrays_overlap;
 mod date_diff;
@@ -15,6 +16,7 @@ mod string_slice;
 mod text_function;
 mod truncation;
 mod truth_test;
+pub use array_reduction::ArrayReduction;
 pub use array_transform::ArrayTransform;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
@@ -320,16 +322,22 @@ pub fn array_item_result(
     array: TypeId,
     index: TypeId,
 ) -> Option<crate::types::SqlType> {
-    use crate::types::{SqlType, TypeKind};
-    let TypeKind::Array { element, .. } = types.types.get(array.0 as usize)?.kind else {
-        return None;
-    };
+    use crate::types::TypeKind;
     if !matches!(
         types.types.get(index.0 as usize)?.kind,
         TypeKind::Integer { signed: true, .. } | TypeKind::Null {}
     ) {
         return None;
     }
+    nullable_array_element(types, array)
+}
+
+/// Array access and scalar array functions return a nullable element.
+pub fn nullable_array_element(types: &TypeTable, array: TypeId) -> Option<crate::types::SqlType> {
+    use crate::types::{SqlType, TypeKind};
+    let TypeKind::Array { element, .. } = types.types.get(array.0 as usize)?.kind else {
+        return None;
+    };
     let element = types.types.get(element.0 as usize)?;
     // Calcite applies a separate field-nullability rule to structured elements.
     if matches!(element.kind, TypeKind::Row { .. }) {

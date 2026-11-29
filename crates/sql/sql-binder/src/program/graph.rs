@@ -23,6 +23,30 @@ use feldera_sql_rel_model::{
     types::{Field, IntegerWidth, SqlType, StructKind, TypeKind},
 };
 
+/// Arena lengths before binding operands that constant reduction may replace.
+pub(super) struct ExpressionCheckpoint {
+    expressions: usize,
+    operators: usize,
+    objects: usize,
+}
+
+impl ExpressionCheckpoint {
+    pub(super) fn new(program: &Program) -> Self {
+        let table = &program.expressions;
+        Self {
+            expressions: table.expressions.len(),
+            operators: table.operators.len(),
+            objects: table.operator_objects.len(),
+        }
+    }
+    pub(super) fn restore(self, program: &mut Program) {
+        let table = &mut program.expressions;
+        table.expressions.truncate(self.expressions);
+        table.operators.truncate(self.operators);
+        table.operator_objects.truncate(self.objects);
+    }
+}
+
 /// The Java registries provide singleton builtins. Constructors and user
 /// functions keep their individual declaration identities.
 pub(super) fn insert_operator(program: &mut Program, object: OperatorObject) -> OperatorObjectId {

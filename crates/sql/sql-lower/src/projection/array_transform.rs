@@ -40,6 +40,16 @@ impl ArrayCall {
         program: &Program,
         expr: &ExpressionObject,
     ) -> Result<Option<Self>, Error> {
+        let mut limits = feldera_sql_rel_model::ValidationLimits::default();
+        Self::resolve_child(program, expr, &mut limits.references, limits.depth)
+    }
+
+    pub(super) fn resolve_child(
+        program: &Program,
+        expr: &ExpressionObject,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<Option<Self>, Error> {
         let ObjectKind::Call {
             operator,
             arguments,
@@ -54,6 +64,12 @@ impl ArrayCall {
         else {
             return Ok(None);
         };
+        let depth = depth
+            .checked_sub(1)
+            .ok_or_else(|| Error("array transformation exceeds expression depth limit".into()))?;
+        *budget = budget.checked_sub(1).ok_or_else(|| {
+            Error("array transformation exceeds expression reference limit".into())
+        })?;
         let &[arg] = arguments.as_slice() else {
             return Err(Error("array transformation requires one argument".into()));
         };
@@ -105,7 +121,9 @@ impl ArrayCall {
             ObjectKind::InputRef { object } => {
                 Input::Column(program.table.objects[object.0 as usize].field as usize)
             }
-            _ => Input::Constructor(Box::new(ArrayConstructor::resolve(program, arg)?)),
+            _ => Input::Constructor(Box::new(ArrayConstructor::resolve_child(
+                program, arg, budget, depth,
+            )?)),
         };
         let column = types
             .column_type(expr.ty)

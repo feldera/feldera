@@ -1,6 +1,7 @@
 //! Scalar calls over fields of a projected row.
 
 mod array_item;
+mod array_reduction;
 mod arrays_overlap;
 mod case;
 mod datetime_constructor;
@@ -42,8 +43,8 @@ use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     operators::{
-        BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction, Truncation, TruthTest,
-        ABS_KEY, SIGN_KEY,
+        ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
+        Truncation, TruthTest, ABS_KEY, SIGN_KEY,
     },
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
@@ -297,6 +298,7 @@ enum Call {
     DatetimeConstructor(Box<DatetimeConstructor>),
     FloatTest(Box<FloatTest>),
     ArrayItem(Box<array_item::ArrayItem>),
+    ArrayReduction(Box<array_reduction::Reduction>),
     ArraysOverlap(Box<ArraysOverlap>),
     NegateNumber(Operand),
     TimeInterval {
@@ -452,6 +454,18 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            ("calcite-s1-fixture", key, &[array])
+                if let Some(op) = ArrayReduction::from_key(key) =>
+            {
+                Call::ArrayReduction(Box::new(array_reduction::Reduction::resolve(
+                    program,
+                    op,
+                    array,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
             ("calcite-s1-fixture", feldera_sql_rel_model::operators::ITEM_KEY, &[array, index]) => {
                 Call::ArrayItem(Box::new(array_item::ArrayItem::resolve(
                     program,
@@ -1271,6 +1285,7 @@ impl Computed {
             Call::Json(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
             Call::ArrayItem(ref call) => call.digest(),
+            Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateNumber(ref value) => format!("-({})", value.digest()),
             Call::Remainder(ref call) => call.digest(),
@@ -1414,6 +1429,7 @@ impl Computed {
             Call::Json(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArrayItem(ref call) => call.sql(column)?,
+            Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateNumber(ref value) => format!("- {}", value.sql(column, self.precedence())?),
             Call::Remainder(ref call) => call.sql(column)?,
@@ -1698,6 +1714,7 @@ impl Computed {
             }
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayItem(ref call) => call.lower(ids, self, parameter)?,
+            Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,

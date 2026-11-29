@@ -109,9 +109,7 @@ impl NullTest {
         operand: impl FnOnce(&mut Program) -> Result<ConstantOperand, Failure>,
     ) -> Result<ConstantOperand, Failure> {
         // A folded predicate replaces the entire operand subtree in the bound graph.
-        let start = program.expressions.expressions.len();
-        let operators = program.expressions.operators.len();
-        let objects = program.expressions.operator_objects.len();
+        let checkpoint = graph::ExpressionCheckpoint::new(program);
         let value = operand(program)?;
         if super::literal::is_null_literal(arg) {
             // Calcite infers VARCHAR(1024) for a bare NULL in this predicate.
@@ -127,9 +125,7 @@ impl NullTest {
         let is_null = known_nullness(program, value.root);
         let simplify = program.context.options.language.optimization_level >= 2;
         let (root, folded) = if let Some(is_null) = is_null.filter(|_| simplify) {
-            program.expressions.expressions.truncate(start);
-            program.expressions.operators.truncate(operators);
-            program.expressions.operator_objects.truncate(objects);
+            checkpoint.restore(program);
             let result = LiteralValue::Boolean {
                 value: self.result(is_null),
             };

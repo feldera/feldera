@@ -10,7 +10,7 @@ use feldera_sql_rel_model::{
     TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::StringSlice,
+    operators::{ArrayReduction, StringSlice},
     types::{SqlType, TypeKind},
 };
 
@@ -400,6 +400,14 @@ pub(super) fn reduce<'a>(
                         }
                         _ => {}
                     }
+                }
+                if ArrayReduction::from_key(key).is_some()
+                    && let [TableOperand::Null(_)] = arguments.as_slice()
+                    && crate::program::array::can_fold_null(&types.types[ty.0 as usize].kind)
+                {
+                    let replacement = ProjectValue::Null(*ty);
+                    folded.push((index, value, replacement));
+                    continue;
                 }
                 if *key == feldera_sql_rel_model::operators::ITEM_KEY
                     && let [source, index_arg] = arguments.as_mut_slice()

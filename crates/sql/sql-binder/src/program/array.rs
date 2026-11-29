@@ -2,7 +2,9 @@
 
 pub(super) mod empty_cast;
 mod item;
+mod reduction;
 pub(super) use item::{bind as item, fold_index, prevents_fold as item_prevents_fold, subscript};
+pub(super) use reduction::{bind as reduction, can_fold_null, display as reduction_display};
 mod transform;
 pub(super) use transform::{bind as transform, result_type as transform_result_type};
 
@@ -210,6 +212,58 @@ impl LiteralArray {
             display,
         })
     }
+}
+
+/// The executor widens a non-null folded scalar with a positionless CAST.
+fn finish_read(
+    program: &mut Program,
+    checkpoint: graph::ExpressionCheckpoint,
+    result: SqlType,
+    value: Option<LiteralValue>,
+    key: &str,
+    args: Vec<ExprId>,
+    position: Coordinates,
+) -> (ExprId, TypeId, bool) {
+    let ty = graph::insert_type(&mut program.table.type_table, result.clone());
+    let (root, folded) = if let Some(value) = value {
+        checkpoint.restore(program);
+        if matches!(value, LiteralValue::Null {}) {
+            (graph::append_literal(program, ty, value), true)
+        } else {
+            let required = graph::insert_type(
+                &mut program.table.type_table,
+                SqlType {
+                    nullable: false,
+                    ..result
+                },
+            );
+            let literal = graph::append_literal(program, required, value);
+            (
+                graph::append_calcite_call(
+                    program,
+                    "SqlStdOperatorTable.CAST",
+                    vec![literal],
+                    ty,
+                    ObjectPosition::Absent {},
+                ),
+                false,
+            )
+        }
+    } else {
+        let position = ObjectPosition::user(position);
+        let mut item = graph::append_calcite_call(program, key, args, ty, position.clone());
+        if matches!(result.kind, TypeKind::Decimal { .. }) {
+            item = graph::append_calcite_call(
+                program,
+                "SqlStdOperatorTable.CAST",
+                vec![item],
+                ty,
+                position,
+            );
+        }
+        (item, false)
+    };
+    (root, ty, folded)
 }
 
 /// Bind expressions in a homogeneous constructor using the surrounding scalar scope.

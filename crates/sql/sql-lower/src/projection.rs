@@ -89,6 +89,14 @@ pub(super) fn expression_warnings(
                     messages,
                 );
                 if let ObjectKind::Call { arguments, .. } = &expr.kind {
+                    // Java lowers a call with SQL NULL result type directly to
+                    // a NULL literal, before visiting any of its arguments.
+                    if matches!(
+                        program.table.type_table.types[expr.ty.0 as usize].kind,
+                        feldera_sql_rel_model::types::TypeKind::Null {}
+                    ) {
+                        continue;
+                    }
                     pending.push((id, Visit::LeaveCall));
                     pending.extend(arguments.iter().rev().map(|&id| (id, Visit::Enter)));
                 }

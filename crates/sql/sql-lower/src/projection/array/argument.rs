@@ -1,4 +1,5 @@
 use super::{ArrayConstructor, EmptyArrayCast};
+use crate::projection::array_transform::ArrayCall;
 use crate::{
     closure::RowParameter, projection::literal::ProjectedLiteral, source_table::Ids, Error,
 };
@@ -12,6 +13,7 @@ pub(in crate::projection) enum ArrayArgument {
     Literal(Box<ProjectedLiteral>),
     Constructor(Box<ArrayConstructor>),
     EmptyCast(Box<EmptyArrayCast>),
+    Transform(Box<ArrayCall>),
 }
 
 impl ArrayArgument {
@@ -26,7 +28,8 @@ impl ArrayArgument {
         budget: &mut usize,
         depth: usize,
     ) -> Result<Self, Error> {
-        Ok(match program.expressions.expressions[id.0 as usize].kind {
+        let expr = &program.expressions.expressions[id.0 as usize];
+        Ok(match expr.kind {
             ObjectKind::InputRef { object } => {
                 Self::Column(program.table.objects[object.0 as usize].field as usize)
             }
@@ -35,6 +38,11 @@ impl ArrayArgument {
             }
             ObjectKind::Call { .. } if let Some(cast) = EmptyArrayCast::resolve(program, id)? => {
                 Self::EmptyCast(Box::new(cast))
+            }
+            ObjectKind::Call { .. }
+                if let Some(call) = ArrayCall::resolve_child(program, expr, budget, depth)? =>
+            {
+                Self::Transform(Box::new(call))
             }
             _ => Self::Constructor(Box::new(ArrayConstructor::resolve_child(
                 program, id, budget, depth,
@@ -48,6 +56,7 @@ impl ArrayArgument {
             Self::Literal(lit) => lit.digest.clone(),
             Self::Constructor(a) => a.digest.clone(),
             Self::EmptyCast(a) => a.digest.clone(),
+            Self::Transform(a) => a.digest(),
         }
     }
 
@@ -60,6 +69,7 @@ impl ArrayArgument {
             Self::Literal(lit) => Ok(lit.value.sql.clone()),
             Self::Constructor(a) => Ok(a.sql.clone()),
             Self::EmptyCast(a) => Ok(a.sql.clone()),
+            Self::Transform(a) => a.sql(column),
         }
     }
 
@@ -75,6 +85,7 @@ impl ArrayArgument {
             Self::Literal(lit) => lit.lower(ids),
             Self::Constructor(a) => a.lower(ids, row),
             Self::EmptyCast(a) => Ok(a.lower(ids)),
+            Self::Transform(a) => a.lower(ids, row),
         }
     }
 }

@@ -10,7 +10,10 @@ use crate::{
 use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
-    operators::{ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest},
+    operators::{
+        ArrayReduction, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest,
+        nullable_array_element,
+    },
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -336,6 +339,35 @@ pub(super) fn projection(
                 before_evaluation = bound.before_evaluation;
                 evaluation_failed = bound.evaluation_failed;
                 bound.expression
+            } else if let Some(operation) = ArrayReduction::named(&name) {
+                let &[arg] = arguments.as_slice() else {
+                    return Err(unsupported("expected one array operand"));
+                };
+                let (input, pretty, diagnostic) = column(arg)?;
+                let result = nullable_array_element(types, input.ty)
+                    .ok_or_else(|| unsupported("expected a scalar array element"))?;
+                let decimal = matches!(result.kind, TypeKind::Decimal { .. });
+                let ty = insert_type(types, result);
+                let position =
+                    ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
+                let call = ProjectValue::Call {
+                    registry: CALCITE,
+                    key: operation.key(),
+                    arguments: vec![TableOperand::Column(input)],
+                    ty,
+                    position: position.clone(),
+                };
+                let display =
+                    crate::program::array::reduction_display(operation, &pretty, &diagnostic);
+                (
+                    if decimal {
+                        call.annotate_decimal(position)
+                    } else {
+                        call
+                    },
+                    display.pretty,
+                    display.diagnostic,
+                )
             } else if let Some(operation) = ArrayTransform::named(&name) {
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));

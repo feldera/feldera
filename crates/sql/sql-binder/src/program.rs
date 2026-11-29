@@ -367,6 +367,7 @@ fn bind_query(
 /// Calcite evaluates reducible operands in a single project as a batch.
 fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
     use crate::Expr;
+    use feldera_sql_rel_model::operators::ArrayReduction;
     let inner = without_parentheses(expr).0;
     if let Some((_, arg)) = null_test::NullTest::parse(inner) {
         return batch_fold_fails(arg, scope);
@@ -384,8 +385,9 @@ fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
     }
     if let Expr::Function(call) = inner
         && let Ok((name, args)) = super::scalar_args(call)
-        && name.eq_ignore_ascii_case("ABS")
         && let [arg] = args.as_slice()
+        && (name.eq_ignore_ascii_case("ABS")
+            || ArrayReduction::named(&name.to_ascii_uppercase()).is_some())
     {
         return batch_fold_fails(arg, scope);
     }
@@ -434,15 +436,36 @@ fn constant_select(
         && !projections
             .iter()
             .any(|(expr, _)| batch_fold_fails(expr, &scope));
+    let failed = std::cell::Cell::new(false);
+    let bind = |program: &mut Program, batch| {
+        projections
+            .iter()
+            .map(|(expr, _)| constant_operand(program, &scope, tokens, aliases, expr, batch))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let operands = if fold {
+        let checkpoint = graph::ExpressionCheckpoint::new(program);
+        let type_count = program.table.type_table.types.len();
+        let operands = bind(program, ConstantFolding::Enabled(&failed));
+        if failed.get() {
+            checkpoint.restore(program);
+            program.table.type_table.types.truncate(type_count);
+            bind(program, ConstantFolding::Disabled)?
+        } else {
+            operands?
+        }
+    } else {
+        bind(program, ConstantFolding::Disabled)?
+    };
     let mut reduced = false;
-    for (index, (expr, alias)) in projections.into_iter().enumerate() {
+    for (index, ((expr, alias), operand)) in projections.into_iter().zip(operands).enumerate() {
         let ConstantOperand {
             root,
             ty,
             folded,
             mut display,
             reduction_changed,
-        } = constant_operand(program, &scope, tokens, aliases, expr, fold)?;
+        } = operand;
         reduced |= reduction_changed;
         let field = match alias.or_else(|| math::bare_pi(expr)) {
             Some(ident) => projection_alias(ident, &mut display.pretty, &mut display.diagnostic),
@@ -457,7 +480,7 @@ fn constant_select(
         pretty.push(display.pretty);
         diagnostic.push(display.diagnostic);
     }
-    if fold && reduced {
+    if fold && !failed.get() && reduced {
         array::replace_folded_constructors(program, &roots);
     }
     let keyword = select_keyword(select);
@@ -485,6 +508,14 @@ fn constant_select(
     })
 }
 
+/// Calcite evaluates a constant projection as one batch. A runtime error in
+/// any reducible expression leaves the whole projection for execution.
+#[derive(Clone, Copy)]
+enum ConstantFolding<'a> {
+    Disabled,
+    Enabled(&'a std::cell::Cell<bool>),
+}
+
 struct ConstantOperand {
     root: feldera_sql_rel_model::expressions::ExprId,
     ty: TypeId,
@@ -499,11 +530,12 @@ fn constant_operand(
     tokens: &DeclarationTokens<'_>,
     aliases: &table::Aliases,
     expr: &super::Expr,
-    fold: bool,
+    batch: ConstantFolding<'_>,
 ) -> Result<ConstantOperand, Failure> {
+    let fold = matches!(batch, ConstantFolding::Enabled(_));
     use sqlparser_064::ast::Spanned;
     if let Some(operand) = variant_cast::bind(program, tokens, expr, fold, |program, arg| {
-        constant_operand(program, scope, tokens, aliases, arg, fold)
+        constant_operand(program, scope, tokens, aliases, arg, batch)
     })? {
         return Ok(operand);
     }
@@ -560,7 +592,7 @@ fn constant_operand(
     if let Some(operand) = interval::bind(program, expr, tokens, fold)? {
         return Ok(operand);
     }
-    if let Some(operand) = constant_call(program, scope, tokens, aliases, expr, fold)? {
+    if let Some(operand) = constant_call(program, scope, tokens, aliases, expr, batch)? {
         return Ok(operand);
     }
     let (bound, range, warning) = super::bind_projection_value(scope, expr, expr.span(), fold)?;
@@ -633,8 +665,9 @@ fn constant_call(
     tokens: &DeclarationTokens<'_>,
     aliases: &table::Aliases,
     expr: &super::Expr,
-    fold: bool,
+    batch: ConstantFolding<'_>,
 ) -> Result<Option<ConstantOperand>, Failure> {
+    let fold = matches!(batch, ConstantFolding::Enabled(_));
     use super::{Expr, Spanned};
     use sqlparser_064::keywords::Keyword;
     let (expr, enclosing) = without_parentheses(expr);
@@ -645,14 +678,14 @@ fn constant_call(
             if let Some(arithmetic) = table::constant_infix(program, tokens, arg, fold)? {
                 return Ok(arithmetic);
             }
-            constant_operand(program, scope, tokens, aliases, arg, fold)
+            constant_operand(program, scope, tokens, aliases, arg, batch)
         })
         .map(Some);
     }
     if let Some((test, arg)) = null_test::NullTest::parse(expr) {
         return test
             .bind_constant(program, arg, tokens, enclosing, |program| {
-                constant_operand(program, scope, tokens, aliases, arg, fold)
+                constant_operand(program, scope, tokens, aliases, arg, batch)
             })
             .map(Some);
     }
@@ -676,7 +709,14 @@ fn constant_call(
                 if let Some(value) = numeric_cast::literal_cast(program, arg, tokens, false)? {
                     return Ok(value);
                 }
-                constant_operand(program, scope, tokens, aliases, arg, false)
+                constant_operand(
+                    program,
+                    scope,
+                    tokens,
+                    aliases,
+                    arg,
+                    ConstantFolding::Disabled,
+                )
             })
         }
     };
@@ -728,7 +768,7 @@ fn constant_call(
                 .map(Some);
         }
         return array::computed(program, array, position, |program, arg| {
-            constant_operand(program, scope, tokens, aliases, arg, fold)
+            constant_operand(program, scope, tokens, aliases, arg, batch)
         })
         .map(Some);
     }
@@ -741,7 +781,7 @@ fn constant_call(
             if let Some(value) = float_predicate::literal_float_cast(program, tokens, arg, fold)? {
                 return Ok(value);
             }
-            constant_operand(program, scope, tokens, aliases, arg, fold)
+            constant_operand(program, scope, tokens, aliases, arg, batch)
         })
     };
     if let Some(id) = math::bare_pi(expr) {
@@ -782,7 +822,7 @@ fn constant_call(
         let input =
             match float_predicate::argument(program, tokens, arg, function.name.span(), fold)? {
                 Some(input) => input,
-                None => constant_operand(program, scope, tokens, aliases, arg, fold)?,
+                None => constant_operand(program, scope, tokens, aliases, arg, batch)?,
             };
         return float_predicate::bind(program, predicate, input, position()?, fold).map(Some);
     }
@@ -800,7 +840,7 @@ fn constant_call(
                 if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
                     return Ok(cast);
                 }
-                constant_operand(program, scope, tokens, aliases, arg, fold)
+                constant_operand(program, scope, tokens, aliases, arg, batch)
             },
         )
         .map(Some);
@@ -817,6 +857,23 @@ fn constant_call(
             tokens,
             position()?,
             fold,
+        )
+        .map(Some);
+    }
+    if let Some(op) = feldera_sql_rel_model::operators::ArrayReduction::named(&name) {
+        return array::reduction(
+            program,
+            op,
+            &arguments,
+            position()?,
+            batch,
+            |program, arg| {
+                if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
+                    Ok(cast)
+                } else {
+                    constant_operand(program, scope, tokens, aliases, arg, batch)
+                }
+            },
         )
         .map(Some);
     }

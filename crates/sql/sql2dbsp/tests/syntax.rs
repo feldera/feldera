@@ -1222,6 +1222,44 @@ fn array_subscript_preserves_errors_in_unselected_elements() {
 }
 
 #[test]
+fn array_reductions_preserve_nullable_results_and_element_cardinality_errors() {
+    fn projection(sql: &str) -> Vec<serde_json::Value> {
+        let output = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| op["function"]["body"]["fields"].as_array())
+            .unwrap()
+            .clone()
+    }
+
+    let fields = projection(
+        "CREATE VIEW v AS SELECT ARRAY_MIN(ARRAY[NULL,4,-2]),
+        ARRAY_MAX(ARRAY[1.2,2.10]), ELEMENT(ARRAY[7]), ARRAY_MIN(ARRAY[NULL]);",
+    );
+    for (field, value) in fields.iter().zip(["-2", "2.10", "7"]) {
+        assert_eq!(field["source"]["value"], value);
+        assert_eq!(field["type"]["mayBeNull"], true);
+    }
+    assert_eq!(fields[3]["class"], "DBSPNullLiteral");
+
+    let fields = projection("CREATE VIEW v AS SELECT ELEMENT(ARRAY_REVERSE(ARRAY[1,2])), 2+3;");
+    fn name(call: &serde_json::Value) -> &serde_json::Value {
+        &call["function"]["path"]["components"][0]["identifier"]
+    }
+    assert_eq!(name(&fields[0]), "element__");
+    assert_eq!(name(&fields[0]["arguments"][0]), "array_reverse_");
+    assert_eq!(fields[1]["opcode"], "ADD");
+}
+
+#[test]
 fn decimal_projection_truncates_toward_zero_and_preserves_siblings_on_overflow() {
     for (literal, fits) in [("-1.29", true), ("-100", false)] {
         let sql = format!("CREATE VIEW v AS SELECT {literal}::DECIMAL(2,1), 2+3;");
