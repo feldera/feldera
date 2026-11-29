@@ -745,6 +745,97 @@ public class RegressionTests extends SqlIoTest {
     }
 
     @Test
+    public void fullJoinWithFiltersOnBothInputs() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l FULL JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                 1  | -1 |    |     |
+                    |    | 1  |  20 | -1""");
+    }
+
+    @Test
+    public void fullJoinWithFiltersOnBothInputsLeftWider() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, tag INT, x INT);
+                CREATE TABLE r(k INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.tag, l.x, r.k AS rk, r.y
+                FROM l FULL JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 10, 1), (1, 20, -1);
+                INSERT INTO r VALUES (1, 1), (1, -1);""", """
+                 lk | tag | x  | rk | y
+                ------------------------
+                 1  |  10 |  1 | 1  |  1
+                 1  |  20 | -1 |    |
+                    |     |    | 1  | -1""");
+    }
+
+    @Test
+    public void fullJoinWithFiltersOnBothInputsAndResidual() {
+        // Validated on Postgres
+        // The condition l.x < r.tag reads both inputs, so it stays in the join.
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l FULL JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0 AND l.x < r.tag;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1), (2, 50);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1), (2, 5, 1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                 1  | -1 |    |     |
+                 2  | 50 |    |     |
+                    |    | 1  |  20 | -1
+                    |    | 2  |   5 |  1""");
+    }
+
+    @Test
+    public void leftJoinWithFiltersOnBothInputs() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l LEFT JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                 1  | -1 |    |     |""");
+    }
+
+    @Test
+    public void rightJoinWithFiltersOnBothInputs() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l RIGHT JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                    |    | 1  |  20 | -1""");
+    }
+
+    @Test
     public void testOuterDuplicate() {
         // Validated on Postgres
         String sql = """

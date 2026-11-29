@@ -1763,7 +1763,6 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     extendedLeft.addAllUsed(leftConditionFields);
                 }
                 extendedLeft.addAllUsed(leftPulledFields);
-                extendedLeft.addAllUsed(rightPulledFields);
 
                 final DBSPTypeTuple leftSubKeyType = extendedLeft.keyType(leftResultType);
 
@@ -1880,7 +1879,6 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     FieldUseMap rightConditionFields = conditionFields.deref().slice(leftColumns, totalColumns);
                     extendedRight.addAllUsed(rightConditionFields);
                 }
-                extendedRight.addAllUsed(leftPulledFields);
                 extendedRight.addAllUsed(rightPulledFields);
                 final DBSPTypeTuple rightSubKeyType = extendedRight.keyType(rightResultType);
 
