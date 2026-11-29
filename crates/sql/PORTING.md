@@ -373,6 +373,14 @@ for EXISTS and NOT EXISTS. The 4,342 frozen classic checkpoints kept their
 previous bytes, and all 4,296 executable classic programs passed.
 [Range comparisons and runtime receipts](evidence/p5-classic-frontend-runtime.json)
 
+At `d8c7c923d`, Java imported and optimized all 140 matching Rust checkpoints
+for correlated inequalities. The directed suites covered nullable composite
+keys, duplicate outer rows, and aliases in nested joins. Rust refused 30 other
+cases with computed predicates or operands. Both front ends passed eight
+incremental commands for EXISTS and NOT EXISTS. All 4,342 supported classic
+checkpoints retained identical bytes, and all 4,296 executable programs passed.
+[Inequality comparisons and runtime receipts](evidence/p5-classic-frontend-runtime.json)
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported
