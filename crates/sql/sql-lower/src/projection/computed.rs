@@ -426,6 +426,12 @@ impl Computed {
                         "expected an exact numeric operand for decimal CAST".into(),
                     ));
                 }
+                // DBSP stores a TIME or TIMESTAMP at one precision.
+                let precision_only = matches!(
+                    (&input.kind, &result.kind),
+                    (TypeKind::Time { .. }, TypeKind::Time { .. })
+                        | (TypeKind::Timestamp { .. }, TypeKind::Timestamp { .. })
+                );
                 Call::TypedCast {
                     argument: Operand::resolve(program, arg, budget, child_depth)?,
                     sql_type: crate::values::type_name::format_type(
@@ -439,7 +445,8 @@ impl Computed {
                         crate::values::type_name::Spelling::LiteralDigest,
                     )?,
                     required: !result.nullable,
-                    cast_operand: source.ty != expr.ty,
+                    cast_operand: source.ty != expr.ty
+                        && !(input.nullable == result.nullable && precision_only),
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])

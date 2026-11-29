@@ -572,11 +572,37 @@ impl TypeKind {
                     }
             )
         };
+        let time = |ty: &Self| {
+            matches!(
+                ty,
+                Self::Time {
+                    zone: TimeZone::None,
+                    ..
+                }
+            )
+        };
+        let timestamp = |ty: &Self| {
+            matches!(
+                ty,
+                Self::Timestamp {
+                    zone: TimeZone::None,
+                    ..
+                }
+            )
+        };
         match (self, target) {
             (Self::Character { .. }, Self::Character { .. }) => !self.has_different_charset(target),
             (Self::Character { .. }, ty) | (ty, Self::Character { .. }) => {
-                numeric(ty) || matches!(ty, Self::Boolean {})
+                numeric(ty)
+                    || time(ty)
+                    || timestamp(ty)
+                    || matches!(ty, Self::Boolean {} | Self::Date {})
             }
+            (Self::Date {}, ty) | (ty, Self::Date {}) => {
+                matches!(ty, Self::Date {}) || timestamp(ty)
+            }
+            (source, target) if timestamp(source) => time(target) || timestamp(target),
+            (source, target) if time(source) => time(target),
             _ => numeric(self) && numeric(target),
         }
     }

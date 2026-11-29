@@ -47,6 +47,21 @@ COLUMN_CAST_CASES = {
                             " CAST(n AS DOUBLE), CAST(f AS DECIMAL(38,20)), CAST(f AS INT) FROM t;",
 }
 
+TEMPORAL_COLUMN_CAST_CASES = {
+    "clock_column_casts": "CREATE TABLE t(d DATE, t TIME, z TIMESTAMP NOT NULL, s VARCHAR);"
+                          " CREATE VIEW v AS SELECT CAST(d AS TIMESTAMP), CAST(z AS DATE),"
+                          " CAST(z AS TIME), CAST(d AS VARCHAR), CAST(t AS VARCHAR),"
+                          " CAST(z AS VARCHAR), CAST(s AS DATE), CAST(s AS TIME), s::TIMESTAMP FROM t;",
+    "clock_cast_precision": "CREATE TABLE t(a TIME(3), b TIMESTAMP(3));"
+                            " CREATE VIEW v AS SELECT CAST(a AS TIME), CAST(a AS TIME(0)),"
+                            " CAST(b AS TIMESTAMP), CAST(b AS TIMESTAMP(0)), CAST(b AS TIME(4)) FROM t;",
+    "clock_cast_identity": "CREATE TABLE t(a DATE NOT NULL, b TIME(3) NOT NULL, c TIMESTAMP(2));"
+                           " CREATE VIEW v AS SELECT CAST(a AS DATE), CAST(b AS TIME(3)),"
+                           " CAST(c AS TIMESTAMP(2)) FROM t;",
+    "clock_cast_filter": "CREATE TABLE t(a TIMESTAMP); CREATE VIEW v AS SELECT CAST(a AS DATE),"
+                         " CAST(a AS VARCHAR), CAST(a AS TIME(2)) FROM t WHERE a IS NULL;",
+}
+
 INTEGER_PROJECTION_CASES = {
     name: f"CREATE TABLE t({columns}); CREATE VIEW v AS SELECT {projection} FROM t{predicate};"
     for name, columns, projection, predicate in (
@@ -901,6 +916,7 @@ CASES = {
     **COLUMN_VALUE_CASES,
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **COLUMN_CAST_CASES,
+    **TEMPORAL_COLUMN_CAST_CASES,
     **NUMERIC_COLUMN_CASES,
     **INTEGER_PROJECTION_CASES,
     **INTEGER_COMPARISONS,
