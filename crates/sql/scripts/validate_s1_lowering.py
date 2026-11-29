@@ -19,7 +19,12 @@ from validate_bound_programs import (
 )
 
 CASES = {
-    **{name: BINDING_CASES[name] for name in ("comma_join", "cross_join", "true_join")},
+    **{name: BINDING_CASES[name] for name in (
+        "comma_join", "cross_join", "true_join", "binary_inner_join", "floating_join",
+    )},
+    "collection_key_join": "CREATE TABLE a(k MAP<INT, VARCHAR>, v INT); "
+                           "CREATE TABLE b(k MAP<INT, VARCHAR>, v INT); "
+                           "CREATE VIEW v AS SELECT b.v AS r, a.k FROM a JOIN b ON b.k = a.k;",
     "projected_self_join": "CREATE TABLE t(k BIGINT NOT NULL, v VARCHAR); CREATE VIEW v AS "
                            "SELECT l.v AS a, r.v AS b FROM t l JOIN t r ON r.k = l.k;",
     **SPLIT_CASES,

@@ -5,7 +5,7 @@ mod operators;
 use super::{
     projection::{expressions, input_schema, quote},
     select_sql::SelectSql,
-    source_table::{expression_range, Ids},
+    source_table::{expression_range, range, Ids, RowLayout},
     view::{scan_stream, Stream},
     Error,
 };
@@ -20,9 +20,15 @@ use feldera_sql_rel_model::{
 };
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy)]
+struct Equality {
+    left: usize,
+    right: usize,
+    nullable: bool,
+}
+
 struct Predicate {
-    /// Local ordinals of the equality columns in left and right input order.
-    keys: Option<[usize; 2]>,
+    equality: Option<Equality>,
     digest: String,
     position: Value,
 }
@@ -37,7 +43,7 @@ impl Predicate {
         if matches!(&expr.kind, ObjectKind::Literal { literal } if literal.value == (LiteralValue::Boolean { value: true }))
         {
             return Ok(Self {
-                keys: None,
+                equality: None,
                 digest: "true".into(),
                 position,
             });
@@ -65,18 +71,25 @@ impl Predicate {
                 return Err(Error("expected direct join key columns".into()));
             };
             let reference = &program.table.objects[object.0 as usize];
-            if program.table.type_table.types[reference.ty.0 as usize].nullable {
-                return Err(Error("nullable join keys require a non-null filter".into()));
-            }
-            Ok(reference.field as usize)
+            Ok((
+                reference.field as usize,
+                &program.table.type_table.types[reference.ty.0 as usize],
+            ))
         };
-        let (a, b) = (field(a)?, field(b)?);
+        let ((a, a_type), (b, b_type)) = (field(a)?, field(b)?);
+        if a_type.kind != b_type.kind {
+            return Err(Error("join keys require a common scalar type".into()));
+        }
         let (left, right) = (a.min(b), a.max(b));
         if left >= left_width || right < left_width {
             return Err(Error("expected a key from each join input".into()));
         }
         Ok(Self {
-            keys: Some([left, right - left_width]),
+            equality: Some(Equality {
+                left,
+                right: right - left_width,
+                nullable: a_type.nullable || b_type.nullable,
+            }),
             digest: format!("=(${a}, ${b})"),
             position,
         })
@@ -124,14 +137,14 @@ pub(super) fn lower(
     };
     let left_sql = from(&left)?;
     let right_sql = from(&right)?;
-    let from = if let Some([l, r]) = predicate.keys {
+    let from = if let Some(key) = predicate.equality {
         let left_key = lhs
             .columns
-            .get(l)
+            .get(key.left)
             .ok_or_else(|| Error("left join key outside input".into()))?;
         let right_key = rhs
             .columns
-            .get(r)
+            .get(key.right)
             .ok_or_else(|| Error("right join key outside input".into()))?;
         format!(
             "FROM {left_sql} AS `t`\nINNER JOIN {right_sql} AS `t0` ON `t`.{} = `t0`.{}",
@@ -153,8 +166,26 @@ pub(super) fn lower(
         "digest":format!("LogicalJoin.(left=LogicalTableScan#{},right=LogicalTableScan#{},condition={digest},joinType=inner)",left.origin["relId"],right.origin["relId"]),
         "text":format!("LogicalJoin(condition=[{digest}], joinType=[inner])\n  {}\n  {}",scan_text(&left),scan_text(&right)),
         "sql":format!("SELECT *\n{from}"),"statefulSqlName":"a JOIN","origin":left.origin["origin"]});
-    let (operator, output_type) =
-        operators::lower(checkpoint, ids, [&left, &right], &predicate, &origin)?;
+    let cast_types = if let Some(key) = predicate.equality.filter(|key| key.nullable) {
+        let output = input_schema(program, root, schema)?;
+        let layout = RowLayout::new(&output, &program.table.type_table)?;
+        // Calcite converts the join result and the equality operand separately.
+        // A collection key owns its nested type even if the result has the same field.
+        Some([
+            layout.tuple(ids, &range(0, 0, 0, 0), true),
+            layout.column_type(ids, key.left),
+        ])
+    } else {
+        None
+    };
+    let (operator, output_type) = operators::lower(
+        checkpoint,
+        ids,
+        [&left, &right],
+        &predicate,
+        &origin,
+        cast_types,
+    )?;
     Ok(Stream {
         select: Some(SelectSql::joined(from, [&lhs, &rhs])),
         origin,
