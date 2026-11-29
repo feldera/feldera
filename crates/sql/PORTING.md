@@ -156,10 +156,16 @@ each workspace with the runtime lockfile, then builds all generated crates.
 The two resolved lockfiles must match. On Gen-2 this profile emits the circuit
 JSON that the runtime consumes.
 
+Use `--supervised` to measure the pipeline-profile compiler from process
+launch through atomic publication. It selects Rust parsing, binding and
+lowering. The benchmark requires a successful first attempt and verifies
+the compiler identities and published artifact digests. Add
+`--classic-build-target` to time the complete cycle through linking.
+
 ```sh
 python3 crates/sql/scripts/benchmark_bound_gen2.py query.sql /tmp/classic-pipeline-bench \
-  --engine classic --pipeline-profile --classic-build-target /tmp/feldera-cargo \
-  --cargo-profile optimized --rust-lowering --rust-optimizer-passes \
+  --engine classic --supervised --classic-build-target /tmp/feldera-cargo \
+  --cargo-profile optimized --rust-optimizer-passes \
   --driver "$compiler" --comparator target/release/sql-difftest \
   --classpath "$classpath" --revision "$(git rev-parse HEAD)"
 ```

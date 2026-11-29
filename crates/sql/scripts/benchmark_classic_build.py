@@ -25,9 +25,10 @@ def prepare_template(directory):
                     "--depth", "0", "--features", "catalog"], stdout=subprocess.DEVNULL, check=True)
 
 
-def build(template, artifacts, shared_build_dir, target_dir, profile):
+def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None):
     start = time.perf_counter_ns()
-    project = artifacts / "package"
+    work_dir = artifacts if work_dir is None else work_dir
+    project = work_dir / "package"
     if template is None:
         shutil.copytree(artifacts / "rust", project)
         shutil.copyfile(TEMPLATE.parents[1] / "Cargo.lock", project / "Cargo.lock")
@@ -42,7 +43,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile):
         flags = ["--locked", "--features", "catalog", "--bin", "sql_pipeline"]
         generated = {(project / "Cargo.toml").resolve()}
     manifest = (project / "Cargo.toml").resolve()
-    log = artifacts / "cargo.jsonl"
+    log = work_dir / "cargo.jsonl"
     with log.open("xb") as stream:
         subprocess.run(["cargo", "build", "--offline", *flags, "--profile", profile, "--manifest-path", manifest,
                         "--target-dir", target_dir, "--message-format=json-render-diagnostics"], check=True,
