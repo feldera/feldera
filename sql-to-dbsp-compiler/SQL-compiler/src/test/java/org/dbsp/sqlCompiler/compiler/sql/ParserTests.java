@@ -72,15 +72,20 @@ public class ParserTests {
 
     @Test
     public void substitutionSampleName() throws SqlParseException {
-        SqlToRelCompiler compiler = this.getCompiler();
         String prefix = "SELECT X'AB' FROM t TABLESAMPLE SUBSTITUTE(";
-        SqlParseException error = Assert.assertThrows(SqlParseException.class,
-                () -> compiler.parse(prefix + "X'CD')"));
-        Assert.assertEquals(1, error.getPos().getLineNum());
-        Assert.assertEquals(prefix.length() + 1, error.getPos().getColumnNum());
-        Assert.assertEquals(prefix.length() + 5, error.getPos().getEndColumnNum());
-        Assert.assertTrue(error.getMessage(), error.getMessage().contains("character"));
+        // The error is at the first binary literal, also when the name continues.
+        for (String binaryName : List.of("X'CD'", "X'CD' 'EF'")) {
+            // A compiler counts lines across its parse calls; a new one starts at line 1.
+            SqlToRelCompiler rejecting = this.getCompiler();
+            SqlParseException error = Assert.assertThrows(SqlParseException.class,
+                    () -> rejecting.parse(prefix + binaryName + ")"));
+            Assert.assertEquals(1, error.getPos().getLineNum());
+            Assert.assertEquals(prefix.length() + 1, error.getPos().getColumnNum());
+            Assert.assertEquals(prefix.length() + 5, error.getPos().getEndColumnNum());
+            Assert.assertTrue(error.getMessage(), error.getMessage().contains("character"));
+        }
 
+        SqlToRelCompiler compiler = this.getCompiler();
         SqlNode sample = compiler.parse(prefix + "'sample')");
         SqlNode continued = compiler.parse(prefix + "'sam'\n'ple')");
         Assert.assertEquals(sample.toString(), continued.toString());
