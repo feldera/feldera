@@ -158,6 +158,10 @@ pub enum Token {
     RParen,
     /// Period (used for compound identifiers or projections into nested types)
     Period,
+    /// Double period `..`
+    DoublePeriod,
+    /// A Calcite collation name, such as `UTF-8$en_US`.
+    CollationName(String),
     /// Colon `:`
     Colon,
     /// DoubleColon `::` (used for casting in PostgreSQL)
@@ -349,6 +353,8 @@ impl fmt::Display for Token {
             Token::LParen => f.write_str("("),
             Token::RParen => f.write_str(")"),
             Token::Period => f.write_str("."),
+            Token::DoublePeriod => f.write_str(".."),
+            Token::CollationName(name) => f.write_str(name),
             Token::Colon => f.write_str(":"),
             Token::DoubleColon => f.write_str("::"),
             Token::Assignment => f.write_str(":="),
@@ -814,6 +820,8 @@ impl core::error::Error for TokenizerError {}
 
 #[derive(Clone)]
 struct State<'a> {
+    // A failed collation lookahead also rules out every shorter suffix it scanned.
+    collation_checked_to: usize,
     byte_offset: usize,
     peekable: Peekable<Chars<'a>>,
     line: u64,
@@ -1060,6 +1068,13 @@ impl<'a> Tokenizer<'a> {
         mut mapper: impl FnMut(TokenWithSpan) -> TokenWithSpan,
     ) -> Result<(), TokenizerError> {
         let mut state = State {
+            collation_checked_to: if self.dialect.recognizes_calcite_collation_names()
+                && self.query.contains('$')
+            {
+                0
+            } else {
+                usize::MAX
+            },
             byte_offset: 0,
             peekable: self.query.chars().peekable(),
             line: 1,
@@ -1163,6 +1178,11 @@ impl<'a> Tokenizer<'a> {
 
         // Create a state for tracking position within the hint
         let mut state = State {
+            collation_checked_to: if self.dialect.recognizes_calcite_collation_names() {
+                0
+            } else {
+                usize::MAX
+            },
             byte_offset: 0,
             peekable: hint_content.chars().peekable(),
             line: span.start.line,
@@ -1284,6 +1304,7 @@ impl<'a> Tokenizer<'a> {
         // TODO: implement parsing of exponent here
         if word.chars().all(|x| x.is_ascii_digit() || x == '.') {
             let mut inner_state = State {
+                collation_checked_to: usize::MAX,
                 byte_offset: 0,
                 peekable: word.chars().peekable(),
                 line: 0,
@@ -1305,6 +1326,11 @@ impl<'a> Tokenizer<'a> {
         prev_token: Option<&Token>,
         prev_non_ws_token: Option<&Token>,
     ) -> Result<Option<Token>, TokenizerError> {
+        if chars.byte_offset >= chars.collation_checked_to {
+            if let Some(name) = self.calcite_collation_name(chars) {
+                return Ok(Some(Token::CollationName(name)));
+            }
+        }
         match chars.peek() {
             Some(&ch) => match ch {
                 ch if prev_token == Some(&Token::Period)
@@ -2158,6 +2184,17 @@ impl<'a> Tokenizer<'a> {
                     Ok(Some(Token::Placeholder(format!("?{s}"))))
                 }
 
+                // A lone dollar marks the end of a row pattern. Longer spellings
+                // are ordinary identifiers in dialects that admit a leading dollar.
+                '$' if self.dialect.recognizes_calcite_collation_names()
+                    && !chars
+                        .peekable
+                        .clone()
+                        .nth(1)
+                        .is_some_and(|c| self.dialect.is_identifier_part(c)) =>
+                {
+                    self.consume_and_return(chars, Token::Char('$'))
+                }
                 // identifier or keyword
                 ch if self.dialect.is_identifier_start(ch) => {
                     self.tokenize_identifier_or_keyword([ch], chars)
@@ -2338,6 +2375,59 @@ impl<'a> Tokenizer<'a> {
         })
     }
 
+    /// An unquoted name wins ties with COLLATION_ID. Only a name containing
+    /// punctuation before its dollar-delimited locale can therefore win.
+    fn calcite_collation_name(&self, chars: &mut State) -> Option<String> {
+        let start = chars.byte_offset;
+        let source = &self.query[start..];
+        let letter = |c| {
+            matches!(c, '$' | '_' | 'A'..='Z' | 'a'..='z'
+            | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{1fff}'
+            | '\u{3040}'..='\u{318f}' | '\u{3300}'..='\u{337f}' | '\u{3400}'..='\u{3d2d}'
+            | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+        };
+        if !chars
+            .peek()
+            .is_some_and(|&c| letter(c) || c.is_ascii_digit())
+        {
+            return None;
+        }
+
+        // The locale contains letters. The optional strength accepts digits
+        // too. A dollar is also a letter, so track both interpretations.
+        let mut punctuation = false;
+        let mut locale_start = false;
+        let mut in_locale = false;
+        let mut strength_start = false;
+        let mut in_strength = false;
+        let mut end = 0;
+        for (offset, ch) in source.char_indices() {
+            let is_letter = letter(ch);
+            let is_alnum = is_letter || ch.is_ascii_digit();
+            if !is_alnum && !matches!(ch, '.' | ':' | '-') {
+                break;
+            }
+            let next = offset + ch.len_utf8();
+            chars.collation_checked_to = start + next;
+            in_strength = is_alnum && (in_strength || strength_start);
+            strength_start = in_locale && ch == '$';
+            in_locale = is_letter && (in_locale || locale_start);
+            locale_start = punctuation && ch == '$';
+            punctuation |= !is_alnum;
+            if in_locale || in_strength {
+                end = next;
+            }
+        }
+        if end == 0 {
+            return None;
+        }
+        let name = &source[..end];
+        for _ in name.chars() {
+            chars.next();
+        }
+        Some(name.to_owned())
+    }
+
     fn calcite_numeric_token(&self, chars: &mut State) -> Token {
         let mut text = peeking_take_while(chars, |ch| ch.is_ascii_digit());
         let mut can_be_identifier = true;
@@ -2346,6 +2436,10 @@ impl<'a> Tokenizer<'a> {
             text.push('.');
             text += &peeking_take_while(chars, |ch| ch.is_ascii_digit());
             if text == "." {
+                if chars.peek() == Some(&'.') {
+                    chars.next();
+                    return Token::DoublePeriod;
+                }
                 return Token::Period;
             }
             can_be_identifier = false;
@@ -4240,6 +4334,7 @@ mod tests {
     fn check_unescape(s: &str, expected: Option<&str>) {
         let s = format!("'{s}'");
         let mut state = State {
+            collation_checked_to: usize::MAX,
             byte_offset: 0,
             peekable: s.chars().peekable(),
             line: 0,

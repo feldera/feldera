@@ -163,3 +163,8 @@ ownership of its left operand. Feldera uses this for SQL period comparisons.
 The AST distinguishes each operator, including IMMEDIATELY PRECEDES and
 IMMEDIATELY SUCCEEDS. A scalar EXISTS operand survives parsing so the binder
 can validate it. A subquery operand retains the existing EXISTS representation.
+
+The Calcite tokenizer distinguishes a lone row-pattern dollar from a
+dollar-prefixed identifier and recognizes punctuated collation names and the
+double-period token. The formatter separates qualified dollar-bearing names
+from the preceding period so the output still tokenizes as a qualified name.

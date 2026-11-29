@@ -50,7 +50,16 @@ pub(crate) fn display(table: &CreateTable, f: &mut fmt::Formatter<'_>) -> fmt::R
 }
 
 pub(super) fn declaration(parser: &mut Parser, replace: bool) -> Result<Statement, ParserError> {
-    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    if !crate::reserved::starts_identifier(&parser.peek_token_ref().token) {
+        return Err(crate::diagnostic::located(
+            "expected a table name or IF NOT EXISTS",
+            parser.get_current_token().span,
+        ));
+    }
+    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT]);
+    if if_not_exists {
+        parser.expect_keyword(Keyword::EXISTS)?;
+    }
     let name = compound_name(parser)?;
     parser.expect_token(&Token::LParen)?;
     let mut columns = Vec::new();

@@ -18572,6 +18572,7 @@ impl<'a> Parser<'a> {
     fn parse_base_pattern(&mut self) -> Result<MatchRecognizePattern, ParserError> {
         match self.next_token().token {
             Token::Caret => Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::Start)),
+            Token::Char('$') => Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::End)),
             Token::Placeholder(s) if s == "$" => {
                 Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::End))
             }

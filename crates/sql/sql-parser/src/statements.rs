@@ -24,6 +24,7 @@ pub enum Statement {
         scope: crate::SettingScope,
         statement: Box<UpstreamStatement>,
     },
+    CreateAggregate(Box<crate::CreateAggregate>),
     CreateType(Box<crate::CreateType>),
     ExplainPlan(ExplainPlan),
     DescribeTable {
@@ -159,10 +160,23 @@ fn parse_statement(
             1
         };
         let target = parser.peek_nth_token(offset);
+        let linear = matches!(&target.token, Token::Word(w)
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("LINEAR"));
+        if keyword_at(offset, Keyword::AGGREGATE)
+            || linear && keyword_at(offset + 1, Keyword::AGGREGATE)
+        {
+            return crate::CreateAggregate::parse(parser, linear)
+                .map(|decl| Statement::CreateAggregate(Box::new(decl)));
+        }
+        if linear {
+            return Err(super::diagnostic::located(
+                "expected LINEAR AGGREGATE",
+                target.span,
+            ));
+        }
         if !matches!(&target.token, Token::Word(word) if matches!(word.keyword,
             Keyword::LOCAL | Keyword::MATERIALIZED | Keyword::TABLE
-                | Keyword::VIEW | Keyword::INDEX | Keyword::TYPE | Keyword::FUNCTION
-                | Keyword::AGGREGATE))
+                | Keyword::VIEW | Keyword::INDEX | Keyword::TYPE | Keyword::FUNCTION))
         {
             return Err(super::diagnostic::at(
                 "CREATE modifier or target is outside the Feldera grammar",
@@ -298,6 +312,13 @@ impl Statement {
                 statement: node, ..
             } => node.as_mut(),
             Self::ExplainPlan(plan) => plan.statement.as_mut(),
+            Self::CreateAggregate(decl) => {
+                for parameter in &mut decl.signature.parameters {
+                    VisitMut::visit(&mut parameter.default, hints)?;
+                }
+                decl.visit(checks)?;
+                return decl.visit(&mut identifiers);
+            }
             Self::CreateType(ty) => {
                 ty.visit_fields(checks)?;
                 return ty.visit_fields(&mut identifiers);
@@ -335,6 +356,7 @@ impl Visit for Statement {
                 statement: node, ..
             } => node.visit(visitor),
             Self::ExplainPlan(plan) => plan.statement.visit(visitor),
+            Self::CreateAggregate(decl) => decl.visit(visitor),
             Self::CreateType(ty) => {
                 ty.name.visit(visitor)?;
                 ty.visit_fields(visitor)
@@ -373,6 +395,7 @@ impl fmt::Display for Statement {
                 UpstreamStatement::CreateTable(table) => super::ddl::table::display(table, f),
                 other => other.fmt(f),
             },
+            Self::CreateAggregate(decl) => decl.fmt(f),
             Self::CreateType(ty) => ty.fmt(f),
             Self::ExplainPlan(plan) => plan.fmt(f),
             Self::DescribeSchema(name) => write!(f, "DESCRIBE SCHEMA {name}"),

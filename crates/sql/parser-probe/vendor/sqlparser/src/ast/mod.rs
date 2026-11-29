@@ -452,16 +452,13 @@ impl From<Ident> for ObjectName {
     }
 }
 
-fn starts_with_digit(ident: &Ident) -> bool {
+fn needs_space_after_period(ident: &Ident) -> bool {
     ident.quote_style.is_none()
-        && ident
-            .value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_digit)
+        && (ident.value.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || ident.value.contains('$'))
 }
 
-/// Keep the period of a qualified name separate from a following digit.
+/// Keep a qualified name distinct from a decimal or a Calcite collation name.
 /// For example, Calcite reads `t. 1abc` as a name, but `.1` as a number.
 fn fmt_qualified_name<T: fmt::Display>(
     f: &mut fmt::Formatter,
@@ -480,7 +477,7 @@ fn fmt_qualified_name<T: fmt::Display>(
 impl fmt::Display for ObjectName {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         fmt_qualified_name(f, &self.0, |part| {
-            part.as_ident().is_some_and(starts_with_digit)
+            part.as_ident().is_some_and(needs_space_after_period)
         })
     }
 }
@@ -1753,7 +1750,7 @@ impl fmt::Display for AccessExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AccessExpr::Dot(expr) if is_number_expr(expr) => write!(f, " . {expr}"),
-            AccessExpr::Dot(Expr::Identifier(ident)) if starts_with_digit(ident) => {
+            AccessExpr::Dot(Expr::Identifier(ident)) if needs_space_after_period(ident) => {
                 write!(f, ". {ident}")
             }
             AccessExpr::Dot(expr) => write!(f, ".{expr}"),
@@ -2014,7 +2011,7 @@ impl fmt::Display for Expr {
             Expr::Identifier(s) => write!(f, "{s}"),
             Expr::Wildcard(_) => f.write_str("*"),
             Expr::QualifiedWildcard(prefix, _) => write!(f, "{prefix}.*"),
-            Expr::CompoundIdentifier(s) => fmt_qualified_name(f, s, starts_with_digit),
+            Expr::CompoundIdentifier(s) => fmt_qualified_name(f, s, needs_space_after_period),
             Expr::CompoundFieldAccess { root, access_chain } => {
                 write!(f, "{root}")?;
                 let mut prev_is_number = is_number_expr(root);

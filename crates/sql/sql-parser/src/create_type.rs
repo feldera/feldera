@@ -70,15 +70,10 @@ impl CreateType {
     }
 }
 
-fn attribute(parser: &mut Parser) -> Result<Attribute, ParserError> {
+pub(super) fn attribute(parser: &mut Parser) -> Result<Attribute, ParserError> {
     let name = identifier(parser)?;
     let data_type = parser.parse_data_type()?;
-    let nullable = if parser.parse_keyword(Keyword::NOT) {
-        parser.expect_keyword(Keyword::NULL)?;
-        Some(false)
-    } else {
-        parser.parse_keyword(Keyword::NULL).then_some(true)
-    };
+    let nullable = nullability(parser);
     let default = if parser.parse_keyword(Keyword::DEFAULT) {
         Some(parser.parse_expr()?)
     } else {
@@ -90,6 +85,14 @@ fn attribute(parser: &mut Parser) -> Result<Attribute, ParserError> {
         nullable,
         default,
     })
+}
+
+pub(super) fn nullability(parser: &mut Parser) -> Option<bool> {
+    if parser.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
+        Some(false)
+    } else {
+        parser.parse_keyword(Keyword::NULL).then_some(true)
+    }
 }
 
 impl fmt::Display for CreateType {
@@ -104,18 +107,25 @@ impl fmt::Display for CreateType {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{} {}", field.name, field.data_type)?;
-                    match field.nullable {
-                        Some(false) => f.write_str(" NOT NULL")?,
-                        Some(true) => f.write_str(" NULL")?,
-                        None => {}
-                    }
-                    if let Some(expr) = &field.default {
-                        write!(f, " DEFAULT {expr}")?;
-                    }
+                    field.fmt(f)?;
                 }
                 f.write_str(")")
             }
         }
+    }
+}
+
+impl fmt::Display for Attribute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.name, self.data_type)?;
+        match self.nullable {
+            Some(false) => f.write_str(" NOT NULL")?,
+            Some(true) => f.write_str(" NULL")?,
+            None => {}
+        }
+        if let Some(expr) = &self.default {
+            write!(f, " DEFAULT {expr}")?;
+        }
+        Ok(())
     }
 }

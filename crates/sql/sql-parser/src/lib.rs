@@ -23,6 +23,7 @@ pub use diagnostic::{SyntaxDiagnostic, syntax_diagnostic};
 mod expression_policy;
 mod interval;
 mod functions;
+pub use functions::{CreateAggregate, RoutineSignature};
 mod grammar;
 mod hints;
 mod lambda;
@@ -470,7 +471,11 @@ impl Dialect for FelderaDialect {
     }
 
     fn is_identifier_start(&self, ch: char) -> bool {
-        ch.is_alphabetic() || ch == '_'
+        ch.is_alphabetic() || matches!(ch, '_' | '$')
+    }
+
+    fn recognizes_calcite_collation_names(&self) -> bool {
+        true
     }
 
     fn is_identifier_part(&self, ch: char) -> bool {

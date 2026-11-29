@@ -448,6 +448,15 @@ Another 944 directed period and expression cases passed the same comparisons,
 as did the 2,136-case grammar suite. All 5,553 distinct frozen formatter
 outputs were byte-identical to the preceding run.
 
+Feldera aggregate declarations now use the same parameter grammar as functions.
+The formatter preserves `LINEAR`, nullability, defaults and quoted names. Dollar-prefixed
+identifiers such as `$__timefrom()` now work in expressions and declarations.
+Across 121 directed cases, the parsers agreed on every verdict, all 51 rejection
+diagnostics, and all 70 accepted ASTs after formatting. A separate run on 364
+documentation examples, shipped demos and benchmark queries matched all 305
+acceptances and their formatted ASTs. All 59 remaining inputs were rejected by
+both parsers. Seven rejection ranges still differed at this checkpoint.
+
 With the corrected pinned Java parser, all 8,571 original and formatted
 programs matched on parsed ASTs, bound schemas and diagnostics. Strict typed
 S1 comparison also matched all 8,571 programs across 29 shards, including

@@ -114,6 +114,43 @@ mod token_tests {
     }
 
     #[test]
+    fn dollars_in_names_and_collations_follow_longest_token_rules() {
+        for sql in [
+            "SELECT $1, $$, $$name$$, a$b FROM $events",
+            "SELECT eventtime BETWEEN $__timefrom() AND $__timeto() FROM spans",
+            "SELECT t. $name, t. a$b FROM t",
+            "CREATE TABLE $x($y INT)",
+            "SELECT /*+ $hint */ 1",
+        ] {
+            let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+            assert_eq!(
+                emit_statements(&parse(&formatted[0]).unwrap()).unwrap(),
+                formatted
+            );
+        }
+        for sql in [
+            "SELECT $",
+            "SELECT t.$name",
+            "SELECT a-b$en_US",
+            "CREATE TABLE ?(x INT)",
+        ] {
+            assert!(parse(sql).is_err(), "{sql}");
+        }
+        for (sql, expected) in [
+            ("t.$en1", "t.$en"),
+            ("t.x$12$en", "t.x$12$en"),
+            ("UTF-8$en_US$primary", "UTF-8$en_US$primary"),
+            ("a.b:c-d$e$f2", "a.b:c-d$e$f2"),
+        ] {
+            assert_eq!(
+                source_tokens(sql).unwrap()[0].token,
+                Token::CollationName(expected.to_owned())
+            );
+        }
+        assert_eq!(source_tokens("...").unwrap()[0].token, Token::DoublePeriod);
+    }
+
+    #[test]
     fn formatting_preserves_digit_leading_parts_of_qualified_names() {
         for sql in [
             "SELECT a. 001abc FROM t",

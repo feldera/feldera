@@ -80,7 +80,18 @@
      /// Unicode string literal: i.e: U&'first \000A second'
      UnicodeStringLiteral(String),
      /// Hexadecimal string literal: i.e.: X'deadbeef'
-@@ -313,6 +318,7 @@
+@@ -153,6 +158,10 @@
+     RParen,
+     /// Period (used for compound identifiers or projections into nested types)
+     Period,
++    /// Double period `..`
++    DoublePeriod,
++    /// A Calcite collation name, such as `UTF-8$en_US`.
++    CollationName(String),
+     /// Colon `:`
+     Colon,
+     /// DoubleColon `::` (used for casting in PostgreSQL)
+@@ -313,6 +322,7 @@
              Token::QuoteDelimitedStringLiteral(ref s) => s.fmt(f),
              Token::NationalQuoteDelimitedStringLiteral(ref s) => write!(f, "N{s}"),
              Token::EscapedStringLiteral(ref s) => write!(f, "E'{s}'"),
@@ -88,17 +99,28 @@
              Token::UnicodeStringLiteral(ref s) => write!(f, "U&'{s}'"),
              Token::HexStringLiteral(ref s) => write!(f, "X'{s}'"),
              Token::SingleQuotedByteStringLiteral(ref s) => write!(f, "B'{s}'"),
-@@ -806,7 +812,9 @@
+@@ -343,6 +353,8 @@
+             Token::LParen => f.write_str("("),
+             Token::RParen => f.write_str(")"),
+             Token::Period => f.write_str("."),
++            Token::DoublePeriod => f.write_str(".."),
++            Token::CollationName(name) => f.write_str(name),
+             Token::Colon => f.write_str(":"),
+             Token::DoubleColon => f.write_str("::"),
+             Token::Assignment => f.write_str(":="),
+@@ -806,7 +818,11 @@
  
  impl core::error::Error for TokenizerError {}
  
 +#[derive(Clone)]
  struct State<'a> {
++    // A failed collation lookahead also rules out every shorter suffix it scanned.
++    collation_checked_to: usize,
 +    byte_offset: usize,
      peekable: Peekable<Chars<'a>>,
      line: u64,
      col: u64,
-@@ -818,6 +826,7 @@
+@@ -818,6 +834,7 @@
          match self.peekable.next() {
              None => None,
              Some(s) => {
@@ -106,7 +128,7 @@
                  if s == '\n' {
                      self.line += 1;
                      self.col = 1;
-@@ -945,6 +954,8 @@
+@@ -945,6 +962,8 @@
  
  /// SQL Tokenizer
  pub struct Tokenizer<'a> {
@@ -115,7 +137,7 @@
      dialect: &'a dyn Dialect,
      query: &'a str,
      /// If true (the default), the tokenizer will un-escape literal
-@@ -953,6 +964,12 @@
+@@ -953,6 +972,12 @@
  }
  
  impl<'a> Tokenizer<'a> {
@@ -128,7 +150,7 @@
      /// Create a new SQL tokenizer for the specified SQL statement
      ///
      /// ```
-@@ -974,6 +991,8 @@
+@@ -974,6 +999,8 @@
              dialect,
              query,
              unescape: true,
@@ -137,31 +159,56 @@
          }
      }
  
-@@ -1041,6 +1060,7 @@
+@@ -1041,6 +1068,14 @@
          mut mapper: impl FnMut(TokenWithSpan) -> TokenWithSpan,
      ) -> Result<(), TokenizerError> {
          let mut state = State {
++            collation_checked_to: if self.dialect.recognizes_calcite_collation_names()
++                && self.query.contains('$')
++            {
++                0
++            } else {
++                usize::MAX
++            },
 +            byte_offset: 0,
              peekable: self.query.chars().peekable(),
              line: 1,
              col: 1,
-@@ -1143,6 +1163,7 @@
+@@ -1143,6 +1178,12 @@
  
          // Create a state for tracking position within the hint
          let mut state = State {
++            collation_checked_to: if self.dialect.recognizes_calcite_collation_names() {
++                0
++            } else {
++                usize::MAX
++            },
 +            byte_offset: 0,
              peekable: hint_content.chars().peekable(),
              line: span.start.line,
              col: span.start.column,
-@@ -1263,6 +1284,7 @@
+@@ -1263,6 +1304,8 @@
          // TODO: implement parsing of exponent here
          if word.chars().all(|x| x.is_ascii_digit() || x == '.') {
              let mut inner_state = State {
++                collation_checked_to: usize::MAX,
 +                byte_offset: 0,
                  peekable: word.chars().peekable(),
                  line: 0,
                  col: 0,
-@@ -1411,10 +1433,19 @@
+@@ -1283,6 +1326,11 @@
+         prev_token: Option<&Token>,
+         prev_non_ws_token: Option<&Token>,
+     ) -> Result<Option<Token>, TokenizerError> {
++        if chars.byte_offset >= chars.collation_checked_to {
++            if let Some(name) = self.calcite_collation_name(chars) {
++                return Ok(Some(Token::CollationName(name)));
++            }
++        }
+         match chars.peek() {
+             Some(&ch) => match ch {
+                 ch if prev_token == Some(&Token::Period)
+@@ -1411,10 +1459,19 @@
                      }
                  }
                  // PostgreSQL accepts "escape" string constants, which are an extension to the SQL standard.
@@ -182,7 +229,7 @@
                          Some('\'') => {
                              let s =
                                  self.tokenize_escaped_single_quoted_string(starting_loc, chars)?;
-@@ -1436,7 +1467,11 @@
+@@ -1436,7 +1493,11 @@
                          chars_clone.next(); // consume the '&' in the clone
                          if chars_clone.peek() == Some(&'\'') {
                              chars.next(); // consume the '&' in the original iterator
@@ -195,7 +242,7 @@
                              return Ok(Some(Token::UnicodeStringLiteral(s)));
                          }
                      }
-@@ -1563,6 +1598,9 @@
+@@ -1563,6 +1624,9 @@
                          Some(quote_start),
                      )))
                  }
@@ -205,7 +252,7 @@
                  // numbers and period
                  '0'..='9' | '.' => {
                      // ._ after a word is a field access, not a decimal point
-@@ -1750,7 +1788,9 @@
+@@ -1750,7 +1814,9 @@
                          Some('>') => {
                              chars.next();
                              match chars.peek() {
@@ -216,13 +263,11 @@
                                  _ => self.start_binop(chars, "->", Token::Arrow),
                              }
                          }
-@@ -1763,9 +1803,18 @@
+@@ -1763,9 +1829,18 @@
                      match chars.peek() {
                          Some('*') => {
                              chars.next(); // consume the '*', starting a multi-line comment
 -                            self.tokenize_multiline_comment(chars)
--                        }
--                        Some('/') if dialect_of!(self is SnowflakeDialect) => {
 +                            if self.dialect.supports_sql_hint_comments()
 +                                && chars.peek() == Some(&'+')
 +                            {
@@ -230,7 +275,8 @@
 +                            } else {
 +                                self.tokenize_multiline_comment(chars)
 +                            }
-+                        }
+                         }
+-                        Some('/') if dialect_of!(self is SnowflakeDialect) => {
 +                        Some('/')
 +                            if dialect_of!(self is SnowflakeDialect)
 +                                || self.dialect.supports_slash_line_comments() =>
@@ -238,10 +284,78 @@
                              chars.next(); // consume the second '/', starting a snowflake single-line comment
                              let comment = self.tokenize_single_line_comment(chars);
                              Ok(Some(Token::Whitespace(Whitespace::SingleLineComment {
-@@ -2289,6 +2338,52 @@
+@@ -2112,3 +2187,14 @@
++                // A lone dollar marks the end of a row pattern. Longer spellings
++                // are ordinary identifiers in dialects that admit a leading dollar.
++                '$' if self.dialect.recognizes_calcite_collation_names()
++                    && !chars
++                        .peekable
++                        .clone()
++                        .nth(1)
++                        .is_some_and(|c| self.dialect.is_identifier_part(c)) =>
++                {
++                    self.consume_and_return(chars, Token::Char('$'))
++                }
+                 // identifier or keyword
+                 ch if self.dialect.is_identifier_start(ch) => {
+                     self.tokenize_identifier_or_keyword([ch], chars)
+@@ -2289,6 +2375,109 @@
          })
      }
  
++    /// An unquoted name wins ties with COLLATION_ID. Only a name containing
++    /// punctuation before its dollar-delimited locale can therefore win.
++    fn calcite_collation_name(&self, chars: &mut State) -> Option<String> {
++        let start = chars.byte_offset;
++        let source = &self.query[start..];
++        let letter = |c| {
++            matches!(c, '$' | '_' | 'A'..='Z' | 'a'..='z'
++            | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{1fff}'
++            | '\u{3040}'..='\u{318f}' | '\u{3300}'..='\u{337f}' | '\u{3400}'..='\u{3d2d}'
++            | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
++        };
++        if !chars
++            .peek()
++            .is_some_and(|&c| letter(c) || c.is_ascii_digit())
++        {
++            return None;
++        }
++
++        // The locale contains letters. The optional strength accepts digits
++        // too. A dollar is also a letter, so track both interpretations.
++        let mut punctuation = false;
++        let mut locale_start = false;
++        let mut in_locale = false;
++        let mut strength_start = false;
++        let mut in_strength = false;
++        let mut end = 0;
++        for (offset, ch) in source.char_indices() {
++            let is_letter = letter(ch);
++            let is_alnum = is_letter || ch.is_ascii_digit();
++            if !is_alnum && !matches!(ch, '.' | ':' | '-') {
++                break;
++            }
++            let next = offset + ch.len_utf8();
++            chars.collation_checked_to = start + next;
++            in_strength = is_alnum && (in_strength || strength_start);
++            strength_start = in_locale && ch == '$';
++            in_locale = is_letter && (in_locale || locale_start);
++            locale_start = punctuation && ch == '$';
++            punctuation |= !is_alnum;
++            if in_locale || in_strength {
++                end = next;
++            }
++        }
++        if end == 0 {
++            return None;
++        }
++        let name = &source[..end];
++        for _ in name.chars() {
++            chars.next();
++        }
++        Some(name.to_owned())
++    }
++
 +    fn calcite_numeric_token(&self, chars: &mut State) -> Token {
 +        let mut text = peeking_take_while(chars, |ch| ch.is_ascii_digit());
 +        let mut can_be_identifier = true;
@@ -250,6 +364,10 @@
 +            text.push('.');
 +            text += &peeking_take_while(chars, |ch| ch.is_ascii_digit());
 +            if text == "." {
++                if chars.peek() == Some(&'.') {
++                    chars.next();
++                    return Token::DoublePeriod;
++                }
 +                return Token::Period;
 +            }
 +            can_be_identifier = false;
@@ -291,7 +409,7 @@
      fn tokenize_number_part(
          &self,
          chars: &mut State,
-@@ -2357,6 +2452,18 @@
+@@ -2357,6 +2546,18 @@
          s.push_str(&peeking_take_while(chars, |ch| {
              self.dialect.is_identifier_part(ch)
          }));
@@ -310,7 +428,7 @@
          s
      }
  
-@@ -2387,7 +2494,7 @@
+@@ -2387,7 +2588,7 @@
          starting_loc: Location,
          chars: &mut State,
      ) -> Result<String, TokenizerError> {
@@ -319,7 +437,7 @@
              return Ok(s);
          }
  
-@@ -2631,6 +2738,35 @@
+@@ -2631,6 +2832,35 @@
          self.tokenizer_error(error_loc, "Unterminated string literal")
      }
  
@@ -355,7 +473,7 @@
      fn tokenize_multiline_comment(
          &self,
          chars: &mut State,
-@@ -2724,6 +2860,7 @@
+@@ -2724,6 +2954,7 @@
      s
  }
  
@@ -363,10 +481,11 @@
  fn unescape_single_quoted_string(chars: &mut State<'_>) -> Option<String> {
      Unescape::new(chars).unescape()
  }
-@@ -4103,6 +4240,7 @@
+@@ -4103,6 +4334,8 @@
      fn check_unescape(s: &str, expected: Option<&str>) {
          let s = format!("'{s}'");
          let mut state = State {
++            collation_checked_to: usize::MAX,
 +            byte_offset: 0,
              peekable: s.chars().peekable(),
              line: 0,
@@ -1859,7 +1978,15 @@
          self.parse_table_sample(modifier).map(Some)
      }
  
-@@ -18359,12 +18695,18 @@
+@@ -18236,6 +18572,7 @@
+     fn parse_base_pattern(&mut self) -> Result<MatchRecognizePattern, ParserError> {
+         match self.next_token().token {
+             Token::Caret => Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::Start)),
++            Token::Char('$') => Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::End)),
+             Token::Placeholder(s) if s == "$" => {
+                 Ok(MatchRecognizePattern::Symbol(MatchRecognizeSymbol::End))
+             }
+@@ -18359,12 +18696,18 @@
  
      /// Parses a the timestamp version specifier (i.e. query historical data)
      pub fn maybe_parse_table_version(&mut self) -> Result<Option<TableVersion>, ParserError> {
@@ -1883,7 +2010,7 @@
                  return self.parse_table_version_changes().map(Some);
              } else if self.peek_keyword(Keyword::AT) || self.peek_keyword(Keyword::BEFORE) {
                  let func_name = self.parse_object_name(true)?;
-@@ -18498,7 +18840,7 @@
+@@ -18498,7 +18841,7 @@
          &mut self,
          lateral: IsLateral,
      ) -> Result<TableFactor, ParserError> {
@@ -1892,7 +2019,7 @@
          self.expect_token(&Token::RParen)?;
          let alias = self.maybe_parse_table_alias()?;
  
-@@ -18649,6 +18991,34 @@
+@@ -18649,6 +18992,34 @@
              None
          };
          self.expect_token(&Token::LParen)?;
@@ -1927,7 +2054,7 @@
          let value = self.parse_expr()?;
          self.expect_keyword_is(Keyword::FOR)?;
          let name = self.parse_identifier()?;
-@@ -18668,6 +19038,16 @@
+@@ -18668,6 +19039,16 @@
          })
      }
  
@@ -1944,7 +2071,7 @@
      /// Parse an object UNPIVOT table factor in FROM clause.
      ///
      /// Syntax:
-@@ -18692,6 +19072,9 @@
+@@ -18692,6 +19073,9 @@
  
      /// Parse a JOIN constraint (`NATURAL`, `ON <expr>`, `USING (...)`, or no constraint).
      pub fn parse_join_constraint(&mut self, natural: bool) -> Result<JoinConstraint, ParserError> {
@@ -1954,7 +2081,7 @@
          if natural {
              Ok(JoinConstraint::Natural)
          } else if self.parse_keyword(Keyword::ON) {
-@@ -20066,6 +20449,9 @@
+@@ -20066,6 +20450,9 @@
  
      /// Parse a single function argument, handling named and unnamed variants.
      pub fn parse_function_args(&mut self) -> Result<FunctionArg, ParserError> {
@@ -1964,7 +2091,7 @@
          // Parse the argument expression once, then check for a named-arg
          // operator. Parsing it speculatively and re-parsing on the unnamed
          // path is O(2^depth) on nested calls like `CAST(CASE (CAST(CASE (…`.
-@@ -20224,20 +20610,18 @@
+@@ -20224,20 +20611,18 @@
      /// FIRST_VALUE(x ORDER BY 1,2,3);
      /// FIRST_VALUE(x IGNORE NULL);
      /// ```
@@ -1993,7 +2120,7 @@
  
          if self.consume_token(&Token::RParen) {
              return Ok(FunctionArgumentList {
-@@ -20261,7 +20645,7 @@
+@@ -20261,7 +20646,7 @@
              clauses.push(FunctionArgumentClause::Where(self.parse_expr()?));
          }
  
@@ -2002,7 +2129,7 @@
              if let Some(null_treatment) = self.parse_null_treatment()? {
                  clauses.push(FunctionArgumentClause::IgnoreOrRespectNulls(null_treatment));
              }
-@@ -20293,25 +20677,23 @@
+@@ -20293,25 +20678,23 @@
              )))
          }
  
@@ -2037,7 +2164,7 @@
  
          self.expect_token(&Token::RParen)?;
          Ok(FunctionArgumentList {
-@@ -20321,7 +20703,27 @@
+@@ -20321,7 +20704,27 @@
          })
      }
  
@@ -2066,7 +2193,7 @@
          if self.parse_keywords(&[Keyword::ABSENT, Keyword::ON, Keyword::NULL]) {
              Some(JsonNullClause::AbsentOnNull)
          } else if self.parse_keywords(&[Keyword::NULL, Keyword::ON, Keyword::NULL]) {
-@@ -20342,7 +20744,8 @@
+@@ -20342,7 +20745,8 @@
          }
      }
  
@@ -2076,7 +2203,7 @@
          let loc = self.peek_token_ref().span.start;
          match (
              self.parse_keyword(Keyword::ALL),
-@@ -20357,6 +20760,9 @@
+@@ -20357,6 +20761,9 @@
  
      /// Parse a comma-delimited list of projections after SELECT
      pub fn parse_select_item(&mut self) -> Result<SelectItem, ParserError> {
@@ -2086,7 +2213,7 @@
          let prefix = self
              .parse_one_of_keywords(
                  self.dialect
-@@ -20513,7 +20919,14 @@
+@@ -20513,7 +20920,14 @@
      pub fn parse_optional_select_item_exclude(
          &mut self,
      ) -> Result<Option<ExcludeSelectItem>, ParserError> {
@@ -2102,7 +2229,7 @@
              if self.consume_token(&Token::LParen) {
                  let columns =
                      self.parse_comma_separated(|parser| parser.parse_object_name(false))?;
-@@ -20615,7 +21028,7 @@
+@@ -20615,7 +21029,7 @@
          let ident = self.parse_identifier()?;
          Ok(ReplaceSelectElement {
              expr,
@@ -2111,7 +2238,7 @@
              as_keyword,
          })
      }
-@@ -20966,6 +21379,9 @@
+@@ -20966,6 +21380,9 @@
          allow_empty: bool,
          value_keyword: bool,
      ) -> Result<Values, ParserError> {
@@ -2121,7 +2248,7 @@
          let mut explicit_row = false;
  
          let rows = self.parse_comma_separated(|parser| {
-@@ -21908,8 +22324,7 @@
+@@ -21908,8 +22325,7 @@
                          | Keyword::ORDER
                          | Keyword::ROWS
                          | Keyword::RANGE
@@ -2131,7 +2258,7 @@
              {
                  self.parse_optional_ident()?
              }
-@@ -22405,8 +22820,8 @@
+@@ -22405,8 +22821,8 @@
  
      /// Returns true if the next keyword indicates a sub query, i.e. SELECT or WITH
      fn peek_sub_query(&mut self) -> bool {
@@ -3331,20 +3458,17 @@
  };
  
  use crate::ast::helpers::key_value_options::KeyValueOptions;
-@@ -450,9 +452,36 @@
+@@ -450,9 +452,33 @@
      }
  }
  
-+fn starts_with_digit(ident: &Ident) -> bool {
++fn needs_space_after_period(ident: &Ident) -> bool {
 +    ident.quote_style.is_none()
-+        && ident
-+            .value
-+            .as_bytes()
-+            .first()
-+            .is_some_and(u8::is_ascii_digit)
++        && (ident.value.as_bytes().first().is_some_and(u8::is_ascii_digit)
++            || ident.value.contains('$'))
 +}
 +
-+/// Keep the period of a qualified name separate from a following digit.
++/// Keep a qualified name distinct from a decimal or a Calcite collation name.
 +/// For example, Calcite reads `t. 1abc` as a name, but `.1` as a number.
 +fn fmt_qualified_name<T: fmt::Display>(
 +    f: &mut fmt::Formatter,
@@ -3364,12 +3488,12 @@
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 -        write!(f, "{}", display_separated(&self.0, "."))
 +        fmt_qualified_name(f, &self.0, |part| {
-+            part.as_ident().is_some_and(starts_with_digit)
++            part.as_ident().is_some_and(needs_space_after_period)
 +        })
      }
  }
  
-@@ -559,6 +588,13 @@
+@@ -559,6 +585,13 @@
  
  impl fmt::Display for Interval {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -3383,7 +3507,7 @@
          let value = self.value.as_ref();
          match (
              &self.leading_field,
-@@ -575,11 +611,11 @@
+@@ -575,11 +608,11 @@
                  assert!(self.last_field.is_none());
                  write!(
                      f,
@@ -3397,7 +3521,7 @@
                  if let Some(leading_field) = &self.leading_field {
                      write!(f, " {leading_field}")?;
                  }
-@@ -596,6 +632,17 @@
+@@ -596,6 +629,17 @@
              }
          }
      }
@@ -3415,7 +3539,7 @@
  }
  
  /// A field definition within a struct
-@@ -609,6 +656,12 @@
+@@ -609,6 +653,12 @@
      pub field_name: Option<Ident>,
      /// The field data type.
      pub field_type: DataType,
@@ -3428,7 +3552,7 @@
      /// Struct field options (e.g., `OPTIONS(...)` on BigQuery).
      /// See [BigQuery](https://cloud.google.com/bigquery/docs/reference/standard-sql/data-definition-language#column_name_and_column_schema)
      pub options: Option<Vec<SqlOption>>,
-@@ -617,9 +670,11 @@
+@@ -617,9 +667,11 @@
  impl fmt::Display for StructField {
      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
          if let Some(name) = &self.field_name {
@@ -3443,7 +3567,7 @@
          }
          if let Some(options) = &self.options {
              write!(f, " OPTIONS({})", display_separated(options, ", "))
-@@ -674,11 +729,30 @@
+@@ -674,11 +726,30 @@
  pub struct Map {
      /// Entries of the map as key/value pairs.
      pub entries: Vec<MapEntry>,
@@ -3475,7 +3599,7 @@
      }
  }
  
-@@ -925,6 +999,23 @@
+@@ -925,6 +996,23 @@
                  Ok(())
              }
          }
@@ -3499,7 +3623,7 @@
      }
  }
  
-@@ -1008,6 +1099,17 @@
+@@ -1008,6 +1096,17 @@
      IsUnknown(Box<Expr>),
      /// `IS NOT UNKNOWN` operator
      IsNotUnknown(Box<Expr>),
@@ -3517,7 +3641,7 @@
      /// `IS DISTINCT FROM` operator
      IsDistinctFrom(Box<Expr>, Box<Expr>),
      /// `IS NOT DISTINCT FROM` operator
-@@ -1045,6 +1147,8 @@
+@@ -1045,6 +1144,8 @@
      },
      /// `<expr> [ NOT ] BETWEEN <low> AND <high>`
      Between {
@@ -3526,7 +3650,7 @@
          /// Expression being compared.
          expr: Box<Expr>,
          /// `true` when the `NOT` modifier is present.
-@@ -1112,6 +1216,8 @@
+@@ -1112,6 +1213,8 @@
          pattern: Box<Expr>,
          /// true for REGEXP, false for RLIKE (no difference in semantics)
          regexp: bool,
@@ -3535,7 +3659,7 @@
      },
      /// `ANY` operation e.g. `foo > ANY(bar)`, comparison operator is one of `[=, >, <, =>, =<, !=]`
      /// <https://docs.snowflake.com/en/sql-reference/operators-subquery#all-any>
-@@ -1220,6 +1326,15 @@
+@@ -1220,6 +1323,15 @@
          /// The CEIL/FLOOR kind (datetime field or scale).
          field: CeilFloorKind,
      },
@@ -3551,7 +3675,7 @@
      /// ```sql
      /// POSITION(<expr> in <expr>)
      /// ```
-@@ -1292,6 +1407,10 @@
+@@ -1292,6 +1404,10 @@
      Nested(Box<Expr>),
      /// A literal value, such as string, number, date or NULL
      Value(ValueWithSpan),
@@ -3562,7 +3686,7 @@
      /// Prefixed expression, e.g. introducer strings, projection prefix
      /// <https://dev.mysql.com/doc/refman/8.0/en/charset-introducer.html>
      /// <https://docs.snowflake.com/en/sql-reference/constructs/connect-by>
-@@ -1308,6 +1427,13 @@
+@@ -1308,6 +1424,13 @@
      TypedString(TypedString),
      /// Scalar function call e.g. `LEFT(foo, 5)`
      Function(Function),
@@ -3576,7 +3700,7 @@
      /// `CASE [<operand>] WHEN <condition> THEN <result> ... [ELSE <result>] END`
      ///
      /// Note we only recognize a complete single expression as `<condition>`,
-@@ -1333,9 +1459,89 @@
+@@ -1333,9 +1456,89 @@
          /// Whether the `EXISTS` is negated (`NOT EXISTS`).
          negated: bool,
      },
@@ -3666,7 +3790,7 @@
      /// The `GROUPING SETS` expr.
      GroupingSets(Vec<Vec<Expr>>),
      /// The `CUBE` expr.
-@@ -1390,6 +1596,13 @@
+@@ -1390,6 +1593,13 @@
      Array(Array),
      /// An interval expression e.g. `INTERVAL '1' YEAR`
      Interval(Interval),
@@ -3680,26 +3804,26 @@
      /// `MySQL` specific text search function [(1)].
      ///
      /// Syntax:
-@@ -1540,6 +1753,9 @@
+@@ -1540,6 +1750,9 @@
      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
          match self {
              AccessExpr::Dot(expr) if is_number_expr(expr) => write!(f, " . {expr}"),
-+            AccessExpr::Dot(Expr::Identifier(ident)) if starts_with_digit(ident) => {
++            AccessExpr::Dot(Expr::Identifier(ident)) if needs_space_after_period(ident) => {
 +                write!(f, ". {ident}")
 +            }
              AccessExpr::Dot(expr) => write!(f, ".{expr}"),
              AccessExpr::Subscript(subscript) => write!(f, "[{subscript}]"),
          }
-@@ -1798,7 +2014,7 @@
+@@ -1798,7 +2011,7 @@
              Expr::Identifier(s) => write!(f, "{s}"),
              Expr::Wildcard(_) => f.write_str("*"),
              Expr::QualifiedWildcard(prefix, _) => write!(f, "{prefix}.*"),
 -            Expr::CompoundIdentifier(s) => write!(f, "{}", display_separated(s, ".")),
-+            Expr::CompoundIdentifier(s) => fmt_qualified_name(f, s, starts_with_digit),
++            Expr::CompoundIdentifier(s) => fmt_qualified_name(f, s, needs_space_after_period),
              Expr::CompoundFieldAccess { root, access_chain } => {
                  write!(f, "{root}")?;
                  let mut prev_is_number = is_number_expr(root);
-@@ -1819,6 +2035,22 @@
+@@ -1819,6 +2032,22 @@
              Expr::IsNotNull(ast) => write!(f, "{ast} IS NOT NULL"),
              Expr::IsUnknown(ast) => write!(f, "{ast} IS UNKNOWN"),
              Expr::IsNotUnknown(ast) => write!(f, "{ast} IS NOT UNKNOWN"),
@@ -3722,7 +3846,7 @@
              Expr::IsJson {
                  expr,
                  kind,
-@@ -1852,15 +2084,21 @@
+@@ -1852,15 +2081,21 @@
                  target
              ),
              Expr::Between {
@@ -3745,7 +3869,7 @@
                  low,
                  high
              ),
-@@ -1920,14 +2158,16 @@
+@@ -1920,14 +2155,16 @@
                  expr,
                  pattern,
                  regexp,
@@ -3770,7 +3894,7 @@
              Expr::IsNormalized {
                  expr,
                  form,
-@@ -2005,6 +2245,7 @@
+@@ -2005,6 +2242,7 @@
                      }
                  }
                  UnaryOperator::Not
@@ -3778,7 +3902,7 @@
                  | UnaryOperator::BitwiseNot
                  | UnaryOperator::Hash
                  | UnaryOperator::AtDashAt
-@@ -2109,13 +2350,52 @@
+@@ -2109,13 +2347,52 @@
                  CeilFloorKind::DateTimeField(dt_field) => write!(f, "FLOOR({expr} TO {dt_field})"),
                  CeilFloorKind::Scale(s) => write!(f, "FLOOR({expr}, {s})"),
              },
@@ -3832,7 +3956,7 @@
              Expr::Case {
                  case_token: _,
                  end_token: _,
-@@ -2148,13 +2428,70 @@
+@@ -2148,13 +2425,70 @@
                  subquery
              ),
              Expr::Subquery(s) => write!(f, "({s})"),
@@ -3904,7 +4028,7 @@
                  }
                  write!(f, ")")
              }
-@@ -2290,6 +2627,7 @@
+@@ -2290,6 +2624,7 @@
              } => {
                  write!(f, "{timestamp} AT TIME ZONE {time_zone}")
              }
@@ -3912,7 +4036,7 @@
              Expr::Interval(interval) => {
                  write!(f, "{interval}")
              }
-@@ -2413,6 +2751,9 @@
+@@ -2413,6 +2748,9 @@
              } else {
                  write!(f, "{} {}", window_frame.units, window_frame.start_bound)?;
              }
@@ -3922,7 +4046,7 @@
          }
          Ok(())
      }
-@@ -2435,7 +2776,34 @@
+@@ -2435,7 +2773,34 @@
      /// indicates the shorthand form (e.g. `ROWS 1 PRECEDING`), which must
      /// behave the same as `end_bound = WindowFrameBound::CurrentRow`.
      pub end_bound: Option<WindowFrameBound>,
@@ -3958,7 +4082,7 @@
  }
  
  impl Default for WindowFrame {
-@@ -2447,6 +2815,7 @@
+@@ -2447,6 +2812,7 @@
              units: WindowFrameUnits::Range,
              start_bound: WindowFrameBound::Preceding(None),
              end_bound: None,
@@ -3966,7 +4090,7 @@
          }
      }
  }
-@@ -2495,6 +2864,17 @@
+@@ -2495,6 +2861,17 @@
              NullTreatment::RespectNulls => "RESPECT NULLS",
          })
      }
@@ -3984,7 +4108,7 @@
  }
  
  /// Specifies [WindowFrame]'s `start_bound` and `end_bound`
-@@ -8121,6 +8501,27 @@
+@@ -8121,6 +8498,27 @@
  #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
  /// Expression forms allowed as a function argument.
  pub enum FunctionArgExpr {
@@ -4012,7 +4136,7 @@
      /// A normal expression argument.
      Expr(Expr),
      /// Qualified wildcard, e.g. `alias.*` or `schema.table.*`.
-@@ -8146,6 +8547,18 @@
+@@ -8146,6 +8544,18 @@
  impl fmt::Display for FunctionArgExpr {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
          match self {
@@ -4031,7 +4155,7 @@
              FunctionArgExpr::Expr(expr) => write!(f, "{expr}"),
              FunctionArgExpr::QualifiedWildcard(prefix) => write!(f, "{prefix}.*"),
              FunctionArgExpr::Wildcard => f.write_str("*"),
-@@ -8371,6 +8784,8 @@
+@@ -8371,6 +8781,8 @@
      /// The arguments to the function, including any options specified within the
      /// delimiting parentheses.
      pub args: FunctionArguments,
@@ -4040,7 +4164,7 @@
      /// A clause used with certain aggregate functions to control the ordering
      /// within grouped sets before the function is applied.
      ///
-@@ -8389,7 +8804,7 @@
+@@ -8389,7 +8801,7 @@
      /// ```
      ///
      /// [Snowflake](https://docs.snowflake.com/en/sql-reference/functions/first_value)
@@ -4049,7 +4173,7 @@
      /// The `OVER` clause, indicating a window function call.
      pub over: Option<WindowType>,
  }
-@@ -8402,6 +8817,16 @@
+@@ -8402,6 +8814,16 @@
  
          write!(f, "{}{}{}", self.name, self.parameters, self.args)?;
  
@@ -4066,7 +4190,7 @@
          if !self.within_group.is_empty() {
              write!(
                  f,
-@@ -8414,7 +8839,7 @@
+@@ -8414,7 +8836,7 @@
              write!(f, " FILTER (WHERE {filter_cond})")?;
          }
  
@@ -4075,7 +4199,7 @@
              write!(f, " {null_treatment}")?;
          }
  
-@@ -8529,7 +8954,7 @@
+@@ -8529,7 +8951,7 @@
      /// The `SEPARATOR` clause to the [`GROUP_CONCAT`] function in MySQL.
      ///
      /// [`GROUP_CONCAT`]: https://dev.mysql.com/doc/refman/8.0/en/aggregate-functions.html#function_group-concat
@@ -4084,7 +4208,7 @@
      /// The `ON NULL` clause for some JSON functions.
      ///
      /// [MSSQL `JSON_ARRAY`](https://learn.microsoft.com/en-us/sql/t-sql/functions/json-array-transact-sql?view=sql-server-ver16)
-@@ -8540,6 +8965,14 @@
+@@ -8540,6 +8962,14 @@
      ///
      /// [`JSON_OBJECT`](https://www.postgresql.org/docs/current/functions-json.html#:~:text=json_object)
      JsonReturningClause(JsonReturningClause),
@@ -4099,7 +4223,7 @@
  }
  
  impl fmt::Display for FunctionArgumentClause {
-@@ -8557,6 +8990,12 @@
+@@ -8557,6 +8987,12 @@
              FunctionArgumentClause::Having(bound) => write!(f, "{bound}"),
              FunctionArgumentClause::Separator(sep) => write!(f, "SEPARATOR {sep}"),
              FunctionArgumentClause::JsonNullClause(null_clause) => write!(f, "{null_clause}"),
@@ -4112,7 +4236,7 @@
              FunctionArgumentClause::JsonReturningClause(returning_clause) => {
                  write!(f, "{returning_clause}")
              }
-@@ -8642,6 +9081,17 @@
+@@ -8642,6 +9078,17 @@
      TRADITIONAL,
      /// Tree-style explain output.
      TREE,
@@ -4130,7 +4254,7 @@
  }
  
  /// Optional type constraint for `IS JSON`.
-@@ -9156,6 +9606,14 @@
+@@ -9156,6 +9603,14 @@
  #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
  /// SQL option syntax used in table and server definitions.
  pub enum SqlOption {
@@ -4145,7 +4269,7 @@
      /// Clustered represents the clustered version of table storage for MSSQL.
      ///
      /// <https://learn.microsoft.com/en-us/sql/t-sql/statements/create-table-azure-sql-data-warehouse?view=aps-pdw-2016-au7#TableOptions>
-@@ -9206,6 +9664,7 @@
+@@ -9206,6 +9661,7 @@
  impl fmt::Display for SqlOption {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
          match self {
@@ -4153,7 +4277,7 @@
              SqlOption::Clustered(c) => write!(f, "{c}"),
              SqlOption::Ident(ident) => {
                  write!(f, "{ident}")
-@@ -11325,6 +11784,65 @@
+@@ -11325,6 +11781,65 @@
      pub show_options: ShowStatementOptions,
  }
  
@@ -4219,7 +4343,7 @@
  /// MSSQL's json null clause
  ///
  /// ```plaintext
-@@ -11391,6 +11909,32 @@
+@@ -11391,6 +11906,32 @@
      }
  }
  
@@ -4252,7 +4376,7 @@
  /// Represents the referenced table in an `INSERT INTO` statement
  #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
  #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-@@ -11403,6 +11947,25 @@
+@@ -11403,6 +11944,25 @@
      /// ```
      TableName(#[cfg_attr(feature = "visitor", visit(with = "visit_relation"))] ObjectName),
  
@@ -4278,7 +4402,7 @@
      /// Table specified as a function.
      /// Example:
      /// ```sql
-@@ -11426,6 +11989,20 @@
+@@ -11426,6 +11986,20 @@
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
          match self {
              Self::TableName(table_name) => write!(f, "{table_name}"),
@@ -4299,7 +4423,7 @@
              Self::TableFunction(func) => write!(f, "FUNCTION {func}"),
              Self::TableQuery(table_query) => write!(f, "({table_query})"),
          }
-@@ -12451,21 +13028,125 @@
+@@ -12451,21 +13025,125 @@
  #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
  #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
  #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -4440,7 +4564,7 @@
  }
  
  /// The commentary style of an [optimizer hint](OptimizerHint)
-@@ -12485,22 +13166,21 @@
+@@ -12485,22 +13163,21 @@
  }
  
  impl fmt::Display for OptimizerHint {
@@ -4742,7 +4866,7 @@
      /// Does the dialect tokenize `N'...'` as a national string literal?
      ///
      /// Dialects such as SQLite treat `N` as a plain identifier, so `N'foo'` is
-@@ -604,6 +610,12 @@
+@@ -604,6 +610,17 @@
          false
      }
  
@@ -4752,10 +4876,15 @@
 +        false
 +    }
 +
++    /// Does a dollar-delimited locale after a punctuated name form a collation token?
++    fn recognizes_calcite_collation_names(&self) -> bool {
++        false
++    }
++
      /// Returns true if a period directly after an identifier starts a tuple
      /// element access such as `t.1`, instead of the number `.1`.
      fn supports_tuple_element_access(&self) -> bool {
-@@ -638,6 +650,16 @@
+@@ -638,6 +655,16 @@
          false
      }
  
@@ -4772,7 +4901,7 @@
      /// Returns true if the dialect supports defining structs or objects using a
      /// syntax like `{'x': 1, 'y': 2, 'z': 3}`.
      fn supports_dictionary_syntax(&self) -> bool {
-@@ -648,6 +670,21 @@
+@@ -648,6 +675,21 @@
      /// syntax like `Map {1: 10, 2: 20}`.
      fn support_map_literal_syntax(&self) -> bool {
          false
@@ -4794,7 +4923,7 @@
      }
  
      /// Returns true if the dialect supports lambda functions, for example:
-@@ -753,7 +790,54 @@
+@@ -753,7 +795,54 @@
          false
      }
  
@@ -4850,7 +4979,7 @@
      fn supports_limit_comma(&self) -> bool {
          false
      }
-@@ -847,6 +931,16 @@
+@@ -847,6 +936,16 @@
          false
      }
  
@@ -4867,7 +4996,7 @@
      /// Return true if the dialect supports "FROM-first" inserts.
      ///
      /// Example:
-@@ -924,6 +1018,111 @@
+@@ -924,6 +1023,111 @@
      /// [MySQL](https://dev.mysql.com/doc/refman/8.4/en/select.html)
      fn supports_select_modifiers(&self) -> bool {
          false
@@ -4979,7 +5108,7 @@
      }
  
      /// Dialect-specific infix parser override
-@@ -938,5 +1137,10 @@
+@@ -938,5 +1142,10 @@
          _precedence: u8,
      ) -> Option<Result<Expr, ParserError>> {
          // return None to fall back to the default behavior
@@ -4990,7 +5119,7 @@
 +    fn parse_extra_binary_operator(&self, _parser: &mut Parser) -> Option<BinaryOperator> {
          None
      }
-@@ -1126,9 +1330,23 @@
+@@ -1126,9 +1335,23 @@
          None
      }
  
@@ -5014,7 +5143,7 @@
      }
  
      /// Dialect-specific column option parser override
-@@ -1446,6 +1664,27 @@
+@@ -1446,6 +1669,27 @@
          false
      }
  
@@ -5042,7 +5171,7 @@
      /// Returns true if the dialect supports nested comments
      /// e.g. `/* /* nested */ */`
      fn supports_nested_comments(&self) -> bool {
-@@ -1525,6 +1764,11 @@
+@@ -1525,6 +1769,11 @@
      /// Returns true if the dialect supports the `LOAD extension` statement
      fn supports_load_extension(&self) -> bool {
          false
@@ -5054,7 +5183,7 @@
      }
  
      /// Returns true if this dialect expects the `TOP` option
-@@ -1731,6 +1975,54 @@
+@@ -1731,6 +1980,54 @@
          false
      }
  
@@ -5109,7 +5238,7 @@
      /// Returns true if the specified keyword should be parsed as a table factor identifier.
      /// See [keywords::RESERVED_FOR_TABLE_FACTOR]
      fn is_table_factor(&self, kw: &Keyword, _parser: &mut Parser) -> bool {
-@@ -1750,6 +2042,11 @@
+@@ -1750,6 +2047,11 @@
          explicit || self.is_table_alias(kw, parser)
      }
  
@@ -5121,7 +5250,7 @@
      /// Returns true if a single-quoted string can name a select item, as in `SELECT 1 AS 'x'`.
      /// `explicit` is true when the alias follows `AS`.
      ///
-@@ -1767,6 +2064,62 @@
+@@ -1767,6 +2069,62 @@
          true
      }
  
@@ -5184,7 +5313,7 @@
      /// Returns true if this dialect supports querying historical table data
      /// by specifying which version of the data to query.
      fn supports_table_versioning(&self) -> bool {
-@@ -1777,6 +2130,11 @@
+@@ -1777,6 +2135,11 @@
      ///
      /// Postgres: <https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-ESCAPE>
      fn supports_string_escape_constant(&self) -> bool {

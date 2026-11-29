@@ -25,6 +25,9 @@ impl Dialect for HintDialect {
     fn is_identifier_start(&self, ch: char) -> bool {
         super::FelderaDialect.is_identifier_start(ch)
     }
+    fn recognizes_calcite_collation_names(&self) -> bool {
+        true
+    }
     fn is_identifier_part(&self, ch: char) -> bool {
         super::FelderaDialect.is_identifier_part(ch)
     }

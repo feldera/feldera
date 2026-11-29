@@ -616,6 +616,11 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Does a dollar-delimited locale after a punctuated name form a collation token?
+    fn recognizes_calcite_collation_names(&self) -> bool {
+        false
+    }
+
     /// Returns true if a period directly after an identifier starts a tuple
     /// element access such as `t.1`, instead of the number `.1`.
     fn supports_tuple_element_access(&self) -> bool {
