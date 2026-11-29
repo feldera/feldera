@@ -153,6 +153,14 @@ cases at optimization levels 0, 1 and 2. They cover integer remainder,
 operand casts, null predicates, and constant evaluation across projections.
 The default Gen-2 profile lowered 3,647 programs.
 
+At `67319922a`, four directed suites matched Java's S2 circuit and checkpoint
+envelope on all 1,692 cases involving repeated scans in set operations.
+They cover shared projections and filters, distinct inputs, bag multiplicity,
+and output column names at optimization levels 0, 1 and 2. Five existing set
+suites also matched on all 552 cases. Across the frozen classic population,
+the same 3,633 programs lowered with byte-identical checkpoints, and all
+3,591 executable programs passed the runtime replay.
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported
