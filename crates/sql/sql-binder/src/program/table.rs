@@ -21,7 +21,9 @@ mod wildcard;
 
 pub(super) use declarations::{Aliases, identifier};
 pub(super) use types::declare_type;
-pub(super) use types::{MAX_STRING_PRECISION, TypeSpelling, bind_null_cast, null_cast_type};
+pub(super) use types::{
+    MAX_STRING_PRECISION, TypeSpelling, bind_null_cast, located_null_cast_type, null_cast_type,
+};
 
 use super::{
     BoundQuery, QueryText, StatementText, append_boundary, append_schema, check_prelude, column,

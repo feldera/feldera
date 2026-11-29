@@ -689,6 +689,24 @@ fn retained_math_calls_keep_pi_names_overloads_and_strict_nulls() {
 }
 
 #[test]
+fn null_casts_warn_at_the_token_that_omits_decimal_precision() {
+    let sql = "CREATE VIEW v AS SELECT ROUND((NULL)::DECIMAL) AS v,\n    CAST(NULL AS /* type */ NUMERIC) AS n;";
+    for level in ["0", "2"] {
+        let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let messages = checkpoint["diagnostics"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        for (message, (line, start, end)) in messages.iter().zip([(1, 39, 45), (2, 29, 35)]) {
+            assert_eq!(message["type"], "DECIMAL precision and scale unspecified");
+            assert_eq!(message["range"]["start_line_number"], line);
+            assert_eq!(message["range"]["start_column"], start);
+            assert_eq!(message["range"]["end_column"], end);
+        }
+    }
+}
+
+#[test]
 fn except_all_chain_preserves_multiplicity_and_shared_inputs() {
     let a = "SELECT a FROM (VALUES (1,2), (1,3)) AS t(a,b)";
     let b = "SELECT b FROM (VALUES (1,2), (1,3)) AS t(a,b)";

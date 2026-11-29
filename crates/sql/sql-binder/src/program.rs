@@ -494,7 +494,7 @@ fn constant_operand(
             display,
         });
     }
-    if let Ok(cell) = literal::Cell::parse(expr) {
+    if let Ok(cell) = literal::Cell::parse_projection(program, tokens, expr) {
         let folded = !cell.needs_non_bmp_wrapper();
         let (root, ty) = cell.emit(program, tokens, expr)?;
         // The validator canonicalizes UUID literals in SELECT. INSERT keeps

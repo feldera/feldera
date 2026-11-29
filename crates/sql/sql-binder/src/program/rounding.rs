@@ -38,8 +38,10 @@ pub(super) fn fold(
             ));
         }
     };
-    let mut value = Operand::parse(value)?;
-    let mut places = places.map(|expr| Cell::parse(expr)).transpose()?;
+    let mut value = Operand::parse(program, tokens, value)?;
+    let mut places = places
+        .map(|expr| Cell::parse_projection(program, tokens, expr))
+        .transpose()?;
     let digits = match &places {
         None => Some(0),
         Some(scale) => scale.as_nullable_integer()?,

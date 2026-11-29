@@ -373,22 +373,52 @@ impl Cell {
         })
     }
 
+    pub(super) fn parse_projection(
+        program: &mut Program,
+        tokens: &DeclarationTokens<'_>,
+        expr: &Expr,
+    ) -> Result<Self, Failure> {
+        let (expr, _) = super::without_parentheses(expr);
+        if let Expr::Cast { expr: operand, .. } = expr {
+            return Self::parse_null_cast(expr, |data_type| {
+                super::table::located_null_cast_type(program, data_type, || {
+                    tokens.cast_type_position(operand)
+                })
+            });
+        }
+        Self::parse(expr)
+    }
+
+    fn parse_null_cast(
+        cast: &Expr,
+        resolve: impl FnOnce(
+            &crate::DataType,
+        ) -> Result<(TypeKind, super::table::TypeSpelling), Failure>,
+    ) -> Result<Self, Failure> {
+        let Expr::Cast {
+            kind: syntax @ (CastKind::Cast | CastKind::DoubleColon),
+            expr,
+            data_type,
+            format: None,
+        } = cast
+        else {
+            return Err(unsupported("expected a literal VALUES element"));
+        };
+        if !is_null_literal(expr) {
+            return Err(unsupported("expected a literal VALUES element"));
+        }
+        let (kind, ty) = resolve(data_type)?;
+        Ok(Self {
+            kind,
+            value: LiteralValue::Null {},
+            text: CellText::cast_null(ty, *syntax == CastKind::DoubleColon),
+        })
+    }
+
     pub(super) fn parse(expr: &Expr) -> Result<Self, Failure> {
         match expr {
             Expr::Nested(expr) => Self::parse(expr),
-            Expr::Cast {
-                kind: syntax @ (CastKind::Cast | CastKind::DoubleColon),
-                expr,
-                data_type,
-                format: None,
-            } if is_null_literal(expr) => {
-                let (kind, ty) = super::table::null_cast_type(data_type)?;
-                Ok(Self {
-                    kind,
-                    value: LiteralValue::Null {},
-                    text: CellText::cast_null(ty, *syntax == CastKind::DoubleColon),
-                })
-            }
+            Expr::Cast { .. } => Self::parse_null_cast(expr, super::table::null_cast_type),
             Expr::Identifier(ident)
                 if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("UNKNOWN") =>
             {

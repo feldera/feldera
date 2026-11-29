@@ -130,8 +130,12 @@ pub(super) struct Operand {
 }
 
 impl Operand {
-    pub(super) fn parse(expr: &Expr) -> Result<Self, Failure> {
-        if let Ok(cell) = Cell::parse(expr) {
+    pub(super) fn parse(
+        program: &mut Program,
+        tokens: &DeclarationTokens<'_>,
+        expr: &Expr,
+    ) -> Result<Self, Failure> {
+        if let Ok(cell) = Cell::parse_projection(program, tokens, expr) {
             return Ok(Self {
                 display: SqlDisplay::literal(&cell.text),
                 negate_float: false,

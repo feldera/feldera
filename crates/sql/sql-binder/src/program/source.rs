@@ -765,6 +765,21 @@ impl<'a> DeclarationTokens<'a> {
         self.token_range(&self.tokens)
     }
 
+    /// Locate the target type after AS or :: in a cast of a literal.
+    pub(super) fn cast_type_position(&self, operand: &Expr) -> Result<Coordinates, Failure> {
+        let span = self.literal_span(operand)?;
+        let index = self.tokens.partition_point(|t| t.span.start < span.end);
+        let Some([separator, ty, ..]) = self.tokens.get(index..) else {
+            return Err(unsupported("missing cast type"));
+        };
+        if separator.token != Token::DoubleColon
+            && !matches!(&separator.token, Token::Word(w) if w.keyword == Keyword::AS)
+        {
+            return Err(unsupported("missing cast type separator"));
+        }
+        self.coordinates(ty.span)
+    }
+
     pub(super) fn column_type_position(&self, name: Span) -> Result<Coordinates, Failure> {
         let next = self
             .tokens

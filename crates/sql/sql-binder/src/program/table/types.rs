@@ -340,6 +340,19 @@ pub(super) fn warns_on_unspecified_precision(ty: &DataType) -> bool {
     )
 }
 
+/// Resolve a CAST target when its original type token is available for warnings.
+pub(in crate::program) fn located_null_cast_type(
+    program: &mut feldera_sql_rel_model::program::Program,
+    data_type: &DataType,
+    position: impl FnOnce() -> Result<feldera_sql_rel_model::relation_metadata::Coordinates, Failure>,
+) -> Result<(TypeKind, TypeSpelling), Failure> {
+    if warns_on_unspecified_precision(data_type) {
+        warn_decimal(program, position()?);
+        return scalar_type(data_type, true);
+    }
+    null_cast_type(data_type)
+}
+
 /// Scalar CAST targets use the declaration's type spelling, including
 /// backticks on Calcite's catalog aliases in statement output.
 pub(in crate::program) fn null_cast_type(
