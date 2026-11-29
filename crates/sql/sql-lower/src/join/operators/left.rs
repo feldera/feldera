@@ -19,6 +19,7 @@ fn unary(edit: &mut CircuitEditor, operator: NodeId, kind: OperatorKind) -> Resu
 pub(super) fn lower(
     edit: &mut CircuitEditor,
     inputs: [Input; 2],
+    literal_true: bool,
     result: TypeId,
     position: &Value,
     next: &mut u64,
@@ -26,7 +27,7 @@ pub(super) fn lower(
 ) -> Result<(NodeId, TypeId), Error> {
     let [left, right] = inputs;
     // The reference compiler first constructs the unused inner-join closure.
-    for _ in 0..3 + usize::from(left.keys.is_empty()) {
+    for _ in 0..3 + usize::from(literal_true) {
         CircuitEditor::next_variable_name(next)?;
     }
     let types = left

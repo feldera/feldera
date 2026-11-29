@@ -255,6 +255,10 @@ impl ColumnLayout {
         })
     }
 
+    pub(crate) fn nullable(&self) -> bool {
+        self.nullable
+    }
+
     pub(crate) fn needs_clone(&self) -> bool {
         matches!(
             self.class,

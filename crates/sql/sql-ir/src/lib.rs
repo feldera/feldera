@@ -333,9 +333,17 @@ impl Circuit {
     /// Decode additional expression roots written in this circuit's identity space.
     /// A root can refer to the snapshot or to another expression in the same batch.
     pub fn with_inner_roots(
-        self,
+        mut self,
         expressions: impl IntoIterator<Item = Value>,
     ) -> Result<(Self, Vec<NodeId>), Error> {
+        let (extra, roots) = Self::read_inner_roots(expressions)?;
+        self.attach_inner_roots(extra, &roots)?;
+        Ok((self, roots))
+    }
+
+    fn read_inner_roots(
+        expressions: impl IntoIterator<Item = Value>,
+    ) -> Result<(wire::Arena, Vec<NodeId>), Error> {
         let mut extra = BTreeMap::new();
         let mut roots = Vec::new();
         for expression in expressions {
@@ -344,7 +352,7 @@ impl Circuit {
                 .ok_or_else(|| Error::new("expected a serialized inner node"))?;
             roots.push(root);
         }
-        self.attach_inner_roots(extra, roots)
+        Ok((extra, roots))
     }
 
     pub fn to_json(&self) -> Value {

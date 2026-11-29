@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-type Arena = BTreeMap<NodeId, Node>;
+pub(super) type Arena = BTreeMap<NodeId, Node>;
 
 /// A bitmap for one node namespace during whole-circuit validation. For widely
 /// spaced IDs, use the arena directly rather than allocating for the gaps.
@@ -106,10 +106,10 @@ impl Circuit {
     }
 
     pub(super) fn attach_inner_roots(
-        mut self,
+        &mut self,
         mut extra: Arena,
-        roots: Vec<NodeId>,
-    ) -> Result<(Self, Vec<NodeId>), Error> {
+        roots: &[NodeId],
+    ) -> Result<(), Error> {
         if let Some((&first, _)) = extra.first_key_value() {
             if matches!(first, NodeId::Outer(_)) {
                 return Err(Error(format!("invalid additional inner node {first:?}")));
@@ -140,7 +140,7 @@ impl Circuit {
                 check_references(field, &defined)?;
             }
         }
-        for &root in &roots {
+        for &root in roots {
             check_references(&Field::Reference(root), &defined)?;
         }
         validate_inner_graph(&extra)?;
@@ -153,7 +153,7 @@ impl Circuit {
         if !extra.is_empty() {
             self.nodes.extend(extra);
         }
-        Ok((self, roots))
+        Ok(())
     }
 }
 
@@ -716,6 +716,26 @@ mod tests {
             error.contains("inner node 1 exceeds the resource limit"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn imported_expressions_share_types_with_subsequent_edits() -> Result<(), Error> {
+        let base = Circuit::from_json(circuit_with_inner_nodes(json!([])))?;
+        let mut edit = crate::CircuitEditor::new(base);
+        let boolean = json!({"class":"DBSPTypeBool","id":7,"code":"BOOL",
+                             "mayBeNull":false,"singleton":true,"sourceEmpty":true});
+        assert!(edit.import_expressions([boolean.clone()]).is_err());
+        assert_eq!(edit.circuit().last_inner_id(), None);
+        let roots = edit.import_expressions([
+            json!({"class":"DBSPBoolLiteral","id":8,"type":boolean,"value":true}),
+            json!({"node":8}),
+        ])?;
+        assert_eq!(roots[0], roots[1]);
+        let ty = edit.bool_type(roots[0].into(), false)?;
+        assert_eq!(NodeId::from(ty), NodeId::Inner(7));
+        let reference = edit.reference_type(ty)?;
+        assert_eq!(NodeId::from(reference), NodeId::Inner(9));
+        Ok(())
     }
 
     #[test]

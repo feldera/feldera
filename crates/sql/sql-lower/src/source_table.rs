@@ -96,6 +96,12 @@ impl Ids {
         self.inner = self.inner.max(last_inner + 1);
     }
 
+    pub(super) fn continue_inner_ids(&mut self, circuit: &feldera_sql_ir::Circuit) {
+        if let Some(id) = circuit.last_inner_id() {
+            self.inner = self.inner.max(id + 1);
+        }
+    }
+
     pub(super) fn next_operator(&mut self) -> u64 {
         let id = self.operator;
         self.operator += 1;

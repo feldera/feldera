@@ -171,7 +171,7 @@ enum Call {
         right: Operand,
         symbol: &'static str,
         opcode: &'static str,
-        nullable: bool,
+        operand_nullability: [bool; 2],
     },
     IsTrue(Operand),
     Not(Operand),
@@ -647,7 +647,7 @@ impl Computed {
                     right: Operand::resolve(program, right, budget, child_depth)?,
                     symbol,
                     opcode,
-                    nullable: operation_nullable,
+                    operand_nullability: [lhs.nullable, rhs.nullable],
                 }
             }
             (
@@ -1088,15 +1088,28 @@ impl Computed {
                 ref left,
                 ref right,
                 opcode,
-                nullable,
+                operand_nullability,
                 ..
             } => {
+                // An equality index can make a nullable key required before
+                // this comparison runs. Cast its actual result to the Rex type.
+                let nullable = |operand: &Operand, declared: bool| match operand {
+                    Operand::Column(i) => parameter.field_nullable(*i),
+                    _ => Ok(declared),
+                };
+                let nullable = nullable(left, operand_nullability[0])?
+                    || nullable(right, operand_nullability[1])?;
                 let mut expr = ids.node("DBSPBinaryExpression", &self.position);
                 expr["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
                 expr["left"] = left.lower(ids, parameter)?;
                 expr["right"] = right.lower(ids, parameter)?;
                 expr["opcode"] = opcode.into();
-                expr
+                if !nullable && self.result.nullable() {
+                    let declared = self.result.node(ids);
+                    cast(ids, &self.position, expr, declared)
+                } else {
+                    expr
+                }
             }
             Call::NullTest {
                 ref argument,
@@ -1145,14 +1158,13 @@ impl Computed {
                 ..
             } => {
                 let mut expr = ids.node("DBSPBinaryExpression", &self.position);
-                expr["left"] = left.lower(ids, parameter)?;
-                expr["right"] = right.lower(ids, parameter)?;
-                expr["opcode"] = opcode.wire_name().into();
+                let mut lhs = left.lower(ids, parameter)?;
+                let rhs = right.lower(ids, parameter)?;
                 // Division uses the common operand type. When nullability
                 // already matches, Java shares the left operand's type object.
                 expr["type"] = if reuse_left_type {
-                    let reference = crate::view::reference(&expr["left"]["type"])?;
-                    std::mem::replace(&mut expr["left"]["type"], reference)
+                    let reference = crate::view::reference(&lhs["type"])?;
+                    std::mem::replace(&mut lhs["type"], reference)
                 } else if opcode != BinaryOp::Div {
                     self.result.node(ids)
                 } else if matches!(left, Operand::Integer(_)) {
@@ -1161,6 +1173,10 @@ impl Computed {
                 } else {
                     self.result.type_node(ids)
                 };
+                // S2 replay reads the result type before either operand can refer to it.
+                expr["left"] = lhs;
+                expr["right"] = rhs;
+                expr["opcode"] = opcode.wire_name().into();
                 for (field, operand_cast) in ["left", "right"].into_iter().zip(casts) {
                     // The widened operand keeps its own nullability. A required
                     // operand in a nullable operation gets a distinct type object.

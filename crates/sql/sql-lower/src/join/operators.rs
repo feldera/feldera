@@ -19,7 +19,7 @@ use feldera_sql_ir::{
 use feldera_sql_rel_model::relation_properties::JoinKind;
 use serde_json::{json, Value};
 
-fn port(operator: NodeId) -> OutputPort {
+pub(super) fn port(operator: NodeId) -> OutputPort {
     OutputPort {
         operator,
         number: 0,
@@ -101,14 +101,23 @@ fn join_rows(
     Ok((join, edit.expression_type(tuple)?, output))
 }
 
+struct Matched {
+    last: NodeId,
+    output: TypeId,
+    pairs: NodeId,
+    row_reference: TypeId,
+}
+
 fn matched_rows(
     edit: &mut CircuitEditor,
+    ids: &mut Ids,
     inputs: [&Index; 2],
+    predicate: &Predicate,
     result_row: Option<TypeId>,
-    position: &Value,
     next: &mut u64,
     operators: &mut Vec<NodeId>,
-) -> Result<(NodeId, TypeId), Error> {
+) -> Result<Matched, Error> {
+    let position = &predicate.position;
     let [left, right] = inputs;
     let (join, input_row, output) = join_rows(
         edit,
@@ -120,22 +129,41 @@ fn matched_rows(
         next,
     )?;
     operators.push(join);
-    // The literal TRUE residual gets a row variable even though folding it
-    // removes the post-join filter from the circuit.
-    if left.key_width == 0 {
+    let pairs = if !predicate.tests.pair.is_empty() {
+        let filter = super::residual::filter(
+            edit,
+            ids,
+            join,
+            &predicate.tests.pair,
+            0,
+            Some(position),
+            next,
+        )?;
+        operators.push(filter);
+        filter
+    } else {
+        join
+    };
+    // Folding the literal TRUE removes its filter but still allocates a variable.
+    if predicate.is_unconditional() {
         CircuitEditor::next_variable_name(next)?;
     }
     let (last, output) = match result_row {
         Some(row) if !edit.same_type(input_row, row)? => {
-            let (map, stream) = restore_result(edit, join, input_row, row, position, next)?;
+            let (map, stream) = restore_result(edit, pairs, input_row, row, position, next)?;
             operators.push(map);
             (map, stream)
         }
-        _ => (join, output),
+        _ => (pairs, output),
     };
     // visitJoin also allocates a row variable for the outer-join branches.
     CircuitEditor::next_variable_name(next)?;
-    Ok((last, output))
+    Ok(Matched {
+        last,
+        output,
+        pairs,
+        row_reference: edit.reference_type(input_row)?,
+    })
 }
 
 pub(super) fn lower(
@@ -178,6 +206,24 @@ pub(super) fn lower(
     let mut left = Input::read(&edit, inputs[0], &left_keys)?;
     let mut right = Input::read(&edit, inputs[1], &right_keys)?;
     let original = [left, right];
+    let left_width = edit.node(left.row.into())?.edges("tupFields")?.len();
+    for (input, tests, offset) in [
+        (&mut left, &predicate.tests.left, 0),
+        (&mut right, &predicate.tests.right, left_width),
+    ] {
+        if !tests.is_empty() {
+            input.operator = super::residual::filter(
+                &mut edit,
+                ids,
+                input.operator,
+                tests,
+                offset,
+                None,
+                &mut next,
+            )?;
+            operators.push(input.operator);
+        }
+    }
     for input in [&mut left, &mut right] {
         operators.extend(input.filter_keys(&mut edit, KeyFilter::NonNull, position, &mut next)?);
     }
@@ -185,10 +231,14 @@ pub(super) fn lower(
     let filtered_right = right;
     let right = index(&mut edit, &right, IndexMode::Equality, position, &mut next)?;
     operators.extend([left.operator, right.operator]);
-    let (last, output) = if kind == JoinKind::Left {
+    let (last, output) = if kind == JoinKind::Left
+        && predicate.tests.left.is_empty()
+        && predicate.tests.pair.is_empty()
+    {
         left::lower(
             &mut edit,
             [original[0], filtered_right],
+            predicate.is_unconditional(),
             result_row.expect("left join has a declared result"),
             position,
             &mut next,
@@ -196,16 +246,18 @@ pub(super) fn lower(
         )?
     } else {
         let indexes = [&left, &right];
-        let (matched, ty) = matched_rows(
+        let matched = matched_rows(
             &mut edit,
+            ids,
             indexes,
+            predicate,
             result_row,
-            position,
             &mut next,
             &mut operators,
         )?;
-        let mut summands = vec![port(matched)];
-        if matches!(kind, JoinKind::Full | JoinKind::Right) {
+        let ty = matched.output;
+        let mut summands = vec![port(matched.last)];
+        if matches!(kind, JoinKind::Full | JoinKind::Right | JoinKind::Left) {
             let mut unmatched = full::Unmatched {
                 edit: &mut edit,
                 result: result_row.expect("outer join has a declared result"),
@@ -213,11 +265,11 @@ pub(super) fn lower(
                 next: &mut next,
                 operators: &mut operators,
             };
-            summands.extend(unmatched.rows(kind, original, indexes)?);
+            summands.extend(unmatched.rows(kind, original, indexes, &predicate.tests, &matched)?);
         }
         let sum = edit.append_operator(
             graph.root_id(),
-            matched,
+            matched.last,
             OperatorKind::Sum,
             &summands,
             [("outputType", edge(ty))],

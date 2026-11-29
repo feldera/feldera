@@ -12,12 +12,12 @@ use crate::{
     frel::CALCITE,
     program::{
         graph::{TableOperand, insert_type},
-        table::filter::boolean,
+        table::filter::{Predicate, boolean},
     },
 };
 use feldera_sql_rel_model::relation_properties::JoinKind;
 use feldera_sql_rel_model::{
-    TypeId, ValidationLimits, diagnostics::FrontendWarning, expression_objects::ObjectPosition,
+    ValidationLimits, diagnostics::FrontendWarning, expression_objects::ObjectPosition,
     literals::LiteralValue, program::Program, relation_metadata::Coordinates, types::TypeKind,
 };
 use sqlparser_064::ast::BinaryOperator;
@@ -28,30 +28,14 @@ pub(super) struct Condition {
     pub(super) sql: QueryText,
     pub(super) warnings: Vec<FrontendWarning>,
     pub(super) filters: Vec<JoinFilter>,
+    pub(super) has_residual: bool,
 }
 
 struct Term {
-    columns: [ProjectInput; 2],
-    key: &'static str,
-    ty: TypeId,
+    value: ProjectValue,
+    columns: Option<[u32; 2]>,
     position: Coordinates,
-    internal: Option<bool>,
     warning: Option<FrontendWarning>,
-}
-
-impl Term {
-    fn into_call(self) -> ProjectValue {
-        ProjectValue::Call {
-            registry: CALCITE,
-            key: self.key,
-            arguments: self.columns.into_iter().map(TableOperand::Column).collect(),
-            ty: self.ty,
-            position: ObjectPosition::Present {
-                position: self.position,
-                internal: self.internal,
-            },
-        }
-    }
 }
 
 pub(super) fn bind(
@@ -77,6 +61,7 @@ pub(super) fn bind(
             },
             warnings: vec![],
             filters: vec![],
+            has_residual: false,
         });
     };
     let mut terms = Vec::new();
@@ -92,10 +77,25 @@ pub(super) fn bind(
             pretty: pretty.into(),
             diagnostic: diagnostic.into(),
         };
-        if matches!(
-            filter.predicate,
-            crate::program::table::filter::Predicate::Expression { .. }
-        ) {
+        if filter.in_join_condition() {
+            if let Predicate::Expression { value, .. } = filter.predicate {
+                let ProjectValue::Call {
+                    position: ObjectPosition::Present { position, .. },
+                    ..
+                } = &value
+                else {
+                    return Err(unsupported(
+                        "join residual requires a positioned Boolean call",
+                    ));
+                };
+                terms.push(Term {
+                    position: position.clone(),
+                    value,
+                    columns: None,
+                    warning: None,
+                });
+            }
+        } else if filter.filters_input() {
             if filters.iter().any(|prior| prior.side == filter.side) {
                 return Err(unsupported(
                     "multiple join predicates on one input require a combined filter",
@@ -108,12 +108,50 @@ pub(super) fn bind(
     let mut columns = HashSet::new();
     if terms
         .iter()
-        .flat_map(|term| term.columns.map(|column| column.field))
+        .filter_map(|term| term.columns)
+        .flatten()
         .any(|column| !columns.insert(column))
     {
         return Err(unsupported(
             "repeated join key requires predicate simplification",
         ));
+    }
+    // Ordinary equality already rejects NULL on either key.
+    let required_keys: HashSet<u32> = terms
+        .iter()
+        .filter(|term| {
+            matches!(
+                term.value,
+                ProjectValue::Call {
+                    key: "SqlStdOperatorTable.EQUALS",
+                    ..
+                }
+            )
+        })
+        .filter_map(|term| term.columns)
+        .flatten()
+        .collect();
+    let redundant_null_test = |value: &ProjectValue, offset: u32| {
+        matches!(value,
+        ProjectValue::Call{key:"SqlStdOperatorTable.IS_NOT_NULL",arguments,..} if
+            matches!(arguments.as_slice(), [TableOperand::Column(c)] if required_keys.contains(&(c.field+offset))))
+    };
+    terms.retain(|term| !redundant_null_test(&term.value, 0));
+    filters.retain(|filter| !matches!(&filter.predicate, Predicate::Expression {value,..} if redundant_null_test(value,if filter.side==0 {0} else {inputs[0].columns.len() as u32})));
+    let has_residual = terms.iter().any(|term| term.columns.is_none());
+    // Calcite intersects repeated bounds on the same column into SEARCH.
+    // Preserve the refusal until we can emit that range in S1.
+    let mut constrained = HashSet::new();
+    for term in &terms {
+        if let ProjectValue::Call { arguments, .. } = &term.value
+            && let [TableOperand::Column(c), TableOperand::Integer { .. }]
+            | [TableOperand::Integer { .. }, TableOperand::Column(c)] = arguments.as_slice()
+            && !constrained.insert(c.field)
+        {
+            return Err(unsupported(
+                "combined bounds on one join column require range simplification",
+            ));
+        }
     }
     let warnings = terms
         .iter_mut()
@@ -125,12 +163,12 @@ pub(super) fn bind(
             value: LiteralValue::Boolean { value: true },
         }
     } else if terms.len() == 1 {
-        terms.pop().expect("single equality").into_call()
+        terms.pop().expect("single join condition").value
     } else {
         let types = &mut program.table.type_table;
         let nullable = terms
             .iter()
-            .any(|term| types.types[term.ty.0 as usize].nullable);
+            .any(|term| types.types[term.value.ty().0 as usize].nullable);
         let mut range = terms[0].position.clone();
         for term in &terms[1..] {
             range.cover(&term.position);
@@ -143,10 +181,7 @@ pub(super) fn bind(
                 position: range,
                 internal: None,
             },
-            arguments: terms
-                .into_iter()
-                .map(|term| term.into_call().into())
-                .collect(),
+            arguments: terms.into_iter().map(|term| term.value.into()).collect(),
         }
     };
     Ok(Condition {
@@ -157,6 +192,7 @@ pub(super) fn bind(
         },
         warnings,
         filters,
+        has_residual,
     })
 }
 
@@ -293,16 +329,23 @@ fn equality(
     let (r, rd) = render_column(rhs.qualifier, &rhs.column.name.name);
     Ok(Some((
         Term {
-            columns,
-            ty,
-            position,
-            internal,
-            warning,
-            key: if null_safe {
-                "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM"
-            } else {
-                "SqlStdOperatorTable.EQUALS"
+            columns: Some(columns.map(|column| column.field)),
+            value: ProjectValue::Call {
+                registry: CALCITE,
+                key: if null_safe {
+                    "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM"
+                } else {
+                    "SqlStdOperatorTable.EQUALS"
+                },
+                arguments: columns.into_iter().map(TableOperand::Column).collect(),
+                ty,
+                position: ObjectPosition::Present {
+                    position: position.clone(),
+                    internal,
+                },
             },
+            position,
+            warning,
         },
         QueryText {
             pretty: format!("{l} {spelling} {r}"),

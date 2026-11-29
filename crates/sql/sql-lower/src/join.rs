@@ -2,6 +2,7 @@
 //! input. A Cartesian product uses the same circuit with an empty key.
 mod operators;
 mod predicate;
+mod residual;
 use predicate::{KeyNulls, Predicate};
 
 use super::{
@@ -61,7 +62,6 @@ pub(super) fn lower(
     let right_form = program.producers.relations[*right as usize].form;
     let lhs = input_schema(program, *left, schema)?;
     let rhs = input_schema(program, *right, schema)?;
-    let predicate = Predicate::read(program, root, lhs.columns.len())?;
     let left = scan_stream(checkpoint, program, ids, &lhs, *left, source)?;
     let right = scan_stream(checkpoint, program, ids, &rhs, *right, source)?;
     // A filtered scan occupies a derived-table alias before the join names it.
@@ -96,35 +96,25 @@ pub(super) fn lower(
     let (left_sql, l) = from_input(&left, left_form)?;
     let (right_sql, r) = from_input(&right, right_form)?;
     let keyword = kind.to_ascii_uppercase();
-    let from = if !predicate.keys.is_empty() {
-        let conditions = predicate
-            .keys
-            .iter()
-            .map(|key| {
-                let left_key = lhs
-                    .columns
-                    .get(key.left)
-                    .ok_or_else(|| Error("left join key outside input".into()))?;
-                let right_key = rhs
-                    .columns
-                    .get(key.right)
-                    .ok_or_else(|| Error("right join key outside input".into()))?;
-                Ok(format!(
-                    "`{l}`.{} {} `{r}`.{}",
-                    quote(&left_key.name.name),
-                    key.symbol,
-                    quote(&right_key.name.name)
-                ))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
+    let predicate = Predicate::read(program, root, lhs.columns.len(), |index| {
+        let (schema, alias, i) = if index < lhs.columns.len() {
+            (&lhs, &l, index)
+        } else {
+            (&rhs, &r, index - lhs.columns.len())
+        };
+        let field = schema
+            .columns
+            .get(i)
+            .ok_or_else(|| Error("join field outside input".into()))?;
+        Ok(format!("`{alias}`.{}", quote(&field.name.name)))
+    })?;
+    let from = if *join_kind == JoinKind::Inner && predicate.is_unconditional() {
+        format!("FROM {left_sql},\n{right_sql}")
+    } else {
         format!(
             "FROM {left_sql}\n{keyword} JOIN {right_sql} ON {}",
-            conditions.join(" AND ")
+            predicate.sql
         )
-    } else if *join_kind != JoinKind::Inner {
-        format!("FROM {left_sql}\n{keyword} JOIN {right_sql} ON TRUE")
-    } else {
-        format!("FROM {left_sql},\n{right_sql}")
     };
     let id = ids.relation(root);
     let digest = &predicate.digest;

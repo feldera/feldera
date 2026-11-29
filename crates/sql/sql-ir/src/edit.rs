@@ -18,30 +18,28 @@ pub struct CircuitEditor {
     singletons: HashMap<(crate::TypeKind, bool), NodeId>,
 }
 
+fn singleton_entry((&id, node): (&NodeId, &Node)) -> Option<((crate::TypeKind, bool), NodeId)> {
+    let InnerKind::Type(kind) = node.inner_kind()? else {
+        return None;
+    };
+    // Weight and ISIZE have one instance per supported nullability.
+    // Their wire types carry no singleton marker.
+    if matches!(kind, crate::TypeKind::ISize | crate::TypeKind::Weight)
+        || node.data("singleton").and_then(|v| v.as_bool()) == Some(true)
+    {
+        Some(((*kind, node.data("mayBeNull")?.as_bool()?), id))
+    } else {
+        None
+    }
+}
+
 impl CircuitEditor {
     pub fn new(circuit: Circuit) -> Self {
         let next = match circuit.last_inner_id() {
             Some(id) => id.checked_add(1),
             None => Some(0),
         };
-        let singletons = circuit
-            .nodes
-            .iter()
-            .filter_map(|(&id, node)| {
-                let InnerKind::Type(kind) = node.inner_kind()? else {
-                    return None;
-                };
-                // Weight and ISIZE have one instance per supported nullability.
-                // Their wire types carry no singleton marker.
-                if matches!(kind, crate::TypeKind::ISize | crate::TypeKind::Weight)
-                    || node.data("singleton").and_then(|v| v.as_bool()) == Some(true)
-                {
-                    Some(((*kind, node.data("mayBeNull")?.as_bool()?), id))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let singletons = circuit.nodes.iter().filter_map(singleton_entry).collect();
         Self {
             singletons,
             circuit,
@@ -51,6 +49,48 @@ impl CircuitEditor {
             implicit_outputs: BTreeMap::new(),
             source_positions: BTreeMap::new(),
         }
+    }
+
+    /// Import scalar expressions compiled against this editor's row variables.
+    /// New definitions must start at or above its next free ID. Existing IDs
+    /// can be referenced by any of the expressions.
+    pub fn import_expressions(
+        &mut self,
+        expressions: impl IntoIterator<Item = serde_json::Value>,
+    ) -> Result<Vec<crate::ExpressionId>, Error> {
+        let next = self
+            .next
+            .ok_or_else(|| Error::new("inner node identity exhausted"))?;
+        let (extra, roots) = Circuit::read_inner_roots(expressions)?;
+        if extra
+            .first_key_value()
+            .is_some_and(|(&id, _)| id < NodeId::Inner(next))
+        {
+            return Err(Error::new("imported expression reuses an allocated ID"));
+        }
+        for id in &roots {
+            if !matches!(
+                extra
+                    .get(id)
+                    .or_else(|| self.circuit.node(*id))
+                    .and_then(Node::inner_kind),
+                Some(InnerKind::Expression(_))
+            ) {
+                return Err(Error::new("expected an expression root"));
+            }
+        }
+        self.circuit.attach_inner_roots(extra, &roots)?;
+        self.singletons.extend(
+            self.circuit
+                .nodes
+                .range(NodeId::Inner(next)..)
+                .filter_map(singleton_entry),
+        );
+        self.next = self
+            .circuit
+            .last_inner_id()
+            .map_or(Some(0), |id| id.checked_add(1));
+        roots.into_iter().map(|id| self.expression(id)).collect()
     }
 
     pub fn circuit(&self) -> &Circuit {

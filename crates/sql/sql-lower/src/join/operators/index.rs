@@ -15,7 +15,6 @@ pub(super) struct Index {
     pub(super) key: TypeId,
     pub(super) payload: TypeId,
     pub(super) width: usize,
-    pub(super) key_width: usize,
     column_locations: Vec<(usize, usize)>,
 }
 
@@ -149,6 +148,11 @@ pub(super) enum IndexMode<'a> {
         types: &'a [TypeId],
         optional_payload: bool,
     },
+    Preserved {
+        result: TypeId,
+        offset: usize,
+        left: bool,
+    },
     NullRemainder {
         result: TypeId,
         offset: usize,
@@ -171,9 +175,15 @@ pub(super) fn index(
     let width = edit.node(row.into())?.edges("tupFields")?.len();
     let mut key_ordinals = vec![None; width];
     for (ordinal, key) in keys.iter().enumerate() {
-        key_ordinals[key.index] = Some(ordinal);
+        key_ordinals
+            .get_mut(key.index)
+            .ok_or_else(|| Error("predicate column outside preserved input".into()))?
+            .get_or_insert(ordinal);
     }
-    let path = if matches!(mode, IndexMode::NullRemainder { left: false, .. }) {
+    let path = if matches!(
+        mode,
+        IndexMode::NullRemainder { left: false, .. } | IndexMode::Preserved { left: false, .. }
+    ) {
         let reference = edit.reference_type(row)?;
         edit.variable(reference, next)?
     } else {
@@ -199,6 +209,9 @@ pub(super) fn index(
             IndexMode::Equality => key.common_type,
             IndexMode::LeftJoin { types, .. } => Some(types[ordinal]),
             IndexMode::NullRemainder { .. } => None,
+            IndexMode::Preserved { result, offset, .. } => {
+                Some(edit.tuple_field_type(result, offset + key.index)?)
+            }
         };
         key_fields.push(if let Some(ty) = target {
             edit.cast(field.into(), field, ty)?
@@ -222,7 +235,9 @@ pub(super) fn index(
             column_locations.push((1, fields.len()));
             let field = edit.tuple_field(tuple, i)?;
             let field = edit.clone_if_needed(field)?;
-            let field = if let IndexMode::NullRemainder { result, offset, .. } = mode {
+            let field = if let IndexMode::NullRemainder { result, offset, .. }
+            | IndexMode::Preserved { result, offset, .. } = mode
+            {
                 let ty = edit.tuple_field_type(result, offset + i)?;
                 edit.cast(field.into(), field, ty)?
             } else {
@@ -243,6 +258,25 @@ pub(super) fn index(
     } else {
         data
     };
+    let operator = map_index(edit, source, path, key, data)?;
+    let key = edit.expression_type(key)?;
+    let payload = edit.expression_type(data)?;
+    Ok(Index {
+        operator,
+        key,
+        payload,
+        width,
+        column_locations,
+    })
+}
+
+pub(super) fn map_index(
+    edit: &mut CircuitEditor,
+    source: NodeId,
+    path: ExpressionId,
+    key: ExpressionId,
+    data: ExpressionId,
+) -> Result<NodeId, Error> {
     let pair = edit.tuple_expr(path.into(), true, &[key, data])?;
     let function = edit.closure_from_variables(pair, &[path])?;
     let key = edit.expression_type(key)?;
@@ -255,14 +289,7 @@ pub(super) fn index(
         &[port(source)],
         [("outputType", edge(stream)), ("function", edge(function))],
     )?;
-    Ok(Index {
-        operator,
-        key,
-        payload,
-        width,
-        key_width: keys.len(),
-        column_locations,
-    })
+    Ok(operator)
 }
 
 impl Index {

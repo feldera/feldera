@@ -301,7 +301,7 @@ pub(super) fn bind(
             });
         }
     }
-    let condition = condition::bind(program, on, inputs, physical_kind, &fields, tokens)?;
+    let mut condition = condition::bind(program, on, inputs, physical_kind, &fields, tokens)?;
     let selection = select
         .selection
         .as_ref()
@@ -316,6 +316,9 @@ pub(super) fn bind(
             )
         })
         .transpose()?;
+    let reduced = selection
+        .as_ref()
+        .map_or(physical_kind, |selection| selection.kind);
     let mut sql_fields = fields.clone();
     if swapped {
         sql_fields.rotate_left(inputs[0].columns.len());
@@ -325,16 +328,6 @@ pub(super) fn bind(
     }
     let mut projection = projection(select, &sql_fields, tokens)?;
     let mut rewritten_project = false;
-    if selection.as_ref().is_some_and(|selection| {
-        selection.filters_input() && condition.filters.iter().any(|on| on.side == selection.side)
-    }) {
-        return Err(unsupported(
-            "ON and WHERE predicates on the same input require a combined filter",
-        ));
-    }
-    let reduced = selection
-        .as_ref()
-        .map_or(physical_kind, |selection| selection.kind);
     let fixed_inputs = condition
         .filters
         .iter()
@@ -346,6 +339,18 @@ pub(super) fn bind(
             0
         };
         rewritten_project |= filter.substitute(program, &mut projection, offset);
+    }
+    // Constant substitution uses the validated join. A subsequent reduction
+    // may push more ON predicates down without making them SELECT constants.
+    if reduced != physical_kind && condition.has_residual {
+        condition = condition::bind(program, on, inputs, reduced, &fields, tokens)?;
+    }
+    if selection.as_ref().is_some_and(|selection| {
+        selection.filters_input() && condition.filters.iter().any(|on| on.side == selection.side)
+    }) {
+        return Err(unsupported(
+            "ON and WHERE predicates on the same input require a combined filter",
+        ));
     }
     let output = projection
         .iter()

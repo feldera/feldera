@@ -20,11 +20,18 @@ pub(super) enum Clause {
     Where(JoinKind),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Input,
+    Condition,
+    Output,
+}
+
 pub(super) struct JoinFilter {
     pub(super) side: usize,
     pub(super) predicate: filter::Predicate,
     pub(super) kind: JoinKind,
-    above: bool,
+    placement: Placement,
     predicate_offset: usize,
 }
 
@@ -39,17 +46,14 @@ impl JoinFilter {
     ) -> Result<Self, Failure> {
         // Bind the names in the complete join scope before numbering columns
         // relative to the input that will execute the filter.
-        let side = Cell::new(None);
+        let uses = Cell::new([false; 2]);
         let left_width = inputs[0].columns.len();
         let column = |expr: &Expr| {
             let field = resolve(fields, expr, tokens)?;
             let input = usize::from(field.index >= left_width);
-            if side
-                .replace(Some(input))
-                .is_some_and(|previous| previous != input)
-            {
-                return Err(unsupported("join filter reads both inputs"));
-            }
+            let mut used = uses.get();
+            used[input] = true;
+            uses.set(used);
             let (pretty, diagnostic) = render_column(field.qualifier, &field.column.name.name);
             Ok((
                 ProjectInput {
@@ -67,7 +71,11 @@ impl JoinFilter {
         // field reference types but preserves the result types of its calls.
         let mut predicate =
             filter::bind_columns(&mut program.table.type_table, expression, tokens, column)?;
-        let side = side.get().unwrap_or(0);
+        let both = uses.get() == [true, true];
+        if both && matches!(clause, Clause::Where(_)) {
+            return Err(unsupported("join WHERE predicate reads both inputs"));
+        }
+        let side = usize::from(uses.get() == [false, true]);
         let kind = match clause {
             Clause::Where(kind) | Clause::On(kind) => kind,
         };
@@ -78,26 +86,30 @@ impl JoinFilter {
                 crate::program::without_parentheses(expression).0,
                 Expr::IsNull(_) | Expr::IsTrue(_)
             );
-        if matches!(clause, Clause::On(_)) {
-            match predicate {
-                filter::Predicate::Constant { value: false, .. } => {
-                    return Err(unsupported(
-                        "false join condition requires empty join inputs",
-                    ));
-                }
-                filter::Predicate::Expression { .. }
-                    if !(kind == JoinKind::Inner || kind == JoinKind::Left && side == 1) =>
-                {
-                    return Err(unsupported(
-                        "join condition on a preserved input requires residual evaluation",
-                    ));
-                }
-                _ => {}
+        let placement = match clause {
+            Clause::Where(_) if above => Placement::Output,
+            Clause::On(_)
+                if both
+                    || !(kind == JoinKind::Inner
+                        || kind == JoinKind::Left && side == 1
+                        || kind == JoinKind::Right && side == 0) =>
+            {
+                Placement::Condition
             }
+            _ => Placement::Input,
+        };
+        if matches!(clause, Clause::On(_))
+            && matches!(predicate, filter::Predicate::Constant { value: false, .. })
+        {
+            return Err(unsupported(
+                "false join condition requires empty join inputs",
+            ));
         }
         let input_offset = if side == 0 { 0 } else { left_width };
         let mut reduced = kind;
-        if !above && matches!(predicate, filter::Predicate::Expression { .. }) {
+        if placement == Placement::Input
+            && matches!(predicate, filter::Predicate::Expression { .. })
+        {
             reduced = match (clause, side) {
                 (Clause::Where(JoinKind::Left), 1) => JoinKind::Inner,
                 (Clause::Where(JoinKind::Full), 0) => JoinKind::Left,
@@ -110,9 +122,13 @@ impl JoinFilter {
             side,
             predicate,
             kind: reduced,
-            above,
+            placement,
             predicate_offset: if above { input_offset } else { 0 },
         })
+    }
+
+    pub(super) fn in_join_condition(&self) -> bool {
+        self.placement == Placement::Condition
     }
 
     pub(super) fn empty(&self) -> bool {
@@ -123,11 +139,12 @@ impl JoinFilter {
     }
 
     pub(super) fn filters_input(&self) -> bool {
-        !self.above && matches!(self.predicate, filter::Predicate::Expression { .. })
+        self.placement == Placement::Input
+            && matches!(self.predicate, filter::Predicate::Expression { .. })
     }
 
     pub(super) fn attach(&self, program: &mut Program, inputs: &mut [u32; 2]) {
-        if !self.above
+        if self.placement == Placement::Input
             && let filter::Predicate::Expression { value, .. } = &self.predicate
         {
             let scan = inputs[self.side];
@@ -137,7 +154,7 @@ impl JoinFilter {
     }
 
     pub(super) fn after_join(&self, program: &mut Program, join: u32) -> u32 {
-        if self.above
+        if self.placement == Placement::Output
             && let filter::Predicate::Expression { value, .. } = &self.predicate
         {
             let row = program.producers.relations[join as usize].row;

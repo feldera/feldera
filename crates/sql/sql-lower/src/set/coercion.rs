@@ -218,6 +218,7 @@ impl InputCast {
             .map(|(i, id)| {
                 Ok(ParameterField {
                     ty: inner(id)?,
+                    nullable: layout.column_layout(i).nullable(),
                     needs_clone: layout.column_layout(i).needs_clone(),
                 })
             })

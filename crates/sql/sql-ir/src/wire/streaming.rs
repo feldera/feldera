@@ -120,7 +120,7 @@ impl Fragments {
 impl Circuit {
     /// Decode a batch of expression roots into this arena. Definitions can be
     /// shared across roots or refer to nodes already present in the circuit.
-    pub fn with_inner_roots_bytes(self, bytes: &[u8]) -> Result<(Self, Vec<NodeId>), Error> {
+    pub fn with_inner_roots_bytes(mut self, bytes: &[u8]) -> Result<(Self, Vec<NodeId>), Error> {
         let mut input = serde_json::Deserializer::from_slice(bytes);
         let needs_codec = Cell::new(false);
         let mut nodes = Arena::new();
@@ -130,7 +130,8 @@ impl Circuit {
         });
         if let Ok(roots) = roots {
             if !needs_codec.get() && input.end().is_ok() {
-                return self.attach_inner_roots(nodes, roots);
+                self.attach_inner_roots(nodes, &roots)?;
+                return Ok((self, roots));
             }
         }
         let Value::Array(roots) =

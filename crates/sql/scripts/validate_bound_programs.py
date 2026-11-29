@@ -44,6 +44,16 @@ JOIN_CASES = {
     "composite_left_join": "CREATE TABLE a(x INT, y INT); CREATE TABLE b(x INT, y INT); "
                            "CREATE VIEW j AS SELECT b.y, a.x FROM a LEFT JOIN b ON a.x=b.y AND a.y=b.x;",
     "right_join_on_input": JOIN_TABLES + "SELECT * FROM a RIGHT JOIN b ON a.k=b.k AND a.v=0;",
+    "left_join_preserved_condition": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b ON a.k=b.k AND a.v=5;",
+    "full_join_pair_condition": JOIN_TABLES + "SELECT * FROM a FULL JOIN b ON a.v=b.v AND a.k < b.k;",
+    "join_key_in_pair_condition": JOIN_TABLES + "SELECT * FROM a JOIN b ON a.k=b.k AND b.k < a.v;",
+    "join_arithmetic_conditions": JOIN_TABLES + "SELECT * FROM a JOIN b ON a.k=b.k "
+                                               "AND b.v >= a.v AND b.v <= a.v + 100;",
+    "join_required_arithmetic_bound":
+        "CREATE TABLE a(k BIGINT NOT NULL, t BIGINT NOT NULL LATENESS 0); "
+        "CREATE TABLE b(k BIGINT NOT NULL, t BIGINT NOT NULL LATENESS 0); "
+        "CREATE VIEW v AS SELECT a.k, a.t, b.t AS bt FROM a JOIN b "
+        "ON a.k=b.k AND b.t >= a.t AND b.t <= a.t + 100;",
     "join_on_and_where": JOIN_TABLES + "SELECT a.v, b.v AS price FROM a JOIN b "
                                        "ON a.k=b.k AND b.v=5 WHERE a.v=6;",
     "join_on_and_unmatched": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b "

@@ -33,12 +33,14 @@ pub(super) struct RowParameter {
     tuple: Value,
     variable: Value,
     fields: Vec<ParameterField>,
+    first_column: usize,
 }
 
 #[derive(Clone)]
 pub(super) struct ParameterField {
     pub(super) ty: Value,
     pub(super) needs_clone: bool,
+    pub(super) nullable: bool,
 }
 
 impl RowParameter {
@@ -53,6 +55,7 @@ impl RowParameter {
             .map(|(index, field)| {
                 Ok(ParameterField {
                     ty: reference(field)?,
+                    nullable: layout.column_layout(index).nullable(),
                     needs_clone: layout.column_layout(index).needs_clone(),
                 })
             })
@@ -86,12 +89,70 @@ impl RowParameter {
             tuple: tuple_ref,
             variable,
             fields,
+            first_column: 0,
         })
+    }
+
+    /// Borrow a variable already allocated in the circuit arena. Join
+    /// expressions number both inputs together, even in a right-input filter.
+    pub(super) fn borrowed(
+        edit: &CircuitEditor,
+        path: ExpressionId,
+        first_column: usize,
+    ) -> Result<Self, Error> {
+        fn reference(id: NodeId) -> Value {
+            let NodeId::Inner(id) = id else {
+                unreachable!("inner expression or type")
+            };
+            json!({"node": id})
+        }
+        let ty = edit.expression_type(path)?;
+        let tuple = edit.node(ty.into())?.edge("type")?;
+        let fields = edit
+            .node(tuple)?
+            .edges("tupFields")?
+            .into_iter()
+            .map(|id| {
+                let ty = edit.type_id(id)?;
+                Ok(ParameterField {
+                    ty: reference(id),
+                    nullable: edit.nullable(ty)?,
+                    needs_clone: edit.requires_clone(ty)?,
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        let name = edit
+            .node(path.into())?
+            .data("variable")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error("expected a row variable".into()))?
+            .to_owned();
+        Ok(Self {
+            name,
+            ty: reference(ty.into()),
+            tuple: reference(tuple),
+            variable: reference(path.into()),
+            fields,
+            first_column,
+        })
+    }
+
+    fn local_column(&self, index: usize) -> Result<usize, Error> {
+        index
+            .checked_sub(self.first_column)
+            .ok_or_else(|| Error("field precedes input row".into()))
+    }
+
+    pub(super) fn field_nullable(&self, index: usize) -> Result<bool, Error> {
+        self.fields
+            .get(self.local_column(index)?)
+            .map(|f| f.nullable)
+            .ok_or_else(|| Error("field outside input row".into()))
     }
 
     pub(super) fn field_type(&self, index: usize) -> Result<&Value, Error> {
         self.fields
-            .get(index)
+            .get(self.local_column(index)?)
             .map(|field| &field.ty)
             .ok_or_else(|| Error("field outside input row".into()))
     }
@@ -115,7 +176,7 @@ impl RowParameter {
     pub(super) fn read_owned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
         let field = self
             .fields
-            .get(index)
+            .get(self.local_column(index)?)
             .ok_or_else(|| Error("field outside input row".into()))?;
         if field.needs_clone {
             self.read_cloned(ids, index)
@@ -141,7 +202,7 @@ impl RowParameter {
         let mut field = ids.generated("DBSPFieldExpression");
         field["expression"] = deref;
         field["type"] = field_type;
-        field["fieldNo"] = index.into();
+        field["fieldNo"] = self.local_column(index)?.into();
         Ok(field)
     }
 
