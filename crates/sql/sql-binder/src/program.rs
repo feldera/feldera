@@ -390,7 +390,8 @@ fn constant_select(
                 while let Some((_, arg)) = null_test::NullTest::parse(inner) {
                     inner = without_parentheses(arg).0;
                 }
-                truncation::fold_overflows(inner)
+                table::Remainder::parse(inner).is_some_and(|op| op.prevents_batch_fold())
+                    || truncation::fold_overflows(inner)
                     || string_slice::fold_fails(inner)
                     || float_predicate::fold_fails(inner)
                     || matches!(inner, super::Expr::BinaryOp { .. })
@@ -596,6 +597,11 @@ fn constant_call(
             .bind_constant(program, arg, tokens, enclosing, |program| {
                 constant_operand(program, scope, tokens, aliases, arg, fold)
             })
+            .map(Some);
+    }
+    if let Some(remainder) = table::Remainder::parse(expr) {
+        return remainder
+            .bind_constant(program, tokens, enclosing, fold)
             .map(Some);
     }
     if let Some(comparison) = string_comparison::bind(program, expr, tokens, enclosing, fold)? {

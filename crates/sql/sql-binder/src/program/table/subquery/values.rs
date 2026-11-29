@@ -79,50 +79,8 @@ fn batch_failed(
                 .then_some(first)
         })
         .collect();
-    let failed = fields.iter().any(|f| f.evaluation_failed);
-    let restore = |field: &mut Projection| {
-        // Type-based null tests simplify before the executor runs.
-        if let Some(original) = field.before_evaluation.take()
-            && crate::program::null_test::NullTest::on_column(&original).is_none()
-        {
-            field.value = original;
-            field.reduced = false;
-            true
-        } else {
-            false
-        }
-    };
-    if failed {
-        fields.iter_mut().for_each(|field| {
-            restore(field);
-        });
-    }
-    let changes = constants::reduce(
-        &mut program.table.type_table,
-        fields.iter_mut().map(|f| &mut f.value),
-        |i| known[i as usize],
-        !failed,
-    );
-    for i in changes.affected() {
-        fields[i].reduced = true;
-    }
-    if changes.failed && !failed {
-        // Substitution can expose a new failure, for example 1 / a when
-        // every input row has a = 0. Restore its previously evaluated siblings.
-        for field in fields
-            .iter_mut()
-            .filter_map(|field| restore(field).then_some(field))
-        {
-            let changed = constants::reduce(
-                &mut program.table.type_table,
-                [&mut field.value],
-                |i| known[i as usize],
-                false,
-            );
-            field.reduced = changed.affected().next().is_some();
-        }
-    }
-    failed || changes.failed
+    constants::reduce_projection(&mut program.table.type_table, fields, |i| known[i as usize])
+        .failed
 }
 
 fn checked_arithmetic(value: &ProjectValue) -> bool {

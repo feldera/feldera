@@ -187,6 +187,27 @@ pub(super) fn known_nullness(program: &Program, root: ExprId) -> Option<bool> {
                 "SqlStdOperatorTable.LIKE" | "SqlLibraryOperators.ILIKE" => {
                     (!types[expression.ty.0 as usize].nullable).then_some(false)
                 }
+                "SqlStdOperatorTable.MOD" => {
+                    let [left, right] = arguments.as_slice() else {
+                        return None;
+                    };
+                    let integer = |id: ExprId| match &graph.expressions[id.0 as usize].kind {
+                        ObjectKind::Literal { literal }
+                            if let LiteralValue::Integer { value } = &literal.value =>
+                        {
+                            Some(value)
+                        }
+                        _ => None,
+                    };
+                    // A literal remainder has a value even when another
+                    // projection fails to fold, provided its divisor is nonzero.
+                    integer(*left)?;
+                    let divisor = integer(*right)?;
+                    // A nullable MOD with required literals acquired them
+                    // through column substitution. Rex tests the nullability
+                    // of those arguments before evaluating the remainder.
+                    (divisor != "0" || types[expression.ty.0 as usize].nullable).then_some(false)
+                }
                 "SqlStdOperatorTable.CAST" => {
                     let [child] = arguments.as_slice() else {
                         return None;

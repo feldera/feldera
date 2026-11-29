@@ -3,19 +3,29 @@ use super::{ProjectInput, ProjectValue, TableOperand};
 use crate::{
     BinaryOperator, Expr, Failure,
     frel::{CALCITE, arithmetic_key},
-    program::{graph::insert_type, literal::Cell, source::DeclarationTokens},
+    program::{
+        ConstantOperand,
+        graph::{compose_expression, insert_type},
+        literal::Cell,
+        source::{DeclarationTokens, SqlDisplay},
+        without_parentheses,
+    },
     unsupported,
 };
 use feldera_sql_rel_model::{
     TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
+    program::Program,
     relation_metadata::Coordinates,
     source::Origin,
     types::{SqlType, TypeKind},
 };
 
-use sqlparser_064::ast::{CastKind, Spanned};
+use sqlparser_064::{
+    ast::{CastKind, Spanned},
+    tokenizer::Span,
+};
 
 pub(super) struct Arithmetic<'a, 'sql> {
     pub(super) tokens: &'a DeclarationTokens<'sql>,
@@ -27,6 +37,96 @@ pub(super) struct BoundArithmetic {
     pub(super) before_evaluation: Option<ProjectValue>,
     pub(super) evaluation_failed: bool,
     pub(super) expression: (ProjectValue, String, String),
+}
+
+/// MOD and the infix remainder operator have the same Rex overload, but
+/// Calcite assigns them different source ranges and SQL spellings.
+pub(in crate::program) struct Remainder<'a> {
+    operands: [&'a Expr; 2],
+    function: Option<Span>,
+}
+
+impl<'a> Remainder<'a> {
+    pub(in crate::program) fn parse(expr: &'a Expr) -> Option<Self> {
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Modulo,
+                right,
+            } => Some(Self {
+                operands: [left, right],
+                function: None,
+            }),
+            Expr::Function(call) => {
+                let (name, args) = crate::scalar_args(call).ok()?;
+                let [left, right] = *args.as_slice() else {
+                    return None;
+                };
+                name.eq_ignore_ascii_case("MOD").then_some(Self {
+                    operands: [left, right],
+                    function: Some(call.name.span()),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::program) fn prevents_batch_fold(&self) -> bool {
+        let [left, right] = self
+            .operands
+            .map(|arg| Cell::numeric_operand(without_parentheses(arg).0));
+        let (Ok(left), Ok(right)) = (left, right) else {
+            return false;
+        };
+        matches!(right.kind, TypeKind::Null {})
+            || matches!(right.value, LiteralValue::Integer { ref value } if value == "0")
+                && !matches!(left.value, LiteralValue::Null {})
+    }
+
+    pub(in crate::program) fn bind_constant(
+        self,
+        program: &mut Program,
+        tokens: &DeclarationTokens<'_>,
+        enclosing: usize,
+        fold: bool,
+    ) -> Result<ConstantOperand, Failure> {
+        let arithmetic = Arithmetic {
+            tokens,
+            // If MOD fails, Calcite also retains the casts inside its operands.
+            reduce_constants: fold && !self.prevents_batch_fold(),
+        };
+        let types = &mut program.table.type_table;
+        let no_columns = |_: &Expr| Err(unsupported("expected a constant remainder operand"));
+        let bound = if let Some(span) = self.function {
+            arithmetic.modulo(
+                types,
+                &self.operands,
+                no_columns,
+                tokens.call_position(span, enclosing)?,
+            )?
+        } else {
+            arithmetic.infix(
+                types,
+                self.operands,
+                &BinaryOperator::Modulo,
+                no_columns,
+                enclosing,
+            )?
+        };
+        let (value, pretty, diagnostic) = bound.expression;
+        let ty = value.ty();
+        let folded = matches!(value, ProjectValue::Null(_) | ProjectValue::Integer { .. });
+        let root = compose_expression(program, &value, &[]);
+        let mut display = SqlDisplay::atom(pretty);
+        display.diagnostic = diagnostic;
+        Ok(ConstantOperand {
+            root,
+            ty,
+            display,
+            folded,
+            reduction_changed: bound.reduced,
+        })
+    }
 }
 
 impl Arithmetic<'_, '_> {

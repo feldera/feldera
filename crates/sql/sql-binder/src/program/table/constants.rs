@@ -4,7 +4,7 @@
 mod cast;
 mod decimal;
 
-use super::{ProjectInput, ProjectValue, TableOperand, TypeId, filter};
+use super::{ProjectInput, ProjectValue, Projection, TableOperand, TypeId, filter};
 use crate::program::graph::insert_type;
 use feldera_sql_rel_model::{
     TypeTable,
@@ -115,6 +115,75 @@ pub(super) fn filtered_reductions<'a>(
         return Changes::default();
     };
     reduce(types, projection, |i| (i == field).then_some(literal), true)
+}
+
+/// Rex evaluates the project expressions in a single batch. Substituting
+/// filter or VALUES constants can expose another error after initial binding.
+pub(super) fn reduce_projection(
+    types: &mut TypeTable,
+    fields: &mut [Projection],
+    known: impl Fn(u32) -> Option<KnownValue>,
+) -> Changes {
+    let already_failed = fields.iter().any(|f| f.evaluation_failed);
+    let mut deferred = Vec::new();
+    if already_failed {
+        for (index, field) in fields.iter_mut().enumerate() {
+            if let Some(result) = restore_executor_input(types, field) {
+                deferred.push((index, result));
+            }
+        }
+    }
+    let mut changes = reduce(
+        types,
+        fields.iter_mut().map(|f| &mut f.value),
+        &known,
+        !already_failed,
+    );
+    for i in changes.affected() {
+        fields[i].reduced = true;
+    }
+    if changes.failed && !already_failed {
+        for (index, field) in fields.iter_mut().enumerate() {
+            if let Some(result) = restore_executor_input(types, field) {
+                deferred.push((index, result));
+                let replacements = reduce(types, [&mut field.value], &known, false);
+                field.reduced = replacements.affected().next().is_some();
+            }
+        }
+    }
+    changes.after_evaluation.extend(deferred);
+    changes.failed |= already_failed;
+    changes
+}
+
+fn restore_executor_input(types: &TypeTable, field: &mut Projection) -> Option<ProjectValue> {
+    let original = field.before_evaluation.take()?;
+    if let ProjectValue::Call { key, arguments, .. } = &original
+        && crate::program::null_test::NullTest::from_key(key).is_some()
+        && let [arg] = arguments.as_slice()
+        && (!matches!(arg, TableOperand::Computed(_)) || !types.types[arg.ty().0 as usize].nullable)
+    {
+        // A null test on a literal or a required, successfully reduced
+        // operand can be decided without the batch's computed value.
+        return None;
+    }
+    field.reduced = false;
+    Some(std::mem::replace(&mut field.value, original))
+}
+
+/// Substitute known fields inside a remainder before testing its nullness.
+/// Keep the substituted call in Rex until the enclosing batch succeeds.
+fn remainder_nullness(
+    types: &mut TypeTable,
+    value: &mut ProjectValue,
+    known: &dyn Fn(u32) -> Option<KnownValue>,
+) -> (Changes, Option<bool>) {
+    let mut changes = reduce(types, [&mut *value], known, true);
+    let null = KnownValue::from_project(value).map(|v| matches!(v, KnownValue::Null(_)));
+    if let Some((_, original)) = changes.before_evaluation.pop() {
+        *value = original;
+    }
+    (changes, null)
 }
 
 impl KnownValue {
@@ -247,6 +316,9 @@ pub(super) struct Changes {
     pub(super) substituted: Vec<usize>,
     /// The projection executor evaluates all reducible expressions in one batch.
     pub(super) before_evaluation: Vec<(usize, ProjectValue)>,
+    /// Candidates that can fold if an outer SELECT drops the failing sibling.
+    pub(super) after_evaluation: Vec<(usize, ProjectValue)>,
+    pub(super) failed_fields: Vec<usize>,
     pub(super) failed: bool,
 }
 
@@ -264,7 +336,6 @@ pub(super) fn reduce<'a>(
 ) -> Changes {
     let mut changes = Changes::default();
     let mut folded = Vec::new();
-    let mut evaluation_failed = false;
     let mut executor_casts = Vec::new();
     let mut casts_evaluable = true;
     for (index, value) in values.into_iter().enumerate() {
@@ -331,6 +402,28 @@ pub(super) fn reduce<'a>(
                     }
                 }
                 if let Some(test) = crate::program::null_test::NullTest::from_key(key) {
+                    if let [TableOperand::Computed(child)] = arguments.as_mut_slice()
+                        && matches!(
+                            child.as_ref(),
+                            ProjectValue::Call {
+                                key: "SqlStdOperatorTable.MOD",
+                                ..
+                            }
+                        )
+                    {
+                        let (nested, null) = remainder_nullness(types, child, &known);
+                        if nested.failed {
+                            changes.failed_fields.push(index);
+                        }
+                        if !nested.substituted.is_empty() {
+                            changes.substituted.push(index);
+                        }
+                        if let Some(null) = null {
+                            let replacement = test.literal(*ty, null);
+                            folded.push((index, value, replacement));
+                        }
+                        continue;
+                    }
                     let is_null = match arguments.as_slice() {
                         [TableOperand::Null(_)] => Some(true),
                         [TableOperand::Integer { .. }] => Some(false),
@@ -367,7 +460,7 @@ pub(super) fn reduce<'a>(
                             let replacement = as_output(&literal.into(), *ty);
                             folded.push((index, value, replacement));
                         }
-                        Err(_) => evaluation_failed = true,
+                        Err(_) => changes.failed_fields.push(index),
                     }
                     continue;
                 }
@@ -413,9 +506,19 @@ pub(super) fn reduce<'a>(
                     continue;
                 };
                 if matches!(left, TableOperand::Null(_)) || matches!(right, TableOperand::Null(_)) {
-                    if replaced_column && *key == "SqlStdOperatorTable.MOD" {
-                        let replacement = ProjectValue::Null(*ty);
-                        folded.push((index, value, replacement));
+                    if *key == "SqlStdOperatorTable.MOD" {
+                        let closed = [left, right].iter().all(|arg| {
+                            matches!(arg, TableOperand::Integer { .. } | TableOperand::Null(_))
+                        });
+                        if matches!(types.types[ty.0 as usize].kind, TypeKind::Null {}) {
+                            // The executor cannot produce a literal of SQL type NULL.
+                            if closed {
+                                changes.failed_fields.push(index);
+                            }
+                        } else if replaced_column || closed {
+                            let replacement = ProjectValue::Null(*ty);
+                            folded.push((index, value, replacement));
+                        }
                         continue;
                     }
                     // The executor reduces EXTRACT and DATE_TRUNC on a DATE
@@ -500,6 +603,8 @@ pub(super) fn reduce<'a>(
                     "SqlStdOperatorTable.CHECKED_MINUS" => l.checked_sub(r),
                     "SqlStdOperatorTable.CHECKED_MULTIPLY" => l.checked_mul(r),
                     "SqlStdOperatorTable.CHECKED_DIVIDE" => l.checked_div(r),
+                    // Java evaluates MIN_VALUE % -1 to zero at every integer width.
+                    "SqlStdOperatorTable.MOD" if r == -1 => Some(0),
                     "SqlStdOperatorTable.MOD" => l.checked_rem(r),
                     _ => continue,
                 };
@@ -507,7 +612,7 @@ pub(super) fn reduce<'a>(
                     let replacement = integer_result(types, number, *ty);
                     folded.push((index, value, replacement));
                 } else {
-                    evaluation_failed = true;
+                    changes.failed_fields.push(index);
                 }
             }
             ProjectValue::Null(_) | ProjectValue::Integer { .. } | ProjectValue::Literal { .. } => {
@@ -516,17 +621,21 @@ pub(super) fn reduce<'a>(
     }
     // Calcite evaluates a projection's reducible constants together. A
     // checked arithmetic error leaves that batch for runtime evaluation.
-    changes.failed = evaluation_failed;
-    if evaluate_batch && !evaluation_failed {
-        if casts_evaluable {
-            folded.extend(executor_casts);
-        }
+    changes.failed = !changes.failed_fields.is_empty();
+    if casts_evaluable {
+        folded.extend(executor_casts);
+    }
+    if evaluate_batch && !changes.failed {
         for (index, field, replacement) in folded {
             changes.reduced.push(index);
             changes
                 .before_evaluation
                 .push((index, std::mem::replace(field, replacement)));
         }
+    } else {
+        changes
+            .after_evaluation
+            .extend(folded.into_iter().map(|(i, _, result)| (i, result)));
     }
     changes
 }

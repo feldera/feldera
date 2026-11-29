@@ -2,6 +2,7 @@
 
 mod aggregate;
 mod arithmetic;
+pub(super) use arithmetic::Remainder;
 mod attributes;
 mod compute;
 mod constants;
@@ -519,12 +520,19 @@ fn bind_select(
     } else {
         None
     };
-    let reductions = if aggregate.is_none() && grouping.is_none() {
-        constants::filtered_reductions(
-            program,
-            projection.iter_mut().map(|p| &mut p.value),
-            predicate.as_ref(),
-        )
+    let reductions = if aggregate.is_none()
+        && grouping.is_none()
+        && program.context.options.language.optimization_level >= 2
+    {
+        let types = &mut program.table.type_table;
+        let fixed = constants::fixed_column(types, predicate.as_ref());
+        if fixed.is_some() || projection.iter().any(|p| p.evaluation_failed) {
+            constants::reduce_projection(types, &mut projection, |i| {
+                fixed.and_then(|(field, value)| (i == field).then_some(value))
+            })
+        } else {
+            Default::default()
+        }
     } else {
         Default::default()
     };

@@ -51,14 +51,19 @@ pub(in crate::program::table) fn merge_projection<'a>(
     let i = relation as usize;
     let inputs = std::mem::take(&mut program.expressions.relation_uses[i].roots);
     let fields: Vec<_> = fields.into_iter().map(Into::into).collect();
-    let (mut roots, changes) = compose_fields(program, &fields, &inputs, hints, true);
-    if !changes.before_evaluation.is_empty()
+    let evaluated = hints.evaluated_inputs(program, &inputs);
+    let (mut roots, changes) = compose_fields(program, &fields, &evaluated, hints, true);
+    if evaluated != inputs
+        || !changes.before_evaluation.is_empty()
         || fields.iter().any(|f| f.before_evaluation.is_some())
         || inputs.iter().any(|&id| hints.has_original(id))
     {
         let originals = hints.original_inputs(program, &inputs);
         let (original_roots, _) = compose_fields(program, &fields, &originals, hints, false);
         if changes.failed {
+            for (&original, &evaluated) in original_roots.iter().zip(&roots) {
+                hints.defer(original, evaluated);
+            }
             roots = original_roots;
         } else {
             for (&root, original) in roots.iter().zip(original_roots) {

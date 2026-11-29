@@ -1298,6 +1298,86 @@ fn constant_folding_respects_the_sql_optimization_level() {
 }
 
 #[test]
+fn constant_remainders_preserve_divisor_width_and_batch_errors() {
+    let result = invoke(
+        "--emit-s1",
+        "CREATE LOCAL VIEW v AS SELECT MOD((-8)::BIGINT, 3::SMALLINT), (-9223372036854775808)::BIGINT % (-1)::BIGINT;",
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let graph = &doc["expressions"];
+    let root = doc["statements"].as_array().unwrap().last().unwrap()["root"]["relation"]
+        .as_u64()
+        .unwrap() as usize;
+    let ids = graph["relation_uses"][root]["roots"].as_array().unwrap();
+    let expr = |index: usize| &graph["expressions"][ids[index].as_u64().unwrap() as usize];
+    assert_eq!(expr(0)["kind"]["literal"]["value"]["value"], "-2");
+    assert_eq!(expr(1)["kind"]["literal"]["value"]["value"], "0");
+    assert_eq!(
+        doc["table"]["type_table"]["types"][expr(0)["ty"].as_u64().unwrap() as usize]["kind"]
+            ["width"],
+        "i16"
+    );
+
+    let result = invoke(
+        "--emit-s1",
+        "CREATE VIEW v AS SELECT '-32768'::SMALLINT % 0::SMALLINT;",
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let graph = &doc["expressions"];
+    let operator = |expr: &serde_json::Value| {
+        let operator = expr["kind"]["operator"].as_u64()? as usize;
+        let object = graph["operators"][operator]["object"].as_u64()? as usize;
+        graph["operator_objects"][object]["key"].as_str()
+    };
+    let modulo = graph["expressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|expr| operator(expr) == Some("SqlStdOperatorTable.MOD"))
+        .unwrap();
+    let left = modulo["kind"]["arguments"][0].as_u64().unwrap() as usize;
+    assert_eq!(
+        operator(&graph["expressions"][left]),
+        Some("SqlStdOperatorTable.CAST")
+    );
+
+    for divisor in ["0", "NULL"] {
+        let sql = format!("CREATE LOCAL VIEW v AS SELECT 1+2, 8 % {divisor};");
+        let result = invoke("--emit-s1", &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let calls = &doc["expressions"]["operator_objects"];
+        for op in [
+            "SqlStdOperatorTable.MOD",
+            "SqlStdOperatorTable.CHECKED_PLUS",
+        ] {
+            assert!(
+                calls
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call["key"] == op),
+                "{calls}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unreduced_rounding_preserves_decimal_type_nullability_and_source_ranges() {
     let sql = "CREATE VIEW v AS SELECT ROUND(15.50,1) AS d, ROUND(7, CAST(NULL AS INT)) AS i, ROUND(-15.5::DOUBLE) AS x;";
     for level in ["0", "1"] {

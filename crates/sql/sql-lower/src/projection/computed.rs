@@ -164,6 +164,7 @@ impl Operand {
                 Call::Comparison { left, right, .. } => {
                     left.is_null_literal() || right.is_null_literal()
                 }
+                Call::Remainder(call) => call.returns_null_literal(),
                 Call::Rounding(call) => call.returns_null_literal(),
                 Call::TypedCast {
                     argument,

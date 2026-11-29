@@ -9,7 +9,7 @@ use feldera_sql_rel_model::expressions::ExprId;
 use feldera_sql_rel_model::input_uses::InputEnvironmentId;
 use std::collections::{HashMap, HashSet};
 
-enum BeforeEvaluation {
+enum SavedExpression {
     Input(InputEnvironmentId, ProjectValue),
     Composed(ExprId),
 }
@@ -20,7 +20,8 @@ pub(in crate::program) struct ProjectionHistory {
     rewritten: HashSet<ExprId>,
     /// Constant evaluation of these roots failed. Their callers share the projection batch.
     pub(super) failed: HashSet<ExprId>,
-    before_evaluation: HashMap<ExprId, (BeforeEvaluation, bool)>,
+    after_evaluation: HashMap<ExprId, SavedExpression>,
+    before_evaluation: HashMap<ExprId, (SavedExpression, bool)>,
     pub(super) values_source: Option<Hint>,
 }
 
@@ -72,6 +73,14 @@ impl ProjectionHistory {
         let mut history = Self::after_rewrite(program, root, affected);
         let site = &program.expressions.relation_uses[root as usize];
         let input = program.expressions.environments[site.environment.0 as usize].input;
+        history
+            .failed
+            .extend(changes.failed_fields.iter().map(|&i| site.roots[i]));
+        for (i, result) in changes.after_evaluation {
+            history
+                .after_evaluation
+                .insert(site.roots[i], SavedExpression::Input(input, result));
+        }
         for (i, value) in changes.before_evaluation {
             fields[i].before_evaluation = Some(value);
         }
@@ -83,7 +92,7 @@ impl ProjectionHistory {
                 history.before_evaluation.insert(
                     site.roots[i],
                     (
-                        BeforeEvaluation::Input(input, value),
+                        SavedExpression::Input(input, value),
                         changes.substituted.contains(&i),
                     ),
                 );
@@ -102,13 +111,13 @@ impl ProjectionHistory {
             .iter()
             .map(|id| match self.before_evaluation.get_mut(id) {
                 None => *id,
-                Some((BeforeEvaluation::Composed(root), _)) => *root,
+                Some((SavedExpression::Composed(root), _)) => *root,
                 Some((before, rewritten)) => {
-                    let BeforeEvaluation::Input(input, value) = before else {
+                    let SavedExpression::Input(input, value) = before else {
                         unreachable!()
                     };
                     let root = append_table_expression(program, *input, value);
-                    *before = BeforeEvaluation::Composed(root);
+                    *before = SavedExpression::Composed(root);
                     if *rewritten {
                         self.rewritten.insert(root);
                     }
@@ -116,6 +125,37 @@ impl ProjectionHistory {
                 }
             })
             .collect()
+    }
+
+    pub(super) fn evaluated_inputs(
+        &mut self,
+        program: &mut Program,
+        inputs: &[ExprId],
+    ) -> Vec<ExprId> {
+        inputs
+            .iter()
+            .map(|id| {
+                let Some(saved) = self.after_evaluation.get_mut(id) else {
+                    return *id;
+                };
+                match saved {
+                    SavedExpression::Composed(root) => *root,
+                    SavedExpression::Input(input, value) => {
+                        let root = append_table_expression(program, *input, value);
+                        *saved = SavedExpression::Composed(root);
+                        self.rewritten.insert(root);
+                        root
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn defer(&mut self, root: ExprId, evaluated: ExprId) {
+        if root != evaluated {
+            self.after_evaluation
+                .insert(root, SavedExpression::Composed(evaluated));
+        }
     }
 
     pub(super) fn has_original(&self, root: ExprId) -> bool {
@@ -127,7 +167,7 @@ impl ProjectionHistory {
             self.before_evaluation.insert(
                 root,
                 (
-                    BeforeEvaluation::Composed(original),
+                    SavedExpression::Composed(original),
                     self.was_rewritten(original),
                 ),
             );

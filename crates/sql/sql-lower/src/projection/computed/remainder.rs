@@ -44,7 +44,7 @@ impl Remainder {
         let [left, right] = exprs.map(|expr| &program.table.type_table.types[expr.ty.0 as usize]);
         let any_null = left.nullable || right.nullable;
         if left.kind.arithmetic_result("MOD", &right.kind).as_ref() != Some(&result.kind)
-            || result.nullable != any_null
+            || any_null && !result.nullable
         {
             return Err(Error("invalid integer MOD signature".into()));
         }
@@ -75,7 +75,7 @@ impl Remainder {
                 common: ColumnLayout::scalar(&common)?,
                 widen: [left.kind != *kind, right.kind != *kind],
                 nullable: [left.nullable, right.nullable],
-                cast_result: *kind != result.kind,
+                cast_result: *kind != result.kind || any_null != result.nullable,
             }
         };
         let [lhs, rhs] = inputs;
@@ -86,6 +86,10 @@ impl Remainder {
             ],
             operation,
         })
+    }
+
+    pub(super) fn returns_null_literal(&self) -> bool {
+        matches!(self.operation, Operation::Null(_))
     }
 
     pub(super) fn digest(&self) -> String {
