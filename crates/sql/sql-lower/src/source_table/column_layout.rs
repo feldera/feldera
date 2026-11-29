@@ -272,6 +272,10 @@ impl ColumnLayout {
         )
     }
 
+    pub(crate) fn is_floating_point(&self) -> bool {
+        matches!(self.class, CircuitType::Double | CircuitType::Real)
+    }
+
     pub(crate) fn is_null_type(&self) -> bool {
         self.class == CircuitType::Null
     }

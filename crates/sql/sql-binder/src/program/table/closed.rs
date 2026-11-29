@@ -36,7 +36,7 @@ pub(super) fn is_closed(expr: &Expr) -> bool {
     .is_continue()
 }
 
-pub(super) fn projection(
+pub(in crate::program) fn projection(
     program: &mut Program,
     expr: &Expr,
     tokens: &DeclarationTokens<'_>,

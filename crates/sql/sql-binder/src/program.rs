@@ -888,6 +888,11 @@ fn constant_call(
             tokens,
             batch,
             |program, arg| {
+                if function == feldera_sql_rel_model::operators::RuntimeFunction::FiniteOrNull
+                    && let Some(value) = float_predicate::arithmetic(program, tokens, arg)?
+                {
+                    return Ok(value);
+                }
                 if function == feldera_sql_rel_model::operators::RuntimeFunction::Sequence
                     && let Some(cast) = numeric_cast::literal_cast(program, arg, tokens, batch)?
                 {

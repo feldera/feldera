@@ -740,6 +740,68 @@ impl TypeKind {
         })
     }
 
+    /// Calcite's quotient type before DBSP chooses runtime operand types.
+    pub fn quotient(&self, divisor: &Self) -> Option<Self> {
+        use FloatFlavor::{Double, Real};
+        use TypeKind::{Decimal, Float, Integer, Interval, Null};
+
+        let approximate = |kind: &Self| {
+            matches!(
+                kind,
+                Float {
+                    flavor: Real | Double
+                }
+            )
+        };
+        let numeric = |kind: &Self| approximate(kind) || kind.decimal_dimensions().is_some();
+        match (self, divisor) {
+            (interval @ Interval { .. }, rhs) if numeric(rhs) || matches!(rhs, Null {}) => {
+                Some(interval.clone())
+            }
+            (Null {}, other) | (other, Null {}) if numeric(other) || matches!(other, Null {}) => {
+                Some(other.clone())
+            }
+            (lhs, rhs) if !numeric(lhs) || !numeric(rhs) => None,
+            (Float { flavor: Double }, _) | (_, Float { flavor: Double }) => {
+                Some(Float { flavor: Double })
+            }
+            (lhs, rhs) if approximate(lhs) || approximate(rhs) => {
+                let decimal = matches!(lhs, Decimal { .. }) || matches!(rhs, Decimal { .. });
+                Some(Float {
+                    flavor: if decimal { Double } else { Real },
+                })
+            }
+            (
+                Integer {
+                    width: a,
+                    signed: sa,
+                },
+                Integer {
+                    width: b,
+                    signed: sb,
+                },
+            ) => match a.bits().cmp(&b.bits()) {
+                std::cmp::Ordering::Less => Some(divisor.clone()),
+                std::cmp::Ordering::Greater => Some(self.clone()),
+                std::cmp::Ordering::Equal => Some(Integer {
+                    width: *a,
+                    signed: *sa && *sb,
+                }),
+            },
+            (lhs, rhs) => {
+                let (p1, s1) = lhs.decimal_dimensions()?;
+                let (p2, s2) = rhs.decimal_dimensions()?;
+                let scale = (s1 + p2 + 1).clamp(6, 38);
+                let precision = p1 - s1 + s2 + scale;
+                Some(Self::Decimal {
+                    precision: precision.min(38),
+                    scale: if precision > 32 { 6 } else { scale },
+                    explicit_scale: true,
+                })
+            }
+        }
+    }
+
     /// Select the common kind for native-width arithmetic on equal numeric types
     /// or signed integers of different widths. Rex retains the original operands.
     pub fn common_numeric_operand<'a>(&'a self, other: &'a Self) -> Option<&'a Self> {

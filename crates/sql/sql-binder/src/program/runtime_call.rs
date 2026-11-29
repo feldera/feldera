@@ -42,9 +42,10 @@ fn check_arity(
         if function.arity() == 1 { "" } else { "s" }
     );
     Err(match function {
-        RuntimeFunction::Sequence | RuntimeFunction::Json(_) => {
-            tokens.compilation_error(position.clone(), message)
-        }
+        RuntimeFunction::Sequence
+        | RuntimeFunction::Json(_)
+        | RuntimeFunction::FiniteOrNull
+        | RuntimeFunction::DivNull => tokens.compilation_error(position.clone(), message),
         _ => unsupported(message),
     })
 }
@@ -67,6 +68,11 @@ fn result_type(
                 format!("{} expects two VARIANT arguments", function.name())
             };
             tokens.compilation_error(position.clone(), message)
+        } else if function == RuntimeFunction::FiniteOrNull {
+            tokens.compilation_error(
+                position.clone(),
+                "FINITE_OR_NULL expects a REAL or DOUBLE argument".into(),
+            )
         } else if function == RuntimeFunction::Sequence {
             tokens.compilation_error(
                 position.clone(),
@@ -279,6 +285,22 @@ pub(super) fn over_columns(
                 let (value, pretty, diagnostic) = nested.expression;
                 return Ok((value.into(), pretty, diagnostic));
             }
+        }
+        if matches!(function, ColumnFunction::Runtime(RuntimeFunction::DivNull))
+            && matches!(expr, Expr::Interval(_))
+        {
+            let nested = super::table::closed::projection(
+                program,
+                expr,
+                tokens,
+                super::array::Context::NestedProjection,
+            )?;
+            if let Some(original) = nested.before_evaluation {
+                original_args.push((index, original.into()));
+            }
+            evaluation_failed |= nested.evaluation_failed;
+            let (value, pretty, diagnostic) = nested.expression;
+            return Ok((value.into(), pretty, diagnostic));
         }
         if let Expr::Array(array) = expr {
             return super::array::LiteralArray::parse(array)?.table_operand(

@@ -83,7 +83,7 @@ fn numeric_literal(expr: &Expr) -> Option<(Cell, bool)> {
 }
 
 /// Approximate literal arithmetic remains a Rex call, including division by zero.
-fn arithmetic(
+pub(super) fn arithmetic(
     program: &mut Program,
     tokens: &DeclarationTokens<'_>,
     expr: &Expr,
@@ -98,7 +98,12 @@ fn arithmetic(
     let Some(rhs) = numeric_literal(right) else {
         return Ok(None);
     };
-    if !matches!(lhs.0.kind, TypeKind::Float { .. }) || lhs.0.kind != rhs.0.kind {
+    let left_float = matches!(lhs.0.kind, TypeKind::Float { .. });
+    let right_float = matches!(rhs.0.kind, TypeKind::Float { .. });
+    let mixed_division = matches!(op, sqlparser_064::ast::BinaryOperator::Divide)
+        && (left_float && matches!(rhs.0.kind, TypeKind::Integer { .. })
+            || right_float && matches!(lhs.0.kind, TypeKind::Integer { .. }));
+    if !mixed_division && !(left_float && lhs.0.kind == rhs.0.kind) {
         return Ok(None);
     }
     let key = arithmetic_key(&op.to_string(), false)?;
@@ -120,7 +125,7 @@ fn arithmetic(
     };
     let lhs = emit(lhs, left)?;
     let rhs = emit(rhs, right)?;
-    let ty = lhs.ty;
+    let ty = if left_float { lhs.ty } else { rhs.ty };
     let root = graph::append_constant_call(
         program,
         builtin(key),

@@ -5,6 +5,7 @@ mod array_reduction;
 mod array_sort;
 mod arrays_overlap;
 mod case;
+mod div_null;
 mod float_math;
 mod float_predicate;
 mod interval_product;
@@ -171,6 +172,7 @@ impl Operand {
                 Call::Comparison { left, right, .. } => {
                     left.is_null_literal() || right.is_null_literal()
                 }
+                Call::DivNull(call) => call.is_null_literal(),
                 Call::Remainder(call) => call.returns_null_literal(),
                 Call::Rounding(call) => call.returns_null_literal(),
                 Call::TypedCast {
@@ -300,6 +302,7 @@ enum Call {
     },
     DateDiff(Box<DateDiff>),
     Remainder(Box<remainder::Remainder>),
+    DivNull(Box<div_null::Division>),
     RuntimeConstructor(Box<RuntimeConstructor>),
     FloatTest(Box<FloatTest>),
     ArrayItem(Box<array_item::ArrayItem>),
@@ -1077,6 +1080,17 @@ impl Computed {
                     child_depth,
                 )?))
             }
+            (
+                "feldera-s1-builtins",
+                feldera_sql_rel_model::operators::DIV_NULL_KEY,
+                &[left, right],
+            ) => Call::DivNull(Box::new(div_null::Division::resolve(
+                program,
+                [left, right],
+                result,
+                budget,
+                child_depth,
+            )?)),
             ("calcite-s1-fixture", "SqlStdOperatorTable.MOD", &[left, right]) => {
                 Call::Remainder(Box::new(remainder::Remainder::resolve(
                     program,
@@ -1112,6 +1126,12 @@ impl Computed {
                 let inferred = match (&left_type.kind, &right_type.kind) {
                     (TypeKind::Null {}, other) | (other, TypeKind::Null {}) => {
                         other.common_numeric_operand(other).cloned()
+                    }
+                    (left, right)
+                        if opcode == BinaryOp::Div
+                            && matches!(result.kind, TypeKind::Float { .. }) =>
+                    {
+                        left.quotient(right)
                     }
                     (left, right) => left.arithmetic_result(symbol, right),
                 };
@@ -1193,6 +1213,34 @@ impl Computed {
                     name: length.name,
                     runtime,
                     argument,
+                }
+            }
+            (
+                "feldera-s1-builtins",
+                feldera_sql_rel_model::operators::FINITE_OR_NULL_KEY,
+                &[arg],
+            ) => {
+                let input = &program.table.type_table.types
+                    [program.expressions.expressions[arg.0 as usize].ty.0 as usize];
+                let suffix = match input.kind {
+                    TypeKind::Float {
+                        flavor: FloatFlavor::Real,
+                    } => "f",
+                    TypeKind::Float {
+                        flavor: FloatFlavor::Double,
+                    } => "d",
+                    _ => return Err(Error("FINITE_OR_NULL requires REAL or DOUBLE".into())),
+                };
+                if !result.nullable || input.kind != result.kind {
+                    return Err(Error(
+                        "FINITE_OR_NULL requires a nullable result of its operand type".into(),
+                    ));
+                }
+                let nullable = if input.nullable { "N" } else { "" };
+                Call::NumericUnary {
+                    digest_name: "finite_or_null",
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    function: format!("finite_or_null_{suffix}{nullable}"),
                 }
             }
             ("feldera-s1-builtins", ABS_KEY, &[arg]) | ("calcite-s1-fixture", SIGN_KEY, &[arg]) => {
@@ -1279,6 +1327,10 @@ impl Computed {
 
     pub(crate) fn digest(&self) -> String {
         match self.call {
+            Call::DivNull(ref call) => {
+                let [left, right] = &call.operands;
+                format!("div_null({}, {})", left.digest(), right.digest())
+            }
             Call::Search(ref range) => range.digest(),
             Call::Pattern(ref pattern) => pattern.digest(),
             Call::TextPoints(ref points) => points.digest(),
@@ -1408,6 +1460,14 @@ impl Computed {
         column: &impl Fn(usize, u8) -> Result<String, Error>,
     ) -> Result<String, Error> {
         Ok(match self.call {
+            Call::DivNull(ref call) => {
+                let [left, right] = &call.operands;
+                format!(
+                    "DIV_NULL({}, {})",
+                    left.sql(column, 0)?,
+                    right.sql(column, 0)?
+                )
+            }
             Call::Search(ref range) => range.sql(column)?,
             Call::Pattern(ref pattern) => pattern.sql(column, false)?,
             Call::TextPoints(ref points) => points.sql(column)?,
@@ -1691,11 +1751,15 @@ impl Computed {
                 ..
             } => {
                 let mut expr = ids.node("DBSPBinaryExpression", &self.position);
+                let floating = opcode == BinaryOp::Div && self.result.is_floating_point();
+                let float_type = floating.then(|| self.result.node(ids));
                 let mut lhs = left.lower(ids, parameter)?;
                 let rhs = right.lower(ids, parameter)?;
                 // Division uses the common operand type. When nullability
                 // already matches, Java shares the left operand's type object.
-                expr["type"] = if reuse_left_type {
+                expr["type"] = if let Some(ty) = float_type {
+                    ty
+                } else if reuse_left_type {
                     let reference = crate::view::reference(&lhs["type"])?;
                     std::mem::replace(&mut lhs["type"], reference)
                 } else if opcode != BinaryOp::Div {
@@ -1847,6 +1911,7 @@ impl Computed {
                 let ty = self.result.node(ids);
                 cast(ids, &self.position, source, ty)
             }
+            Call::DivNull(ref call) => call.lower(ids, self, parameter)?,
             Call::FloatMath(ref call) => call.lower(ids, parameter, self)?,
             Call::SearchedCase(ref call) => call.lower(ids, parameter, self)?,
             Call::Logic(ref call) => call.lower(ids, parameter, self)?,

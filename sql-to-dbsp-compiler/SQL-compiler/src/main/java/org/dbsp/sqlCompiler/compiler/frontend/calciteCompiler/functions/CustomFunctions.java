@@ -468,10 +468,27 @@ public class CustomFunctions {
 
         private DivNullFunction() {
             super("DIV_NULL",
-                    ReturnTypes.QUOTIENT_NULLABLE.andThen(SqlTypeTransforms.FORCE_NULLABLE),
+                    ((SqlReturnTypeInference) DivNullFunction::equalWidthUnsigned)
+                            .orElse(ReturnTypes.QUOTIENT_NULLABLE).andThen(SqlTypeTransforms.FORCE_NULLABLE),
                     DIVISION_OPERATOR,
                     SqlFunctionCategory.NUMERIC, "integer#div_null,decimal#div_null,float#div_null",
                     FunctionDocumentation.NO_FILE);
+        }
+
+        // Calcite breaks equal-width integer ties by argument order. DBSP
+        // computes mixed signed/unsigned quotients at the unsigned width.
+        private static @Nullable RelDataType equalWidthUnsigned(SqlOperatorBinding binding) {
+            if (binding.getOperandCount() != 2)
+                return null;
+            RelDataType left = binding.getOperandType(0);
+            RelDataType right = binding.getOperandType(1);
+            SqlTypeName leftName = left.getSqlTypeName();
+            SqlTypeName rightName = right.getSqlTypeName();
+            if (SqlTypeName.getNameForUnsignedJdbcType(leftName.getJdbcOrdinal()) == rightName)
+                return right;
+            if (SqlTypeName.getNameForUnsignedJdbcType(rightName.getJdbcOrdinal()) == leftName)
+                return left;
+            return null;
         }
     }
 

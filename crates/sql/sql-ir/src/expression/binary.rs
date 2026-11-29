@@ -363,7 +363,11 @@ impl CircuitEditor {
             {
                 return Err(Error::new(format!("unsupported {op:?} on {a:?} and {b:?}")));
             }
-            ty = inferred;
+            ty = if op == BinaryOp::DivNull {
+                result
+            } else {
+                inferred
+            };
         }
         if op.comparison() {
             ty = self.primitive_singleton(

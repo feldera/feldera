@@ -1239,6 +1239,30 @@ public class Regression2Tests extends SqlIoTest {
     }
 
     @Test
+    public void divNullRequiredDecimals() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(x DECIMAL(3, 2) NOT NULL, y DECIMAL(3, 2) NOT NULL);
+                CREATE VIEW v AS SELECT DIV_NULL(x, y) AS quotient FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (1.50, 0.50), (1.50, 0.00);", """
+                 quotient
+                ----------
+                 3.000000
+                 NULL""");
+    }
+
+    @Test
+    public void divNullMixedSignedness() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(x INT NOT NULL, y INT UNSIGNED);
+                CREATE VIEW v AS SELECT DIV_NULL(x, y) AS q, DIV_NULL(y, x) AS r FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (6, 3), (1, 0);", """
+                  q  | r
+                -----+---
+                  2  | 0
+                NULL | 0""");
+    }
+
+    @Test
     public void issue6181() {
         var ccs = this.getCCS("""
                CREATE TABLE T(x INT);

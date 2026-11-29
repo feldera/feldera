@@ -164,6 +164,9 @@ pub const NON_BMP_LITERAL_KEY: &str = "non-bmp-literal";
 /// Registry key used at S1 for Feldera's ABS function.
 pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$AbsFunction#abs";
 
+pub const DIV_NULL_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$DivNullFunction#div_null";
+pub const FINITE_OR_NULL_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$FiniteOrNullFunction#finite_or_null";
+
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 /// Registry key for Calcite's SPLIT function.
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
@@ -185,6 +188,8 @@ pub const MAKE_TIMESTAMP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.cal
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeFunction {
     Abs,
+    DivNull,
+    FiniteOrNull,
     Json(JsonFunction),
     ArraysOverlap,
     ArraySlice,
@@ -199,6 +204,8 @@ impl RuntimeFunction {
     pub fn named(name: &str) -> Option<Self> {
         match name {
             "ABS" => Some(Self::Abs),
+            "DIV_NULL" => Some(Self::DivNull),
+            "FINITE_OR_NULL" => Some(Self::FiniteOrNull),
             "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
             "ARRAY_SLICE" => Some(Self::ArraySlice),
             "SEQUENCE" => Some(Self::Sequence),
@@ -214,6 +221,8 @@ impl RuntimeFunction {
         match self {
             Self::Json(function) => function.name(),
             Self::Abs => "ABS",
+            Self::DivNull => "DIV_NULL",
+            Self::FiniteOrNull => "FINITE_OR_NULL",
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
             Self::Sequence => "SEQUENCE",
@@ -228,6 +237,8 @@ impl RuntimeFunction {
         match self {
             Self::Json(function) => function.key(),
             Self::Abs => ABS_KEY,
+            Self::DivNull => DIV_NULL_KEY,
+            Self::FiniteOrNull => FINITE_OR_NULL_KEY,
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
             Self::Sequence => SEQUENCE_KEY,
@@ -261,8 +272,11 @@ impl RuntimeFunction {
     pub fn arity(self) -> usize {
         match self {
             Self::Json(JsonFunction::VariantNull) => 0,
-            Self::Json(JsonFunction::Merge) | Self::ArraysOverlap | Self::Sequence => 2,
-            Self::Abs | Self::Blackbox | Self::Json(_) => 1,
+            Self::Json(JsonFunction::Merge)
+            | Self::ArraysOverlap
+            | Self::Sequence
+            | Self::DivNull => 2,
+            Self::Abs | Self::Blackbox | Self::Json(_) | Self::FiniteOrNull => 1,
             Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,
             Self::MakeTimestamp => 6,
         }
@@ -298,6 +312,28 @@ impl RuntimeFunction {
                     element: SqlType::signed_integer(crate::types::IntegerWidth::I32, false),
                     nullable,
                 });
+            }
+            Self::FiniteOrNull => {
+                let operand = types.types.get(arguments[0].0 as usize)?;
+                matches!(
+                    operand.kind,
+                    TypeKind::Float {
+                        flavor: crate::types::FloatFlavor::Real | crate::types::FloatFlavor::Double
+                    }
+                )
+                .then(|| SqlType {
+                    nullable: true,
+                    ..operand.clone()
+                })
+            }
+            Self::DivNull => {
+                let left = types.types.get(arguments[0].0 as usize)?;
+                let right = types.types.get(arguments[1].0 as usize)?;
+                Some(SqlType {
+                    kind: left.kind.quotient(&right.kind)?,
+                    nullable: true,
+                    origin: Origin::Absent {},
+                })
             }
             Self::Abs => {
                 let operand = types.types.get(arguments[0].0 as usize)?;

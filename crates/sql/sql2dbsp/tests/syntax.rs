@@ -1216,6 +1216,33 @@ fn approximate_math_preserves_runtime_overloads_and_sibling_folding() {
 }
 
 #[test]
+fn safe_numeric_calls_keep_nullable_results_with_required_inputs() {
+    let sql = "CREATE TABLE t(x DECIMAL(3,2) NOT NULL, y DECIMAL(3,2) NOT NULL, f REAL);
+               CREATE VIEW v AS SELECT DIV_NULL(x, y) AS q, FINITE_OR_NULL(f) AS n FROM t;";
+    let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = checkpoint["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["body"]["fields"].as_array())
+        .unwrap();
+    assert_eq!(fields[0]["opcode"], "DIV_NULL");
+    assert_eq!(fields[0]["type"]["mayBeNull"], true);
+    assert_eq!(fields[0]["type"]["precision"], 9);
+    assert_eq!(fields[0]["type"]["scale"], 6);
+    assert_eq!(
+        fields[1]["function"]["path"]["components"][0]["identifier"],
+        "finite_or_null_fN"
+    );
+}
+
+#[test]
 fn map_folding_keeps_the_first_key_order_and_last_value() {
     let sql = "CREATE VIEW v AS SELECT MAP[2,ARRAY[1],1,ARRAY[2],2,ARRAY[3]] AS x;";
     for level in ["0", "2"] {

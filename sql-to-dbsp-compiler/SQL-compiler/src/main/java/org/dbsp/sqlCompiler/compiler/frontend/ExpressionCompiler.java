@@ -634,7 +634,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             else if (leftType.is(DBSPTypeBinary.class) && rightType.is(DBSPTypeBinary.class))
                 expressionResultType = typeWithNull;
             else if (leftType.is(DBSPTypeDecimal.class) && rightType.is(DBSPTypeDecimal.class))
-                expressionResultType = typeWithNull;
+                // A zero divisor can produce NULL even with two required decimals.
+                expressionResultType = opcode == DBSPOpcode.DIV_NULL ? type : typeWithNull;
             else
                 throw new UnsupportedException("Operation " + opcode + " on " +
                         left.getType().asSqlString() + " and " + right.getType().asSqlString(), node);

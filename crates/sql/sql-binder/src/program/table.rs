@@ -5,7 +5,7 @@ mod arithmetic;
 mod array_item;
 pub(super) use arithmetic::{Remainder, constant_infix};
 mod attributes;
-mod closed;
+pub(super) mod closed;
 mod compute;
 mod constants;
 pub(super) mod cte;
