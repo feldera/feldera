@@ -952,6 +952,14 @@ fn parse_failure(error: impl std::fmt::Display) -> Failure {
     }
 }
 
+fn resolved_name(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_lowercase()
+    }
+}
+
 fn local_name(name: &ObjectName) -> Result<&Ident, Failure> {
     match name.0.as_slice() {
         [ObjectNamePart::Identifier(ident)] if ident.quote_style.is_none() => Ok(ident),
@@ -1195,6 +1203,11 @@ fn bind_table_columns(
         return Err(unsupported("column attributes require catalog binding"));
     }
     map_table_columns(table, generated, |column, nullable| {
+        if !generated && column.name.quote_style.is_some() {
+            return Err(unsupported(
+                "expected an unquoted column in the scalar probe",
+            ));
+        }
         Ok(Column {
             name: column.name.value.clone(),
             ty: checked_type(&column.data_type, nullable)?,
@@ -1246,9 +1259,8 @@ fn map_table_columns<T>(
                     }
                 }
             }
-            let quoted = column.name.quote_style.is_some();
-            if !generated && (quoted || !identifiers.insert(column.name.value.to_lowercase())) {
-                return Err(unsupported("expected unique unquoted scalar column names"));
+            if !generated && !identifiers.insert(resolved_name(&column.name)) {
+                return Err(unsupported("duplicate column in table declaration"));
             }
             bind_column(column, nullable)
         })

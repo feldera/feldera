@@ -2206,6 +2206,30 @@ fn quoted_column_references_preserve_case_and_diagnostic_spelling() {
 }
 
 #[test]
+fn quoted_table_columns_resolve_by_name_and_preserve_catalog_spelling() {
+    let sql = r#"CREATE TABLE t("k" INT NOT NULL, "K" INT, PRIMARY KEY (k));
+                 INSERT INTO t("K", k) VALUES (2, 1);
+                 CREATE VIEW v AS SELECT "K", k FROM t WHERE k > 0;"#;
+    let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let metadata = &doc["circuit"]["metadata"];
+    let fields = |kind: &str, name: &str| {
+        let table = metadata[kind].as_array().unwrap().iter()
+            .find(|table| table["name"] == name).unwrap();
+        table["fields"].as_array().unwrap().iter().map(|field| {
+            (field["name"].as_str().unwrap(), field["case_sensitive"].as_bool().unwrap())
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(fields("inputs", "t"), [("k", true), ("K", true)]);
+    assert_eq!(fields("outputs", "v"), [("K", true), ("k", false)]);
+}
+
+#[test]
 fn variant_function_errors_point_to_the_call() {
     for (sql, expected) in [
         ("CREATE VIEW w AS SELECT TYPEOF(1);", "VARIANT"),

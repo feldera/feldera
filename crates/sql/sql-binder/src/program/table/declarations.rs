@@ -28,17 +28,9 @@ pub(super) fn type_name(name: &ObjectName) -> Result<(Span, Name, TypeSpelling),
     Ok((ident.span, name, spelling))
 }
 
-pub(super) fn resolved_name(ident: &Ident) -> String {
-    if ident.quote_style.is_some() {
-        ident.value.clone()
-    } else {
-        ident.value.to_lowercase()
-    }
-}
-
 pub(in crate::program) fn identifier(ident: &Ident) -> (Name, TypeSpelling) {
     let name = Name {
-        name: resolved_name(ident),
+        name: crate::resolved_name(ident),
         quoted: ident.quote_style.is_some(),
     };
     let spelling = TypeSpelling::identifier(&name);

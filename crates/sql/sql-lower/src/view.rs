@@ -88,7 +88,7 @@ struct Scan<'a> {
     table: &'a str,
     alias: &'a str,
     physical_id: usize,
-    input: &'a CatalogSchema,
+    input: Cow<'a, CatalogSchema>,
     fields: Option<Vec<super::projection::Field>>,
     predicate: Option<(u32, super::filter::Predicate)>,
 }
@@ -157,13 +157,19 @@ fn resolve_scan<'a>(
     {
         return Err(Error("view fields differ from projection".into()));
     }
+    let row = program.producers.relations[scan_id as usize].row;
+    let TypeKind::Row { fields: scan_fields, .. } =
+        &program.table.type_table.types[row.0 as usize].kind
+    else {
+        return Err(Error("table scan requires a row type".into()));
+    };
     Ok(Scan {
         relation_id: scan_id,
         namespace,
         table: table_name,
         alias,
         physical_id,
-        input,
+        input: stream_schema(input, scan_fields)?,
         fields,
         predicate: predicate.map(|p| (input_relation, p)),
     })
@@ -262,9 +268,9 @@ pub(super) fn scan_stream(
     if let Some((filter, predicate)) = &scan.predicate {
         let relation_id = ids.relation(*filter);
         relation = json!({"ref":relation_id});
-        let layout = RowLayout::new(scan.input, &program.table.type_table)?;
+        let layout = RowLayout::new(&scan.input, &program.table.type_table)?;
         input_origin =
-            predicate.relation(scan.input, &input_origin, relation_id, ids.plan(*filter)?)?;
+            predicate.relation(&scan.input, &input_origin, relation_id, ids.plan(*filter)?)?;
         let closure = predicate.closure(ids, &layout, generated)?;
         generated += 1;
         let filter_id = super::filter::Predicate::append_operator(
@@ -278,10 +284,10 @@ pub(super) fn scan_stream(
         source_id = filter_id.into();
     }
     let mut select =
-        super::select_sql::SelectSql::scan(&input_origin, scan.input, scan.predicate.is_some())?;
+        super::select_sql::SelectSql::scan(&input_origin, &scan.input, scan.predicate.is_some())?;
     if let Some(fields) = &scan.fields {
         let projection = super::projection::Projection {
-            input: scan.input,
+            input: &scan.input,
             output: schema,
             fields,
         };

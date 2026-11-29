@@ -95,6 +95,16 @@ struct DeclaredColumn {
     attributes: attributes::ColumnValues,
 }
 
+impl DeclaredColumn {
+    fn sql(&self, quoted: bool) -> String {
+        format!(
+            "{} {}",
+            TypeSpelling::identifier(&self.name).spelling(quoted),
+            self.declaration.spelling(quoted)
+        )
+    }
+}
+
 /// A projected expression can retain its input to batch evaluation when a
 /// sibling expression fails during constant folding.
 pub(in crate::program) struct ProjectionExpression {
@@ -273,7 +283,7 @@ fn declare_table(
         return Err(unsupported("table name already exists"));
     }
     let key = table_key(table)?;
-    let mut unbound_key: HashSet<_> = key.iter().map(String::as_str).collect();
+    let mut unbound_key: HashSet<_> = key.iter().map(|key| key.name.as_str()).collect();
     let mut roots = Vec::new();
     let positions = tokens.column_ranges(&table.columns)?;
     let mut ranges = positions.iter();
@@ -286,7 +296,7 @@ fn declare_table(
                 "named column constraints are outside the table slice",
             ));
         }
-        let column_name = name(&column.name.value);
+        let column_name = identifier(&column.name).0;
         let inline_key = column
             .options
             .iter()
@@ -418,7 +428,7 @@ fn declare_table(
         .zip(&positions)
         .enumerate()
         .map(|(index, (field, position))| {
-            let text = format!("{} {}", field.name.name, field.declaration.diagnostic);
+            let text = field.sql(false);
             let mut col = column(
                 field.name.clone(),
                 index,
@@ -462,7 +472,7 @@ fn declare_table(
     Ok(())
 }
 
-fn table_key(table: &sqlparser_064::ast::CreateTable) -> Result<Vec<String>, Failure> {
+fn table_key(table: &sqlparser_064::ast::CreateTable) -> Result<Vec<Name>, Failure> {
     let key = match table.constraints.as_slice() {
         [] => return Ok(Vec::new()),
         [TableConstraint::PrimaryKey(key)] => key,
@@ -472,14 +482,14 @@ fn table_key(table: &sqlparser_064::ast::CreateTable) -> Result<Vec<String>, Fai
     key.columns
         .iter()
         .map(|column| match &column.column.expr {
-            Expr::Identifier(ident) if ident.quote_style.is_none() => {
-                let name = ident.value.to_lowercase();
-                if !seen.insert(name.clone()) {
+            Expr::Identifier(ident) => {
+                let name = identifier(ident).0;
+                if !seen.insert(name.name.clone()) {
                     return Err(unsupported("duplicate primary key column"));
                 }
                 Ok(name)
             }
-            _ => Err(unsupported("expected an unquoted primary key column")),
+            _ => Err(unsupported("expected a primary key column name")),
         })
         .collect()
 }
@@ -529,7 +539,12 @@ fn declared_columns(
         .columns
         .iter()
         .map(|col| TableColumn {
-            name: col.name.clone(),
+            // Calcite derives a query field's case sensitivity from its
+            // resolved name. The table catalog retains the declaration's quotes.
+            name: Name {
+                name: col.name.name.clone(),
+                quoted: col.name.name != col.name.name.to_lowercase(),
+            },
             ty: col.ty,
         })
         .collect();
@@ -863,7 +878,7 @@ impl<'a> ColumnReferences<'a> {
     /// when the named column does not exist in the local row.
     fn owns(self, reference: &ColumnRef<'_>) -> bool {
         match reference.qualifier {
-            Some(name) => declarations::resolved_name(name) == self.qualifier,
+            Some(name) => crate::resolved_name(name) == self.qualifier,
             None => reference.ordinal(self.columns, self.qualifier).is_ok(),
         }
     }
@@ -1090,11 +1105,11 @@ impl<'a> ColumnRef<'a> {
     fn ordinal(&self, columns: &[TableColumn], qualifier: &str) -> Result<usize, Failure> {
         if self
             .qualifier
-            .is_some_and(|prefix| declarations::resolved_name(prefix) != qualifier)
+            .is_some_and(|prefix| crate::resolved_name(prefix) != qualifier)
         {
             return Err(unsupported("expected a column of the scanned table"));
         }
-        let name = declarations::resolved_name(self.column);
+        let name = crate::resolved_name(self.column);
         columns
             .iter()
             .position(|field| field.name.name == name)
@@ -1229,24 +1244,27 @@ fn render_table(
     table: &Name,
     columns: &[DeclaredColumn],
     key_index: Option<usize>,
-    key: &[String],
+    key: &[Name],
 ) -> StatementText {
     let mut pretty = columns
         .iter()
-        .map(|column| format!("`{}` {}", column.name.name, column.declaration.quoted))
+        .map(|column| column.sql(true))
         .collect::<Vec<_>>();
     let mut diagnostic = columns
         .iter()
-        .map(|column| format!("{} {}", column.name.name, column.declaration.diagnostic))
+        .map(|column| column.sql(false))
         .collect::<Vec<_>>();
     if let Some(index) = key_index {
-        let quoted = key
-            .iter()
-            .map(|col| format!("`{col}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        pretty.insert(index, format!("PRIMARY KEY ({quoted})"));
-        diagnostic.insert(index, format!("PRIMARY KEY ({})", key.join(", ")));
+        let primary_key = |quoted| {
+            let names = key
+                .iter()
+                .map(|name| TypeSpelling::identifier(name).spelling(quoted).to_owned())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("PRIMARY KEY ({names})")
+        };
+        pretty.insert(index, primary_key(true));
+        diagnostic.insert(index, primary_key(false));
     }
     let pretty = pretty.join(", ");
     let diagnostic = diagnostic.join(", ");

@@ -4,6 +4,7 @@
 
 mod value;
 
+use super::table::{TypeSpelling, identifier};
 use super::{
     StatementText, append_boundary,
     graph::{append_project, insert_row_fields},
@@ -17,7 +18,7 @@ use feldera_sql_rel_model::{
     program::Program,
     statements::{Statement, TargetColumn},
 };
-use sqlparser_064::ast::{Insert, TableObject};
+use sqlparser_064::ast::{Insert, ObjectNamePart, TableObject};
 use value::InsertValue;
 
 pub(super) fn bind(
@@ -36,14 +37,13 @@ pub(super) fn bind(
         .columns
         .iter()
         .map(|column| {
-            let ident = local_name(column)?;
-            let name = ident.value.to_lowercase();
+            let [ObjectNamePart::Identifier(ident)] = column.0.as_slice() else {
+                return Err(unsupported("expected an INSERT column name"));
+            };
+            let name = identifier(ident).0;
             Ok(TargetColumn {
-                display_name: name.clone(),
-                name: Name {
-                    name,
-                    quoted: false,
-                },
+                display_name: name.name.clone(),
+                name,
                 position: tokens.coordinates(ident.span)?,
             })
         })
@@ -107,19 +107,10 @@ pub(super) fn bind(
     )
     .map_err(unsupported)?;
     let render = |quoted: bool| {
-        let ident = |text: &str| {
-            if quoted {
-                format!("`{text}`")
-            } else {
-                text.to_owned()
-            }
-        };
-        let mut header = format!("INSERT INTO {}", ident(&name.name));
+        let ident = |name: &Name| TypeSpelling::identifier(name).spelling(quoted).to_owned();
+        let mut header = format!("INSERT INTO {}", ident(&name));
         if let Some(columns) = &columns {
-            let names = columns
-                .iter()
-                .map(|c| ident(&c.name.name))
-                .collect::<Vec<_>>();
+            let names = columns.iter().map(|c| ident(&c.name)).collect::<Vec<_>>();
             header.push_str(&format!(" ({})", names.join(", ")));
         }
         let values = super::values::render(&rows, quoted, |cell| cell.render(quoted));

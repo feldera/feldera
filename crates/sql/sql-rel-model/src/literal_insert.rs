@@ -83,7 +83,7 @@ pub fn validate(
                     let column = schema
                         .columns
                         .iter()
-                        .find(|column| column.name == target.name)
+                        .find(|column| column.name.name == target.name.name)
                         .ok_or_else(|| format!("unknown INSERT column {}", target.display_name))?;
                     if !seen.insert(column.index) {
                         return Err(format!("duplicate INSERT column {}", target.display_name));
