@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "fe0d99ef80a2c3fbcf036b20b5617a4bd2dcb2a137b0dc53e7be4c290d091bc1",
-    "supported_sha256": "dab32016032775c10905068d01cf1a9b8a1d27658e198e69da0675cea4bd8ede",
-    "lowered": 3306,
-    "refused": 5265
+    "worker_sha256": "ab33d17491874f47d66f32c32b46dc3af92e3d7b15235c10835248c639ef9b61",
+    "supported_sha256": "2e1bcf8399a494bedb656f8c63fa12a0aba546e80d506a369949f37e8eb3534d",
+    "lowered": 3330,
+    "refused": 5241
   },
-  "refusals_sha256": "b5c074006710177311e6debc7ba274c9932f5052e9b07430df189cfd6b7b42cc",
+  "refusals_sha256": "97c2c6efe7f1a40b11e53bb162dc011a7adced62955efc347b936ce13bc6efd5",
   "runtime": {
-    "population_sha256": "dab32016032775c10905068d01cf1a9b8a1d27658e198e69da0675cea4bd8ede",
-    "worker_sha256": "fe0d99ef80a2c3fbcf036b20b5617a4bd2dcb2a137b0dc53e7be4c290d091bc1",
+    "population_sha256": "2e1bcf8399a494bedb656f8c63fa12a0aba546e80d506a369949f37e8eb3534d",
+    "worker_sha256": "ab33d17491874f47d66f32c32b46dc3af92e3d7b15235c10835248c639ef9b61",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 3265,
+    "executed": 3289,
     "compile_only": 41,
     "batches": 76,
-    "total_frozen_cases": 3306,
-    "input_commands": 3600,
+    "total_frozen_cases": 3330,
+    "input_commands": 3624,
     "expected_runtime_errors": 64,
     "catalog_cases": 0,
-    "handle_cases": 3265,
-    "batch_receipts_sha256": "1197f10242c0d4037eedb9113deaf7ef914f53ad3f1ce027b0776f8a16abbb61",
+    "handle_cases": 3289,
+    "batch_receipts_sha256": "c8ea564f4a9bb5f9c25020b40d2ec6c5d5044fc2f967414af125c60f4019289b",
     "environment": {
       "classpath_sha256": [
         "c9d6596881a1d86fee1bffa8602a5a6145590cf42a3bf5aa769bc24935cff7a6",
@@ -162,5 +162,58 @@
       }
     },
     "s2_mismatches": 0
+  },
+  "boolean_projections": {
+    "compiler_source": "b40f6226c",
+    "previous_runtime_source": "3855de84c",
+    "scope": "Frozen classic submissions at their effective options, with independent Java S1 export and S2 lowering for newly accepted or changed checkpoints. The directed comparisons cover SQL and compare the canonical circuit and checkpoint envelope.",
+    "newly_supported": 24,
+    "previously_supported_changed": 4,
+    "frozen_delta": {
+      "inputs_sha256": "c944a3a86c414f8addc69ea245222b2ebe73aac6de4c53bdee7175faf45b0f61",
+      "matched": 28,
+      "refused": 0
+    },
+    "directed": {
+      "random_nested": {
+        "inputs_sha256": "2d3d6a5cf57ffe0342c398411004a4e68c2186e6ec9975636a5669b7db5cbfe1",
+        "matched": 480,
+        "refused": 0
+      },
+      "nested": {
+        "inputs_sha256": "9a7e6c0b056d68c70e686db9fcf0bd4188bee95026bfcaa3412b7836ffc511a2",
+        "matched": 180,
+        "refused": 0
+      },
+      "factoring": {
+        "inputs_sha256": "d7cb2f65cc15ff7041356e342daff40677eb5632c3302c366cac0242d2099090",
+        "matched": 48,
+        "refused": 0
+      },
+      "column_truth_tests": {
+        "inputs_sha256": "6760ef78f59b7370c6a437689005020759286af216742129c8b69a1170d4c8b5",
+        "matched": 108,
+        "refused": 24
+      },
+      "multiple_projections": {
+        "inputs_sha256": "e7e1665cce99ec9b3ba622c3d0cff6d06acb19a9593c8a6097a3f800875f225f",
+        "matched": 18,
+        "refused": 0
+      }
+    },
+    "s2_mismatches": 0
+  },
+  "default_gen2": {
+    "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+    "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+    "compiler_sha256": "ab33d17491874f47d66f32c32b46dc3af92e3d7b15235c10835248c639ef9b61",
+    "cases": 8571,
+    "bound": 3540,
+    "lowered": 3540,
+    "binder_refusals_by_category": {
+      "outside_scope": 4940,
+      "unsupported_column_type": 71,
+      "unresolved_column": 20
+    }
   }
 }

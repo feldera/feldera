@@ -34,7 +34,7 @@ constructed from the SQL. [Bootstrap provenance](evidence/a-binder-constant-prog
 | P2 | Java imported Rust-written S3 for all [8,571 classic cases](evidence/p2-classic-worker.json) and reproduced the generated workspace and persistent-ID hash inputs. All [8,527 Gen-2 cases](evidence/p2-gen2-worker.json) matched the Java circuit after canonicalization. Both populations matched the Java dataflow. All [8,256 classic runtime cases](evidence/p2-classic-runtime.json) passed. The [hybrid driver](evidence/p2-hybrid-worker.json), checkpoint restores and [one-CPU-hour decoder campaign](evidence/p2-decoder-campaign.json) passed the local gates. | Independent maintainer acceptance under PLAN.md §4.1. |
 | P3 | Build `d325a41b8` matched all 17,098 frozen compilations through 6,996,738 ordered S4 observations and emission. Build `10a4d9029` passed all 8,256 executable classic cases. Build `084caac1d` matched 216 selected compilations, passed 352 nightly optimizer tests, and restored COUNT and LATENESS in both directions. [Full replay](evidence/p3-asof-window-keys.json) · [Runtime](evidence/p3-constant-views-and-static-windows.json) · [Selected replay and restores](evidence/p3-static-value-constructors.json) · [DATE defaults](evidence/p3-date-default-year-range.json) | Finish the remaining Java paths for window sharing and expression analysis, and run the exit checks on the finished build, including the three latency modes. Independent maintainer acceptance and 30 qualifying field-shadow days with at least 200 distinct programs per day remain open. [Demo comparisons](evidence/p3-product-demos.json) · [Cold compilation](BENCHMARKS.md#cold-compilation-across-output-modes-2026-11-25) |
 | P4 | Rust S1-to-S2 lowering for keyed and unkeyed tables, view chains, table scans, literal rows, column projections and selected integer comparisons. Java resumes Rust checkpoints. | Query operators and scalar expressions through S2, then corpus parity. |
-| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 3,496 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark builds and links supported classic pipelines, including Nexmark Q1, Q2, Q3, Q4, Q10, Q17 and Q20. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
+| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 3,540 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark builds and links supported classic pipelines, including Nexmark Q1, Q2, Q3, Q4, Q10, Q17 and Q20. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
 
 For G5, run `cargo run --locked -p feldera-sql-functions -- --check` from
 the repository root to verify the SQL function index. Use `--write` to
@@ -62,9 +62,9 @@ logs against the frozen sources and generated test names.
 [Classic runtime results](evidence/p2-classic-runtime.json)
 
 The P5 classic runtime replay starts from the original SQL submissions and
-uses each test's effective options. At `3855de84c`, Rust produced S2 for 3,306
-of the 8,571 programs and refused 5,265. Forty-one had no runtime assertion.
-All 3,265 executable cases passed across 3,600 input commands, including
+uses each test's effective options. At `b40f6226c`, Rust produced S2 for 3,330
+of the 8,571 programs and refused 5,241. Forty-one had no runtime assertion.
+All 3,289 executable cases passed across 3,624 input commands, including
 64 expected runtime errors. Each of the 76 batch
 logs identifies the Rust S2 imports and the generated tests that ran.
 Using the captured SQL optimization level added 727 constant queries. All
@@ -83,6 +83,9 @@ string-slice changes added 143 programs. All 143 matched Java at S2, and
 the 3,083 earlier Rust checkpoints remained byte-identical. The BigQuery
 `SUBSTR` conversion added 80 more programs. All 80 matched Java at S2,
 and all 3,226 previously supported programs retained identical S2 bytes.
+Boolean projections added 24 frozen programs and changed four earlier
+checkpoints. All 28 matched independent Java lowering. Across 858 directed
+SQL cases, 834 matched Java and 24 were refused during binding.
 [Rust front-end runtime results](evidence/p5-classic-frontend-runtime.json)
 
 To reproduce the measurement, supply the frozen JSONL population, the classic
@@ -285,6 +288,15 @@ paired difference was +0.066 s with a 95% paired bootstrap interval of
 −0.015 to +0.241 s. Other compiler checks ran concurrently. After timing,
 both executables produced the expected prices for a positive, negative,
 NULL and maximum BIGINT input, then retracted the deleted bid.
+
+At `b40f6226c`, the same Q1 benchmark ran on an Apple M5 Pro with 18 logical
+CPUs and 64 GiB RAM. The local test and replay jobs ran after timing.
+Across 20 alternating pairs after two warmups, direct Java took 8.765 s
+at p50 and 8.920 s at empirical p95. The mixed compiler took 8.814 s and
+8.987 s. Median SQL compilation took 0.729 s and 0.759 s, respectively.
+Median Cargo release builds took 8.036 s and 8.051 s. Each build recompiled
+nine generated crates and reused all dependencies. Both linked executables
+produced the expected four bids and retracted the deleted bid.
 
 Nexmark Q2 selects bids whose auction ID is divisible by 123. On macOS
 ARM64, the same benchmark ran 20 alternating release-build pairs after two
