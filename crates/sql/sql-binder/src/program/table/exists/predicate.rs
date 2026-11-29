@@ -64,7 +64,7 @@ fn bounded_column(term: &ProjectValue) -> Option<u32> {
 }
 
 /// Combine literal bounds and remove null checks implied by other comparisons.
-fn simplify_bounds(
+pub(super) fn simplify_bounds(
     types: &mut TypeTable,
     predicates: &[ProjectValue],
     negated: bool,
@@ -162,6 +162,30 @@ pub(super) struct InnerFilter {
     pub null_safe_keys: HashSet<u32>,
 }
 
+/// Once outer keys have been substituted, a comparison may read the same
+/// field on both sides. SQL comparisons with NULL still reject the row.
+pub(super) fn self_comparison(term: &ProjectValue) -> Option<(ProjectInput, bool)> {
+    let ProjectValue::Call { key, arguments, .. } = term else {
+        return None;
+    };
+    let [TableOperand::Column(a), TableOperand::Column(b)] = arguments.as_slice() else {
+        return None;
+    };
+    if a.field != b.field {
+        return None;
+    }
+    let accepts_nonnull = match *key {
+        "SqlStdOperatorTable.EQUALS"
+        | "SqlStdOperatorTable.LESS_THAN_OR_EQUAL"
+        | "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL" => true,
+        "SqlStdOperatorTable.LESS_THAN"
+        | "SqlStdOperatorTable.GREATER_THAN"
+        | "SqlStdOperatorTable.NOT_EQUALS" => false,
+        _ => return None,
+    };
+    Some((*a, accepts_nonnull))
+}
+
 pub(super) fn filter(
     types: &mut TypeTable,
     predicates: &[ProjectValue],
@@ -221,8 +245,8 @@ pub(super) fn filter(
     let mut terms = Vec::new();
     let mut null_tests: Vec<(ProjectInput, ObjectPosition)> = Vec::new();
     for term in &predicates {
-        let null_column = match equality_columns(term) {
-            Some((a, b)) if a.field == b.field => Some(a),
+        let null_column = match self_comparison(term) {
+            Some((c, true)) => Some(c),
             _ => null_test(term, "SqlStdOperatorTable.IS_NOT_NULL"),
         };
         if let Some(c) = null_column {

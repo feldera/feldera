@@ -1,6 +1,7 @@
 //! Bind an EXISTS filter. Preserve outer-row multiplicities when its answer depends on table data.
 
 mod correlation;
+mod domain;
 mod predicate;
 mod projection;
 mod rows;

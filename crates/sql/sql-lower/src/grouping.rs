@@ -11,26 +11,24 @@ mod sum;
 use super::{
     projection,
     source_table::{range, Ids},
-    view::{lower_stream, Stream},
+    view::{Query, Stream},
     Error,
 };
 use feldera_sql_ir::{Circuit, CircuitEditor, Field as IrField, NodeId, OperatorKind, OutputPort};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
-    program::Program,
     relation_properties::{OptionalName, Properties},
-    statements::StatementSource,
 };
 use serde_json::{json, Value};
 
 pub(super) fn lower(
     checkpoint: &mut Value,
-    program: &Program,
+    query: &mut Query<'_>,
     ids: &mut Ids,
     schema: &CatalogSchema,
     root: u32,
-    source: &StatementSource,
 ) -> Result<Stream, Error> {
+    let program = query.program;
     let properties = &program.properties.relations[root as usize];
     let Properties::Aggregate {
         group,
@@ -61,8 +59,8 @@ pub(super) fn lower(
     {
         return Err(Error("grouping key types differ from output schema".into()));
     }
-    let child = lower_stream(checkpoint, program, ids, &child_schema, *input, source)?;
-    let mut select = match child.select {
+    let child = query.input(checkpoint, ids, &child_schema, *input)?;
+    let mut select = match child.select.clone() {
         Some(select) => select,
         None if matches!(
             program.properties.relations[*input as usize].fields,

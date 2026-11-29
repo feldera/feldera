@@ -12,7 +12,7 @@ use feldera_sql_rel_model::{
     types::{Field, TypeKind},
 };
 use serde_json::{json, Value};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap, rc::Rc};
 
 /// An inner definition and an earlier use both identify the same arena node.
 pub(super) fn reference(node: &Value) -> Result<Value, Error> {
@@ -158,8 +158,10 @@ fn resolve_scan<'a>(
         return Err(Error("view fields differ from projection".into()));
     }
     let row = program.producers.relations[scan_id as usize].row;
-    let TypeKind::Row { fields: scan_fields, .. } =
-        &program.table.type_table.types[row.0 as usize].kind
+    let TypeKind::Row {
+        fields: scan_fields,
+        ..
+    } = &program.table.type_table.types[row.0 as usize].kind
     else {
         return Err(Error("table scan requires a row type".into()));
     };
@@ -299,7 +301,7 @@ pub(super) fn scan_stream(
                 matches!(field, super::projection::Field::Column(index) if *index == i)
                     && scan.input.columns[i].name.name == schema.columns[i].name.name
             });
-        let sql = select.render_sql(schema, !identity, 0)?;
+        let sql = select.render_sql(schema, !identity)?;
         input_origin = projection.with_sql(&input_origin, relation_id, user_plan_id, sql)?;
         let map = projection.map(program, ids, &source_id, input_origin.clone(), generated)?;
         generated += 1;
@@ -385,14 +387,8 @@ pub(super) fn lower(
         return Err(Error("view input requires a row type".into()));
     };
     let query_schema = stream_schema(schema, fields)?;
-    let stream = lower_stream(
-        checkpoint,
-        program,
-        ids,
-        &query_schema,
-        root.relation,
-        source,
-    )?;
+    let stream =
+        Query::new(program, source).build(checkpoint, ids, &query_schema, root.relation, false)?;
     let Stream {
         operator: source_id,
         output_type,
@@ -471,54 +467,120 @@ pub(super) fn lower(
     Ok(())
 }
 
-pub(super) fn lower_stream(
-    checkpoint: &mut Value,
-    program: &Program,
-    ids: &mut Ids,
-    schema: &CatalogSchema,
-    root: u32,
-    source: &StatementSource,
-) -> Result<Stream, Error> {
-    match program.properties.relations[root as usize].fields {
-        Properties::Uncollect { .. } => {
-            super::uncollect::lower(checkpoint, program, ids, schema, root, source)
+/// One relational DAG per view. Each reference to a shared input uses its first
+/// circuit operator and provenance, including across the two sides of a join.
+pub(super) struct Query<'a> {
+    pub(super) program: &'a Program,
+    source: &'a StatementSource,
+    streams: HashMap<u32, Rc<Stream>>,
+    pub(super) nested_set_sql: HashMap<u32, String>,
+}
+
+impl<'a> Query<'a> {
+    pub(super) fn producer(&self, relation: u32) -> Result<&Stream, Error> {
+        self.streams
+            .get(&relation)
+            .map(Rc::as_ref)
+            .ok_or_else(|| Error(format!("missing lowered input {relation}")))
+    }
+
+    fn new(program: &'a Program, source: &'a StatementSource) -> Self {
+        Self {
+            program,
+            source,
+            streams: HashMap::new(),
+            nested_set_sql: HashMap::new(),
         }
-        Properties::Values { .. } => {
-            super::values::lower(checkpoint, program, ids, schema, root, source)
+    }
+
+    pub(super) fn input(
+        &mut self,
+        checkpoint: &mut Value,
+        ids: &mut Ids,
+        schema: &CatalogSchema,
+        root: u32,
+    ) -> Result<Rc<Stream>, Error> {
+        self.shared(checkpoint, ids, schema, root, false)
+    }
+
+    pub(super) fn set_operand(
+        &mut self,
+        checkpoint: &mut Value,
+        ids: &mut Ids,
+        schema: &CatalogSchema,
+        root: u32,
+    ) -> Result<Rc<Stream>, Error> {
+        self.shared(checkpoint, ids, schema, root, true)
+    }
+
+    fn shared(
+        &mut self,
+        checkpoint: &mut Value,
+        ids: &mut Ids,
+        schema: &CatalogSchema,
+        root: u32,
+        set_operand: bool,
+    ) -> Result<Rc<Stream>, Error> {
+        if let Some(stream) = self.streams.get(&root) {
+            return Ok(Rc::clone(stream));
         }
-        Properties::Project { .. } if super::projection::has_relational_input(program, root) => {
-            super::projection::over_input(
-                checkpoint,
-                program,
-                ids,
-                schema,
-                root,
-                |checkpoint, ids, schema, input| {
-                    lower_stream(checkpoint, program, ids, schema, input, source)
-                        .map(std::rc::Rc::new)
-                },
-            )
+        let stream = Rc::new(self.build(checkpoint, ids, schema, root, set_operand)?);
+        self.streams.insert(root, Rc::clone(&stream));
+        Ok(stream)
+    }
+
+    fn build(
+        &mut self,
+        checkpoint: &mut Value,
+        ids: &mut Ids,
+        schema: &CatalogSchema,
+        root: u32,
+        set_operand: bool,
+    ) -> Result<Stream, Error> {
+        let program = self.program;
+        match program.properties.relations[root as usize].fields {
+            Properties::Uncollect { .. } => {
+                super::uncollect::lower(checkpoint, self, ids, schema, root)
+            }
+            Properties::Values { .. } => {
+                super::values::lower(checkpoint, program, ids, schema, root, self.source)
+            }
+            Properties::Project { .. }
+                if set_operand || super::projection::has_relational_input(program, root) =>
+            {
+                super::projection::over_input(
+                    checkpoint,
+                    program,
+                    ids,
+                    schema,
+                    root,
+                    |checkpoint, ids, schema, input| {
+                        self.shared(checkpoint, ids, schema, input, set_operand)
+                    },
+                )
+            }
+            Properties::Aggregate { .. } => {
+                super::grouping::lower(checkpoint, self, ids, schema, root)
+            }
+            Properties::Filter { .. }
+                if set_operand || super::filter::over_relation(program, root) =>
+            {
+                super::filter::lower_over_input(
+                    checkpoint,
+                    program,
+                    ids,
+                    schema,
+                    root,
+                    |checkpoint, ids, schema, input| {
+                        self.shared(checkpoint, ids, schema, input, set_operand)
+                    },
+                )
+            }
+            Properties::Join { .. } => super::join::lower(checkpoint, self, ids, schema, root),
+            Properties::Set { all } => {
+                super::set::lower(checkpoint, self, ids, schema, root, all, set_operand)
+            }
+            _ => scan_stream(checkpoint, program, ids, schema, root, self.source),
         }
-        Properties::Aggregate { .. } => {
-            super::grouping::lower(checkpoint, program, ids, schema, root, source)
-        }
-        Properties::Filter { .. } if super::filter::over_relation(program, root) => {
-            super::filter::lower_over_input(
-                checkpoint,
-                program,
-                ids,
-                schema,
-                root,
-                |checkpoint, ids, input_schema, child| {
-                    lower_stream(checkpoint, program, ids, input_schema, child, source)
-                        .map(std::rc::Rc::new)
-                },
-            )
-        }
-        Properties::Join { .. } => {
-            super::join::lower(checkpoint, program, ids, schema, root, source)
-        }
-        Properties::Set { .. } => super::set::lower(checkpoint, program, ids, schema, root, source),
-        _ => scan_stream(checkpoint, program, ids, schema, root, source),
     }
 }

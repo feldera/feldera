@@ -1,28 +1,26 @@
 //! Expand a single ARRAY or MAP from a constant relational input.
 use crate::{
-    Error,
     closure::RowParameter,
     projection::input_schema,
-    source_table::{ColumnLayout, Ids, RowLayout, range, stream_type},
-    view::{Stream, lower_stream, reference},
+    source_table::{range, stream_type, ColumnLayout, Ids, RowLayout},
+    view::{reference, Query, Stream},
+    Error,
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
-    program::Program,
     relation_properties::Properties,
-    statements::StatementSource,
     types::{IntegerWidth, SqlType, TypeKind},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(super) fn lower(
     checkpoint: &mut Value,
-    program: &Program,
+    query: &mut Query<'_>,
     ids: &mut Ids,
     schema: &CatalogSchema,
     root: u32,
-    source: &StatementSource,
 ) -> Result<Stream, Error> {
+    let program = query.program;
     let rel = &program.properties.relations[root as usize];
     let Properties::Uncollect {
         ordinality,
@@ -103,7 +101,7 @@ pub(super) fn lower(
         Properties::Values { tuples: 1 } => "LogicalValues",
         _ => return Err(Error("unsupported input relation for UNNEST".into())),
     };
-    let child = lower_stream(checkpoint, program, ids, &input_schema, input, source)?;
+    let child = query.input(checkpoint, ids, &input_schema, input)?;
     let child_text = child.origin["text"]
         .as_str()
         .ok_or_else(|| Error("missing UNNEST input description".into()))?;

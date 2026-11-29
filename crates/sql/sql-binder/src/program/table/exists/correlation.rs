@@ -30,7 +30,12 @@ struct Key {
     result: TypeId,
 }
 
-pub(super) struct Correlation {
+pub(super) enum Correlation {
+    Substitution(Substitution),
+    Domain(super::domain::Domain),
+}
+
+pub(super) struct Substitution {
     /// One representative per outer column, in outer scan order.
     keys: Vec<Key>,
     /// The original conjuncts, with each outer reference replaced by its representative.
@@ -109,13 +114,12 @@ impl Correlation {
                 result: term.ty(),
             });
         }
+        let domain = || super::domain::Domain::bind(&terms, width).map(Self::Domain);
         if keys.is_empty() {
-            return Err(unsupported(
-                "EXISTS requires equality between an inner and an outer column",
-            ));
+            return domain();
         }
         let mut predicates = Vec::with_capacity(terms.len());
-        for term in terms {
+        for &term in &terms {
             let mut value = term.clone();
             let mut missing_key = false;
             let mut inner_reference = false;
@@ -129,13 +133,8 @@ impl Correlation {
                     inner_reference = true;
                 }
             });
-            if !inner_reference {
-                return Err(unsupported(
-                    "outer-only EXISTS predicate requires a correlation domain",
-                ));
-            }
-            if missing_key {
-                return Err(unsupported("EXISTS column lacks a correlated equality"));
+            if !inner_reference || missing_key {
+                return domain();
             }
             predicates.push(value);
         }
@@ -152,96 +151,90 @@ impl Correlation {
                 key.name.name = name;
             }
         }
-        Ok(Self {
+        Ok(Self::Substitution(Substitution {
             keys,
             predicates,
             position,
             inner_width: columns.len(),
-        })
+        }))
     }
 
     pub(super) fn outer_keys(&self) -> Vec<ProjectInput> {
-        self.keys.iter().map(|key| key.outer).collect()
+        match self {
+            Self::Substitution(s) => s.keys.iter().map(|key| key.outer).collect(),
+            Self::Domain(d) => d.keys(),
+        }
     }
+}
 
+impl Substitution {
     pub(super) fn append(
         &self,
         program: &mut Program,
-        mut relation: u32,
+        inner_scan: impl FnOnce(&mut Program) -> Result<u32, Failure>,
         row: TypeId,
         outer_keys: &[ProjectInput],
         outer_width: usize,
         negated: bool,
     ) -> Result<JoinInput, Failure> {
         let optimize = program.context.options.language.optimization_level >= 2;
-        let filter = super::predicate::filter(
-            &mut program.table.type_table,
-            &self.predicates,
-            &self.position,
-            optimize,
-            negated,
-        )?;
-        if let Some(condition) = filter.condition {
-            relation = append_filter_on(program, relation, row, &condition);
-        }
         let mut fields: Vec<_> = self
             .keys
             .iter()
             .map(|k| (k.name.clone(), k.inner.ty))
             .collect();
         let key_row = projected_row(program, &fields);
-        let identity = self.keys.len() == self.inner_width
+        let empty = optimize
+            && !negated
             && self
-                .keys
+                .predicates
                 .iter()
-                .enumerate()
-                .all(|(i, k)| k.inner.field as usize == i);
-        let input_row = if identity {
-            row
+                .any(|term| matches!(super::predicate::self_comparison(term), Some((_, false))));
+        let mut relation;
+        let null_safe_keys = if empty {
+            relation = crate::program::graph::append_values(program, key_row, 0, vec![])?;
+            self.keys.iter().map(|key| key.inner.field).collect()
         } else {
-            let projected: Vec<_> = self
-                .keys
-                .iter()
-                .map(|k| ProjectValue::Column(k.inner))
-                .collect();
-            relation = append_project_on(program, relation, row, key_row, &projected);
-            key_row
+            relation = inner_scan(program)?;
+            let filter = super::predicate::filter(
+                &mut program.table.type_table,
+                &self.predicates,
+                &self.position,
+                optimize,
+                negated,
+            )?;
+            if let Some(condition) = filter.condition {
+                relation = append_filter_on(program, relation, row, &condition);
+            }
+            let identity = self.keys.len() == self.inner_width
+                && self
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .all(|(i, k)| k.inner.field as usize == i);
+            let input_row = if identity {
+                row
+            } else {
+                let projected: Vec<_> = self
+                    .keys
+                    .iter()
+                    .map(|k| ProjectValue::Column(k.inner))
+                    .collect();
+                relation = append_project_on(program, relation, row, key_row, &projected);
+                key_row
+            };
+            relation = append_aggregate_on(
+                program,
+                relation,
+                key_row,
+                input_row,
+                (0..self.keys.len() as u32).collect(),
+                vec![],
+            );
+            filter.null_safe_keys
         };
-        relation = append_aggregate_on(
-            program,
-            relation,
-            key_row,
-            input_row,
-            (0..self.keys.len() as u32).collect(),
-            vec![],
-        );
         if negated {
-            let mut projected: Vec<_> = self
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(i, k)| {
-                    ProjectValue::Column(ProjectInput {
-                        field: i as u32,
-                        ty: k.inner.ty,
-                    })
-                })
-                .collect();
-            let marker = (fields.len()..)
-                .map(|i| format!("$f{i}"))
-                .find(|name| fields.iter().all(|(key, _)| key.name != *name))
-                .unwrap();
-            let indicator = filter::conjunction::literal(&mut program.table.type_table, true);
-            fields.push((
-                Name {
-                    name: marker,
-                    quoted: true,
-                },
-                indicator.ty(),
-            ));
-            projected.push(indicator);
-            let marked = projected_row(program, &fields);
-            relation = append_project_on(program, relation, key_row, marked, &projected);
+            relation = mark_matches(program, relation, key_row, &mut fields);
         }
         let conditions = self
             .keys
@@ -249,7 +242,7 @@ impl Correlation {
             .zip(outer_keys)
             .enumerate()
             .map(|(i, (k, outer))| {
-                let (key, ty) = if filter.null_safe_keys.contains(&k.inner.field) {
+                let (key, ty) = if null_safe_keys.contains(&k.inner.field) {
                     (
                         "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM",
                         crate::program::graph::insert_type(
@@ -281,4 +274,37 @@ impl Correlation {
             condition: filter::conjunction::compose(&mut program.table.type_table, conditions),
         })
     }
+}
+
+pub(super) fn mark_matches(
+    program: &mut Program,
+    relation: u32,
+    key_row: TypeId,
+    fields: &mut Vec<(Name, TypeId)>,
+) -> u32 {
+    let mut projected: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ty))| {
+            ProjectValue::Column(ProjectInput {
+                field: i as u32,
+                ty: *ty,
+            })
+        })
+        .collect();
+    let marker = (fields.len()..)
+        .map(|i| format!("$f{i}"))
+        .find(|name| fields.iter().all(|(key, _)| key.name != *name))
+        .expect("fresh indicator name");
+    let indicator = filter::conjunction::literal(&mut program.table.type_table, true);
+    fields.push((
+        Name {
+            name: marker,
+            quoted: true,
+        },
+        indicator.ty(),
+    ));
+    projected.push(indicator);
+    let marked = projected_row(program, fields);
+    append_project_on(program, relation, key_row, marked, &projected)
 }

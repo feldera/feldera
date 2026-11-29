@@ -2469,6 +2469,66 @@ fn correlated_exists_intersects_bounds_and_rejects_null_keys() {
 }
 
 #[test]
+fn inequality_exists_reuses_the_domain_and_scopes_nested_join_aliases() {
+    for level in ["0", "2"] {
+        for negation in ["", "NOT "] {
+            // Identifier names collide with generated aliases. Only the aliases
+            // change when a nested join moves into the right side of a LEFT JOIN.
+            let sql = format!(
+                "CREATE TABLE t(t1 INT, t2 INT); CREATE TABLE s(t1 INT, t2 INT); \
+                 CREATE VIEW v AS SELECT t1 FROM t WHERE {negation}EXISTS \
+                 (SELECT 1 FROM s WHERE s.t1 <> t.t1);"
+            );
+            let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], &sql);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let relations = checkpoint["calcite_plan"]["v"]["rels"].as_array().unwrap();
+            assert_eq!(
+                relations
+                    .iter()
+                    .filter(|r| r["relOp"] == "LogicalAggregate")
+                    .count(),
+                2
+            );
+            let joins: Vec<_> = relations
+                .iter()
+                .filter(|r| r["relOp"] == "LogicalJoin")
+                .collect();
+            assert_eq!(joins.len(), 2);
+            let operators = checkpoint["circuit"]["allOperators"].as_array().unwrap();
+            let join_sql: Vec<_> = operators
+                .iter()
+                .filter_map(|op| op["provenance"]["relation"]["sql"].as_str())
+                .filter(|sql| sql.starts_with("SELECT *\n") && sql.contains(" JOIN "))
+                .collect();
+            if negation.is_empty() {
+                let domain = relations
+                    .iter()
+                    .find(|r| r["id"] == joins[0]["inputs"][0])
+                    .unwrap();
+                assert_eq!(domain["inputs"][0], joins[1]["inputs"][1]);
+                assert!(
+                    join_sql
+                        .iter()
+                        .any(|sql| sql.contains("`t2`.`t1` <> `t1`.`t1`"))
+                );
+            } else {
+                assert!(
+                    join_sql
+                        .iter()
+                        .any(|sql| sql.contains("LEFT JOIN")
+                            && sql.contains("`t3`.`t1` <> `t2`.`t1`"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn correlated_exists_pushes_the_outer_expression_and_keeps_the_join_key() {
     let sql = "CREATE TABLE t(a INT, k INT, unused INT); CREATE TABLE s(b INT);
                CREATE VIEW v AS SELECT a+1 FROM t WHERE EXISTS (SELECT t.k FROM s WHERE b=t.k);";

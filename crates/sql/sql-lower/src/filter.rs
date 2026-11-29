@@ -238,6 +238,24 @@ impl Predicate {
             "sql":sql,"statefulSqlName":null,"origin":input["origin"]}))
     }
 
+    pub(super) fn select_sql(
+        &self,
+        select: &mut SelectSql,
+        schema: &CatalogSchema,
+        form: feldera_sql_rel_model::input_producers::RelationForm,
+    ) -> Result<(String, String), Error> {
+        use feldera_sql_rel_model::input_producers::RelationForm;
+        if form == RelationForm::LogicalProject {
+            select.wrap(schema)?;
+        }
+        let (condition, predicate) =
+            self.render(&|i, precedence| select.column_sql(i, precedence))?;
+        Ok((
+            condition,
+            select.filter(schema, &predicate, form == RelationForm::LogicalJoin)?,
+        ))
+    }
+
     fn over_relation(
         &self,
         checkpoint: &mut Value,
@@ -249,7 +267,6 @@ impl Predicate {
     ) -> Result<Stream, Error> {
         let input = program.producers.relations[root as usize].inputs[0];
         let fields = &program.properties.relations[input as usize].fields;
-        let join_input = matches!(fields, Properties::Join { .. });
         let mut select = if matches!(fields, Properties::Values { .. }) {
             SelectSql::filtered_values(&stream.origin, schema)?
         } else {
@@ -258,12 +275,11 @@ impl Predicate {
                 .clone()
                 .ok_or_else(|| Error("missing SELECT for filter input".into()))?
         };
-        if matches!(fields, Properties::Project { .. }) {
-            select.wrap(schema)?;
-        }
-        let (condition, predicate) =
-            self.render(&|i, precedence| select.column_sql(i, precedence))?;
-        let sql = select.filter(schema, &predicate, join_input)?;
+        let (condition, sql) = self.select_sql(
+            &mut select,
+            schema,
+            program.producers.relations[input as usize].form,
+        )?;
         let id = ids.relation(root);
         let origin = Self::origin(&stream.origin, id, ids.plan(root)?, &condition, sql)?;
         let generated = checkpoint["next_generated_name"]

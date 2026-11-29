@@ -172,23 +172,25 @@ impl ExistsJoin {
     ) -> Result<u32, Failure> {
         let scan = &self.scan;
         // Calcite interns scans by table and alias within one query.
-        let inner = if scan.table == outer_table.name
-            && scan.hint.list == [outer_table.qualifier.as_str()]
-        {
-            outer
-        } else {
-            append_table_scan(
-                program,
-                scan.schema,
-                scan.row,
-                scan.table.clone(),
-                scan.hint.clone(),
-            )?
+        let inner_scan = |program: &mut Program| {
+            if scan.table == outer_table.name && scan.hint.list == [outer_table.qualifier.as_str()]
+            {
+                Ok(outer)
+            } else {
+                append_table_scan(
+                    program,
+                    scan.schema,
+                    scan.row,
+                    scan.table.clone(),
+                    scan.hint.clone(),
+                )
+            }
         };
         let negated = self.negation.is_some();
         let (outer, input) = match &scan.correlation {
             Some(correlation) => {
                 let mut keys = correlation.outer_keys();
+                let source = outer;
                 let outer = if negated {
                     super::projection::OuterProjection::unchanged(outer, columns, projection)
                 } else {
@@ -196,19 +198,28 @@ impl ExistsJoin {
                         program, outer, columns, projection, &mut keys,
                     )
                 };
-                let input = correlation.append(
-                    program,
-                    inner,
-                    scan.row,
-                    &keys,
-                    outer.fields.len(),
-                    negated,
-                )?;
+                let input = match correlation {
+                    super::correlation::Correlation::Substitution(s) => s.append(
+                        program,
+                        inner_scan,
+                        scan.row,
+                        &keys,
+                        outer.fields.len(),
+                        negated,
+                    )?,
+                    super::correlation::Correlation::Domain(domain) => {
+                        let inner = inner_scan(program)?;
+                        domain.append(program, source, inner, &outer, &keys, negated)?
+                    }
+                };
                 (outer, input)
             }
             None => (
                 super::projection::OuterProjection::unchanged(outer, columns, projection),
-                scan.uncorrelated_input(program, inner, negated),
+                {
+                    let inner = inner_scan(program)?;
+                    scan.uncorrelated_input(program, inner, negated)
+                },
             ),
         };
         let mut fields = outer.fields.clone();
@@ -228,14 +239,31 @@ impl ExistsJoin {
             fields.extend(input.fields);
             JoinKind::Inner
         };
-        let row = projected_row(program, &fields);
-        let mut relation = append_join(
-            program,
-            [outer.relation, input.relation],
-            row,
-            kind,
-            &input.condition,
-        )?;
+        let (mut relation, row) = if !negated
+            && matches!(
+                scan.correlation,
+                Some(super::correlation::Correlation::Domain(_))
+            ) {
+            let join = super::domain::swapped_join(
+                program,
+                outer.relation,
+                input.relation,
+                input.condition,
+            )?;
+            (join, program.producers.relations[join as usize].row)
+        } else {
+            let row = projected_row(program, &fields);
+            (
+                append_join(
+                    program,
+                    [outer.relation, input.relation],
+                    row,
+                    kind,
+                    &input.condition,
+                )?,
+                row,
+            )
+        };
         if let Some(position) = &self.negation {
             let marker = ProjectValue::Column(ProjectInput {
                 field: (fields.len() - 1) as u32,

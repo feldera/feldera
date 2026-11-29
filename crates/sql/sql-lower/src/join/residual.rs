@@ -92,7 +92,8 @@ impl Test {
             Some((symbol, &[a, b]))
                 if let (Some(right), Some(left)) = (field(program, a), field(program, b))
                     && right >= left_width
-                    && left < left_width =>
+                    && left < left_width
+                    && symbol != "<>" =>
             {
                 let reversed = match symbol {
                     "<" => ">",

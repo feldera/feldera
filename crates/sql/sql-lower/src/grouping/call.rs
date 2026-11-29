@@ -24,7 +24,7 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    pub(super) fn from_call(program: &Program, call: &Aggregate) -> Result<Self, Error> {
+    pub(crate) fn from_call(program: &Program, call: &Aggregate) -> Result<Self, Error> {
         let OperatorObject::Builtin {
             registry,
             registry_version,

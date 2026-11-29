@@ -17,6 +17,8 @@ pub(super) struct SelectSql {
     grouped: bool,
     joined: bool,
     aliases: usize,
+    offset: usize,
+    has_join: bool,
 }
 
 /// A wrapped SELECT gets its alias from the enclosing SQL printer. Keep the
@@ -32,7 +34,7 @@ enum FromClause {
     },
 }
 
-fn table_alias(index: usize) -> String {
+pub(super) fn table_alias(index: usize) -> String {
     match index.checked_sub(1) {
         Some(suffix) => format!("t{suffix}"),
         None => "t".into(),
@@ -86,6 +88,8 @@ impl SelectSql {
             from: FromClause::Sql(from),
             grouped: false,
             joined: false,
+            has_join: false,
+            offset: 0,
             aliases: usize::from(filtered),
         })
     }
@@ -94,6 +98,7 @@ impl SelectSql {
         from: String,
         inputs: [(&CatalogSchema, &str); 2],
         aliases: usize,
+        offset: usize,
     ) -> Self {
         let mut expressions = Vec::new();
         for (schema, alias) in inputs {
@@ -110,6 +115,8 @@ impl SelectSql {
             from: FromClause::Sql(from),
             grouped: false,
             joined: true,
+            has_join: true,
+            offset,
             // A join exposes its input aliases. It introduces no alias of its own.
             aliases: aliases - 1,
         }
@@ -121,6 +128,8 @@ impl SelectSql {
             from: FromClause::Sql(format!("FROM ({sql}) AS `t`")),
             grouped: false,
             joined: false,
+            has_join: false,
+            offset: 0,
             aliases: 1,
         }
     }
@@ -176,7 +185,10 @@ impl SelectSql {
         } else {
             "*".into()
         };
-        Ok(format!("SELECT {columns}\n{}", self.from.render(0)))
+        Ok(format!(
+            "SELECT {columns}\n{}",
+            self.from.render(self.offset)
+        ))
     }
 
     pub(super) fn alias_count(&self) -> usize {
@@ -186,7 +198,7 @@ impl SelectSql {
     fn alias(&self) -> String {
         // The hinted scan is itself a SELECT. Calcite assigns it the first
         // derived-table alias, t, before visiting the filter and projection.
-        table_alias(self.aliases)
+        table_alias(self.aliases + self.offset)
     }
 
     pub(super) fn wrap(&mut self, input: &CatalogSchema) -> Result<(), Error> {
@@ -317,18 +329,14 @@ impl SelectSql {
     }
 
     pub(super) fn sql(&self, schema: &CatalogSchema) -> Result<String, Error> {
-        self.render_sql(schema, true, 0)
+        self.render_sql(schema, true)
     }
 
-    pub(super) fn derived_projection(
-        &self,
-        schema: &CatalogSchema,
-        offset: usize,
-    ) -> Result<String, Error> {
+    pub(super) fn derived_projection(&self, schema: &CatalogSchema) -> Result<String, Error> {
         Ok(format!(
             "SELECT {}\n{}",
             self.columns(schema, true)?,
-            self.from.render(offset)
+            self.from.render(self.offset)
         ))
     }
 
@@ -336,14 +344,13 @@ impl SelectSql {
         &self,
         schema: &CatalogSchema,
         projected: bool,
-        offset: usize,
     ) -> Result<String, Error> {
         let list = if projected {
             self.columns(schema, false)?
         } else {
             "*".into()
         };
-        Ok(format!("SELECT {list}\n{}", self.from.render(offset)))
+        Ok(format!("SELECT {list}\n{}", self.from.render(self.offset)))
     }
 
     fn columns(&self, schema: &CatalogSchema, derived_table: bool) -> Result<String, Error> {
@@ -381,4 +388,70 @@ fn names(schema: &CatalogSchema) -> Vec<SqlExpression> {
             qualified_column: None,
         })
         .collect()
+}
+
+impl super::view::Query<'_> {
+    /// Re-render generated identifiers in the parent's alias scope. User column
+    /// names and literals can themselves be spelled like a generated alias.
+    pub(super) fn select_in_scope(
+        &self,
+        root: u32,
+        schema: &CatalogSchema,
+        offset: usize,
+    ) -> Result<SelectSql, Error> {
+        use feldera_sql_rel_model::relation_properties::Properties;
+        let original = self
+            .producer(root)?
+            .select
+            .as_ref()
+            .ok_or_else(|| Error("missing SELECT for join input".into()))?;
+        if offset == 0 || !original.has_join {
+            let mut select = original.clone();
+            select.offset = offset;
+            return Ok(select);
+        }
+        let program = self.program;
+        let properties = &program.properties.relations[root as usize].fields;
+        if let Properties::Join { join_kind, .. } = properties {
+            return super::join::select_in_scope(self, root, schema, *join_kind, offset);
+        }
+        let [child] = program.producers.relations[root as usize].inputs.as_slice() else {
+            return Err(Error("expected one input above a join".into()));
+        };
+        let input = projection::input_schema(program, *child, schema)?;
+        let mut select = self.select_in_scope(*child, &input, offset)?;
+        let child_form = program.producers.relations[*child as usize].form;
+        match properties {
+            Properties::Project { .. } => {
+                let (_, fields) = projection::projected_fields(program, root, schema)?;
+                let fields = fields.ok_or_else(|| Error("missing projection fields".into()))?;
+                select.project(&Projection {
+                    input: &input,
+                    output: schema,
+                    fields: &fields,
+                })?;
+            }
+            Properties::Filter { .. } => {
+                let (_, predicate) = super::filter::Predicate::resolve(program, root)?;
+                predicate
+                    .ok_or_else(|| Error("missing filter predicate".into()))?
+                    .select_sql(&mut select, schema, child_form)?;
+            }
+            Properties::Aggregate { group, calls, .. } => {
+                let aggregates = calls
+                    .iter()
+                    .map(|c| super::grouping::Call::from_call(program, c))
+                    .collect::<Result<Vec<_>, _>>()?;
+                select.group(
+                    group,
+                    &aggregates,
+                    &input,
+                    child_form
+                        == feldera_sql_rel_model::input_producers::RelationForm::LogicalProject,
+                )?;
+            }
+            _ => return Err(Error("unsupported relational SELECT above a join".into())),
+        }
+        Ok(select)
+    }
 }
