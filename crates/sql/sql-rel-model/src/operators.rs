@@ -227,8 +227,8 @@ impl RuntimeFunction {
 
     pub fn arity(self) -> usize {
         match self {
+            Self::Json(JsonFunction::Merge) | Self::ArraysOverlap => 2,
             Self::Blackbox | Self::Json(_) => 1,
-            Self::ArraysOverlap => 2,
             Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,
             Self::MakeTimestamp => 6,
         }
@@ -245,7 +245,7 @@ impl RuntimeFunction {
             return None;
         }
         match self {
-            Self::Json(function) => function.result(types.types.get(arguments[0].0 as usize)?),
+            Self::Json(function) => function.result(types, arguments),
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
             Self::Blackbox => types.types.get(arguments[0].0 as usize).cloned(),

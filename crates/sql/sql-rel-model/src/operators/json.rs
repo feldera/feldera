@@ -1,5 +1,6 @@
-//! SQL types and operator identities for conversion between JSON text and VARIANT.
+//! SQL types and operator identities for JSON document functions.
 use crate::{
+    TypeId, TypeTable,
     source::Origin,
     types::{SqlType, TypeKind},
 };
@@ -9,10 +10,11 @@ pub enum JsonFunction {
     Parse,
     TryParse,
     ToJson,
+    Merge,
 }
 
 impl JsonFunction {
-    const ALL: [Self; 3] = [Self::Parse, Self::TryParse, Self::ToJson];
+    const ALL: [Self; 4] = [Self::Parse, Self::TryParse, Self::ToJson, Self::Merge];
 
     pub(super) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|f| f.name() == name)
@@ -27,6 +29,7 @@ impl JsonFunction {
             Self::Parse => "PARSE_JSON",
             Self::TryParse => "TRY_PARSE_JSON",
             Self::ToJson => "TO_JSON",
+            Self::Merge => "VARIANT_MERGE",
         }
     }
 
@@ -38,24 +41,36 @@ impl JsonFunction {
             Self::TryParse => {
                 "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$TryParseJsonFunction#try_parse_json"
             }
+            Self::Merge => {
+                "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$VariantMergeFunction#variant_merge"
+            }
             Self::ToJson => {
                 "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ToJsonFunction#to_json"
             }
         }
     }
 
-    /// The validated input already contains any coercion to character data.
-    pub fn result(self, input: &SqlType) -> Option<SqlType> {
-        match (self, &input.kind) {
-            (Self::Parse | Self::TryParse, TypeKind::Character { .. } | TypeKind::Null {}) => {
-                Some(SqlType {
-                    kind: TypeKind::Variant {},
-                    nullable: self == Self::TryParse || input.nullable,
-                    origin: Origin::Absent {},
-                })
+    /// Validate the coerced arguments and derive SQL result nullability.
+    pub fn result(self, types: &TypeTable, args: &[TypeId]) -> Option<SqlType> {
+        let ty = |id: &TypeId| types.types.get(id.0 as usize);
+        let variant = |nullable| SqlType {
+            kind: TypeKind::Variant {},
+            nullable,
+            origin: Origin::Absent {},
+        };
+        let accepts_variant =
+            |t: &SqlType| matches!(t.kind, TypeKind::Variant {} | TypeKind::Null {});
+        match (self, args) {
+            (Self::Parse | Self::TryParse, [id]) => {
+                let input = ty(id)?;
+                matches!(input.kind, TypeKind::Character { .. } | TypeKind::Null {})
+                    .then(|| variant(self == Self::TryParse || input.nullable))
             }
-            (Self::ToJson, TypeKind::Variant {} | TypeKind::Null {}) => {
-                Some(SqlType::varchar(true))
+            (Self::ToJson, [id]) => accepts_variant(ty(id)?).then(|| SqlType::varchar(true)),
+            (Self::Merge, [left, right]) => {
+                let (left, right) = (ty(left)?, ty(right)?);
+                (accepts_variant(left) && accepts_variant(right))
+                    .then(|| variant(left.nullable || right.nullable))
             }
             _ => None,
         }

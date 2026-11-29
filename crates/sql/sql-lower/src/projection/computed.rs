@@ -369,13 +369,13 @@ impl Computed {
                     program, name, args, result,
                 )?))
             }
-            ("feldera-s1-builtins", key, &[arg])
+            ("feldera-s1-builtins", key, args)
                 if let Some(function) = JsonFunction::from_key(key) =>
             {
                 Call::Json(Box::new(JsonCall::resolve(
                     program,
                     function,
-                    arg,
+                    args,
                     result,
                     budget,
                     child_depth,

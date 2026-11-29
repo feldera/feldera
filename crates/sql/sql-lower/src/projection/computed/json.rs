@@ -2,19 +2,20 @@
 use super::{Call, Computed, Operand};
 use crate::{closure::RowParameter, source_table::Ids, values::scalar::ScalarLiteral, Error};
 use feldera_sql_rel_model::{
-    expression_objects::ObjectKind,
+    expression_objects::{ExpressionObject, ObjectKind},
     expressions::ExprId,
     literals::LiteralValue,
     operators::JsonFunction,
     program::Program,
     statements::Statement,
     types::{SqlType, TypeKind},
+    TypeId,
 };
 use serde_json::Value;
 
 pub(super) struct JsonCall {
     function: JsonFunction,
-    argument: Operand,
+    arguments: Vec<Operand>,
     output: Output,
 }
 
@@ -27,53 +28,46 @@ impl JsonCall {
     pub(super) fn resolve(
         program: &Program,
         function: JsonFunction,
-        id: ExprId,
+        ids: &[ExprId],
         result: &SqlType,
         budget: &mut usize,
         depth: usize,
     ) -> Result<Self, Error> {
-        let expr = &program.expressions.expressions[id.0 as usize];
-        let input = &program.table.type_table.types[expr.ty.0 as usize];
-        if function.result(input).as_ref() != Some(result) {
+        let expressions = &program.expressions.expressions;
+        let types = &program.table.type_table;
+        let inputs: Vec<_> = ids.iter().map(|id| expressions[id.0 as usize].ty).collect();
+        if function.result(types, &inputs).as_ref() != Some(result) {
             return Err(Error(format!("invalid {} signature", function.name())));
         }
-        let argument = Operand::resolve(program, id, budget, depth)?;
-        // The reference reduces strict calls on scalar NULL literals. A NULL
-        // VARIANT is a constructor expression and goes through the runtime.
-        let scalar_null = match &argument {
-            Operand::Call(call) => matches!(&call.call, Call::Json(json)
-                if json.function == JsonFunction::ToJson && matches!(json.output, Output::Null(_))),
-            _ => {
-                !matches!(input.kind, TypeKind::Variant {})
-                    && matches!(&expr.kind, ObjectKind::Literal { literal } if matches!(literal.value, LiteralValue::Null {}))
-            }
-        };
+        let mut arguments = Vec::with_capacity(ids.len());
+        let mut scalar_null = false;
+        for (&id, &input) in ids.iter().zip(&inputs) {
+            let argument = Operand::resolve(program, id, budget, depth)?;
+            scalar_null |= is_null_literal(
+                &expressions[id.0 as usize],
+                &types.types[input.0 as usize],
+                &argument,
+            );
+            arguments.push(argument);
+        }
         let output = if scalar_null {
             Output::Null(result.clone())
         } else {
-            let flat = flat_variant(program)?;
-            let base = match function {
-                JsonFunction::Parse if flat => "parse_json_fv_s",
-                JsonFunction::Parse => "parse_json_s",
-                JsonFunction::TryParse if flat => "try_parse_json_fv_s",
-                JsonFunction::TryParse => "try_parse_json_s",
-                JsonFunction::ToJson if flat => "to_json_FV",
-                JsonFunction::ToJson => "to_json_V",
-            };
-            Output::Apply(format!("{base}{}", if input.nullable { "N" } else { "" }))
+            Output::Apply(runtime_name(program, function, &inputs)?)
         };
         Ok(Self {
             function,
-            argument,
+            arguments,
             output,
         })
     }
 
     pub(super) fn digest(&self) -> String {
+        let args: Vec<_> = self.arguments.iter().map(Operand::digest).collect();
         format!(
             "{}({})",
             self.function.name().to_ascii_lowercase(),
-            self.argument.digest()
+            args.join(", ")
         )
     }
 
@@ -81,11 +75,12 @@ impl JsonCall {
         &self,
         column: &impl Fn(usize, u8) -> Result<String, Error>,
     ) -> Result<String, Error> {
-        Ok(format!(
-            "{}({})",
-            self.function.name(),
-            self.argument.sql(column, 0)?
-        ))
+        let args: Vec<_> = self
+            .arguments
+            .iter()
+            .map(|arg| arg.sql(column, 0))
+            .collect::<Result<_, _>>()?;
+        Ok(format!("{}({})", self.function.name(), args.join(", ")))
     }
 
     pub(super) fn lower(
@@ -96,8 +91,12 @@ impl JsonCall {
     ) -> Result<Value, Error> {
         match &self.output {
             Output::Apply(name) => {
-                let argument = self.argument.lower(ids, row)?;
-                Ok(computed.apply(ids, name, vec![argument]))
+                let args = self
+                    .arguments
+                    .iter()
+                    .map(|arg| arg.lower(ids, row))
+                    .collect::<Result<_, _>>()?;
+                Ok(computed.apply(ids, name, args))
             }
             Output::Null(ty) => {
                 let mut layout = computed.result.node(ids);
@@ -110,6 +109,48 @@ impl JsonCall {
             }
         }
     }
+}
+
+// Java represents a null VARIANT as a constructor. Its strictness check
+// folds scalar SQL NULL literals, including ones produced by a nested call.
+fn is_null_literal(expr: &ExpressionObject, input: &SqlType, argument: &Operand) -> bool {
+    if matches!(input.kind, TypeKind::Variant {}) {
+        return false;
+    }
+    match argument {
+        Operand::Call(call) => {
+            matches!(&call.call, Call::Json(json) if matches!(json.output, Output::Null(_)))
+        }
+        _ => {
+            matches!(&expr.kind, ObjectKind::Literal { literal } if matches!(literal.value, LiteralValue::Null {}))
+        }
+    }
+}
+
+fn runtime_name(
+    program: &Program,
+    function: JsonFunction,
+    inputs: &[TypeId],
+) -> Result<String, Error> {
+    let flat = flat_variant(program)?;
+    let variant = if flat { "FV" } else { "V" };
+    let (base, suffix) = match function {
+        JsonFunction::Parse if flat => ("parse_json_fv", "s"),
+        JsonFunction::Parse => ("parse_json", "s"),
+        JsonFunction::TryParse if flat => ("try_parse_json_fv", "s"),
+        JsonFunction::TryParse => ("try_parse_json", "s"),
+        JsonFunction::ToJson => ("to_json", variant),
+        JsonFunction::Merge => ("variant_merge", variant),
+    };
+    let mut name = String::from(base);
+    for input in inputs {
+        name.push('_');
+        name.push_str(suffix);
+        if program.table.type_table.types[input.0 as usize].nullable {
+            name.push('N');
+        }
+    }
+    Ok(name)
 }
 
 fn flat_variant(program: &Program) -> Result<bool, Error> {

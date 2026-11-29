@@ -1333,6 +1333,12 @@ CASES = {
         "CREATE VIEW j AS SELECT * REPLACE (x AS y), "
         "x + t.y AS total, TO_JSON(TRY_PARSE_JSON('😀')) AS encoded FROM t WHERE x > 0;"
     ),
+    "merge_json_documents": (
+        "CREATE TABLE docs(id BIGINT NOT NULL, initial_doc VARCHAR, patch_doc VARCHAR); "
+        "CREATE VIEW merged_docs AS SELECT id, "
+        "TO_JSON(VARIANT_MERGE(TRY_PARSE_JSON(initial_doc), "
+        "TRY_PARSE_JSON(patch_doc))) AS merged FROM docs;"
+    ),
     "legacy_json_documents": (
         "SET feldera_flat_variant = 'off'; CREATE TABLE t(doc VARCHAR, v VARIANT NOT NULL); "
         "CREATE VIEW j AS SELECT PARSE_JSON(doc) AS parsed, TRY_PARSE_JSON(doc) AS recovered, "
