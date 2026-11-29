@@ -1,6 +1,7 @@
 //! Bind an EXISTS filter. Preserve outer-row multiplicities when its answer depends on table data.
 
 mod correlation;
+mod predicate;
 mod projection;
 mod rows;
 pub(super) use rows::ExistsJoin;
@@ -17,7 +18,7 @@ use crate::{
     query_body, unsupported,
 };
 use feldera_sql_rel_model::{diagnostics::FrontendWarning, program::Program};
-use std::cell::Cell;
+use std::ops::ControlFlow;
 
 pub(super) enum Selection {
     Scalar(Predicate),
@@ -169,21 +170,39 @@ fn table_cardinality(
     let projected_outer = select.distinct.is_none().then_some(outer);
     let (aggregate, fields) =
         super::table_projection(program, select, groups, local, projected_outer, tokens)?;
-    let correlated = Cell::new(false);
+    let correlated = select.selection.as_ref().is_some_and(|expr| {
+        sqlparser_064::ast::visit_expressions(expr, |part| {
+            if matches!(
+                part,
+                crate::Expr::Identifier(_) | crate::Expr::CompoundIdentifier(_)
+            ) && super::ColumnRef::parse(part)
+                .is_ok_and(|name| !local.owns(&name) && outer.owns(&name))
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    });
     let predicate = select
         .selection
         .as_ref()
         .map(|expr| {
-            filter::bind_columns(program, expr, local.spelling(), tokens, |expr| {
+            let resolve = |expr: &crate::Expr| {
                 let reference = super::ColumnRef::parse(expr)?;
                 if local.owns(&reference) {
                     return local.bind(expr);
                 }
                 let (mut input, pretty, diagnostic) = outer.bind(expr)?;
-                correlated.set(true);
                 input.field += local.columns.len() as u32;
                 Ok((input, pretty, diagnostic))
-            })
+            };
+            if correlated {
+                filter::bind_before_reduction(program, expr, local.spelling(), tokens, resolve)
+            } else {
+                filter::bind_columns(program, expr, local.spelling(), tokens, resolve)
+            }
         })
         .transpose()?;
     let output = fields
@@ -213,11 +232,11 @@ fn table_cardinality(
     {
         Cardinality::Known { nonempty: false }
     } else {
-        let correlation = if correlated.get() {
+        let correlation = if correlated {
             if select.distinct.is_some() {
                 return Err(unsupported("correlated EXISTS over a DISTINCT subquery"));
             }
-            Some(correlation::EqualityKey::bind(
+            Some(correlation::Correlation::bind(
                 predicate.as_ref(),
                 &columns,
             )?)

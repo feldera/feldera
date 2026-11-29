@@ -22,7 +22,7 @@ use feldera_sql_rel_model::{
 };
 
 pub(super) struct Scan {
-    pub(super) correlation: Option<super::correlation::EqualityKey>,
+    pub(super) correlation: Option<super::correlation::Correlation>,
     pub(super) schema: u32,
     pub(super) table: String,
     pub(super) row: TypeId,
@@ -187,25 +187,23 @@ impl ExistsJoin {
         };
         let negated = self.negation.is_some();
         let (outer, input) = match &scan.correlation {
-            Some(key) => {
-                let (outer, outer_key) = if negated {
-                    (
-                        super::projection::OuterProjection::unchanged(outer, columns, projection),
-                        key.outer,
-                    )
+            Some(correlation) => {
+                let mut keys = correlation.outer_keys();
+                let outer = if negated {
+                    super::projection::OuterProjection::unchanged(outer, columns, projection)
                 } else {
                     super::projection::OuterProjection::push(
-                        program, outer, columns, projection, key.outer,
+                        program, outer, columns, projection, &mut keys,
                     )
                 };
-                let input = key.append(
+                let input = correlation.append(
                     program,
                     inner,
                     scan.row,
-                    outer_key,
+                    &keys,
                     outer.fields.len(),
                     negated,
-                );
+                )?;
                 (outer, input)
             }
             None => (

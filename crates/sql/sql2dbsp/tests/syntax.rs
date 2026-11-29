@@ -2410,6 +2410,32 @@ fn exists_join_preserves_outer_rows_and_shares_identical_table_scans() {
 }
 
 #[test]
+fn correlated_exists_groups_by_every_outer_key() {
+    for level in ["0", "2"] {
+        for negation in ["", "NOT "] {
+            let sql = format!(
+                "CREATE TABLE t(a INT, b INT); CREATE TABLE s(x INT, y INT); \
+                 CREATE VIEW v AS SELECT a FROM t WHERE {negation}EXISTS \
+                 (SELECT 1 FROM s WHERE y=t.b AND x=t.a AND x>0);"
+            );
+            let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], &sql);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            let relations = checkpoint["calcite_plan"]["v"]["rels"].as_array().unwrap();
+            let aggregate = relations
+                .iter()
+                .find(|r| r["relOp"] == "LogicalAggregate")
+                .unwrap();
+            assert_eq!(aggregate["group"], serde_json::json!([0, 1]));
+        }
+    }
+}
+
+#[test]
 fn correlated_exists_pushes_the_outer_expression_and_keeps_the_join_key() {
     let sql = "CREATE TABLE t(a INT, k INT, unused INT); CREATE TABLE s(b INT);
                CREATE VIEW v AS SELECT a+1 FROM t WHERE EXISTS (SELECT t.k FROM s WHERE b=t.k);";

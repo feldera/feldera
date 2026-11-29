@@ -1,7 +1,7 @@
 //! Calcite stores AND and OR as n-ary calls. The reference compiler
 //! balances equal-typed inputs and combines mixed-nullability inputs in order.
 
-use super::{Computed, Operand};
+use super::{search::IntegerRange, Computed, Operand};
 use crate::{
     closure::RowParameter, projection::interval_count::cast, source_table::Ids, view::reference,
     Error,
@@ -74,15 +74,21 @@ impl Logic {
         column: &impl Fn(usize, u8) -> Result<String, Error>,
     ) -> Result<String, Error> {
         let mut operands = Vec::with_capacity(self.operands.len());
-        for (operand, _) in &self.operands {
+        for (index, (operand, _)) in self.operands.iter().enumerate() {
             let sql = operand.sql(column, 0)?;
-            let nested_or = matches!(operand, Operand::Call(call)
-            if match &call.call {
-                super::Call::Logic(logic) => logic.connective == BooleanConnective::Or,
-                super::Call::Search(range) => range.is_disjunction(),
-                _ => false,
+            let nested = match operand {
+                Operand::Call(call) => match &call.call {
+                    super::Call::Logic(logic) => Some(logic.connective),
+                    super::Call::Search(range) => Some(range.connective()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let parenthesize = nested.is_some_and(|op| {
+                (self.connective == BooleanConnective::And && op == BooleanConnective::Or)
+                    || (index > 0 && op == self.connective)
             });
-            operands.push(if self.connective == BooleanConnective::And && nested_or {
+            operands.push(if parenthesize {
                 format!("({sql})")
             } else {
                 sql
@@ -103,6 +109,15 @@ impl Logic {
     ) -> Result<Value, Error> {
         let mut terms = Vec::with_capacity(self.operands.len());
         for (operand, nullable) in &self.operands {
+            if let Some((range, position)) = IntegerRange::in_connective(operand, self.connective) {
+                let (bounds, nullable) = range.bounds(ids, row, position)?;
+                terms.extend(bounds.map(|expression| Term {
+                    type_position: row.type_position(&expression["type"]).cloned(),
+                    expression,
+                    nullable,
+                }));
+                continue;
+            }
             let expression = operand.lower(ids, row)?;
             let ty = &expression["type"];
             let type_position = row.type_position(ty).cloned();

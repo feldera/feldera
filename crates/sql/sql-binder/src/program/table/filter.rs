@@ -231,62 +231,75 @@ pub(super) fn bind_columns(
     tokens: &DeclarationTokens<'_>,
     column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
 ) -> Result<Predicate, Failure> {
-    let reduce = program.context.options.language.optimization_level >= 2;
-    let inner = crate::program::without_parentheses(expression).0;
-    if !reduce
-        && let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And,
-            ..
-        } = inner
-    {
-        let mut terms = Vec::new();
-        let text = render_terms(inner, &BinaryOperator::And, 0, &mut |term| {
-            let predicate = bind_predicate(program, term, spelling, tokens, &column)?;
-            let (pretty, diagnostic) = predicate.render();
-            let text = QueryText {
-                pretty: pretty.into(),
-                diagnostic: diagnostic.into(),
-            };
-            let mut value = match predicate {
-                Predicate::Constant { value, .. } => {
-                    conjunction::literal(&mut program.table.type_table, value)
-                }
-                Predicate::Expression { value, .. } => value,
-            };
-            if !terms.is_empty()
-                && let ProjectValue::Call { position, .. } = &mut value
-                && let Some(span) = tokens.infix_chain_position(left, term)?
-            {
-                *position = ObjectPosition::user(span);
-            }
-            terms.push(value);
-            Ok(text)
-        })?;
-        let value = conjunction::compose(&mut program.table.type_table, terms);
-        return Ok(
-            if matches!(
-                value,
-                ProjectValue::Literal {
-                    value: feldera_sql_rel_model::literals::LiteralValue::Boolean { value: true },
-                    ..
-                }
-            ) {
-                Predicate::Constant {
-                    value: true,
-                    pretty: text.pretty,
-                    diagnostic: text.diagnostic,
-                }
-            } else {
-                Predicate::Expression {
-                    value,
-                    pretty: text.pretty,
-                    diagnostic: text.diagnostic,
-                }
-            },
-        );
+    if program.context.options.language.optimization_level < 2 {
+        bind_before_reduction(program, expression, spelling, tokens, column)
+    } else {
+        bind_predicate(program, expression, spelling, tokens, column)
     }
-    bind_predicate(program, expression, spelling, tokens, column)
+}
+
+/// Preserve individual conjuncts until the enclosing relation substitutes its correlation keys.
+pub(super) fn bind_before_reduction(
+    program: &mut feldera_sql_rel_model::program::Program,
+    expression: &Expr,
+    spelling: QuerySpelling,
+    tokens: &DeclarationTokens<'_>,
+    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+) -> Result<Predicate, Failure> {
+    let inner = crate::program::without_parentheses(expression).0;
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::And,
+        ..
+    } = inner
+    else {
+        return bind_predicate(program, expression, spelling, tokens, column);
+    };
+    let mut terms = Vec::new();
+    let text = render_terms(inner, &BinaryOperator::And, 0, &mut |term| {
+        let predicate = bind_predicate(program, term, spelling, tokens, &column)?;
+        let (pretty, diagnostic) = predicate.render();
+        let text = QueryText {
+            pretty: pretty.into(),
+            diagnostic: diagnostic.into(),
+        };
+        let mut value = match predicate {
+            Predicate::Constant { value, .. } => {
+                conjunction::literal(&mut program.table.type_table, value)
+            }
+            Predicate::Expression { value, .. } => value,
+        };
+        if !terms.is_empty()
+            && let ProjectValue::Call { position, .. } = &mut value
+            && let Some(span) = tokens.infix_chain_position(left, term)?
+        {
+            *position = ObjectPosition::user(span);
+        }
+        terms.push(value);
+        Ok(text)
+    })?;
+    let value = conjunction::compose(&mut program.table.type_table, terms);
+    Ok(
+        if matches!(
+            value,
+            ProjectValue::Literal {
+                value: feldera_sql_rel_model::literals::LiteralValue::Boolean { value: true },
+                ..
+            }
+        ) {
+            Predicate::Constant {
+                value: true,
+                pretty: text.pretty,
+                diagnostic: text.diagnostic,
+            }
+        } else {
+            Predicate::Expression {
+                value,
+                pretty: text.pretty,
+                diagnostic: text.diagnostic,
+            }
+        },
+    )
 }
 
 fn bind_predicate(

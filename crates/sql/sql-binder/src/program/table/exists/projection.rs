@@ -43,9 +43,9 @@ impl OuterProjection {
         scan: u32,
         columns: &[TableColumn],
         projection: &[Projection],
-        key: ProjectInput,
-    ) -> (Self, ProjectInput) {
-        let mut required = BTreeSet::from([key.field]);
+        keys: &mut [ProjectInput],
+    ) -> Self {
+        let mut required: BTreeSet<_> = keys.iter().map(|key| key.field).collect();
         for field in projection {
             if let ProjectValue::Column(c) = &field.value {
                 required.insert(c.field);
@@ -104,18 +104,14 @@ impl OuterProjection {
                 &values,
             )
         };
-        let key = ProjectInput {
-            field: ordinals[&key.field],
-            ..key
-        };
-        (
-            Self {
-                relation,
-                fields,
-                outputs,
-            },
-            key,
-        )
+        for key in keys {
+            key.field = ordinals[&key.field];
+        }
+        Self {
+            relation,
+            fields,
+            outputs,
+        }
     }
 
     pub(super) fn finish(

@@ -1,5 +1,5 @@
-//! Decorrelate equality between an outer column and a column of the subquery.
-//! Group the inner keys before joining so each matching outer row survives once.
+//! Group matching inner rows by the correlated outer columns before joining.
+//! This preserves the multiplicity of each outer row, even for duplicate keys.
 
 use super::rows::JoinInput;
 use crate::{
@@ -8,8 +8,9 @@ use crate::{
     program::{
         graph::{
             ProjectInput, ProjectValue, TableOperand, append_aggregate_on, append_filter_on,
-            append_project_on, insert_row_fields, insert_type,
+            append_project_on,
         },
+        projected_row,
         table::{
             TableColumn,
             filter::{self, Predicate},
@@ -20,64 +21,141 @@ use crate::{
 use feldera_sql_rel_model::{
     TypeId, catalog::Name, expression_objects::ObjectPosition, program::Program,
 };
+use std::collections::{BTreeMap, HashSet};
 
-pub(super) struct EqualityKey {
+struct Key {
     inner: ProjectInput,
-    pub(super) outer: ProjectInput,
+    outer: ProjectInput,
     name: Name,
     result: TypeId,
-    position: ObjectPosition,
-    project_key: bool,
 }
 
-impl EqualityKey {
+pub(super) struct Correlation {
+    /// One representative per outer column, in outer scan order.
+    keys: Vec<Key>,
+    /// The original conjuncts, with each outer reference replaced by its representative.
+    predicates: Vec<ProjectValue>,
+    inner_width: usize,
+}
+
+fn conjuncts(predicate: Option<&Predicate>) -> Result<Vec<&ProjectValue>, Failure> {
+    let Some(Predicate::Expression { value, .. }) = predicate else {
+        return Err(unsupported("EXISTS requires a correlated equality"));
+    };
+    if let ProjectValue::Call {
+        key: "SqlStdOperatorTable.AND",
+        arguments,
+        ..
+    } = value
+    {
+        arguments
+            .iter()
+            .map(|arg| match arg {
+                TableOperand::Computed(value) => Ok(value.as_ref()),
+                _ => Err(unsupported(
+                    "expected comparisons in a correlated EXISTS filter",
+                )),
+            })
+            .collect()
+    } else {
+        Ok(vec![value])
+    }
+}
+
+pub(super) fn equality_columns(value: &ProjectValue) -> Option<(ProjectInput, ProjectInput)> {
+    let ProjectValue::Call {
+        key: "SqlStdOperatorTable.EQUALS",
+        arguments,
+        ..
+    } = value
+    else {
+        return None;
+    };
+    let [TableOperand::Column(a), TableOperand::Column(b)] = arguments.as_slice() else {
+        return None;
+    };
+    Some((*a, *b))
+}
+
+impl Correlation {
     pub(super) fn bind(
         predicate: Option<&Predicate>,
         columns: &[TableColumn],
     ) -> Result<Self, Failure> {
-        let Some(Predicate::Expression {
-            value:
-                ProjectValue::Call {
-                    key: "SqlStdOperatorTable.EQUALS",
-                    arguments,
-                    ty,
-                    position,
-                    ..
-                },
-            ..
-        }) = predicate
-        else {
-            return Err(unsupported("EXISTS requires a correlated equality"));
-        };
-        let [TableOperand::Column(left), TableOperand::Column(right)] = arguments.as_slice() else {
-            return Err(unsupported(
-                "EXISTS correlation requires two column operands",
-            ));
-        };
+        let terms = conjuncts(predicate)?;
         let width = columns.len() as u32;
-        let (inner, mut outer) = match (left.field < width, right.field < width) {
-            (true, false) => (*left, *right),
-            (false, true) => (*right, *left),
-            _ => {
+        let mut keys = BTreeMap::new();
+        for term in &terms {
+            let Some((left, right)) = equality_columns(term) else {
+                continue;
+            };
+            let (inner, outer) = match (left.field < width, right.field < width) {
+                (true, false) => (left, right),
+                (false, true) => (right, left),
+                _ => continue,
+            };
+            keys.entry(outer.field).or_insert_with(|| Key {
+                inner,
+                outer: ProjectInput {
+                    field: outer.field - width,
+                    ..outer
+                },
+                name: columns[inner.field as usize].name.clone(),
+                result: term.ty(),
+            });
+        }
+        if keys.is_empty() {
+            return Err(unsupported(
+                "EXISTS requires equality between an inner and an outer column",
+            ));
+        }
+        let mut predicates = Vec::with_capacity(terms.len());
+        for term in terms {
+            let mut value = term.clone();
+            let mut missing_key = false;
+            let mut inner_reference = false;
+            value.visit_columns(&mut |c| {
+                if c.field >= width {
+                    match keys.get(&c.field) {
+                        Some(key) => *c = key.inner,
+                        None => missing_key = true,
+                    }
+                } else {
+                    inner_reference = true;
+                }
+            });
+            if !inner_reference {
                 return Err(unsupported(
-                    "expected an inner and an outer column in EXISTS",
+                    "outer-only EXISTS predicate requires a correlation domain",
                 ));
             }
-        };
-        outer.field -= width;
-        let mut name = columns[inner.field as usize].name.clone();
-        // Calcite appends the correlation key after the synthetic indicator i.
-        if name.name == "i" {
-            name.name = "i1".into();
+            if missing_key {
+                return Err(unsupported("EXISTS column lacks a correlated equality"));
+            }
+            predicates.push(value);
+        }
+        let mut keys: Vec<_> = keys.into_values().collect();
+        // Calcite names these projections after the synthetic indicator i.
+        let mut used = HashSet::from([String::from("i")]);
+        for (i, key) in keys.iter_mut().enumerate() {
+            if !used.insert(key.name.name.clone()) {
+                let base = &key.name.name;
+                let name = (i + 1..)
+                    .map(|suffix| format!("{base}{suffix}"))
+                    .find(|candidate| used.insert(candidate.clone()))
+                    .unwrap();
+                key.name.name = name;
+            }
         }
         Ok(Self {
-            inner,
-            outer,
-            name,
-            result: *ty,
-            position: position.clone(),
-            project_key: width != 1,
+            keys,
+            predicates,
+            inner_width: columns.len(),
         })
+    }
+
+    pub(super) fn outer_keys(&self) -> Vec<ProjectInput> {
+        self.keys.iter().map(|key| key.outer).collect()
     }
 
     pub(super) fn append(
@@ -85,84 +163,101 @@ impl EqualityKey {
         program: &mut Program,
         mut relation: u32,
         row: TypeId,
-        outer_key: ProjectInput,
+        outer_keys: &[ProjectInput],
         outer_width: usize,
         negated: bool,
-    ) -> JoinInput {
-        let key = ProjectValue::Column(self.inner);
-        let required = insert_type(&mut program.table.type_table, filter::boolean(false));
-        // Decorrelation substitutes the inner key for the outer reference. An
-        // inner join can simplify x = x to the null check on x. The left join
-        // keeps the original comparison and its validated result type.
-        let filter = if program.context.options.language.optimization_level < 2 || negated {
-            Some(ProjectValue::Call {
-                registry: CALCITE,
-                key: "SqlStdOperatorTable.EQUALS",
-                arguments: vec![
-                    TableOperand::Column(self.inner),
-                    TableOperand::Column(self.inner),
-                ],
-                ty: self.result,
-                position: self.position.clone(),
-            })
-        } else if program.table.type_table.types[self.inner.ty.0 as usize].nullable {
-            Some(ProjectValue::Call {
-                registry: CALCITE,
-                key: "SqlStdOperatorTable.IS_NOT_NULL",
-                arguments: vec![TableOperand::Column(self.inner)],
-                ty: required,
-                position: self.position.clone(),
-            })
-        } else {
-            None
-        };
-        if let Some(predicate) = filter {
+    ) -> Result<JoinInput, Failure> {
+        let optimize = program.context.options.language.optimization_level >= 2;
+        if let Some(predicate) = super::predicate::filter(
+            &mut program.table.type_table,
+            &self.predicates,
+            optimize,
+            negated,
+        )? {
             relation = append_filter_on(program, relation, row, &predicate);
         }
-        let key_row = insert_row_fields(program, [(self.name.name.as_str(), self.inner.ty)]);
-        let input_row = if self.project_key {
-            relation = append_project_on(program, relation, row, key_row, [&key]);
-            key_row
-        } else {
+        let mut fields: Vec<_> = self
+            .keys
+            .iter()
+            .map(|k| (k.name.clone(), k.inner.ty))
+            .collect();
+        let key_row = projected_row(program, &fields);
+        let identity = self.keys.len() == self.inner_width
+            && self
+                .keys
+                .iter()
+                .enumerate()
+                .all(|(i, k)| k.inner.field as usize == i);
+        let input_row = if identity {
             row
+        } else {
+            let projected: Vec<_> = self
+                .keys
+                .iter()
+                .map(|k| ProjectValue::Column(k.inner))
+                .collect();
+            relation = append_project_on(program, relation, row, key_row, &projected);
+            key_row
         };
-        relation = append_aggregate_on(program, relation, key_row, input_row, vec![0], vec![]);
-        let mut fields = vec![(self.name.clone(), self.inner.ty)];
-        if negated {
-            let marker = Name {
-                name: if self.name.name == "$f1" {
-                    "$f2"
-                } else {
-                    "$f1"
-                }
-                .into(),
-                quoted: true,
-            };
-            fields.push((marker, required));
-            let marked = crate::program::projected_row(program, &fields);
-            let column = ProjectValue::Column(ProjectInput {
-                field: 0,
-                ty: self.inner.ty,
-            });
-            let indicator = filter::conjunction::literal(&mut program.table.type_table, true);
-            relation = append_project_on(program, relation, key_row, marked, [&column, &indicator]);
-        }
-        JoinInput {
+        relation = append_aggregate_on(
+            program,
             relation,
-            fields,
-            condition: ProjectValue::Call {
+            key_row,
+            input_row,
+            (0..self.keys.len() as u32).collect(),
+            vec![],
+        );
+        if negated {
+            let mut projected: Vec<_> = self
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    ProjectValue::Column(ProjectInput {
+                        field: i as u32,
+                        ty: k.inner.ty,
+                    })
+                })
+                .collect();
+            let marker = (fields.len()..)
+                .map(|i| format!("$f{i}"))
+                .find(|name| fields.iter().all(|(key, _)| key.name != *name))
+                .unwrap();
+            let indicator = filter::conjunction::literal(&mut program.table.type_table, true);
+            fields.push((
+                Name {
+                    name: marker,
+                    quoted: true,
+                },
+                indicator.ty(),
+            ));
+            projected.push(indicator);
+            let marked = projected_row(program, &fields);
+            relation = append_project_on(program, relation, key_row, marked, &projected);
+        }
+        let conditions = self
+            .keys
+            .iter()
+            .zip(outer_keys)
+            .enumerate()
+            .map(|(i, (k, outer))| ProjectValue::Call {
                 registry: CALCITE,
                 key: "SqlStdOperatorTable.EQUALS",
-                ty: self.result,
+                ty: k.result,
                 position: ObjectPosition::Absent {},
                 arguments: vec![
-                    TableOperand::Column(outer_key),
+                    TableOperand::Column(*outer),
                     TableOperand::Column(ProjectInput {
-                        field: outer_width as u32,
-                        ty: self.inner.ty,
+                        field: (outer_width + i) as u32,
+                        ty: k.inner.ty,
                     }),
                 ],
-            },
-        }
+            })
+            .collect();
+        Ok(JoinInput {
+            relation,
+            fields,
+            condition: filter::conjunction::compose(&mut program.table.type_table, conditions),
+        })
     }
 }

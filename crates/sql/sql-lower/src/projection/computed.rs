@@ -461,7 +461,11 @@ impl Computed {
             && TruthTest::from_key(key).is_none()
             && !matches!(
                 key.as_str(),
-                "SqlStdOperatorTable.NOT" | "SqlStdOperatorTable.AND" | "SqlStdOperatorTable.OR"
+                "SqlStdOperatorTable.NOT"
+                    | "SqlStdOperatorTable.AND"
+                    | "SqlStdOperatorTable.OR"
+                    | "SqlStdOperatorTable.IS_NULL"
+                    | "SqlStdOperatorTable.IS_NOT_NULL"
             )
             && key != feldera_sql_rel_model::operators::MAP_CONSTRUCTOR_KEY
             && !decimal_cast

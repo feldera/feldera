@@ -142,9 +142,6 @@ impl Predicate {
         else {
             return Err(Error("expected a Boolean field or a predicate call".into()));
         };
-        if matches!(expr.position, ObjectPosition::Absent {}) {
-            return Err(Error("missing filter call source position".into()));
-        }
         let resolved = &program.expressions.operators[operator.0 as usize];
         let OperatorObject::Builtin {
             registry,

@@ -105,7 +105,7 @@ impl IntegerRange {
             _ => {
                 return Err(Error(
                     "expected a bounded integer interval or its complement".into(),
-                ))
+                ));
             }
         };
         let first = Endpoint::read(first, width)?;
@@ -134,7 +134,11 @@ impl IntegerRange {
         })
     }
 
-    pub(super) fn is_disjunction(&self) -> bool {
+    pub(super) fn connective(&self) -> BooleanConnective {
+        self.connective
+    }
+
+    fn is_disjunction(&self) -> bool {
         self.connective == BooleanConnective::Or
     }
 
@@ -192,27 +196,54 @@ impl IntegerRange {
         ))
     }
 
+    /// RexUtil expands a SEARCH before combining surrounding Boolean terms.
+    pub(super) fn in_connective(
+        operand: &Operand,
+        connective: BooleanConnective,
+    ) -> Option<(&Self, &Value)> {
+        let Operand::Call(call) = operand else {
+            return None;
+        };
+        let super::Call::Search(range) = &call.call else {
+            return None;
+        };
+        (range.connective == connective).then_some((range, &call.position))
+    }
+
+    pub(super) fn bounds(
+        &self,
+        ids: &mut Ids,
+        row: &mut RowParameter,
+        position: &Value,
+    ) -> Result<([Value; 2], bool), Error> {
+        let nullable = match &self.operand {
+            Operand::Column(i) => row.field_nullable(*i)?,
+            _ => self.nullable,
+        };
+        let lower = |(endpoint, _, opcode): (&Endpoint, _, _)| -> Result<Value, Error> {
+            let mut comparison = ids.node("DBSPBinaryExpression", position);
+            comparison["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
+            comparison["left"] = self.operand.lower(ids, row)?;
+            comparison["right"] = endpoint.value.lower(ids);
+            comparison["opcode"] = Value::from(opcode);
+            Ok(comparison)
+        };
+        let [first, second] = self.comparisons().map(lower);
+        Ok(([first?, second?], nullable))
+    }
+
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
         row: &mut RowParameter,
         position: &Value,
     ) -> Result<Value, Error> {
-        let nullable = match &self.operand {
-            Operand::Column(i) => row.field_nullable(*i)?,
-            _ => self.nullable,
-        };
+        let ([mut left, right], _) = self.bounds(ids, row, position)?;
+        let reference = crate::view::reference(&left["type"])?;
         let mut both = ids.node("DBSPBinaryExpression", position);
-        both["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
-        for (field, (endpoint, _, opcode)) in ["left", "right"].into_iter().zip(self.comparisons())
-        {
-            let mut comparison = ids.node("DBSPBinaryExpression", position);
-            comparison["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
-            comparison["left"] = self.operand.lower(ids, row)?;
-            comparison["right"] = endpoint.value.lower(ids);
-            comparison["opcode"] = opcode.into();
-            both[field] = comparison;
-        }
+        both["type"] = std::mem::replace(&mut left["type"], reference);
+        both["left"] = left;
+        both["right"] = right;
         both["opcode"] = self.connective.sql().into();
         Ok(both)
     }
