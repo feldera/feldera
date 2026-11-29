@@ -32,6 +32,34 @@ pub(super) struct ExpressionCheckpoint {
     objects: usize,
 }
 
+/// State added while trying an alternative binding that may be discarded.
+pub(super) struct BindingCheckpoint {
+    expressions: ExpressionCheckpoint,
+    types: usize,
+    type_roots: usize,
+    warnings: usize,
+}
+
+impl BindingCheckpoint {
+    pub(super) fn new(program: &Program) -> Self {
+        Self {
+            expressions: ExpressionCheckpoint::new(program),
+            types: program.table.type_table.types.len(),
+            type_roots: program.table.type_table.roots.len(),
+            warnings: program.diagnostics.before[0].messages.len(),
+        }
+    }
+
+    pub(super) fn discard(self, program: &mut Program) {
+        self.expressions.restore(program);
+        program.table.type_table.types.truncate(self.types);
+        program.table.type_table.roots.truncate(self.type_roots);
+        program.diagnostics.before[0]
+            .messages
+            .truncate(self.warnings);
+    }
+}
+
 impl ExpressionCheckpoint {
     pub(super) fn new(program: &Program) -> Self {
         let table = &program.expressions;

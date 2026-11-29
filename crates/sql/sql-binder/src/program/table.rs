@@ -11,6 +11,7 @@ mod constants;
 pub(super) mod cte;
 mod declarations;
 pub(super) mod derived;
+mod exists;
 mod filter;
 mod grouping;
 mod join;
@@ -563,33 +564,27 @@ fn bind_select(
     };
     let report_expression_error =
         |failure: Failure| failure.with_compiler_diagnostic(tokens.sql, None);
-    let mut aggregate = aggregate::BoundAggregate::bind(
-        program,
-        select,
-        groups,
-        scope::Scope::Table(columns, &input.qualifier),
-        tokens,
-    )
-    .map_err(report_expression_error)?;
-    let mut projection = if let Some(aggregate) = &mut aggregate {
-        std::mem::take(&mut aggregate.projection)
-    } else {
-        bind_projection(program, &select.projection, references, tokens)
-            .map_err(report_expression_error)?
-    };
+    let (aggregate, mut projection) = table_projection(program, select, groups, references, tokens)
+        .map_err(report_expression_error)?;
     if let Some(casts) = casts {
         sets::widen::apply(program, &mut projection, casts, tokens, groups.is_empty())?;
     }
+    let mut warnings = Vec::new();
     let predicate = select
         .selection
         .as_ref()
         .map(|expression| {
-            let spelling = if copied_select {
-                filter::QuerySpelling::Parsed
-            } else {
-                filter::QuerySpelling::Validated
-            };
-            filter::bind_columns(program, expression, spelling, tokens, |expr| {
+            if let Expr::Exists { subquery, negated } = super::without_parentheses(expression).0 {
+                return exists::bind(
+                    program,
+                    subquery,
+                    *negated,
+                    references,
+                    tokens,
+                    &mut warnings,
+                );
+            }
+            filter::bind_columns(program, expression, references.spelling(), tokens, |expr| {
                 references.bind(expr)
             })
         })
@@ -637,10 +632,12 @@ fn bind_select(
         .iter()
         .map(|field| (field.name.clone(), field.value.ty()))
         .collect();
-    let mut warnings: Vec<_> =
-        super::equality::distinct(&program.table.type_table, select, &fields, tokens)?
-            .into_iter()
-            .collect();
+    warnings.extend(super::equality::distinct(
+        &program.table.type_table,
+        select,
+        &fields,
+        tokens,
+    )?);
     let view_row = super::projected_row(program, &fields);
     let scan_hint = Hint {
         name: "alias".into(),
@@ -694,30 +691,8 @@ fn bind_select(
         let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
         project.or(filter).unwrap_or(scan)
     };
-    let rendered_projection = render_select_items(
-        select,
-        &projection,
-        columns,
-        &input.qualifier,
-        copied_select,
-    )?;
-    let implicit_alias = matches!(
-        &select.from[0].relation,
-        TableFactor::Table { alias: None, .. }
-    );
-    let mut view_source = render_select(
-        super::select_keyword(select),
-        &input.name,
-        (!copied_select || !implicit_alias).then_some(input.qualifier.as_str()),
-        rendered_projection,
-    );
-    if let Some(predicate) = &predicate {
-        let (pretty, diagnostic) = predicate.render();
-        view_source.pretty.push_str(&format!("\nWHERE {pretty}"));
-        view_source
-            .diagnostic
-            .push_str(&format!("\nWHERE {diagnostic}"));
-    }
+    let mut view_source =
+        render_table_query(select, &input, references, &projection, predicate.as_ref())?;
     if let Some(grouping) = grouping {
         grouping.render(&mut view_source);
         warnings.extend(grouping.warnings);
@@ -736,6 +711,61 @@ fn bind_select(
         fields,
         relation: root,
     })
+}
+
+fn table_projection(
+    program: &mut Program,
+    select: &crate::Select,
+    groups: &[Expr],
+    references: ColumnReferences<'_>,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<(Option<aggregate::BoundAggregate>, Vec<Projection>), Failure> {
+    let mut aggregate = aggregate::BoundAggregate::bind(
+        program,
+        select,
+        groups,
+        scope::Scope::Table(references.columns, references.qualifier),
+        tokens,
+    )?;
+    let fields = match &mut aggregate {
+        Some(aggregate) => std::mem::take(&mut aggregate.projection),
+        None => bind_projection(program, &select.projection, references, tokens)?,
+    };
+    Ok((aggregate, fields))
+}
+
+fn render_table_query(
+    select: &crate::Select,
+    input: &crate::TableInput,
+    references: ColumnReferences<'_>,
+    projection: &[Projection],
+    predicate: Option<&filter::Predicate>,
+) -> Result<QueryText, Failure> {
+    let rendered_projection = render_select_items(
+        select,
+        projection,
+        references.columns,
+        &input.qualifier,
+        references.written_only,
+    )?;
+    let implicit_alias = matches!(
+        &select.from[0].relation,
+        TableFactor::Table { alias: None, .. }
+    );
+    let mut view_source = render_select(
+        super::select_keyword(select),
+        &input.name,
+        (!references.written_only || !implicit_alias).then_some(input.qualifier.as_str()),
+        rendered_projection,
+    );
+    if let Some(predicate) = predicate {
+        let (pretty, diagnostic) = predicate.render();
+        view_source.pretty.push_str(&format!("\nWHERE {pretty}"));
+        view_source
+            .diagnostic
+            .push_str(&format!("\nWHERE {diagnostic}"));
+    }
+    Ok(view_source)
 }
 
 fn identity_projection(width: usize, fields: &[Projection]) -> bool {
@@ -773,6 +803,14 @@ struct ColumnReferences<'a> {
 }
 
 impl<'a> ColumnReferences<'a> {
+    fn spelling(self) -> filter::QuerySpelling {
+        if self.written_only {
+            filter::QuerySpelling::Parsed
+        } else {
+            filter::QuerySpelling::Validated
+        }
+    }
+
     fn validated(columns: &'a [TableColumn], qualifier: &'a str) -> Self {
         Self {
             columns,
@@ -901,11 +939,11 @@ fn bind_field(
     tokens: &DeclarationTokens<'_>,
     ordinal: usize,
 ) -> Result<Projection, Failure> {
-    let checkpoint = super::graph::ExpressionCheckpoint::new(program);
+    let checkpoint = super::graph::BindingCheckpoint::new(program);
     let result = bind_table_field(program, expression, alias, references, tokens, ordinal);
     match result {
         Err(error) if error.category == "outside_scope" && closed::is_closed(expression) => {
-            checkpoint.restore(program);
+            checkpoint.discard(program);
             closed::projection(
                 program,
                 expression,
@@ -927,6 +965,17 @@ fn bind_table_field(
     ordinal: usize,
 ) -> Result<Projection, Failure> {
     let inner = super::without_parentheses(expression).0;
+    if closed::is_scalar_keyword(inner) {
+        return closed::projection(
+            program,
+            expression,
+            tokens,
+            super::array::Context::Projection,
+        )
+        .map(|projection| {
+            projection.into_field(ordinal, alias.or_else(|| super::math::bare_pi(inner)))
+        });
+    }
     let field = match inner {
         Expr::CompoundFieldAccess { .. }
         | Expr::Cast { .. }
@@ -979,6 +1028,11 @@ impl<'a> ColumnRef<'a> {
         let expr = super::without_parentheses(expr).0;
         if let Some(failure) = unsupported_niladic(expr) {
             return Err(failure);
+        }
+        if closed::is_scalar_keyword(expr) {
+            return Err(unsupported(
+                "expected a column reference, found a scalar keyword",
+            ));
         }
         match expr {
             Expr::Identifier(column) => Ok(Self {
@@ -1069,6 +1123,17 @@ fn make_column_projection(
     result
 }
 
+pub(in crate::program) fn select_alias(alias: &Ident) -> (Name, TypeSpelling) {
+    let (name, mut spelling) = identifier(alias);
+    if alias.quote_style.is_none() && alias.value.eq_ignore_ascii_case("PI") {
+        spelling = TypeSpelling {
+            quoted: "PI".into(),
+            diagnostic: "PI".into(),
+        };
+    }
+    (name, spelling)
+}
+
 impl Projection {
     /// Calcite nests AS calls when a replacement's target name also needs disambiguation.
     fn assign_output_name(&mut self, name: Name) {
@@ -1086,7 +1151,7 @@ impl Projection {
 
     fn apply_alias(&mut self, alias: Option<&Ident>) {
         if let Some(alias) = alias {
-            let (mut name, mut spelling) = identifier(alias);
+            let (mut name, mut spelling) = select_alias(alias);
             // The MySQL-style string alias is rendered as bare text in diagnostics.
             if alias.quote_style == Some('\'') {
                 spelling.diagnostic.clone_from(&name.name);

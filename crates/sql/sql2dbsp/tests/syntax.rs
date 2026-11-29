@@ -2231,6 +2231,70 @@ fn variant_function_errors_point_to_the_call() {
 }
 
 #[test]
+fn speculative_folding_reports_each_decimal_type_once() {
+    for from in ["", " FROM t"] {
+        let sql = format!(
+            "CREATE TABLE t(k INT); CREATE VIEW v AS SELECT
+            POWER(CAST(1 AS DECIMAL),CAST(2 AS DECIMAL)) AS n, SQRT(4) AS s{from};"
+        );
+        let output = invoke("--preview", &sql);
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let warnings: Vec<_> = doc["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["error_type"] == "DECIMAL precision and scale unspecified")
+            .map(|m| m["start_column"].as_u64().unwrap())
+            .collect();
+        let positions: Vec<_> = sql
+            .lines()
+            .last()
+            .unwrap()
+            .match_indices("DECIMAL")
+            .map(|(index, _)| index as u64 + 1)
+            .collect();
+        assert_eq!(warnings, positions, "{sql}");
+    }
+}
+
+#[test]
+fn exists_checks_cardinality_after_binding_its_correlated_names() {
+    for (predicate, expected) in [
+        ("EXISTS (SELECT t.k)", "LogicalTableScan"),
+        ("NOT EXISTS (VALUES (1), (2))", "LogicalValues"),
+        ("EXISTS (SELECT s.b FROM s WHERE FALSE)", "LogicalValues"),
+        (
+            "EXISTS (SELECT COUNT(*) FROM s WHERE s.b=t.k)",
+            "LogicalTableScan",
+        ),
+        (
+            "NOT EXISTS (SELECT COUNT(*) FROM s WHERE FALSE)",
+            "LogicalValues",
+        ),
+    ] {
+        let sql = format!(
+            "CREATE TABLE t(k INT); CREATE TABLE s(b INT);
+            CREATE VIEW v AS SELECT k FROM t WHERE {predicate};"
+        );
+        for level in ["0", "2"] {
+            let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], &sql);
+            assert!(
+                output.status.success(),
+                "{sql}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let view = doc["statements"].as_array().unwrap().last().unwrap();
+            let root = view["root"]["relation"].as_u64().unwrap() as usize;
+            assert_eq!(
+                doc["producers"]["relations"][root]["form"], expected,
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
 fn overflowing_smallint_cast_defers_the_whole_projection() {
     for (input, expected) in [("-(32768)", "literal"), ("-32769", "call")] {
         let sql = format!("CREATE VIEW v AS SELECT CAST({input} AS SMALLINT) AS n, 1+2 AS s;");

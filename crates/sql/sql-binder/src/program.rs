@@ -526,14 +526,10 @@ fn constant_operands<'a>(
             .collect::<Result<Vec<_>, _>>()
     };
     let operands = if fold {
-        let checkpoint = graph::ExpressionCheckpoint::new(program);
-        let type_count = program.table.type_table.types.len();
-        let root_count = program.table.type_table.roots.len();
+        let checkpoint = graph::BindingCheckpoint::new(program);
         let operands = bind(program, ConstantFolding::Enabled(&failed));
         if failed.get() {
-            checkpoint.restore(program);
-            program.table.type_table.types.truncate(type_count);
-            program.table.type_table.roots.truncate(root_count);
+            checkpoint.discard(program);
             bind(program, ConstantFolding::Disabled)?
         } else {
             operands?
@@ -1252,15 +1248,7 @@ fn projection_alias(
     pretty: &mut String,
     diagnostic: &mut String,
 ) -> Name {
-    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("PI") {
-        pretty.push_str(" AS PI");
-        diagnostic.push_str(" AS PI");
-        return Name {
-            name: "pi".into(),
-            quoted: false,
-        };
-    }
-    let (mut name, spelling) = table::identifier(ident);
+    let (mut name, spelling) = table::select_alias(ident);
     pretty.push_str(" AS ");
     pretty.push_str(spelling.spelling(true));
     diagnostic.push_str(" AS ");
