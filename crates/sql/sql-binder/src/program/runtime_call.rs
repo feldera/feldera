@@ -44,6 +44,7 @@ fn check_arity(
     Err(match function {
         RuntimeFunction::Sequence
         | RuntimeFunction::Json(_)
+        | RuntimeFunction::ArrayFlatten
         | RuntimeFunction::BinaryText(_)
         | RuntimeFunction::FiniteOrNull
         | RuntimeFunction::DivNull => tokens.compilation_error(position.clone(), message),
@@ -84,6 +85,11 @@ fn result_type(
                 format!("{} expects two VARIANT arguments", function.name())
             };
             tokens.compilation_error(position.clone(), message)
+        } else if function == RuntimeFunction::ArrayFlatten {
+            tokens.compilation_error(
+                position.clone(),
+                "ARRAY_FLATTEN expects an array of arrays".into(),
+            )
         } else if let RuntimeFunction::BinaryText(op) = function {
             tokens.compilation_error(
                 position.clone(),

@@ -179,6 +179,7 @@ pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRU
 pub const SEQUENCE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$SequenceFunction#sequence";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
 
+pub const ARRAY_FLATTEN_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ArrayFlattenFunction#array_flatten";
 pub const ARRAYS_OVERLAP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraysOverlapFunction#arrays_overlap";
 pub const BLACKBOX_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$BlackboxFunction#blackbox";
 
@@ -194,6 +195,7 @@ pub enum RuntimeFunction {
     FiniteOrNull,
     Json(JsonFunction),
     BinaryText(BinaryText),
+    ArrayFlatten,
     ArraysOverlap,
     ArraySlice,
     Sequence,
@@ -211,6 +213,7 @@ impl RuntimeFunction {
             "ABS" => Some(Self::Abs),
             "DIV_NULL" => Some(Self::DivNull),
             "FINITE_OR_NULL" => Some(Self::FiniteOrNull),
+            "ARRAY_FLATTEN" => Some(Self::ArrayFlatten),
             "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
             "ARRAY_SLICE" => Some(Self::ArraySlice),
             "SEQUENCE" => Some(Self::Sequence),
@@ -229,6 +232,7 @@ impl RuntimeFunction {
             Self::Abs => "ABS",
             Self::DivNull => "DIV_NULL",
             Self::FiniteOrNull => "FINITE_OR_NULL",
+            Self::ArrayFlatten => "ARRAY_FLATTEN",
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
             Self::Sequence => "SEQUENCE",
@@ -246,6 +250,7 @@ impl RuntimeFunction {
             Self::Abs => ABS_KEY,
             Self::DivNull => DIV_NULL_KEY,
             Self::FiniteOrNull => FINITE_OR_NULL_KEY,
+            Self::ArrayFlatten => ARRAY_FLATTEN_KEY,
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
             Self::Sequence => SEQUENCE_KEY,
@@ -284,6 +289,7 @@ impl RuntimeFunction {
             | Self::Sequence
             | Self::DivNull => 2,
             Self::Abs
+            | Self::ArrayFlatten
             | Self::Blackbox
             | Self::Json(_)
             | Self::BinaryText(_)
@@ -308,6 +314,26 @@ impl RuntimeFunction {
                 function.result(types.types.get(arguments[0].0 as usize)?)
             }
             Self::Json(function) => return function.result(types, arguments),
+            Self::ArrayFlatten => {
+                let outer = types.types.get(arguments[0].0 as usize)?;
+                if matches!(outer.kind, TypeKind::Null {}) {
+                    return Some(FunctionResult::Array {
+                        element: outer.clone(),
+                        nullable: true,
+                    });
+                }
+                let TypeKind::Array { element, .. } = outer.kind else {
+                    return None;
+                };
+                let inner = types.types.get(element.0 as usize)?;
+                let TypeKind::Array { element, .. } = inner.kind else {
+                    return None;
+                };
+                return Some(FunctionResult::Array {
+                    element: types.types.get(element.0 as usize)?.clone(),
+                    nullable: outer.nullable || inner.nullable,
+                });
+            }
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
             Self::Sequence => {

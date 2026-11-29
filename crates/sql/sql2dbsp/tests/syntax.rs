@@ -1900,6 +1900,78 @@ fn array_reductions_preserve_nullable_results_and_element_cardinality_errors() {
 }
 
 #[test]
+fn flatten_keeps_null_inner_arrays_distinct_from_null_elements() {
+    let sql = "CREATE VIEW v AS SELECT ARRAY_FLATTEN(ARRAY[ARRAY[1],NULL]) AS a,
+                   ARRAY_FLATTEN(ARRAY[ARRAY[1],ARRAY[2,NULL]]) AS b,
+                   ARRAY_FLATTEN(NULL) AS c;";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fields = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| {
+                op["function"]["body"]["fields"]
+                    .as_array()
+                    .filter(|f| f.len() == 3)
+            })
+            .unwrap();
+        for (call, (name, nullable, element_nullable)) in fields.iter().zip([
+            ("array_flatten_N", true, false),
+            ("array_flatten__", false, true),
+        ]) {
+            assert_eq!(
+                call["function"]["path"]["components"][0]["identifier"],
+                name
+            );
+            assert_eq!(call["type"]["mayBeNull"], nullable);
+            assert_eq!(call["type"]["typeArgs"][0]["mayBeNull"], element_nullable);
+        }
+        assert_eq!(fields[2]["class"], "DBSPArrayExpression");
+        assert!(fields[2].get("data").is_none());
+        let warnings = checkpoint["diagnostics"]["messages"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["type"], "unnecessary function call");
+    }
+}
+
+#[test]
+fn a_nullable_integer_array_cast_prevents_sibling_constant_folding() {
+    for (input, expected) in [
+        ("1,NULL", "DBSPBinaryExpression"),
+        ("1,2", "DBSPI32Literal"),
+    ] {
+        let sql = format!(
+            "CREATE VIEW v AS SELECT ARRAY_FLATTEN(ARRAY[ARRAY[{input}],ARRAY[CAST(3 AS BIGINT)]]) AS a, 2+3 AS b;"
+        );
+        let output = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fields = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| {
+                op["function"]["body"]["fields"]
+                    .as_array()
+                    .filter(|f| f.len() == 2)
+            })
+            .unwrap();
+        assert_eq!(fields[1]["class"], expected);
+    }
+}
+
+#[test]
 fn sequence_coerces_bounds_and_derives_its_array_nullability() {
     let sql = "CREATE TABLE t(lo SMALLINT, hi BIGINT NOT NULL);
                CREATE VIEW v AS SELECT SEQUENCE(lo, hi), SEQUENCE('4', NULL),

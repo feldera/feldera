@@ -30,6 +30,7 @@ pub fn format_type(
         &mut text,
         &mut ValidationLimits::default().references,
         ValidationLimits::default().depth,
+        false,
     )?;
     Ok(text)
 }
@@ -42,6 +43,7 @@ fn write_type(
     text: &mut String,
     budget: &mut usize,
     depth: usize,
+    in_array: bool,
 ) -> Result<(), &'static str> {
     let child_depth = depth
         .checked_sub(1)
@@ -54,7 +56,15 @@ fn write_type(
         .get(id.0 as usize)
         .ok_or("invalid SQL type ID")?;
     let child = |id: TypeId, show_sql_null: bool, text: &mut String, budget: &mut usize| {
-        write_type(types, id, spelling, text, budget, child_depth)?;
+        write_type(
+            types,
+            id,
+            spelling,
+            text,
+            budget,
+            child_depth,
+            in_array || matches!(ty.kind, TypeKind::Array { .. }),
+        )?;
         match (spelling, types.types[id.0 as usize].nullable) {
             (Spelling::LiteralDigest, false) => text.push_str(" NOT NULL"),
             (Spelling::CastSql, true) if show_sql_null => text.push_str(" NULL"),
@@ -147,7 +157,7 @@ fn write_type(
                 } = ty.kind
                 {
                     // Calcite's SQL dialect caps DECIMAL casts in the rendered query plan.
-                    let (precision, scale) = if spelling == Spelling::CastSql {
+                    let (precision, scale) = if spelling == Spelling::CastSql && !in_array {
                         (precision.min(19), scale.min(19))
                     } else {
                         (precision, scale)

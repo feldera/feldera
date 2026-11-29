@@ -818,13 +818,30 @@ fn constant_call(
                 .projection(program, tokens, expr, enclosing, fold)
                 .map(Some);
         }
-        let element_scope = ConstantScope {
-            array_context: scope.array_context.nested(),
-            ..*scope
-        };
-        return array::computed(program, array, position, |program, arg| {
-            constant_operand(program, &element_scope, arg, batch)
-        })
+        return array::computed(
+            program,
+            array,
+            position,
+            batch,
+            scope.array_context,
+            |program, index, arg| {
+                if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
+                    return Ok(cast);
+                }
+                // Calcite derives the first element before propagating inferred
+                // operand types into the remaining constructors.
+                let array_context = if index == 0 {
+                    scope.array_context.nested()
+                } else {
+                    scope.array_context
+                };
+                let element_scope = ConstantScope {
+                    array_context,
+                    ..*scope
+                };
+                constant_operand(program, &element_scope, arg, batch)
+            },
+        )
         .map(Some);
     }
     if let Some(slice) = string_slice::SliceSyntax::parse(expr) {

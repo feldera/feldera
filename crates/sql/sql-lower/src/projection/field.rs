@@ -45,7 +45,8 @@ pub(super) fn column_name(schema: &CatalogSchema, index: usize) -> Result<&str, 
 impl Field {
     pub(super) fn resolve(program: &Program, id: ExprId, output: TypeId) -> Result<Self, Error> {
         let expr = &program.expressions.expressions[id.0 as usize];
-        if expr.ty != output {
+        let types = &program.table.type_table.types;
+        if expr.ty != output && types[expr.ty.0 as usize] != types[output.0 as usize] {
             return Err(Error(
                 "projection type differs from the output column".into(),
             ));

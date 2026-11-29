@@ -12,6 +12,7 @@ use crate::{
     view::reference,
 };
 use feldera_sql_rel_model::{
+    TypeId, TypeTable,
     expression_objects::ObjectKind,
     expressions::ExprId,
     operators::OperatorObject,
@@ -19,6 +20,39 @@ use feldera_sql_rel_model::{
     types::{Cardinality, TypeKind},
 };
 use serde_json::Value;
+
+/// Both operands must have the same array depth. A nested element can be
+/// widened or made nullable when the enclosing constructor combines its inputs.
+pub(super) fn can_cast_array(types: &TypeTable, mut source: TypeId, mut target: TypeId) -> bool {
+    for _ in 0..feldera_sql_rel_model::ValidationLimits::default().depth {
+        let src = &types.types[source.0 as usize];
+        let dst = &types.types[target.0 as usize];
+        if src.nullable && !dst.nullable {
+            return false;
+        }
+        match (&src.kind, &dst.kind) {
+            (
+                TypeKind::Array {
+                    element: a,
+                    cardinality: ac,
+                },
+                TypeKind::Array {
+                    element: b,
+                    cardinality: bc,
+                },
+            ) if ac == bc => {
+                source = *a;
+                target = *b;
+            }
+            _ => {
+                return src.kind == dst.kind
+                    || matches!(src.kind, TypeKind::Null {})
+                    || src.kind.supports_column_cast_to(&dst.kind);
+            }
+        }
+    }
+    false
+}
 
 pub(crate) struct ArrayConstructor {
     layout: ColumnLayout,
@@ -81,7 +115,9 @@ impl ArrayConstructor {
             let expr = &program.expressions.expressions[id.0 as usize];
             let ty = &types.types[expr.ty.0 as usize];
             let bare_null = matches!(ty.kind, TypeKind::Null {}) && element_type.nullable;
-            if (ty.kind != element_type.kind && !bare_null)
+            let nested_cast = matches!(ty.kind, TypeKind::Array { .. })
+                && can_cast_array(types, expr.ty, element);
+            if (ty.kind != element_type.kind && !bare_null && !nested_cast)
                 || (ty.nullable && !element_type.nullable)
             {
                 return Err(Error(
@@ -192,7 +228,7 @@ impl CollectionLengthArgument {
 
 /// Calcite types the zero-argument ARRAY function as UNKNOWN ARRAY. Its CAST
 /// supplies the concrete element type that the runtime uses for the empty vector.
-pub(super) struct EmptyArrayCast {
+pub(crate) struct EmptyArrayCast {
     layout: ColumnLayout,
     source_position: Value,
     cast_position: Value,

@@ -1,5 +1,6 @@
 //! Scalar calls over fields of a projected row.
 
+mod array_flatten;
 mod array_item;
 mod array_reduction;
 mod array_sort;
@@ -23,6 +24,7 @@ mod search;
 mod string_slice;
 mod text_points;
 use self::json::JsonCall;
+pub(super) use array_flatten::warn_untyped_null;
 use arrays_overlap::ArraysOverlap;
 pub(super) use arrays_overlap::warn_float_overlap;
 use float_math::MathCall;
@@ -33,7 +35,7 @@ pub(super) use rounding::warn_rounding;
 use runtime_constructor::RuntimeConstructor;
 
 use super::{
-    array::{ArrayConstructor, CollectionLengthArgument},
+    array::{ArrayConstructor, CollectionLengthArgument, EmptyArrayCast},
     date_diff::DateDiff,
     interval_count::{Datetime, IntervalCount, cast},
     temporal::{Operation, TemporalCall},
@@ -78,6 +80,7 @@ pub(crate) enum Operand {
     Integer(SignedInteger),
     Literal(Box<super::literal::ProjectedLiteral>),
     Array(Box<ArrayConstructor>),
+    EmptyArray(Box<EmptyArrayCast>),
     Call(Box<Computed>),
 }
 
@@ -114,6 +117,9 @@ impl Operand {
             ObjectKind::Literal { .. } => super::literal::ProjectedLiteral::resolve(program, id)
                 .map(Box::new)
                 .map(Self::Literal),
+            ObjectKind::Call { .. } if let Some(cast) = EmptyArrayCast::resolve(program, id)? => {
+                Ok(Self::EmptyArray(Box::new(cast)))
+            }
             ObjectKind::Call { operator, .. }
                 if program.expressions.operator_objects
                     [program.expressions.operators[operator.0 as usize].object.0 as usize]
@@ -138,6 +144,7 @@ impl Operand {
             Self::Integer(integer) => integer.digest(),
             Self::Literal(value) => value.digest.clone(),
             Self::Array(array) => array.digest.clone(),
+            Self::EmptyArray(array) => array.digest.clone(),
             Self::Call(call) => call.digest(),
         }
     }
@@ -206,7 +213,7 @@ impl Operand {
     // same SQL type. Nullability alone does not distinguish the types.
     fn arithmetic_digest(&self, other: &Self, same_type: bool) -> String {
         let other_identifies_type = match other {
-            Self::Column(_) | Self::Call(_) | Self::Array(_) => true,
+            Self::Column(_) | Self::Call(_) | Self::Array(_) | Self::EmptyArray(_) => true,
             Self::Integer(integer) => {
                 integer.width == feldera_sql_rel_model::types::IntegerWidth::I32
             }
@@ -232,6 +239,7 @@ impl Operand {
             Self::Integer(integer) => Ok(integer.value.to_string()),
             Self::Literal(value) => Ok(value.value.sql.clone()),
             Self::Array(array) => Ok(array.sql.clone()),
+            Self::EmptyArray(array) => Ok(array.sql.clone()),
             Self::Call(call) => {
                 let sql = call.sql(field)?;
                 if call.precedence() < min_precedence {
@@ -253,6 +261,7 @@ impl Operand {
             Self::Integer(integer) => Ok(integer.lower(ids)),
             Self::Literal(value) => value.lower(ids),
             Self::Array(array) => array.lower(ids, parameter),
+            Self::EmptyArray(array) => Ok(array.lower(ids)),
             Self::Call(call) => call.lower(ids, parameter),
         }
     }
@@ -306,6 +315,7 @@ enum Call {
     DivNull(Box<div_null::Division>),
     RuntimeConstructor(Box<RuntimeConstructor>),
     FloatTest(Box<FloatTest>),
+    ArrayFlatten(Box<array_flatten::Flatten>),
     ArrayItem(Box<array_item::ArrayItem>),
     ArrayReduction(Box<array_reduction::Reduction>),
     BinaryText(Box<binary_text::Decode>),
@@ -439,7 +449,16 @@ impl Computed {
                             (&input.kind, &result.kind),
                             (TypeKind::Binary { .. }, TypeKind::Binary { .. })
                         ));
-                (matches!(source.kind, ObjectKind::InputRef { .. })
+                let array_cast = matches!(
+                    (&input.kind, &result.kind),
+                    (TypeKind::Array { .. }, TypeKind::Array { .. })
+                ) && super::array::can_cast_array(
+                    &program.table.type_table,
+                    source.ty,
+                    expr.ty,
+                );
+                (array_cast
+                    || matches!(source.kind, ObjectKind::InputRef { .. })
                     || input.kind.is_scalar_variant_cast_to(&result.kind)
                     || castable_literal
                     || (matches!(input.kind, TypeKind::Character { .. })
@@ -464,7 +483,7 @@ impl Computed {
                             && input.kind == result.kind))
                     && (!safe || result.nullable)
                     && (!input.nullable || result.nullable)
-                    && input.kind.supports_column_cast_to(&result.kind)
+                    && (array_cast || input.kind.supports_column_cast_to(&result.kind))
             }
             _ => false,
         };
@@ -502,6 +521,17 @@ impl Computed {
             ) => Call::MapLookup(Box::new(map_lookup::LookupCall::resolve(
                 program,
                 [map, key],
+                result,
+                budget,
+                child_depth,
+            )?)),
+            (
+                "feldera-s1-builtins",
+                feldera_sql_rel_model::operators::ARRAY_FLATTEN_KEY,
+                &[array],
+            ) => Call::ArrayFlatten(Box::new(array_flatten::Flatten::resolve(
+                program,
+                array,
                 result,
                 budget,
                 child_depth,
@@ -1427,6 +1457,7 @@ impl Computed {
             Call::MapLookup(ref lookup) => lookup.digest(),
             Call::ArraySort(ref call) => call.digest(),
             Call::BinaryText(ref call) => call.digest(),
+            Call::ArrayFlatten(ref call) => call.digest(),
             Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateNumber(ref value) => format!("-({})", value.digest()),
@@ -1585,6 +1616,7 @@ impl Computed {
             Call::MapLookup(ref lookup) => lookup.sql(column)?,
             Call::ArraySort(ref call) => call.sql(column)?,
             Call::BinaryText(ref call) => call.sql(column)?,
+            Call::ArrayFlatten(ref call) => call.sql(column)?,
             Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateNumber(ref value) => format!("- {}", value.sql(column, self.precedence())?),
@@ -1884,6 +1916,7 @@ impl Computed {
             Call::MapLookup(ref lookup) => lookup.lower(ids, self, parameter)?,
             Call::ArraySort(ref call) => call.lower(ids, self, parameter)?,
             Call::BinaryText(ref call) => call.lower(ids, self, parameter)?,
+            Call::ArrayFlatten(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,

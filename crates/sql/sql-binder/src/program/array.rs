@@ -2,6 +2,7 @@
 
 pub(super) mod empty_cast;
 mod item;
+mod nested;
 pub(super) mod reduction;
 pub(super) mod sort;
 pub(super) use item::{bind as item, fold_index, prevents_fold as item_prevents_fold, subscript};
@@ -68,7 +69,15 @@ impl LiteralArray {
         let cells = array
             .elem
             .iter()
-            .map(Cell::parse)
+            .map(|expr| {
+                if let Expr::Cast { expr: input, .. } = expr
+                    && Cell::parse(input)
+                        .is_ok_and(|cell| matches!(cell.value, LiteralValue::Integer { .. }))
+                {
+                    return Cell::numeric_operand(expr);
+                }
+                Cell::parse(expr)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut element = SqlType {
             kind: TypeKind::Null {},
@@ -328,26 +337,46 @@ pub(super) fn computed(
     program: &mut Program,
     array: &Array,
     position: Coordinates,
-    mut operand: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
+    batch: super::ConstantFolding<'_>,
+    context: Context,
+    mut operand: impl FnMut(&mut Program, usize, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
-    let elements = array
+    let mut elements = array
         .elem
         .iter()
-        .map(|expr| operand(program, expr))
+        .enumerate()
+        .map(|(index, expr)| operand(program, index, expr))
         .collect::<Result<Vec<_>, _>>()?;
     let first = elements
         .first()
         .ok_or_else(|| unsupported("empty ARRAY requires an inferred element type"))?;
+    let first = first.ty;
     let types = &mut program.table.type_table;
-    let mut common = types.types[first.ty.0 as usize].clone();
-    for arg in &elements {
-        let ty = &types.types[arg.ty.0 as usize];
-        if ty.kind != common.kind {
-            return Err(unsupported("computed ARRAY elements require a common type"));
+    let nested = elements
+        .iter()
+        .any(|arg| matches!(types.types[arg.ty.0 as usize].kind, TypeKind::Array { .. }));
+    let mut element = first;
+    for arg in &elements[1..] {
+        if nested {
+            element = nested::common_element_type(types, element, arg.ty)?;
+        } else {
+            let mut ty = types.types[element.0 as usize].clone();
+            let other = &types.types[arg.ty.0 as usize];
+            if ty.kind != other.kind {
+                return Err(unsupported("computed ARRAY elements require a common type"));
+            }
+            ty.nullable |= other.nullable;
+            element = graph::insert_type(types, ty);
         }
-        common.nullable |= ty.nullable;
     }
-    let element = graph::insert_type(types, common.clone());
+    let common = types.types[element.0 as usize].clone();
+    if nested {
+        for arg in &mut elements {
+            if arg.ty != element {
+                nested::coerce(program, arg, element, batch, first, context)?;
+            }
+        }
+    }
     let ty = graph::insert_type(
         &mut program.table.type_table,
         SqlType {
@@ -369,7 +398,7 @@ pub(super) fn computed(
                     &element.display.diagnostic
                 };
                 let ty = &program.table.type_table.types[element.ty.0 as usize];
-                if ty.nullable == common.nullable {
+                if nested || ty.nullable == common.nullable {
                     Ok(text.clone())
                 } else {
                     Ok(format!(
@@ -432,6 +461,7 @@ pub(super) fn element_value(
 
 pub(super) fn cast_type(kind: &TypeKind, quoted: bool) -> Result<String, Failure> {
     Ok(match kind {
+        TypeKind::Null {} => "NULL".into(),
         TypeKind::Integer {
             width,
             signed: true,
@@ -504,6 +534,7 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
             let object = &program.expressions.operator_objects
                 [program.expressions.operators[operator.0 as usize].object.0 as usize];
             if RuntimeFunction::ArraySlice.matches(object)
+                || RuntimeFunction::ArrayFlatten.matches(object)
                 || matches!(object, OperatorObject::Builtin { key, .. } if key == feldera_sql_rel_model::operators::ITEM_KEY)
             {
                 candidates.extend(arguments.first());
