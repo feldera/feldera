@@ -1,5 +1,9 @@
 //! Bind numeric rounding calls over exact and approximate literals.
 
+mod operand;
+use operand::Operand;
+pub(super) use operand::literal_cast;
+
 use super::{
     ConstantOperand, graph,
     literal::{Cell, CellText},
@@ -13,18 +17,17 @@ use feldera_sql_rel_model::{
     operators::OperatorObject,
     program::Program,
     source::Origin,
-    types::{FloatFlavor, IntegerWidth, SqlType, TypeKind},
+    types::{IntegerWidth, SqlType, TypeKind},
 };
-use sqlparser_064::ast::{CastKind, ExactNumberInfo, UnaryOperator};
+use sqlparser_064::ast::ExactNumberInfo;
 
-pub(super) fn bind(
+pub(super) fn fold(
     program: &mut Program,
     tokens: &DeclarationTokens<'_>,
     function: sqlparser_064::tokenizer::Span,
     enclosing: usize,
     name: &str,
     arguments: &[&Expr],
-    fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     let (value, places) = match arguments {
         [value] => (value, None),
@@ -35,9 +38,6 @@ pub(super) fn bind(
             ));
         }
     };
-    if !fold {
-        return Err(unsupported("rounding requires runtime evaluation"));
-    }
     let mut value = Operand::parse(value)?;
     let mut places = places.map(|expr| Cell::parse(expr)).transpose()?;
     let digits = match &places {
@@ -71,10 +71,13 @@ pub(super) fn bind(
     let mut display = SqlDisplay::atom(render(true));
     display.diagnostic = render(false);
     let integral = matches!(name, "CEIL" | "FLOOR");
-    if matches!(value.kind, TypeKind::Float { .. })
-        && !(integral && matches!(value.value, LiteralValue::Null {}))
-    {
-        // Rex reduces the numeric cast but retains the floating-point call.
+    let retained = match value.kind {
+        TypeKind::Float { .. } => !integral || !matches!(value.value, LiteralValue::Null {}),
+        TypeKind::Null {} => !integral,
+        _ => false,
+    };
+    if retained {
+        // Calcite keeps approximate rounding and ROUND/TRUNCATE of untyped NULL in Rex.
         let nullable = matches!(value.value, LiteralValue::Null {});
         let operand_ty = graph::insert_type(
             &mut program.table.type_table,
@@ -153,6 +156,87 @@ pub(super) fn bind(
     })
 }
 
+/// With relational folding disabled the validated function and its operands
+/// are retained in Rex. Decimal functions carry an explicit result-type cast.
+pub(super) fn unreduced(
+    program: &mut Program,
+    name: &str,
+    args: &[&Expr],
+    position: feldera_sql_rel_model::relation_metadata::Coordinates,
+    bind: impl Fn(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
+) -> Result<ConstantOperand, Failure> {
+    let (first, scale) = match args {
+        [first] => (*first, None),
+        [first, scale] if matches!(name, "ROUND" | "TRUNCATE") => (*first, Some(*scale)),
+        _ => {
+            return Err(unsupported(
+                "expected a number and an optional rounding scale",
+            ));
+        }
+    };
+    let value = bind(program, first)?;
+    let scale = scale.map(|arg| bind(program, arg)).transpose()?;
+    let types = &mut program.table.type_table;
+    let mut result = types.types[value.ty.0 as usize].clone();
+    if !matches!(
+        result.kind,
+        TypeKind::Integer { signed: true, .. }
+            | TypeKind::Decimal { .. }
+            | TypeKind::Float { .. }
+            | TypeKind::Null {}
+    ) {
+        return Err(unsupported("expected a numeric rounding operand"));
+    }
+    let mut display = value.display;
+    let mut operands = vec![value.root];
+    if let Some(scale) = scale {
+        let ty = &types.types[scale.ty.0 as usize];
+        let mut scale_display = scale.display;
+        if matches!(ty.kind, TypeKind::Null {}) {
+            let (default, spelling) = null_cast_type(&DataType::Decimal(
+                ExactNumberInfo::PrecisionAndScale(38, 19),
+            ))?;
+            let cast = CellText::cast_null(spelling, false);
+            scale_display = SqlDisplay::literal(&cast);
+            if matches!(result.kind, TypeKind::Null {}) {
+                result.kind = default;
+                display = SqlDisplay::literal(&cast);
+            }
+        } else if !matches!(ty.kind, TypeKind::Integer { signed: true, .. }) {
+            return Err(unsupported("expected an integer rounding scale"));
+        }
+        result.nullable |= ty.nullable;
+        display
+            .pretty
+            .push_str(&format!(", {}", scale_display.pretty));
+        display
+            .diagnostic
+            .push_str(&format!(", {}", scale_display.diagnostic));
+        operands.push(scale.root);
+    }
+    if matches!(name, "CEIL" | "FLOOR")
+        && let TypeKind::Decimal { scale, .. } = &mut result.kind
+    {
+        *scale = 0;
+    }
+    let decimal = matches!(result.kind, TypeKind::Decimal { .. });
+    let ty = graph::insert_type(types, result);
+    let pos = ObjectPosition::user(position);
+    let mut root = graph::append_constant_call(program, builtin(name), operands, ty, pos.clone());
+    if decimal {
+        root = graph::append_constant_call(program, builtin("CAST"), vec![root], ty, pos);
+    }
+    let mut call_display = SqlDisplay::atom(format!("{name}({})", display.pretty));
+    call_display.diagnostic = format!("{name}({})", display.diagnostic);
+    Ok(ConstantOperand {
+        root,
+        ty,
+        folded: false,
+        reduction_changed: false,
+        display: call_display,
+    })
+}
+
 /// Both functions retain a decimal's precision and return scale zero.
 fn integral_literal(
     kind: &mut TypeKind,
@@ -182,129 +266,6 @@ fn builtin(name: &str) -> OperatorObject {
         registry: crate::frel::CALCITE.into(),
         registry_version: "1".into(),
         key: format!("SqlStdOperatorTable.{name}"),
-    }
-}
-
-struct Operand {
-    kind: TypeKind,
-    value: LiteralValue,
-    display: SqlDisplay,
-    negate_float: bool,
-}
-
-impl Operand {
-    fn parse(expr: &Expr) -> Result<Self, Failure> {
-        if let Ok(cell) = Cell::parse(expr) {
-            return Ok(Self {
-                display: SqlDisplay::literal(&cell.text),
-                negate_float: false,
-                kind: cell.kind,
-                value: cell.value,
-            });
-        }
-        let (expr, _) = super::without_parentheses(expr);
-        let (expr, negate) = match expr {
-            Expr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr,
-            } => (super::without_parentheses(expr).0, true),
-            _ => (expr, false),
-        };
-        let Expr::Cast {
-            kind: cast @ (CastKind::Cast | CastKind::DoubleColon),
-            expr,
-            data_type,
-            format: None,
-        } = expr
-        else {
-            return Err(unsupported("expected a literal numeric rounding operand"));
-        };
-        let (kind, ty) = null_cast_type(data_type)?;
-        let cell = Cell::parse(expr)?;
-        let value = cast_numeric(&cell, &kind, negate)?;
-        let render = |quoted| {
-            let literal = cell.text.render(quoted);
-            let ty = ty.spelling(quoted);
-            let cast = if *cast == CastKind::Cast {
-                format!("CAST({literal} AS {ty})")
-            } else {
-                format!("({literal} :: {ty})")
-            };
-            match (negate, quoted) {
-                (false, _) => cast,
-                (true, true) => format!("- {cast}"),
-                (true, false) => format!("(- {cast})"),
-            }
-        };
-        let mut display = SqlDisplay::atom(render(true));
-        display.diagnostic = render(false);
-        Ok(Self {
-            negate_float: negate && matches!(kind, TypeKind::Float { .. }),
-            kind,
-            value,
-            display,
-        })
-    }
-}
-
-fn cast_numeric(cell: &Cell, kind: &TypeKind, negate: bool) -> Result<LiteralValue, Failure> {
-    if matches!(cell.value, LiteralValue::Null {}) {
-        return Ok(LiteralValue::Null {});
-    }
-    let literal = cell
-        .value
-        .as_exact_decimal()
-        .ok_or_else(|| unsupported("expected an exact numeric cast operand"))?;
-    let (scale, precision) = match kind {
-        TypeKind::Decimal {
-            scale, precision, ..
-        } => (*scale, *precision),
-        TypeKind::Integer { signed: true, .. } => (0, 38),
-        TypeKind::Float { flavor } => {
-            let (text, _) = literal
-                .sql_and_digest()
-                .ok_or_else(|| unsupported("invalid numeric literal"))?;
-            return match flavor {
-                FloatFlavor::Real => text
-                    .parse::<f32>()
-                    .map(|n| LiteralValue::Float32 { bits: n.to_bits() }),
-                FloatFlavor::Double => text
-                    .parse::<f64>()
-                    .map(|n| LiteralValue::Float64 { bits: n.to_bits() }),
-                _ => return Err(unsupported("unsupported floating point cast")),
-            }
-            .map_err(|_| unsupported("cannot represent numeric literal as floating point"));
-        }
-        _ => return Err(unsupported("expected a numeric cast")),
-    };
-    let mut decimal = literal
-        .at_sql_scale(scale, DecimalRounding::Truncate)
-        .filter(|n| n.coefficient.trim_start_matches('-').len() <= precision as usize)
-        .ok_or_else(|| unsupported("rounding operand needs a runtime numeric cast"))?;
-    let n = decimal
-        .coefficient
-        .parse::<i128>()
-        .map_err(|_| unsupported("invalid numeric coefficient"))?;
-    if let TypeKind::Integer { width, .. } = kind {
-        let n = i64::try_from(n)
-            .ok()
-            .filter(|&n| width.contains_signed(n))
-            .ok_or_else(|| unsupported("cast exceeds signed integer width"))?;
-        let n = if negate {
-            n.checked_neg()
-                .filter(|&n| width.contains_signed(n))
-                .ok_or_else(|| unsupported("negation exceeds signed integer width"))?
-        } else {
-            n
-        };
-        Ok(LiteralValue::Integer {
-            value: n.to_string(),
-        })
-    } else {
-        if negate {
-            decimal.coefficient = (-n).to_string();
-        }
-        Ok(LiteralValue::Decimal { value: decimal })
     }
 }
 

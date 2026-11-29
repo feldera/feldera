@@ -560,6 +560,13 @@ impl<'a> DeclarationTokens<'a> {
             _ => (name, rest),
         };
         let (last, rest) = match rest {
+            [open, _, comma, _, close, rest @ ..]
+                if open.token == Token::LParen
+                    && comma.token == Token::Comma
+                    && close.token == Token::RParen =>
+            {
+                (close, rest)
+            }
             [open, _, close, rest @ ..]
                 if open.token == Token::LParen && close.token == Token::RParen =>
             {

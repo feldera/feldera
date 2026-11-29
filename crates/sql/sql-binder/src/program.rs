@@ -609,6 +609,19 @@ fn constant_call(
     if let Expr::Extract { field, expr, .. } = expr {
         return extract::bind(program, tokens, field, expr, enclosing, fold).map(Some);
     }
+    let round = |program: &mut Program, name: &str, arguments: &[&Expr], function| {
+        if fold {
+            rounding::fold(program, tokens, function, enclosing, name, arguments)
+        } else {
+            let position = tokens.call_position(function, enclosing)?;
+            rounding::unreduced(program, name, arguments, position, |program, arg| {
+                if let Some(value) = rounding::literal_cast(program, arg, tokens)? {
+                    return Ok(value);
+                }
+                constant_operand(program, scope, tokens, aliases, arg, false)
+            })
+        }
+    };
     if let Expr::Floor { expr: value, field } | Expr::Ceil { expr: value, field } = expr
         && matches!(
             field,
@@ -627,7 +640,7 @@ fn constant_call(
             value.span(),
             &[Keyword::CEIL, Keyword::CEILING, Keyword::FLOOR],
         )?;
-        return rounding::bind(program, tokens, keyword, enclosing, name, &[value], fold).map(Some);
+        return round(program, name, &[value], keyword).map(Some);
     }
     if let Expr::RLike {
         expr: value,
@@ -679,16 +692,7 @@ fn constant_call(
     let (name, arguments) = super::scalar_args(function)?;
     let name = name.to_ascii_uppercase();
     if matches!(name.as_str(), "ROUND" | "TRUNCATE") {
-        return rounding::bind(
-            program,
-            tokens,
-            function.name.span(),
-            enclosing,
-            &name,
-            &arguments,
-            fold,
-        )
-        .map(Some);
+        return round(program, &name, &arguments, function.name.span()).map(Some);
     }
     if matches!(name.as_str(), "CONCAT" | "CONCAT_WS") {
         return string_cast::concat(program, &name, &arguments, tokens, fold).map(Some);

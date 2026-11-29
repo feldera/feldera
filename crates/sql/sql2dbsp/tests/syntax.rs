@@ -620,6 +620,46 @@ fn constant_folding_respects_the_sql_optimization_level() {
 }
 
 #[test]
+fn unreduced_rounding_preserves_decimal_type_nullability_and_source_ranges() {
+    let sql = "CREATE VIEW v AS SELECT ROUND(15.50,1) AS d, ROUND(7, CAST(NULL AS INT)) AS i, ROUND(-15.5::DOUBLE) AS x;";
+    for level in ["0", "1"] {
+        let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let messages = checkpoint["diagnostics"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "Useless operation");
+        assert_eq!(messages[0]["range"]["start_column"], 46);
+
+        let map = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let fields = &map["function"]["body"]["fields"];
+        let decimal = &fields[0];
+        assert_eq!(
+            decimal["function"]["path"]["components"][0]["identifier"],
+            "round_SqlDecimal_i32"
+        );
+        assert_eq!(decimal["type"]["precision"], 4);
+        assert_eq!(decimal["type"]["scale"], 2);
+        assert_eq!(fields[1]["class"], "DBSPCastExpression");
+        assert_eq!(fields[1]["source"]["value"], "7");
+        let negate = &fields[2]["arguments"][0];
+        assert_eq!(negate["opcode"], "NEG");
+        assert_eq!(negate["position"]["start_column"], 85);
+        assert_eq!(negate["position"]["end_column"], 98);
+        assert_eq!(negate["source"]["position"], negate["position"]);
+    }
+}
+
+#[test]
 fn except_all_chain_preserves_multiplicity_and_shared_inputs() {
     let a = "SELECT a FROM (VALUES (1,2), (1,3)) AS t(a,b)";
     let b = "SELECT b FROM (VALUES (1,2), (1,3)) AS t(a,b)";

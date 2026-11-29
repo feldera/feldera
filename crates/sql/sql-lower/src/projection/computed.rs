@@ -5,6 +5,7 @@ mod datetime_constructor;
 mod float_predicate;
 mod json;
 mod remainder;
+mod rounding;
 mod search;
 mod text_points;
 use self::json::JsonCall;
@@ -12,12 +13,13 @@ pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
 use datetime_constructor::DatetimeConstructor;
 use float_predicate::FloatTest;
+pub(super) use rounding::warn_rounding;
+use rounding::RoundingCall;
 
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
     date_diff::DateDiff,
     interval_count::{cast, Datetime, IntervalCount},
-    rounding::RoundingCall,
     temporal::{Operation, TemporalCall},
     text_function::TextCall,
     trigonometric::TrigonometricArgument,
@@ -241,7 +243,7 @@ enum Call {
     DatetimeConstructor(Box<DatetimeConstructor>),
     FloatTest(Box<FloatTest>),
     ArraysOverlap(Box<ArraysOverlap>),
-    NegateFloat(Operand),
+    NegateNumber(Operand),
     TimeInterval {
         time: Operand,
         interval: Operand,
@@ -343,7 +345,10 @@ impl Computed {
                         || (matches!(input.kind, TypeKind::Character { .. })
                             && matches!(result.kind, TypeKind::Integer { signed: true, .. }))
                         || (matches!(input.kind, TypeKind::Decimal { .. })
-                            && matches!(result.kind, TypeKind::Character { .. })));
+                            && matches!(
+                                result.kind,
+                                TypeKind::Character { .. } | TypeKind::Integer { signed: true, .. }
+                            )));
                 (matches!(source.kind, ObjectKind::InputRef { .. })
                     || castable_literal
                     || (safe && program.non_bmp_literal_input(*arg).is_some()))
@@ -393,22 +398,14 @@ impl Computed {
                     child_depth,
                 )?)
             }
-            (
-                "calcite-s1-fixture",
-                key @ ("SqlStdOperatorTable.ROUND"
-                | "SqlStdOperatorTable.TRUNCATE"
-                | "SqlStdOperatorTable.CEIL"
-                | "SqlStdOperatorTable.FLOOR"),
-                args,
-            ) => {
-                let name = match key {
-                    "SqlStdOperatorTable.ROUND" => "ROUND",
-                    "SqlStdOperatorTable.TRUNCATE" => "TRUNCATE",
-                    "SqlStdOperatorTable.CEIL" => "CEIL",
-                    _ => "FLOOR",
-                };
+            ("calcite-s1-fixture", key, args) if let Some(name) = rounding::name(key) => {
                 Call::Rounding(Box::new(RoundingCall::resolve(
-                    program, name, args, result,
+                    program,
+                    name,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
                 )?))
             }
             ("feldera-s1-builtins", key, args)
@@ -510,15 +507,24 @@ impl Computed {
                     result,
                 )?))
             }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.UNARY_MINUS", &[arg])
-                if matches!(
-                    result.kind,
-                    TypeKind::Float {
-                        flavor: FloatFlavor::Real | FloatFlavor::Double
-                    }
-                ) && expr.ty == program.expressions.expressions[arg.0 as usize].ty =>
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlStdOperatorTable.UNARY_MINUS"
+                | "SqlStdOperatorTable.CHECKED_UNARY_MINUS"),
+                &[arg],
+            ) if expr.ty == program.expressions.expressions[arg.0 as usize].ty
+                && match key {
+                    "SqlStdOperatorTable.UNARY_MINUS" => matches!(
+                        result.kind,
+                        TypeKind::Decimal { .. }
+                            | TypeKind::Float {
+                                flavor: FloatFlavor::Real | FloatFlavor::Double
+                            }
+                    ),
+                    _ => matches!(result.kind, TypeKind::Integer { signed: true, .. }),
+                } =>
             {
-                Call::NegateFloat(Operand::resolve(program, arg, budget, child_depth)?)
+                Call::NegateNumber(Operand::resolve(program, arg, budget, child_depth)?)
             }
             (
                 "calcite-s1-fixture",
@@ -1051,10 +1057,10 @@ impl Computed {
             Call::Json(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
-            Call::NegateFloat(ref value) => format!("-({})", value.digest()),
+            Call::NegateNumber(ref value) => format!("-({})", value.digest()),
             Call::Remainder(ref call) => call.digest(),
             Call::DateDiff(ref call) => call.render(false),
-            Call::Rounding(ref call) => call.render(false),
+            Call::Rounding(ref call) => call.digest(),
             Call::TextFunction(ref call) => call.digest(),
             Call::IntervalCast {
                 ref literal,
@@ -1168,10 +1174,10 @@ impl Computed {
             Call::Json(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
-            Call::NegateFloat(ref value) => format!("- {}", value.sql(column, self.precedence())?),
+            Call::NegateNumber(ref value) => format!("- {}", value.sql(column, self.precedence())?),
             Call::Remainder(ref call) => call.sql(column)?,
             Call::DateDiff(ref call) => call.render(true),
-            Call::Rounding(ref call) => call.render(true),
+            Call::Rounding(ref call) => call.sql(column)?,
             Call::TextFunction(ref call) => call.sql(column)?,
             Call::IntervalCast {
                 ref literal,
@@ -1264,7 +1270,7 @@ impl Computed {
                 };
                 null_test(ids, value, negated, &self.position)
             }
-            Call::Not(ref argument) | Call::NegateFloat(ref argument) => {
+            Call::Not(ref argument) | Call::NegateNumber(ref argument) => {
                 let mut source = argument.lower(ids, parameter)?;
                 let ty = crate::view::reference(&source["type"])?;
                 let mut expr = ids.node("DBSPUnaryExpression", &self.position);
@@ -1395,7 +1401,7 @@ impl Computed {
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
-            Call::Rounding(ref call) => call.lower(ids, self)?,
+            Call::Rounding(ref call) => call.lower(ids, parameter, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self, parameter)?,
             Call::DatetimeCast(ref value) => value.lower(ids),
             Call::IntervalCast { ref literal, .. } => {

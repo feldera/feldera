@@ -10,7 +10,6 @@ mod field;
 mod interval_count;
 mod literal;
 mod regex;
-mod rounding;
 mod split;
 mod temporal;
 mod text_function;
@@ -101,7 +100,7 @@ pub(super) fn expression_warnings(
                 }
                 text_function::check_arguments(program, expr, context, messages);
                 computed::warn_float_overlap(program, expr, context, messages);
-                rounding::warn_null_scale(program, expr, context, messages)?;
+                computed::warn_rounding(program, expr, context, messages)?;
             }
             Visit::Enter => {}
         }
@@ -345,7 +344,21 @@ impl Projection<'_> {
         let mut parameter = super::closure::RowParameter::new(ids, &input, name)?;
         let mut values = Vec::with_capacity(self.fields.len());
         for (index, field) in self.fields.iter().enumerate() {
-            values.push(field.lower(ids, &mut parameter, &output_layout, index, &position)?);
+            let mut value = field.lower(ids, &mut parameter, &output_layout, index, &position)?;
+            // Lowering can return a required operand for a nullable Rex call
+            // (e.g. ROUND(integer, NULL)). The tuple still owns its declared type.
+            if output_layout.column_layout(index).nullable() && value["type"]["mayBeNull"] == false
+            {
+                let mut cast = match value.get("position") {
+                    Some(pos) => ids.node("DBSPCastExpression", pos),
+                    None => ids.generated("DBSPCastExpression"),
+                };
+                cast["type"] = reference(&output["tupFields"][index])?;
+                cast["safe"] = "SqlUnsafe".into();
+                cast["source"] = value;
+                value = cast;
+            }
+            values.push(value);
         }
         let mut body = ids.node("DBSPTupleExpression", &position);
         body["type"] = output_ref.clone();
