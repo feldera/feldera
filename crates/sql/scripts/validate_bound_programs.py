@@ -538,6 +538,13 @@ STRING_SLICE_CASES = {
 }
 
 LITERAL_ARRAY_CASES = {
+    "array_slice_values": "CREATE VIEW v AS SELECT ARRAY_SLICE(ARRAY['a',NULL,'abc'], -2, 1) AS a,"
+                          " ARRAY_SLICE(CAST(NULL AS INT ARRAY), 1, 2) AS b;",
+    "array_slice_empty": "CREATE VIEW v AS SELECT ARRAY_SLICE(CAST(ARRAY() AS INT ARRAY), 1, 2);",
+    "array_slice_indices": "CREATE TABLE t(a INTEGER ARRAY, s BIGINT NOT NULL, l SMALLINT);"
+                           " CREATE VIEW v AS SELECT ARRAY_SLICE(a,s,l) AS r FROM t;",
+    "array_slice_folded_sibling": "CREATE VIEW v AS SELECT ARRAY_SLICE(ARRAY[1,2],1,1) AS a,"
+                                  " ARRAY_REVERSE(ARRAY[3,4]) AS b;",
     "array_reverse_values": "CREATE VIEW v AS SELECT ARRAY_REVERSE(ARRAY[3, NULL, -1, 3]),"
                             " ARRAY_REVERSE(ARRAY[X'01', X'AB']);",
     "array_distinct_values": "CREATE VIEW v AS SELECT ARRAY_DISTINCT(ARRAY[1.0, 2.00, 1.00]),"

@@ -2,6 +2,7 @@
 //! parameter across field reads and retains the anonymous Calcite row types.
 
 mod array;
+mod array_slice;
 mod array_transform;
 mod computed;
 mod date_diff;

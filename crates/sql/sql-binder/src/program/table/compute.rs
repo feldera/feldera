@@ -119,6 +119,14 @@ pub(super) fn projection(
                     tokens,
                     tokens.call_position(function.name.span(), 0)?,
                 )?
+            } else if name == "ARRAY_SLICE" {
+                crate::program::array::slice::over_columns(
+                    types,
+                    &arguments,
+                    argument,
+                    render,
+                    tokens.call_position(function.name.span(), 0)?,
+                )?
             } else if let Some(operation) = ArrayTransform::named(&name) {
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));

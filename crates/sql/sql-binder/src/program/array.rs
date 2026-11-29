@@ -1,5 +1,7 @@
 //! Type and render scalar literal ARRAY constructors before folding their consumers.
 
+pub(super) mod empty_cast;
+pub(super) mod slice;
 mod transform;
 pub(super) use transform::{bind as transform, result_type as transform_result_type};
 
@@ -251,7 +253,23 @@ fn can_fold_elements(kind: &TypeKind) -> bool {
 /// all reducible ARRAY roots receive the executor's synthesized source position.
 pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId]) {
     let types = &program.table.type_table.types;
+    // The reducer also visits the array operand inside a non-optimized slice call.
+    let mut candidates = roots.to_vec();
     for root in roots {
+        let expr = &program.expressions.expressions[root.0 as usize];
+        if let feldera_sql_rel_model::expression_objects::ObjectKind::Call {
+            operator,
+            arguments,
+        } = &expr.kind
+            && program.expressions.operator_objects
+                [program.expressions.operators[operator.0 as usize].object.0 as usize]
+                == OperatorObject::array_slice()
+            && let Some(array) = arguments.first()
+        {
+            candidates.push(*array);
+        }
+    }
+    for root in candidates {
         let expr = &mut program.expressions.expressions[root.0 as usize];
         if let TypeKind::Array { element, .. } = types[expr.ty.0 as usize].kind
             && can_fold_elements(&types[element.0 as usize].kind)

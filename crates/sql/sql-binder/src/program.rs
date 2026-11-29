@@ -458,7 +458,7 @@ fn constant_operand(
     if let Some(operand) = interval::bind(program, expr, tokens, fold)? {
         return Ok(operand);
     }
-    if let Some(operand) = constant_call(program, tokens, aliases, expr, fold)? {
+    if let Some(operand) = constant_call(program, scope, tokens, aliases, expr, fold)? {
         return Ok(operand);
     }
     let (bound, range, warning) = super::bind_projection_value(scope, expr, expr.span(), fold)?;
@@ -531,6 +531,7 @@ fn without_parentheses(mut expr: &super::Expr) -> (&super::Expr, usize) {
 
 fn constant_call(
     program: &mut Program,
+    scope: &super::ColumnScope<'_>,
     tokens: &DeclarationTokens<'_>,
     aliases: &table::Aliases,
     expr: &super::Expr,
@@ -640,6 +641,15 @@ fn constant_call(
     let position = || tokens.call_position(function.name.span(), enclosing);
     if name == "SPLIT" {
         return split::bind(program, &arguments, tokens, position()?, fold).map(Some);
+    }
+    if name == "ARRAY_SLICE" {
+        return array::slice::bind(program, &arguments, position()?, |program, arg| {
+            if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
+                return Ok(cast);
+            }
+            constant_operand(program, scope, tokens, aliases, arg, fold)
+        })
+        .map(Some);
     }
     if let Some(function) = feldera_sql_rel_model::operators::Truncation::named(&name) {
         return truncation::bind(program, tokens, function, &arguments, position()?, fold)

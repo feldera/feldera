@@ -148,8 +148,49 @@ pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompile
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 /// Registry key for Calcite's SPLIT function.
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
+pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
+
+/// Feldera's three-argument ARRAY_SLICE retains the input element type.
+pub fn array_slice_result(
+    types: &TypeTable,
+    [array, start, length]: [TypeId; 3],
+) -> Option<crate::types::SqlType> {
+    use crate::types::TypeKind;
+    let array = types.types.get(array.0 as usize)?;
+    if !matches!(array.kind, TypeKind::Array { .. }) {
+        return None;
+    }
+    let mut result = array.clone();
+    for index in [start, length] {
+        let ty = types.types.get(index.0 as usize)?;
+        if !matches!(
+            ty.kind,
+            TypeKind::Integer { signed: true, .. } | TypeKind::Null {}
+        ) {
+            return None;
+        }
+        result.nullable |= ty.nullable;
+    }
+    Some(result)
+}
 
 impl OperatorObject {
+    pub fn array_slice() -> Self {
+        Self::Builtin {
+            registry: "feldera-s1-builtins".into(),
+            registry_version: "1".into(),
+            key: ARRAY_SLICE_KEY.into(),
+        }
+    }
+
+    pub fn empty_array() -> Self {
+        Self::Builtin {
+            registry: "calcite-s1-fixture".into(),
+            registry_version: "1".into(),
+            key: "SqlLibraryOperators.ARRAY".into(),
+        }
+    }
+
     pub fn array_constructor() -> Self {
         Self::Builtin {
             registry: "calcite-s1-fixture".into(),

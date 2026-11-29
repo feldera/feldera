@@ -103,7 +103,7 @@ impl RecordFields {
     }
 }
 
-pub(super) fn declare_type(
+pub(in crate::program) fn declare_type(
     types: &mut TypeTable,
     aliases: &super::declarations::Aliases,
     data_type: &DataType,

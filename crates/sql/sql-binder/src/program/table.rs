@@ -18,7 +18,7 @@ mod types;
 mod wildcard;
 
 pub(super) use declarations::{Aliases, identifier};
-use types::declare_type;
+pub(super) use types::declare_type;
 pub(super) use types::{MAX_STRING_PRECISION, TypeSpelling, bind_null_cast, null_cast_type};
 
 use super::{

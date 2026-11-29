@@ -152,3 +152,88 @@ impl ArrayLengthArgument {
         Ok(null)
     }
 }
+
+/// Calcite types the zero-argument ARRAY function as UNKNOWN ARRAY. Its CAST
+/// supplies the concrete element type that the runtime uses for the empty vector.
+pub(super) struct EmptyArrayCast {
+    layout: ColumnLayout,
+    source_position: Value,
+    cast_position: Value,
+    pub(super) digest: String,
+    pub(super) sql: String,
+}
+
+impl EmptyArrayCast {
+    pub(super) fn resolve(program: &Program, id: ExprId) -> Result<Option<Self>, Error> {
+        use crate::values::type_name::{format_type, Spelling};
+        let graph = &program.expressions;
+        let expr = &graph.expressions[id.0 as usize];
+        let ObjectKind::Call {
+            operator,
+            arguments,
+        } = &expr.kind
+        else {
+            return Ok(None);
+        };
+        let builtin = |op: feldera_sql_rel_model::expressions::OperatorId| {
+            &graph.operator_objects[graph.operators[op.0 as usize].object.0 as usize]
+        };
+        if !matches!(builtin(*operator),OperatorObject::Builtin {registry,registry_version,key} if registry=="calcite-s1-fixture" && registry_version=="1" && key=="SqlStdOperatorTable.CAST")
+        {
+            return Ok(None);
+        }
+        let [child] = arguments.as_slice() else {
+            return Err(Error("expected one CAST operand".into()));
+        };
+        let child = &graph.expressions[child.0 as usize];
+        if !matches!(&child.kind,ObjectKind::Call {operator,arguments} if builtin(*operator)==&OperatorObject::empty_array() && arguments.is_empty())
+        {
+            return Ok(None);
+        }
+        let types = &program.table.type_table;
+        let input = &types.types[child.ty.0 as usize];
+        let result = &types.types[expr.ty.0 as usize];
+        if input.nullable
+            || !matches!(input.kind,TypeKind::Array{element,cardinality:Cardinality::Unbounded} if matches!(types.types[element.0 as usize].kind,TypeKind::Unknown{}) && !types.types[element.0 as usize].nullable)
+            || result.nullable
+            || !matches!(
+                result.kind,
+                TypeKind::Array {
+                    cardinality: Cardinality::Unbounded,
+                    ..
+                }
+            )
+        {
+            return Err(Error("invalid types for a cast of ARRAY()".into()));
+        }
+        let column = types
+            .column_type(expr.ty)
+            .ok_or_else(|| Error("unsupported empty array element type".into()))?;
+        Ok(Some(Self {
+            layout: ColumnLayout::lower(&column)?,
+            source_position: expression_range(&child.position),
+            cast_position: expression_range(&expr.position),
+            digest: format!(
+                "CAST(ARRAY()):{} NOT NULL",
+                format_type(types, expr.ty, Spelling::LiteralDigest)?
+            ),
+            sql: format!(
+                "CAST(ARRAY() AS {})",
+                format_type(types, expr.ty, Spelling::CastSql)?
+            ),
+        }))
+    }
+    pub(super) fn lower(&self, ids: &mut Ids) -> Value {
+        let element = ids.singleton(feldera_sql_ir::TypeKind::Any, "ANY", false);
+        let mut array_type = ids.generated("DBSPTypeArray");
+        array_type["typeArgs"] = vec![element].into();
+        array_type["code"] = "ARRAY".into();
+        array_type["name"] = "Array".into();
+        array_type["mayBeNull"] = false.into();
+        let mut empty = ids.node("DBSPArrayExpression", &self.source_position);
+        empty["type"] = array_type;
+        empty["data"] = serde_json::json!([]);
+        let target = self.layout.node(ids);
+        cast(ids, &self.cast_position, empty, target)
+    }
+}
