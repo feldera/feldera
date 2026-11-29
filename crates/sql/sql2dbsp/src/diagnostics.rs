@@ -82,8 +82,11 @@ pub(super) fn binding_messages(
 
 /// Advisory front-end result for editors. A valid SQL construct outside the
 /// binder's coverage needs a different verdict from a located compiler error.
-pub fn preview(sql: &str) -> Result<Value, Box<dyn Error>> {
-    match feldera_sql_binder::preview_schema_and_diagnostics(sql) {
+pub fn preview(
+    mode: feldera_sql_binder::CompilationMode<'_>,
+    sql: &str,
+) -> Result<Value, Box<dyn Error>> {
+    match mode.preview_schema_and_diagnostics(sql) {
         Ok((schema, messages)) => {
             Ok(json!({"advisory":true, "status":"bound", "schema":schema, "messages":messages}))
         }
@@ -122,7 +125,7 @@ mod tests {
     #[test]
     fn duplicate_properties_report_redeclarations_before_value_errors() {
         let sql = "CREATE TABLE t(x INT) WITH (\n 'append_only'='bad',\n 'append_only'='true',\n 'append_only'='false')";
-        let result = super::preview(sql).unwrap();
+        let result = super::preview(feldera_sql_binder::Engine::Gen2.batch(), sql).unwrap();
         let messages = result["messages"].as_array().unwrap();
         let actual: Vec<_> = messages
             .iter()
@@ -143,7 +146,11 @@ mod tests {
             ]
         );
         assert_eq!(messages[1]["message"], "Previous declaration");
-        let result = super::preview(&sql.replace("'bad'", "'true'")).unwrap();
+        let result = super::preview(
+            feldera_sql_binder::Engine::Gen2.batch(),
+            &sql.replace("'bad'", "'true'"),
+        )
+        .unwrap();
         let last = result["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(last["message"], "Stopping compilation due to errors");
         assert_eq!(last["snippet"], "");

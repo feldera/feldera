@@ -17,9 +17,9 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --preview | --schema | --emit-plan) FILE
-       sql2dbsp [--engine classic|gen2] [-O 0|1|2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions) FILE
-       sql2dbsp [--engine classic|gen2] [-O 0|1|2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
+    "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --emit-plan) FILE
+       sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions | --preview | --schema) FILE
+       sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --lower-submissions PRODUCER RUNTIME_ABI REQUEST.json
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
@@ -71,8 +71,8 @@ enum Command<'a> {
     Optimizer(OptimizerPass, u64),
     Limiters(&'a OsStr),
     Format,
-    Preview,
-    Schema,
+    Preview(CompilationMode<'a>),
+    Schema(CompilationMode<'a>),
     Bind(CompilationMode<'a>),
     Submissions(CompilationMode<'a>),
     Plan,
@@ -89,6 +89,7 @@ impl<'a> Command<'a> {
         let mut remaining = args;
         let mut engine = None;
         let mut optimization_level = None;
+        let mut lenient = false;
         let mut profile = None;
         let mut workspace = None;
         loop {
@@ -99,6 +100,10 @@ impl<'a> Command<'a> {
                         "gen2" => Engine::Gen2,
                         _ => return None,
                     });
+                    remaining = rest;
+                }
+                [flag, rest @ ..] if flag == "--lenient" && !lenient => {
+                    lenient = true;
                     remaining = rest;
                 }
                 [flag, rest @ ..] if flag == "-i" && profile.is_none() => {
@@ -130,7 +135,7 @@ impl<'a> Command<'a> {
         if remaining.len() != args.len()
             && !matches!(
                 remaining.first()?.to_str()?,
-                "--emit-s1" | "--emit-s2" | "--bind-submissions"
+                "--emit-s1" | "--emit-s2" | "--bind-submissions" | "--preview" | "--schema"
             )
         {
             return None;
@@ -142,6 +147,7 @@ impl<'a> Command<'a> {
             engine: engine.unwrap_or(Engine::Gen2),
             profile: profile.unwrap_or(SqlProfile::Batch),
             optimization_level: optimization_level.unwrap_or(2),
+            lenient,
             workspace,
         };
         match remaining {
@@ -192,10 +198,10 @@ impl<'a> Command<'a> {
                     "--gen2-passes" => Self::Gen2Passes,
                     "--compact-names" => Self::CompactNames,
                     "--syntax-diagnostics" => Self::SyntaxDiagnostics,
-                    "--preview" => Self::Preview,
+                    "--preview" => Self::Preview(compilation),
                     "--check-syntax" => Self::Syntax,
                     "--format" => Self::Format,
-                    "--schema" => Self::Schema,
+                    "--schema" => Self::Schema(compilation),
                     "--bind-submissions" => Self::Submissions(compilation),
                     "--emit-s1" => Self::Bind(compilation),
                     "--emit-plan" => Self::Plan,
@@ -216,7 +222,7 @@ impl<'a> Command<'a> {
         let name = || filename.map_or_else(|| "<stdin>".into(), |f| f.display().to_string());
         let mut status = ExitCode::SUCCESS;
         match self {
-            Self::Preview => write_json(&mut output, &diagnostics::preview(source)?)?,
+            Self::Preview(mode) => write_json(&mut output, &diagnostics::preview(mode, source)?)?,
             Self::SyntaxDiagnostics => {
                 let diagnostic = diagnostics::syntax(source)?;
                 if diagnostic.is_some() {
@@ -335,7 +341,7 @@ impl<'a> Command<'a> {
                     writeln!(output, "{statement};")?;
                 }
             }
-            Self::Schema => write_json(&mut output, &feldera_sql_binder::preview_schema(source)?)?,
+            Self::Schema(mode) => write_json(&mut output, &mode.preview_schema(source)?)?,
             Self::Plan => {
                 let program = feldera_sql_binder::bind_sql(name(), source)?;
                 write_json(&mut output, &feldera_sql_lower::query_plan(&program)?)?;

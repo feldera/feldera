@@ -2,6 +2,7 @@
 
 mod array;
 mod date_diff;
+mod diagnostics;
 mod equality;
 mod extract;
 mod float_predicate;
@@ -89,6 +90,8 @@ pub struct CompilationMode<'a> {
     pub profile: SqlProfile,
     /// Calcite's SQL relational optimization level (0, 1 or 2).
     pub optimization_level: i32,
+    /// Downgrade nullable primary keys and duplicate physical view columns to warnings.
+    pub lenient: bool,
     pub workspace: Option<WorkspaceOutput<'a>>,
 }
 
@@ -117,15 +120,20 @@ pub fn bind_submissions(id: String, submissions: &[Submission]) -> Result<Progra
 }
 
 impl Engine {
-    /// Compile with the default, nonincremental profile for this engine.
-    pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
+    /// Default compilation options for a nonincremental SQL batch.
+    pub fn batch(self) -> CompilationMode<'static> {
         CompilationMode {
             engine: self,
             profile: SqlProfile::Batch,
             optimization_level: 2,
+            lenient: false,
             workspace: None,
         }
-        .bind_sql(id, source)
+    }
+
+    /// Compile with the default, nonincremental profile for this engine.
+    pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
+        self.batch().bind_sql(id, source)
     }
 
     pub fn bind_submissions(
@@ -133,13 +141,7 @@ impl Engine {
         id: String,
         submissions: &[Submission],
     ) -> Result<Program, Failure> {
-        CompilationMode {
-            engine: self,
-            profile: SqlProfile::Batch,
-            optimization_level: 2,
-            workspace: None,
-        }
-        .bind_submissions(id, submissions)
+        self.batch().bind_submissions(id, submissions)
     }
 }
 
@@ -167,6 +169,7 @@ impl CompilationMode<'_> {
         let options = &mut prelude.context.options;
         options.io.gen2 = self.engine == Engine::Gen2;
         options.language.optimization_level = self.optimization_level;
+        options.language.lenient = self.lenient;
         options.language.incrementalize = self.profile != SqlProfile::Batch;
         if self.profile == SqlProfile::Pipeline {
             options.language.generate_input_for_every_table = true;
@@ -313,6 +316,12 @@ fn bind_view(
     }
     literal::check_string_literals(view.query.as_ref(), tokens)?;
     let query = bind_query(program, &view.query, tokens, names, 0)?;
+    declaration.validate_columns(
+        view,
+        &query,
+        tokens,
+        program.context.options.language.lenient,
+    )?;
     if declaration.kind != ViewKind::Local
         && !program.context.options.language.unrestricted_io_types
         && query.fields.iter().any(|(_, id)| {
@@ -927,19 +936,11 @@ impl ViewDeclaration {
             quoted: false,
         };
         let mut columns = Vec::with_capacity(view.columns.len());
-        let mut seen = std::collections::HashSet::new();
         for col in &view.columns {
-            if col.name.quote_style.is_some() || col.data_type.is_some() || col.options.is_some() {
-                return Err(unsupported("expected an unquoted view column name"));
+            if col.data_type.is_some() || col.options.is_some() {
+                return Err(unsupported("expected a view column name"));
             }
-            let name = col.name.value.to_lowercase();
-            if !seen.insert(name.clone()) {
-                return Err(unsupported("duplicate declared view column"));
-            }
-            columns.push(Name {
-                name,
-                quoted: false,
-            });
+            columns.push(table::identifier(&col.name).0);
         }
         let properties = table::properties::bind(
             &view.options,
@@ -959,13 +960,90 @@ impl ViewDeclaration {
         })
     }
 
+    fn validate_columns(
+        &self,
+        view: &sqlparser_064::ast::CreateView,
+        query: &BoundQuery,
+        tokens: &DeclarationTokens<'_>,
+        lenient: bool,
+    ) -> Result<(), Failure> {
+        use std::collections::{HashMap, HashSet};
+
+        if self.columns.is_empty() {
+            return Ok(());
+        }
+        let view_range = source_origin(&tokens.coordinates(super::local_name(&view.name)?.span)?);
+        let mut diagnostics =
+            diagnostics::StatementDiagnostics::new(source_origin(&tokens.range()?));
+        if self.columns.len() != query.fields.len() {
+            diagnostics.push(
+                "Column count mismatch",
+                format!(
+                    "View '{}' specifies {} columns  but query computes {} columns",
+                    self.name.name,
+                    self.columns.len(),
+                    query.fields.len()
+                ),
+                view_range,
+                false,
+            );
+            return Err(diagnostics.failure(tokens.sql, "Stopping compilation due to errors"));
+        }
+
+        let mut declared = HashMap::new();
+        let mut repeated = HashSet::new();
+        let mut output = OutputNames::default();
+        let mut reported_fields = HashSet::new();
+        for ((col, ast), (field, _)) in self.columns.iter().zip(&view.columns).zip(&query.fields) {
+            let span = ast.name.span;
+            let name = col.name.as_str();
+            let first = declared.entry(name).or_insert(span);
+            if span != *first {
+                diagnostics.push(
+                    "Duplicate name",
+                    format!("Column with name '{name}' already defined"),
+                    source_origin(&tokens.coordinates(span)?),
+                    false,
+                );
+                if repeated.insert(name) {
+                    diagnostics.push(
+                        "Duplicate name",
+                        "Previous definition".into(),
+                        source_origin(&tokens.coordinates(*first)?),
+                        false,
+                    );
+                }
+            }
+            if output.disambiguate_with_separator(name, "_").is_some()
+                && reported_fields.insert(&field.name)
+            {
+                let explanation = if lenient {
+                    "Some columns will be renamed in the produced output."
+                } else {
+                    "You can allow this behavior using the --lenient compiler flag"
+                };
+                diagnostics.push(
+                    "Duplicate column",
+                    format!(
+                        "View '{}' contains two columns with the same name '{}'\n{explanation}",
+                        self.name.name, field.name
+                    ),
+                    view_range.clone(),
+                    lenient,
+                );
+            }
+        }
+        if !repeated.is_empty() {
+            return Err(diagnostics.failure(tokens.sql, "Stopping compilation due to errors"));
+        }
+        Ok(())
+    }
+
     fn sql(&self, quoted: bool) -> String {
         let render = |name: &Name| {
-            if quoted {
-                format!("`{}`", name.name)
-            } else {
-                name.name.clone()
-            }
+            table::TypeSpelling::identifier(name)
+                .spelling(quoted)
+                .to_owned()
         };
         let mut header = format!("{} {}", self.kind.create_sql(), render(&self.name));
         if !self.columns.is_empty() {
@@ -1071,9 +1149,6 @@ fn append_view(
         kind: view_kind,
         columns,
     } = declaration;
-    if !columns.is_empty() && columns.len() != fields.len() {
-        return Err(unsupported("view column count differs from SELECT output"));
-    }
     let row = insert_row_fields(
         program,
         fields.iter().map(|(name, ty)| (name.name.as_str(), *ty)),

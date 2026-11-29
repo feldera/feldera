@@ -52,6 +52,7 @@ fn checkpoint(request: &Request) -> Result<serde_json::Value, Failure> {
         engine: request.engine,
         profile: SqlProfile::Pipeline,
         optimization_level: 2,
+        lenient: false,
         workspace,
     };
     let filename = request.sql.to_string_lossy();

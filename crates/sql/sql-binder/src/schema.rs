@@ -1,6 +1,6 @@
 //! Public schema before optimization determines column usage.
 
-use crate::{CompilerDiagnostic, Failure, bind_sql, unsupported};
+use crate::{CompilationMode, CompilerDiagnostic, Engine, Failure, unsupported};
 use feldera_sql_rel_model::{
     catalog::{Catalog, CatalogSchema},
     diagnostics::FrontendWarning,
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 /// Bind user SQL and describe the visible tables and views under the default
 /// Gen-2 profile. C1a omits optimizer usage flags and default/lateness text.
 pub fn preview_schema(sql: &str) -> Result<Value, Failure> {
-    bound_schema(&bind_sql("<schema>".into(), sql)?)
+    Engine::Gen2.batch().preview_schema(sql)
 }
 
 /// Bind once for an editor request and render frontend warnings against the
@@ -22,8 +22,25 @@ pub fn preview_schema(sql: &str) -> Result<Value, Failure> {
 pub fn preview_schema_and_diagnostics(
     sql: &str,
 ) -> Result<(Value, Vec<CompilerDiagnostic>), Failure> {
-    let program = bind_sql("<preview>".into(), sql)?;
-    let schema = bound_schema(&program)?;
+    Engine::Gen2.batch().preview_schema_and_diagnostics(sql)
+}
+
+impl CompilationMode<'_> {
+    pub fn preview_schema(self, sql: &str) -> Result<Value, Failure> {
+        bound_schema(&self.bind_sql("<schema>".into(), sql)?)
+    }
+
+    pub fn preview_schema_and_diagnostics(
+        self,
+        sql: &str,
+    ) -> Result<(Value, Vec<CompilerDiagnostic>), Failure> {
+        let program = self.bind_sql("<preview>".into(), sql)?;
+        schema_and_diagnostics(&program)
+    }
+}
+
+fn schema_and_diagnostics(program: &Program) -> Result<(Value, Vec<CompilerDiagnostic>), Failure> {
+    let schema = bound_schema(program)?;
     let lines: Vec<_> = program
         .context
         .sources

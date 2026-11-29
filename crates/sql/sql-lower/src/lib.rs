@@ -79,6 +79,7 @@ pub fn lower_program(
     for key in [
         "incrementalize",
         "optimizationLevel",
+        "lenient",
         "generateInputForEveryTable",
         "ignoreOrderBy",
         "streaming",

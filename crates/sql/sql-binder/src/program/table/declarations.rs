@@ -41,15 +41,21 @@ pub(in crate::program) fn identifier(ident: &Ident) -> (Name, TypeSpelling) {
         name: resolved_name(ident),
         quoted: ident.quote_style.is_some(),
     };
-    let spelling = TypeSpelling {
-        quoted: format!("`{}`", name.name.replace('`', "``")),
-        diagnostic: if name.quoted {
-            format!("\"{}\"", name.name.replace('"', "\"\""))
-        } else {
-            name.name.clone()
-        },
-    };
+    let spelling = TypeSpelling::identifier(&name);
     (name, spelling)
+}
+
+impl TypeSpelling {
+    pub(in crate::program) fn identifier(name: &Name) -> Self {
+        Self {
+            quoted: format!("`{}`", name.name.replace('`', "``")),
+            diagnostic: if name.quoted {
+                format!("\"{}\"", name.name.replace('"', "\"\""))
+            } else {
+                name.name.clone()
+            },
+        }
+    }
 }
 
 pub(super) fn register(

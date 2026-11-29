@@ -48,8 +48,23 @@ pub(super) fn distinct(
     if !matches!(select.distinct, Some(Distinct::Distinct)) {
         return Ok(None);
     }
+    columns(
+        types,
+        fields.iter().map(|(name, ty)| (name, *ty)),
+        "DISTINCT",
+        tokens,
+        || tokens.distinct_position(select.select_token.0.span),
+    )
+}
+
+pub(super) fn columns<'a>(
+    types: &TypeTable,
+    fields: impl Iterator<Item = (&'a Name, TypeId)>,
+    construct: &str,
+    tokens: &DeclarationTokens<'_>,
+    position: impl FnOnce() -> Result<Coordinates, Failure>,
+) -> Result<Option<FrontendWarning>, Failure> {
     let names = fields
-        .iter()
         .filter(|(_, ty)| floating_type(types, *ty).is_some())
         .map(|(name, _)| format!("'{}'", name.name))
         .collect::<Vec<_>>();
@@ -62,11 +77,5 @@ pub(super) fn distinct(
             rest.join(", ")
         ),
     };
-    warning(
-        tokens,
-        tokens.distinct_position(select.select_token.0.span)?,
-        "DISTINCT",
-        &subject,
-    )
-    .map(Some)
+    warning(tokens, position()?, construct, &subject).map(Some)
 }

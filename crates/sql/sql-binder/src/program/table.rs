@@ -12,6 +12,7 @@ pub(super) mod derived;
 mod filter;
 mod grouping;
 mod join;
+mod keys;
 mod logic;
 pub(super) mod properties;
 mod scope;
@@ -48,7 +49,6 @@ use feldera_sql_rel_model::{
     program::Program,
     relation_metadata::{Coordinates, Hint},
     statements::Statement,
-    types::TypeKind,
 };
 use sqlparser_064::ast::{
     ColumnOption, GroupByExpr, Ident, SelectItemQualifiedWildcardKind, TableConstraint, TableFactor,
@@ -166,9 +166,14 @@ pub(super) fn bind_parsed_table(
         };
         let bound = match statement.as_ref() {
             Upstream::Set(_) => continue,
-            Upstream::CreateTable(table) => {
-                declare_table(&mut program, table, tokens, &names.types, &mut defaults)
-            }
+            Upstream::CreateTable(table) => declare_table(
+                &mut program,
+                table,
+                tokens,
+                &names.types,
+                &mut defaults,
+                &policy,
+            ),
             Upstream::CreateView(view) => super::bind_view(&mut program, view, tokens, &mut names),
             Upstream::Insert(insert) => super::insert::bind(&mut program, insert, tokens),
             _ => {
@@ -196,6 +201,7 @@ fn declare_table(
     tokens: &DeclarationTokens,
     aliases: &declarations::Aliases,
     defaults: &mut attributes::DefaultLiterals,
+    policy: &feldera_sql_rel_model::diagnostics::WarningPolicy,
 ) -> Result<(), Failure> {
     super::literal::check_string_literals(&table.columns, tokens)?;
     let table_ident = local_name(&table.name)?;
@@ -235,24 +241,16 @@ fn declare_table(
     let key = table_key(table)?;
     let mut unbound_key: HashSet<_> = key.iter().map(String::as_str).collect();
     let mut roots = Vec::new();
+    let positions = tokens.column_ranges(&table.columns)?;
+    let mut ranges = positions.iter();
+    let position = tokens.range()?;
+    let mut diagnostics =
+        super::diagnostics::StatementDiagnostics::new(super::source_origin(&position));
     let columns = map_table_columns(table, false, |column, nullable| {
         if column.options.iter().any(|option| option.name.is_some()) {
             return Err(unsupported(
                 "named column constraints are outside the table slice",
             ));
-        }
-        let (ty, spelling) = declare_type(
-            &mut program.table.type_table,
-            aliases,
-            &column.data_type,
-            nullable,
-            ValidationLimits::default().depth,
-        )?;
-        if types::warns_on_unspecified_precision(&column.data_type) {
-            // Calcite checks top-level column type specs for the whole batch
-            // before lowering the first compiler-owned statement.
-            let position = tokens.column_type_position(column.name.span)?;
-            types::warn_decimal(program, position);
         }
         let column_name = name(&column.name.value);
         let inline_key = column
@@ -265,18 +263,30 @@ fn declare_table(
             ));
         }
         let primary_key = inline_key || unbound_key.remove(column_name.name.as_str());
-        if primary_key && nullable {
-            return Err(unsupported("primary key column is nullable"));
+        let (ty, spelling) = declare_type(
+            &mut program.table.type_table,
+            aliases,
+            &column.data_type,
+            nullable && !primary_key,
+            ValidationLimits::default().depth,
+        )?;
+        if types::warns_on_unspecified_precision(&column.data_type) {
+            // Calcite checks top-level column type specs for the whole batch
+            // before lowering the first compiler-owned statement.
+            let position = tokens.column_type_position(column.name.span)?;
+            types::warn_decimal(program, position);
         }
-        if primary_key
-            && matches!(
-                program.table.type_table.types[ty.0 as usize].kind,
-                TypeKind::Float { .. }
-            )
-        {
-            return Err(unsupported(
-                "floating-point primary key requires a comparison warning",
-            ));
+        let range = ranges.next().expect("one range per table column");
+        if primary_key {
+            keys::check(
+                &mut diagnostics,
+                &program.table.type_table,
+                ty,
+                &column_name.name,
+                nullable,
+                program.context.options.language.lenient,
+                &range.ty,
+            )?;
         }
         let nullability = if nullable { "" } else { " NOT NULL" };
         let constraint = if inline_key { " PRIMARY KEY" } else { "" };
@@ -303,13 +313,37 @@ fn declare_table(
     if !unbound_key.is_empty() {
         return Err(unsupported("primary key references an undeclared column"));
     }
-    let positions = tokens.column_ranges(&table.columns)?;
-    let key_index = tokens.primary_key_position().map(|pos| {
+    if diagnostics.has_errors(policy) {
+        return Err(diagnostics.failure(tokens.sql, "aborting."));
+    }
+    let key_span = tokens.table_key_span();
+    let key_columns = columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| (&c.name, c.ty));
+    if let Some(warning) = super::equality::columns(
+        &program.table.type_table,
+        key_columns,
+        "PRIMARY KEY",
+        tokens,
+        || match key_span {
+            Some(span) => tokens.coordinates(span),
+            None => columns
+                .iter()
+                .zip(&positions)
+                .find(|(c, _)| c.primary_key)
+                .map(|(_, pos)| pos.declaration.clone())
+                .ok_or_else(|| unsupported("missing primary key declaration")),
+        },
+    )? {
+        diagnostics.warning(warning);
+    }
+    let key_index = key_span.map(|span| {
         table
             .columns
-            .partition_point(|col| col.name.span.start < pos)
+            .partition_point(|col| col.name.span.start < span.start)
     });
-    let mut table_source = render_table(tokens.range()?, &table_name, &columns, key_index, &key);
+    let mut table_source = render_table(position, &table_name, &columns, key_index, &key);
     let keys: Vec<_> = columns
         .iter()
         .filter(|c| c.primary_key)
@@ -320,7 +354,29 @@ fn declare_table(
         tokens,
         feldera_sql_catalog::ConnectorTarget::Table(&keys),
         &table_name.name,
-    )?;
+    )
+    .map_err(|failure| diagnostics.before_failure(tokens.sql, failure))?;
+    for warning in properties.warnings {
+        diagnostics.warning(warning);
+    }
+    let mut invalid_defaults = columns
+        .iter()
+        .filter(|c| c.attributes.invalid_null_default)
+        .peekable();
+    if invalid_defaults.peek().is_some() {
+        for field in invalid_defaults {
+            diagnostics.push(
+                "Illegal value",
+                format!(
+                    "Nullable default value assigned to non-null column '{}'",
+                    field.name.name
+                ),
+                feldera_sql_rel_model::source::Origin::Absent {},
+                false,
+            );
+        }
+        return Err(diagnostics.failure(tokens.sql, "Stopping compilation due to errors"));
+    }
     table_source.pretty.push_str(&properties.suffix);
     table_source.diagnostic.push_str(&properties.suffix);
     let table_columns = columns
@@ -357,7 +413,7 @@ fn declare_table(
         .before
         .last_mut()
         .expect("table boundary")
-        .messages = properties.warnings;
+        .messages = diagnostics.warnings();
     program.statements.push(Statement::CreateTable {
         source: table_source.source("CREATE_TABLE"),
         schema,

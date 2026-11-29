@@ -15,6 +15,7 @@ pub(super) type DefaultLiterals = HashMap<String, ExprId>;
 
 #[derive(Default)]
 pub(super) struct ColumnValues {
+    pub(super) invalid_null_default: bool,
     pub(super) lateness: Option<u32>,
     pub(super) default: Option<u32>,
 }
@@ -91,6 +92,16 @@ pub(super) fn bind(
         let literal = Cell::parse(expr)?;
         let target = &program.table.type_table.types[ty.0 as usize];
         let expr_kind = crate::program::without_parentheses(expr).0;
+        if !target.nullable
+            && matches!(
+                literal.value,
+                feldera_sql_rel_model::literals::LiteralValue::Null {}
+            )
+        {
+            // Report null defaults together after the table's key diagnostics.
+            values.invalid_null_default = true;
+            return Ok(values);
+        }
         if !literal.value.fits_scalar_column(target)
             || literal.needs_non_bmp_wrapper()
             || matches!(expr_kind, Expr::Cast { .. } | Expr::Identifier(_))

@@ -29,6 +29,7 @@ pub mod search;
 pub mod settings;
 pub mod source;
 pub mod statements;
+pub mod type_name;
 mod typed_literals;
 pub mod types;
 mod validate;

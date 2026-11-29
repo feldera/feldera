@@ -84,6 +84,94 @@ fn engine_selection_survives_detached_lowering() {
 }
 
 #[test]
+fn lenient_keys_preserve_declarations_and_normalize_the_catalog() {
+    let sql = "CREATE TABLE t(a DECIMAL(7,2) NULL, b REAL, PRIMARY KEY(b,a)); CREATE VIEW v AS SELECT * FROM t;";
+    let run = |args: &[&str], input: &str| {
+        let output = invoke_with_args(args, input);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let strict = run(&["--preview", "-"], sql);
+    let messages = strict["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["error_type"], "PRIMARY KEY cannot be nullable");
+    assert_eq!(
+        messages[0]["message"],
+        "PRIMARY KEY column 'a' has type DECIMAL(7, 2), which is nullable"
+    );
+    assert_eq!(
+        (
+            messages[0]["start_column"].as_u64(),
+            messages[0]["end_column"].as_u64()
+        ),
+        (Some(18), Some(29))
+    );
+    assert_eq!(messages[2]["message"], "aborting.");
+    assert!(messages.iter().all(|m| m["warning"] == false));
+
+    let preview = run(&["--lenient", "--preview", "-"], sql);
+    let table = &preview["schema"]["inputs"][0];
+    assert!(
+        table["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["columntype"]["nullable"] == false)
+    );
+    let warnings = preview["messages"].as_array().unwrap();
+    assert_eq!(warnings.len(), 3);
+    assert!(warnings.iter().all(|m| m["warning"] == true));
+    assert_eq!(warnings[2]["error_type"], "Floating point equality");
+    assert_eq!(warnings[2]["start_column"], 45);
+    let bound = run(&["--lenient", "--emit-s1", "-"], sql);
+    let direct = run(&["--lenient", "--emit-s2", "build", "abi", "-"], sql);
+    assert_eq!(direct["options"]["languageOptions"]["lenient"], true);
+    assert_eq!(
+        run(&["--lower-s1", "build", "abi", "-"], &bound.to_string()),
+        direct
+    );
+}
+
+#[test]
+fn lenient_mode_keeps_errors_for_invalid_defaults_keys_and_view_columns() {
+    let cases = [
+        (
+            "CREATE TABLE t(a INT PRIMARY KEY DEFAULT NULL);",
+            "Illegal value",
+            1,
+        ),
+        (
+            "CREATE TABLE t(a MAP<INT,VARCHAR> PRIMARY KEY);",
+            "Illegal PRIMARY KEY type",
+            1,
+        ),
+        ("CREATE VIEW v(a,a) AS SELECT 1,2;", "Duplicate column", 2),
+    ];
+    for (sql, class, index) in cases {
+        let output = invoke_with_args(&["--lenient", "--preview", "-"], sql);
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["status"], "error", "{sql}");
+        assert_eq!(result["messages"][index]["error_type"], class);
+        assert_eq!(
+            result["messages"][index]["warning"],
+            class == "Duplicate column"
+        );
+    }
+    let sql = r#"CREATE VIEW v("a", "A") AS SELECT 1,2;"#;
+    let output = invoke_with_args(&["--lenient", "--schema", "-"], sql);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = &result["outputs"].as_array().unwrap().last().unwrap()["fields"];
+    assert_eq!(fields[0]["name"], "a");
+    assert_eq!(fields[0]["case_sensitive"], true);
+    assert_eq!(fields[1]["name"], "A");
+}
+
+#[test]
 fn pipeline_profile_retains_input_and_workspace_options_on_replay() {
     let sql = "CREATE TABLE spare(x INT); CREATE VIEW v AS SELECT 1;";
     let args = [

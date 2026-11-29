@@ -155,6 +155,7 @@ fn significant_tokens(sql: &str) -> Result<Vec<TokenWithSpan>, Failure> {
 
 pub(super) struct ColumnRanges {
     pub declaration: Coordinates,
+    pub ty: Coordinates,
     pub default: Option<Coordinates>,
 }
 
@@ -879,11 +880,17 @@ impl<'a> DeclarationTokens<'a> {
 
     /// Find the table constraint between columns. An inline PRIMARY KEY
     /// follows the column's type or nullability marker.
-    pub(super) fn primary_key_position(&self) -> Option<sqlparser_064::tokenizer::Location> {
-        self.tokens.windows(2).find_map(|tokens| {
-            (matches!(tokens[0].token, Token::Comma | Token::LParen)
-                && matches!(&tokens[1].token, Token::Word(w) if w.keyword == Keyword::PRIMARY))
-            .then_some(tokens[1].span.start)
+    pub(super) fn table_key_span(&self) -> Option<Span> {
+        let start = self.tokens.windows(2).position(|pair| {
+            matches!(pair[0].token, Token::Comma | Token::LParen)
+                && matches!(&pair[1].token, Token::Word(w) if w.keyword == Keyword::PRIMARY)
+        })? + 1;
+        let end = self.tokens[start..]
+            .iter()
+            .find(|t| t.token == Token::RParen)?;
+        Some(Span {
+            start: self.tokens[start].span.start,
+            end: end.span.end,
         })
     }
 
@@ -952,7 +959,29 @@ impl<'a> DeclarationTokens<'a> {
             // A table-level PRIMARY KEY follows a comma inside this slice.
             let trim_separator =
                 |end: usize| end - usize::from(end > 0 && column[end - 1].token == Token::Comma);
-            let declaration = self.token_range(&column[..trim_separator(attributes[0].0)])?;
+            let head = &column[..trim_separator(attributes[0].0)];
+            let declaration = self.token_range(head)?;
+            let mut ty = &head[1..];
+            while ty.len() > 1
+                && matches!(ty.last().map(|t| &t.token),
+                Some(Token::Word(w)) if matches!(w.keyword, Keyword::NULL | Keyword::NOT))
+            {
+                ty = &ty[..ty.len() - 1];
+            }
+            // Calcite locates ROW and MAP types at the closing delimiter, and
+            // unsigned integers at UNSIGNED. Array suffixes extend that range.
+            let start = match ty.first().map(|t| &t.token) {
+                Some(Token::Word(w)) if matches!(w.keyword, Keyword::ROW | Keyword::MAP) => {
+                    ty.iter().rposition(|t| {
+                        matches!(t.token, Token::RParen | Token::Gt | Token::ShiftRight)
+                    })
+                }
+                _ => ty.iter().position(
+                    |t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::UNSIGNED),
+                ),
+            }
+            .unwrap_or(0);
+            let ty = self.token_range(&ty[start..])?;
             let default = attributes
                 .windows(2)
                 .find(|pair| pair[0].1)
@@ -967,6 +996,7 @@ impl<'a> DeclarationTokens<'a> {
                 .transpose()?;
             ranges.push(ColumnRanges {
                 declaration,
+                ty,
                 default,
             });
         }
