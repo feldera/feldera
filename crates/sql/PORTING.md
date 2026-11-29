@@ -370,6 +370,17 @@ classic linked Q4 run, the Java and mixed executables both produced the
 expected multiset after the initial load and each of six updates, including
 bid retractions and bids at both auction time boundaries.
 
+On `b237011df`, 20 alternating measured Q4 pairs on an Apple M5 Pro
+compiled the shipped SQL and linked a classic release executable. After two
+warmup pairs, direct Java took 9.943 s median and 10.143 s empirical p95.
+The supervised Rust front end and JNI optimizer passes with the remaining
+Java passes and printer took 9.653 s median and 9.942 s p95. The median
+within-pair difference was −0.316 s (95% paired bootstrap interval −0.397
+to −0.200 s). SQL compilation alone took 0.848 s and 0.573 s median,
+respectively. Each build recompiled all 16 generated crates and reused the
+dependency cache. The compiler artifacts and lockfiles matched in all 22
+pairs, and both final executables passed the seven runtime snapshots.
+
 Nexmark Q3 filters auctions by category and people by state before joining
 on seller ID. Rust binds the alternative state names to an ordered set and
 lowers it to a balanced tree of nullable comparisons. The frozen Q3 program
