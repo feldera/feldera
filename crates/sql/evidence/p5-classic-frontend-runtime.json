@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "ec67149190376ed939e0c98d092d2a23a3c36445b09d1ade4bb6cf47e6e2186f",
-    "supported_sha256": "34058ec7dc6f2b9de6afb29efc4d0b4154da9f5948b0d0713c417c7c79c57dae",
-    "lowered": 4095,
-    "refused": 4476
+    "worker_sha256": "66b39e105c213a91200a78c501c6427cc68b0409ac440ceafa04cf2701bd02af",
+    "supported_sha256": "c81a2e8454d8337e72cb423ff067feec66551ed88972cd6ccca5caa58d47a5fc",
+    "lowered": 4260,
+    "refused": 4311
   },
-  "refusals_sha256": "c8323a507c2bad275b6c794ef0b0918f2b4a15623b1a34993cf07c9237781297",
+  "refusals_sha256": "80401d89285c4c8caf4864da26fbea12202a40c84d402e4bd7624a247d248b84",
   "runtime": {
-    "population_sha256": "34058ec7dc6f2b9de6afb29efc4d0b4154da9f5948b0d0713c417c7c79c57dae",
-    "worker_sha256": "ec67149190376ed939e0c98d092d2a23a3c36445b09d1ade4bb6cf47e6e2186f",
+    "population_sha256": "c81a2e8454d8337e72cb423ff067feec66551ed88972cd6ccca5caa58d47a5fc",
+    "worker_sha256": "66b39e105c213a91200a78c501c6427cc68b0409ac440ceafa04cf2701bd02af",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 4052,
+    "executed": 4217,
     "compile_only": 43,
-    "batches": 95,
-    "total_frozen_cases": 4095,
-    "input_commands": 4423,
-    "expected_runtime_errors": 73,
+    "batches": 98,
+    "total_frozen_cases": 4260,
+    "input_commands": 4588,
+    "expected_runtime_errors": 83,
     "catalog_cases": 0,
-    "handle_cases": 4052,
-    "batch_receipts_sha256": "563d1f5bd5ace8b6ae00eded130157c4a01a3e124c809297f8e34507cc1d62fe",
+    "handle_cases": 4217,
+    "batch_receipts_sha256": "b73143710ecd59384e02401dd6d2014352aa301891f3e5d65012317351e15559",
     "environment": {
       "classpath_sha256": [
         "49e4fe38c51cdf86c87454f75de6770770831f3c3217e3ad2b08516ef2b2f967",
@@ -1193,5 +1193,50 @@
     "input_commands": 4423,
     "expected_runtime_errors": 73,
     "batch_receipts_sha256": "563d1f5bd5ace8b6ae00eded130157c4a01a3e124c809297f8e34507cc1d62fe"
+  },
+  "approximate_numeric_projections": {
+    "compiler_source": "b896607b0",
+    "newly_supported": 165,
+    "previously_supported_byte_identical": 4095,
+    "java_s2_comparisons": {
+      "float-literal-math-v1": {
+        "inputs_sha256": "581e55872e82fefbd69c6c770a7b192ec88b7cdf0a46b5a872d0a17b18e2bcda",
+        "matched": 165,
+        "refused": 0
+      },
+      "float-cast-projections-v2": {
+        "inputs_sha256": "82d0aa9625ba37925aee24dae1b4a0630a1ef08af9b16d97f8a4e93d50bcbb52",
+        "matched": 84,
+        "refused": 0
+      },
+      "float-math-casts-v1": {
+        "inputs_sha256": "4bae9177562a6f681d30ed5536c1b2d55944af77c9297e2b930c45dc9d8a8009",
+        "matched": 244,
+        "refused": 20
+      },
+      "float-siblings-v1": {
+        "inputs_sha256": "6624a4b899acb753de84a7c2ba090dd20a01a10c05e8c56b5d206d42ce29324d",
+        "matched": 88,
+        "refused": 0
+      }
+    },
+    "gen2_availability": {
+      "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+      "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "compiler_sha256": "66b39e105c213a91200a78c501c6427cc68b0409ac440ceafa04cf2701bd02af",
+      "cases": 8571,
+      "bound": 4238,
+      "lowered": 4238,
+      "binder_refusals_by_category": {
+        "outside_scope": 4232,
+        "unsupported_column_type": 89,
+        "unresolved_column": 12
+      }
+    },
+    "executed": 4217,
+    "compile_only": 43,
+    "input_commands": 4588,
+    "expected_runtime_errors": 83,
+    "batch_receipts_sha256": "b73143710ecd59384e02401dd6d2014352aa301891f3e5d65012317351e15559"
   }
 }
