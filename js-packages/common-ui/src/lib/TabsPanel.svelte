@@ -26,8 +26,8 @@
    *  - `'tab'`     – default; underlined triggers with a sliding bottom indicator.
    *  - `'segment'` – pill-style strip driven by `SegmentedControl`. Use when the tabs
    *                  feel more like a view selector than a primary navigation.
-   *  - `'underline'` – grey labels with no hover fill; the selected tab is in the main
-   *                  text colour with a 2px primary (black) bar on the header's line.
+   *  - `'underline'` – grey labels. The selected tab is in the main text colour
+   *                  with a 2px primary (black) bar on the header's line.
    *  - `'file'`    – the file tabs of a code editor, see `fileTabClass`. */
   export type TabLabelVariant = 'tab' | 'segment' | 'underline' | 'file'
 
@@ -35,10 +35,10 @@
    *  The current tab is white and 1px taller, so it covers the line and joins the content below.
    *  Used by the `'file'` variant. The pipeline code editor can use it for its own file tabs. */
   export const fileTabClass = (isCurrent: boolean) =>
-    `flex h-10 items-center gap-2 rounded-none border-r border-line px-4 text-base font-normal whitespace-nowrap hover:filter-none ${
+    `flex h-10 items-center gap-2 rounded-none border-r border-line px-4 text-base font-normal whitespace-nowrap ${
       isCurrent
         ? 'bg-white-dark -mb-px h-[41px] text-surface-950-50'
-        : 'text-surface-600-400 hover:bg-transparent hover:text-surface-950-50'
+        : 'hover-bg text-surface-600-400 hover:text-surface-950-50'
     }`
 </script>
 
@@ -161,7 +161,7 @@
           class={isFile
             ? `${fileTabClass(currentTab === id)} ${framed ? 'first:rounded-tl-[7px]' : ''} data-[disabled]:cursor-not-allowed data-[disabled]:opacity-40`
             : isUnderline
-              ? 'relative mt-3 mb-2 flex h-6 items-center gap-2 self-end px-3 text-base whitespace-nowrap text-surface-600-400 hover:bg-transparent hover:text-surface-950-50 hover:filter-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-40 data-[selected]:text-surface-950-50 data-[selected]:after:absolute data-[selected]:after:inset-x-0 data-[selected]:after:-bottom-2 data-[selected]:after:h-0.5 data-[selected]:after:bg-chart-line'
+              ? 'relative mt-3 mb-2 flex h-6 items-center gap-2 self-end rounded-md px-3 text-base whitespace-nowrap text-surface-600-400 hover:text-surface-950-50 data-[disabled]:cursor-not-allowed data-[disabled]:opacity-40 data-[selected]:text-surface-950-50 data-[selected]:after:absolute data-[selected]:after:inset-x-0 data-[selected]:after:-bottom-2 data-[selected]:after:h-0.5 data-[selected]:after:bg-chart-line'
               : 'tab'}
         >
           {@render label()}

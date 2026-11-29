@@ -77,8 +77,7 @@
   let showThreeSqlLines = $state(false)
   let wrapSql = $state(true)
   // Shared by the 24px icon buttons. Each button adds its own colour.
-  const iconButtonClass =
-    'btn-icon btn-icon-sm h-6 w-6 shrink-0 hover:bg-row-hover hover:text-surface-950-50'
+  const iconButtonClass = 'btn-icon btn-icon-sm h-6 w-6 shrink-0 hover:text-surface-950-50'
 
   // Every result row, and the header row, is this tall. The virtual list depends on it.
   const ROW_HEIGHT_PX = 28
@@ -313,7 +312,7 @@
             {#if !row}{:else if isDataRow(row)}
               <tr
                 style="{rowHeight}; {style}"
-                class="whitespace-nowrap hover:bg-row-hover"
+                class="hover-bg-row whitespace-nowrap"
                 data-testid="box-result-row"
               >
                 <td class="px-3 text-right text-surface-500 tabular-nums select-none">{index}</td>

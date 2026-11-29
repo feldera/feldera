@@ -11,7 +11,7 @@
 <Popup wrapperClass="flex">
   {#snippet trigger(toggle)}
     <button
-      class="fd fd-more_horiz btn-icon btn-icon-sm text-[16px] hover:bg-row-hover hover:text-surface-950-50"
+      class="fd fd-more_horiz btn-icon btn-icon-sm text-[16px] hover:text-surface-950-50"
       onclick={toggle}
       aria-label="Editor settings"
     ></button>
@@ -25,7 +25,7 @@
         class="bg-white-dark flex flex-col justify-center rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
         <label
-          class="flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3 hover:bg-row-hover"
+          class="hover-bg flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3"
         >
           Autosave
           <CompactSwitch
@@ -36,7 +36,7 @@
           />
         </label>
         <label
-          class="flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3 hover:bg-row-hover"
+          class="hover-bg flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3"
         >
           Show minimap
           <CompactSwitch
@@ -47,7 +47,7 @@
           />
         </label>
         <label
-          class="flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3 hover:bg-row-hover"
+          class="hover-bg flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3"
         >
           Show sticky scroll
           <CompactSwitch

@@ -45,9 +45,7 @@
 </script>
 
 {#snippet dropdownHeader(full: string, short: string, toggle?: () => void, isOpen?: boolean)}
-  <!-- A brightness filter (the shared `.btn` hover) shows nothing on a transparent button,
-       so a dropdown header gets a neutral fill on hover instead. -->
-  <button onclick={toggle} class="btn px-2! {toggle ? 'hover:bg-row-hover' : 'cursor-default'}">
+  {#snippet label()}
     {#if inline}
       {full}
     {:else}
@@ -55,7 +53,13 @@
       <span class="inline sm:hidden">{short}</span>
       <span class="fd fd-chevron-down transition-transform" class:rotate-180={isOpen}></span>
     {/if}
-  </button>
+  {/snippet}
+  <!-- Without a dropdown, the header is a label and does not react to hover. -->
+  {#if toggle}
+    <button onclick={toggle} class="btn px-2!">{@render label()}</button>
+  {:else}
+    <span class="btn px-2!">{@render label()}</span>
+  {/if}
 {/snippet}
 
 {#snippet docsButton(toggle?: () => void, isOpen?: boolean)}
@@ -72,7 +76,7 @@
       href={doc.href}
       target="_blank"
       rel="noreferrer"
-      class="flex h-9 items-center gap-2 rounded px-3 hover:bg-row-hover">{doc.title}</a
+      class="hover-bg flex h-9 items-center gap-2 rounded px-3">{doc.title}</a
     >
   {/each}
 {/snippet}
@@ -83,7 +87,7 @@
       href={Array.isArray(item.path) ? item.path[0] : item.path}
       target="_blank"
       rel="noreferrer"
-      class="flex h-9 flex-nowrap items-center gap-2 rounded px-3 hover:bg-row-hover"
+      class="hover-bg flex h-9 flex-nowrap items-center gap-2 rounded px-3"
       {...item.openInNewTab ? { target: '_blank', rel: 'noreferrer' } : undefined}
     >
       <item.icon class="{item.class} text-[16px]" />

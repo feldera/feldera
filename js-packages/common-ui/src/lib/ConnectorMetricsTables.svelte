@@ -748,12 +748,10 @@
             {#each tableData.entries() as [relation, data]}
               {@const isExpanded = expanded.has(relation)}
               {@const hasMultipleConnectors = data.connectors.length > 1}
-              <!-- The page's own background is surface-50 (light) and surface-950 (dark), so the
-                   hover uses a shade between the table and the page in both modes. -->
               <tr
                 data-testid="box-relation-row-{relation}"
                 class={hasMultipleConnectors
-                  ? 'cursor-pointer hover:bg-surface-100/60 dark:hover:bg-surface-950/50'
+                  ? 'hover-bg-row cursor-pointer'
                   : ''}
                 onclick={() => hasMultipleConnectors && toggle(relation)}
               >

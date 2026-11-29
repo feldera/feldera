@@ -9,7 +9,7 @@
 
   // The tones match the transaction row of the performance tab.
   const chipClass = (tone: keyof typeof statusToneColors) =>
-    `${statusChipClass} ${statusToneColors[tone].chip} h-6 cursor-pointer hover:brightness-95`
+    `${statusChipClass} ${statusToneColors[tone].chip} h-6 cursor-pointer hover-bg`
 </script>
 
 {#if globalMetrics.transaction_status === 'TransactionInProgress'}

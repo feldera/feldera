@@ -97,7 +97,7 @@
                             >
                                 <td
                                     colspan={nodeAttributes.columns.length + 1}
-                                    class="category-header-cell"
+                                    class="category-header-cell hover-bg"
                                 >
                                     <span class="category-icon font-mono"
                                         >{collapsedCategories.has(category)
@@ -282,12 +282,9 @@
         z-index: 1;
     }
 
-    .profiler-tooltip table tr.category-header:hover {
-        opacity: 0.9;
-    }
-
     .profiler-tooltip table td.category-header-cell {
-        background-color: rgb(102, 126, 234);
+        --hover-base: rgb(102, 126, 234);
+        background-color: var(--hover-base);
     }
 
     .profiler-tooltip table .category-icon {

@@ -41,8 +41,10 @@
     width of its own (`w-0 min-w-full`), so a fixed-layout table can make the column narrower
     than its label, which then truncates. -->
   <div class="flex h-full w-0 min-w-full items-center [justify-content:inherit]">
+    <!-- The whole header cell is the click target, so a hover anywhere on the cell colours
+      the pill. -->
     <div
-      class="-mx-3 -my-1 flex min-w-0 items-center gap-1 rounded-full px-3 py-1 group-hover/sort:bg-row-hover"
+      class="hover-bg -mx-3 -my-1 flex min-w-0 items-center gap-1 rounded-full px-3 py-1 group-hover/sort:bg-(--hover-fill)"
     >
       {@render children()}
       <span

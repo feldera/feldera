@@ -5,10 +5,12 @@
 <script lang="ts">
   import type { Snippet } from '#lib/types/svelte.ts'
 
+  // `--hover-base` is the fill under the dismiss button. On a gradient, it is the end colour.
   const variants = {
-    formal: 'bg-secondary-800 dark:bg-secondary-700 text-surface-50 justify-between',
+    formal:
+      'bg-secondary-800 dark:bg-secondary-700 [--hover-base:var(--color-secondary-800)] dark:[--hover-base:var(--color-secondary-700)] text-surface-50 justify-between',
     aether:
-      'bg-gradient-to-r from-orange-100 to-purple-100 dark:from-orange-800 dark:to-purple-900 justify-between',
+      'bg-gradient-to-r from-orange-100 to-purple-100 dark:from-orange-800 dark:to-purple-900 [--hover-base:var(--color-purple-100)] dark:[--hover-base:var(--color-purple-900)] justify-between',
     error: 'preset-tonal-error justify-center'
   }
 
@@ -45,7 +47,7 @@
   {#if onclick}
     <button
       {onclick}
-      class="-my-1 rounded bg-surface-50 px-2 py-1 text-sm text-dark hover:brightness-90 {_class}"
+      class="hover-bg -my-1 rounded bg-surface-50 px-2 py-1 text-sm text-dark [--hover-base:var(--color-surface-50)] {_class}"
       aria-label={ariaLabel}
     >
       {text}
@@ -55,7 +57,7 @@
       {href}
       target="_blank"
       rel="noreferrer"
-      class="-my-1 rounded bg-surface-50 px-2 py-1 text-sm text-dark hover:brightness-90 {_class}"
+      class="hover-bg -my-1 rounded bg-surface-50 px-2 py-1 text-sm text-dark [--hover-base:var(--color-surface-50)] {_class}"
     >
       {text}
     </a>
@@ -80,7 +82,7 @@
       <button
         onclick={dismiss}
         aria-label="Dismiss message"
-        class="fd fd-x px-1 text-[20px] hover:brightness-90"
+        class="fd fd-x hover-bg rounded px-1 text-[20px]"
       ></button>
     {/if}
   </div>

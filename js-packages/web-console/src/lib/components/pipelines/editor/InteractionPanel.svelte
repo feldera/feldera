@@ -75,7 +75,7 @@
 
 {#snippet TabBarEndClose()}
   <button
-    class="fd fd-x ml-auto btn-icon btn-icon-sm text-[16px] text-surface-700-300 hover:bg-row-hover"
+    class="fd fd-x ml-auto btn-icon btn-icon-sm text-[16px] text-surface-700-300"
     onclick={() => {
       _currentTab = null
       showInteractionPanel.value = false

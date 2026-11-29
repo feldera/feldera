@@ -376,19 +376,19 @@
     </div>
     <div class="flex flex-nowrap justify-end gap-4">
       <button
-        class=" !rounded-0 bg-surface-100-900 px-2 py-1 hover:preset-outlined-primary-500"
+        class="hover-bg !rounded-0 bg-surface-100-900 px-2 py-1"
         onclick={() => openFiles[filePath].sync.ignoreUpstream()}
       >
         Keep Editing
       </button>
       <button
-        class=" !rounded-0 bg-surface-100-900 px-2 py-1 hover:preset-outlined-primary-500"
+        class="hover-bg !rounded-0 bg-surface-100-900 px-2 py-1"
         onclick={() => openFiles[filePath].sync.pull()}
       >
         Accept Remote
       </button>
       <button
-        class=" !rounded-0 bg-surface-100-900 px-2 py-1 hover:preset-outlined-primary-500"
+        class="hover-bg !rounded-0 bg-surface-100-900 px-2 py-1"
         onclick={() => void saveAll()}
       >
         Accept Local

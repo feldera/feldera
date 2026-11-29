@@ -276,7 +276,7 @@
                   type="button"
                   role="option"
                   aria-selected={selected}
-                  class="flex h-9 items-center justify-between gap-4 rounded px-3 text-left hover:bg-row-hover"
+                  class="hover-bg flex h-9 items-center justify-between gap-4 rounded px-3 text-left"
                   onclick={() => {
                     statusFilterLabel = filter[0]
                     statusFilter.value = filter[0]
@@ -440,10 +440,10 @@
       </thead>
       <tbody>
         {#each rowsInDisplayOrder as pipeline}
-          <tr class="group" data-testid="box-row-{pipeline.name}"
+          <tr class="group hover-bg-row" data-testid="box-row-{pipeline.name}"
             ><!-- A click on the checkbox cell around the checkbox toggles the row's selection. -->
             <td
-              class="{rowTd} cursor-pointer px-3 group-hover:bg-row-hover"
+              class="{rowTd} cursor-pointer px-3"
               onclick={(e) => {
                 if (e.target === e.currentTarget) {
                   table.select(pipeline.name)
@@ -464,13 +464,13 @@
                 </label>
               </div>
             </td>
-            <td class="{rowTd} group-hover:bg-row-hover"
+            <td class={rowTd}
               >{@render pipelineLink(pipeline.name)}<a
                 class="absolute top-2.5 left-3 max-w-[calc(100%-1.5rem)] overflow-hidden overflow-ellipsis whitespace-nowrap"
                 href={resolve(`/pipelines/${encodeURI(pipeline.name)}/`)}>{pipeline.name}</a
               ></td
             >
-            <td class="{rowTd} px-3 group-hover:bg-row-hover">
+            <td class="{rowTd} px-3">
               {@render pipelineLink(pipeline.name)}
               <div
                 class="fd {pipeline.storageStatus === 'Cleared'
@@ -485,13 +485,13 @@
                   .exhaustive()}</Tooltip
               >
             </td>
-            <td class="px-3 {rowTd} text-left group-hover:bg-row-hover"
+            <td class="px-3 {rowTd} text-left"
               >{@render pipelineLink(pipeline.name)}
               <div class="relative w-fit max-w-full overflow-hidden">
                 <PipelineStatus status={pipeline.status}></PipelineStatus>
               </div></td
             >
-            <td class="{rowTd} whitespace-pre-wrap group-hover:bg-row-hover">
+            <td class="{rowTd} whitespace-pre-wrap">
               {@render pipelineLink(pipeline.name)}
               {#if pipeline.deploymentError}
                 {@const message = pipeline.deploymentError.message}
@@ -519,13 +519,13 @@
                 </Popover>
               {/if}
             </td>
-            <td class="px-3 {rowTd} group-hover:bg-row-hover"
+            <td class="px-3 {rowTd}"
               >{@render pipelineLink(pipeline.name)}
               <div class="relative w-fit max-w-full">
                 <Tags pipelineName={pipeline.name} tags={pipeline.tags} {knownTags} {api}></Tags>
               </div></td
             >
-            <td class="{rowTd} px-3 group-hover:bg-row-hover">
+            <td class="{rowTd} px-3">
               {@render pipelineLink(pipeline.name)}
               <div
                 class="relative flex w-fit max-w-full flex-nowrap items-center gap-2 overflow-hidden text-nowrap"
@@ -538,13 +538,13 @@
                 ></PipelineVersion>
               </div>
             </td>
-            <td class="{rowTd} px-3 group-hover:bg-row-hover">
+            <td class="{rowTd} px-3">
               {@render pipelineLink(pipeline.name)}
               <div class="relative w-fit max-w-full truncate">
                 {pipeline.connectors?.numErrors ?? '-'}
               </div>
             </td>
-            <td class="{rowTd} px-3 group-hover:bg-row-hover">
+            <td class="{rowTd} px-3">
               {@render pipelineLink(pipeline.name)}
               {#if !isNaN(pipeline.lastStatusSince.valueOf())}
                 <time
@@ -558,7 +558,7 @@
                 <span class="relative">—</span>
               {/if}
             </td>
-            <td class="{rowTd} px-3 group-hover:bg-row-hover">
+            <td class="{rowTd} px-3">
               {@render pipelineLink(pipeline.name)}
               <div class="relative w-fit max-w-full truncate">
                 {pipeline.deploymentResourcesStatus === 'Provisioned'
