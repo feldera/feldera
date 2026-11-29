@@ -67,6 +67,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.fun.SqlRowOperator;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.Pair;
@@ -1040,6 +1041,15 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
                 // and Feldera stores -0 as +0 and treats all NaNs as equal: e.g., Calcite
                 // evaluates 1e0 / -0e0 to -Infinity, and Feldera to Infinity
                 if (SqlTypeName.APPROX_TYPES.contains(operandType))
+                    callConstancy = Constancy.NON_CONSTANT;
+            }
+            if (call.getKind() == SqlKind.MAP_CONTAINS_KEY) {
+                RelDataType keyType = call.operands.get(0).getType().getKeyType();
+                RelDataType lookupType = call.operands.get(1).getType();
+                // The executor uses Java Map.containsKey. Integer(1) and Long(1)
+                // compare unequal there. Lowering coerces both keys to a common SQL type.
+                if (lookupType.getSqlTypeName() != SqlTypeName.NULL
+                        && !SqlTypeUtil.equalSansNullability(keyType, lookupType))
                     callConstancy = Constancy.NON_CONSTANT;
             }
             if (castNotEvaluated(call))

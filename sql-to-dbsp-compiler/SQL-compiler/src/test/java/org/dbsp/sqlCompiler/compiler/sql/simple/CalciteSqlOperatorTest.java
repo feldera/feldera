@@ -380,6 +380,17 @@ public class CalciteSqlOperatorTest extends SqlIoTest {
     }
 
     @Test
+    public void testMapContainsKeyNumericCoercion() {
+        this.qst("""
+                select map_contains_key(map[1, 'a'], cast(1 as bigint)) as present,
+                       map_contains_key(map[cast(1 as bigint), 'a'], 2) as missing;
+                 present | missing
+                ---------+---------
+                 t       | f
+                (1 row)""");
+    }
+
+    @Test
     public void testMapContainsKeyTable() {
         var ccs = this.getCCS("""
                 CREATE TABLE T(a INT ARRAY, r ROW(x INT, y INT NULL) NOT NULL);
