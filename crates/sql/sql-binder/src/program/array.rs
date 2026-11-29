@@ -12,11 +12,11 @@ use super::{
 };
 use crate::{Expr, Failure, unsupported};
 use feldera_sql_rel_model::{
-    TypeId,
+    TypeId, TypeTable,
     expression_objects::ObjectPosition,
     expressions::ExprId,
     literals::{DecimalRounding, LiteralValue},
-    operators::OperatorObject,
+    operators::{OperatorObject, RuntimeFunction},
     program::Program,
     relation_metadata::Coordinates,
     source::Origin,
@@ -102,14 +102,13 @@ impl LiteralArray {
             .expect("unvalidated ARRAY text uses only the source literals")
     }
 
-    pub(super) fn emit(
+    fn typed_elements(
         &self,
-        program: &mut Program,
-        position: ObjectPosition,
-    ) -> Result<(ExprId, TypeId), Failure> {
-        let element = graph::insert_type(&mut program.table.type_table, self.element.clone());
+        types: &mut TypeTable,
+    ) -> Result<(TypeId, Vec<(TypeId, LiteralValue)>), Failure> {
+        let element = graph::insert_type(types, self.element.clone());
         let ty = graph::insert_type(
-            &mut program.table.type_table,
+            types,
             SqlType {
                 nullable: false,
                 origin: Origin::Absent {},
@@ -123,15 +122,54 @@ impl LiteralArray {
         for cell in &self.cells {
             let nullable = matches!(cell.value, LiteralValue::Null {});
             let literal_type = graph::insert_type(
-                &mut program.table.type_table,
+                types,
                 SqlType {
                     nullable,
                     ..self.element.clone()
                 },
             );
             let value = element_value(&self.element.kind, &cell.value)?;
-            arguments.push(graph::append_literal(program, literal_type, value));
+            arguments.push((literal_type, value));
         }
+        Ok((ty, arguments))
+    }
+
+    pub(super) fn table_operand(
+        &self,
+        types: &mut TypeTable,
+        position: Coordinates,
+    ) -> Result<(graph::TableOperand, String, String), Failure> {
+        let (ty, elements) = self.typed_elements(types)?;
+        let arguments = elements
+            .into_iter()
+            .map(|(ty, value)| {
+                graph::TableOperand::Computed(Box::new(graph::ProjectValue::Literal { ty, value }))
+            })
+            .collect();
+        let value = graph::ProjectValue::Call {
+            registry: crate::frel::CALCITE,
+            key: feldera_sql_rel_model::operators::ARRAY_CONSTRUCTOR_KEY,
+            arguments,
+            ty,
+            position: ObjectPosition::user(position),
+        };
+        Ok((
+            graph::TableOperand::Computed(Box::new(value)),
+            self.render(true, true)?,
+            self.render(false, true)?,
+        ))
+    }
+
+    pub(super) fn emit(
+        &self,
+        program: &mut Program,
+        position: ObjectPosition,
+    ) -> Result<(ExprId, TypeId), Failure> {
+        let (ty, elements) = self.typed_elements(&mut program.table.type_table)?;
+        let arguments = elements
+            .into_iter()
+            .map(|(ty, value)| graph::append_literal(program, ty, value))
+            .collect();
         let root = graph::append_constant_call(
             program,
             OperatorObject::array_constructor(),
@@ -249,7 +287,7 @@ fn can_fold_elements(kind: &TypeKind) -> bool {
 /// all reducible ARRAY roots receive the executor's synthesized source position.
 pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId]) {
     let types = &program.table.type_table.types;
-    // The reducer also visits the array operand inside a non-optimized slice call.
+    // The reducer also visits array constructors inside retained runtime calls.
     let mut candidates = roots.to_vec();
     for root in roots {
         let expr = &program.expressions.expressions[root.0 as usize];
@@ -257,12 +295,14 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
             operator,
             arguments,
         } = &expr.kind
-            && program.expressions.operator_objects
-                [program.expressions.operators[operator.0 as usize].object.0 as usize]
-                == OperatorObject::array_slice()
-            && let Some(array) = arguments.first()
         {
-            candidates.push(*array);
+            let object = &program.expressions.operator_objects
+                [program.expressions.operators[operator.0 as usize].object.0 as usize];
+            if RuntimeFunction::ArraySlice.matches(object) {
+                candidates.extend(arguments.first());
+            } else if RuntimeFunction::ArraysOverlap.matches(object) {
+                candidates.extend(arguments);
+            }
         }
     }
     for root in candidates {

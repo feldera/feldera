@@ -429,6 +429,28 @@ EXTRACT_CASES = {
     "extract_unreduced": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM DATE '2000-01-01'), 3/0;",
 }
 
+ARRAYS_OVERLAP_CASES = {
+    "overlap_nulls": "CREATE VIEW v AS SELECT ARRAYS_OVERLAP(NULL,NULL),"
+                     " ARRAYS_OVERLAP(ARRAY[1,2],ARRAY[3,NULL]),"
+                     " ARRAYS_OVERLAP(CAST(NULL AS INTEGER ARRAY),ARRAY[1]);",
+    "overlap_element_types": "CREATE VIEW v AS SELECT ARRAYS_OVERLAP(ARRAY['AA','B'],ARRAY['B']),"
+                             " ARRAYS_OVERLAP(ARRAY[1e0], ARRAY[1e0]), ARRAYS_OVERLAP(ARRAY[NULL],ARRAY[NULL]);",
+    "overlap_columns": "CREATE TABLE t(a INTEGER ARRAY, b INTEGER ARRAY NOT NULL);"
+                       " CREATE VIEW v AS SELECT ARRAYS_OVERLAP(a,b), ARRAYS_OVERLAP(a,ARRAY[1]),"
+                       " ARRAYS_OVERLAP(CAST(NULL AS INTEGER ARRAY),b) FROM t;",
+    "overlap_nested_columns": "CREATE TABLE t(a ROW(x INT, y REAL) ARRAY, b ROW(u INT,v REAL) ARRAY,"
+                              " m MAP<INTEGER,CHAR(1)> ARRAY, n MAP<INTEGER,VARCHAR(4)> ARRAY);"
+                              " CREATE VIEW v AS SELECT ARRAYS_OVERLAP(a,b), ARRAYS_OVERLAP(m,n) FROM t;",
+    "overlap_row_schema": "CREATE TABLE t(a ROW(xs INT ARRAY, m MAP<INTEGER,CHAR(3)>, d DECIMAL(8,2)) ARRAY);"
+                          " CREATE VIEW v AS SELECT ARRAYS_OVERLAP(a,a) FROM t;",
+    "overlap_precisions": "CREATE TABLE t(a TIMESTAMP(1) ARRAY, b TIMESTAMP(6) ARRAY,"
+                          " c BINARY(1) ARRAY, d BINARY(3) ARRAY);"
+                          " CREATE VIEW v AS SELECT ARRAYS_OVERLAP(a,b), ARRAYS_OVERLAP(c,d) FROM t;",
+    "overlap_parentheses": "CREATE TABLE t(a INTEGER ARRAY, b INTEGER ARRAY, i INT NOT NULL);"
+                           " CREATE VIEW v AS SELECT ((ARRAYS_OVERLAP(a,b))), ((i)), ((i+1)), (42) FROM t;",
+    "overlap_folded_sibling": "CREATE VIEW v AS SELECT 1+2, ARRAYS_OVERLAP(ARRAY[1],ARRAY[2]);",
+}
+
 FLOAT_PREDICATE_CASES = {
     "float_predicate_literals": "CREATE VIEW v AS SELECT IS_INF(NULL), IS_NAN(2.00), IS_INF(CAST(2 AS BIGINT)),"
                                 " IS_NAN(1e0), IS_INF(CAST(NULL AS REAL));",
@@ -772,6 +794,7 @@ CASES = {
     **ROUNDING_CASES,
     **TEMPORAL_TEXT_CASES,
     **LITERAL_ARRAY_CASES,
+    **ARRAYS_OVERLAP_CASES,
     **FLOAT_PREDICATE_CASES,
     **MAKE_DATE_CASES,
     **TIMESTAMP_DIFF_CASES,

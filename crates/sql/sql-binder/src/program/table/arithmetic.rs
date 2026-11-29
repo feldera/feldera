@@ -3,7 +3,7 @@ use super::{ProjectInput, ProjectValue, TableOperand};
 use crate::{
     BinaryOperator, Expr, Failure,
     frel::{CALCITE, arithmetic_key},
-    program::{graph::insert_type, literal::Cell, source::DeclarationTokens},
+    program::{graph::insert_type, literal::Cell},
     unsupported,
 };
 use feldera_sql_rel_model::{
@@ -21,7 +21,7 @@ pub(super) fn bind(
     right: &Expr,
     argument: impl Fn(&Expr) -> Result<ProjectInput, Failure>,
     render: impl Fn(ProjectInput) -> (String, String),
-    tokens: &DeclarationTokens<'_>,
+    position: impl FnOnce() -> Result<feldera_sql_rel_model::relation_metadata::Coordinates, Failure>,
 ) -> Result<(ProjectValue, String, String), Failure> {
     let mut operand = |expr: &Expr| -> Result<_, Failure> {
         let (expr, _) = crate::program::without_parentheses(expr);
@@ -81,7 +81,7 @@ pub(super) fn bind(
         key,
         arguments: vec![lhs, rhs],
         ty,
-        position: ObjectPosition::user(tokens.infix_literal_position(left, right, 0)?),
+        position: ObjectPosition::user(position()?),
     };
     super::constants::substitute(types, [&mut value], |_| None);
     Ok((

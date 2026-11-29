@@ -1,7 +1,10 @@
 //! Scalar calls over fields of a projected row.
 
+mod arrays_overlap;
 mod float_predicate;
 mod make_date;
+pub(super) use arrays_overlap::warn_float_overlap;
+use arrays_overlap::ArraysOverlap;
 use float_predicate::FloatTest;
 use make_date::MakeDate;
 
@@ -171,6 +174,7 @@ enum Call {
     DateDiff(Box<DateDiff>),
     MakeDate(Box<MakeDate>),
     FloatTest(Box<FloatTest>),
+    ArraysOverlap(Box<ArraysOverlap>),
     NegateFloat(Operand),
     TimeInterval {
         time: Operand,
@@ -327,6 +331,15 @@ impl Computed {
                     child_depth,
                 )?))
             }
+            (
+                "feldera-s1-builtins",
+                feldera_sql_rel_model::operators::ARRAYS_OVERLAP_KEY,
+                &[left, right],
+            ) => Call::ArraysOverlap(Box::new(ArraysOverlap::resolve(
+                program,
+                [left, right],
+                result,
+            )?)),
             ("feldera-s1-builtins", MAKE_DATE_KEY, &[year, month, day]) => {
                 Call::MakeDate(Box::new(MakeDate::resolve(
                     program,
@@ -818,6 +831,7 @@ impl Computed {
             }
             Call::MakeDate(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
+            Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateFloat(ref value) => format!("-({})", value.digest()),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
@@ -912,6 +926,7 @@ impl Computed {
             }
             Call::MakeDate(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
+            Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateFloat(ref value) => format!("- {}", value.sql(column, self.precedence())?),
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
@@ -1062,6 +1077,7 @@ impl Computed {
             }
             Call::MakeDate(ref call) => call.lower(ids, self, parameter)?,
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
+            Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,

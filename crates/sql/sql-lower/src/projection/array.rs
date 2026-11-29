@@ -1,6 +1,9 @@
 //! A projected ARRAY holds a fresh element type and converts its required
 //! elements to that type when another element makes the array's elements nullable.
 
+mod argument;
+pub(super) use argument::ArrayArgument;
+
 use super::{interval_count::cast, literal::ProjectedLiteral};
 use crate::{
     source_table::{expression_range, ColumnLayout, Ids},

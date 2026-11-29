@@ -50,6 +50,12 @@ impl RowParameter {
             .ok_or_else(|| Error("field outside input row".into()))
     }
 
+    pub(super) fn array_element_type(&self, index: usize) -> Result<&Value, Error> {
+        self.ty["type"]["tupFields"][index]["typeArgs"]
+            .get(0)
+            .ok_or_else(|| Error("expected an array element in the parameter tuple".into()))
+    }
+
     pub(super) fn read_cloned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
         let field = self.read(ids, index)?;
         let mut clone = ids.generated("DBSPCloneExpression");

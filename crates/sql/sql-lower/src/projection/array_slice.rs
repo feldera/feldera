@@ -1,78 +1,19 @@
 //! Lower Feldera's three-argument ARRAY_SLICE with the runtime's signed 32-bit offsets.
-use super::{
-    array::{ArrayConstructor, EmptyArrayCast},
-    computed::function_path,
-    interval_count::cast,
-    literal::ProjectedLiteral,
-};
+use super::{array::ArrayArgument, computed::function_path, interval_count::cast};
 use crate::{
     closure::RowParameter,
     source_table::{expression_range, ColumnLayout, Ids},
     Error,
 };
 use feldera_sql_rel_model::{
-    expression_objects::{ExpressionObject, ObjectKind},
-    expressions::ExprId,
-    operators::array_slice_result,
+    expression_objects::ExpressionObject, expressions::ExprId, operators::array_slice_result,
     program::Program,
 };
 use serde_json::Value;
 
-enum Argument {
-    Column(usize),
-    Literal(Box<ProjectedLiteral>),
-    Constructor(Box<ArrayConstructor>),
-    EmptyCast(Box<EmptyArrayCast>),
-}
-
-impl Argument {
-    fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
-        Ok(match program.expressions.expressions[id.0 as usize].kind {
-            ObjectKind::InputRef { object } => {
-                Self::Column(program.table.objects[object.0 as usize].field as usize)
-            }
-            ObjectKind::Literal { .. } => {
-                Self::Literal(Box::new(ProjectedLiteral::resolve(program, id)?))
-            }
-            ObjectKind::Call { .. } if let Some(cast) = EmptyArrayCast::resolve(program, id)? => {
-                Self::EmptyCast(Box::new(cast))
-            }
-            _ => Self::Constructor(Box::new(ArrayConstructor::resolve(program, id)?)),
-        })
-    }
-
-    fn digest(&self) -> String {
-        match self {
-            Self::Column(i) => format!("${i}"),
-            Self::Literal(lit) => lit.digest.clone(),
-            Self::Constructor(a) => a.digest.clone(),
-            Self::EmptyCast(a) => a.digest.clone(),
-        }
-    }
-
-    fn sql(&self, column: &impl Fn(usize) -> Result<String, Error>) -> Result<String, Error> {
-        match self {
-            Self::Column(i) => column(*i),
-            Self::Literal(lit) => Ok(lit.value.sql.clone()),
-            Self::Constructor(a) => Ok(a.sql.clone()),
-            Self::EmptyCast(a) => Ok(a.sql.clone()),
-        }
-    }
-
-    fn lower(&self, ids: &mut Ids, row: &mut RowParameter, owned: bool) -> Result<Value, Error> {
-        match self {
-            Self::Column(i) if owned => row.read_cloned(ids, *i),
-            Self::Column(i) => row.read(ids, *i),
-            Self::Literal(lit) => lit.lower(ids),
-            Self::Constructor(a) => a.lower(ids),
-            Self::EmptyCast(a) => Ok(a.lower(ids)),
-        }
-    }
-}
-
 pub(crate) struct ArraySlice {
-    array: Argument,
-    indices: [(Argument, Option<ColumnLayout>); 2],
+    array: ArrayArgument,
+    indices: [(ArrayArgument, Option<ColumnLayout>); 2],
     function: String,
     result: ColumnLayout,
     position: Value,
@@ -108,13 +49,13 @@ impl ArraySlice {
         let index = |id| {
             let input = &types.types[source_type(id).0 as usize];
             let target = crate::integer::runtime_i32_cast(input)?;
-            Ok::<_, Error>((Argument::resolve(program, id)?, target))
+            Ok::<_, Error>((ArrayArgument::resolve(program, id)?, target))
         };
         let result = types
             .column_type(expr.ty)
             .ok_or_else(|| Error("unsupported ARRAY_SLICE result".into()))?;
         Ok(Self {
-            array: Argument::resolve(program, array)?,
+            array: ArrayArgument::resolve(program, array)?,
             indices: [index(start)?, index(len)?],
             function,
             result: ColumnLayout::lower(&result)?,
@@ -148,7 +89,8 @@ impl ArraySlice {
         for (arg, target) in &self.indices {
             let value = arg.lower(ids, row, false)?;
             args.push(if let Some(target) = target {
-                let ty = target.type_node_with_origin(ids, !matches!(arg, Argument::Column(_)));
+                let ty =
+                    target.type_node_with_origin(ids, !matches!(arg, ArrayArgument::Column(_)));
                 cast(ids, &self.position, value, ty)
             } else {
                 value

@@ -1,0 +1,68 @@
+use super::{ArrayConstructor, EmptyArrayCast};
+use crate::{
+    closure::RowParameter, projection::literal::ProjectedLiteral, source_table::Ids, Error,
+};
+use feldera_sql_rel_model::{
+    expression_objects::ObjectKind, expressions::ExprId, program::Program,
+};
+use serde_json::Value;
+
+pub(in crate::projection) enum ArrayArgument {
+    Column(usize),
+    Literal(Box<ProjectedLiteral>),
+    Constructor(Box<ArrayConstructor>),
+    EmptyCast(Box<EmptyArrayCast>),
+}
+
+impl ArrayArgument {
+    pub(in crate::projection) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
+        Ok(match program.expressions.expressions[id.0 as usize].kind {
+            ObjectKind::InputRef { object } => {
+                Self::Column(program.table.objects[object.0 as usize].field as usize)
+            }
+            ObjectKind::Literal { .. } => {
+                Self::Literal(Box::new(ProjectedLiteral::resolve(program, id)?))
+            }
+            ObjectKind::Call { .. } if let Some(cast) = EmptyArrayCast::resolve(program, id)? => {
+                Self::EmptyCast(Box::new(cast))
+            }
+            _ => Self::Constructor(Box::new(ArrayConstructor::resolve(program, id)?)),
+        })
+    }
+
+    pub(in crate::projection) fn digest(&self) -> String {
+        match self {
+            Self::Column(i) => format!("${i}"),
+            Self::Literal(lit) => lit.digest.clone(),
+            Self::Constructor(a) => a.digest.clone(),
+            Self::EmptyCast(a) => a.digest.clone(),
+        }
+    }
+
+    pub(in crate::projection) fn sql(
+        &self,
+        column: &impl Fn(usize) -> Result<String, Error>,
+    ) -> Result<String, Error> {
+        match self {
+            Self::Column(i) => column(*i),
+            Self::Literal(lit) => Ok(lit.value.sql.clone()),
+            Self::Constructor(a) => Ok(a.sql.clone()),
+            Self::EmptyCast(a) => Ok(a.sql.clone()),
+        }
+    }
+
+    pub(in crate::projection) fn lower(
+        &self,
+        ids: &mut Ids,
+        row: &mut RowParameter,
+        owned: bool,
+    ) -> Result<Value, Error> {
+        match self {
+            Self::Column(i) if owned => row.read_cloned(ids, *i),
+            Self::Column(i) => row.read(ids, *i),
+            Self::Literal(lit) => lit.lower(ids),
+            Self::Constructor(a) => a.lower(ids),
+            Self::EmptyCast(a) => Ok(a.lower(ids)),
+        }
+    }
+}

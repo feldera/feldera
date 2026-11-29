@@ -99,6 +99,7 @@ pub(super) fn expression_warnings(
                     call.warn(program, root, context, messages);
                 }
                 text_function::check_arguments(program, expr, context, messages);
+                computed::warn_float_overlap(program, expr, context, messages);
                 rounding::warn_null_scale(program, expr, context, messages)?;
             }
             Visit::Enter => {}

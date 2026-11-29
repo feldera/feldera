@@ -5,6 +5,7 @@
 //! Object IDs preserve sharing without interning equal declarations by name.
 
 mod array_transform;
+mod arrays_overlap;
 mod date_diff;
 mod extract;
 mod float_predicate;
@@ -150,13 +151,17 @@ pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompile
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 /// Registry key for Calcite's SPLIT function.
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
+pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
+
+pub const ARRAYS_OVERLAP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraysOverlapFunction#arrays_overlap";
 
 pub const MAKE_DATE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeDateFunction#make_date";
 
 /// Feldera scalar calls that keep their validated argument types until runtime lowering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeFunction {
+    ArraysOverlap,
     ArraySlice,
     MakeDate,
 }
@@ -164,6 +169,7 @@ pub enum RuntimeFunction {
 impl RuntimeFunction {
     pub fn named(name: &str) -> Option<Self> {
         match name {
+            "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
             "ARRAY_SLICE" => Some(Self::ArraySlice),
             "MAKE_DATE" => Some(Self::MakeDate),
             _ => None,
@@ -172,6 +178,7 @@ impl RuntimeFunction {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
             Self::MakeDate => "MAKE_DATE",
         }
@@ -179,6 +186,7 @@ impl RuntimeFunction {
 
     pub fn key(self) -> &'static str {
         match self {
+            Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
             Self::MakeDate => MAKE_DATE_KEY,
         }
@@ -192,14 +200,31 @@ impl RuntimeFunction {
         }
     }
 
+    pub fn matches(self, operator: &OperatorObject) -> bool {
+        matches!(operator, OperatorObject::Builtin { registry, registry_version, key }
+            if registry == "feldera-s1-builtins" && registry_version == "1" && key == self.key())
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            Self::ArraysOverlap => 2,
+            Self::ArraySlice | Self::MakeDate => 3,
+        }
+    }
+
     pub fn result(
         self,
         types: &TypeTable,
-        arguments: [TypeId; 3],
+        arguments: impl AsRef<[TypeId]>,
     ) -> Option<crate::types::SqlType> {
         use crate::types::{SqlType, TypeKind};
+        let arguments = arguments.as_ref();
+        if arguments.len() != self.arity() {
+            return None;
+        }
         match self {
-            Self::ArraySlice => array_slice_result(types, arguments),
+            Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
+            Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
             Self::MakeDate => {
                 for id in arguments {
                     if !matches!(
@@ -261,7 +286,7 @@ impl OperatorObject {
         Self::Builtin {
             registry: "calcite-s1-fixture".into(),
             registry_version: "1".into(),
-            key: "SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR".into(),
+            key: ARRAY_CONSTRUCTOR_KEY.into(),
         }
     }
 

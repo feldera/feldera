@@ -33,6 +33,7 @@ pub(super) fn projection(
     tokens: &DeclarationTokens<'_>,
     ordinal: usize,
 ) -> Result<Projection, Failure> {
+    let (inner, enclosing) = crate::program::without_parentheses(expression);
     let argument = |value: &Expr| {
         let index = column_ordinal(value, columns, qualifier)?;
         let column = &columns[index];
@@ -44,7 +45,7 @@ pub(super) fn projection(
     let render =
         |value: ProjectInput| render_column(qualifier, &columns[value.field as usize].name.name);
     let types = &mut program.table.type_table;
-    let (value, pretty, diagnostic) = match expression {
+    let (value, pretty, diagnostic) = match inner {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
             let source = SqlType {
@@ -99,14 +100,16 @@ pub(super) fn projection(
                     key: "SqlStdOperatorTable.EXTRACT",
                     arguments: vec![flag, TableOperand::Column(input)],
                     ty,
-                    position: ObjectPosition::user(tokens.call_position(keyword, 0)?),
+                    position: ObjectPosition::user(tokens.call_position(keyword, enclosing)?),
                 },
                 pretty,
                 diagnostic,
             )
         }
         Expr::BinaryOp { left, op, right } => {
-            super::arithmetic::bind(types, left, op, right, argument, render, tokens)?
+            super::arithmetic::bind(types, left, op, right, argument, render, || {
+                tokens.infix_literal_position(left, right, enclosing)
+            })?
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
@@ -118,18 +121,19 @@ pub(super) fn projection(
                     argument,
                     render,
                     tokens,
-                    tokens.call_position(function.name.span(), 0)?,
+                    tokens.call_position(function.name.span(), enclosing)?,
                 )?
             } else if let Some(runtime) =
                 feldera_sql_rel_model::operators::RuntimeFunction::named(&name)
             {
                 crate::program::runtime_call::over_columns(
                     runtime,
-                    types,
+                    program,
                     &arguments,
                     argument,
                     render,
-                    tokens.call_position(function.name.span(), 0)?,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                    tokens,
                 )?
             } else if let Some(operation) = ArrayTransform::named(&name) {
                 let &[arg] = arguments.as_slice() else {
@@ -151,7 +155,7 @@ pub(super) fn projection(
                         arguments: vec![TableOperand::Column(input)],
                         ty,
                         position: ObjectPosition::user(
-                            tokens.call_position(function.name.span(), 0)?,
+                            tokens.call_position(function.name.span(), enclosing)?,
                         ),
                     },
                     format!("{name}({pretty})"),
@@ -174,7 +178,7 @@ pub(super) fn projection(
                         arguments: vec![TableOperand::Column(input)],
                         ty: insert_type(types, result),
                         position: ObjectPosition::user(
-                            tokens.call_position(function.name.span(), 0)?,
+                            tokens.call_position(function.name.span(), enclosing)?,
                         ),
                     },
                     format!("{name}({pretty})"),
@@ -193,7 +197,7 @@ pub(super) fn projection(
                     unit,
                     input,
                     render(input),
-                    tokens.call_position(function.name.span(), 0)?,
+                    tokens.call_position(function.name.span(), enclosing)?,
                 )?
             } else {
                 let (registry, key) = match name.as_str() {
@@ -222,7 +226,8 @@ pub(super) fn projection(
                     return Err(unsupported(format!("expected a numeric {name} column")));
                 }
                 let (pretty, diagnostic) = render(input);
-                let position = ObjectPosition::user(tokens.call_position(function.name.span(), 0)?);
+                let position =
+                    ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
                 let mut call = ProjectValue::Call {
                     registry,
                     key,

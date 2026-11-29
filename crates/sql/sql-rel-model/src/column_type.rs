@@ -26,20 +26,26 @@ pub enum ColumnType<'a> {
 impl TypeTable {
     /// Limit the expanded tree as a shared type can occur in both MAP arguments.
     pub fn column_type(&self, id: TypeId) -> Option<ColumnType<'_>> {
-        let limits = ValidationLimits::default();
-        let mut remaining = limits.references;
-        self.expand_column(id, limits.depth, &mut remaining)
+        self.column_type_of(self.types.get(id.0 as usize)?)
     }
 
-    fn expand_column(
-        &self,
-        id: TypeId,
+    /// Expand a type derived from this arena, including a change in root nullability.
+    pub fn column_type_of<'a>(&'a self, ty: &'a SqlType) -> Option<ColumnType<'a>> {
+        let limits = ValidationLimits::default();
+        let mut remaining = limits.references;
+        self.expand_column(ty, limits.depth, &mut remaining)
+    }
+
+    fn expand_column<'a>(
+        &'a self,
+        ty: &'a SqlType,
         depth: usize,
         remaining: &mut usize,
-    ) -> Option<ColumnType<'_>> {
+    ) -> Option<ColumnType<'a>> {
         let depth = depth.checked_sub(1)?;
         *remaining = remaining.checked_sub(1)?;
-        let ty = self.types.get(id.0 as usize)?;
+        let mut child =
+            |id: TypeId| self.expand_column(self.types.get(id.0 as usize)?, depth, remaining);
         let nullable = ty.nullable;
         Some(match ty.kind {
             TypeKind::Array {
@@ -47,7 +53,7 @@ impl TypeTable {
                 cardinality: Cardinality::Unbounded,
             } => ColumnType::Array {
                 nullable,
-                element: Box::new(self.expand_column(element, depth, remaining)?),
+                element: Box::new(child(element)?),
             },
             TypeKind::Map { key, value } => {
                 if !self.types.get(key.0 as usize)?.kind.can_be_map_key() {
@@ -55,20 +61,15 @@ impl TypeTable {
                 }
                 ColumnType::Map {
                     nullable,
-                    key: Box::new(self.expand_column(key, depth, remaining)?),
-                    value: Box::new(self.expand_column(value, depth, remaining)?),
+                    key: Box::new(child(key)?),
+                    value: Box::new(child(value)?),
                 }
             }
             TypeKind::Row { ref fields, .. } => ColumnType::Row {
                 nullable,
                 fields: fields
                     .iter()
-                    .map(|field| {
-                        Some((
-                            field.name.name.as_str(),
-                            self.expand_column(field.ty, depth, remaining)?,
-                        ))
-                    })
+                    .map(|field| Some((field.name.name.as_str(), child(field.ty)?)))
                     .collect::<Option<_>>()?,
             },
             TypeKind::Array { .. }
@@ -97,6 +98,8 @@ impl ColumnType<'_> {
                     .map(|(name, field)| {
                         let mut column = field.descriptor()?;
                         column["name"] = (*name).into();
+                        // Java serializes Calcite's field map in lexicographic order.
+                        column.as_object_mut()?.sort_keys();
                         Some(column)
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -140,9 +143,10 @@ mod tests {
                 }),
             ],
         };
-        assert!(table.expand_column(TypeId(1), 2, &mut 3).is_some());
-        assert!(table.expand_column(TypeId(1), 1, &mut 3).is_none());
-        assert!(table.expand_column(TypeId(1), 2, &mut 2).is_none());
+        let map = &table.types[1];
+        assert!(table.expand_column(map, 2, &mut 3).is_some());
+        assert!(table.expand_column(map, 1, &mut 3).is_none());
+        assert!(table.expand_column(map, 2, &mut 2).is_none());
         assert!(table.column_type(TypeId(2)).is_none());
         table.types.push(column(TypeKind::Map {
             key: TypeId(1),

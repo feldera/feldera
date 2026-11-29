@@ -647,14 +647,15 @@ fn bind_field(
     tokens: &DeclarationTokens<'_>,
     ordinal: usize,
 ) -> Result<Projection, Failure> {
-    let field = match expression {
+    let inner = super::without_parentheses(expression).0;
+    let field = match inner {
         Expr::Extract { .. }
         | Expr::BinaryOp { .. }
         | Expr::Function(_)
         | Expr::TypedString(_)
         | Expr::Value(_)
         | Expr::UnaryOp { .. } => {
-            if let Some(failure) = unsupported_niladic(expression) {
+            if let Some(failure) = unsupported_niladic(inner) {
                 return Err(failure);
             }
             compute::projection(
@@ -662,7 +663,7 @@ fn bind_field(
             )?
         }
         _ => {
-            let input = column_ordinal(expression, columns, qualifier)?;
+            let input = column_ordinal(inner, columns, qualifier)?;
             column_projection(input, &columns[input], qualifier, alias)
         }
     };

@@ -313,6 +313,26 @@ impl ColumnLayout {
             && self.properties == other.properties
     }
 
+    /// Tuple field names belong to schema metadata. The stream carries positional fields.
+    pub(crate) fn same_stream_type(&self, other: &Self) -> bool {
+        if !self.same_scalar_type(other) {
+            return false;
+        }
+        match (&self.children, &other.children) {
+            (Children::None, Children::None) => true,
+            (Children::Collection(a), Children::Collection(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(l, r)| l.same_stream_type(r))
+            }
+            (Children::Row { fields: a, .. }, Children::Row { fields: b, .. }) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((_, l), (_, r))| l.same_stream_type(r))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn node(&self, ids: &mut Ids) -> Value {
         self.emit(ids, Repr::Tuple)
     }

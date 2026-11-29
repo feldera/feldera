@@ -165,6 +165,20 @@ fn checks_full_submissions_and_reports_the_original_error_line() {
 }
 
 #[test]
+fn preview_locates_incompatible_array_element_types() {
+    let source = "CREATE TABLE t(a SMALLINT ARRAY, b INT ARRAY);\nCREATE VIEW v AS SELECT ((ARRAYS_OVERLAP(\n  a,b))) FROM t;";
+    let output = invoke("--preview", source);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "error");
+    let message = &result["messages"][0];
+    assert_eq!(message["error_type"], "Compilation error");
+    assert_eq!(message["start_line_number"], 2);
+    assert_eq!(message["start_column"], 25);
+    assert_eq!(message["end_line_number"], 3);
+    assert_eq!(message["end_column"], 8);
+}
+
+#[test]
 fn advisory_preview_distinguishes_sql_errors_from_unsupported_programs() {
     let preview = |sql| {
         let output = invoke("--preview", sql);
