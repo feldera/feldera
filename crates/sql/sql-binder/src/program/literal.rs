@@ -481,7 +481,7 @@ impl Cell {
                 op: op @ (UnaryOperator::Plus | UnaryOperator::Minus),
                 expr,
             } => {
-                if let Expr::Value(lit) = expr.as_ref()
+                if let Expr::Value(lit) = super::without_parentheses(expr).0
                     && let Value::Number(digits, false) = &lit.value
                 {
                     return Self::number(digits, *op == UnaryOperator::Minus);

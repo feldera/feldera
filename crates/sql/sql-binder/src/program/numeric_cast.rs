@@ -1,6 +1,6 @@
 //! Bind casts of exact numeric literals and preserve conversions that need runtime evaluation.
 use super::{
-    ConstantOperand, graph,
+    ConstantFolding, ConstantOperand, graph,
     literal::Cell,
     source::{DeclarationTokens, SqlDisplay},
     table::{self, TypeSpelling},
@@ -30,28 +30,37 @@ fn signed_operand(expr: &Expr) -> (&Expr, usize, bool) {
     }
 }
 
-pub(super) fn decimal_projection(expr: &Expr) -> Option<(&Expr, &DataType)> {
-    match signed_operand(expr).0 {
-        Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            expr,
-            data_type: target @ (DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)),
-            format: None,
-        } => Some((expr, target)),
-        _ => None,
-    }
+pub(super) fn exact_projection(expr: &Expr) -> Option<(&Expr, &DataType, bool)> {
+    let (cast, _, negate) = signed_operand(expr);
+    let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        expr: source,
+        data_type: target,
+        format: None,
+    } = cast
+    else {
+        return None;
+    };
+    let exact = matches!(
+        target,
+        DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)
+    ) || matches!(
+        table::null_cast_type(target),
+        Ok((TypeKind::Integer { signed: true, .. }, _))
+    );
+    exact.then_some((source, target, negate))
 }
 
 /// Calcite evaluates the reducible expressions of a projection together.
 /// Overflow leaves the other expressions in the project unreduced as well.
-pub(super) fn decimal_overflows(expr: &Expr) -> bool {
-    let Some((arg, target)) = decimal_projection(expr) else {
+pub(super) fn overflows(expr: &Expr) -> bool {
+    let Some((arg, target, negate)) = exact_projection(expr) else {
         return false;
     };
     let (Ok(cell), Ok((target, _))) = (Cell::parse(arg), table::null_cast_type(target)) else {
         return false;
     };
-    cell.value.as_exact_decimal().is_some() && cast_numeric(&cell, &target, false).is_err()
+    cell.value.as_exact_decimal().is_some() && cast_numeric(&cell, &target, negate).is_err()
 }
 
 /// RexBuilder converts an exact numeric literal if the value survives the
@@ -60,8 +69,9 @@ pub(in crate::program) fn literal_cast(
     program: &mut Program,
     arg: &Expr,
     tokens: &DeclarationTokens<'_>,
-    fold: bool,
+    batch: ConstantFolding<'_>,
 ) -> Result<Option<ConstantOperand>, Failure> {
+    let fold = matches!(batch, ConstantFolding::Enabled(_));
     let (_, outer) = without_parentheses(arg);
     let (cast, enclosing, negative) = signed_operand(arg);
     let Expr::Cast {
@@ -131,6 +141,11 @@ pub(in crate::program) fn literal_cast(
     let fold_sign = negative && fold && reduced.is_some();
     let changed = (!exact || fold_sign) && reduced.is_some();
     let folded = reduced.is_some() && (!negative || fold_sign);
+    if reduced.is_none()
+        && let ConstantFolding::Enabled(failed) = batch
+    {
+        failed.set(true);
+    }
     let mut root = if let Some(literal) = reduced {
         graph::append_literal(program, ty, literal)
     } else {

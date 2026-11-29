@@ -415,7 +415,7 @@ fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
         return batch_fold_fails(arg, scope);
     }
     table::Remainder::parse(inner).is_some_and(|op| op.prevents_batch_fold())
-        || numeric_cast::decimal_overflows(inner)
+        || numeric_cast::overflows(inner)
         || truncation::fold_overflows(inner)
         || string_slice::fold_fails(inner)
         || text_function::date_fold_fails(inner)
@@ -631,8 +631,8 @@ fn constant_operand(
     if let Some(operand) = float_cast::bind(program, tokens, expr, batch)? {
         return Ok(operand);
     }
-    if numeric_cast::decimal_projection(expr).is_some()
-        && let Some(operand) = numeric_cast::literal_cast(program, expr, tokens, fold)?
+    if numeric_cast::exact_projection(expr).is_some()
+        && let Some(operand) = numeric_cast::literal_cast(program, expr, tokens, batch)?
     {
         return Ok(operand);
     }
@@ -759,7 +759,9 @@ fn constant_call(
         } else {
             let position = tokens.call_position(function, enclosing)?;
             rounding::unreduced(program, name, arguments, position, |program, arg| {
-                if let Some(value) = numeric_cast::literal_cast(program, arg, tokens, false)? {
+                if let Some(value) =
+                    numeric_cast::literal_cast(program, arg, tokens, ConstantFolding::Disabled)?
+                {
                     return Ok(value);
                 }
                 constant_operand(program, scope, arg, ConstantFolding::Disabled)
@@ -891,7 +893,7 @@ fn constant_call(
             batch,
             |program, arg| {
                 if function == feldera_sql_rel_model::operators::RuntimeFunction::Sequence
-                    && let Some(cast) = numeric_cast::literal_cast(program, arg, tokens, fold)?
+                    && let Some(cast) = numeric_cast::literal_cast(program, arg, tokens, batch)?
                 {
                     return Ok(cast);
                 }

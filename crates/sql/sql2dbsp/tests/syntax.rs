@@ -2231,6 +2231,30 @@ fn variant_function_errors_point_to_the_call() {
 }
 
 #[test]
+fn overflowing_smallint_cast_defers_the_whole_projection() {
+    for (input, expected) in [("-(32768)", "literal"), ("-32769", "call")] {
+        let sql = format!("CREATE VIEW v AS SELECT CAST({input} AS SMALLINT) AS n, 1+2 AS s;");
+        let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let view = doc["statements"].as_array().unwrap().last().unwrap();
+        let relation = view["root"]["relation"].as_u64().unwrap() as usize;
+        let graph = &doc["expressions"];
+        let roots = graph["relation_uses"][relation]["roots"]
+            .as_array()
+            .unwrap();
+        for root in roots {
+            let expr = &graph["expressions"][root.as_u64().unwrap() as usize];
+            assert_eq!(expr["kind"]["kind"], expected, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn signed_literals_keep_their_width_and_source_range_in_arithmetic() {
     let expression = "(+2 * -2) + -9223372036854775808";
     let sql = format!("CREATE VIEW v AS SELECT {expression} AS x;");

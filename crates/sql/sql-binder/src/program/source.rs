@@ -429,24 +429,14 @@ impl<'a> DeclarationTokens<'a> {
             )?;
             return self.call_span(keyword, enclosing);
         }
-        let mut span = inner.span();
-        if matches!(
-            inner,
+        let span = match inner {
             Expr::UnaryOp {
-                op: sqlparser_064::ast::UnaryOperator::Plus
-                    | sqlparser_064::ast::UnaryOperator::Minus,
-                ..
-            }
-        ) {
-            let first = self.tokens.partition_point(|t| t.span.start < span.start);
-            if let Some(sign) = first
-                .checked_sub(1)
-                .and_then(|index| self.tokens.get(index))
-                && matches!(sign.token, Token::Plus | Token::Minus)
-            {
-                span.start = sign.span.start;
-            }
-        }
+                op:
+                    sqlparser_064::ast::UnaryOperator::Plus | sqlparser_064::ast::UnaryOperator::Minus,
+                expr,
+            } => self.include_preceding(self.literal_span(expr)?),
+            _ => inner.span(),
+        };
         self.parenthesized_span(span, enclosing)
     }
 
