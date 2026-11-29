@@ -581,6 +581,9 @@ fn constant_operand(
     let (tokens, aliases) = (scope.tokens, scope.aliases);
     let fold = matches!(batch, ConstantFolding::Enabled(_));
     use sqlparser_064::ast::Spanned;
+    if let Some(operand) = table::constant_case(program, scope, expr, batch)? {
+        return Ok(operand);
+    }
     if let Some(operand) = variant_cast::bind(program, tokens, expr, fold, |program, arg| {
         constant_operand(program, scope, arg, batch)
     })? {
@@ -636,7 +639,7 @@ fn constant_operand(
     if let Some(operand) = integer_cast::unsigned_literal(program, tokens, expr)? {
         return Ok(operand);
     }
-    if let Some(operand) = string_cast::projection(program, expr, tokens, fold)? {
+    if let Some(operand) = string_cast::projection(program, expr, tokens, batch)? {
         return Ok(operand);
     }
     if let Some(operand) = interval::bind(program, expr, tokens, fold)? {
@@ -745,6 +748,9 @@ fn constant_call(
             .map(Some);
     }
     if let Some(comparison) = string_comparison::bind(program, expr, tokens, enclosing, fold)? {
+        return Ok(Some(comparison));
+    }
+    if let Some(comparison) = table::constant_comparison(program, expr, tokens, enclosing, fold)? {
         return Ok(Some(comparison));
     }
     if let Expr::Extract { field, expr, .. } = expr {

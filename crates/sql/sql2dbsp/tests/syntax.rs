@@ -1937,6 +1937,49 @@ fn searched_case_preserves_unknown_in_projection_and_skips_it_in_when() {
 }
 
 #[test]
+fn only_reachable_case_arms_can_defer_sibling_constant_folding() {
+    for from in ["", "FROM t"] {
+        for (condition, selects_integer) in [("2 > 1", true), ("UNKNOWN", false)] {
+            let sql = format!(
+                "CREATE TABLE t(k INT);
+                 CREATE VIEW v AS SELECT CASE WHEN {condition} THEN CAST('12' AS INT)
+                    ELSE 1/0 END AS result, 2+3 AS sibling {from};"
+            );
+            let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], &sql);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let graph = &program["expressions"];
+            let roots = graph["relation_uses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|relation| relation["roots"].as_array())
+                .find(|roots| roots.len() == 2)
+                .unwrap();
+            for (root, (number, operator)) in roots.iter().zip([
+                ("12", "SqlStdOperatorTable.CHECKED_DIVIDE"),
+                ("5", "SqlStdOperatorTable.CHECKED_PLUS"),
+            ]) {
+                let kind = &graph["expressions"][root.as_u64().unwrap() as usize]["kind"];
+                if selects_integer {
+                    assert_eq!(kind["literal"]["value"]["value"], number);
+                } else {
+                    let call = &graph["operators"][kind["operator"].as_u64().unwrap() as usize];
+                    assert_eq!(
+                        graph["operator_objects"][call["object"].as_u64().unwrap() as usize]["key"],
+                        operator
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn flatten_keeps_null_inner_arrays_distinct_from_null_elements() {
     let sql = "CREATE VIEW v AS SELECT ARRAY_FLATTEN(ARRAY[ARRAY[1],NULL]) AS a,
                    ARRAY_FLATTEN(ARRAY[ARRAY[1],ARRAY[2,NULL]]) AS b,

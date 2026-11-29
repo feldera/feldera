@@ -120,10 +120,10 @@ impl SearchedCase {
         let mut target = None;
         let mut lower_arm =
             |arm: &Arm, ids: &mut Ids, row: &mut RowParameter| -> Result<Value, Error> {
-                let value = arm.value.lower(ids, row)?;
                 if !arm.cast {
-                    return Ok(value);
+                    return arm.value.lower(ids, row);
                 }
+                let value = arm.value.lower_cast_source(ids, row)?;
                 let ty = target.take().unwrap_or_else(|| call.result.node(ids));
                 target = Some(reference(&ty)?);
                 Ok(cast(ids, &call.position, value, ty))

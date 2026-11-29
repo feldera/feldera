@@ -544,6 +544,13 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
                 [program.expressions.operators[operator.0 as usize].object.0 as usize];
             if RuntimeFunction::ArraySlice.matches(object)
                 || RuntimeFunction::ArrayFlatten.matches(object)
+                || matches!(object, OperatorObject::Builtin { key, .. }
+                if key == "SqlStdOperatorTable.CAST"
+                    && arguments.first().is_some_and(|arg| {
+                        let input = &program.expressions.expressions[arg.0 as usize];
+                        let types = &program.table.type_table.types;
+                        types[input.ty.0 as usize].kind == types[expr.ty.0 as usize].kind
+                    }))
                 || matches!(object, OperatorObject::Builtin { key, .. } if key == feldera_sql_rel_model::operators::ITEM_KEY)
             {
                 candidates.extend(arguments.first());

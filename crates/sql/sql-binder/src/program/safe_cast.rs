@@ -111,19 +111,12 @@ fn converted(cell: &Cell, target: &TypeKind) -> Result<LiteralValue, Failure> {
             }
         }
         (
-            Character { value } | Integer { value },
+            Character { .. } | Integer { .. },
             TypeKind::Integer {
                 width,
                 signed: true,
             },
-        ) => value
-            .trim_matches(|c| c <= ' ')
-            .parse::<i64>()
-            .ok()
-            .filter(|v| width.contains_signed(*v))
-            .map_or(Null {}, |n| Integer {
-                value: n.to_string(),
-            }),
+        ) => cell.signed_integer(*width).unwrap_or(Null {}),
         (Integer { value }, TypeKind::Boolean {}) => Boolean {
             value: value != "0",
         },

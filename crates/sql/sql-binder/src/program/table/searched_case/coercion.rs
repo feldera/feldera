@@ -15,7 +15,7 @@ use feldera_sql_rel_model::{
 
 pub(super) fn arm(
     types: &mut TypeTable,
-    value: ProjectValue,
+    mut value: ProjectValue,
     result: TypeId,
     position: &ObjectPosition,
     optimize: bool,
@@ -29,6 +29,7 @@ pub(super) fn arm(
         return Ok(ProjectValue::Null(result));
     }
     if optimize && source.kind == output.kind {
+        value.simplify_literal_casts();
         return Ok(value);
     }
     let required = SqlType {

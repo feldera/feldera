@@ -84,6 +84,14 @@ impl SqlDisplay {
         }
     }
 
+    pub(super) fn scalar(pretty: String, diagnostic: String) -> Self {
+        Self {
+            pretty,
+            diagnostic,
+            precedence: u8::MAX,
+        }
+    }
+
     pub(super) fn atom(text: String) -> Self {
         Self {
             diagnostic: text.clone(),

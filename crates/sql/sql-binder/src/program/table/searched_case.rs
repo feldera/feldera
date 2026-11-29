@@ -1,6 +1,9 @@
 //! Bind searched CASE predicates and result arms in the input row's scope.
 mod coercion;
+mod constant;
 mod simplify;
+
+pub(in crate::program) use constant::bind as constant;
 
 use super::{
     ColumnReferences, DeclarationTokens, ProjectValue, ProjectionExpression, bind_operand, filter,
@@ -41,33 +44,12 @@ fn call(
     }
 }
 
-fn condition(
-    program: &mut Program,
-    expr: &Expr,
-    references: ColumnReferences,
+fn require_boolean(
+    types: &mut TypeTable,
+    mut bound: ProjectionExpression,
     tokens: &DeclarationTokens,
     position: &Coordinates,
 ) -> Result<ProjectionExpression, Failure> {
-    let (inner, enclosing) = without_parentheses(expr);
-    let mut bound = if let Some(comparison) = filter::comparison::Comparison::parse(inner) {
-        let arithmetic = super::arithmetic::Arithmetic {
-            tokens,
-            reduce_constants: program.context.options.language.optimization_level >= 2,
-        };
-        let types = &mut program.table.type_table;
-        let predicate = comparison.bind(
-            types,
-            &|expr| references.bind(expr),
-            &arithmetic,
-            enclosing,
-            references.spelling(),
-            filter::comparison::Context::Match,
-        )?;
-        ProjectionExpression::new(predicate.into_scalar(types))
-    } else {
-        bind_operand(program, expr, references, tokens)?
-    };
-    let types = &mut program.table.type_table;
     match types.types[bound.expression.0.ty().0 as usize].kind {
         TypeKind::Boolean {} => (),
         TypeKind::Null {} => {
@@ -91,18 +73,69 @@ pub(super) fn bind(
     otherwise: Option<&Expr>,
     position: Coordinates,
 ) -> Result<ProjectionExpression, Failure> {
+    let fold = program.context.options.language.optimization_level >= 2;
+    bind_with(
+        program,
+        tokens,
+        branches,
+        otherwise,
+        position,
+        fold,
+        |program, expr, context| {
+            let (inner, enclosing) = without_parentheses(expr);
+            if let Some(comparison) = filter::comparison::Comparison::parse(inner) {
+                let arithmetic = super::arithmetic::Arithmetic {
+                    tokens,
+                    reduce_constants: fold,
+                };
+                let types = &mut program.table.type_table;
+                let predicate = comparison.bind(
+                    types,
+                    &|expr| references.bind(expr),
+                    &arithmetic,
+                    enclosing,
+                    references.spelling(),
+                    context,
+                )?;
+                let mut field = ProjectionExpression::new(predicate.into_scalar(types));
+                field.reduced = fold
+                    && super::closed::is_closed(inner)
+                    && matches!(field.expression.0, ProjectValue::Literal { .. });
+                Ok(field)
+            } else {
+                bind_operand(program, expr, references, tokens)
+            }
+        },
+    )
+}
+
+fn bind_with(
+    program: &mut Program,
+    tokens: &DeclarationTokens,
+    branches: &[CaseWhen],
+    otherwise: Option<&Expr>,
+    position: Coordinates,
+    fold: bool,
+    operand: impl Fn(
+        &mut Program,
+        &Expr,
+        filter::comparison::Context,
+    ) -> Result<ProjectionExpression, Failure>,
+) -> Result<ProjectionExpression, Failure> {
+    use filter::comparison::Context::{Match, Scalar};
     let mut bound = Vec::with_capacity(branches.len());
     for branch in branches {
-        let condition = condition(program, &branch.condition, references, tokens, &position)?;
-        let arm = bind_operand(program, &branch.result, references, tokens)?;
+        let condition = operand(program, &branch.condition, Match)?;
+        let condition =
+            require_boolean(&mut program.table.type_table, condition, tokens, &position)?;
+        let arm = operand(program, &branch.result, Scalar)?;
         bound.push(Branch { condition, arm });
     }
-    let types = &mut program.table.type_table;
     let mut default = match otherwise {
-        Some(expr) => bind_operand(program, expr, references, tokens)?,
+        Some(expr) => operand(program, expr, Scalar)?,
         None => ProjectionExpression::new((
             ProjectValue::Null(graph::insert_type(
-                types,
+                &mut program.table.type_table,
                 SqlType {
                     kind: TypeKind::Null {},
                     nullable: true,
@@ -123,12 +156,16 @@ pub(super) fn bind(
     });
     if has_text {
         for (b, syntax) in bound.iter_mut().zip(branches) {
-            coercion::text(types, &mut b.arm, tokens, &syntax.result, optimize)?;
+            coercion::text(types, &mut b.arm, tokens, &syntax.result, fold)?;
         }
         if let Some(expr) = otherwise {
-            coercion::text(types, &mut default, tokens, expr, optimize)?;
+            coercion::text(types, &mut default, tokens, expr, fold)?;
         }
     }
+    let closed = otherwise.is_none_or(super::closed::is_closed)
+        && branches.iter().all(|branch| {
+            super::closed::is_closed(&branch.condition) && super::closed::is_closed(&branch.result)
+        });
     let otherwise = default;
     let mut pretty = String::from("CASE");
     let mut diagnostic = String::from("(CASE");
@@ -154,8 +191,10 @@ pub(super) fn bind(
             .flat_map(|b| [&b.condition, &b.arm])
             .chain([&otherwise])
     };
-    let reduced = fields().any(|f| f.reduced);
-    let evaluation_failed = fields().any(|f| f.evaluation_failed);
+    // For a row-dependent CASE the executor first tries the constant subexpressions
+    // as a batch, before normalization drops any unreachable arms.
+    let mut reduced =
+        fields().any(|f| f.reduced) && (closed || !fields().any(|f| f.evaluation_failed));
     let mut arms = bound
         .iter()
         .map(|b| b.arm.expression.0.ty())
@@ -204,6 +243,18 @@ pub(super) fn bind(
         )
     };
     let value = build(false)?;
+    if fold
+        && !matches!(
+            &value,
+            ProjectValue::Call {
+                key: "SqlStdOperatorTable.CASE",
+                ..
+            }
+        )
+        && closed
+    {
+        reduced = true;
+    }
     let original = fields()
         .any(|f| f.before_evaluation.is_some())
         .then(|| build(true))
@@ -212,8 +263,36 @@ pub(super) fn bind(
         expression: (value, pretty, diagnostic),
         before_evaluation: original,
         reduced,
-        evaluation_failed,
+        evaluation_failed: evaluation_failed(&bound, &otherwise),
     })
+}
+
+/// Validation binds every arm. The executor can fail only in conditions and
+/// results that a row could reach.
+fn evaluation_failed(
+    branches: &[Branch<ProjectionExpression>],
+    otherwise: &ProjectionExpression,
+) -> bool {
+    use feldera_sql_rel_model::literals::LiteralValue;
+    for Branch { condition, arm } in branches {
+        if condition.evaluation_failed {
+            return true;
+        }
+        match &condition.expression.0 {
+            ProjectValue::Null(_)
+            | ProjectValue::Literal {
+                value: LiteralValue::Boolean { value: false },
+                ..
+            } => continue,
+            ProjectValue::Literal {
+                value: LiteralValue::Boolean { value: true },
+                ..
+            } => return arm.evaluation_failed,
+            _ if arm.evaluation_failed => return true,
+            _ => (),
+        }
+    }
+    otherwise.evaluation_failed
 }
 
 fn case_call(

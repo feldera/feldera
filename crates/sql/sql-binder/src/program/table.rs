@@ -22,6 +22,8 @@ pub(super) mod properties;
 mod scope;
 mod searched_case;
 use constants::apply_filtered_projection;
+pub(super) use filter::comparison::constant as constant_comparison;
+pub(super) use searched_case::constant as constant_case;
 pub(super) mod sets;
 pub(super) mod subquery;
 mod types;

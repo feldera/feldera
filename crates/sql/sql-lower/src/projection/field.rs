@@ -103,15 +103,10 @@ impl Field {
                 let [input] = arguments.as_slice() else {
                     return Err(Error("expected one projection CAST operand".into()));
                 };
-                if matches!(
+                if !matches!(
                     program.expressions.expressions[input.0 as usize].kind,
-                    ObjectKind::InputRef { .. }
-                ) || matches!(ty.kind, TypeKind::Decimal { .. })
-                    && !matches!(
-                        program.expressions.expressions[input.0 as usize].kind,
-                        ObjectKind::Literal { .. }
-                    )
-                {
+                    ObjectKind::Literal { .. }
+                ) {
                     return Computed::resolve(program, id)
                         .map(Box::new)
                         .map(Self::Computed);

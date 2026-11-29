@@ -1,6 +1,6 @@
 //! Hold a closed scalar until the surrounding projection chooses its folded or original form.
 
-use super::{ExpressionCheckpoint, ProjectValue, insert_operator};
+use super::{ExpressionCheckpoint, ProjectValue, TableOperand, insert_operator};
 use crate::{Failure, unsupported};
 use feldera_sql_rel_model::{
     TypeId,
@@ -13,6 +13,7 @@ use feldera_sql_rel_model::{
 };
 use std::rc::Rc;
 
+#[derive(Clone)]
 pub(in crate::program) struct ClosedScalar {
     pub(super) ty: TypeId,
     root: ExprId,
@@ -103,7 +104,64 @@ impl ExpressionCheckpoint {
     }
 }
 
+impl ProjectValue {
+    pub(in crate::program) fn simplify_literal_casts(&mut self) -> bool {
+        match self {
+            Self::Constant(scalar) => ClosedScalar::simplify_casts(scalar),
+            Self::Null(_) | Self::Integer { .. } | Self::Literal { .. } => true,
+            Self::Call {
+                key: "SqlStdOperatorTable.CAST",
+                arguments,
+                position,
+                ..
+            } => {
+                let [arg] = arguments.as_mut_slice() else {
+                    return false;
+                };
+                let literal = match arg {
+                    TableOperand::Computed(value) => value.simplify_literal_casts(),
+                    TableOperand::Integer { .. } | TableOperand::Null(_) => true,
+                    _ => false,
+                };
+                if literal {
+                    *position = ObjectPosition::Absent {};
+                }
+                literal
+            }
+            _ => false,
+        }
+    }
+}
+
 impl ClosedScalar {
+    /// RexSimplify rebuilds casts of literals when a CASE rewrite keeps the
+    /// converted value. Preserve positions on runtime calls and their inputs.
+    fn simplify_casts(scalar: &mut Rc<Self>) -> bool {
+        let mut id = scalar.root;
+        let mut casts = Vec::new();
+        loop {
+            match &scalar.expressions[id.0 as usize].kind {
+                ObjectKind::Literal { .. } => break,
+                ObjectKind::Call {
+                    operator,
+                    arguments,
+                } if let [input] = arguments.as_slice()
+                    && matches!(&scalar.operators[operator.0 as usize].1,
+                            OperatorObject::Builtin { key, .. } if key == "SqlStdOperatorTable.CAST") =>
+                {
+                    casts.push(id);
+                    id = *input;
+                }
+                _ => return false,
+            }
+        }
+        let scalar = Rc::make_mut(scalar);
+        for id in casts {
+            scalar.expressions[id.0 as usize].position = ObjectPosition::Absent {};
+        }
+        true
+    }
+
     pub(super) fn append(&self, program: &mut Program) -> ExprId {
         let first_operator = program.expressions.operators.len() as u32;
         for (signature, object) in &self.operators {

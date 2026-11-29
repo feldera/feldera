@@ -92,6 +92,19 @@ pub(super) struct Cell {
 }
 
 impl Cell {
+    pub(super) fn signed_integer(&self, width: IntegerWidth) -> Option<LiteralValue> {
+        let (LiteralValue::Character { value } | LiteralValue::Integer { value }) = &self.value
+        else {
+            return None;
+        };
+        let number = value.trim_matches(|c| c <= ' ').parse::<i64>().ok()?;
+        width
+            .contains_signed(number)
+            .then(|| LiteralValue::Integer {
+                value: number.to_string(),
+            })
+    }
+
     /// Calcite screens the alphabet before calling Java's decimal floating-point parser.
     pub(super) fn float_value(&self, flavor: FloatFlavor) -> Option<LiteralValue> {
         let text = match &self.value {

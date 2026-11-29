@@ -1,7 +1,7 @@
 //! Constant character and binary casts and predicates in SELECT projections.
 
 use super::{
-    ConstantOperand, graph,
+    ConstantFolding, ConstantOperand, graph,
     literal::{Cell, CellText},
     source::{DeclarationTokens, SqlDisplay},
     table::{MAX_STRING_PRECISION, null_cast_type},
@@ -87,6 +87,8 @@ fn cast(expr: &Expr, tokens: &DeclarationTokens) -> Result<Option<FoldedString>,
                     changed = true;
                     hex_bytes(&value)
                 }
+                LiteralValue::Integer { value } => value,
+                LiteralValue::Boolean { value } => if value { "TRUE" } else { "FALSE" }.into(),
                 _ => return Err(unsupported("expected character or binary CAST operand")),
             };
             LiteralValue::Character {
@@ -204,8 +206,9 @@ pub(super) fn projection(
     program: &mut Program,
     expr: &Expr,
     tokens: &DeclarationTokens,
-    fold: bool,
+    batch: ConstantFolding<'_>,
 ) -> Result<Option<ConstantOperand>, Failure> {
+    let fold = matches!(batch, ConstantFolding::Enabled(_));
     let (inner, enclosing) = without_parentheses(expr);
     if let Expr::Cast {
         kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
@@ -220,8 +223,15 @@ pub(super) fn projection(
             (&input.kind, &target),
             (TypeKind::Character { .. }, TypeKind::Binary { .. })
         );
-        if !fold || (encodes_text && input.needs_non_bmp_wrapper()) {
-            let display = if encodes_text {
+        let parses_integer = matches!(input.value, LiteralValue::Character { .. })
+            && matches!(target, TypeKind::Integer { signed: true, .. });
+        if parses_integer || !fold || (encodes_text && input.needs_non_bmp_wrapper()) {
+            let scalar_to_text = matches!(target, TypeKind::Character { .. })
+                && matches!(
+                    input.value,
+                    LiteralValue::Integer { .. } | LiteralValue::Boolean { .. }
+                );
+            let display = if encodes_text || scalar_to_text || parses_integer {
                 let postfix = *kind == CastKind::DoubleColon;
                 let mut display = SqlDisplay::literal(&input.text);
                 display.pretty = spelling.cast(&display.pretty, true, postfix);
@@ -245,6 +255,16 @@ pub(super) fn projection(
                 }
                 display
             };
+            if parses_integer
+                && !input.needs_non_bmp_wrapper()
+                && let ConstantFolding::Enabled(failed) = batch
+                && let TypeKind::Integer { width, .. } = target
+            {
+                if let Some(value) = input.signed_integer(width) {
+                    return Ok(Some(folded(program, target, value, display, true)));
+                }
+                failed.set(true);
+            }
             let ty = graph::insert_type(
                 &mut program.table.type_table,
                 SqlType {

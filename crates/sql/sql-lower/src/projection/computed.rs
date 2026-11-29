@@ -265,6 +265,23 @@ impl Operand {
             Self::Call(call) => call.lower(ids, parameter),
         }
     }
+
+    fn lower_cast_source(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
+        let source = self.lower(ids, row)?;
+        if matches!(self, Self::Call(call) if call.result.needs_clone())
+            && matches!(
+                source["class"].as_str(),
+                Some("DBSPCastExpression" | "DBSPApplyExpression")
+            )
+        {
+            let mut cloned = ids.node("DBSPCloneExpression", &source["position"]);
+            cloned["type"] = crate::view::reference(&source["type"])?;
+            cloned["expression"] = source;
+            Ok(cloned)
+        } else {
+            Ok(source)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +447,14 @@ impl Computed {
             ("SqlStdOperatorTable.CAST" | "SqlLibraryOperators.SAFE_CAST", [arg]) => {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
+                let widens_nullability =
+                    !safe && !input.nullable && result.nullable && input.kind == result.kind;
+                let widens_integer = !safe
+                    && matches!((&input.kind, &result.kind),
+                    (TypeKind::Integer { signed: true, width: from },
+                     TypeKind::Integer { signed: true, width: to }) if from.bits() < to.bits());
+                let encodes_text = matches!(input.kind, TypeKind::Character { .. })
+                    && matches!(result.kind, TypeKind::Binary { .. });
                 let castable_literal = matches!(source.kind, ObjectKind::Literal { .. })
                     && (safe
                         || matches!(input.kind, TypeKind::Integer { signed: true, .. })
@@ -457,12 +482,14 @@ impl Computed {
                     source.ty,
                     expr.ty,
                 );
-                (array_cast
+                (widens_nullability
+                    || widens_integer
+                    || array_cast
                     || matches!(source.kind, ObjectKind::InputRef { .. })
                     || input.kind.is_scalar_variant_cast_to(&result.kind)
                     || castable_literal
-                    || (matches!(input.kind, TypeKind::Character { .. })
-                        && matches!(result.kind, TypeKind::Binary { .. }))
+                    || matches!(result.kind, TypeKind::Character { .. })
+                    || encodes_text
                     || ((safe
                         || matches!(
                             result.kind,
@@ -476,11 +503,10 @@ impl Computed {
                         ))
                         && program.non_bmp_literal_input(*arg).is_some()))
                     && (position.is_some()
+                        || !safe && (castable_literal || encodes_text)
                         || input.kind.is_scalar_variant_cast_to(&result.kind)
-                        || (!safe
-                            && !input.nullable
-                            && result.nullable
-                            && input.kind == result.kind))
+                        || widens_nullability
+                        || widens_integer)
                     && (!safe || result.nullable)
                     && (!input.nullable || result.nullable)
                     && (array_cast || input.kind.supports_column_cast_to(&result.kind))
@@ -1955,18 +1981,7 @@ impl Computed {
                 safe,
                 ..
             } => {
-                let mut source = argument.lower(ids, parameter)?;
-                if matches!(argument, Operand::Call(call) if call.result.needs_clone())
-                    && matches!(
-                        source["class"].as_str(),
-                        Some("DBSPCastExpression" | "DBSPApplyExpression")
-                    )
-                {
-                    let mut cloned = ids.node("DBSPCloneExpression", &source["position"]);
-                    cloned["type"] = crate::view::reference(&source["type"])?;
-                    cloned["expression"] = source;
-                    source = cloned;
-                }
+                let source = argument.lower_cast_source(ids, parameter)?;
                 if cast_operand {
                     let ty = self.result.node(ids);
                     let mut expr = cast(ids, &self.position, source, ty);

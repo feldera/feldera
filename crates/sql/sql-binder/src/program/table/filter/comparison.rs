@@ -360,6 +360,47 @@ impl<'a> Comparison<'a> {
     }
 }
 
+pub(in crate::program) fn constant(
+    program: &mut feldera_sql_rel_model::program::Program,
+    expression: &Expr,
+    tokens: &DeclarationTokens,
+    enclosing: usize,
+    fold: bool,
+) -> Result<Option<crate::program::ConstantOperand>, Failure> {
+    use crate::program::{ConstantOperand, graph::compose_expression, source::SqlDisplay};
+    let Some(comparison) = Comparison::parse(expression) else {
+        return Ok(None);
+    };
+    if ![comparison.left, comparison.right].into_iter().all(|arg| {
+        Cell::numeric_operand(crate::program::without_parentheses(arg).0)
+            .is_ok_and(|cell| matches!(cell.kind, TypeKind::Integer { signed: true, .. }))
+    }) {
+        return Ok(None);
+    }
+    let types = &mut program.table.type_table;
+    let arithmetic = super::super::arithmetic::Arithmetic {
+        tokens,
+        reduce_constants: fold,
+    };
+    let predicate = comparison.bind(
+        types,
+        &|_| Err(unsupported("expected an integer literal")),
+        &arithmetic,
+        enclosing,
+        QuerySpelling::Validated,
+        Context::Scalar,
+    )?;
+    let (value, pretty, diagnostic) = predicate.into_scalar(types);
+    let folded = matches!(value, ProjectValue::Literal { .. });
+    Ok(Some(ConstantOperand {
+        ty: value.ty(),
+        root: compose_expression(program, &value, &[]),
+        folded,
+        reduction_changed: folded,
+        display: SqlDisplay::scalar(pretty, diagnostic),
+    }))
+}
+
 fn compare(key: &str, ordering: std::cmp::Ordering) -> Option<bool> {
     Some(match key {
         "SqlStdOperatorTable.EQUALS" => ordering.is_eq(),

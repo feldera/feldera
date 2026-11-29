@@ -184,6 +184,7 @@ pub(super) fn case(
         kept.pop();
     }
     if kept.is_empty() {
+        default.simplify_literal_casts();
         return Ok(as_output(&default.into(), result));
     }
     if matches!(types.types[result.0 as usize].kind, TypeKind::Boolean {}) {
