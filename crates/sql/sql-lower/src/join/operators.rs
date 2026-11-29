@@ -14,7 +14,7 @@ use crate::{
     Error,
 };
 use feldera_sql_ir::{
-    Circuit, CircuitEditor, ExpressionId, Field, NodeId, OperatorKind, OutputPort, TypeId,
+    CircuitEditor, ExpressionId, Field, NodeId, OperatorKind, OutputPort, TypeId,
 };
 use feldera_sql_rel_model::relation_properties::JoinKind;
 use serde_json::{json, Value};
@@ -175,10 +175,18 @@ pub(super) fn lower(
     origin: &Value,
     cast_types: Vec<Value>,
 ) -> Result<(u64, u64), Error> {
-    let graph = Circuit::from_json(checkpoint["circuit"].clone())?;
-    let (arena, roots) = graph.clone().with_inner_roots(cast_types)?;
-    let mut edit = CircuitEditor::new(arena);
-    let mut roots = roots.into_iter();
+    let input_id = |stream: &Stream| {
+        stream
+            .operator
+            .as_u64()
+            .ok_or_else(|| Error("missing join input operator".into()))
+    };
+    let ports = [input_id(inputs[0])?, input_id(inputs[1])?];
+    let mut fragment = ids
+        .operators
+        .fragment(&checkpoint["circuit"], &ports, cast_types)?;
+    let edit = &mut fragment.editor;
+    let mut roots = fragment.roots.iter().copied();
     let result_row = roots.next().map(|id| edit.type_id(id)).transpose()?;
     let mut left_keys = Vec::with_capacity(predicate.keys.len());
     let mut right_keys = Vec::with_capacity(predicate.keys.len());
@@ -203,8 +211,8 @@ pub(super) fn lower(
         .ok_or_else(|| Error("missing generated name counter".into()))?;
     let position = &predicate.position;
     let mut operators = Vec::new();
-    let mut left = Input::read(&edit, inputs[0], &left_keys)?;
-    let mut right = Input::read(&edit, inputs[1], &right_keys)?;
+    let mut left = Input::read(edit, inputs[0], &left_keys)?;
+    let mut right = Input::read(edit, inputs[1], &right_keys)?;
     let original = [left, right];
     let left_width = edit.node(left.row.into())?.edges("tupFields")?.len();
     for (input, tests, offset) in [
@@ -212,31 +220,24 @@ pub(super) fn lower(
         (&mut right, &predicate.tests.right, left_width),
     ] {
         if !tests.is_empty() {
-            input.operator = super::residual::filter(
-                &mut edit,
-                ids,
-                input.operator,
-                tests,
-                offset,
-                None,
-                &mut next,
-            )?;
+            input.operator =
+                super::residual::filter(edit, ids, input.operator, tests, offset, None, &mut next)?;
             operators.push(input.operator);
         }
     }
     for input in [&mut left, &mut right] {
-        operators.extend(input.filter_keys(&mut edit, KeyFilter::NonNull, position, &mut next)?);
+        operators.extend(input.filter_keys(edit, KeyFilter::NonNull, position, &mut next)?);
     }
-    let left = index(&mut edit, &left, IndexMode::Equality, position, &mut next)?;
+    let left = index(edit, &left, IndexMode::Equality, position, &mut next)?;
     let filtered_right = right;
-    let right = index(&mut edit, &right, IndexMode::Equality, position, &mut next)?;
+    let right = index(edit, &right, IndexMode::Equality, position, &mut next)?;
     operators.extend([left.operator, right.operator]);
     let (last, output) = if kind == JoinKind::Left
         && predicate.tests.left.is_empty()
         && predicate.tests.pair.is_empty()
     {
         left::lower(
-            &mut edit,
+            edit,
             [original[0], filtered_right],
             predicate.is_unconditional(),
             result_row.expect("left join has a declared result"),
@@ -247,7 +248,7 @@ pub(super) fn lower(
     } else {
         let indexes = [&left, &right];
         let matched = matched_rows(
-            &mut edit,
+            edit,
             ids,
             indexes,
             predicate,
@@ -259,7 +260,7 @@ pub(super) fn lower(
         let mut summands = vec![port(matched.last)];
         if matches!(kind, JoinKind::Full | JoinKind::Right | JoinKind::Left) {
             let mut unmatched = full::Unmatched {
-                edit: &mut edit,
+                edit,
                 result: result_row.expect("outer join has a declared result"),
                 position,
                 next: &mut next,
@@ -268,7 +269,7 @@ pub(super) fn lower(
             summands.extend(unmatched.rows(kind, original, indexes, &predicate.tests, &matched)?);
         }
         let sum = edit.append_operator(
-            graph.root_id(),
+            edit.circuit().root_id(),
             matched.last,
             OperatorKind::Sum,
             &summands,
@@ -299,7 +300,11 @@ pub(super) fn lower(
         )),
     )?;
     operators.push(last);
-    let operators = edit.circuit().additional_operators(&graph, &operators)?;
+    let last_inner = edit
+        .circuit()
+        .last_inner_id()
+        .expect("join has an output type");
+    let operators = fragment.emit(&operators)?;
     checkpoint["circuit"]["allOperators"]
         .as_array_mut()
         .expect("system operators")
@@ -308,11 +313,6 @@ pub(super) fn lower(
     let (NodeId::Outer(op), NodeId::Inner(ty)) = (last, output.into()) else {
         unreachable!("typed join graph")
     };
-    ids.after_subgraph(
-        op,
-        edit.circuit()
-            .last_inner_id()
-            .expect("join has an output type"),
-    );
+    ids.after_subgraph(op, last_inner);
     Ok((op, ty))
 }

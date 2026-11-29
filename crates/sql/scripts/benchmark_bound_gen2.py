@@ -148,6 +148,8 @@ def benchmark(args):
         "scope": "Fresh process per stage, warmed filesystem, ends at artifact emission",
     }
     profile["stages"] = stages(args.rust_lowering, args.rust_optimizer_passes, args.engine)
+    if args.rust_lowering:
+        profile["frontend_transport"] = "In-process Rust binding and lowering through S2"
     if args.supervised:
         profile.update(driver_mode="supervised", java_assertions=False,
                        scope="Fresh supervised SQL process through artifact publication")
@@ -197,7 +199,8 @@ def benchmark(args):
                 else:
                     candidate_times = compile_program(
                         source, candidate, args.driver, args.classpath, args.revision,
-                        args.rust_lowering, args.rust_optimizer_passes, args.engine, args.incremental, args.pipeline_profile
+                        args.rust_lowering, args.rust_optimizer_passes, args.engine, args.incremental, args.pipeline_profile,
+                        keep_bound_checkpoint=False,
                     )
                     elapsed[mode] = candidate_times["end_to_end"]
                 if args.classic_build_target:

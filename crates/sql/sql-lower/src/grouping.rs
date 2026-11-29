@@ -14,7 +14,7 @@ use super::{
     view::{Query, Stream},
     Error,
 };
-use feldera_sql_ir::{Circuit, CircuitEditor, Field as IrField, NodeId, OperatorKind, OutputPort};
+use feldera_sql_ir::{Field as IrField, NodeId, OperatorKind, OutputPort};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
     relation_properties::{OptionalName, Properties},
@@ -151,9 +151,11 @@ pub(super) fn lower(
             output_type: json!({"node":output_type}),
         });
     }
-    let graph = Circuit::from_json(checkpoint["circuit"].clone())?;
-    let body = graph.root_id();
-    let mut editor = CircuitEditor::new(graph.clone());
+    let mut fragment = ids
+        .operators
+        .fragment(&checkpoint["circuit"], &[source_op], [])?;
+    let editor = &mut fragment.editor;
+    let body = editor.circuit().root_id();
     let port = |operator| OutputPort {
         operator,
         number: 0,
@@ -201,9 +203,7 @@ pub(super) fn lower(
     )?;
     // Other views and INSERTs may already own relation IDs. Number
     // provenance once after all statements have attached their origins.
-    let operators = editor
-        .circuit()
-        .additional_operators(&graph, &[map, distinct])?;
+    let operators = fragment.emit(&[map, distinct])?;
     checkpoint["circuit"]["allOperators"]
         .as_array_mut()
         .expect("system operators")

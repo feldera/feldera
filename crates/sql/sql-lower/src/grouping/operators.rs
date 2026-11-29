@@ -7,8 +7,7 @@ use crate::{
     Error,
 };
 use feldera_sql_ir::{
-    Circuit, CircuitEditor, ExpressionId, Field, InnerKind, NodeId, OperatorKind as Op, OutputPort,
-    TypeId,
+    CircuitEditor, ExpressionId, Field, InnerKind, NodeId, OperatorKind as Op, OutputPort, TypeId,
 };
 use feldera_sql_rel_model::{catalog::CatalogSchema, TypeTable};
 use serde_json::{json, Value};
@@ -32,23 +31,22 @@ impl Grouping<'_> {
         relation: &Value,
     ) -> Result<(u64, u64), Error> {
         let position = range(0, 0, 0, 0);
-        let graph = Circuit::from_json(checkpoint["circuit"].clone())?;
         let output_row = RowLayout::new(self.output, types)?.tuple(ids, &position, true);
         let input_row = RowLayout::new(self.input, types)?.tuple(ids, &position, true);
-        let (arena, roots) = graph.clone().with_inner_roots([output_row, input_row])?;
-        let mut edit = CircuitEditor::new(arena);
+        let mut fragment = ids.operators.fragment(
+            &checkpoint["circuit"],
+            &[input_operator],
+            [output_row, input_row],
+        )?;
+        let roots = &fragment.roots;
+        let edit = &mut fragment.editor;
+        let body = edit.circuit().root_id();
         let output = edit.type_id(roots[0])?;
         let input = edit.type_id(roots[1])?;
         let mut next = checkpoint["next_generated_name"]
             .as_u64()
             .ok_or_else(|| Error("missing generated name counter".into()))?;
-        let indexed = index_input(
-            &mut edit,
-            input,
-            self.keys,
-            self.input.columns.len(),
-            &mut next,
-        )?;
+        let indexed = index_input(edit, input, self.keys, self.input.columns.len(), &mut next)?;
         let mut operators = Vec::new();
         let mut input_port = NodeId::Outer(input_operator);
         let mut append = |edit: &mut CircuitEditor,
@@ -56,7 +54,7 @@ impl Grouping<'_> {
                           fields: Vec<(&'static str, Field)>|
          -> Result<NodeId, Error> {
             let op = edit.append_operator(
-                graph.root_id(),
+                body,
                 input_port,
                 kind,
                 &[OutputPort {
@@ -70,7 +68,7 @@ impl Grouping<'_> {
             Ok(op)
         };
         let index = append(
-            &mut edit,
+            edit,
             Op::MapIndex,
             vec![
                 ("outputType", edge(indexed.stream)),
@@ -80,7 +78,7 @@ impl Grouping<'_> {
         let origin_id = ids.next_origin();
         edit.set_intermediate_origin(index, Some(json!({"id":origin_id,"kind":"IntermediateRel","position":position,"positions":[],"relation":relation})))?;
         let fold = aggregate_list(
-            &mut edit,
+            edit,
             input,
             output,
             indexed.key,
@@ -89,7 +87,7 @@ impl Grouping<'_> {
             &position,
         )?;
         append(
-            &mut edit,
+            edit,
             Op::StreamAggregate,
             vec![
                 ("aggregate", edge(fold.list)),
@@ -98,7 +96,7 @@ impl Grouping<'_> {
         )?;
 
         let flatten = flatten_result(
-            &mut edit,
+            edit,
             indexed.global_key,
             fold.row,
             output,
@@ -108,7 +106,7 @@ impl Grouping<'_> {
         )?;
         let mut stream = edit.zset_type(output)?;
         append(
-            &mut edit,
+            edit,
             Op::Map,
             vec![("outputType", edge(stream)), ("function", edge(flatten))],
         )?;
@@ -124,17 +122,17 @@ impl Grouping<'_> {
             let default = edit.tuple_expr(output.into(), false, &empty)?;
             stream = edit.zset_type(edit.expression_type(default)?)?;
             append(
-                &mut edit,
+                edit,
                 Op::AggregateZero,
                 vec![("outputType", edge(stream)), ("function", edge(default))],
             )?;
         }
-        let sum = append(&mut edit, Op::Sum, vec![("outputType", edge(stream))])?;
+        let sum = append(edit, Op::Sum, vec![("outputType", edge(stream))])?;
         for op in &operators[1..operators.len() - 1] {
             edit.set_intermediate_origin(*op, Some(json!({"ref":origin_id})))?;
         }
         edit.set_intermediate_origin(sum, Some(json!({"id":ids.next_origin(),"kind":"LastRel","position":position,"positions":[],"relation":{"ref":relation["id"]}})))?;
-        let additional = edit.circuit().additional_operators(&graph, &operators)?;
+        let additional = fragment.emit(&operators)?;
         checkpoint["circuit"]["allOperators"]
             .as_array_mut()
             .expect("system operators")

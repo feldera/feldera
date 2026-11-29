@@ -403,6 +403,7 @@ pub fn lower_program(
             }
         }
     }
+    drop(ids);
     origin_order::assign(graph)?;
     let circuit = Circuit::from_json(graph.take()).map_err(|e| Error(e.to_string()))?;
     circuit.provenance().map_err(|e| Error(e.to_string()))?;

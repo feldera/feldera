@@ -70,7 +70,8 @@ def stages(rust_lowering, rust_optimizer_passes, engine="gen2"):
 
 
 def compile_program(source, output, driver, classpath, revision, rust_lowering=False,
-                    rust_optimizer_passes=False, engine="gen2", incremental=False, pipeline_profile=False):
+                    rust_optimizer_passes=False, engine="gen2", incremental=False, pipeline_profile=False,
+                    *, keep_bound_checkpoint=True):
     profile = CompilationProfile(engine, incremental, pipeline_profile)
     library = optimizer_library(driver) if rust_optimizer_passes else None
     output.mkdir()
@@ -87,7 +88,9 @@ def compile_program(source, output, driver, classpath, revision, rust_lowering=F
 
     start = time.perf_counter_ns()
     bound = output / "bound.json"
-    run("rust_parse_and_bind", [driver, "--engine", engine, *profile.flags(rust=True), "--emit-s1", source], bound)
+    frontend = [driver, "--engine", engine, *profile.flags(rust=True)]
+    if not rust_lowering or keep_bound_checkpoint:
+        run("rust_parse_and_bind", [*frontend, "--emit-s1", source], bound)
     middle = output / "lowered"
     lowered = middle / "s2.json"
     java = ["java", "-ea", "-cp", classpath]
@@ -97,7 +100,10 @@ def compile_program(source, output, driver, classpath, revision, rust_lowering=F
     engine_flags.extend(profile.flags(rust=False))
     if rust_lowering:
         middle.mkdir()
-        run("rust_lower", [driver, "--lower-s1", revision, revision, bound], lowered)
+        if keep_bound_checkpoint:
+            run("rust_lower", [driver, "--lower-s1", revision, revision, bound], lowered)
+        else:
+            run("rust_parse_bind_and_lower", [*frontend, "--emit-s2", revision, revision, source], lowered)
     elif rust_optimizer_passes:
         run("java_lower", [*replay, "S2"])
     else:

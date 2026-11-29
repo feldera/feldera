@@ -4,6 +4,35 @@ These experiments compare direct Java compilation with compiler stages split
 across Java and Rust. P3 requires hybrid p95 latency of at most 1.2× direct
 Java p95 on representative workloads.
 
+## Repeated Nexmark queries, 2026-11-29
+
+Each copy declares three independent input tables and runs Q1, Q2, Q3, Q4,
+Q10, Q17 and Q20. Generate the 224-view program with
+`python3 crates/sql/scripts/generate_nexmark_scale.py 32 > scale.sql`.
+The workload increases the size of a single compilation while keeping each
+query's join depth and expressions fixed.
+
+| Views | Gen-2 S2 bytes | SQL to S2, previous (s, one run) | SQL to S2, indexed lowering (s, three runs) | SQL to Gen-2 artifact, direct Java / hybrid (s, medians) |
+|---:|---:|---:|---:|---:|
+| 7 | 501,260 | 0.06 | 0.020–0.023 | |
+| 56 | 3,921,470 | 1.57 | 0.133–0.138 | |
+| 224 | 15,733,201 | 17.62 | 0.530–0.541 | 2.544 / 6.183 |
+| 896 | 63,419,781 | 240.46 | 2.356–2.407 | 6.514 / 26.620 |
+
+The release Rust driver ran `--engine gen2 --pipeline-profile --emit-s2` on
+macOS ARM64 with rustc 1.99.0. Every S2 output matched the earlier driver's
+bytes. Joins and aggregates previously decoded the growing circuit at each
+insertion. Indexed lowering reads each appended definition once and builds
+each new operator using its input ports and type dependencies.
+
+The artifact measurements used `benchmark_bound_gen2.py` with
+`--pipeline-profile --rust-lowering --rust-optimizer-passes --warmups 1 --samples 3`.
+The hybrid starts a JVM for optimization. Each pair passed the circuit, schema,
+dataflow and diagnostic comparisons. The 896-view run overlapped background
+compilation, and its direct Java samples ranged from 6 to 15 seconds.
+Three pairs support a scaling check only. Experiments on more complex queries
+and with a standalone Rust optimizer remain open.
+
 ## Cold compilation across output modes, 2026-11-25
 
 Build `21022dda5` compiled all eight frozen SQL workloads with direct Java and

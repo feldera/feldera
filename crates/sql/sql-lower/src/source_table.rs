@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 pub(super) use type_declaration::declare_record;
 
 pub(super) struct Ids {
+    pub(super) operators: feldera_sql_ir::AppendIndex,
     inner: u64,
     operator: u64,
     relations: Vec<usize>,
@@ -61,6 +62,7 @@ impl Ids {
             })
             .collect();
         Self {
+            operators: Default::default(),
             inner: next(graph),
             plan,
             relations: relation_ids(program),

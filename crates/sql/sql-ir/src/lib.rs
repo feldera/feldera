@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+mod append;
+pub use append::{AppendIndex, OperatorFragment};
 pub mod build;
 mod coalesce;
 mod prune;

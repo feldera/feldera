@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub struct CircuitEditor {
     pub(super) circuit: Circuit,
     next: Option<u64>,
+    outer_floor: u64,
     changed: BTreeSet<NodeId>,
     rewired: BTreeSet<NodeId>,
     implicit_outputs: BTreeMap<crate::OutputPort, NodeId>,
@@ -18,7 +19,9 @@ pub struct CircuitEditor {
     singletons: HashMap<(crate::TypeKind, bool), NodeId>,
 }
 
-fn singleton_entry((&id, node): (&NodeId, &Node)) -> Option<((crate::TypeKind, bool), NodeId)> {
+pub(super) fn singleton_entry(
+    (&id, node): (&NodeId, &Node),
+) -> Option<((crate::TypeKind, bool), NodeId)> {
     let InnerKind::Type(kind) = node.inner_kind()? else {
         return None;
     };
@@ -41,6 +44,7 @@ impl CircuitEditor {
         };
         let singletons = circuit.nodes.iter().filter_map(singleton_entry).collect();
         Self {
+            outer_floor: 0,
             singletons,
             circuit,
             next,
@@ -49,6 +53,17 @@ impl CircuitEditor {
             implicit_outputs: BTreeMap::new(),
             source_positions: BTreeMap::new(),
         }
+    }
+
+    /// Continue allocating in the enclosing circuit's identity space while
+    /// editing only the input ports and types needed by a lowering operation.
+    pub(super) fn for_append(circuit: Circuit, last_outer: u64, last_inner: Option<u64>) -> Self {
+        let mut editor = Self::new(circuit);
+        editor.outer_floor = last_outer;
+        if let Some(last) = last_inner {
+            editor.next = editor.next.zip(last.checked_add(1)).map(|(a, b)| a.max(b));
+        }
+        editor
     }
 
     /// Import scalar expressions compiled against this editor's row variables.
@@ -89,7 +104,7 @@ impl CircuitEditor {
         self.next = self
             .circuit
             .last_inner_id()
-            .map_or(Some(0), |id| id.checked_add(1));
+            .map_or(Some(next), |id| id.checked_add(1).map(|n| n.max(next)));
         roots.into_iter().map(|id| self.expression(id)).collect()
     }
 
@@ -922,14 +937,22 @@ impl CircuitEditor {
 }
 
 impl CircuitEditor {
-    pub(crate) fn reserve_outer_ids(&self, count: usize) -> Result<(), Error> {
-        let count =
-            u64::try_from(count).map_err(|_| Error::new("outer node identity exhausted"))?;
+    fn last_outer_id(&self) -> u64 {
         self.circuit
             .nodes
             .range(..=NodeId::Outer(u64::MAX))
             .next_back()
-            .and_then(|(id, _)| id.number().checked_add(count))
+            .expect("circuit has a root")
+            .0
+            .number()
+            .max(self.outer_floor)
+    }
+
+    pub(crate) fn reserve_outer_ids(&self, count: usize) -> Result<(), Error> {
+        let count =
+            u64::try_from(count).map_err(|_| Error::new("outer node identity exhausted"))?;
+        self.last_outer_id()
+            .checked_add(count)
             .ok_or_else(|| Error::new("outer node identity exhausted"))?;
         Ok(())
     }
@@ -940,15 +963,7 @@ impl CircuitEditor {
             .inner_kind()
             .ok_or_else(|| Error::new("a declaration requires an inner item"))?;
         self.reserve_outer_ids(1)?;
-        let last = self
-            .circuit
-            .nodes
-            .range(..=NodeId::Outer(u64::MAX))
-            .next_back()
-            .expect("circuit has a root")
-            .0
-            .number();
-        let id = NodeId::Outer(last + 1);
+        let id = NodeId::Outer(self.last_outer_id() + 1);
         let root = self.circuit.root_id();
         let Some(Field::Array(list)) = self
             .circuit
@@ -1032,11 +1047,8 @@ impl CircuitEditor {
             crate::wire::check_links(value, &self.circuit.nodes)?;
         }
         let next = self
-            .circuit
-            .nodes
-            .range(..=NodeId::Outer(u64::MAX))
-            .next_back()
-            .and_then(|(n, _)| n.number().checked_add(1))
+            .last_outer_id()
+            .checked_add(1)
             .ok_or_else(|| Error::new("outer node identity exhausted"))?;
         let id = NodeId::Outer(next);
         self.circuit
