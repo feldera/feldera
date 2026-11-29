@@ -301,15 +301,32 @@ pub(super) fn bind(
             });
         }
     }
-    let mut condition = condition::bind(program, on, inputs, physical_kind, &fields, tokens)?;
-    let selection = selection::Selection::bind(
-        program,
-        select.selection.as_ref(),
-        inputs,
-        &fields,
-        physical_kind,
-        tokens,
-    )?;
+    // A WHERE on a Cartesian product can supply both its join keys and its
+    // input filters. Retain the clause spelling for the validated SQL text.
+    let cartesian = on.is_none() && physical_kind == JoinKind::Inner;
+    let selection_expr = select.selection.as_ref();
+    let (join_expr, clause) = if cartesian {
+        (selection_expr, selection::Clause::Where(physical_kind))
+    } else {
+        (on, selection::Clause::On(physical_kind))
+    };
+    let mut condition = condition::bind(program, join_expr, inputs, clause, &fields, tokens)?;
+    let selection = if cartesian {
+        selection::Selection {
+            filters: std::mem::take(&mut condition.filters),
+            sql: condition.sql.take(),
+            kind: physical_kind,
+        }
+    } else {
+        selection::Selection::bind(
+            program,
+            selection_expr,
+            inputs,
+            &fields,
+            physical_kind,
+            tokens,
+        )?
+    };
     let reduced = selection.kind;
     let mut sql_fields = fields.clone();
     if swapped {
@@ -335,7 +352,14 @@ pub(super) fn bind(
     // Constant substitution uses the validated join. A subsequent reduction
     // may push more ON predicates down without making them SELECT constants.
     if reduced != physical_kind && condition.has_residual {
-        condition = condition::bind(program, on, inputs, reduced, &fields, tokens)?;
+        condition = condition::bind(
+            program,
+            on,
+            inputs,
+            selection::Clause::On(reduced),
+            &fields,
+            tokens,
+        )?;
     }
     if selection.filters.iter().any(|selection| {
         selection.filters_input() && condition.filters.iter().any(|on| on.side == selection.side)
@@ -412,15 +436,18 @@ pub(super) fn bind(
         let columns = render_projection(&projection, quoted);
         let left = left.sql(quoted);
         let right = right.sql(quoted);
-        let tail = if quoted {
-            &condition.sql.pretty
-        } else {
-            &condition.sql.diagnostic
-        };
         let mut sql = format!(
-            "{} {columns}\nFROM {left}{separator}{right}{tail}",
+            "{} {columns}\nFROM {left}{separator}{right}",
             crate::program::select_keyword(select)
         );
+        if let Some(text) = &condition.sql {
+            sql.push_str(" ON ");
+            sql.push_str(if quoted {
+                &text.pretty
+            } else {
+                &text.diagnostic
+            });
+        }
         if let Some(text) = &selection.sql {
             sql.push_str("\nWHERE ");
             sql.push_str(if quoted {

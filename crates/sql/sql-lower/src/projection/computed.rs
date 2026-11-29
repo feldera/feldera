@@ -664,12 +664,18 @@ impl Computed {
                 let lhs = ty(left);
                 let rhs = ty(right);
                 operation_nullable = lhs.nullable || rhs.nullable;
-                if !matches!(lhs.kind, TypeKind::Integer { signed: true, .. })
-                    || lhs.kind != rhs.kind
+                if !matches!(
+                    lhs.kind,
+                    TypeKind::Integer { signed: true, .. }
+                        | TypeKind::Date {}
+                        | TypeKind::Time { .. }
+                        | TypeKind::Timestamp { .. }
+                ) || lhs.kind != rhs.kind
                     || (!result.nullable && operation_nullable)
                 {
                     return Err(Error(
-                        "projected comparison requires matching signed integers".into(),
+                        "projected comparison requires matching integer or temporal operands"
+                            .into(),
                     ));
                 }
                 Call::Comparison {

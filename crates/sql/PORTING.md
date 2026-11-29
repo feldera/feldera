@@ -352,6 +352,15 @@ a known column value while retaining its SQL type. All four additional
 frozen programs, including the three Nexmark Q20 submissions, matched
 direct Java binding and independent S2 lowering in classic and Gen-2.
 
+A WHERE over a Cartesian product can supply equality keys and comparisons
+between its inputs. A temporal BETWEEN uses the same input reference for
+both inclusive comparisons. Six directed join plans, including the bid
+time bounds in Nexmark Q4, matched Java binding and independent S2 lowering
+and replayed through S3 in classic and Gen-2. A separate 50-case Gen-2
+matrix exercised integer, DATE, TIME and TIMESTAMP bounds, NULLs and input
+filters. All 48 bound cases matched through S3. Two predicates still need
+support for disjunction or repeated join keys.
+
 Nexmark Q3 filters auctions by category and people by state before joining
 on seller ID. Rust binds the alternative state names to an ordered set and
 lowers it to a balanced tree of nullable comparisons. The frozen Q3 program

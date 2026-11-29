@@ -1,6 +1,8 @@
 //! Bind equality keys in SQL operand order. Calcite flattens conjunctions
 //! in Rex while retaining the SQL grouping in its diagnostic text.
 
+mod ordered;
+
 use super::{
     DeclarationTokens, Expr, Failure, Field, Input, ProjectInput, ProjectValue, QueryText,
     render_column, resolve,
@@ -15,7 +17,6 @@ use crate::{
         table::filter::{Predicate, boolean, range},
     },
 };
-use feldera_sql_rel_model::relation_properties::JoinKind;
 use feldera_sql_rel_model::{
     diagnostics::FrontendWarning, expression_objects::ObjectPosition, literals::LiteralValue,
     program::Program, relation_metadata::Coordinates, types::TypeKind,
@@ -25,7 +26,7 @@ use std::collections::{BTreeMap, HashSet};
 
 pub(super) struct Condition {
     pub(super) value: ProjectValue,
-    pub(super) sql: QueryText,
+    pub(super) sql: Option<QueryText>,
     pub(super) warnings: Vec<FrontendWarning>,
     pub(super) filters: Vec<JoinFilter>,
     pub(super) has_residual: bool,
@@ -42,23 +43,22 @@ pub(super) fn bind(
     program: &mut Program,
     expr: Option<&Expr>,
     inputs: [&Input; 2],
-    kind: JoinKind,
+    clause: Clause,
     fields: &[Field<'_>],
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Condition, Failure> {
     let Some(expr) = expr.filter(
         |e| !matches!(without_parentheses(e).0, Expr::Value(v) if v.value == Value::Boolean(true)),
     ) else {
-        let sql = if expr.is_some() { " ON TRUE" } else { "" };
         return Ok(Condition {
             value: ProjectValue::Literal {
                 ty: insert_type(&mut program.table.type_table, boolean(false)),
                 value: LiteralValue::Boolean { value: true },
             },
-            sql: QueryText {
-                pretty: sql.into(),
-                diagnostic: sql.into(),
-            },
+            sql: expr.map(|_| QueryText {
+                pretty: "TRUE".into(),
+                diagnostic: "TRUE".into(),
+            }),
             warnings: vec![],
             filters: vec![],
             has_residual: false,
@@ -71,7 +71,10 @@ pub(super) fn bind(
             terms.push(term);
             return Ok(sql);
         }
-        let filter = JoinFilter::bind(program, term, inputs, fields, Clause::On(kind), tokens)?;
+        if let Some(sql) = ordered::bind(program, term, fields, tokens, &mut terms)? {
+            return Ok(sql);
+        }
+        let filter = JoinFilter::bind(program, term, inputs, fields, clause, tokens)?;
         let (pretty, diagnostic) = filter.predicate.render();
         let sql = QueryText {
             pretty: pretty.into(),
@@ -95,10 +98,19 @@ pub(super) fn bind(
                     warning: None,
                 });
             }
+        } else if filter.empty() {
+            filters.push(filter);
         } else if filter.filters_input() {
-            if let Some(index) = filters.iter().position(|prior| prior.side == filter.side) {
+            if let Some(index) = filters
+                .iter()
+                .position(|prior| prior.filters_input() && prior.side == filter.side)
+            {
                 let prior = filters.remove(index);
-                filters.insert(index, prior.combine_bounds(filter, range::Context::Join)?);
+                let context = match clause {
+                    Clause::On(_) => range::Context::Join,
+                    Clause::Where(_) => range::Context::Filter,
+                };
+                filters.insert(index, prior.combine_bounds(filter, context)?);
             } else {
                 filters.push(filter);
             }
@@ -106,13 +118,15 @@ pub(super) fn bind(
         Ok(sql)
     })?;
     let mut columns = HashSet::new();
-    if matches!(
-        without_parentheses(expr).0,
-        Expr::BinaryOp {
-            op: BinaryOperator::Or,
-            ..
-        }
-    ) {
+    if (matches!(clause, Clause::On(_)) || !terms.is_empty())
+        && matches!(
+            without_parentheses(expr).0,
+            Expr::BinaryOp {
+                op: BinaryOperator::Or,
+                ..
+            }
+        )
+    {
         return Err(unsupported(
             "an unkeyed disjunctive ON condition requires an input projection",
         ));
@@ -184,10 +198,7 @@ pub(super) fn bind(
     };
     Ok(Condition {
         value,
-        sql: QueryText {
-            pretty: format!(" ON {}", text.pretty),
-            diagnostic: format!(" ON {}", text.diagnostic),
-        },
+        sql: Some(text),
         warnings,
         filters,
         has_residual,

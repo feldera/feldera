@@ -34,6 +34,9 @@ impl Selection {
         let mut bind = |expr: &Expr| {
             let filter =
                 JoinFilter::bind(program, expr, inputs, fields, Clause::Where(kind), tokens)?;
+            if filter.in_join_condition() {
+                return Err(unsupported("combining ON with a two-input WHERE condition"));
+            }
             let (pretty, diagnostic) = filter.predicate.render();
             let text = QueryText {
                 pretty: pretty.into(),
@@ -130,7 +133,7 @@ impl JoinFilter {
         let mut predicate =
             filter::bind_columns(&mut program.table.type_table, expression, tokens, column)?;
         let both = uses.get() == [true, true];
-        if both && matches!(clause, Clause::Where(_)) {
+        if both && matches!(clause, Clause::Where(kind) if kind != JoinKind::Inner) {
             return Err(unsupported("join WHERE predicate reads both inputs"));
         }
         let side = usize::from(uses.get() == [false, true]);
@@ -146,6 +149,7 @@ impl JoinFilter {
             );
         let placement = match clause {
             Clause::Where(_) if above => Placement::Output,
+            Clause::Where(JoinKind::Inner) if both => Placement::Condition,
             Clause::On(_)
                 if both
                     || !(kind == JoinKind::Inner
@@ -275,7 +279,8 @@ fn at_input(
             ProjectValue::Call { arguments, .. } => {
                 for argument in arguments {
                     match argument {
-                        TableOperand::Column(c) => rebase(c),
+                        TableOperand::Column(c)
+                        | TableOperand::RepeatedColumn { column: c, .. } => rebase(c),
                         TableOperand::Computed(v) => visit(v, rebase),
                         _ => {}
                     }

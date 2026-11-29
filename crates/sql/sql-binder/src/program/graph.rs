@@ -185,6 +185,12 @@ pub(super) enum ProjectValue {
 
 #[derive(Clone)]
 pub(super) enum TableOperand {
+    /// A rewrite can use one SQL operand more than once, as in BETWEEN.
+    /// Its uses share the same S1 input-reference object.
+    RepeatedColumn {
+        column: ProjectInput,
+        location: crate::Location,
+    },
     Null(TypeId),
     Column(ProjectInput),
     Integer {
@@ -218,7 +224,7 @@ impl TableOperand {
     pub(super) fn ty(&self) -> TypeId {
         match self {
             Self::Null(ty) => *ty,
-            Self::Column(input) => input.ty,
+            Self::Column(input) | Self::RepeatedColumn { column: input, .. } => input.ty,
             Self::Integer { ty, .. } | Self::SearchRanges { ty, .. } => *ty,
             Self::Computed(expression) => expression.ty(),
         }
@@ -460,6 +466,15 @@ fn append_table_expression(
     input: InputEnvironmentId,
     value: &ProjectValue,
 ) -> ExprId {
+    write_table_expression(program, input, value, &mut Default::default())
+}
+
+fn write_table_expression(
+    program: &mut Program,
+    input: InputEnvironmentId,
+    value: &ProjectValue,
+    repeated: &mut std::collections::HashMap<crate::Location, ExprId>,
+) -> ExprId {
     match value {
         ProjectValue::Literal { ty, value } => append_literal(program, *ty, value.clone()),
         ProjectValue::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
@@ -499,6 +514,9 @@ fn append_table_expression(
             for argument in arguments {
                 operands.push(match argument {
                     TableOperand::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
+                    TableOperand::RepeatedColumn { column, location } => *repeated
+                        .entry(*location)
+                        .or_insert_with(|| append_input_ref(program, input, *column)),
                     TableOperand::Column(column) => append_input_ref(program, input, *column),
                     TableOperand::Integer { ty, value } => append_integer(program, *ty, *value),
                     TableOperand::SearchRanges { ty, ranges } => {
@@ -514,7 +532,7 @@ fn append_table_expression(
                         id
                     }
                     TableOperand::Computed(expression) => {
-                        append_table_expression(program, input, expression)
+                        write_table_expression(program, input, expression, repeated)
                     }
                 });
             }

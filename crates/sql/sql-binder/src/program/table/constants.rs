@@ -141,7 +141,9 @@ fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue {
             ty: *ty,
             value: *value,
         },
-        TableOperand::Column(column) => ProjectValue::Column(*column),
+        TableOperand::Column(column) | TableOperand::RepeatedColumn { column, .. } => {
+            ProjectValue::Column(*column)
+        }
         TableOperand::Null(ty) => ProjectValue::Null(*ty),
         TableOperand::Computed(value) => *value.clone(),
         TableOperand::SearchRanges { .. } => {

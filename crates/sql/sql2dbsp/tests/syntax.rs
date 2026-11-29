@@ -225,6 +225,38 @@ fn advisory_preview_distinguishes_sql_errors_from_unsupported_programs() {
 }
 
 #[test]
+fn between_in_a_join_shares_its_value_operand() {
+    let sql = "CREATE TABLE a(lo TIMESTAMP, hi TIMESTAMP); CREATE TABLE b(t TIMESTAMP);                CREATE VIEW v AS SELECT b.t FROM a, b WHERE b.t BETWEEN a.lo AND a.hi;";
+    let result = invoke("--emit-s1", sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let program: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let graph = &program["expressions"];
+    let calls = graph["expressions"].as_array().unwrap();
+    let join = program["producers"]["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r["form"] == "LogicalJoin")
+        .unwrap();
+    let root = graph["relation_uses"][join]["roots"][0].as_u64().unwrap() as usize;
+    let bounds = calls[root]["kind"]["arguments"].as_array().unwrap();
+    assert_eq!(bounds.len(), 2);
+    let arguments = |bound: &serde_json::Value| {
+        calls[bound.as_u64().unwrap() as usize]["kind"]["arguments"]
+            .as_array()
+            .unwrap()
+    };
+    let low = arguments(&bounds[0]);
+    let high = arguments(&bounds[1]);
+    assert_eq!(low[0], high[0]);
+    assert_ne!(low[1], high[1]);
+}
+
+#[test]
 fn join_diagnostics_point_to_the_condition_or_ambiguous_column() {
     let tables = "CREATE TABLE l(k ROW(i INT)); CREATE TABLE r(k ROW(i INT));";
     for (query, class, token, count) in [

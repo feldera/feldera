@@ -405,7 +405,8 @@ pub(super) fn remap_inputs(
             arguments
                 .iter_mut()
                 .try_for_each(|argument| match argument {
-                    TableOperand::Column(input) => remap(input),
+                    TableOperand::Column(input)
+                    | TableOperand::RepeatedColumn { column: input, .. } => remap(input),
                     TableOperand::Null(_)
                     | TableOperand::Integer { .. }
                     | TableOperand::SearchRanges { .. } => Ok(()),
