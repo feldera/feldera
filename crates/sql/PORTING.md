@@ -34,7 +34,7 @@ constructed from the SQL. [Bootstrap provenance](evidence/a-binder-constant-prog
 | P2 | Java imported Rust-written S3 for all [8,571 classic cases](evidence/p2-classic-worker.json) and reproduced the generated workspace and persistent-ID hash inputs. All [8,527 Gen-2 cases](evidence/p2-gen2-worker.json) matched the Java circuit after canonicalization. Both populations matched the Java dataflow. All [8,256 classic runtime cases](evidence/p2-classic-runtime.json) passed. The [hybrid driver](evidence/p2-hybrid-worker.json), checkpoint restores and [one-CPU-hour decoder campaign](evidence/p2-decoder-campaign.json) passed the local gates. | Independent maintainer acceptance under PLAN.md §4.1. |
 | P3 | Build `d325a41b8` matched all 17,098 frozen compilations through 6,996,738 ordered S4 observations and emission. Build `10a4d9029` passed all 8,256 executable classic cases. Build `084caac1d` matched 216 selected compilations, passed 352 nightly optimizer tests, and restored COUNT and LATENESS in both directions. [Full replay](evidence/p3-asof-window-keys.json) · [Runtime](evidence/p3-constant-views-and-static-windows.json) · [Selected replay and restores](evidence/p3-static-value-constructors.json) · [DATE defaults](evidence/p3-date-default-year-range.json) | Finish the remaining Java paths for window sharing and expression analysis, and run the exit checks on the finished build, including the three latency modes. Independent maintainer acceptance and 30 qualifying field-shadow days with at least 200 distinct programs per day remain open. [Demo comparisons](evidence/p3-product-demos.json) · [Cold compilation](BENCHMARKS.md#cold-compilation-across-output-modes-2026-11-25) |
 | P4 | Rust S1-to-S2 lowering for keyed and unkeyed tables, view chains, table scans, literal rows, column projections and selected integer comparisons. Java resumes Rust checkpoints. | Query operators and scalar expressions through S2, then corpus parity. |
-| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 2,697 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark can build and link supported classic pipelines. | Runtime comparisons of original and formatted SQL, catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
+| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 2,697 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark can build and link supported classic pipelines. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
 
 The P2 checkpoint test compiled the same grouped COUNT through Java and the hybrid driver,
 then built each generated Rust file as a separate executable. Each executable restored the
@@ -442,9 +442,14 @@ To check observable runtime behavior, pass `--format-sql /path/to/sql2dbsp`
 to `run_p2_runtime.py` in the classic replay below. Use a separate output
 directory for the original run. Both runs compile every submission with its
 captured options and execute the same input steps and expected Z-sets.
-In a 31-program sample, all 28 executable programs passed with original and
-formatted SQL, including 88 input commands and one expected runtime error.
-The other three programs contain compilation assertions only.
+On the frozen classic corpus, all 8,256 executable programs passed on both
+original and formatted SQL. Each run verified 11,407 input commands and 232
+expected runtime errors. The other 315 programs have compile-only assertions.
+For source-sensitive runtime errors the harness locates the same AST node in
+the formatted submission and checks the error body. After the Unicode policy
+change, all 5,553 distinct SQL texts still produced the same formatted bytes.
+
+[Verified runtime receipts](evidence/p5-formatter-classic-runtime.json) · [Runtime verifier](scripts/verify_p2_runtime.py)
 
 For this comparison use the Calcite commit in `calcite_version.env`. A local
 Maven artifact with the same 1.43.0 coordinates contains a later grammar that
