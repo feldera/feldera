@@ -2,7 +2,7 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "f2ec4056dbe347d6f64167b0b1938a82a923545fb7bb2eb57ac57247296e8f12",
+    "worker_sha256": "fe7c59c521328baea58c989d9ac6bef87006ba5d3f4d464313e1360a30746d81",
     "supported_sha256": "c4db1de8f7f964436de63dc178bb9912129c046bdac6e9b8212aad99e3f8f8fb",
     "lowered": 4342,
     "refused": 4229
@@ -10,7 +10,7 @@
   "refusals_sha256": "e39629b442d59d2de2be7580e23d57bcf953d725795ff2056f2ef4253de547ea",
   "runtime": {
     "population_sha256": "c4db1de8f7f964436de63dc178bb9912129c046bdac6e9b8212aad99e3f8f8fb",
-    "worker_sha256": "f2ec4056dbe347d6f64167b0b1938a82a923545fb7bb2eb57ac57247296e8f12",
+    "worker_sha256": "fe7c59c521328baea58c989d9ac6bef87006ba5d3f4d464313e1360a30746d81",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
@@ -24,7 +24,7 @@
     "expected_runtime_errors": 101,
     "catalog_cases": 0,
     "handle_cases": 4296,
-    "batch_receipts_sha256": "d2e55428dfe5cc1c8b1ed5bf32180721bbf1e5d563c5298985b3bcf84dfc239e",
+    "batch_receipts_sha256": "bfe4fa0d20f4a73261dc50d493fd79441ee8bfbeb7e658235f1fa624faae299e",
     "environment": {
       "classpath_sha256": [
         "18e500953c645182c6e8d207da0da9a06f36e17522225340039647da3b9d1e8f",
@@ -1576,6 +1576,69 @@
         "end_column",
         "snippet"
       ]
+    }
+  },
+  "multi_key_exists": {
+    "implementation_commit": "44a24dc15",
+    "previously_supported_byte_identical": 4340,
+    "java_s2_comparisons": {
+      "exists-key-combinations-v2": {
+        "inputs_sha256": "d0d162875adfe15f49c8df7fa43fcb0a8c835f3af2f802520a405c061f450c87",
+        "matched": 120,
+        "refused": 0,
+        "imported_and_optimized_by_java": 120
+      },
+      "exists-more-shapes-v1": {
+        "inputs_sha256": "11b72493d0f58663d07c2d52878a9865044b42f4234b141e02d5bb58b894e9be",
+        "matched": 120,
+        "refused": 0,
+        "imported_and_optimized_by_java": 120
+      },
+      "exists-composite-held-n29-valid": {
+        "inputs_sha256": "eb4bd32e39f7cd4a8f92b7d82e04cb132cb35c1dc308d9afafc4a4fe6642f17f",
+        "matched": 157,
+        "refused": 13,
+        "imported_and_optimized_by_java": 157
+      },
+      "exists-multiple-keys-n29": {
+        "inputs_sha256": "b856c68bca2a8727054ccee551dd0fa4d17c5de3089efe62d48855215ee3bf90",
+        "matched": 2,
+        "refused": 0
+      }
+    },
+    "gen2_availability": {
+      "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+      "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "compiler_sha256": "fe7c59c521328baea58c989d9ac6bef87006ba5d3f4d464313e1360a30746d81",
+      "cases": 8571,
+      "bound": 4315,
+      "lowered": 4315,
+      "binder_refusals_by_category": {
+        "outside_scope": 4146,
+        "unsupported_column_type": 98,
+        "unresolved_column": 12
+      }
+    },
+    "executed": 4296,
+    "compile_only": 46,
+    "input_commands": 4668,
+    "expected_runtime_errors": 101,
+    "batch_receipts_sha256": "bfe4fa0d20f4a73261dc50d493fd79441ee8bfbeb7e658235f1fa624faae299e",
+    "directed_runtime": {
+      "java": {
+        "population_sha256": "44c9f419e2920777f791dddccbe9acb8ac852ce81f545cb44c2144f59981f9b9",
+        "executed": 2,
+        "input_commands": 8,
+        "expected_runtime_errors": 0,
+        "batch_receipts_sha256": "dac78471f3442041452a614741f27be16e2670c6baf0ef0c52d92c9d5e6c2171"
+      },
+      "rust": {
+        "population_sha256": "44c9f419e2920777f791dddccbe9acb8ac852ce81f545cb44c2144f59981f9b9",
+        "executed": 2,
+        "input_commands": 8,
+        "expected_runtime_errors": 0,
+        "batch_receipts_sha256": "c5ea7e4e4637e7dd709b3e289b0607489c22af1693e97f586ce4fdfd908e3f1d"
+      }
     }
   }
 }
