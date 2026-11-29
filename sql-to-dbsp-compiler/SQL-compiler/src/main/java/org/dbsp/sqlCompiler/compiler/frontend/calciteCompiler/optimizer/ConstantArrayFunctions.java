@@ -1,11 +1,14 @@
 package org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer;
 
+import org.apache.calcite.linq4j.function.Strict;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
-import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexUtil;
+import org.apache.calcite.runtime.SqlFunctions;
 import org.apache.calcite.schema.impl.ScalarFunctionImpl;
+import org.apache.calcite.sql.SqlFunction;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
@@ -18,8 +21,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-/** Calcite's enumerable ARRAY_REVERSE mutates its argument. Janino can share
- * that argument with another expression in the same constant reduction. */
+/** Copy inputs to mutating array functions during constant reduction. Janino
+ * can share an array literal between sibling expressions. */
 public final class ConstantArrayFunctions {
     private ConstantArrayFunctions() {}
 
@@ -32,18 +35,34 @@ public final class ConstantArrayFunctions {
         return copy;
     }
 
-    private static final SqlUserDefinedFunction REVERSE = new SqlUserDefinedFunction(
-            new SqlIdentifier("FELDERA_FOLD_ARRAY_REVERSE", SqlParserPos.ZERO), SqlKind.OTHER_FUNCTION,
-            SqlLibraryOperators.ARRAY_REVERSE.getReturnTypeInference(), null, null,
-            Objects.requireNonNull(ScalarFunctionImpl.create(ConstantArrayFunctions.class, "reverse")));
+    @Strict
+    public static List<?> sort(List<?> array, boolean ascending) {
+        return SqlFunctions.sortArray(new ArrayList<>(array), ascending);
+    }
+
+    private static SqlUserDefinedFunction evaluator(SqlFunction operator, String method) {
+        return new SqlUserDefinedFunction(
+                new SqlIdentifier("FELDERA_FOLD_" + operator.getName(), SqlParserPos.ZERO), SqlKind.OTHER_FUNCTION,
+                operator.getReturnTypeInference(), null, null,
+                Objects.requireNonNull(ScalarFunctionImpl.create(ConstantArrayFunctions.class, method)));
+    }
+
+    private static final SqlUserDefinedFunction REVERSE = evaluator(SqlLibraryOperators.ARRAY_REVERSE, "reverse");
+    private static final SqlUserDefinedFunction SORT = evaluator(SqlLibraryOperators.SORT_ARRAY, "sort");
 
     public static void reduce(RexBuilder builder, List<RexNode> expressions, List<RexNode> results) {
         var calls = new RexShuttle() {
             @Override public RexNode visitCall(RexCall call) {
                 RexCall visited = (RexCall) super.visitCall(call);
-                if (visited.getOperator() != SqlLibraryOperators.ARRAY_REVERSE)
-                    return visited;
-                return builder.makeCall(visited.getParserPosition(), visited.getType(), REVERSE, visited.operands);
+                if (visited.getOperator() == SqlLibraryOperators.ARRAY_REVERSE)
+                    return builder.makeCall(visited.getParserPosition(), visited.getType(), REVERSE, visited.operands);
+                if (visited.getOperator() == SqlLibraryOperators.SORT_ARRAY) {
+                    List<RexNode> operands = visited.operands.size() == 1
+                            ? List.of(visited.operands.get(0), builder.makeLiteral(true))
+                            : visited.operands;
+                    return builder.makeCall(visited.getParserPosition(), visited.getType(), SORT, operands);
+                }
+                return visited;
             }
         };
         List<RexNode> rewritten = calls.apply(expressions);

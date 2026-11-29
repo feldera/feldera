@@ -849,6 +849,18 @@ public class RegressionTests extends SqlIoTest {
     }
 
     @Test
+    public void sortingSharedArrayPreservesOtherProjections() {
+        var ccs = this.getCCS("""
+                CREATE VIEW v AS SELECT SORT_ARRAY(ARRAY[2, NULL, 1]) AS ascending_values,
+                                        SORT_ARRAY(ARRAY[2, NULL, 1], FALSE) AS descending_values,
+                                        ARRAY[2, NULL, 1] AS original_values;""");
+        ccs.stepWeightOne("", """
+                 ascending_values | descending_values | original_values
+                ---------------------------------------------------------
+                 {NULL, 1, 2}     | {2, 1, NULL}      | {2, NULL, 1}""");
+    }
+
+    @Test
     public void typeOfNullDefault() {
         var ccs = this.getCCS("""
                 CREATE TABLE t(s VARCHAR NOT NULL DEFAULT TYPEOF((NULL)));

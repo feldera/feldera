@@ -920,7 +920,28 @@
         "mismatches": 8
       }
     },
-    "mismatch_scope": "At optimization level 2, the Java reference sorts a shared literal array in place. The four affected projections were each compared in classic and Gen-2."
+    "mismatch_scope": "At optimization level 2, the Java reference sorts a shared literal array in place. The four affected projections were each compared in classic and Gen-2.",
+    "corrected_java_baseline": {
+      "java_fold_source_sha256": "6e639f01c1b62cfe386cdb357c4289670996353f96b66596ef8769e0ba303e0c",
+      "java_s2_comparisons": {
+        "sort-arrays-final": {
+          "matched": 21,
+          "comparison_sha256": "0421ddf421bcd7ae5359108bdf3d702161b9250e7fba85bb33ad18ddf40e1591"
+        },
+        "sort-arrays-p5-v2": {
+          "matched": 132,
+          "comparison_sha256": "9659709b51ca38201eeb6e3b7672ae91e0a9de45a396fee8ea9421b46370da19"
+        },
+        "sort-arrays-p5-edges-v1": {
+          "matched": 168,
+          "comparison_sha256": "6a789879688227a0a0938edaf1afc3049f6835e4209cdd15d9f123175c28be77"
+        },
+        "sort-arrays-p5-siblings-v1": {
+          "matched": 78,
+          "comparison_sha256": "fd3d1bcb702a56e60455eda991d29b4c1533d87eb2fb974d28ef0772af6f64d3"
+        }
+      }
+    }
   },
   "json_argument_coercion": {
     "compiler_source": "5d75f7a03",

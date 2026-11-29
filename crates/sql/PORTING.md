@@ -238,7 +238,10 @@ Java at S2. The preceding 3,926 checkpoints kept identical bytes. The
 including 73 expected runtime errors. Another 42 were compile-only.
 The default Gen-2 profile lowered 3,888 programs. Of 378 directed
 comparisons, 370 matched. In the other eight, Java sorted a shared literal
-array in place, changing the value seen by a sibling expression.
+array in place, changing the value seen by a sibling expression. After the Java
+constant evaluator sorted a copy, all 378 directed comparisons and the 21
+frozen additions matched. The Java execution regression verifies ascending and
+descending results alongside the original array, including a NULL element.
 
 At `5d75f7a03`, all 684 directed comparisons matched Java at S2. They
 cover scalar inputs to JSON parsing, fractional-second spelling, and
