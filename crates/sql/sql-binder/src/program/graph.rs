@@ -288,8 +288,17 @@ pub(super) fn append_table_filter(
     row: TypeId,
     predicate: &ProjectValue,
 ) -> u32 {
+    append_filter_on(program, program.table.relations + 1, row, predicate)
+}
+
+pub(super) fn append_filter_on(
+    program: &mut Program,
+    input: u32,
+    row: TypeId,
+    predicate: &ProjectValue,
+) -> u32 {
     let relation = program.table.relations;
-    let inputs = vec![relation + 1];
+    let inputs = vec![input];
     let (input, environment) = table_input(program, row, &inputs);
     let root = append_table_expression(program, input, predicate);
     append_relation(

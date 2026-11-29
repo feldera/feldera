@@ -12,6 +12,7 @@ use super::{
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
     expression_objects::ObjectKind,
+    input_producers::RelationForm,
     literals::LiteralValue,
     operators::OperatorObject,
     program::Program,
@@ -132,28 +133,44 @@ pub(super) fn lower(
     let [left, right] = program.producers.relations[root as usize].inputs.as_slice() else {
         return Err(Error("join requires two relational inputs".into()));
     };
-    let scan = |input: u32| {
-        if !matches!(
-            program.properties.relations[input as usize].fields,
-            Properties::Scan { .. }
-        ) {
-            return Err(Error("expected a scan below the join".into()));
-        }
-        input_schema(program, input, schema)
-    };
-    let (lhs, rhs) = (scan(*left)?, scan(*right)?);
+    let left_form = program.producers.relations[*left as usize].form;
+    let right_form = program.producers.relations[*right as usize].form;
+    let lhs = input_schema(program, *left, schema)?;
+    let rhs = input_schema(program, *right, schema)?;
     let predicate = Predicate::read(program, root, lhs.columns.len())?;
     let left = scan_stream(checkpoint, program, ids, &lhs, *left, source)?;
     let right = scan_stream(checkpoint, program, ids, &rhs, *right, source)?;
-    let from = |input: &Stream| {
-        input.origin["sql"]
+    // A filtered scan occupies a derived-table alias before the join names it.
+    let mut aliases = 0;
+    let mut from_input = |input: &Stream, form| -> Result<(String, String), Error> {
+        let sql = input.origin["sql"]
             .as_str()
-            .and_then(|sql| sql.strip_prefix("SELECT *\nFROM "))
-            .map(str::to_owned)
-            .ok_or_else(|| Error("missing join input SQL".into()))
+            .ok_or_else(|| Error("missing join input SQL".into()))?;
+        let sql = match form {
+            RelationForm::LogicalFilter => {
+                aliases += 1;
+                format!("({sql})")
+            }
+            RelationForm::LogicalTableScan => sql
+                .strip_prefix("SELECT *\nFROM ")
+                .ok_or_else(|| Error("missing join table name".into()))?
+                .into(),
+            _ => {
+                return Err(Error(
+                    "expected a scan or filtered scan below the join".into(),
+                ))
+            }
+        };
+        let alias = if aliases == 0 {
+            "t".into()
+        } else {
+            format!("t{}", aliases - 1)
+        };
+        aliases += 1;
+        Ok((format!("{sql} AS `{alias}`"), alias))
     };
-    let left_sql = from(&left)?;
-    let right_sql = from(&right)?;
+    let (left_sql, l) = from_input(&left, left_form)?;
+    let (right_sql, r) = from_input(&right, right_form)?;
     let keyword = kind.to_ascii_uppercase();
     let from = if let Some(key) = predicate.equality {
         let left_key = lhs
@@ -165,14 +182,14 @@ pub(super) fn lower(
             .get(key.right)
             .ok_or_else(|| Error("right join key outside input".into()))?;
         format!(
-            "FROM {left_sql} AS `t`\n{keyword} JOIN {right_sql} AS `t0` ON `t`.{} = `t0`.{}",
+            "FROM {left_sql}\n{keyword} JOIN {right_sql} ON `{l}`.{} = `{r}`.{}",
             quote(&left_key.name.name),
             quote(&right_key.name.name)
         )
     } else if *join_kind != JoinKind::Inner {
-        format!("FROM {left_sql} AS `t`\n{keyword} JOIN {right_sql} AS `t0` ON TRUE")
+        format!("FROM {left_sql}\n{keyword} JOIN {right_sql} ON TRUE")
     } else {
-        format!("FROM {left_sql} AS `t`,\n{right_sql} AS `t0`")
+        format!("FROM {left_sql},\n{right_sql}")
     };
     let id = ids.relation(root);
     let digest = &predicate.digest;
@@ -183,7 +200,7 @@ pub(super) fn lower(
             .replace('\n', "\n  ")
     };
     let origin = json!({"id":id,"relId":id,"planId":ids.plan(root)?,"tableScan":false,
-        "digest":format!("LogicalJoin.(left=LogicalTableScan#{},right=LogicalTableScan#{},condition={digest},joinType={kind})",left.origin["relId"],right.origin["relId"]),
+        "digest":format!("LogicalJoin.(left={left_form:?}#{},right={right_form:?}#{},condition={digest},joinType={kind})",left.origin["relId"],right.origin["relId"]),
         "text":format!("LogicalJoin(condition=[{digest}], joinType=[{kind}])\n  {}\n  {}",scan_text(&left),scan_text(&right)),
         "sql":format!("SELECT *\n{from}"),"statefulSqlName":"a JOIN","origin":left.origin["origin"]});
     let nullable = predicate.equality.filter(|k| k.nullable);
@@ -214,7 +231,7 @@ pub(super) fn lower(
         cast_types,
     )?;
     Ok(Stream {
-        select: Some(SelectSql::joined(from, [&lhs, &rhs])),
+        select: Some(SelectSql::joined(from, [(&lhs, &l), (&rhs, &r)], aliases)),
         origin,
         operator: operator.into(),
         output_type: json!({"node":output_type}),

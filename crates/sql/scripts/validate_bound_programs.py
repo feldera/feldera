@@ -26,6 +26,10 @@ JOIN_CASES = {
     "true_join": JOIN_TABLES + "SELECT * FROM a JOIN b ON TRUE;",
     "outer_record": "CREATE TABLE a(k INT); CREATE TABLE b(k INT, r ROW(i INT NOT NULL) NOT NULL); "
                     "CREATE VIEW v AS SELECT * FROM a LEFT JOIN b ON a.k=b.k;",
+    "filtered_join_payload": JOIN_TABLES + "SELECT a.k, b.v FROM a JOIN b ON a.k = b.k WHERE b.v = 10;",
+    "filtered_left_join": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b ON a.k = b.k WHERE a.v IS NULL;",
+    "filtered_right_join": JOIN_TABLES + "SELECT * FROM b RIGHT JOIN a ON a.k = b.k WHERE a.k = 5;",
+    "filtered_cross_join": JOIN_TABLES + "SELECT b.v, a.k FROM a CROSS JOIN b WHERE b.v > 5;",
     "floating_join": "CREATE TABLE a(k REAL); CREATE TABLE b(k REAL); "
                      "CREATE VIEW v AS SELECT a.k FROM a JOIN b ON a.k = b.k;",
 }

@@ -44,9 +44,13 @@ impl SelectSql {
         })
     }
 
-    pub(super) fn joined(from: String, inputs: [&CatalogSchema; 2]) -> Self {
+    pub(super) fn joined(
+        from: String,
+        inputs: [(&CatalogSchema, &str); 2],
+        aliases: usize,
+    ) -> Self {
         let mut expressions = Vec::new();
-        for (schema, alias) in inputs.into_iter().zip(["t", "t0"]) {
+        for (schema, alias) in inputs {
             for column in &schema.columns {
                 expressions.push(SqlExpression {
                     text: format!("`{alias}`.{}", projection::quote(&column.name.name)),
@@ -59,7 +63,7 @@ impl SelectSql {
             expressions,
             from,
             grouped: false,
-            aliases: 2,
+            aliases,
         }
     }
 

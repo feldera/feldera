@@ -62,7 +62,15 @@ pub(super) fn bind(
             diagnostic,
         ))
     };
-    let types = &mut program.table.type_table;
+    bind_columns(&mut program.table.type_table, expression, tokens, column)
+}
+
+pub(super) fn bind_columns(
+    types: &mut feldera_sql_rel_model::TypeTable,
+    expression: &Expr,
+    tokens: &DeclarationTokens<'_>,
+    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+) -> Result<Predicate, Failure> {
     let boolean_column = |expression| {
         let (input, pretty, diagnostic) = column(expression)?;
         if !matches!(types.types[input.ty.0 as usize].kind, TypeKind::Boolean {}) {

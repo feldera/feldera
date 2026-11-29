@@ -18,7 +18,7 @@ pub(super) enum KnownValue {
     Integer { ty: TypeId, value: i64 },
 }
 
-fn fixed_column(
+pub(super) fn fixed_column(
     types: &mut TypeTable,
     predicate: Option<&filter::Predicate>,
 ) -> Option<(u32, KnownValue)> {

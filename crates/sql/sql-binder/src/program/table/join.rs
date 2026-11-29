@@ -1,5 +1,7 @@
 //! Resolve the two input scopes of a binary table join. Its ON condition sees
 //! the declared types. Its SELECT list sees the null extension of outer joins.
+mod selection;
+
 use super::{
     BoundQuery, DeclarationTokens, Failure, Projection, QueryText, TableColumn, append_table_scan,
     column_projection, declared_columns, filter::boolean, identity_projection, insert_row_fields,
@@ -316,7 +318,11 @@ pub(super) fn bind(
     select: &Select,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<BoundQuery, Failure> {
-    crate::check_select_clauses(select, false)?;
+    crate::check_select_clauses(select, true)?;
+    if !matches!(&select.group_by, sqlparser_064::ast::GroupByExpr::Expressions(groups, _) if groups.is_empty())
+    {
+        return Err(unsupported("GROUP BY over a join requires grouping"));
+    }
     if matches!(
         select.distinct,
         Some(sqlparser_064::ast::Distinct::Distinct)
@@ -375,6 +381,17 @@ pub(super) fn bind(
         }
     }
     let condition = condition(program, on, &fields, tokens)?;
+    let selection = select
+        .selection
+        .as_ref()
+        .map(|expr| {
+            selection::PushedFilter::bind(program, expr, inputs, &fields, physical_kind, tokens)
+        })
+        .transpose()?;
+    let mut relations = [inputs[0].scan, inputs[1].scan];
+    if let Some(filter) = &selection {
+        filter.attach(program, &mut relations)?;
+    }
     let columns = fields
         .iter()
         .map(|f| (f.column.name.clone(), f.output))
@@ -382,7 +399,7 @@ pub(super) fn bind(
     let mut join_row = projected_row(program, &columns);
     let mut relation = append_join(
         program,
-        [inputs[0].scan, inputs[1].scan],
+        relations,
         join_row,
         physical_kind,
         &condition.value,
@@ -409,7 +426,15 @@ pub(super) fn bind(
             field.index = index;
         }
     }
-    let projection = projection(select, &fields, tokens)?;
+    let mut projection = projection(select, &fields, tokens)?;
+    let rewritten_project = selection.as_ref().is_some_and(|filter| {
+        let offset = if (filter.side == 1) != swapped {
+            left.columns.len()
+        } else {
+            0
+        };
+        filter.substitute(program, &mut projection, offset)
+    });
     let output = projection
         .iter()
         .map(|p| (p.name.clone(), p.value.ty()))
@@ -433,13 +458,19 @@ pub(super) fn bind(
         } else {
             &condition.sql.diagnostic
         };
-        format!(
+        let mut sql = format!(
             "{} {columns}\nFROM {left}{separator}{right}{tail}",
             crate::program::select_keyword(select)
-        )
+        );
+        if let Some(filter) = &selection {
+            let (pretty, diagnostic) = filter.predicate.render();
+            sql.push_str("\nWHERE ");
+            sql.push_str(if quoted { pretty } else { diagnostic });
+        }
+        sql
     };
     Ok(BoundQuery {
-        rewritten_project: false,
+        rewritten_project,
         kind: "SELECT",
         fields: output,
         warnings: condition.warning.into_iter().collect(),

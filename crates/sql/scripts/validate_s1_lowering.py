@@ -20,6 +20,7 @@ from validate_bound_programs import (
 
 CASES = {
     **{name: BINDING_CASES[name] for name in (
+        "filtered_join_payload", "filtered_left_join", "filtered_right_join", "filtered_cross_join",
         "comma_join", "cross_join", "true_join", "binary_inner_join", "floating_join",
         "binary_left_join", "binary_right_join", "binary_full_join", "right_self_join", "outer_record",
     )},
