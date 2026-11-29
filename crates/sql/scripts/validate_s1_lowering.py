@@ -23,6 +23,7 @@ CASES = {
         "filtered_join_payload", "filtered_left_join", "filtered_right_join", "filtered_cross_join",
         "left_join_required_value", "full_join_filtered_right", "right_join_unmatched",
         "empty_outer_join", "outer_join_boolean_field", "outer_join_boolean_test",
+        "null_safe_required_key", "null_safe_nullable_keys",
         "comma_join", "cross_join", "true_join", "binary_inner_join", "floating_join",
         "binary_left_join", "binary_right_join", "binary_full_join", "right_self_join", "outer_record",
     )},

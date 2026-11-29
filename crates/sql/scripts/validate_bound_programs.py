@@ -34,6 +34,9 @@ JOIN_CASES = {
     "full_join_filtered_right": JOIN_TABLES + "SELECT b.v, a.k FROM a FULL JOIN b ON a.k=b.k WHERE b.k = 5;",
     "right_join_unmatched": JOIN_TABLES + "SELECT a.v AS payload FROM a RIGHT JOIN b ON a.k=b.k WHERE a.k IS NULL;",
     "empty_outer_join": JOIN_TABLES + "SELECT * FROM a FULL JOIN b ON a.k=b.k WHERE FALSE;",
+    "null_safe_required_key": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b ON (a.k <=> b.k);",
+    "null_safe_nullable_keys": "CREATE TABLE a(k INT); CREATE TABLE b(k INT); "
+                               "CREATE VIEW j AS SELECT * FROM a FULL JOIN b ON b.k IS NOT DISTINCT FROM a.k;",
     **{f"outer_join_boolean_{label}":
        "CREATE TABLE a(k INT); CREATE TABLE b(k INT, flag BOOLEAN NOT NULL); "
        f"CREATE VIEW v AS SELECT * FROM a LEFT JOIN b ON a.k=b.k WHERE {predicate};"

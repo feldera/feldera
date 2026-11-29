@@ -22,10 +22,18 @@ use feldera_sql_rel_model::{
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy)]
+enum KeyNulls {
+    Required,
+    Filter,
+    Match,
+}
+
+#[derive(Clone, Copy)]
 struct Equality {
     left: usize,
     right: usize,
-    nullable: bool,
+    symbol: &'static str,
+    nulls: KeyNulls,
 }
 
 struct Predicate {
@@ -57,12 +65,22 @@ impl Predicate {
             return Err(Error("expected an equality or a Cartesian join".into()));
         };
         let operator = &program.expressions.operators[operator.0 as usize];
-        if !matches!(&program.expressions.operator_objects[operator.object.0 as usize],
-            OperatorObject::Builtin { registry, registry_version, key }
-                if registry == "calcite-s1-fixture" && registry_version == "1" && key == "SqlStdOperatorTable.EQUALS")
-        {
+        let OperatorObject::Builtin {
+            registry,
+            registry_version,
+            key,
+        } = &program.expressions.operator_objects[operator.object.0 as usize]
+        else {
             return Err(Error("unsupported join comparison".into()));
+        };
+        if registry != "calcite-s1-fixture" || registry_version != "1" {
+            return Err(Error("unsupported join operator registry".into()));
         }
+        let symbol = match key.as_str() {
+            "SqlStdOperatorTable.EQUALS" => "=",
+            "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM" => "IS NOT DISTINCT FROM",
+            _ => return Err(Error("unsupported join comparison".into())),
+        };
         let [a, b] = arguments.as_slice() else {
             return Err(Error("equality requires two join operands".into()));
         };
@@ -85,13 +103,19 @@ impl Predicate {
         if left >= left_width || right < left_width {
             return Err(Error("expected a key from each join input".into()));
         }
+        let equality = Equality {
+            left,
+            right: right - left_width,
+            symbol,
+            nulls: match (a_type.nullable, b_type.nullable) {
+                (false, false) => KeyNulls::Required,
+                (true, true) if symbol == "IS NOT DISTINCT FROM" => KeyNulls::Match,
+                _ => KeyNulls::Filter,
+            },
+        };
         Ok(Self {
-            equality: Some(Equality {
-                left,
-                right: right - left_width,
-                nullable: a_type.nullable || b_type.nullable,
-            }),
-            digest: format!("=(${a}, ${b})"),
+            equality: Some(equality),
+            digest: format!("{symbol}(${a}, ${b})"),
             position,
         })
     }
@@ -183,8 +207,9 @@ pub(super) fn lower(
             .get(key.right)
             .ok_or_else(|| Error("right join key outside input".into()))?;
         format!(
-            "FROM {left_sql}\n{keyword} JOIN {right_sql} ON `{l}`.{} = `{r}`.{}",
+            "FROM {left_sql}\n{keyword} JOIN {right_sql} ON `{l}`.{} {} `{r}`.{}",
             quote(&left_key.name.name),
+            key.symbol,
             quote(&right_key.name.name)
         )
     } else if *join_kind != JoinKind::Inner {
@@ -204,7 +229,9 @@ pub(super) fn lower(
         "digest":format!("LogicalJoin.(left={left_form:?}#{},right={right_form:?}#{},condition={digest},joinType={kind})",left.origin["relId"],right.origin["relId"]),
         "text":format!("LogicalJoin(condition=[{digest}], joinType=[{kind}])\n  {}\n  {}",scan_text(&left),scan_text(&right)),
         "sql":format!("SELECT *\n{from}"),"statefulSqlName":"a JOIN","origin":left.origin["origin"]});
-    let nullable = predicate.equality.filter(|k| k.nullable);
+    let nullable = predicate
+        .equality
+        .filter(|k| matches!(k.nulls, KeyNulls::Filter));
     let mut cast_types = Vec::new();
     if nullable.is_some() || *join_kind != JoinKind::Inner {
         let output = input_schema(program, root, schema)?;

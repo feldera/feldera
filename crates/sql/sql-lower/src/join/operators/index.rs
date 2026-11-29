@@ -23,6 +23,7 @@ pub(super) struct Input {
     pub(super) operator: NodeId,
     pub(super) row: TypeId,
     pub(super) key_column: Option<usize>,
+    match_nulls: bool,
 }
 
 pub(super) enum KeyFilter {
@@ -35,6 +36,7 @@ impl Input {
         edit: &CircuitEditor,
         stream: &Stream,
         key_column: Option<usize>,
+        match_nulls: bool,
     ) -> Result<Self, Error> {
         let operator = NodeId::Outer(
             stream
@@ -48,11 +50,13 @@ impl Input {
             operator,
             row,
             key_column,
+            match_nulls,
         })
     }
 
-    /// SQL equality never matches a NULL key. Keep the original tuple type
-    /// until indexing, so other reads on this branch still see its SQL types.
+    /// For an ordinary equality or a required peer key, isolate the NULL
+    /// rows. A null-safe equality between two nullable keys keeps them in
+    /// the index. Filtering keeps the original tuple type until indexing.
     pub(super) fn filter_keys(
         &mut self,
         edit: &mut CircuitEditor,
@@ -64,7 +68,7 @@ impl Input {
             return Ok(None);
         };
         let ty = edit.tuple_field_type(self.row, column)?;
-        if !edit.nullable(ty)? {
+        if self.match_nulls || !edit.nullable(ty)? {
             return Ok(None);
         }
         let path = variable(edit, self.row, next, position)?;
@@ -121,6 +125,7 @@ pub(super) fn index(
         operator: source,
         row,
         key_column,
+        ..
     } = *input;
     let width = edit.node(row.into())?.edges("tupFields")?.len();
     let path = if matches!(mode, IndexMode::NullRemainder { left: false, .. }) {

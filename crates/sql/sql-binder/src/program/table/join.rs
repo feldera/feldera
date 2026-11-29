@@ -203,7 +203,7 @@ fn condition(
         },
         warning: None,
     };
-    let (left, right, enclosing) = match expr.map(without_parentheses) {
+    let (left, right, enclosing, spelling) = match expr.map(without_parentheses) {
         None => return Ok(unconditional("")),
         Some((Expr::Value(v), _)) if v.value == Value::Boolean(true) => {
             return Ok(unconditional(" ON TRUE"));
@@ -211,11 +211,23 @@ fn condition(
         Some((
             Expr::BinaryOp {
                 left,
-                op: BinaryOperator::Eq,
+                op: op @ (BinaryOperator::Eq | BinaryOperator::Spaceship),
                 right,
             },
             enclosing,
-        )) => (left, right, enclosing),
+        )) => (
+            left,
+            right,
+            enclosing,
+            if *op == BinaryOperator::Eq {
+                "="
+            } else {
+                "<=>"
+            },
+        ),
+        Some((Expr::IsNotDistinctFrom(left, right), enclosing)) => {
+            (left, right, enclosing, "IS NOT DISTINCT FROM")
+        }
         _ => return Err(unsupported("expected equality between join columns")),
     };
     let lhs = resolve(fields, left, tokens)?;
@@ -228,7 +240,13 @@ fn condition(
         ));
     }
     let position = tokens.infix_literal_position(left, right, enclosing)?;
+    let null_safe = spelling != "=";
     if matches!(a.kind, TypeKind::Row { .. }) {
+        if null_safe {
+            return Err(unsupported(
+                "null-safe comparison of ROW join keys requires field expansion",
+            ));
+        }
         let message = "ROW values cannot be compared using '='; consider using 'IS NOT DISTINCT FROM' (or its shorthand '<=>') instead.\nSee https://docs.feldera.com/sql/comparisons#comparing-row-values";
         let mut failure = tokens.located_error(position, "Unsupported comparison", message.into());
         failure.related_diagnostics.push(
@@ -243,9 +261,23 @@ fn condition(
         );
         return Err(failure);
     }
-    let warning =
-        crate::program::equality::key(types, lhs.column.ty, "=", tokens, || Ok(position.clone()))?;
-    let ty = insert_type(types, boolean(a.nullable || b.nullable));
+    let warning = crate::program::equality::key(types, lhs.column.ty, spelling, tokens, || {
+        Ok(position.clone())
+    })?;
+    let ty = insert_type(types, boolean(!null_safe && (a.nullable || b.nullable)));
+    let call_position = if spelling == "<=>" {
+        // Calcite rewrites the shorthand with an operator at ZERO and the
+        // original operands, excluding parentheses around the comparison.
+        let mut position = tokens.infix_literal_position(left, right, 0)?;
+        position.line = 0;
+        position.column = 0;
+        ObjectPosition::Present {
+            position,
+            internal: None,
+        }
+    } else {
+        ObjectPosition::user(position)
+    };
     let args = [lhs, rhs].map(|f| {
         TableOperand::Column(ProjectInput {
             field: f.index as u32,
@@ -257,14 +289,18 @@ fn condition(
     Ok(Condition {
         value: ProjectValue::Call {
             registry: CALCITE,
-            key: "SqlStdOperatorTable.EQUALS",
+            key: if null_safe {
+                "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM"
+            } else {
+                "SqlStdOperatorTable.EQUALS"
+            },
             arguments: args.into(),
             ty,
-            position: ObjectPosition::user(position),
+            position: call_position,
         },
         sql: QueryText {
-            pretty: format!(" ON {l} = {r}"),
-            diagnostic: format!(" ON ({ld} = {rd})"),
+            pretty: format!(" ON {l} {spelling} {r}"),
+            diagnostic: format!(" ON ({ld} {spelling} {rd})"),
         },
         warning,
     })

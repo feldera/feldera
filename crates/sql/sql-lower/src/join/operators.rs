@@ -6,7 +6,7 @@ mod left;
 
 use index::{index, Index, IndexMode, Input, KeyFilter};
 
-use super::Predicate;
+use super::{KeyNulls, Predicate};
 use crate::{
     closure::{edge, located},
     source_table::Ids,
@@ -164,8 +164,21 @@ pub(super) fn lower(
         .ok_or_else(|| Error("missing generated name counter".into()))?;
     let position = &predicate.position;
     let mut operators = Vec::new();
-    let mut left = Input::read(&edit, inputs[0], predicate.equality.map(|key| key.left))?;
-    let mut right = Input::read(&edit, inputs[1], predicate.equality.map(|key| key.right))?;
+    let match_nulls = predicate
+        .equality
+        .is_some_and(|key| matches!(key.nulls, KeyNulls::Match));
+    let mut left = Input::read(
+        &edit,
+        inputs[0],
+        predicate.equality.map(|key| key.left),
+        match_nulls,
+    )?;
+    let mut right = Input::read(
+        &edit,
+        inputs[1],
+        predicate.equality.map(|key| key.right),
+        match_nulls,
+    )?;
     let original = [left, right];
     for input in [&mut left, &mut right] {
         operators.extend(input.filter_keys(&mut edit, KeyFilter::NonNull, position, &mut next)?);

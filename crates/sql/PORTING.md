@@ -366,6 +366,15 @@ Another 24 cases checked Boolean fields, `IS TRUE`, widening casts,
 arithmetic and comparisons of a column with itself. Seven checked the
 qualified and aliased columns of post-join filters.
 
+Single-column joins support `IS NOT DISTINCT FROM` and its `<=>` spelling.
+When both key columns are nullable, their indexes retain NULL, including
+for full outer joins. Both engines matched Java binding and independent S2
+lowering on 32 combinations of join kind, operand order and nullability,
+and on 12 cases using floating-point, collection, VARIANT, text and decimal
+keys. Both linked classic executables matched five expected multisets
+through duplicate and NULL-key insertions and retractions. ROW keys still
+require projected casts on the join inputs.
+
 Rust binds and lowers `MAKE_TIME` and `MAKE_TIMESTAMP` with integer,
 floating-point, decimal and NULL arguments. All 31 frozen programs that call
 these functions matched Java through S1 replay and S2 lowering in both engines.
