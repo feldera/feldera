@@ -1,5 +1,5 @@
 //! Bind a binary numeric projection while retaining the validated SQL spelling.
-use super::{ProjectInput, ProjectValue, TableOperand};
+use super::{ProjectInput, ProjectValue, ProjectionExpression, TableOperand};
 use crate::{
     BinaryOperator, Expr, Failure,
     frel::{CALCITE, arithmetic_key},
@@ -30,13 +30,6 @@ use sqlparser_064::{
 pub(super) struct Arithmetic<'a, 'sql> {
     pub(super) tokens: &'a DeclarationTokens<'sql>,
     pub(super) reduce_constants: bool,
-}
-
-pub(super) struct BoundArithmetic {
-    pub(super) reduced: bool,
-    pub(super) before_evaluation: Option<ProjectValue>,
-    pub(super) evaluation_failed: bool,
-    pub(super) expression: (ProjectValue, String, String),
 }
 
 /// MOD and the infix remainder operator have the same Rex overload, but
@@ -137,7 +130,7 @@ impl Arithmetic<'_, '_> {
         op: &BinaryOperator,
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         enclosing: usize,
-    ) -> Result<BoundArithmetic, Failure> {
+    ) -> Result<ProjectionExpression, Failure> {
         let [left, right] = operands;
         let tokens = self.tokens;
         let position = if *op == BinaryOperator::Modulo {
@@ -162,7 +155,7 @@ impl Arithmetic<'_, '_> {
         arguments: &[&Expr],
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         position: Coordinates,
-    ) -> Result<BoundArithmetic, Failure> {
+    ) -> Result<ProjectionExpression, Failure> {
         let &[left, right] = arguments else {
             return Err(unsupported("MOD expects two operands"));
         };
@@ -182,7 +175,7 @@ impl Arithmetic<'_, '_> {
         symbol: &str,
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         position: ObjectPosition,
-    ) -> Result<BoundArithmetic, Failure> {
+    ) -> Result<ProjectionExpression, Failure> {
         let (mut lhs, mut left_pretty, mut left_diagnostic) =
             self.operand(types, left, &column, None)?;
         let left_prefix = (symbol != "MOD").then_some(left);
@@ -288,7 +281,7 @@ impl Arithmetic<'_, '_> {
                 format!("({left_diagnostic} {symbol} {right_diagnostic})"),
             )
         };
-        Ok(BoundArithmetic {
+        Ok(ProjectionExpression {
             reduced: null_column && self.reduce_constants || !changes.reduced.is_empty(),
             evaluation_failed: changes.failed,
             before_evaluation: changes.before_evaluation.pop().map(|(_, value)| value),

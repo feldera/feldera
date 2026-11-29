@@ -91,6 +91,15 @@ struct DeclaredColumn {
     attributes: attributes::ColumnValues,
 }
 
+/// A projected expression can retain its input to batch evaluation when a
+/// sibling expression fails during constant folding.
+pub(in crate::program) struct ProjectionExpression {
+    pub(in crate::program) reduced: bool,
+    pub(in crate::program) before_evaluation: Option<ProjectValue>,
+    pub(in crate::program) evaluation_failed: bool,
+    pub(in crate::program) expression: (ProjectValue, String, String),
+}
+
 #[derive(Clone)]
 struct Projection {
     /// Scalar reduction can invalidate the alias on an enclosing derived table.

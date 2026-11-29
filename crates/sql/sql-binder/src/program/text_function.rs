@@ -62,24 +62,31 @@ pub(super) fn bind(
     let wrapped = cells.iter().any(Cell::needs_non_bmp_wrapper);
     let mut cast = None;
     let mut reduction_changed = false;
+    let mut runtime_cast = None;
     if let [_, value] = cells.as_mut_slice()
         && let Some((kind, name)) = function.format_input()
         && matches!(value.kind, TypeKind::Character { .. })
     {
-        value.value = match &value.value {
-            LiteralValue::Null {} => LiteralValue::Null {},
+        let optimized = program.context.options.language.optimization_level >= 2;
+        let evaluated = match &value.value {
+            LiteralValue::Null {} => Some(LiteralValue::Null {}),
             LiteralValue::Character { value: text } => {
-                // A failed sibling reduction keeps the DATE cast in the project.
-                reduction_changed = matches!(kind, TypeKind::Date {});
-                if reduction_changed && !fold {
-                    return Err(unsupported("unreduced character-to-DATE cast"));
-                }
-                temporal::coerce_text(&kind, text)
-                    .ok_or_else(|| unsupported("datetime text argument requires a runtime cast"))?
+                // DATE participates in project-wide reduction. TIME and
+                // TIMESTAMP also simplify independently at level 2.
+                let in_batch = matches!(kind, TypeKind::Date {});
+                let folded =
+                    temporal::coerce_text(&kind, text, if in_batch { fold } else { optimized });
+                reduction_changed = in_batch && folded.is_some();
+                folded
             }
             _ => return Err(unsupported("expected a character literal")),
         };
-        value.kind = kind;
+        if let Some(literal) = evaluated {
+            value.value = literal;
+            value.kind = kind;
+        } else {
+            runtime_cast = Some(kind);
+        }
         cast = Some(name);
     }
     let mut operands = Vec::with_capacity(arguments.len());
@@ -96,7 +103,25 @@ pub(super) fn bind(
                 .kind
                 .clone();
         }
-        let (root, ty) = cell.emit(program, tokens, expr)?;
+        let (mut root, mut ty) = cell.emit(program, tokens, expr)?;
+        if index == 1
+            && let Some(kind) = runtime_cast.take()
+        {
+            let mut target = program.table.type_table.types[ty.0 as usize].clone();
+            target.kind = kind;
+            ty = graph::insert_type(&mut program.table.type_table, target);
+            root = graph::append_constant_call(
+                program,
+                OperatorObject::Builtin {
+                    registry: crate::frel::CALCITE.into(),
+                    registry_version: "1".into(),
+                    key: "SqlStdOperatorTable.CAST".into(),
+                },
+                vec![root],
+                ty,
+                tokens.implicit_cast_position(expr)?,
+            );
+        }
         operands.push(root);
         types.push(ty);
     }
@@ -169,4 +194,26 @@ pub(super) fn bind(
         reduction_changed,
         display,
     })
+}
+
+/// A failed constant DATE coercion keeps the other executor expressions
+/// in the same projection unreduced. Wrapped literals are runtime operands.
+pub(super) fn date_fold_fails(expr: &Expr) -> bool {
+    let Expr::Function(call) = super::without_parentheses(expr).0 else {
+        return false;
+    };
+    let Ok((name, args)) = crate::scalar_args(call) else {
+        return false;
+    };
+    let [_, value] = args.as_slice() else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("FORMAT_DATE") {
+        return false;
+    }
+    let Ok(cell) = Cell::parse(value) else {
+        return false;
+    };
+    matches!(&cell.value, LiteralValue::Character { value }
+        if !cell.needs_non_bmp_wrapper() && temporal::coerce_text(&TypeKind::Date {}, value, true).is_none())
 }

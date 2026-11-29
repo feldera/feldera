@@ -1,7 +1,7 @@
 //! Render the supported constant statements and recover their source positions.
 
 use super::super::{BinaryOperator, CastKind, Expr, Failure, Value, parse_failure, unsupported};
-use feldera_sql_rel_model::relation_metadata::Coordinates;
+use feldera_sql_rel_model::{expression_objects::ObjectPosition, relation_metadata::Coordinates};
 use sqlparser_064::{
     keywords::Keyword,
     tokenizer::{Span, Token, TokenWithSpan},
@@ -342,6 +342,14 @@ impl<'a> DeclarationTokens<'a> {
         use sqlparser_064::ast::Spanned;
         let (inner, enclosing) = super::without_parentheses(expr);
         self.coordinates(self.parenthesized_span(inner.span(), enclosing)?)
+    }
+
+    /// Calcite attributes an implicit cast to its operand.
+    pub(super) fn implicit_cast_position(&self, expr: &Expr) -> Result<ObjectPosition, Failure> {
+        Ok(ObjectPosition::Present {
+            position: self.coordinates(self.literal_span(expr)?)?,
+            internal: None,
+        })
     }
 
     pub(super) fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {

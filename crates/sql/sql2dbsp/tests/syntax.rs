@@ -1352,6 +1352,48 @@ fn variant_function_errors_point_to_the_call() {
 }
 
 #[test]
+fn format_calls_keep_runtime_casts_and_fold_datetimes_at_their_own_stage() {
+    for (pattern, source) in [("p", "FROM t"), ("'%Y'", "")] {
+        for (level, sibling, dates_fold) in [
+            ("0", "2024-02-00", false),
+            ("2", "2024-02-00", true),
+            ("2", "bad", false),
+        ] {
+            let sql = format!(
+                "CREATE TABLE t(p VARCHAR); CREATE VIEW v AS SELECT
+                 FORMAT_DATE({pattern}, '2024-01-01'), FORMAT_DATE({pattern}, '{sibling}'),
+                 FORMAT_TIME({pattern}, ' 12:00:02.300 '),
+                 FORMAT_TIMESTAMP({pattern}, 'bad') {source};"
+            );
+            let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], &sql);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let s2: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let projection = s2["circuit"]["allOperators"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op["class"] == "DBSPMapOperator")
+                .unwrap();
+            let fields = &projection["function"]["body"]["fields"];
+            let input = |index: usize| &fields[index]["arguments"][1];
+            if dates_fold {
+                assert_eq!(input(0)["value"], 19723);
+                assert_eq!(input(1)["value"], 19753);
+            } else {
+                assert_eq!(input(0)["class"], "DBSPCastExpression");
+                assert_eq!(input(1)["class"], "DBSPCastExpression");
+            }
+            assert_eq!(input(2)["value"], "12:00:02.3");
+            assert_eq!(input(3)["class"], "DBSPCastExpression");
+        }
+    }
+}
+
+#[test]
 fn constant_folding_respects_the_sql_optimization_level() {
     let sql = "CREATE VIEW v AS SELECT 1 + 2 AS x;";
     for level in ["0", "1", "2"] {

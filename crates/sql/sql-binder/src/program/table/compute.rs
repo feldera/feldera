@@ -290,14 +290,18 @@ pub(super) fn projection(
                 )?
             } else if let Some(runtime) = crate::program::runtime_call::ColumnFunction::named(&name)
             {
-                crate::program::runtime_call::over_columns(
+                let bound = crate::program::runtime_call::over_columns(
                     runtime,
                     program,
                     &arguments,
                     &column,
                     tokens.call_position(function.name.span(), enclosing)?,
                     tokens,
-                )?
+                )?;
+                reduced = bound.reduced;
+                before_evaluation = bound.before_evaluation;
+                evaluation_failed = bound.evaluation_failed;
+                bound.expression
             } else if let Some(operation) = ArrayTransform::named(&name) {
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));

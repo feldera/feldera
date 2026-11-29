@@ -49,7 +49,13 @@ pub(super) fn parse(ty: &DataType, text: &str) -> Option<Cell> {
 }
 
 /// Character-to-datetime coercion has its own lexical and precision rules.
-pub(in crate::program) fn coerce_text(kind: &TypeKind, text: &str) -> Option<LiteralValue> {
+/// Fractional times convert during binding. Whole seconds and DATE strings
+/// convert only when the corresponding relational reduction runs.
+pub(in crate::program) fn coerce_text(
+    kind: &TypeKind,
+    text: &str,
+    reduce: bool,
+) -> Option<LiteralValue> {
     let clock_value = |text: &str, precision| {
         let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
         if whole.len() != 8 || fraction.len() > precision || text.ends_with('.') {
@@ -58,28 +64,52 @@ pub(in crate::program) fn coerce_text(kind: &TypeKind, text: &str) -> Option<Lit
         clock(text, precision).map(|(nanos, _, _)| nanos)
     };
     match kind {
-        TypeKind::Date {} => {
-            let (year, rest) = text.trim_matches(' ').split_once('-')?;
+        TypeKind::Date {} if reduce => {
+            use chrono::{Datelike, NaiveDate};
+            // Avatica's lenient DATE pattern uses Java's ASCII regex whitespace.
+            let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+            let (year, rest) = trimmed.split_once('-')?;
             let (month, day) = rest.split_once('-')?;
             let (year, month, day) = (digits(year, 4)?, digits(month, 2)?, digits(day, 2)?);
-            let epoch_days = date_from_text(&format!("{year:04}-{month:02}-{day:02}"))?;
-            Some(LiteralValue::Date { epoch_days })
+            // Avatica accepts day zero as the last day of the previous month.
+            let date = NaiveDate::from_ymd_opt(year as i32, month, day.max(1))?;
+            let date = if day == 0 { date.pred_opt()? } else { date };
+            (date.year() > 0).then_some(LiteralValue::Date {
+                epoch_days: date.to_epoch_days(),
+            })
         }
-        TypeKind::Time { .. } => Some(LiteralValue::Time {
-            nanoseconds_since_midnight: clock_value(text, 9)?,
-        }),
-        TypeKind::Timestamp { .. } => {
-            let (day, time) = text.split_once(' ')?;
+        TypeKind::Time {
+            precision: Precision::Specified(precision),
+            ..
+        } => {
+            let text = clock_cast_text(text, reduce)?;
+            Some(LiteralValue::Time {
+                nanoseconds_since_midnight: clock_value(text, *precision as usize)?,
+            })
+        }
+        TypeKind::Timestamp {
+            precision: Precision::Specified(precision),
+            ..
+        } => {
+            let (day, time) = clock_cast_text(text, reduce)?.split_once(' ')?;
             if day.len() != 10 {
                 return None;
             }
             let (epoch_days, _) = date(day)?;
             Some(LiteralValue::Timestamp {
                 epoch_days,
-                nanoseconds_since_midnight: clock_value(time, 6)?,
+                nanoseconds_since_midnight: clock_value(time, *precision as usize)?,
             })
         }
         _ => None,
+    }
+}
+
+fn clock_cast_text(text: &str, reduce: bool) -> Option<&str> {
+    if text.contains('.') {
+        Some(text.trim_matches(|c| c <= ' '))
+    } else {
+        reduce.then_some(text)
     }
 }
 

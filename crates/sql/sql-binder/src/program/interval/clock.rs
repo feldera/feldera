@@ -200,29 +200,22 @@ fn text_cast(
         return Ok(None);
     }
     let (kind, target) = table::null_cast_type(data_type)?;
-    let TypeKind::Time {
-        precision: Precision::Specified(precision),
-        ..
-    } = kind
-    else {
+    if !matches!(
+        kind,
+        TypeKind::Time {
+            precision: Precision::Specified(_),
+            ..
+        }
+    ) {
         return Err(unsupported("expected a local TIME cast"));
-    };
+    }
     let value = match &input.value {
         LiteralValue::Null {} => Some(LiteralValue::Null {}),
-        LiteralValue::Character { value } => {
-            // Rex converts fractional text during binding when its written
-            // precision fits. Whole seconds require the relational reducer.
-            let trimmed = value.trim_matches(|c| c <= ' ');
-            match trimmed.split_once('.') {
-                Some((_, digits)) if digits.len() <= precision as usize => {
-                    temporal::coerce_text(&kind, trimmed)
-                }
-                None if program.context.options.language.optimization_level >= 2 => {
-                    temporal::coerce_text(&kind, value)
-                }
-                _ => None,
-            }
-        }
+        LiteralValue::Character { value } => temporal::coerce_text(
+            &kind,
+            value,
+            program.context.options.language.optimization_level >= 2,
+        ),
         _ => return Ok(None),
     };
     let span = if postfix {

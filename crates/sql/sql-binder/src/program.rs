@@ -402,6 +402,7 @@ fn constant_select(
                 table::Remainder::parse(inner).is_some_and(|op| op.prevents_batch_fold())
                     || truncation::fold_overflows(inner)
                     || string_slice::fold_fails(inner)
+                    || text_function::date_fold_fails(inner)
                     || float_predicate::fold_fails(inner)
                     || matches!(inner, super::Expr::BinaryOp { .. })
                         && super::bind(inner, &scope, 0)

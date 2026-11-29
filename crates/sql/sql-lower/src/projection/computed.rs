@@ -78,7 +78,7 @@ impl Operand {
         Self::resolve(program, id, &mut limits.references, limits.depth)
     }
 
-    fn resolve(
+    pub(super) fn resolve(
         program: &Program,
         id: ExprId,
         budget: &mut usize,
@@ -398,7 +398,13 @@ impl Computed {
                     && (safe
                         || matches!(input.kind, TypeKind::Integer { signed: true, .. })
                         || (matches!(input.kind, TypeKind::Character { .. })
-                            && matches!(result.kind, TypeKind::Integer { signed: true, .. }))
+                            && matches!(
+                                result.kind,
+                                TypeKind::Integer { signed: true, .. }
+                                    | TypeKind::Date {}
+                                    | TypeKind::Time { .. }
+                                    | TypeKind::Timestamp { .. }
+                            ))
                         || (matches!(input.kind, TypeKind::Decimal { .. })
                             && matches!(
                                 result.kind,
@@ -406,7 +412,12 @@ impl Computed {
                             )));
                 (matches!(source.kind, ObjectKind::InputRef { .. })
                     || castable_literal
-                    || (safe && program.non_bmp_literal_input(*arg).is_some()))
+                    || ((safe
+                        || matches!(
+                            result.kind,
+                            TypeKind::Date {} | TypeKind::Time { .. } | TypeKind::Timestamp { .. }
+                        ))
+                        && program.non_bmp_literal_input(*arg).is_some()))
                     && (position.is_some()
                         || (!safe
                             && !input.nullable
@@ -1132,7 +1143,12 @@ impl Computed {
                 let function = feldera_sql_rel_model::operators::TextFunction::from_key(key)
                     .ok_or_else(|| Error("unsupported Feldera projection function".into()))?;
                 Call::TextFunction(Box::new(TextCall::resolve(
-                    program, function, args, result,
+                    program,
+                    function,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
                 )?))
             }
             _ => return Err(Error("unsupported projection call".into())),
