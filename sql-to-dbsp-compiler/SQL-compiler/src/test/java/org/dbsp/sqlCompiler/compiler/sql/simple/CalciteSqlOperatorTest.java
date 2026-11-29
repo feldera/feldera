@@ -391,6 +391,19 @@ public class CalciteSqlOperatorTest extends SqlIoTest {
     }
 
     @Test
+    public void testMapContainsKeyNullMap() {
+        this.qst("""
+                select map_contains_key(null, 1) is null as integer_key,
+                       map_contains_key(null, null) is null as null_key;
+                 integer_key | null_key
+                -------------+----------
+                 t           | t
+                (1 row)""");
+        this.statementsFailingInCompilation("create view v as select map_contains_key(null, missing)",
+                "Column 'missing' not found");
+    }
+
+    @Test
     public void testMapContainsKeyTable() {
         var ccs = this.getCCS("""
                 CREATE TABLE T(a INT ARRAY, r ROW(x INT, y INT NULL) NOT NULL);

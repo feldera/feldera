@@ -5,7 +5,6 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlCallBinding;
-import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
@@ -13,6 +12,9 @@ import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelectKeyword;
 import org.apache.calcite.sql.fun.SqlInOperator;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.SqlUtil;
+import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.sql.validate.SqlValidatorCatalogReader;
 import org.apache.calcite.sql.validate.SqlValidatorImpl;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
@@ -154,6 +156,19 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
 
     @Override
     public RelDataType deriveType(SqlValidatorScope scope, SqlNode expr) {
+        if (expr instanceof SqlCall call && call.operandCount() == 2
+                && call.getKind() == SqlKind.MAP_CONTAINS_KEY
+                && SqlUtil.isNullLiteral(call.operand(0), false)) {
+            // A bare NULL has no map key type for Calcite's operand checker.
+            // The lookup supplies the key type. No map value is observable.
+            RelDataTypeFactory types = this.getTypeFactory();
+            RelDataType key = this.deriveType(scope, call.operand(1));
+            if (key.getSqlTypeName() == SqlTypeName.NULL)
+                key = types.createSqlType(SqlTypeName.INTEGER);
+            RelDataType map = types.createMapType(types.createTypeWithNullability(key, false),
+                    types.createSqlType(SqlTypeName.NULL));
+            this.setValidatedNodeType(call.operand(0), types.createTypeWithNullability(map, true));
+        }
         if (expr instanceof SqlCall call && call.getKind() == SqlKind.ITEM) {
             RelDataType collection = this.deriveType(scope, call.operand(0));
             if (SqlTypeUtil.isRow(collection)) {
