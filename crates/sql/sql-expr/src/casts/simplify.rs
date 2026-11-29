@@ -88,15 +88,17 @@ impl SimplifyDefault<'_> {
             let input = match source_type {
                 Ty::String if editor.expr_kind(source)? == Expr::StringLiteral => {
                     let trimmed = text.trim_matches(|c: char| c <= ' ');
-                    if literals::decimal_parts(trimmed, scale).is_none() {
+                    use feldera_sql_source::decimal_cast::{Rounding, cast as decimal_cast};
+                    if let Err(error) = decimal_cast(trimmed, precision, scale, Rounding::HalfEven)
+                    {
+                        let (kind, message) = error.string_diagnostic(text, precision, scale);
                         warnings.push(SimplifyWarning {
                             position: cast_position(editor, cast)?,
-                            kind: "Not a number",
-                            message: format!(" String '{text}' cannot be interpreted as a DECIMAL"),
+                            kind,
+                            message,
                         });
-                        return Ok(());
                     }
-                    format!("'{text}'")
+                    return Ok(());
                 }
                 Ty::Integer | Ty::Decimal
                     if editor.expr_kind(source)?.wire_name().ends_with("Literal") =>
@@ -119,7 +121,9 @@ impl SimplifyDefault<'_> {
             Some(SimplifyWarning {
                 position: Default::default(),
                 kind: "Invalid DECIMAL",
-                message: format!("cannot represent {input} as DECIMAL({precision}, {scale}): precision of DECIMAL type too small to represent value"),
+                message: format!(
+                    "cannot represent {input} as DECIMAL({precision}, {scale}): precision of DECIMAL type too small to represent value"
+                ),
             })
         } else if editor.expr_kind(source)? == Expr::StringLiteral {
             text_cast_warning(text, target_kind)
@@ -448,7 +452,9 @@ mod tests {
                     let message = if kind == "Not a number" {
                         format!(" String '{text}' cannot be interpreted as a DECIMAL")
                     } else {
-                        format!("cannot represent '{text}' as DECIMAL(5, 2): precision of DECIMAL type too small to represent value")
+                        format!(
+                            "cannot represent '{text}' as DECIMAL(5, 2): precision of DECIMAL type too small to represent value"
+                        )
                     };
                     assert_eq!(warnings[0].message, message);
                 }

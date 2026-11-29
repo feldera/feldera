@@ -58,7 +58,14 @@ pub(super) fn fold(
             let (Some(precision), Some(scale)) = (precision, scale) else {
                 return Err(Error::new("DECIMAL requires a precision and scale"));
             };
-            decimal(text, precision, scale, from_text)
+            use feldera_sql_source::decimal_cast::{Rounding, cast};
+            let rounding = if from_text {
+                Rounding::HalfEven
+            } else {
+                Rounding::Truncate
+            };
+            cast(text, precision, scale, rounding)
+                .ok()
                 .map(|v| (Expr::DecimalLiteral, Field::Data(v.into())))
         }
         (Ty::Integer | Ty::String, Ty::Integer | Ty::Double | Ty::Real | Ty::ISize | Ty::USize) => {
@@ -152,13 +159,13 @@ fn integer(
                         Expr::DoubleLiteral,
                         Field::Data((v.to_bits() as i64).into()),
                     )
-                }))
+                }));
         }
         Ty::Real => {
             return Ok(n
                 .to_f32()
                 .filter(|v| BigInt::from_f32(*v).as_ref() == Some(n))
-                .map(|v| (Expr::RealLiteral, Field::Data((v.to_bits() as i32).into()))))
+                .map(|v| (Expr::RealLiteral, Field::Data((v.to_bits() as i32).into()))));
         }
         Ty::ISize if n.to_i64().is_some() => Expr::ISizeLiteral,
         Ty::USize if n.to_u64().is_some() => Expr::USizeLiteral,
@@ -194,105 +201,4 @@ fn uuid_literal(s: &str) -> Option<uuid::Uuid> {
         }
     }
     uuid::Uuid::parse_str(&digits).ok()
-}
-
-// A BigInteger power of ten has at most floor(log10(2^Integer.MAX_VALUE)) trailing zeros.
-const MAX_BIG_INTEGER_POWER: i64 = 646_456_992;
-
-fn fits_big_integer(digits: &str, zeros: i64) -> bool {
-    let power = digits.len() as i64 - 1 + zeros;
-    if power != MAX_BIG_INTEGER_POWER {
-        return power < MAX_BIG_INTEGER_POWER;
-    }
-    // Round the exclusive limit up to the coefficient's precision before comparing.
-    let context = bigdecimal::Context::new(
-        (digits.len() as u64).try_into().unwrap(),
-        bigdecimal::RoundingMode::Up,
-    );
-    let limit = bigdecimal::BigDecimal::from(2).powi_with_context(i64::from(i32::MAX), &context);
-    let coefficient = bigdecimal::BigDecimal::new(digits.parse().unwrap(), -zeros);
-    coefficient < limit
-}
-
-// BigDecimal needs an i32 input scale and, for nonzero values, a BigInteger for each rescale operand.
-pub(super) fn decimal_parts(s: &str, scale: u64) -> Option<(String, i64)> {
-    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let (mantissa, exponent) = match s.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i64>().ok()?),
-        None => (s, 0),
-    };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let all = format!("{whole}{fraction}");
-    if all.is_empty() || !all.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let digits = all.trim_start_matches('0');
-    let input_scale = i64::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
-    let input_scale = i32::try_from(input_scale).ok()?;
-    let places = i64::from(i32::try_from(scale).ok()?) - i64::from(input_scale);
-    if !digits.is_empty()
-        && (places < -MAX_BIG_INTEGER_POWER || !fits_big_integer(digits, places.max(0)))
-    {
-        return None;
-    }
-    Some((all, places))
-}
-
-/// Java BigDecimal uses half-even for strings and truncation for existing decimals.
-fn decimal(s: &str, precision: u64, scale: u64, round_even: bool) -> Option<String> {
-    if precision == 0 || precision > 38 || scale > precision {
-        return None;
-    }
-    let negative = s.starts_with('-');
-    let (all, places) = decimal_parts(s, scale)?;
-    let digits = all.trim_start_matches('0');
-    let magnitude = if digits.is_empty() {
-        0
-    } else if places >= 0 {
-        if digits.len() as u64 + places as u64 > precision {
-            return None;
-        }
-        digits.parse::<u128>().ok()? * 10u128.pow(places as u32)
-    } else {
-        let cut = digits.len() as i64 + places;
-        if cut > precision as i64 {
-            return None;
-        }
-        if cut < 0 {
-            0
-        } else {
-            let (kept, discarded) = digits.split_at(cut as usize);
-            let value = if kept.is_empty() {
-                0
-            } else {
-                kept.parse::<u128>().ok()?
-            };
-            let (first, rest) = discarded.as_bytes().split_first()?;
-            let up = *first > b'5'
-                || (*first == b'5' && (value % 2 == 1 || rest.iter().any(|&b| b != b'0')));
-            value + u128::from(round_even && up)
-        }
-    };
-    let digits = magnitude.to_string();
-    if digits.len() as u64 > precision {
-        return None;
-    }
-    let sign = if negative && magnitude != 0 { "-" } else { "" };
-    let exponent = digits.len() as i64 - 1 - scale as i64;
-    let value = if scale == 0 {
-        digits
-    } else if exponent < -6 {
-        let (first, tail) = digits.split_at(1);
-        if tail.is_empty() {
-            format!("{first}E{exponent}")
-        } else {
-            format!("{first}.{tail}E{exponent}")
-        }
-    } else if digits.len() > scale as usize {
-        let (w, f) = digits.split_at(digits.len() - scale as usize);
-        format!("{w}.{f}")
-    } else {
-        format!("0.{:0>width$}", digits, width = scale as usize)
-    };
-    Some(format!("{sign}{value}"))
 }

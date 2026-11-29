@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod decimal;
+#[cfg(feature = "decimal-casts")]
+pub mod decimal_cast;
 pub mod numeric_text;
 pub mod temporal_text;
 pub use decimal::{ascii_decimal_characters, java_decimal_digit};

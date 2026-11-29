@@ -1050,6 +1050,13 @@ CASES = {
                            "\nINSERT INTO t VALUES ('-0', '  +0002 '), ('4000000000', '03');",
     "assignment_dates": "CREATE TABLE t(d DATE); INSERT INTO t VALUES (DATE '2020-01-31'),"
                         " (DATE '1969-01-01'), (NULL); CREATE VIEW v AS SELECT * FROM t;",
+    "assignment_decimal_strings": "CREATE TABLE t(d DECIMAL(4,2), i INT);"
+                                  " INSERT INTO t(i, d) VALUES (1, ' 1.245 '), (2, '-99.995'),"
+                                  " (3, ' bad '), (4, '1e2'), (5, '٩'), (6, '01.275'), (7, '1e-10');"
+                                  " CREATE VIEW v AS SELECT * FROM t;",
+    "assignment_decimal_precision": "CREATE TABLE t(d DECIMAL(38,10));"
+                                    " INSERT INTO t VALUES ('1234567890123456789012345678.00000000005'),"
+                                    " ('-.00000000005'), ('12345678901234567890123456789.0123456789');",
     "assignment_clock_strings": "CREATE TABLE t(i INT, tm TIME, ts TIMESTAMP);"
                                 " INSERT INTO t VALUES (1, ' 23:59:59.12500 ', '2020-02-30 00:00:00'),"
                                 " (2, '00:00:00.000000000001', '0097-02-16 17:32:01.000001');",

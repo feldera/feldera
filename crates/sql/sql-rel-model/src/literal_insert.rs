@@ -352,6 +352,15 @@ fn assignment(
                 message: format!(" String '{value}' cannot be interpreted as a number"),
             })
         }
+        (LiteralValue::Character { value }, TypeKind::Decimal { precision, scale, .. }) => {
+            use feldera_sql_source::decimal_cast::{cast, Rounding};
+            let (precision, scale) = (u64::from(*precision), u64::from(*scale));
+            let text = value.trim_matches(|c: char| c <= ' ');
+            cast(text, precision, scale, Rounding::HalfEven).err().map(|error| {
+                let (kind, message) = error.string_diagnostic(value, precision, scale);
+                AssignmentWarning { kind, message }
+            })
+        }
         (
             _,
             TypeKind::Decimal {
