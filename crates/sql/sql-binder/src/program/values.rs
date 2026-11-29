@@ -96,9 +96,6 @@ pub(super) fn prepare(
         .flatten()
         .any(|cell| matches!(cell.text, CellText::NumericInterval(_)))
     {
-        if program.context.options.language.optimization_level < 2 {
-            return Err(unsupported("unreduced interval multiplication in VALUES"));
-        }
         let [(name, ty)] = input.as_slice() else {
             return Err(unsupported(
                 "expected one interval in each projected VALUES row",
@@ -109,10 +106,17 @@ pub(super) fn prepare(
             Some([(0, name)]) => name.clone(),
             Some(_) => return Err(unsupported("expected a single projected interval")),
         };
-        let relation = intervals::bind(program, values, tokens, cells, *ty)?;
+        let field = projection.map(|_| output.name.as_str());
+        let relation = intervals::bind(program, values, tokens, cells, *ty, field)?;
         return Ok((PreparedRows::Relation(relation), vec![(output, *ty)]));
     }
-    let (rows, fields) = bind_rows(program, cells, input, projection)?;
+    let fold_projection = program.context.options.language.optimization_level >= 2;
+    let (rows, fields) = bind_rows(
+        program,
+        cells,
+        input,
+        projection.filter(|_| fold_projection),
+    )?;
     Ok((PreparedRows::Literals(Box::new(rows)), fields))
 }
 

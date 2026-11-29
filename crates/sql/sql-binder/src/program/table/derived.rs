@@ -126,33 +126,25 @@ pub(super) fn prepare(
         if let Some(name) = physical_name {
             input[0].0 = name;
         }
-        let (rows, _) = values::prepare(program, constructor, tokens, &cells, input, None)?;
-        let mut rows = rows.into_literals()?;
-        rows.alias = Some(alias_hint()?);
-        rows.project(
-            crate::program::projected_row(program, &fields),
-            selected.iter().map(|(i, _)| *i).collect(),
-        );
-        (values::PreparedRows::Literals(Box::new(rows)), fields)
+        let (mut rows, _) =
+            values::prepare(program, constructor, tokens, &cells, input, Some(&selected))?;
+        if let values::PreparedRows::Literals(literals) = &mut rows {
+            literals.alias = Some(alias_hint()?);
+            literals.project(
+                crate::program::projected_row(program, &fields),
+                selected.iter().map(|(i, _)| *i).collect(),
+            );
+        }
+        (rows, fields)
     } else {
         values::prepare(program, constructor, tokens, &cells, input, Some(&selected))?
     };
     if let values::PreparedRows::Relation(root) = bound {
-        if alias.is_some()
-            || !matches!(
-                select.projection.as_slice(),
-                [crate::SelectItem::Wildcard(_)]
-            )
-        {
-            return Err(unsupported(
-                "projected interval VALUES with column renaming",
-            ));
-        }
+        use feldera_sql_rel_model::relation_properties::Properties;
         let relation = &mut program.properties.relations[root as usize];
-        if matches!(
-            relation.fields,
-            feldera_sql_rel_model::relation_properties::Properties::Set { .. }
-        ) {
+        if matches!(relation.fields, Properties::Project { .. })
+            || matches!(relation.fields, Properties::Set { .. }) && aliases.is_empty()
+        {
             relation.metadata.hints.push(alias_hint()?);
         }
     }

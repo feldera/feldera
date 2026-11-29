@@ -1,7 +1,7 @@
 //! Calcite retains TIME arithmetic as a call and puts the clock first in Rex,
 //! including when the interval appeared first in SQL.
 
-use super::{parts, projection_literal};
+use super::{ProjectedInterval, parts};
 use crate::{
     DataType, Expr, Failure,
     program::{
@@ -12,14 +12,12 @@ use crate::{
     },
     unsupported,
 };
+use feldera_sql_rel_model::expression_objects::ObjectPosition;
 use feldera_sql_rel_model::{
     TypeId,
-    expression_objects::ObjectPosition,
     expressions::ExprId,
     literals::LiteralValue,
-    operators::OperatorObject,
     program::Program,
-    relation_metadata::Coordinates,
     source::Origin,
     types::{Precision, SqlType, TypeKind},
 };
@@ -57,10 +55,9 @@ pub(super) fn bind(
     program: &mut Program,
     tokens: &DeclarationTokens<'_>,
     expr: &Expr,
-    fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
     Ok(
-        operand(program, tokens, expr, fold, None)?.map(|clock| ConstantOperand {
+        operand(program, tokens, expr, None)?.map(|clock| ConstantOperand {
             folded: matches!(clock.value, ClockValue::Literal(_)),
             root: clock.value.emit(program, clock.ty),
             ty: clock.ty,
@@ -74,7 +71,6 @@ fn operand(
     program: &mut Program,
     tokens: &DeclarationTokens<'_>,
     expr: &Expr,
-    fold: bool,
     postfix_prefix: Option<Span>,
 ) -> Result<Option<Clock>, Failure> {
     let (inner, enclosing) = without_parentheses(expr);
@@ -88,10 +84,11 @@ fn operand(
     // Calcite starts a bare postfix cast on the right at the token preceding
     // the whole infix expression. Parentheses around the cast delimit it.
     let prefix = operation.interval_first.then_some(interval_span);
-    let Some(clock) = operand(program, tokens, operation.temporal, fold, prefix)? else {
+    let Some(clock) = operand(program, tokens, operation.temporal, prefix)? else {
         return Ok(None);
     };
-    let (interval, interval_sql, numeric) = projection_literal(operation.interval, fold)?;
+    let interval = ProjectedInterval::parse(program, operation.interval)?;
+    let folded_product = interval.folded_product();
     let span = tokens.parenthesized_span(clock.span.union(&interval_span), enclosing)?;
     let bare_postfix = enclosing == 0 && clock.bare_postfix;
     let position = tokens.coordinates(if bare_postfix {
@@ -103,7 +100,7 @@ fn operand(
     let types = &program.table.type_table.types;
     let kind = types[time.ty.0 as usize]
         .kind
-        .time_interval_result(&interval.kind)
+        .time_interval_result(&interval.cell.kind)
         .ok_or_else(|| unsupported("expected local TIME and INTERVAL operands"))?;
     let result = SqlType {
         kind,
@@ -123,22 +120,26 @@ fn operand(
         }
         source => {
             let left = source.emit(program, time.ty);
-            let interval_ty =
-                graph::insert_type(&mut program.table.type_table, interval.sql_type());
-            let right = graph::append_literal(program, interval_ty, interval.value);
-            ClockValue::Call(call(program, key, vec![left, right], ty, position))
+            let (right, _) = interval.emit(program, tokens, interval_span)?;
+            ClockValue::Call(graph::append_calcite_call(
+                program,
+                key,
+                vec![left, right],
+                ty,
+                ObjectPosition::user(position),
+            ))
         }
     };
     let display = if operation.interval_first {
-        SqlDisplay::binary(interval_sql, operation.op, time.display)?
+        SqlDisplay::binary(interval.display, operation.op, time.display)?
     } else {
-        SqlDisplay::binary(time.display, operation.op, interval_sql)?
+        SqlDisplay::binary(time.display, operation.op, interval.display)?
     };
     Ok(Some(Clock {
         span,
         bare_postfix,
         reduction_changed: time.reduction_changed
-            || numeric
+            || folded_product
             || matches!(value, ClockValue::Literal(_)),
         value,
         ty,
@@ -173,26 +174,6 @@ fn clock_literal(
         Expr::Cast { .. } => text_cast(program, tokens, expr, enclosing, postfix_prefix),
         _ => Ok(None),
     }
-}
-
-fn call(
-    program: &mut Program,
-    key: &str,
-    operands: Vec<ExprId>,
-    ty: TypeId,
-    position: Coordinates,
-) -> ExprId {
-    graph::append_constant_call(
-        program,
-        OperatorObject::Builtin {
-            registry: crate::frel::CALCITE.into(),
-            registry_version: "1".into(),
-            key: key.into(),
-        },
-        operands,
-        ty,
-        ObjectPosition::user(position),
-    )
 }
 
 fn text_cast(
@@ -268,12 +249,12 @@ fn text_cast(
         } else {
             span
         })?;
-        ClockValue::Call(call(
+        ClockValue::Call(graph::append_calcite_call(
             program,
             "SqlStdOperatorTable.CAST",
             vec![source],
             ty,
-            position,
+            ObjectPosition::user(position),
         ))
     };
     let display = SqlDisplay::literal(&CellText::Cast {

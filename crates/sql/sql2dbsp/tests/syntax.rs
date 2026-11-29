@@ -1884,6 +1884,73 @@ fn insert_warning_precedes_later_view_errors_and_obeys_batch_settings() {
 }
 
 #[test]
+fn interval_products_keep_their_units_and_numeric_width_in_the_circuit() {
+    let sql = "CREATE LOCAL VIEW v AS SELECT INTERVAL -3 DAY AS d, INTERVAL 1.25 SECOND AS s;";
+    for level in ["0", "1"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let map = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let fields = &map["function"]["body"]["fields"];
+        assert_eq!(fields[0]["type"]["units"], "DAYS");
+        let product = &fields[0]["source"];
+        assert_eq!(product["opcode"], "MUL_INTERVAL");
+        assert_eq!(product["type"]["units"], "SECONDS");
+        assert_eq!(product["left"]["value"], "86400000000");
+        assert_eq!(product["right"]["type"]["width"], 64);
+        assert_eq!(product["right"]["source"]["opcode"], "NEG");
+        assert_eq!(fields[1]["opcode"], "MUL_INTERVAL");
+        assert_eq!(fields[1]["left"]["value"], "1000000");
+        assert_eq!(fields[1]["right"]["value"], "1.25");
+    }
+}
+
+#[test]
+fn derived_interval_rows_share_their_singleton_input_before_constant_folding() {
+    let rows = "(INTERVAL 1 DAY),(INTERVAL 2 DAY),(INTERVAL 1 DAY)";
+    for (query, expected_singletons) in [
+        (format!("VALUES {rows}"), 3),
+        (format!("SELECT * FROM (VALUES {rows})"), 1),
+    ] {
+        let sql = format!("CREATE LOCAL VIEW v(x) AS {query};");
+        let output = invoke_with_args(&["-O", "0", "--emit-s1", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let relations = &program["producers"]["relations"];
+        let union = relations
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["inputs"].as_array().unwrap().len() == 3)
+            .unwrap();
+        let inputs: std::collections::HashSet<_> = union["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| {
+                relations[id.as_u64().unwrap() as usize]["inputs"][0]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(inputs.len(), expected_singletons, "{query}");
+    }
+}
+
+#[test]
 fn public_view_reports_each_interval_column() {
     let sql = "CREATE VIEW v(a,b) AS SELECT INTERVAL '1' DAY, INTERVAL '2' MONTH;";
     let response = invoke("--preview", sql);

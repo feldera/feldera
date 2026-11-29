@@ -5,6 +5,7 @@ mod case;
 mod datetime_constructor;
 mod float_math;
 mod float_predicate;
+mod interval_product;
 mod json;
 mod logic;
 mod pattern;
@@ -303,8 +304,10 @@ enum Call {
     Temporal(Box<TemporalCall>),
     Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
+    IntervalProduct(Box<interval_product::IntervalProduct>),
     IntervalCast {
-        literal: Box<crate::values::interval::IntervalLiteral>,
+        argument: Operand,
+        cast_operand: bool,
         digest_type: String,
         sql_type: String,
     },
@@ -804,34 +807,24 @@ impl Computed {
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
-                if let (TypeKind::Interval { start, .. }, ObjectKind::Literal { literal }) = (
-                    &result.kind,
-                    &program.expressions.expressions[arg.0 as usize].kind,
-                ) =>
+                if let TypeKind::Interval { start, .. } = result.kind =>
             {
-                let feldera_sql_rel_model::literals::LiteralValue::Interval { value, unit } =
-                    &literal.value
-                else {
-                    return Err(Error(
-                        "expected an interval literal in an interval cast".into(),
-                    ));
-                };
                 let types = &program.table.type_table;
-                let source = &types.types[literal.ty.0 as usize];
+                let source =
+                    &types.types[program.expressions.expressions[arg.0 as usize].ty.0 as usize];
                 if !matches!(source.kind, TypeKind::Interval { start: from, .. } if from.is_year_month() == start.is_year_month())
                 {
                     return Err(Error("interval cast crosses storage families".into()));
                 }
+                let cast_operand =
+                    !ColumnLayout::scalar(result)?.same_stream_type(&ColumnLayout::scalar(source)?);
                 let mut digest_type = crate::values::type_name::render(types, expr.ty)?;
                 if !result.nullable {
                     digest_type.push_str(" NOT NULL");
                 }
                 Call::IntervalCast {
-                    literal: Box::new(crate::values::interval::IntervalLiteral::resolve(
-                        &source.kind,
-                        value,
-                        *unit,
-                    )?),
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    cast_operand,
                     digest_type,
                     sql_type: crate::values::type_name::format_type(
                         types,
@@ -979,6 +972,17 @@ impl Computed {
                         BinaryOp::Sub
                     },
                 }
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CHECKED_MULTIPLY", &[number, unit])
+                if matches!(result.kind, TypeKind::Interval { .. }) =>
+            {
+                Call::IntervalProduct(Box::new(interval_product::IntervalProduct::resolve(
+                    program,
+                    [number, unit],
+                    result,
+                    budget,
+                    child_depth,
+                )?))
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.MOD", &[left, right]) => {
                 Call::Remainder(Box::new(remainder::Remainder::resolve(
@@ -1232,10 +1236,15 @@ impl Computed {
             Call::Rounding(ref call) => call.digest(),
             Call::TextFunction(ref call) => call.digest(),
             Call::IntervalCast {
-                ref literal,
+                ref argument,
                 ref digest_type,
                 ..
-            } => format!("CAST({}):{digest_type}", literal.digest),
+            } => format!("CAST({}):{digest_type}", argument.digest()),
+            Call::IntervalProduct(ref product) => format!(
+                "*({}, {})",
+                product.magnitude.digest(),
+                product.unit.digest()
+            ),
             Call::IntervalCount(ref count) => count.digest(),
             Call::DatetimeCast(ref value) => value.digest(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
@@ -1276,7 +1285,7 @@ impl Computed {
                 opcode: BinaryOp::Add | BinaryOp::Sub,
                 ..
             } => 3,
-            Call::Arithmetic { .. } => 4,
+            Call::Arithmetic { .. } | Call::IntervalProduct(_) => 4,
             Call::Comparison { .. } | Call::TextPoints(_) | Call::Pattern(_) => 2,
             Call::TruthTest { .. } | Call::NullTest { .. } => 1,
             Call::Not(_) | Call::Search(_) | Call::Logic(_) => 0,
@@ -1366,10 +1375,15 @@ impl Computed {
             Call::Rounding(ref call) => call.sql(column)?,
             Call::TextFunction(ref call) => call.sql(column)?,
             Call::IntervalCast {
-                ref literal,
+                ref argument,
                 ref sql_type,
                 ..
-            } => format!("CAST({} AS {sql_type})", literal.sql),
+            } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
+            Call::IntervalProduct(ref product) => format!(
+                "{} * {}",
+                product.magnitude.sql(column, 4)?,
+                product.unit.sql(column, 5)?
+            ),
             Call::IntervalCount(ref count) => count.sql(),
             Call::DatetimeCast(ref value) => value.sql(),
             Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
@@ -1623,10 +1637,19 @@ impl Computed {
             Call::Rounding(ref call) => call.lower(ids, parameter, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self, parameter)?,
             Call::DatetimeCast(ref value) => value.lower(ids),
-            Call::IntervalCast { ref literal, .. } => {
-                let ty = self.result.node(ids);
-                let source = literal.lower(ids);
-                cast(ids, &self.position, source, ty)
+            Call::IntervalProduct(ref product) => product.lower(ids, self, parameter)?,
+            Call::IntervalCast {
+                ref argument,
+                cast_operand,
+                ..
+            } => {
+                let source = argument.lower(ids, parameter)?;
+                if cast_operand {
+                    let ty = self.result.node(ids);
+                    cast(ids, &self.position, source, ty)
+                } else {
+                    source
+                }
             }
             Call::IntervalCount(ref count) => {
                 let ty = self.result.node(ids);

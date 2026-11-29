@@ -32,13 +32,19 @@ pub(super) fn widen(kind: &mut TypeKind, next: &TypeKind) -> Result<(), Failure>
                 IntervalEnd::Single => first,
                 IntervalEnd::Through(last) => last,
             };
-            let first = (*start).min(*rhs);
-            let last = last(*start, *end).max(last(*rhs, *rhs_end));
-            if first.fields_through(Some(last)).is_none() {
+            let first = start.storage_field().min(rhs.storage_field());
+            let last = last(*start, *end)
+                .storage_field()
+                .max(last(*rhs, *rhs_end).storage_field());
+            if first != last && first.fields_through(Some(last)).is_none() {
                 return Err(unsupported("interval qualifiers have no common range"));
             }
             *start = first;
-            *end = IntervalEnd::Through(last);
+            *end = if first == last {
+                IntervalEnd::Single
+            } else {
+                IntervalEnd::Through(last)
+            };
         }
         (
             TypeKind::Integer { width, signed },

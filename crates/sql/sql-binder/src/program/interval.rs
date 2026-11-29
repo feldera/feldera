@@ -1,7 +1,7 @@
 //! Bind SQL interval literals and datetime arithmetic at the precision of the Rex result.
 
 mod clock;
-mod numeric;
+pub(super) mod numeric;
 mod qualifier;
 
 use super::{ConstantOperand, graph, literal::Cell, source::SqlDisplay, without_parentheses};
@@ -24,11 +24,18 @@ pub(super) fn bind(
     tokens: &super::DeclarationTokens<'_>,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
-    if let Expr::Interval(interval) = without_parentheses(expr).0 {
-        let (cell, display, numeric) = projection_literal(interval, fold)?;
-        return Ok(Some(super::string_cast::folded(
-            program, cell.kind, cell.value, display, numeric,
-        )));
+    let (inner, enclosing) = without_parentheses(expr);
+    if let Expr::Interval(interval) = inner {
+        let span = tokens.parenthesized_span(tokens.interval_span(interval)?, enclosing)?;
+        let literal = ProjectedInterval::parse(program, interval)?;
+        let (root, ty) = literal.emit(program, tokens, span)?;
+        return Ok(Some(ConstantOperand {
+            root,
+            ty,
+            folded: !literal.retain_product,
+            reduction_changed: literal.folded_product(),
+            display: literal.display,
+        }));
     }
     if parts(expr).is_none() {
         if matches!(
@@ -38,11 +45,11 @@ pub(super) fn bind(
                 ..
             }
         ) {
-            return clock::bind(program, tokens, expr, fold);
+            return clock::bind(program, tokens, expr);
         }
         return Ok(None);
     }
-    if let Some(time) = clock::bind(program, tokens, expr, fold)? {
+    if let Some(time) = clock::bind(program, tokens, expr)? {
         return Ok(Some(time));
     }
     if !fold {
@@ -66,20 +73,54 @@ pub(super) fn bind(
     }))
 }
 
-fn projection_literal(
-    interval: &Interval,
-    fold: bool,
-) -> Result<(Cell, SqlDisplay, bool), Failure> {
-    let numeric = quoted_value(interval).is_none();
-    if numeric && !fold {
-        return Err(unsupported("unreduced numeric interval constructor"));
+struct ProjectedInterval<'a> {
+    sql: &'a Interval,
+    cell: Cell,
+    display: SqlDisplay,
+    retain_product: bool,
+}
+
+impl<'a> ProjectedInterval<'a> {
+    fn parse(program: &Program, sql: &'a Interval) -> Result<Self, Failure> {
+        let (cell, mut display) = parse_literal(sql)?;
+        let numeric = quoted_value(sql).is_none();
+        if numeric {
+            display.pretty = format!("({})", display.pretty);
+            display.diagnostic = format!("({})", display.diagnostic);
+        }
+        let retain_product = numeric && !numeric::folds(program, &cell);
+        Ok(Self {
+            sql,
+            cell,
+            display,
+            retain_product,
+        })
     }
-    let (cell, mut display) = catalog_literal(interval)?;
-    if numeric {
-        display.pretty = format!("({})", display.pretty);
-        display.diagnostic = format!("({})", display.diagnostic);
+
+    fn folded_product(&self) -> bool {
+        !self.retain_product && quoted_value(self.sql).is_none()
     }
-    Ok((cell, display, numeric))
+
+    fn emit(
+        &self,
+        program: &mut Program,
+        tokens: &super::DeclarationTokens<'_>,
+        span: sqlparser_064::tokenizer::Span,
+    ) -> Result<
+        (
+            feldera_sql_rel_model::expressions::ExprId,
+            feldera_sql_rel_model::TypeId,
+        ),
+        Failure,
+    > {
+        let ty = graph::insert_type(&mut program.table.type_table, self.cell.sql_type());
+        let root = if self.retain_product {
+            numeric::constructor(program, self.sql, ty, tokens, tokens.coordinates(span)?)?
+        } else {
+            graph::append_literal(program, ty, self.cell.value.clone())
+        };
+        Ok((root, ty))
+    }
 }
 
 /// An interval can carry a sign both inside and outside the quoted magnitude.
@@ -102,7 +143,7 @@ fn quoted_value(interval: &Interval) -> Option<(&str, bool)> {
 }
 
 pub(super) fn values_literal(interval: &Interval) -> Result<Cell, Failure> {
-    let (mut cell, display) = catalog_literal(interval)?;
+    let (mut cell, display) = parse_literal(interval)?;
     if quoted_value(interval).is_none() {
         cell.text = super::literal::CellText::NumericInterval(display);
     }
@@ -112,15 +153,21 @@ pub(super) fn values_literal(interval: &Interval) -> Result<Cell, Failure> {
 /// The declaration keeps the written interval qualifier. Rex stores months or
 /// decimal milliseconds, including the scale produced by unit multiplication.
 pub(super) fn catalog_literal(interval: &Interval) -> Result<(Cell, SqlDisplay), Failure> {
+    let (cell, display) = parse_literal(interval)?;
+    if !numeric::fits_storage(&cell) {
+        return Err(unsupported("year-month interval exceeds the runtime range"));
+    }
+    Ok((cell, display))
+}
+
+fn parse_literal(interval: &Interval) -> Result<(Cell, SqlDisplay), Failure> {
     use feldera_sql_rel_model::literals::{ExactDecimal, IntervalStorageUnit};
     let (amount, kind, display) = qualifier::parse(interval)?;
     let (coefficient, scale, unit) = match amount {
-        Amount::Months(n) if i32::try_from(n).is_ok() => {
-            (i128::from(n), 0, IntervalStorageUnit::Months)
-        }
-        Amount::Months(_) => {
+        Amount::Months(n) if quoted_value(interval).is_some() && i32::try_from(n).is_err() => {
             return Err(unsupported("year-month interval exceeds the runtime range"));
         }
+        Amount::Months(n) => (i128::from(n), 0, IntervalStorageUnit::Months),
         Amount::Micros(n) if quoted_value(interval).is_none() => {
             (i128::from(n), 3, IntervalStorageUnit::Milliseconds)
         }

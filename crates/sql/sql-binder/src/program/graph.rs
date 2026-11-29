@@ -673,7 +673,7 @@ impl ConstantInput {
         Ok(Self::new(program, relation, row))
     }
 
-    fn new(program: &mut Program, relation: u32, row: TypeId) -> Self {
+    pub(super) fn new(program: &mut Program, relation: u32, row: TypeId) -> Self {
         let owner = InputEnvironmentId(program.table.environments.len() as u32);
         program.table.environments.push(InputEnvironment {
             owner: InputOwner::Relations {
@@ -711,6 +711,26 @@ impl ConstantInput {
 
         relation
     }
+}
+
+pub(super) fn append_calcite_call(
+    program: &mut Program,
+    key: &str,
+    operands: Vec<ExprId>,
+    ty: TypeId,
+    position: ObjectPosition,
+) -> ExprId {
+    append_constant_call(
+        program,
+        OperatorObject::Builtin {
+            registry: crate::frel::CALCITE.into(),
+            registry_version: "1".into(),
+            key: key.into(),
+        },
+        operands,
+        ty,
+        position,
+    )
 }
 
 pub(super) fn append_constant_call(
