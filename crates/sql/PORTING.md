@@ -128,6 +128,14 @@ include an outer division by zero that defers evaluation of sibling expressions
 and arithmetic inherited from an inner SELECT. Replaying all 8,571 classic
 inputs preserved the previous 3,518 supported checkpoints byte for byte.
 
+At `9d13afa91`, numeric interval constructors added 35 classic programs and
+changed 34 earlier checkpoints. All 69 matched the Java circuit and checkpoint
+envelope. All 60 directed derived-table comparisons also matched across
+optimization levels 0, 1 and 2. Rust lowered 3,553 of 8,571 classic programs.
+All 3,511 executable cases passed across 3,862 input commands in 80 batches,
+including 64 expected runtime errors. The other 42 cases were compile-only.
+The default Gen-2 profile lowered 3,567 programs.
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported

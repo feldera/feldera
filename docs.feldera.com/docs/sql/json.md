@@ -139,7 +139,7 @@ the map corresponds to a field of the user-defined structure.
 | Function                      | Description |
 |-------------------------------|-------------|
 | `VARIANTNULL()`               | Can be used to create an instance of the `VARIANT` `null` value. |
-| `TYPEOF(variant)`             | Argument must be a `VARIANT` value.  Returns a string describing the runtime type of the value |
+| `TYPEOF(variant)`             | Returns the runtime type of a `VARIANT` as a string. For SQL `NULL`, including an untyped `NULL` literal, it returns the string `'NULL'`. |
 | `PARSE_JSON(string)`          | Parses a string that represents a JSON value and returns a `VARIANT` object; fails at runtime if the string is not valid JSON (more details [below](#parse_json)) |
 | `TRY_PARSE_JSON(string)`      | Like `PARSE_JSON`, but returns `NULL` if the string is not valid JSON (more details [below](#try_parse_json)) |
 | `TO_JSON(variant)`            | Argument must be a `VARIANT` value.  Returns a string that represents the serialization of a `VARIANT` value. If the value cannot be represented as JSON, the result is `NULL` (more details [below](#to_json)) |
@@ -651,6 +651,9 @@ TRUE
 
 SELECT TYPEOF(VARIANTNULL())
 VARIANT
+
+SELECT TYPEOF(NULL) = 'NULL'
+TRUE
 
 -- Variants delegate equality to the underlying values
 SELECT CAST(1 AS VARIANT) = CAST(1 AS VARIANT)
