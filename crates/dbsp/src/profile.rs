@@ -14,15 +14,16 @@ use crate::{
             RUNTIME_SECONDS, SPINE_STORAGE_SIZE_BYTES, STEPS_COUNT, USED_MEMORY_BYTES,
         },
     },
-    monitor::{TraceMonitor, visual_graph::Graph},
+    monitor::TraceMonitor,
 };
 use feldera_buffer_cache::ThreadType;
+use feldera_types::circuit_profile::Graph;
 use serde::Serialize;
 use size_of::HumanBytes;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
-    io::{Error as IoError, Write as IoWrite},
+    io::Write as IoWrite,
     time::Duration,
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -154,49 +155,7 @@ pub struct DbspProfile {
 }
 
 /// Writes a [`DbspProfile`] document as JSON.
-/// (This abstraction is reused by the coordinator)
-pub struct ProfileJsonWriter<W: IoWrite> {
-    writer: W,
-    workers: usize,
-}
-
-impl<W: IoWrite> ProfileJsonWriter<W> {
-    /// Starts the document.
-    pub fn begin<M: Serialize + ?Sized>(
-        mut writer: W,
-        metrics: Option<&M>,
-    ) -> Result<Self, IoError> {
-        writer.write_all(b"{")?;
-        if let Some(metrics) = metrics {
-            writer.write_all(b"\"metrics\":")?;
-            serde_json::to_writer(&mut writer, metrics)?;
-            writer.write_all(b",")?;
-        }
-        writer.write_all(b"\"worker_profiles\":[")?;
-        Ok(Self { writer, workers: 0 })
-    }
-
-    pub fn worker<T: Serialize + ?Sized>(&mut self, worker: &T) -> Result<(), IoError> {
-        if self.workers > 0 {
-            self.writer.write_all(b",")?;
-        }
-        serde_json::to_writer(&mut self.writer, worker)?;
-        self.workers += 1;
-        Ok(())
-    }
-
-    pub fn finish<G: Serialize + ?Sized>(mut self, graph: &G) -> Result<W, IoError> {
-        self.writer.write_all(b"],\"graph\":")?;
-        serde_json::to_writer(&mut self.writer, graph)?;
-        self.writer.write_all(b"}")?;
-        Ok(self.writer)
-    }
-
-    /// The underlying writer
-    pub fn writer_mut(&mut self) -> &mut W {
-        &mut self.writer
-    }
-}
+pub use feldera_types::circuit_profile::ProfileJsonWriter;
 
 impl DbspProfile {
     pub fn new(worker_profiles: Vec<WorkerProfile>, graph: Option<Graph>) -> Self {

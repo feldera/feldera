@@ -1,8 +1,6 @@
-use crate::{
-    circuit::{GlobalNodeId, NodeId, metadata::OperatorLocation, trace::EdgeKind},
-    monitor::visual_graph::{
-        ClusterNode, Edge as VisEdge, Graph as VisGraph, Node as VisNode, SimpleNode,
-    },
+use crate::circuit::{GlobalNodeId, NodeId, metadata::OperatorLocation, trace::EdgeKind};
+use feldera_types::circuit_profile::{
+    ClusterNode, Edge as VisEdge, Graph as VisGraph, Node as VisNode, SimpleNode,
 };
 use std::{
     borrow::Cow,

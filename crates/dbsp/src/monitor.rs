@@ -3,14 +3,13 @@
 //! itself.
 mod circuit_graph;
 
-pub mod visual_graph;
-
 use crate::circuit::{
     GlobalNodeId, NodeId, RegionName, RootCircuit,
     metadata::OperatorLocation,
     trace::{CircuitEvent, SchedulerEvent},
 };
 use circuit_graph::{CircuitGraph, Node, NodeKind, Region, RegionId};
+use feldera_types::circuit_profile::Graph as VisGraph;
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -19,7 +18,6 @@ use std::{
     fmt::Display,
     rc::Rc,
 };
-use visual_graph::Graph as VisGraph;
 
 /// Callback function type signature for reporting an invalid `CircuitEvent`.
 type CircuitErrorHandler = dyn Fn(&CircuitEvent, &TraceError);

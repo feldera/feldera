@@ -10,7 +10,6 @@ use feldera_buffer_cache::{
     BufferCacheBuilder, CacheEntry, LruCache, SharedBufferCache, ThreadType,
 };
 use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
-use serde::{Deserialize, Serialize};
 use size_of::SizeOf;
 
 use crate::Runtime;
@@ -344,44 +343,4 @@ impl AddAssign for CacheStats {
     }
 }
 
-/// Cache counts.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct CacheCounts {
-    /// Number of accessed blocks.
-    pub count: u64,
-
-    /// Total bytes across all the accesses.
-    pub bytes: u64,
-
-    /// Elapsed time.
-    pub elapsed: Duration,
-}
-
-impl CacheCounts {
-    /// Are the counts all zero?
-    pub fn is_empty(&self) -> bool {
-        self.count == 0 && self.bytes == 0
-    }
-
-    /// Returns a [MetaItem] for these cache counts.
-    pub fn meta_item(&self) -> MetaItem {
-        MetaItem::CacheCounts(*self)
-    }
-}
-
-impl Add for CacheCounts {
-    type Output = Self;
-
-    fn add(mut self, rhs: Self) -> Self::Output {
-        self.add_assign(rhs);
-        self
-    }
-}
-
-impl AddAssign for CacheCounts {
-    fn add_assign(&mut self, rhs: Self) {
-        self.count += rhs.count;
-        self.bytes += rhs.bytes;
-        self.elapsed += rhs.elapsed;
-    }
-}
+pub use feldera_types::circuit_profile::CacheCounts;
