@@ -49,13 +49,7 @@ impl Input {
             program,
             columns.iter().map(|c| (c.name.name.as_str(), c.ty)),
         );
-        let hint = Hint {
-            name: "alias".into(),
-            position: tokens.coordinates(factor.span())?,
-            inherit_path: vec![],
-            list: vec![table.qualifier.clone()],
-            options: vec![],
-        };
+        let hint = super::scan_hint(&table, factor, tokens)?;
         Ok(Self {
             table,
             columns,

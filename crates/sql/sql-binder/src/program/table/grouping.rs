@@ -252,7 +252,7 @@ impl Grouping {
 
 /// DISTINCT uses the first occurrence of each expression, after assigning
 /// unique field names across the original SELECT list.
-fn unique_outputs(projection: &[Projection]) -> Vec<(usize, String)> {
+pub(super) fn unique_outputs(projection: &[Projection]) -> Vec<(usize, String)> {
     let mut names = OutputNames::default();
     let mut seen = HashSet::new();
     projection

@@ -21,7 +21,7 @@ use feldera_sql_rel_model::{
 };
 use serde_json::{json, Value};
 
-/// SQL aliases inside an input are local to its scan, filter and projection
+/// SQL aliases inside an input are local to its scan, filter, projection and aggregate
 /// chain. A nested join requires a shared alias scope for its two inputs.
 fn scan_input(program: &Program, mut input: u32) -> Result<RelationForm, Error> {
     let relations = &program.producers.relations;
@@ -33,10 +33,13 @@ fn scan_input(program: &Program, mut input: u32) -> Result<RelationForm, Error> 
             (RelationForm::LogicalValues, []) => {
                 return Ok(form);
             }
-            (RelationForm::LogicalFilter | RelationForm::LogicalProject, [child]) => input = *child,
+            (
+                RelationForm::LogicalFilter | RelationForm::LogicalProject | RelationForm::LogicalAggregate,
+                [child],
+            ) => input = *child,
             _ => {
                 return Err(Error(
-                    "expected a scan, filter or projection below the join".into(),
+                    "unsupported relational input below the join".into(),
                 ))
             }
         }
@@ -96,13 +99,13 @@ pub(super) fn lower(
             .as_str()
             .ok_or_else(|| Error("missing join input SQL".into()))?;
         let sql = match form {
-            RelationForm::LogicalFilter | RelationForm::LogicalProject => {
+            RelationForm::LogicalFilter | RelationForm::LogicalProject | RelationForm::LogicalAggregate => {
                 let select = input
                     .select
                     .as_ref()
                     .ok_or_else(|| Error("missing SELECT for join input".into()))?;
                 let sql =
-                    select.render_sql(schema, form == RelationForm::LogicalProject, aliases)?;
+                    select.render_sql(schema, form != RelationForm::LogicalFilter, aliases)?;
                 aliases += select.alias_count();
                 format!("({sql})")
             }
@@ -113,7 +116,7 @@ pub(super) fn lower(
                 .into(),
             _ => {
                 return Err(Error(
-                    "expected a scan, filter or projection below the join".into(),
+                    "unsupported relational input below the join".into(),
                 ))
             }
         };

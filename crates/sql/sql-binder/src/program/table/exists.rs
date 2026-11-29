@@ -1,4 +1,8 @@
-//! Eliminate an EXISTS predicate when validation proves whether its input has any rows.
+//! Bind an EXISTS filter. Preserve outer-row multiplicities when its answer depends on table data.
+
+mod rows;
+pub(super) use rows::ExistsJoin;
+use rows::Scan;
 
 use super::{
     ColumnReferences, QueryText, bind_projection,
@@ -11,16 +15,44 @@ use crate::{
     query_body, unsupported,
 };
 use feldera_sql_rel_model::{diagnostics::FrontendWarning, program::Program};
+use std::cell::Cell;
+
+pub(super) enum Selection {
+    Scalar(Predicate),
+    Join(Box<ExistsJoin>, QueryText),
+}
+
+impl Selection {
+    pub(super) fn scalar(&self) -> Option<&Predicate> {
+        match self {
+            Self::Scalar(predicate) => Some(predicate),
+            Self::Join(..) => None,
+        }
+    }
+
+    pub(super) fn render(&self) -> (&str, &str) {
+        match self {
+            Self::Scalar(predicate) => predicate.render(),
+            Self::Join(_, sql) => (&sql.pretty, &sql.diagnostic),
+        }
+    }
+}
+
+enum Cardinality {
+    Known { nonempty: bool },
+    Scan(Box<Scan>),
+}
 
 pub(super) fn bind(
     program: &mut Program,
     query: &Query,
     negated: bool,
+    parens: usize,
     outer: ColumnReferences<'_>,
     tokens: &DeclarationTokens<'_>,
     warnings: &mut Vec<FrontendWarning>,
-) -> Result<Predicate, Failure> {
-    let (nonempty, text) = match query_body(query)? {
+) -> Result<Selection, Failure> {
+    let (rows, text) = match query_body(query)? {
         SetExpr::Values(constructor) => {
             let rows = values::parse_rows(constructor)?;
             let cells = rows
@@ -30,7 +62,7 @@ pub(super) fn bind(
             // Validate width and common types even though the rows are discarded.
             values::column_types(program, &cells)?;
             (
-                true,
+                Cardinality::Known { nonempty: true },
                 QueryText {
                     pretty: values::render(&rows, true, |cell| cell.text.render(true)),
                     diagnostic: values::render(&rows, false, |cell| cell.text.render(false)),
@@ -64,7 +96,7 @@ pub(super) fn bind(
             )?;
             let select = select_keyword(select);
             (
-                true,
+                Cardinality::Known { nonempty: true },
                 QueryText {
                     pretty: format!("{select} {}", items.pretty),
                     diagnostic: format!("{select} {}", items.diagnostic),
@@ -79,8 +111,7 @@ pub(super) fn bind(
         }
     };
     let exists = format!("(EXISTS ({}))", text.diagnostic);
-    Ok(Predicate::Constant {
-        value: nonempty != negated,
+    let sql = QueryText {
         pretty: format!(
             "{}EXISTS ({})",
             if negated { "NOT " } else { "" },
@@ -91,7 +122,29 @@ pub(super) fn bind(
         } else {
             exists
         },
-    })
+    };
+    match rows {
+        Cardinality::Known { nonempty } => Ok(Selection::Scalar(Predicate::Constant {
+            value: nonempty != negated,
+            pretty: sql.pretty,
+            diagnostic: sql.diagnostic,
+        })),
+        Cardinality::Scan(scan) => {
+            let negation = if negated {
+                use crate::Spanned;
+                Some(tokens.not_exists_position(query.span(), parens)?)
+            } else {
+                None
+            };
+            Ok(Selection::Join(
+                Box::new(ExistsJoin {
+                    scan: *scan,
+                    negation,
+                }),
+                sql,
+            ))
+        }
+    }
 }
 
 /// A global aggregate emits one row even when its input filter rejects every row.
@@ -101,7 +154,7 @@ fn table_cardinality(
     outer: ColumnReferences<'_>,
     tokens: &DeclarationTokens<'_>,
     warnings: &mut Vec<FrontendWarning>,
-) -> Result<(bool, QueryText), Failure> {
+) -> Result<(Cardinality, QueryText), Failure> {
     check_select_clauses(select, true)?;
     let sqlparser_064::ast::GroupByExpr::Expressions(groups, _) = &select.group_by else {
         return Err(unsupported("EXISTS over grouping sets"));
@@ -109,13 +162,14 @@ fn table_cardinality(
     if !groups.is_empty() {
         return Err(unsupported("EXISTS over grouped rows"));
     }
-    let (input, _, columns) = super::resolve_table(program, select)?;
+    let (input, schema, columns) = super::resolve_table(program, select)?;
     let local = ColumnReferences {
         columns: &columns,
         qualifier: &input.qualifier,
         written_only: outer.written_only,
     };
     let (aggregate, fields) = super::table_projection(program, select, groups, local, tokens)?;
+    let correlated = Cell::new(false);
     let predicate = select
         .selection
         .as_ref()
@@ -135,33 +189,79 @@ fn table_cardinality(
                     Err(_) => {}
                 }
                 let (mut input, pretty, diagnostic) = outer.bind(expr)?;
+                correlated.set(true);
                 input.field += local.columns.len() as u32;
                 Ok((input, pretty, diagnostic))
             })
         })
         .transpose()?;
-    let nonempty = if let Some(aggregate) = aggregate {
-        warnings.extend(aggregate.warnings);
-        true
-    } else if matches!(predicate, Some(Predicate::Constant { value: false, .. }))
-        || predicate.as_ref().is_some_and(Predicate::is_false_literal)
-    {
-        false
-    } else {
-        return Err(unsupported("EXISTS depends on the input rows"));
-    };
-    let columns = fields
+    let output = fields
         .iter()
         .map(|f| (f.name.clone(), f.value.ty()))
         .collect::<Vec<_>>();
     warnings.extend(equality::distinct(
         &program.table.type_table,
         select,
-        &columns,
+        &output,
         tokens,
     )?);
-    Ok((
-        nonempty,
-        super::render_table_query(select, &input, local, &fields, predicate.as_ref())?,
-    ))
+    let text = super::render_table_query(
+        select,
+        &input,
+        local,
+        &fields,
+        predicate.as_ref().map(Predicate::render),
+    )?;
+    let rows = if let Some(aggregate) = aggregate {
+        warnings.extend(aggregate.warnings);
+        Cardinality::Known { nonempty: true }
+    } else if matches!(predicate, Some(Predicate::Constant { value: false, .. }))
+        || predicate
+            .as_ref()
+            .is_some_and(|p| rejects_all_rows(program, p))
+    {
+        Cardinality::Known { nonempty: false }
+    } else {
+        if correlated.get() {
+            return Err(unsupported("EXISTS requires a correlated join condition"));
+        }
+        Cardinality::Scan(Box::new(Scan {
+            hint: super::scan_hint(&input, &select.from[0].relation, tokens)?,
+            table: input.name,
+            schema,
+            row: super::insert_row_fields(
+                program,
+                columns.iter().map(|c| (c.name.name.as_str(), c.ty)),
+            ),
+            distinct_keys: if matches!(
+                select.distinct,
+                Some(sqlparser_064::ast::Distinct::Distinct)
+            ) {
+                Some(rows::DistinctKeys::bind(
+                    program,
+                    &fields,
+                    columns.len(),
+                    predicate.as_ref(),
+                ))
+            } else {
+                None
+            },
+            filter: match predicate {
+                Some(Predicate::Expression { value, .. }) => Some(value),
+                _ => None,
+            },
+        }))
+    };
+    Ok((rows, text))
+}
+
+fn rejects_all_rows(program: &Program, predicate: &Predicate) -> bool {
+    // Metadata can prove an empty relation even when low optimization levels
+    // preserve the unsimplified filter expression.
+    predicate.is_false_literal()
+        || matches!(predicate,
+            Predicate::Expression {
+                value: super::ProjectValue::Call { key: "SqlStdOperatorTable.IS_NULL", arguments, .. }, ..
+            } if matches!(arguments.as_slice(), [arg] if !program.table.type_table.types[arg.ty().0 as usize].nullable)
+        )
 }

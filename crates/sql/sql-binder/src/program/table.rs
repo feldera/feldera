@@ -484,6 +484,20 @@ fn table_key(table: &sqlparser_064::ast::CreateTable) -> Result<Vec<String>, Fai
         .collect()
 }
 
+fn scan_hint(
+    input: &crate::TableInput,
+    factor: &TableFactor,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<Hint, Failure> {
+    Ok(Hint {
+        name: "alias".into(),
+        position: tokens.coordinates(factor.span())?,
+        inherit_path: vec![],
+        list: vec![input.qualifier.clone()],
+        options: vec![],
+    })
+}
+
 fn resolve_table(
     program: &Program,
     select: &crate::Select,
@@ -570,15 +584,18 @@ fn bind_select(
         sets::widen::apply(program, &mut projection, casts, tokens, groups.is_empty())?;
     }
     let mut warnings = Vec::new();
-    let predicate = select
+    let selection = select
         .selection
         .as_ref()
         .map(|expression| {
-            if let Expr::Exists { subquery, negated } = super::without_parentheses(expression).0 {
+            if let (Expr::Exists { subquery, negated }, parens) =
+                super::without_parentheses(expression)
+            {
                 return exists::bind(
                     program,
                     subquery,
                     *negated,
+                    parens,
                     references,
                     tokens,
                     &mut warnings,
@@ -587,9 +604,11 @@ fn bind_select(
             filter::bind_columns(program, expression, references.spelling(), tokens, |expr| {
                 references.bind(expr)
             })
+            .map(exists::Selection::Scalar)
         })
         .transpose()
         .map_err(report_expression_error)?;
+    let predicate = selection.as_ref().and_then(exists::Selection::scalar);
     let distinct = matches!(
         select.distinct,
         Some(sqlparser_064::ast::Distinct::Distinct)
@@ -611,7 +630,7 @@ fn bind_select(
         && program.context.options.language.optimization_level >= 2
     {
         let types = &mut program.table.type_table;
-        let fixed = constants::fixed_column(types, predicate.as_ref());
+        let fixed = constants::fixed_column(types, predicate);
         if fixed.is_some() || projection.iter().any(|p| p.evaluation_failed) {
             constants::reduce_projection(types, &mut projection, |i| {
                 fixed.and_then(|(field, value)| (i == field).then_some(value))
@@ -639,23 +658,30 @@ fn bind_select(
         tokens,
     )?);
     let view_row = super::projected_row(program, &fields);
-    let scan_hint = Hint {
-        name: "alias".into(),
-        position: tokens.coordinates(select.from[0].relation.span())?,
-        inherit_path: Vec::new(),
-        list: vec![input.qualifier.clone()],
-        options: Vec::new(),
-    };
-    let root = if let Some(aggregate) = &aggregate {
+    let scan_hint = scan_hint(&input, &select.from[0].relation, tokens)?;
+    let root = if let Some(exists::Selection::Join(join, _)) = &selection {
+        if aggregate.is_some() || grouping.is_some() {
+            return Err(unsupported("aggregate over a data-dependent EXISTS"));
+        }
+        let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
+        let (relation, row) = join.append(program, scan, columns, &input)?;
+        super::graph::append_project_on(
+            program,
+            relation,
+            row,
+            view_row,
+            projection.iter().map(|p| &p.value),
+        )
+    } else if let Some(aggregate) = &aggregate {
         let (root, scan_required) = aggregate.append(
             program,
             aggregate::AggregateInput::table(scan_row, columns.len()),
             view_row,
             &projection,
-            predicate.as_ref(),
+            predicate,
         )?;
         if scan_required {
-            if let Some(filter::Predicate::Expression { value, .. }) = &predicate {
+            if let Some(filter::Predicate::Expression { value, .. }) = predicate {
                 append_table_filter(program, scan_row, value);
             }
             append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
@@ -668,21 +694,13 @@ fn bind_select(
         append_values(program, view_row, 0, Vec::new())?
     } else {
         let project = if let Some(grouping) = &mut grouping
-            && !predicate
-                .as_ref()
-                .is_some_and(filter::Predicate::is_false_literal)
+            && !predicate.is_some_and(filter::Predicate::is_false_literal)
         {
-            Some(grouping.append(
-                program,
-                scan_row,
-                view_row,
-                columns.len(),
-                predicate.as_ref(),
-            )?)
+            Some(grouping.append(program, scan_row, view_row, columns.len(), predicate)?)
         } else {
             append_projection(program, scan_row, view_row, columns.len(), &projection)
         };
-        let filter = match &predicate {
+        let filter = match predicate {
             Some(filter::Predicate::Expression { value, .. }) => {
                 Some(append_table_filter(program, scan_row, value))
             }
@@ -691,8 +709,13 @@ fn bind_select(
         let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
         project.or(filter).unwrap_or(scan)
     };
-    let mut view_source =
-        render_table_query(select, &input, references, &projection, predicate.as_ref())?;
+    let mut view_source = render_table_query(
+        select,
+        &input,
+        references,
+        &projection,
+        selection.as_ref().map(exists::Selection::render),
+    )?;
     if let Some(grouping) = grouping {
         grouping.render(&mut view_source);
         warnings.extend(grouping.warnings);
@@ -739,7 +762,7 @@ fn render_table_query(
     input: &crate::TableInput,
     references: ColumnReferences<'_>,
     projection: &[Projection],
-    predicate: Option<&filter::Predicate>,
+    predicate: Option<(&str, &str)>,
 ) -> Result<QueryText, Failure> {
     let rendered_projection = render_select_items(
         select,
@@ -758,8 +781,7 @@ fn render_table_query(
         (!references.written_only || !implicit_alias).then_some(input.qualifier.as_str()),
         rendered_projection,
     );
-    if let Some(predicate) = predicate {
-        let (pretty, diagnostic) = predicate.render();
+    if let Some((pretty, diagnostic)) = predicate {
         view_source.pretty.push_str(&format!("\nWHERE {pretty}"));
         view_source
             .diagnostic

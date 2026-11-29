@@ -782,6 +782,29 @@ impl<'a> DeclarationTokens<'a> {
         self.coordinates(self.call_span(name, enclosing)?)
     }
 
+    /// sqlparser gives EXISTS the span of its query. The negation in the
+    /// generated IS NULL condition covers NOT through the closing delimiter.
+    pub(super) fn not_exists_position(
+        &self,
+        query: Span,
+        enclosing: usize,
+    ) -> Result<Coordinates, Failure> {
+        use sqlparser_064::keywords::Keyword;
+        let start = self.tokens.partition_point(|t| t.span.start < query.start);
+        let prefix = start.checked_sub(3).and_then(|i| self.tokens.get(i..start));
+        let Some([not, exists, open]) = prefix else {
+            return Err(unsupported("missing NOT EXISTS prefix"));
+        };
+        if !matches!(&not.token, Token::Word(w) if w.keyword == Keyword::NOT)
+            || !matches!(&exists.token, Token::Word(w) if w.keyword == Keyword::EXISTS)
+            || open.token != Token::LParen
+        {
+            return Err(unsupported("missing NOT EXISTS prefix"));
+        }
+        let predicate = not.span.union(&self.call_span(exists.span, 0)?);
+        self.coordinates(self.parenthesized_span(predicate, enclosing)?)
+    }
+
     pub(super) fn call_span(&self, name: Span, enclosing: usize) -> Result<Span, Failure> {
         let name_index = self.tokens.partition_point(|t| t.span.start < name.start);
         let first = name_index

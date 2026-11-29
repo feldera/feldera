@@ -238,13 +238,19 @@ pub(super) fn scan_stream(
                 .as_u64()
                 .is_some_and(|id| id < scan.physical_id as u64)
         });
-        children.insert(
-            index,
-            json!({
-                "id":ids.next_origin(), "kind":"LastRel", "position":position,
-                "positions":[position], "relation":input_origin
-            }),
-        );
+        if children
+            .get(index)
+            .and_then(|child| child["relation"]["relId"].as_u64())
+            != Some(scan.physical_id as u64)
+        {
+            children.insert(
+                index,
+                json!({
+                    "id":ids.next_origin(), "kind":"LastRel", "position":position,
+                    "positions":[position], "relation":input_origin
+                }),
+            );
+        }
         json!({"ref": scan.physical_id})
     } else {
         // Reading a previously declared view reuses its operator. Its first
