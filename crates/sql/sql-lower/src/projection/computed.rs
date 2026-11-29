@@ -17,6 +17,7 @@ mod json;
 mod logic;
 mod map;
 mod map_lookup;
+mod null_functions;
 pub(super) use map_lookup::warn as warn_map_lookup;
 mod pattern;
 mod remainder;
@@ -385,6 +386,7 @@ enum Call {
     FloatMath(Box<MathCall>),
     StringSlice(Box<string_slice::SliceCall>),
     SearchedCase(Box<case::SearchedCase>),
+    NullFunction(Box<null_functions::NullFunction>),
     Logic(Box<logic::Logic>),
     DatetimeCast(Box<Datetime>),
     Cast {
@@ -759,6 +761,18 @@ impl Computed {
                     child_depth,
                 )?))
             }
+            (
+                "calcite-s1-fixture",
+                "SqlStdOperatorTable.COALESCE" | "SqlStdOperatorTable.NULLIF",
+                args,
+            ) => Call::NullFunction(Box::new(null_functions::NullFunction::resolve(
+                program,
+                key,
+                args,
+                result,
+                budget,
+                child_depth,
+            )?)),
             ("calcite-s1-fixture", "SqlStdOperatorTable.CASE", args) => {
                 Call::SearchedCase(Box::new(case::SearchedCase::resolve(
                     program,
@@ -1635,6 +1649,7 @@ impl Computed {
             }
             Call::FloatMath(ref call) => call.digest(),
             Call::SearchedCase(ref call) => call.digest(),
+            Call::NullFunction(ref call) => call.digest(),
             Call::Logic(ref call) => call.digest(),
             Call::StringSlice(ref call) => call.digest(),
         }
@@ -1798,6 +1813,7 @@ impl Computed {
             } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
             Call::FloatMath(ref call) => call.sql(column)?,
             Call::SearchedCase(ref call) => call.sql(column)?,
+            Call::NullFunction(ref call) => call.sql(column)?,
             Call::Logic(ref call) => call.sql(column)?,
             Call::StringSlice(ref call) => call.sql(column)?,
         })
@@ -2124,6 +2140,7 @@ impl Computed {
             Call::DivNull(ref call) => call.lower(ids, self, parameter)?,
             Call::FloatMath(ref call) => call.lower(ids, parameter, self)?,
             Call::SearchedCase(ref call) => call.lower(ids, parameter, self)?,
+            Call::NullFunction(ref call) => call.lower(ids, parameter, self)?,
             Call::Logic(ref call) => call.lower(ids, parameter, self)?,
             Call::StringSlice(ref call) => call.lower(ids, parameter, self)?,
         };

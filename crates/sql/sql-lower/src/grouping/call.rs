@@ -15,6 +15,7 @@ enum Function {
     NumericFold(super::sum::NumericFold, u32),
     Min(u32),
     Max(u32),
+    BoolOr(u32),
 }
 
 pub(crate) struct Call {
@@ -73,6 +74,11 @@ impl Call {
                     i,
                 )
             }
+            ("SqlLibraryOperators.BOOL_OR", &[i])
+                if matches!(result.kind, TypeKind::Boolean {}) =>
+            {
+                Function::BoolOr(i)
+            }
             ("SqlStdOperatorTable.MIN", &[i]) => Function::Min(i),
             ("SqlStdOperatorTable.MAX", &[i]) => Function::Max(i),
             _ => return Err(Error(format!("unsupported aggregate signature for {key}"))),
@@ -93,6 +99,7 @@ impl Call {
             Function::Count(i) => ("COUNT", i),
             Function::Min(i) => ("MIN", Some(i)),
             Function::Max(i) => ("MAX", Some(i)),
+            Function::BoolOr(i) => ("BOOL_OR", Some(i)),
             Function::NumericFold(kind, i) => (kind.name(), Some(i)),
         }
     }
@@ -128,7 +135,7 @@ impl Call {
         match self.function {
             Function::Count(i) => self.count(i, edit, row, result, next),
             Function::NumericFold(kind, i) => self.numeric_fold(kind, i, edit, row, result, next),
-            Function::Min(i) | Function::Max(i) => self.extremum(
+            Function::Min(i) | Function::Max(i) | Function::BoolOr(i) => self.extremum(
                 i,
                 matches!(self.function, Function::Min(_)),
                 edit,

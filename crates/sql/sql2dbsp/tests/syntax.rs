@@ -4331,3 +4331,32 @@ fn invalid_row_comparisons_keep_all_warnings_before_plan_errors() {
         ]
     );
 }
+
+#[test]
+fn nullable_scalar_calls_preserve_the_value_shared_with_nullif() {
+    let sql = "CREATE TABLE t(n BIGINT, m INT);
+        CREATE VIEW v AS SELECT COALESCE(n, m, 0) AS a, NULLIF(n, m) AS b FROM t;";
+    let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let graph: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let map = graph["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let fields = &map["function"]["body"]["fields"];
+    assert_eq!(fields[0]["class"], "DBSPUnwrapExpression");
+    assert_eq!(fields[0]["expression"]["right"]["opcode"], "COALESCE");
+    let condition = &fields[1]["condition"];
+    assert_eq!(condition["opcode"], "WRAP_BOOL");
+    assert_eq!(condition["source"]["opcode"], "EQ");
+    assert_eq!(
+        fields[1]["negative"]["node"],
+        condition["source"]["left"]["id"]
+    );
+}

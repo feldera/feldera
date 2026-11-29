@@ -32,7 +32,7 @@ pub(super) fn bind(
             Some(other) => common_type(types, other, ty)?,
             None => ty,
         });
-        values.push(value.into());
+        values.push(value);
         pretty.push(q);
         diagnostic.push(d);
     }
@@ -45,14 +45,40 @@ pub(super) fn bind(
             ..types.types[result.0 as usize].clone()
         },
     );
-    Ok((
-        ProjectValue::Call {
+    // Validate every operand before removing unreachable arguments.
+    if program.context.options.language.optimization_level >= 2 {
+        values.retain(|value| {
+            !matches!(
+                value,
+                ProjectValue::Null(_)
+                    | ProjectValue::Literal {
+                        value: feldera_sql_rel_model::literals::LiteralValue::Null {},
+                        ..
+                    }
+            )
+        });
+        if let Some(first_required) = values
+            .iter()
+            .position(|v| !types.types[v.ty().0 as usize].nullable)
+        {
+            values.truncate(first_required + 1);
+        }
+    }
+    let value = match values.as_slice() {
+        [] => ProjectValue::Null(ty),
+        [only] if only.ty() == ty && program.context.options.language.optimization_level >= 2 => {
+            values.pop().unwrap()
+        }
+        _ => ProjectValue::Call {
             registry: CALCITE,
             key: "SqlStdOperatorTable.COALESCE",
-            arguments: values,
+            arguments: values.into_iter().map(Into::into).collect(),
             ty,
             position: ObjectPosition::user(position),
         },
+    };
+    Ok((
+        value,
         format!("COALESCE({})", pretty.join(", ")),
         format!("(COALESCE({}))", diagnostic.join(", ")),
     ))
