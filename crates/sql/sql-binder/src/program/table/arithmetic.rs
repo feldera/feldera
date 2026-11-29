@@ -25,6 +25,7 @@ pub(super) struct Arithmetic<'a, 'sql> {
 pub(super) struct BoundArithmetic {
     pub(super) reduced: bool,
     pub(super) before_evaluation: Option<ProjectValue>,
+    pub(super) evaluation_failed: bool,
     pub(super) expression: (ProjectValue, String, String),
 }
 
@@ -82,9 +83,10 @@ impl Arithmetic<'_, '_> {
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         position: ObjectPosition,
     ) -> Result<BoundArithmetic, Failure> {
-        let (lhs, left_pretty, left_diagnostic) = self.operand(types, left, &column, None)?;
+        let (mut lhs, mut left_pretty, mut left_diagnostic) =
+            self.operand(types, left, &column, None)?;
         let left_prefix = (symbol != "MOD").then_some(left);
-        let (mut rhs, right_pretty, right_diagnostic) =
+        let (mut rhs, mut right_pretty, mut right_diagnostic) =
             self.operand(types, right, &column, left_prefix)?;
         // For ordinary infix arithmetic Rex infers a bare NULL on the right
         // from the left operand. MOD has an independent divisor type.
@@ -100,6 +102,44 @@ impl Arithmetic<'_, '_> {
                     ..left_type.clone()
                 },
             ));
+        }
+        // Calcite validates a NULL-typed input column as DECIMAL before
+        // applying numeric operators. A bare NULL literal is contextual instead.
+        let mut null_column = false;
+        for (operand, expr, pretty, diagnostic) in [
+            (&mut lhs, left, &mut left_pretty, &mut left_diagnostic),
+            (&mut rhs, right, &mut right_pretty, &mut right_diagnostic),
+        ] {
+            if matches!(operand, TableOperand::Column(c) if matches!(types.types[c.ty.0 as usize].kind, TypeKind::Null {}))
+                && !matches!(symbol, "MOD" | "%")
+            {
+                let ty = insert_type(
+                    types,
+                    SqlType {
+                        kind: TypeKind::Decimal {
+                            precision: 38,
+                            scale: 19,
+                            explicit_scale: true,
+                        },
+                        nullable: true,
+                        origin: Origin::Absent {},
+                    },
+                );
+                *operand = ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.CAST",
+                    arguments: vec![operand.clone()],
+                    ty,
+                    position: ObjectPosition::Present {
+                        position: self.tokens.coordinates(expr.span())?,
+                        internal: None,
+                    },
+                }
+                .into();
+                *pretty = format!("CAST({pretty} AS DECIMAL(38, 19))");
+                *diagnostic = format!("CAST({diagnostic} AS DECIMAL(38, 19))");
+                null_column = true;
+            }
         }
         let left_type = &types.types[lhs.ty().0 as usize];
         let right_type = &types.types[rhs.ty().0 as usize];
@@ -129,6 +169,9 @@ impl Arithmetic<'_, '_> {
         if decimal {
             value = value.annotate_decimal(position);
         }
+        if null_column && self.reduce_constants {
+            value = ProjectValue::Null(ty);
+        }
         let mut changes = if self.reduce_constants {
             super::constants::reduce(types, [&mut value], |_| None, true)
         } else {
@@ -146,7 +189,8 @@ impl Arithmetic<'_, '_> {
             )
         };
         Ok(BoundArithmetic {
-            reduced: !changes.reduced.is_empty(),
+            reduced: null_column && self.reduce_constants || !changes.reduced.is_empty(),
+            evaluation_failed: changes.failed,
             before_evaluation: changes.before_evaluation.pop().map(|(_, value)| value),
             expression: (value, pretty, diagnostic),
         })

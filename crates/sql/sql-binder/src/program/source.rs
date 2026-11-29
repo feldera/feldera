@@ -500,7 +500,6 @@ impl<'a> DeclarationTokens<'a> {
         expr: &Expr,
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
-        use sqlparser_064::ast::Spanned;
         let Expr::Array(array) = expr else {
             return Err(unsupported("expected an ARRAY constructor"));
         };
@@ -516,6 +515,15 @@ impl<'a> DeclarationTokens<'a> {
             }
             return Ok(range);
         }
+        self.coordinates(self.array_span(array, enclosing)?)
+    }
+
+    fn array_span(
+        &self,
+        array: &sqlparser_064::ast::Array,
+        enclosing: usize,
+    ) -> Result<Span, Failure> {
+        use sqlparser_064::ast::Spanned;
         let elements = array.span();
         let first = self
             .tokens
@@ -544,7 +552,7 @@ impl<'a> DeclarationTokens<'a> {
         {
             return Err(unsupported("missing parentheses around ARRAY"));
         }
-        self.token_range(&self.tokens[start..end])
+        Ok(self.tokens[start].span.union(&self.tokens[end - 1].span))
     }
 
     fn token_range(&self, tokens: &[TokenWithSpan]) -> Result<Coordinates, Failure> {
@@ -769,15 +777,36 @@ impl<'a> DeclarationTokens<'a> {
         suffix: &[Keyword],
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
+        self.coordinates(self.postfix_predicate_span(operand, suffix, enclosing)?)
+    }
+
+    fn postfix_predicate_span(
+        &self,
+        operand: &Expr,
+        suffix: &[Keyword],
+        enclosing: usize,
+    ) -> Result<Span, Failure> {
         use sqlparser_064::ast::Spanned;
         let (field, inner) = super::without_parentheses(operand);
-        let span = field.span();
-        let first = self
-            .tokens
-            .partition_point(|t| t.span.start < span.start)
-            .checked_sub(inner + enclosing)
-            .ok_or_else(|| unsupported("missing start of predicate"))?;
-        let suffix_start = self.tokens.partition_point(|t| t.span.start < span.end) + inner;
+        let span = match field {
+            Expr::Function(call) => self.call_span(call.name.span(), inner)?,
+            Expr::Array(array) => match &array.quoted_spans {
+                Some(spans) => self.parenthesized_span(spans.source, inner)?,
+                None => self.array_span(array, inner)?,
+            },
+            field if let Some((test, arg)) = super::null_test::NullTest::parse(field) => {
+                self.postfix_predicate_span(arg, test.suffix(), inner)?
+            }
+            _ => {
+                let (span, bare_postfix) = self.infix_operand(operand, 0)?;
+                if bare_postfix && enclosing == 0 {
+                    self.include_preceding(span)
+                } else {
+                    span
+                }
+            }
+        };
+        let suffix_start = self.tokens.partition_point(|t| t.span.start < span.end);
         let suffix_end = suffix_start + suffix.len();
         if self
             .tokens
@@ -791,11 +820,8 @@ impl<'a> DeclarationTokens<'a> {
         {
             return Err(unsupported("missing predicate suffix"));
         }
-        let tokens = self
-            .tokens
-            .get(first..suffix_end + enclosing)
-            .ok_or_else(|| unsupported("missing end of predicate"))?;
-        self.token_range(tokens)
+        let span = span.union(&self.tokens[suffix_end - 1].span);
+        self.parenthesized_span(span, enclosing)
     }
 
     /// The implicit CAST of a one-column VALUES row covers its entire operand.

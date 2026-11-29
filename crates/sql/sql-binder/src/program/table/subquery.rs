@@ -8,7 +8,7 @@ pub(super) mod values;
 
 use super::{
     BoundQuery, DeclarationTokens, Failure, Program, QueryContext, QueryText, TableColumn,
-    bind_projection, identifier, identity_projection, render_projection, unsupported,
+    bind_projection, identifier, identity_projection, render_select_items, unsupported,
 };
 use crate::{Select, SetExpr, check_select_clauses, program::bind_query};
 use feldera_sql_rel_model::{relation_metadata::Hint, relation_properties::Properties};
@@ -164,7 +164,8 @@ pub(super) fn project(
         super::scope::Scope::Table(&columns, qualifier),
         tokens,
     )?;
-    let fields = match &mut aggregate {
+    let copied_select = crate::program::literal::has_supplementary_string(select);
+    let mut fields = match &mut aggregate {
         Some(aggregate) => std::mem::take(&mut aggregate.projection),
         None if !groups.is_empty() || matches!(select.distinct, Some(Distinct::Distinct)) => {
             return Err(unsupported(
@@ -174,22 +175,22 @@ pub(super) fn project(
         None => bind_projection(
             program,
             &select.projection,
-            super::ColumnReferences::validated(&columns, qualifier),
+            super::ColumnReferences {
+                columns: &columns,
+                qualifier,
+                written_only: copied_select,
+            },
             tokens,
         )?,
     };
     let identity = identity_projection(columns.len(), &fields);
     let keyword = crate::program::select_keyword(select);
+    let projection = render_select_items(select, &fields, &columns, qualifier, copied_select)?;
     query.text = QueryText {
-        pretty: format!(
-            "{keyword} {}\nFROM {}",
-            render_projection(&fields, true),
-            from.pretty
-        ),
+        pretty: format!("{keyword} {}\nFROM {}", projection.pretty, from.pretty),
         diagnostic: format!(
             "{keyword} {}\nFROM {}",
-            render_projection(&fields, false),
-            from.diagnostic
+            projection.diagnostic, from.diagnostic
         ),
     };
     query.fields = fields
@@ -283,23 +284,7 @@ pub(super) fn project(
     let input = &program.properties.relations[inner].fields;
     let values = matches!(input, Properties::Values { .. });
     let merged = matches!(input, Properties::Project { .. });
-    let fold_values = values
-        && (optimize
-            || fields.iter().all(|p| {
-                matches!(
-                    p.value,
-                    super::ProjectValue::Integer { .. }
-                        | super::ProjectValue::Literal { .. }
-                        | super::ProjectValue::Null(_)
-                )
-            }));
-    let hint_on_input = matches!(input, Properties::Aggregate { .. } | Properties::Set { .. })
-        || values
-            && !fold_values
-            && program.properties.relations[inner]
-                .metadata
-                .hints
-                .is_empty();
+    let hint_on_relation = matches!(input, Properties::Aggregate { .. } | Properties::Set { .. });
     if !identity {
         if merged {
             query.relation = merge_projection(
@@ -310,14 +295,9 @@ pub(super) fn project(
                 context,
                 &mut query.projection_history,
             )?;
-        } else if fold_values {
-            values::project(
-                program,
-                query.relation,
-                row,
-                fields.iter().map(|p| &p.value),
-                context,
-            )?;
+        } else if values {
+            query.relation =
+                values::project_or_append(program, query.relation, row, &mut fields, context)?;
         } else {
             let input_row = program.producers.relations[inner].row;
             query.relation = crate::program::graph::append_project_on(
@@ -330,10 +310,21 @@ pub(super) fn project(
         }
     }
     let relation = query.relation as usize;
-    let hint_root = if hint_on_input { inner } else { relation };
-    if hint_on_input {
-        apply_derived_hint(program, hint_root as u32, hint()?, filtered_join);
-    } else if !values || relation != inner {
+    let retained_values = values && relation != inner;
+    if retained_values && let Some(source_hint) = query.projection_history.values_source.take() {
+        apply_derived_hint(program, inner as u32, source_hint, false);
+        if !fields.iter().any(|f| f.reduced) {
+            query.projection_history.push(hint()?, filtered_join);
+        }
+    } else if hint_on_relation
+        || retained_values
+            && program.properties.relations[inner]
+                .metadata
+                .hints
+                .is_empty()
+    {
+        apply_derived_hint(program, inner as u32, hint()?, filtered_join);
+    } else if !values || retained_values {
         query.projection_history.push(hint()?, filtered_join);
     }
     if matches!(

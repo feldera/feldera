@@ -223,6 +223,7 @@ impl InputCast {
                         .map(|p| p.source_range().map(|r| json!(r)))
                         .transpose()?,
                     nullable: layout.column_layout(i).nullable(),
+                    null_type: layout.column_layout(i).is_null_type(),
                     needs_clone: layout.column_layout(i).needs_clone(),
                 })
             })

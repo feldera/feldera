@@ -13,6 +13,7 @@ mod literal;
 mod literal_type;
 mod math;
 mod names;
+mod null_test;
 mod order;
 mod pattern;
 mod rounding;
@@ -385,12 +386,15 @@ fn constant_select(
     let fold = program.context.options.language.optimization_level >= 2
         && (projections.len() == 1
             || !projections.iter().any(|(expr, _)| {
-                let (inner, _) = without_parentheses(expr);
+                let (mut inner, _) = without_parentheses(expr);
+                while let Some((_, arg)) = null_test::NullTest::parse(inner) {
+                    inner = without_parentheses(arg).0;
+                }
                 truncation::fold_overflows(inner)
                     || string_slice::fold_fails(inner)
                     || float_predicate::fold_fails(inner)
                     || matches!(inner, super::Expr::BinaryOp { .. })
-                        && super::bind(expr, &scope, 0)
+                        && super::bind(inner, &scope, 0)
                             .is_ok_and(|bound| super::constant::runtime_error(&bound))
             }));
     let mut reduced = false;
@@ -587,6 +591,13 @@ fn constant_call(
     use super::{Expr, Spanned};
     use sqlparser_064::keywords::Keyword;
     let (expr, enclosing) = without_parentheses(expr);
+    if let Some((test, arg)) = null_test::NullTest::parse(expr) {
+        return test
+            .bind_constant(program, arg, tokens, enclosing, |program| {
+                constant_operand(program, scope, tokens, aliases, arg, fold)
+            })
+            .map(Some);
+    }
     if let Some(comparison) = string_comparison::bind(program, expr, tokens, enclosing, fold)? {
         return Ok(Some(comparison));
     }

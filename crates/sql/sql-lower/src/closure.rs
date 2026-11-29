@@ -42,6 +42,7 @@ pub(super) struct ParameterField {
     pub(super) position: Option<Value>,
     pub(super) needs_clone: bool,
     pub(super) nullable: bool,
+    pub(super) null_type: bool,
 }
 
 impl RowParameter {
@@ -58,6 +59,7 @@ impl RowParameter {
                     ty: reference(field)?,
                     position: field.get("position").cloned(),
                     nullable: layout.column_layout(index).nullable(),
+                    null_type: layout.column_layout(index).is_null_type(),
                     needs_clone: layout.column_layout(index).needs_clone(),
                 })
             })
@@ -124,6 +126,7 @@ impl RowParameter {
                         .map(|p| p.source_range().map(|r| json!(r)))
                         .transpose()?,
                     nullable: edit.nullable(ty)?,
+                    null_type: edit.type_kind(ty)? == feldera_sql_ir::TypeKind::Null,
                     needs_clone: edit.requires_clone(ty)?,
                 })
             })
@@ -214,7 +217,13 @@ impl RowParameter {
     }
 
     pub(super) fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        let column = self.local_column(index)?;
         let field_type = self.field_type(index)?.clone();
+        if self.fields[column].null_type {
+            let mut literal = ids.generated("DBSPNullLiteral");
+            literal["type"] = field_type;
+            return Ok(literal);
+        }
         let mut deref = ids.generated("DBSPDerefExpression");
         let var_ref = reference(&self.variable)?;
         deref["expression"] = std::mem::replace(&mut self.variable, var_ref);
@@ -222,7 +231,7 @@ impl RowParameter {
         let mut field = ids.generated("DBSPFieldExpression");
         field["expression"] = deref;
         field["type"] = field_type;
-        field["fieldNo"] = self.local_column(index)?.into();
+        field["fieldNo"] = column.into();
         Ok(field)
     }
 

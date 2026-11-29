@@ -34,6 +34,7 @@ pub(super) fn projection(
     };
     let types = &mut program.table.type_table;
     let mut reduced = false;
+    let mut evaluation_failed = false;
     let mut before_evaluation = None;
     let (value, pretty, diagnostic) = match inner {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
@@ -104,6 +105,50 @@ pub(super) fn projection(
                 }
             };
             (value, sql(&pretty, true), sql(&diagnostic, false))
+        }
+        expr if let Some((test, arg)) = crate::program::null_test::NullTest::parse(expr) => {
+            use feldera_sql_rel_model::literals::LiteralValue;
+            let mut field = super::bind_field(program, arg, None, references, tokens, ordinal)?;
+            let position =
+                ObjectPosition::user(tokens.postfix_predicate(arg, test.suffix(), enclosing)?);
+            let types = &mut program.table.type_table;
+            let ty = crate::program::null_test::result_type(types);
+            if crate::program::literal::is_null_literal(arg) {
+                field.value =
+                    ProjectValue::Null(crate::program::null_test::untyped_null_type(types));
+            }
+            let known = match &field.value {
+                ProjectValue::Null(_) => Some(true),
+                ProjectValue::Literal { value, .. } => Some(matches!(value, LiteralValue::Null {})),
+                ProjectValue::Integer { .. } => Some(false),
+                ProjectValue::Column(input) if !types.types[input.ty.0 as usize].nullable => {
+                    Some(false)
+                }
+                ProjectValue::Call {
+                    key: "SqlStdOperatorTable.IS_NULL" | "SqlStdOperatorTable.IS_NOT_NULL",
+                    ..
+                } => Some(false),
+                _ => None,
+            };
+            let predicate = |value: ProjectValue| ProjectValue::Call {
+                registry: CALCITE,
+                key: test.key(),
+                arguments: vec![value.into()],
+                ty,
+                position: position.clone(),
+            };
+            let text = test.display(arg, &field.pretty, &field.diagnostic);
+            evaluation_failed = field.evaluation_failed;
+            reduced = field.reduced;
+            before_evaluation = field.before_evaluation.map(predicate);
+            let value = if let Some(is_null) = known.filter(|_| fold) {
+                reduced = true;
+                before_evaluation.get_or_insert_with(|| predicate(field.value));
+                test.literal(ty, is_null)
+            } else {
+                predicate(field.value)
+            };
+            (value, text.pretty, text.diagnostic)
         }
         Expr::Extract { field, expr, .. } => {
             let (input, pretty, diagnostic) = column(expr)?;
@@ -211,6 +256,7 @@ pub(super) fn projection(
         }
         Expr::BinaryOp { left, op, right } => {
             let bound = arithmetic.infix(types, [left, right], op, column, enclosing)?;
+            evaluation_failed = bound.evaluation_failed;
             reduced = bound.reduced;
             before_evaluation = bound.before_evaluation;
             bound.expression
@@ -230,6 +276,7 @@ pub(super) fn projection(
                     column,
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?;
+                evaluation_failed = bound.evaluation_failed;
                 reduced = bound.reduced;
                 before_evaluation = bound.before_evaluation;
                 bound.expression
@@ -363,6 +410,7 @@ pub(super) fn projection(
     let mut result = Projection {
         reduced,
         before_evaluation,
+        evaluation_failed,
         alias: None,
         name: Name {
             name: format!("EXPR${ordinal}"),

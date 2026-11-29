@@ -99,13 +99,13 @@ pub(super) fn prepare(
         super::ColumnReferences::validated(&columns, &qualifier.name),
         tokens,
     )?;
-    let mut selected = Vec::with_capacity(projection.len());
-    for field in &projection {
-        let ProjectValue::Column(column) = &field.value else {
-            return Err(unsupported("expected a column projection over VALUES"));
-        };
-        selected.push((column.field as usize, field.name.clone()));
-    }
+    let selected = projection
+        .iter()
+        .map(|field| match field.value {
+            ProjectValue::Column(column) => Some((column.field as usize, field.name.clone())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
     let alias_hint = || -> Result<_, Failure> {
         Ok(feldera_sql_rel_model::relation_metadata::Hint {
             name: "alias".into(),
@@ -114,6 +114,55 @@ pub(super) fn prepare(
             list: vec![qualifier.name.clone()],
             options: Vec::new(),
         })
+    };
+    let render = |quoted| {
+        let columns = render_projection(&projection, quoted);
+        let constructor = values::render(&rows, quoted, |cell| cell.text.render(quoted));
+        let qualifier = spelling.spelling(quoted);
+        let mut text = format!(
+            "{} {columns}\nFROM ({constructor}) AS {qualifier}",
+            select_keyword(select)
+        );
+        if !aliases.is_empty() {
+            let names = aliases
+                .iter()
+                .map(|alias| alias.spelling(quoted))
+                .collect::<Vec<_>>();
+            text.push_str(&format!(" ({})", names.join(", ")));
+        }
+        text
+    };
+    let text = QueryText {
+        pretty: render(true),
+        diagnostic: render(false),
+    };
+    let Some(selected) = selected else {
+        let mut projection = projection;
+        let fields = projection
+            .iter()
+            .map(|f| (f.name.clone(), f.value.ty()))
+            .collect::<Vec<_>>();
+        if let Some(name) = physical_name {
+            input[0].0 = name;
+        }
+        let (rows, _) = values::prepare(program, constructor, tokens, &cells, input, None)?;
+        let mut rows = rows.into_literals()?;
+        rows.alias = Some(alias_hint()?);
+        let input = rows.append(program)?;
+        let output = crate::program::projected_row(program, &fields);
+        let relation = super::subquery::values::project_or_append(
+            program,
+            input,
+            output,
+            &mut projection,
+            names,
+        )?;
+        return Ok(ValuesQuery {
+            rows: values::PreparedRows::Relation(relation),
+            values_source: None,
+            fields,
+            text,
+        });
     };
     let reduce = program.context.options.language.optimization_level >= 2;
     let (mut bound, fields) = if !reduce {
@@ -148,27 +197,6 @@ pub(super) fn prepare(
             relation.metadata.hints.push(alias_hint()?);
         }
     }
-    let render = |quoted| {
-        let columns = render_projection(&projection, quoted);
-        let constructor = values::render(&rows, quoted, |cell| cell.text.render(quoted));
-        let qualifier = spelling.spelling(quoted);
-        let mut text = format!(
-            "{} {columns}\nFROM ({constructor}) AS {qualifier}",
-            select_keyword(select)
-        );
-        if !aliases.is_empty() {
-            let names = aliases
-                .iter()
-                .map(|alias| alias.spelling(quoted))
-                .collect::<Vec<_>>();
-            text.push_str(&format!(" ({})", names.join(", ")));
-        }
-        text
-    };
-    let text = QueryText {
-        pretty: render(true),
-        diagnostic: render(false),
-    };
     let values_source = (reduce && super::identity_projection(columns.len(), &projection))
         .then(alias_hint)
         .transpose()?;

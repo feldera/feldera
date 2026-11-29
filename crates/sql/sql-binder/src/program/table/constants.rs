@@ -14,7 +14,7 @@ use feldera_sql_rel_model::{
     types::{SqlType, TypeKind},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum KnownValue {
     Null(TypeId),
     Integer { ty: TypeId, value: i64 },
@@ -329,6 +329,18 @@ pub(super) fn reduce<'a>(
                         }
                         _ => {}
                     }
+                }
+                if let Some(test) = crate::program::null_test::NullTest::from_key(key) {
+                    let is_null = match arguments.as_slice() {
+                        [TableOperand::Null(_)] => Some(true),
+                        [TableOperand::Integer { .. }] => Some(false),
+                        _ => None,
+                    };
+                    if let Some(is_null) = is_null {
+                        changes.reduced.push(index);
+                        *value = test.literal(*ty, is_null);
+                    }
+                    continue;
                 }
                 if replaced_column
                     && let Some(function) = StringSlice::from_key(key)

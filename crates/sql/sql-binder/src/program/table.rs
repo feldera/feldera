@@ -93,6 +93,7 @@ struct Projection {
     /// Scalar reduction can invalidate the alias on an enclosing derived table.
     reduced: bool,
     before_evaluation: Option<ProjectValue>,
+    evaluation_failed: bool,
     alias: Option<TypeSpelling>,
     name: Name,
     value: ProjectValue,
@@ -594,14 +595,13 @@ fn bind_select(
         let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
         project.or(filter).unwrap_or(scan)
     };
-    let rendered_projection = if copied_select {
-        wildcard::written_projection(&select.projection, &projection, columns, &input.qualifier)?
-    } else {
-        QueryText {
-            pretty: render_projection(&projection, true),
-            diagnostic: render_projection(&projection, false),
-        }
-    };
+    let rendered_projection = render_select_items(
+        select,
+        &projection,
+        columns,
+        &input.qualifier,
+        copied_select,
+    )?;
     let implicit_alias = matches!(
         &select.from[0].relation,
         TableFactor::Table { alias: None, .. }
@@ -773,6 +773,8 @@ fn bind_field(
     let field = match inner {
         Expr::Cast { .. }
         | Expr::Extract { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
         | Expr::IsTrue(_)
         | Expr::IsFalse(_)
         | Expr::IsNotTrue(_)
@@ -855,6 +857,7 @@ fn make_column_projection(
     let mut result = Projection {
         reduced: false,
         before_evaluation: None,
+        evaluation_failed: false,
         alias: None,
         name,
         value: ProjectValue::Column(input),
@@ -964,6 +967,22 @@ fn render_select(
         diagnostic.push_str(&format!(" AS {alias}"));
     }
     QueryText { pretty, diagnostic }
+}
+
+fn render_select_items(
+    select: &crate::Select,
+    fields: &[Projection],
+    columns: &[TableColumn],
+    qualifier: &str,
+    copied_select: bool,
+) -> Result<QueryText, Failure> {
+    if copied_select {
+        return wildcard::written_projection(&select.projection, fields, columns, qualifier);
+    }
+    Ok(QueryText {
+        pretty: render_projection(fields, true),
+        diagnostic: render_projection(fields, false),
+    })
 }
 
 fn render_projection(projection: &[Projection], quoted: bool) -> String {

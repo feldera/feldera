@@ -101,6 +101,19 @@ fn compose_fields(
     let (mut fields, mut rewritten): (Vec<_>, Vec<_>) = fields
         .iter()
         .map(|field| {
+            // RexSimplify sees the substituted expression, not the declared
+            // nullability of the intermediate column.
+            let candidate = field.before_evaluation.unwrap_or(field.value);
+            if program.context.options.language.optimization_level >= 2
+                && let Some((test, column, ty)) =
+                    crate::program::null_test::NullTest::on_column(candidate)
+            {
+                let input = inputs[column.field as usize];
+                if let Some(null) = crate::program::null_test::known_nullness(program, input) {
+                    return (test.literal(ty, null), true);
+                }
+                return (candidate.clone(), history.was_rewritten(input));
+            }
             let original = field.before_evaluation.filter(|_| !evaluate_batch);
             let mut value = original.unwrap_or(field.value).clone();
             let mut rewritten = field.reduced && original.is_none();
@@ -131,16 +144,26 @@ fn compose_fields(
             rewritten[indices[i]] = true;
         }
     }
+    let mut inherited_failure = false;
     let roots = fields
-        .iter()
+        .iter_mut()
         .zip(rewritten)
         .map(|(field, rewritten)| {
+            let mut failed = false;
+            field.visit_columns(&mut |column| {
+                failed |= history.failed.contains(&inputs[column.field as usize]);
+            });
             let root = compose_expression(program, field, inputs);
+            if failed {
+                inherited_failure = true;
+                history.failed.insert(root);
+            }
             if rewritten {
                 history.mark_rewritten(root);
             }
             root
         })
         .collect();
+    changes.failed |= inherited_failure;
     (roots, changes)
 }

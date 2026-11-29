@@ -694,7 +694,7 @@ impl Computed {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
                 if !scalar_cast
-                    && (input.kind.decimal_dimensions().is_none()
+                    && (input.kind.decimal_dimensions().is_none() && !matches!(input.kind, TypeKind::Null {})
                         || (input.nullable && !result.nullable))
                 {
                     return Err(Error(
@@ -1330,7 +1330,10 @@ impl Computed {
                 ..
             } => format!(
                 "{} {}",
-                argument.sql(column, self.precedence())?,
+                match argument {
+                    Operand::Literal(literal) if literal.has_wrapper() => literal.sql(),
+                    _ => argument.sql(column, self.precedence() + 1)?,
+                },
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
             Call::Not(ref arg) => {
@@ -1495,11 +1498,31 @@ impl Computed {
                 negated,
                 ..
             } => {
-                let value = match argument {
-                    Operand::Column(index) => parameter.read(ids, *index)?,
-                    _ => argument.lower(ids, parameter)?,
+                let sql_null = match argument {
+                    Operand::Literal(value) => value.value.is_null(),
+                    Operand::Call(call) if let Call::Json(json) = &call.call => {
+                        json.returns_sql_null()
+                    }
+                    other => other.is_null_literal(),
                 };
-                null_test(ids, value, negated, &self.position)
+                let test = if sql_null {
+                    crate::values::scalar::boolean_literal(ids, true)
+                } else {
+                    let value = match argument {
+                        Operand::Column(index) => parameter.read(ids, *index)?,
+                        _ => argument.lower(ids, parameter)?,
+                    };
+                    if value["class"] == "DBSPNullLiteral" {
+                        crate::values::scalar::boolean_literal(ids, true)
+                    } else {
+                        null_test(ids, value)
+                    }
+                };
+                if negated {
+                    negate_null_test(ids, test, &self.position)
+                } else {
+                    test
+                }
             }
             Call::Not(ref argument) | Call::NegateNumber(ref argument) => {
                 let mut source = argument.lower(ids, parameter)?;
@@ -1791,7 +1814,7 @@ fn required_boolean_type(
 
 /// IS NULL inherits its operand's position. The NOT wrapper carries the
 /// predicate's position and its own Boolean type.
-fn null_test(ids: &mut Ids, operand: Value, negated: bool, position: &Value) -> Value {
+fn null_test(ids: &mut Ids, operand: Value) -> Value {
     let mut ty = ids.generated("DBSPTypeBool");
     ty["code"] = "BOOL".into();
     ty["mayBeNull"] = false.into();
@@ -1801,9 +1824,10 @@ fn null_test(ids: &mut Ids, operand: Value, negated: bool, position: &Value) -> 
     };
     test["expression"] = operand;
     test["type"] = ty;
-    if !negated {
-        return test;
-    }
+    test
+}
+
+fn negate_null_test(ids: &mut Ids, test: Value, position: &Value) -> Value {
     let mut result = ids.node("DBSPTypeBool", &range(0, 0, 0, 0));
     result["code"] = "BOOL".into();
     result["mayBeNull"] = false.into();

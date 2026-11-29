@@ -261,6 +261,7 @@ impl BoundAggregate {
             let mut output = Projection {
                 reduced: false,
                 before_evaluation: None,
+                evaluation_failed: false,
                 alias: None,
                 name: Name {
                     name: format!("EXPR${index}"),

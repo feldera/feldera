@@ -1048,6 +1048,169 @@ fn typeof_distinguishes_untyped_null_from_nullable_and_required_variants() {
 }
 
 #[test]
+fn null_predicates_preserve_sql_null_and_variant_null_through_lowering() {
+    let sql = "CREATE VIEW w AS SELECT
+        NULL IS NULL AS untyped,
+        TRY_PARSE_JSON(NULL) IS NOT NULL AS parsed,
+        VARIANTNULL() IS NULL AS json_null,
+        TRY_PARSE_JSON('null') IS NULL AS dynamic;";
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let map = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let values = map["function"]["body"]["fields"].as_array().unwrap();
+        assert_eq!(values[0]["value"], true);
+        assert_eq!(values[1]["opcode"], "NOT");
+        assert_eq!(values[1]["source"]["value"], true);
+        assert_eq!(values[2]["value"], false);
+        assert_eq!(values[3]["class"], "DBSPIsNullExpression");
+        assert_eq!(values[3]["expression"]["class"], "DBSPApplyExpression");
+    }
+}
+
+#[test]
+fn projected_column_null_predicates_keep_nullable_inputs_and_fold_required_columns() {
+    let sql = "CREATE TABLE t(x INT NOT NULL, y INT);
+               CREATE VIEW w AS SELECT x IS NULL AS a, y IS NOT NULL AS b,
+                                       (y IS NULL) IS NULL AS c FROM t;";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ops = doc["circuit"]["allOperators"].as_array().unwrap();
+        let map = ops
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let fields = &map["function"]["body"]["fields"];
+        assert_eq!(fields[0]["value"], false);
+        assert_eq!(fields[1]["opcode"], "NOT");
+        assert_eq!(fields[1]["source"]["class"], "DBSPIsNullExpression");
+        assert_eq!(fields[2]["value"], false);
+        if level == "0" {
+            assert!(
+                map["provenance"]["relation"]["sql"]
+                    .as_str()
+                    .unwrap()
+                    .contains("(`y` IS NULL) IS NULL")
+            );
+        }
+    }
+}
+
+#[test]
+fn null_predicate_sees_the_expression_substituted_for_a_derived_column() {
+    let sql = "CREATE TABLE t(i INT);
+               CREATE VIEW w AS SELECT a IS NULL AS b, 1 + 2 AS c
+               FROM (SELECT 1 / 0 AS a FROM t) AS d;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ops = doc["circuit"]["allOperators"].as_array().unwrap();
+    let map = ops
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let digest = map["provenance"]["relation"]["digest"].as_str().unwrap();
+    assert!(digest.contains("IS NULL(/(1, 0)), +(1, 2)"), "{digest}");
+}
+
+#[test]
+fn null_predicate_on_values_folds_each_tuple_and_preserves_duplicates() {
+    let sql = "CREATE VIEW w AS SELECT a IS NULL AS b FROM
+               (SELECT * FROM (VALUES (NULL), (1), (1)) AS s(a)) AS d;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let relation = doc["statements"].as_array().unwrap().last().unwrap()["root"]["relation"]
+        .as_u64()
+        .unwrap() as usize;
+    let graph = &doc["expressions"];
+    let values = graph["relation_uses"][relation]["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            graph["expressions"][id.as_u64().unwrap() as usize]["kind"]["literal"]["value"]["value"]
+                .as_bool()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [true, false, false]);
+}
+
+#[test]
+fn values_substitution_preserves_sibling_arithmetic_on_division_by_zero() {
+    for (rows, expected) in [
+        ("(0), (0)", "+(2, 2), /(1, 0)"),
+        ("(0), (1)", "4, /(1, $0)"),
+    ] {
+        let sql = format!("CREATE LOCAL VIEW w AS SELECT 2+2, 1/a FROM (VALUES {rows}) AS s(a);");
+        let result = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let ops = doc["circuit"]["allOperators"].as_array().unwrap();
+        let map = ops
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let digest = map["provenance"]["relation"]["digest"].as_str().unwrap();
+        assert!(digest.contains(expected), "{digest}");
+    }
+}
+
+#[test]
+fn null_typed_values_column_uses_a_null_literal_and_decimal_arithmetic() {
+    let result = invoke_with_args(
+        &["-O", "0", "--emit-s2", "test", "abi", "-"],
+        "CREATE LOCAL VIEW v AS SELECT a, a IS NOT NULL, a+1 FROM (VALUES (NULL)) AS s(a);",
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let ops = doc["circuit"]["allOperators"].as_array().unwrap();
+    let map = ops
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let fields = &map["function"]["body"]["fields"];
+    assert_eq!(fields[0]["class"], "DBSPNullLiteral");
+    assert_eq!(fields[1]["opcode"], "NOT");
+    assert_eq!(fields[1]["source"]["value"], true);
+    assert_eq!(fields[2]["type"]["precision"], 38);
+    assert_eq!(fields[2]["type"]["scale"], 19);
+}
+
+#[test]
 fn variant_function_errors_point_to_the_call() {
     for (sql, expected) in [
         ("CREATE VIEW w AS SELECT TYPEOF(1);", "VARIANT"),

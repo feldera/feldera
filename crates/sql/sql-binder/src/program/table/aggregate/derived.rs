@@ -92,14 +92,16 @@ impl BoundAggregate {
                 context,
                 hints,
             )?
-        } else if values && program.context.options.language.optimization_level >= 2 {
-            super::super::subquery::values::project(
+        } else if values
+            && program.context.options.language.optimization_level >= 2
+            && super::super::subquery::values::project(
                 program,
                 relation,
                 output,
                 self.inputs.iter().map(|input| &input.value),
                 context,
-            )?;
+            )?
+        {
             relation
         } else {
             let row = program.producers.relations[relation as usize].row;

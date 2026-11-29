@@ -1,8 +1,7 @@
 //! Lower JSON conversions and VARIANT type inspection using the program's VARIANT representation.
 use super::{Call, Computed, Operand};
-use crate::{Error, closure::RowParameter, source_table::Ids, values::scalar::ScalarLiteral};
+use crate::{closure::RowParameter, source_table::Ids, values::scalar::ScalarLiteral, Error};
 use feldera_sql_rel_model::{
-    TypeId,
     expression_objects::{ExpressionObject, ObjectKind},
     expressions::ExprId,
     literals::LiteralValue,
@@ -10,6 +9,7 @@ use feldera_sql_rel_model::{
     program::Program,
     statements::Statement,
     types::{SqlType, TypeKind},
+    TypeId,
 };
 use serde_json::Value;
 
@@ -60,6 +60,10 @@ impl JsonCall {
             arguments,
             output,
         })
+    }
+
+    pub(super) fn returns_sql_null(&self) -> bool {
+        matches!(self.output, Output::Null(_))
     }
 
     pub(super) fn digest(&self) -> String {
@@ -122,7 +126,7 @@ fn is_null_literal(expr: &ExpressionObject, input: &SqlType, argument: &Operand)
     }
     match argument {
         Operand::Call(call) => {
-            matches!(&call.call, Call::Json(json) if matches!(json.output, Output::Null(_)))
+            matches!(&call.call, Call::Json(json) if json.returns_sql_null())
         }
         _ => {
             matches!(&expr.kind, ObjectKind::Literal { literal } if matches!(literal.value, LiteralValue::Null {}))

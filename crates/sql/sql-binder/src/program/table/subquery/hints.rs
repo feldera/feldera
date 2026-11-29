@@ -18,6 +18,8 @@ enum BeforeEvaluation {
 pub(in crate::program) struct ProjectionHistory {
     aliases: Vec<(Hint, bool)>,
     rewritten: HashSet<ExprId>,
+    /// Constant evaluation of these roots failed. Their callers share the projection batch.
+    pub(super) failed: HashSet<ExprId>,
     before_evaluation: HashMap<ExprId, (BeforeEvaluation, bool)>,
     pub(super) values_source: Option<Hint>,
 }
@@ -74,6 +76,9 @@ impl ProjectionHistory {
             fields[i].before_evaluation = Some(value);
         }
         for (i, field) in fields.into_iter().enumerate() {
+            if field.evaluation_failed {
+                history.failed.insert(site.roots[i]);
+            }
             if let Some(value) = field.before_evaluation {
                 history.before_evaluation.insert(
                     site.roots[i],

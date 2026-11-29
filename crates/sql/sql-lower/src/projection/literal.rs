@@ -113,6 +113,10 @@ impl ProjectedLiteral {
         Ok(Some(literal))
     }
 
+    pub(super) fn has_wrapper(&self) -> bool {
+        self.wrapper_position.is_some()
+    }
+
     pub(super) fn sql(&self) -> String {
         if self.wrapper_position.is_some() {
             format!("({})", self.value.sql)
