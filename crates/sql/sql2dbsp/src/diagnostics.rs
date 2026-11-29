@@ -66,7 +66,7 @@ pub fn syntax(sql: &str) -> Result<Option<Value>, Box<dyn Error>> {
     Ok(Some(message))
 }
 
-pub(super) fn binding_messages(
+pub fn binding_messages(
     sql: &str,
     failure: &feldera_sql_binder::Failure,
 ) -> Result<Vec<Value>, Box<dyn Error>> {

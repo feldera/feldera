@@ -1,7 +1,7 @@
 //! Local compiler entry points for SQL source and versioned circuit checkpoints.
 
 mod checkpoint;
-mod diagnostics;
+use sql2dbsp::diagnostics;
 #[cfg(unix)]
 mod hybrid;
 mod worker;

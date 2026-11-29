@@ -224,7 +224,7 @@ public class DBSPCompiler implements IWritesLogs, ICompilerComponent, IErrorRepo
         CompilerOptions.IO io = this.options.ioOptions;
         return this.circuitObservationHook != null || !io.dumpCircuits.isEmpty()
                 || !io.writeS2.isEmpty() || !io.writeS3.isEmpty() || io.readS2 || io.readS3
-                || io.rustOptimizerPasses;
+                || io.rustOptimizerPasses || io.rustFrontend;
     }
 
     public void observeHashInput(String kind, String text) {

@@ -13,6 +13,7 @@ mod repeat;
 mod shared_indexes;
 mod shared_projection;
 mod split_map;
+mod sql;
 mod star_join;
 mod temporal;
 mod topk_input;

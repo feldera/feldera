@@ -17,7 +17,7 @@ from run_determinism import classpath_digest, file_digest
 
 
 def direct(source, output, classpath, engine="gen2", incremental=False, pipeline_profile=False, *,
-           assertions=True):
+           assertions=True, library=None, revision=None, rust_passes=False):
     profile = CompilationProfile(engine, incremental, pipeline_profile)
     output.mkdir()
     engine_flags = ["--gen2"] if engine == "gen2" else []
@@ -25,9 +25,16 @@ def direct(source, output, classpath, engine="gen2", incremental=False, pipeline
     if not pipeline_profile:
         engine_flags.append("--je")
     circuit = profile.circuit_output(output)
+    jvm = ["java", *(["-ea"] if assertions else [])]
+    if library is not None:
+        jvm.extend(["--enable-native-access=ALL-UNNAMED", f"-Djava.library.path={library.parent}"])
+        engine_flags.extend(["--rust-frontend", "--dump-producer-commit", revision,
+                             "--dump-runtime-abi", revision])
+        if rust_passes:
+            engine_flags.append("--rust-optimizer-passes")
     start = time.perf_counter_ns()
     subprocess.run([
-        "java", *(["-ea"] if assertions else []), "-cp", classpath, "org.dbsp.sqlCompiler.CompilerMain", *engine_flags,
+        *jvm, "-cp", classpath, "org.dbsp.sqlCompiler.CompilerMain", *engine_flags,
         "--errors", output / "diagnostics.json",
         "--js", output / "schema.json", "--dataflow", output / "dataflow.json",
         "-o", circuit, source,
@@ -68,9 +75,10 @@ def compare_circuit(reference, candidate, comparator, engine, workspace=False):
                 raise ValueError(f"{candidate}: {name} differs from direct Java compilation")
 
 
-def compare(reference, candidate, comparator, engine="gen2", workspace=False, *, supervised=False):
+def compare(reference, candidate, comparator, engine="gen2", workspace=False, *, supervised=False,
+            single_process=False):
     compare_circuit(reference, candidate, comparator, engine, workspace)
-    metadata = candidate if supervised else candidate / "lowered"
+    metadata = candidate if supervised or single_process else candidate / "lowered"
     for name in ("schema.json", "dataflow.json"):
         expected = artifact_json((reference / name).read_bytes())
         actual = artifact_json((metadata / name).read_bytes())
@@ -86,7 +94,7 @@ def compare(reference, candidate, comparator, engine="gen2", workspace=False, *,
         if result["artifacts"] != published:
             raise ValueError(f"{candidate}: published files differ from the worker manifest")
     else:
-        actual = json.loads((metadata / "diagnostics.json").read_bytes())
+        actual = json.loads((metadata / "diagnostics.json").read_bytes().strip() or b"[]")
     if expected != actual and [replay_diagnostic(d) for d in expected] != actual:
         raise ValueError(f"{candidate}: diagnostics differ from direct Java compilation")
 
@@ -128,6 +136,8 @@ def benchmark(args):
             raise ValueError("--supervised uses the pipeline profile. Omit the standalone -i flag")
         args.rust_lowering = True
         args.pipeline_profile = True
+    if args.single_process:
+        args.rust_lowering = True
     compilation = CompilationProfile(args.engine, args.incremental, args.pipeline_profile)
     if args.classic_build_target and not compilation.workspace and args.cargo_profile not in {"dev", "release"}:
         raise ValueError(f"The generated multi-crate workspace defines the {args.cargo_profile} profile; use --pipeline-profile")
@@ -153,6 +163,13 @@ def benchmark(args):
     if args.supervised:
         profile.update(driver_mode="supervised", java_assertions=False,
                        scope="Fresh supervised SQL process through artifact publication")
+    if args.single_process:
+        profile.update(driver_mode="single_process", java_assertions=True,
+                       tail="Rust Gen-2 writer" if args.engine == "gen2" else "Java classic writer",
+                       scope="One fresh JVM per compilation through artifact emission",
+                       frontend_transport="Rust binding and lowering, in-memory S2 transfer to the JVM")
+        profile["stages"].pop("s3_serialization", None)
+        profile["stages"]["schema_dataflow_diagnostics"] = "Java"
     if args.classic_build_target:
         if compilation.workspace:
             template = None
@@ -171,7 +188,7 @@ def benchmark(args):
                 "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
             },
         )
-    if args.rust_optimizer_passes:
+    if args.rust_optimizer_passes or args.single_process:
         library = optimizer_library(args.driver)
         profile["optimizer_library"] = {"path": str(library), "sha256": file_digest(library)}
     (args.output / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
@@ -196,6 +213,11 @@ def benchmark(args):
                 elif args.supervised:
                     candidate_artifacts, candidate_times = compile_supervised(source, candidate, args, compilation)
                     elapsed[mode] = candidate_times["end_to_end"]
+                elif args.single_process:
+                    elapsed[mode] = direct(source, candidate, args.classpath, args.engine, args.incremental,
+                                           args.pipeline_profile, library=library, revision=args.revision,
+                                           rust_passes=args.rust_optimizer_passes)
+                    candidate_times = {"end_to_end": elapsed[mode]}
                 else:
                     candidate_times = compile_program(
                         source, candidate, args.driver, args.classpath, args.revision,
@@ -212,7 +234,7 @@ def benchmark(args):
                     builds[mode]["sql_compilation_ns"] = elapsed[mode]
                     elapsed[mode] = finished - start
             compare(reference, candidate_artifacts, args.comparator, args.engine, compilation.workspace,
-                    supervised=args.supervised)
+                    supervised=args.supervised, single_process=args.single_process)
             if builds and builds["direct_java"]["lock_sha256"] != builds["mixed"]["lock_sha256"]:
                 raise ValueError("Cargo selected different dependencies for the two builds")
             warmup = index < args.warmups
@@ -245,8 +267,11 @@ if __name__ == "__main__":
                         help="Cargo profile for the linked classic binary (default: release)")
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--rust-lowering", action="store_true", help="time Rust lowering through S2")
-    parser.add_argument("--supervised", action="store_true",
+    host = parser.add_mutually_exclusive_group()
+    host.add_argument("--supervised", action="store_true",
                         help="time the pipeline-profile Rust front end through supervised artifact publication")
+    host.add_argument("--single-process", action="store_true",
+                      help="run the Rust front end and the optimizer in one JVM without checkpoint files")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="benchmark the Java optimizer with the Rust JNI passes enabled")
     parser.add_argument("--samples", type=int, default=20)

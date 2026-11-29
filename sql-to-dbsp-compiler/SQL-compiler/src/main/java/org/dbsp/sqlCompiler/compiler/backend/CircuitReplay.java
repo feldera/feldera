@@ -18,6 +18,7 @@ import org.dbsp.util.JsonStream;
 import org.dbsp.util.Utilities;
 
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -25,6 +26,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 
@@ -180,7 +182,39 @@ public final class CircuitReplay {
             bytes = Channels.newInputStream(file).readNBytes(MAX_BYTES + 1);
             checkSize(stage, "replay", bytes.length);
         }
-        JsonNode saved = mapper().readTree(bytes);
+        return resume(compiler, stage, mapper().readTree(bytes));
+    }
+
+    /** Lower the user's SQL in Rust and resume the optimizer in this JVM. */
+    @Nullable public static DBSPCircuit compileSql(DBSPCompiler compiler, byte[] sql) throws IOException {
+        identities(compiler.options);
+        var mapper = mapper();
+        byte[] options = mapper.writeValueAsBytes(compiler.options);
+        JsonNode saved = mapper.readTree(RustCircuitPass.lowerSql(sql, options));
+        if (saved.has("reason")) {
+            compiler.sources.setEntireInput(compiler.options.ioOptions.inputFile, new ByteArrayInputStream(sql));
+            for (JsonNode message: Utilities.getProperty(saved, "messages")) {
+                compiler.messages.reportProblem(SourcePositionRange.fromJson(message),
+                        Utilities.getBooleanProperty(message, "warning"), false,
+                        Utilities.getStringProperty(message, "error_type"),
+                        Utilities.getStringProperty(message, "message"));
+            }
+            if (!compiler.hasErrors())
+                compiler.reportError(SourcePositionRange.INVALID, "Rust front end",
+                        Utilities.getStringProperty(saved, "reason"));
+            return null;
+        }
+        return resume(compiler, Stage.S2, saved);
+    }
+
+    /** The Rust front end supplied detached plan references when it produced S2. */
+    public static byte[] emitGen2(DBSPCompiler compiler, DBSPCircuit circuit) {
+        ToJsonOuterVisitor writer = ToJsonOuterVisitor.createForCheckpoint(compiler, Map.of());
+        writer.apply(circuit);
+        return RustCircuitPass.emitGen2(writer.getJsonString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Nullable private static DBSPCircuit resume(DBSPCompiler compiler, Stage stage, JsonNode saved) {
         if (!saved.path("schema_version").isIntegralNumber() || !saved.path("schema_version").canConvertToInt()
                 || saved.path("schema_version").asInt() != 4
                 || !saved.path("stage").asText().equals(stage.wireName()))

@@ -268,6 +268,11 @@ public class CompilerOptions implements IDiff<CompilerOptions>, IValidate {
                 description = "Run the supported circuit optimizations in the Rust library")
         public boolean rustOptimizerPasses = false;
 
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @Parameter(names = "--rust-frontend",
+                description = "Bind and lower SQL in Rust within this compiler process")
+        public boolean rustFrontend = false;
+
         // Used only for internal testing
         public boolean nowStream = true;
         @Parameter(names = "--version", description = "Print compiler version", help = true)
@@ -296,13 +301,20 @@ public class CompilerOptions implements IDiff<CompilerOptions>, IValidate {
             int seamFlags = (this.writeS2.isEmpty() ? 0 : 1) + (this.writeS3.isEmpty() ? 0 : 1)
                     + (this.readS2 ? 1 : 0) + (this.readS3 ? 1 : 0);
             boolean optimizeCheckpoint = seamFlags == 2 && this.readS2 && !this.writeS3.isEmpty();
+            if (this.rustFrontend && (this.readS2 || this.readS3 || this.inputCircuit
+                    || this.anonymize || this.format)) {
+                reporter.reportError(SourcePositionRange.INVALID, "Invalid options",
+                        "--rust-frontend requires SQL input and optimized circuit output");
+                return false;
+            }
             if ((seamFlags > 1 && !optimizeCheckpoint) || (!this.writeS2.isEmpty() && !this.inputCircuit)
                     || ((this.readS2 || this.readS3 || !this.writeS3.isEmpty()) && this.inputCircuit)) {
                 reporter.reportError(SourcePositionRange.INVALID, "Invalid options",
                         "Choose one circuit seam flag or --read-s2 with --write-s3. Only --write-s2 takes --input_circuit");
                 return false;
             }
-            if (seamFlags > 0 && (this.dumpProducerCommit.isBlank() || this.dumpRuntimeAbi.isBlank())) {
+            if ((seamFlags > 0 || this.rustFrontend)
+                    && (this.dumpProducerCommit.isBlank() || this.dumpRuntimeAbi.isBlank())) {
                 reporter.reportError(SourcePositionRange.INVALID, "Invalid options",
                         "Circuit replay requires --dump-producer-commit and --dump-runtime-abi");
                 return false;

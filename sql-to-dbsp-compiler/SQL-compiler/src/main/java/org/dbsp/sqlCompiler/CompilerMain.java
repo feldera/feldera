@@ -177,12 +177,12 @@ public class CompilerMain {
         DBSPCompiler.phases.clear();
         DBSPCompiler.phases.add("JVM startup", System.currentTimeMillis() - jvmStart);
         DBSPCompiler compiler = DBSPCompiler.timed("Compiler setup", () ->
-                this.options.ioOptions.readS2 || this.options.ioOptions.readS3
+                this.options.ioOptions.readS2 || this.options.ioOptions.readS3 || this.options.ioOptions.rustFrontend
                         ? DBSPCompiler.forCircuitReplay(this.options) : DBSPCompiler.forSqlInput(this.options));
         this.options.validate(compiler);
         if (compiler.hasErrors())
             return compiler.messages;
-        if (!this.options.ioOptions.readS2 && !this.options.ioOptions.readS3) {
+        if (!this.options.ioOptions.readS2 && !this.options.ioOptions.readS3 && !this.options.ioOptions.rustFrontend) {
             try (InputStream input = this.getInputFile(this.options.ioOptions.inputFile)) {
                 compiler.setEntireInput(this.options.ioOptions.inputFile, input);
             } catch (IOException e) {
@@ -196,7 +196,17 @@ public class CompilerMain {
             System.out.println(this.options);
 
         DBSPCircuit circuit;
-        if (this.options.ioOptions.readS2 || this.options.ioOptions.readS3) {
+        if (this.options.ioOptions.rustFrontend) {
+            try (InputStream input = this.getInputFile(this.options.ioOptions.inputFile)) {
+                circuit = CircuitReplay.compileSql(compiler, input.readAllBytes());
+            } catch (CircuitReplay.ResourceLimit e) {
+                compiler.messages.reportError(e);
+                return compiler.messages;
+            } catch (IOException | RuntimeException | LinkageError e) {
+                compiler.reportError(SourcePositionRange.INVALID, "Rust compilation failed", e.toString());
+                return compiler.messages;
+            }
+        } else if (this.options.ioOptions.readS2 || this.options.ioOptions.readS3) {
             CircuitReplay.Stage stage = this.options.ioOptions.readS2 ? CircuitReplay.Stage.S2 : CircuitReplay.Stage.S3;
             try {
                 if (this.options.ioOptions.inputFile == null)
@@ -309,13 +319,17 @@ public class CompilerMain {
                         "Option --crates is not compatible with --jit or --gen2");
                 return compiler.messages;
             } else {
-                ToJsonOuterVisitor visitor = this.options.ioOptions.gen2 ?
-                        Gen2JsonVisitor.create(compiler, 1) :
-                        ToJsonOuterVisitor.create(compiler, 1);
-                visitor.apply(circuit);
-                String str = visitor.getJsonString();
                 try (PrintStream stream = this.getOutputStream()) {
-                    stream.print(str);
+                    if (options.ioOptions.rustFrontend && options.ioOptions.gen2) {
+                        stream.write(CircuitReplay.emitGen2(compiler, circuit));
+                    } else {
+                        ToJsonOuterVisitor visitor = options.ioOptions.gen2
+                                ? Gen2JsonVisitor.create(compiler, 1) : ToJsonOuterVisitor.create(compiler, 1);
+                        visitor.apply(circuit);
+                        stream.print(visitor.getJsonString());
+                    }
+                    if (stream.checkError())
+                        throw new IOException("Could not finish writing the circuit to " + options.ioOptions.outputFile);
                 } catch (IOException e) {
                     compiler.reportError(SourcePositionRange.INVALID,
                             "Error writing to output file", e.getMessage());

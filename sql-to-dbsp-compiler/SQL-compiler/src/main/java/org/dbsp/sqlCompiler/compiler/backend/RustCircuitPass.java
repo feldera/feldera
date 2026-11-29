@@ -401,6 +401,8 @@ public final class RustCircuitPass implements CircuitTransform {
     }
 
     private static native void enterSnapshotScope();
+    static native byte[] lowerSql(byte[] sql, byte[] options);
+    static native byte[] emitGen2(byte[] graph);
     private static native void leaveSnapshotScope();
 
     /** Drive an observed pass to convergence. The step returns true when the circuit changed.

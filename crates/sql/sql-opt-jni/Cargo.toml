@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 feldera-sql-expr = { path = "../sql-expr" }
 feldera-sql-ir = { path = "../sql-ir" }
 feldera-sql-opt = { path = "../sql-opt" }
+sql2dbsp = { path = "../sql2dbsp" }
 jni = "0.22.4"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
