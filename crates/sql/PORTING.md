@@ -253,6 +253,22 @@ classic programs passed across 4,302 input commands, including 73 expected
 runtime errors. Another 42 were compile-only. The default Gen-2 profile
 lowered 3,914 programs.
 
+The classic `SEQUENCE` workload takes nullable SMALLINT and required BIGINT
+bounds from a table and materializes the resulting arrays. From SQL to a
+freshly linked release executable, direct Java took 7.056 s median and
+7.918 s empirical p95. The Rust front end with JNI optimizer passes and
+the Java printer took 6.826 s and 8.506 s. The macOS ARM64 run used two
+warmup pairs, then 20 alternating measured pairs with cached dependencies.
+Other compiler jobs shared the host. Both executables passed eight
+successive row checks, including retractions.
+
+At `bbe103de0`, both engines matched Java on 56 directed projections of
+JSON object keys and typed fields. All 3,973 earlier classic checkpoints
+remained byte-identical and all 3,931 executable cases passed again.
+A separate classic pipeline extracted keys and typed fields from an input
+table. Both linked executables passed eight row checks covering object
+fields, JSON null, SQL NULL, invalid JSON, duplicates and deletes.
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported

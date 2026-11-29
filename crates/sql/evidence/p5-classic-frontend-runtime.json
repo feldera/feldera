@@ -2,7 +2,7 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "35fc6c2a9cc6abe2e942ab449cf078cb5246bf5fb67e7dbb334d80a92669caa9",
+    "worker_sha256": "7e3615030bbb8b8ba6d3a7bb9bd55ba129671e7150db89454b26d865097942ea",
     "supported_sha256": "a5e45bfbe2fe98e045502d1423124fb918cf9ea65fa6838ee3b7463dedd0a300",
     "lowered": 3973,
     "refused": 4598
@@ -10,7 +10,7 @@
   "refusals_sha256": "60bc5b2125a29459a756114ce94cb8306ef5c6c5666657b11810f0c7b5c97cfd",
   "runtime": {
     "population_sha256": "a5e45bfbe2fe98e045502d1423124fb918cf9ea65fa6838ee3b7463dedd0a300",
-    "worker_sha256": "35fc6c2a9cc6abe2e942ab449cf078cb5246bf5fb67e7dbb334d80a92669caa9",
+    "worker_sha256": "7e3615030bbb8b8ba6d3a7bb9bd55ba129671e7150db89454b26d865097942ea",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
@@ -24,7 +24,7 @@
     "expected_runtime_errors": 73,
     "catalog_cases": 0,
     "handle_cases": 3931,
-    "batch_receipts_sha256": "c9a1b4c6346e100911d2a06b3645aac88230b38bb9f2c594c9eff504b64f1d28",
+    "batch_receipts_sha256": "76dd55f2e4bf66398874ff98b33601eb8636b20d9c224d9d938d4110c1776ccf",
     "environment": {
       "classpath_sha256": [
         "8baba9249019fabe69fe1896ee013dc4600e5907a23fa06373d1fe573409dbf8",
@@ -207,7 +207,7 @@
   "default_gen2": {
     "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
     "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "compiler_sha256": "35fc6c2a9cc6abe2e942ab449cf078cb5246bf5fb67e7dbb334d80a92669caa9",
+    "compiler_sha256": "7e3615030bbb8b8ba6d3a7bb9bd55ba129671e7150db89454b26d865097942ea",
     "cases": 8571,
     "bound": 3914,
     "lowered": 3914,
@@ -976,6 +976,47 @@
       "sequence-p5-edges": {
         "inputs_sha256": "a35d3132f56ff4dabf1ba90a3eb148c6fa34e635cc0b11d480600b5a5e8a8ae0",
         "matched": 108
+      }
+    },
+    "linked_full_cycle": {
+      "warmup_pairs": 2,
+      "measured_pairs": 20,
+      "other_compiler_jobs_active": true,
+      "hardware": "macOS ARM64, 18 logical CPUs",
+      "sql_sha256": "de5cbf338baca61760f9d405796bfa67105ff82e92001e85599a5fcfd8bf381f",
+      "sample_log_sha256": "cae26e931a6e3a061ba408a4a4d9fdce3f08ccd38c7c9e3316570828fb850de4",
+      "direct_java": {
+        "samples": 20,
+        "p50_seconds": 7.0558012295,
+        "empirical_p95_seconds": 7.918249709
+      },
+      "mixed": {
+        "samples": 20,
+        "p50_seconds": 6.826170792,
+        "empirical_p95_seconds": 8.506339292
+      },
+      "successful_snapshots_per_executable": 8,
+      "snapshot_receipts_sha256": {
+        "direct_java": "08c736972e7156cab8de2c24f4e94fd3151844677ba4115ffcf25e4054be938d",
+        "mixed": "08c736972e7156cab8de2c24f4e94fd3151844677ba4115ffcf25e4054be938d"
+      }
+    }
+  },
+  "json_object_keys_and_fields": {
+    "compiler_source": "bbe103de0",
+    "newly_supported": 0,
+    "previously_supported_byte_identical": 3973,
+    "java_s2_comparisons": {
+      "json-extract-projections-v1": {
+        "inputs_sha256": "99f7d57a0bee9df13d73ebf32adb90f2e32da96b7432663165ff56d594a40427",
+        "matched": 56
+      }
+    },
+    "linked_classic_runtime": {
+      "successful_snapshots_per_executable": 8,
+      "snapshot_receipts_sha256": {
+        "direct_java": "1b3a957a2fd6665e14c9b96af3b1457e84332859f6037f75bfb09c1b6c913e70",
+        "mixed": "1b3a957a2fd6665e14c9b96af3b1457e84332859f6037f75bfb09c1b6c913e70"
       }
     }
   }
