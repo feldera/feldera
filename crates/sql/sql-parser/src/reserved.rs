@@ -138,7 +138,31 @@ pub(super) fn starts_identifier(token: &Token) -> bool {
     matches!(token, Token::Word(w) if w.quote_style.is_some() || !is_reserved(&w.value))
 }
 
+fn check_length(name: &Ident) -> ControlFlow<ParserError> {
+    // A string literal used as a SELECT alias bypasses Calcite's identifier grammar.
+    if name.quote_style == Some('\'') || (name.value.is_ascii() && name.value.len() <= 128) {
+        return ControlFlow::Continue(());
+    }
+    let folded;
+    let spelling = if name.quote_style.is_none() {
+        folded = name.value.to_lowercase();
+        &folded
+    } else {
+        &name.value
+    };
+    if spelling.encode_utf16().count() > 128 {
+        return ControlFlow::Break(crate::diagnostic::located(
+            format!(
+                "Length of identifier '{spelling}' must be less than or equal to 128 characters"
+            ),
+            name.span,
+        ));
+    }
+    ControlFlow::Continue(())
+}
+
 pub(super) fn identifier(name: &Ident) -> ControlFlow<ParserError> {
+    check_length(name)?;
     if name.quote_style.is_none() && is_reserved(&name.value) {
         ControlFlow::Break(ParserError::ParserError(format!(
             "reserved word {} requires quoting at Line: {}, Column: {}",
@@ -174,6 +198,10 @@ impl ReservedIdentifiers {
 
 impl Visitor for ReservedIdentifiers {
     type Break = ParserError;
+
+    fn pre_visit_ident(&mut self, name: &Ident) -> ControlFlow<Self::Break> {
+        check_length(name)
+    }
 
     fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
         for part in &name.0 {

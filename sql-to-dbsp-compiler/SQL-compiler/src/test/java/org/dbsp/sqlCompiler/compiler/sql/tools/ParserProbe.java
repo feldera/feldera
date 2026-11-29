@@ -158,6 +158,9 @@ public final class ParserProbe {
                     || RESOURCE.pipeClauseNotAllowed("WHERE", "|> WHERE").ex().getMessage()
                         .equals(cause.getMessage())
                     || emptyIntervalLiteral(error)
+                    || (raisedBy(cause, "org.dbsp.generated.parser.DbspParserImpl", "AddIdentifierSegment")
+                        && cause.getMessage().matches("(?s)Length of identifier '.*' must be less than "
+                            + "or equal to [0-9]+ characters"))
                     || integerLiteralOverflow(error)
                     || unknownCharacterSet(error)
                     || RESOURCE.illegalComma().ex().getMessage().equals(cause.getMessage())

@@ -62,6 +62,7 @@ impl CreateType {
         match &self.definition {
             TypeDefinition::Alias(ty) => ty.visit(visitor),
             TypeDefinition::Struct(fields) => fields.iter().try_for_each(|field| {
+                field.name.visit(visitor)?;
                 field.data_type.visit(visitor)?;
                 field.default.visit(visitor)
             }),

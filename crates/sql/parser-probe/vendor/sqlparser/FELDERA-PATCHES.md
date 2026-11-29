@@ -129,6 +129,10 @@ If decoding leaves a lone surrogate, the AST keeps the literal's code units
 and quoting style. The formatter can then emit the same value, and the
 binder can locate the invalid string literal. Unknown escapes preserve their backslash.
 
+Quoted identifiers with an unpaired surrogate retain their original UTF-16
+code units in tokens and in the AST. Identifier equality, ordering and hashing
+include the units. The formatter writes them as four-digit Unicode escapes.
+
 Feldera disables the SELECT TOP modifier so TOP can name a column or function.
 After `FROM (SELECT` or `FROM (WITH`, it preserves the derived query's
 parse error. Ambiguous parentheses still allow the nested-join grammar.

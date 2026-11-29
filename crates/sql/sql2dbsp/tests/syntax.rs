@@ -608,6 +608,28 @@ fn character_set_mismatches_have_located_validation_errors() {
 }
 
 #[test]
+fn preview_preserves_the_distinction_between_unpaired_names_and_question_marks() {
+    for sql in [
+        r#"CREATE VIEW v AS SELECT 1 AS U&"\D800";"#,
+        r#"CREATE TABLE t(U&"\DC00" INT, "?" VARCHAR); CREATE VIEW v AS SELECT "?" FROM t;"#,
+        r#"CREATE TYPE x AS (U&"\D800" INT);"#,
+        r#"CREATE VIEW v AS SELECT /*+ H(U&"\D800") */ 1;"#,
+    ] {
+        assert!(invoke("--check-syntax", sql).status.success(), "{sql}");
+        let result: serde_json::Value =
+            serde_json::from_slice(&invoke("--preview", sql).stdout).unwrap();
+        assert_eq!(result["status"], "unsupported", "{sql}");
+        assert!(
+            result["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unpaired UTF-16"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn unpaired_utf16_parses_and_has_a_located_validation_error() {
     for (sql, line, start, end, unit) in [
         (r"CREATE VIEW v AS SELECT E'\uD800';", 1, 25, 33, "D800"),

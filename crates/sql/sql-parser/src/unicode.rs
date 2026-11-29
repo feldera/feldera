@@ -48,15 +48,14 @@ pub(super) fn tokenize(
         let (escape, end) = escape_clause(&tokens, index + 3)?;
         let mut token = tokens[index].clone();
         token.span.end = tokens[end - 1].span.end;
-        let name = decode(name, escape).map_err(|error| {
-            let message = match error {
-                EscapeError::Malformed(message) => message,
-                EscapeError::Unpaired(_) => "unpaired surrogate in Unicode identifier",
-            };
-            super::diagnostic::located(message, token.span)
-        })?;
+        token.token = match decode(name, escape) {
+            Ok(decoded) => Token::make_word(&decoded, Some('"')),
+            Err(EscapeError::Unpaired(units)) => Token::make_ill_formed_identifier(units),
+            Err(EscapeError::Malformed(message)) => {
+                return Err(super::diagnostic::located(message, token.span));
+            }
+        };
         record_unicode_name(token.span.start);
-        token.token = Token::make_word(&name, Some('"'));
         result.push(token);
         index = end;
     }
@@ -272,6 +271,46 @@ mod tests {
         assert_eq!(parts[1].value, "dat");
         assert_eq!(parts[1].span.start.column, 10);
         assert_eq!(parts[1].span.end.column, 21);
+    }
+
+    #[test]
+    fn unpaired_identifier_units_survive_formatting_and_name_comparison() {
+        let sql = r#"CREATE TABLE t(U&"x\D800" INT, U&"x!DC00" UESCAPE '!' INT, "x?" INT, "x�" INT, U&"x!D800" UESCAPE '!' INT)"#;
+        let original = parse(sql);
+        let Statement::CreateTable(table) = &original[0] else {
+            panic!("expected table")
+        };
+        let names: Vec<_> = table.columns.iter().map(|column| &column.name).collect();
+        assert_eq!(names[0], names[4]);
+        assert_eq!(
+            names.iter().collect::<std::collections::HashSet<_>>().len(),
+            4
+        );
+        assert_eq!(
+            names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            4
+        );
+        assert_eq!(original, parse(&original[0].to_string()));
+    }
+
+    #[test]
+    fn identifier_length_uses_decoded_utf16_in_expressions_calls_and_hints() {
+        let name = format!(r#"U&"{}\D800""#, "😀".repeat(63));
+        for sql in [
+            format!("SELECT {name}"),
+            format!("SELECT {name}()"),
+            format!("SELECT /*+ H({name}) */ 1"),
+        ] {
+            assert!(crate::parse(&sql).is_ok(), "{sql}");
+            let overlong = sql.replace(r"\D800", r"ab\D800");
+            let diagnostic = crate::syntax_diagnostic(&overlong).unwrap().unwrap();
+            let span = diagnostic.span.unwrap();
+            assert_eq!(span.start.column as usize, overlong.find("U&").unwrap() + 1);
+            assert!(diagnostic.message.contains("128 characters"));
+        }
     }
 
     #[test]

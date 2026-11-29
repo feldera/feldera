@@ -4524,7 +4524,8 @@ impl<'a> Parser<'a> {
                 quote_style: quote_style @ (Some('"') | Some('`') | None),
                 // some experimentation suggests that snowflake permits
                 // any keyword here unquoted.
-                keyword: _,
+                ill_formed_utf16: None,
+                ..
             }) => Ok(JsonPathElem::Dot {
                 key: value,
                 quoted: quote_style.is_some(),
@@ -14757,6 +14758,7 @@ impl<'a> Parser<'a> {
                     let span = self.next_token().span;
                     parts.push(ObjectNamePart::Identifier(Ident {
                         value: Token::Mul.to_string(),
+                        ill_formed_utf16: None,
                         quote_style: None,
                         span,
                     }));
@@ -14812,6 +14814,7 @@ impl<'a> Parser<'a> {
                         .map(|value| {
                             ObjectNamePart::Identifier(Ident {
                                 value: value.into(),
+                                ill_formed_utf16: None,
                                 quote_style: ident.quote_style,
                                 span: ident.span,
                             })
@@ -23110,6 +23113,7 @@ impl Word {
     pub fn to_ident(&self, span: Span) -> Ident {
         Ident {
             value: self.value.clone(),
+            ill_formed_utf16: self.ill_formed_utf16.clone(),
             quote_style: self.quote_style,
             span,
         }
@@ -23122,6 +23126,7 @@ impl Word {
     pub fn into_ident(self, span: Span) -> Ident {
         Ident {
             value: self.value,
+            ill_formed_utf16: self.ill_formed_utf16,
             quote_style: self.quote_style,
             span,
         }
@@ -23777,16 +23782,19 @@ mod tests {
         let expected = vec![
             Ident {
                 value: "CATALOG".to_string(),
+                ill_formed_utf16: None,
                 quote_style: None,
                 span: Span::empty(),
             },
             Ident {
                 value: "F(o)o. \"bar".to_string(),
+                ill_formed_utf16: None,
                 quote_style: Some('"'),
                 span: Span::empty(),
             },
             Ident {
                 value: "table".to_string(),
+                ill_formed_utf16: None,
                 quote_style: None,
                 span: Span::empty(),
             },
@@ -23800,11 +23808,13 @@ mod tests {
         let expected = vec![
             Ident {
                 value: "CATALOG".to_string(),
+                ill_formed_utf16: None,
                 quote_style: None,
                 span: Span::empty(),
             },
             Ident {
                 value: "table".to_string(),
+                ill_formed_utf16: None,
                 quote_style: None,
                 span: Span::empty(),
             },

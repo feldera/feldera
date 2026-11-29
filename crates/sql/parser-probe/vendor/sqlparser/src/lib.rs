@@ -1,3 +1,4 @@
+// Modified for the Feldera P0 parser experiment; see FELDERA-PATCHES.md.
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -135,6 +136,7 @@
 //!     value: "name".into(),
 //!     quote_style: None,
 //!     span: Span::empty(),
+//!     ill_formed_utf16: None,
 //! };
 //! ```
 //!

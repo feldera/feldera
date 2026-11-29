@@ -6,7 +6,7 @@
 use sqlparser_064::{
     ast::{
         DataType, Expr, Ident, ObjectName, ObjectNamePart, Statement as UpstreamStatement, Visit,
-        VisitMut,
+        VisitMut, Visitor,
     },
     keywords::Keyword,
     parser::{Parser, ParserError},
@@ -60,18 +60,6 @@ pub(crate) fn identifier(parser: &mut Parser) -> Result<Ident, ParserError> {
         return Err(crate::diagnostic::located(
             "empty quoted identifier",
             name.span,
-        ));
-    }
-    // Calcite enforces its identifier limit after folding unquoted names.
-    let length = if name.quote_style.is_some() || name.value.is_ascii() {
-        name.value.encode_utf16().count()
-    } else {
-        name.value.to_lowercase().encode_utf16().count()
-    };
-    if length > 128 {
-        return Err(crate::diagnostic::at(
-            "identifier exceeds 128 UTF-16 units",
-            name.span.start,
         ));
     }
     if let ControlFlow::Break(error) = super::reserved::identifier(&name) {
@@ -336,6 +324,44 @@ impl Statement {
         }
         Visit::visit(node, checks)?;
         Visit::visit(node, &mut identifiers)
+    }
+}
+
+impl Visit for Statement {
+    fn visit<V: Visitor>(&self, visitor: &mut V) -> ControlFlow<V::Break> {
+        match self {
+            Self::Upstream(node)
+            | Self::ScopedSetting {
+                statement: node, ..
+            } => node.visit(visitor),
+            Self::ExplainPlan(plan) => plan.statement.visit(visitor),
+            Self::CreateType(ty) => {
+                ty.name.visit(visitor)?;
+                ty.visit_fields(visitor)
+            }
+            Self::DescribeTable { name, column } => {
+                name.visit(visitor)?;
+                column.visit(visitor)
+            }
+            Self::DescribeSchema(name) => name.visit(visitor),
+            Self::DeclareRecursiveView { name, columns, .. } => {
+                name.visit(visitor)?;
+                columns.iter().try_for_each(|column| {
+                    column.name.visit(visitor)?;
+                    column.data_type.visit(visitor)
+                })
+            }
+            Self::Lateness {
+                view,
+                column,
+                expression,
+                ..
+            } => {
+                view.visit(visitor)?;
+                column.visit(visitor)?;
+                expression.visit(visitor)
+            }
+        }
     }
 }
 

@@ -34,7 +34,7 @@ constructed from the SQL. [Bootstrap provenance](evidence/a-binder-constant-prog
 | P2 | Java imported Rust-written S3 for all [8,571 classic cases](evidence/p2-classic-worker.json) and reproduced the generated workspace and persistent-ID hash inputs. All [8,527 Gen-2 cases](evidence/p2-gen2-worker.json) matched the Java circuit after canonicalization. Both populations matched the Java dataflow. All [8,256 classic runtime cases](evidence/p2-classic-runtime.json) passed. The [hybrid driver](evidence/p2-hybrid-worker.json), checkpoint restores and [one-CPU-hour decoder campaign](evidence/p2-decoder-campaign.json) passed the local gates. | Independent maintainer acceptance under PLAN.md §4.1. |
 | P3 | Build `d325a41b8` matched all 17,098 frozen compilations through 6,996,738 ordered S4 observations and emission. Build `10a4d9029` passed all 8,256 executable classic cases. Build `084caac1d` matched 216 selected compilations, passed 352 nightly optimizer tests, and restored COUNT and LATENESS in both directions. [Full replay](evidence/p3-asof-window-keys.json) · [Runtime](evidence/p3-constant-views-and-static-windows.json) · [Selected replay and restores](evidence/p3-static-value-constructors.json) · [DATE defaults](evidence/p3-date-default-year-range.json) | Finish the remaining Java paths for window sharing and expression analysis, and run the exit checks on the finished build, including the three latency modes. Independent maintainer acceptance and 30 qualifying field-shadow days with at least 200 distinct programs per day remain open. [Demo comparisons](evidence/p3-product-demos.json) · [Cold compilation](BENCHMARKS.md#cold-compilation-across-output-modes-2026-11-25) |
 | P4 | Rust S1-to-S2 lowering for keyed and unkeyed tables, view chains, table scans, literal rows, column projections and selected integer comparisons. Java resumes Rust checkpoints. | Query operators and scalar expressions through S2, then corpus parity. |
-| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 2,599 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark can build and link supported classic pipelines. | Negative syntax and diagnostic parity, catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
+| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 2,599 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark can build and link supported classic pipelines. | Runtime comparisons of original and formatted SQL, catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
 
 The P2 checkpoint test compiled the same grouped COUNT through Java and the hybrid driver,
 then built each generated Rust file as a separate executable. Each executable restored the
@@ -425,6 +425,21 @@ The formatter preserved Java's AST on all 16 directed programs and all
 1,074 shared acceptances. All 1,061 shared rejections still matched the
 structured diagnostic policy. One verdict differs for a quoted identifier
 with a lone surrogate. Java writes its name as `?` in the public schema.
+
+The parser and formatter now retain the UTF-16 code units of quoted identifiers
+with lone surrogates. Names that print as the same question mark remain distinct
+in the AST. Schema preview reports these programs as unsupported because the
+S1 catalog stores UTF-8 names. Rust and the pinned Java parser agree on all
+2,136 adversarial verdicts. All 1,061 rejections match on C0, and Java recovers
+the original AST on all 1,075 acceptances and all 8,571 frozen programs.
+A further 114 directed cases matched on verdict, including 11 matched diagnostic
+ranges and 103 formatter round trips. These cases cover ordinary and escaped
+names at the 128-unit limit, hints, SELECT aliases and function calls.
+
+For this comparison use the Calcite commit in `calcite_version.env`. A local
+Maven artifact with the same 1.43.0 coordinates contains a later grammar that
+accepts `WITH RECURSIVE ... SEARCH DEPTH FIRST`. The pinned grammar rejects
+that input at `DEPTH`. [Pinned Calcite grammar](https://github.com/apache/calcite/blob/4bf922bbbc1cbd570a2f201339a46a2d8f7a763b/core/src/main/codegen/templates/Parser.jj#L4160)
 
 Seventeen focused programs matched direct Java on the downstream observations, schema preview,
 relational plan, public Gen-2 circuit, dataflow, and diagnostic payloads. The pinned

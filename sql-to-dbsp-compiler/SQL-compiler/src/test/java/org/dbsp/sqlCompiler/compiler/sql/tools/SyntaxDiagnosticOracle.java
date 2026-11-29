@@ -1,5 +1,6 @@
 package org.dbsp.sqlCompiler.compiler.sql.tools;
 
+import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.util.Utilities;
@@ -17,6 +18,8 @@ public final class SyntaxDiagnosticOracle {
         if (args.length != 2)
             throw new IllegalArgumentException("Usage: SyntaxDiagnosticOracle INPUT.jsonl OUTPUT.jsonl");
         var mapper = Utilities.deterministicObjectMapper();
+        // Diagnostics may quote a SQL identifier containing an unpaired UTF-16 surrogate.
+        var records = mapper.writer().with(JsonWriteFeature.ESCAPE_NON_ASCII);
         try (var reader = Files.newBufferedReader(Path.of(args[0]));
              var writer = Files.newBufferedWriter(Path.of(args[1]), StandardOpenOption.CREATE_NEW)) {
             for (String line; (line = reader.readLine()) != null;) {
@@ -27,7 +30,7 @@ public final class SyntaxDiagnosticOracle {
                 var result = mapper.createObjectNode();
                 result.set("id", input.required("id"));
                 result.set("messages", compiler.messages.toJson(compiler.sources));
-                writer.write(mapper.writeValueAsString(result));
+                writer.write(records.writeValueAsString(result));
                 writer.newLine();
             }
         }

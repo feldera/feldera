@@ -13,7 +13,7 @@ pub use program::{
     bind_submissions, bind_table_program,
 };
 
-use feldera_sql_parser::{Statement, parse as parse_feldera};
+use feldera_sql_parser::Statement;
 use feldera_type_derivation_probe::{
     extras,
     model::{DerivedType, Kind, Outcome, SqlType},
@@ -817,13 +817,13 @@ fn check_select_clauses(select: &Select, allow_table_clauses: bool) -> Result<()
 }
 
 pub fn bind_generated_projection(sql: &str) -> Result<BoundProjection, Failure> {
-    let statements = parse_feldera(sql).map_err(parse_failure)?;
+    let statements = parse_for_binding(sql, 0, |_| {})?;
     bind_projection(sql, &statements, true)
 }
 
 /// Bind a scalar view over one directly declared table in the fixed S1 profile.
 pub fn bind_scalar_projection(sql: &str) -> Result<BoundProjection, Failure> {
-    let statements = parse_feldera(sql).map_err(parse_failure)?;
+    let statements = parse_for_binding(sql, 0, |_| {})?;
     bind_projection(sql, &statements, false)
 }
 
@@ -843,6 +843,43 @@ pub fn bind_scalar_submissions(
     Ok((result, source))
 }
 
+/// S1 catalog keys are UTF-8. Refuse a name that cannot round-trip through S1
+/// before a reference can resolve to another name with the same printed spelling.
+fn parse_for_binding(
+    sql: &str,
+    preceding_lines: u64,
+    record_start: impl FnMut(Location),
+) -> Result<Vec<Statement>, Failure> {
+    use sqlparser_064::ast::{Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    struct CatalogNames;
+
+    impl Visitor for CatalogNames {
+        type Break = Span;
+
+        fn pre_visit_ident(&mut self, ident: &Ident) -> ControlFlow<Span> {
+            if ident.ill_formed_utf16.is_some() {
+                ControlFlow::Break(ident.span)
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    let statements = feldera_sql_parser::parse_at_with_starts(sql, preceding_lines, record_start)
+        .map_err(parse_failure)?;
+    if sql.contains("&\"")
+        && let ControlFlow::Break(range) = statements.visit(&mut CatalogNames)
+    {
+        let mut failure =
+            unsupported("S1 cannot represent an identifier with an unpaired UTF-16 surrogate");
+        failure.span = Some(span(range));
+        return Err(failure);
+    }
+    Ok(statements)
+}
+
 fn parse_submissions(
     submissions: &[Submission],
     mut record_start: impl FnMut(Location),
@@ -853,12 +890,7 @@ fn parse_submissions(
         if submission.batch != 0 {
             return Err(unsupported("expected one compilation batch"));
         }
-        let parsed = feldera_sql_parser::parse_at_with_starts(
-            &submission.sql,
-            lines.len() as u64,
-            &mut record_start,
-        )
-        .map_err(parse_failure)?;
+        let parsed = parse_for_binding(&submission.sql, lines.len() as u64, &mut record_start)?;
         if !submission.many && parsed.len() != 1 {
             return Err(parse_failure(
                 "single-statement submission requires exactly one statement",

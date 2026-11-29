@@ -129,6 +129,15 @@ public class ParserProbeTests {
     }
 
     @Test
+    public void tooLongDecodedIdentifierIsAParserRejection() throws IOException {
+        for (int length : new int[]{127, 128}) {
+            String sql = "SELECT U&\"" + "a".repeat(length) + "\\D800\"";
+            var parsed = ParserProbe.parse(new DBSPCompiler(new CompilerOptions()), submission(sql));
+            Assert.assertEquals(length == 127 ? "accepted" : "rejected", parsed.path("verdict").asText());
+        }
+    }
+
+    @Test
     public void exportPreservesUnpairedSurrogateEvidence() throws IOException {
         var mapper = Utilities.deterministicObjectMapper();
         ObjectNode source = mapper.createObjectNode();
