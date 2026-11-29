@@ -4,7 +4,7 @@
 use super::{predicate::call, Error};
 use crate::{
     closure::{edge, located, RowParameter},
-    projection::Computed,
+    projection::Operand,
     source_table::Ids,
 };
 use feldera_sql_ir::{BinaryOp, CircuitEditor, NodeId, OperatorKind};
@@ -43,7 +43,7 @@ fn referenced_columns(program: &Program, id: ExprId) -> BTreeSet<usize> {
 }
 
 pub(super) struct Test {
-    expression: Computed,
+    expression: Operand,
     columns: BTreeSet<usize>,
 }
 
@@ -62,7 +62,7 @@ impl Test {
         column: &impl Fn(usize) -> Result<String, Error>,
         after_conjunct: bool,
     ) -> Result<(Self, Scope, String, String), Error> {
-        let (key, args) = call(program, id)?;
+        let operator = call(program, id)?;
         let expr = &program.expressions.expressions[id.0 as usize];
         if !matches!(
             program.table.type_table.types[expr.ty.0 as usize].kind,
@@ -70,15 +70,26 @@ impl Test {
         ) {
             return Err(Error("join condition requires BOOLEAN".into()));
         }
-        let expression = Computed::resolve(program, id)?;
-        let columns = referenced_columns(program, id);
-        let scope = match (columns.first(), columns.last()) {
-            (Some(_), Some(&max)) if max < left_width => Scope::Left,
-            (Some(&min), _) if min >= left_width => Scope::Right,
+        let expression = Operand::from_root(program, id)?;
+        let mut columns = referenced_columns(program, id);
+        // JoinConditionAnalyzer only pushes RexCall predicates onto an input.
+        // A projected Boolean field is tested on the matched pair.
+        let scope = match (operator, columns.first(), columns.last()) {
+            (Some(_), Some(_), Some(&max)) if max < left_width => Scope::Left,
+            (Some(_), Some(&min), _) if min >= left_width => Scope::Right,
             _ => Scope::Pair,
         };
-        let sql = match (crate::integer::comparison(key), args) {
-            (Some((symbol, _)), &[a, b])
+        let comparison = operator.and_then(|(key, args)| {
+            crate::integer::comparison(key).map(|(symbol, _)| (symbol, args))
+        });
+        // The Rex digest and pushdown use the bound call. The generated SQL
+        // and the matched-row index use the expression after null-test folding.
+        let sql = match comparison {
+            _ if let Some(value) = expression.folded_null_test() => {
+                columns.clear();
+                if value { "TRUE" } else { "FALSE" }.into()
+            }
+            Some((symbol, &[a, b]))
                 if let (Some(right), Some(left)) = (field(program, a), field(program, b))
                     && right >= left_width
                     && left < left_width =>
@@ -92,15 +103,12 @@ impl Test {
                 };
                 format!("{} {reversed} {}", column(left)?, column(right)?)
             }
-            _ => expression.sql(&|i, _| column(i))?,
-        };
-        let sql = if after_conjunct
-            && key == "SqlStdOperatorTable.SEARCH"
-            && expression.precedence() == 0
-        {
-            format!("({sql})")
-        } else {
-            sql
+            _ => {
+                let precedence = u8::from(
+                    after_conjunct && matches!(operator, Some(("SqlStdOperatorTable.SEARCH", _))),
+                );
+                expression.sql(&|i, _| column(i), precedence)?
+            }
         };
         let digest = expression.digest();
         Ok((

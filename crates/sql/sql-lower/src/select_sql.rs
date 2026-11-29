@@ -13,10 +13,54 @@ use serde_json::Value;
 #[derive(Clone)]
 pub(super) struct SelectSql {
     expressions: Vec<SqlExpression>,
-    from: String,
+    from: FromClause,
     grouped: bool,
     joined: bool,
     aliases: usize,
+}
+
+/// A wrapped SELECT gets its alias from the enclosing SQL printer. Keep the
+/// alias separate from identifiers and literals supplied by the SQL program.
+#[derive(Clone)]
+enum FromClause {
+    Sql(String),
+    Wrapped {
+        columns: String,
+        input: Box<FromClause>,
+        alias: usize,
+        suffix: String,
+    },
+}
+
+fn table_alias(index: usize) -> String {
+    match index.checked_sub(1) {
+        Some(suffix) => format!("t{suffix}"),
+        None => "t".into(),
+    }
+}
+
+impl FromClause {
+    fn render(&self, offset: usize) -> String {
+        match self {
+            Self::Sql(sql) => sql.clone(),
+            Self::Wrapped {
+                columns,
+                input,
+                alias,
+                suffix,
+            } => format!(
+                "FROM (SELECT {columns}\n{}) AS `{}`{suffix}",
+                input.render(offset),
+                table_alias(alias + offset)
+            ),
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        match self {
+            Self::Sql(sql) | Self::Wrapped { suffix: sql, .. } => sql.push_str(text),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -39,7 +83,7 @@ impl SelectSql {
             .to_owned();
         Ok(Self {
             expressions: names(schema),
-            from,
+            from: FromClause::Sql(from),
             grouped: false,
             joined: false,
             aliases: usize::from(filtered),
@@ -63,7 +107,7 @@ impl SelectSql {
         }
         Self {
             expressions,
-            from,
+            from: FromClause::Sql(from),
             grouped: false,
             joined: true,
             // A join exposes its input aliases. It introduces no alias of its own.
@@ -74,11 +118,22 @@ impl SelectSql {
     pub(super) fn derived(sql: &str, schema: &CatalogSchema) -> Self {
         Self {
             expressions: names(schema),
-            from: format!("FROM ({sql}) AS `t`"),
+            from: FromClause::Sql(format!("FROM ({sql}) AS `t`")),
             grouped: false,
             joined: false,
             aliases: 1,
         }
+    }
+
+    pub(super) fn filtered_values(origin: &Value, schema: &CatalogSchema) -> Result<Self, Error> {
+        let mut select = Self::scan(origin, schema, false)?;
+        select.from = FromClause::Wrapped {
+            columns: "*".into(),
+            input: Box::new(select.from),
+            alias: 0,
+            suffix: String::new(),
+        };
+        Ok(select)
     }
 
     pub(super) fn column_sql(&self, index: usize, precedence: u8) -> Result<String, Error> {
@@ -93,10 +148,11 @@ impl SelectSql {
         })
     }
 
-    pub(super) fn filter_join(
+    pub(super) fn filter(
         &mut self,
         schema: &CatalogSchema,
         predicate: &str,
+        join_input: bool,
     ) -> Result<String, Error> {
         self.from.push_str("\nWHERE ");
         self.from.push_str(predicate);
@@ -104,11 +160,12 @@ impl SelectSql {
         if schema.columns.len() != self.expressions.len() {
             return Err(Error("join width differs from filter schema".into()));
         }
-        let renamed = self
-            .expressions
-            .iter()
-            .zip(&schema.columns)
-            .any(|(e, c)| e.qualified_column.as_ref() != Some(&c.name.name));
+        let renamed = join_input
+            && self
+                .expressions
+                .iter()
+                .zip(&schema.columns)
+                .any(|(e, c)| e.qualified_column.as_ref() != Some(&c.name.name));
         let columns = if renamed {
             self.expressions
                 .iter()
@@ -119,18 +176,29 @@ impl SelectSql {
         } else {
             "*".into()
         };
-        Ok(format!("SELECT {columns}\n{}", self.from))
+        Ok(format!("SELECT {columns}\n{}", self.from.render(0)))
+    }
+
+    pub(super) fn alias_count(&self) -> usize {
+        self.aliases
     }
 
     fn alias(&self) -> String {
         // The hinted scan is itself a SELECT. Calcite assigns it the first
         // derived-table alias, t, before visiting the filter and projection.
-        format!("t{}", self.aliases - 1)
+        table_alias(self.aliases)
     }
 
-    fn wrap(&mut self, input: &CatalogSchema) -> Result<(), Error> {
+    pub(super) fn wrap(&mut self, input: &CatalogSchema) -> Result<(), Error> {
         let alias = self.alias();
-        self.from = format!("FROM ({}) AS `{alias}`", self.render(input, true)?);
+        let columns = self.columns(input, true)?;
+        let inner = std::mem::replace(&mut self.from, FromClause::Sql(String::new()));
+        self.from = FromClause::Wrapped {
+            columns,
+            input: Box::new(inner),
+            alias: self.aliases,
+            suffix: String::new(),
+        };
         self.expressions = names(input);
         if self.joined {
             // Calcite qualifies references when wrapping a multi-input SELECT.
@@ -249,10 +317,24 @@ impl SelectSql {
     }
 
     pub(super) fn sql(&self, schema: &CatalogSchema) -> Result<String, Error> {
-        self.render(schema, false)
+        self.render_sql(schema, true, 0)
     }
 
-    fn render(&self, schema: &CatalogSchema, derived_table: bool) -> Result<String, Error> {
+    pub(super) fn render_sql(
+        &self,
+        schema: &CatalogSchema,
+        projected: bool,
+        offset: usize,
+    ) -> Result<String, Error> {
+        let list = if projected {
+            self.columns(schema, false)?
+        } else {
+            "*".into()
+        };
+        Ok(format!("SELECT {list}\n{}", self.from.render(offset)))
+    }
+
+    fn columns(&self, schema: &CatalogSchema, derived_table: bool) -> Result<String, Error> {
         if schema.columns.len() != self.expressions.len() {
             return Err(Error("SELECT list width differs from relation".into()));
         }
@@ -273,7 +355,7 @@ impl SelectSql {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(format!("SELECT {list}\n{}", self.from))
+        Ok(list)
     }
 }
 

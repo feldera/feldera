@@ -1,6 +1,7 @@
 //! Resolve the two input scopes of a binary table join. Its ON condition sees
 //! the declared types. Its SELECT list sees the null extension of outer joins.
 mod condition;
+mod projected;
 mod selection;
 
 use super::scope::{Field, resolve};
@@ -64,7 +65,10 @@ impl Input {
         })
     }
 
-    fn scan(&self, program: &mut Program) -> Result<u32, Failure> {
+    fn scan(&self, program: &mut Program, empty: bool) -> Result<u32, Failure> {
+        if empty {
+            return append_values(program, self.row, 0, Vec::new());
+        }
         append_table_scan(
             program,
             self.schema,
@@ -252,7 +256,8 @@ pub(super) fn bind(
     }
     // A WHERE on a Cartesian product can supply both its join keys and its
     // input filters. Retain the clause spelling for the validated SQL text.
-    let cartesian = on.is_none() && physical_kind == JoinKind::Inner;
+    let optimize = program.context.options.language.optimization_level >= 2;
+    let cartesian = optimize && on.is_none() && physical_kind == JoinKind::Inner;
     let selection_expr = select.selection.as_ref();
     let (join_expr, clause) = if cartesian {
         (selection_expr, selection::Clause::Where(physical_kind))
@@ -277,6 +282,19 @@ pub(super) fn bind(
         )?
     };
     let reduced = selection.kind;
+    // Push an impossible ON condition to the input that the join may discard.
+    // A subsequent WHERE reduction can only discard additional rows.
+    let empty_input = if optimize && condition.never_matches() {
+        match physical_kind {
+            JoinKind::Left => Some(1),
+            JoinKind::Inner => Some(0),
+            JoinKind::Full if reduced == JoinKind::Right => Some(0),
+            JoinKind::Full if reduced == JoinKind::Left => Some(1),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut sql_fields = fields.clone();
     if swapped {
         sql_fields.rotate_left(inputs[0].columns.len());
@@ -303,36 +321,51 @@ pub(super) fn bind(
         }
         None => projection(select, &sql_fields, tokens)?,
     };
+    let left_width = inputs[0].columns.len();
+    let projected_on = |on: &condition::Condition| {
+        (optimize && join_expr.is_some() && !cartesian)
+            .then(|| projected::ProjectedCondition::from_on(on, left_width))
+            .flatten()
+    };
+    // A standalone ON expression can be projected before WHERE reduces the
+    // join. A conjunct left behind by predicate pushdown is projected later.
+    let early_project = if swapped || condition.filters.is_empty() || !condition.has_residual {
+        projected_on(&condition)
+    } else {
+        None
+    };
     let mut rewritten_project = false;
-    let fixed_inputs = condition
-        .filters
-        .iter()
-        .filter(|_| reduced == JoinKind::Inner);
-    for filter in selection.filters.iter().chain(fixed_inputs) {
-        let offset = if (filter.side == 1) != swapped {
-            left.columns.len()
-        } else {
-            0
-        };
-        if aggregate.is_some() {
-            if filter.empty()
-                || super::constants::fixed_column(
-                    &mut program.table.type_table,
-                    Some(&filter.predicate),
-                )
-                .is_some()
-            {
-                return Err(unsupported(
-                    "aggregate over a join with constant input fields",
-                ));
+    if optimize {
+        let fixed_inputs = condition.filters.iter().filter(|_| {
+            reduced == JoinKind::Inner
+                && (early_project.is_none() || physical_kind == JoinKind::Inner)
+        });
+        for filter in selection.filters.iter().chain(fixed_inputs) {
+            let offset = if (filter.side == 1) != swapped {
+                left.columns.len()
+            } else {
+                0
+            };
+            if aggregate.is_some() {
+                if filter.empty()
+                    || super::constants::fixed_column(
+                        &mut program.table.type_table,
+                        Some(&filter.predicate),
+                    )
+                    .is_some()
+                {
+                    return Err(unsupported(
+                        "aggregate over a join with constant input fields",
+                    ));
+                }
+            } else {
+                rewritten_project |= filter.substitute(program, &mut projection, offset);
             }
-        } else {
-            rewritten_project |= filter.substitute(program, &mut projection, offset);
         }
     }
     // Constant substitution uses the validated join. A subsequent reduction
     // may push more ON predicates down without making them SELECT constants.
-    if reduced != physical_kind && condition.has_residual {
+    if reduced != physical_kind && condition.has_residual && early_project.is_none() {
         condition = condition::bind(
             program,
             on,
@@ -342,9 +375,12 @@ pub(super) fn bind(
             tokens,
         )?;
     }
-    if selection.filters.iter().any(|selection| {
-        selection.filters_input() && condition.filters.iter().any(|on| on.side == selection.side)
-    }) {
+    if early_project.is_none()
+        && selection.filters.iter().any(|selection| {
+            selection.filters_input()
+                && condition.filters.iter().any(|on| on.side == selection.side)
+        })
+    {
         return Err(unsupported(
             "ON and WHERE predicates on the same input require a combined filter",
         ));
@@ -356,30 +392,89 @@ pub(super) fn bind(
     let relation = if selection.filters.iter().any(selection::JoinFilter::empty) {
         let output_row = projected_row(program, &output);
         append_values(program, output_row, 0, vec![])?
+    } else if empty_input == Some(1)
+        && kind == JoinKind::Left
+        && reduced == JoinKind::Left
+        && selection
+            .filters
+            .iter()
+            .all(|f| f.filters_input() && f.side == 0)
+        && aggregate.is_none()
+        && projection.iter().all(|p| match p.value {
+            ProjectValue::Column(c) => (c.field as usize) < left_width,
+            ProjectValue::Call { .. } => false,
+            _ => true,
+        })
+    {
+        // With no matches, a LEFT JOIN contributes exactly one row per left
+        // row. A project reading only that row can use the scan directly.
+        let scan = left.scan(program, false)?;
+        let input = selection
+            .filters
+            .iter()
+            .fold(scan, |input, filter| filter.attach_to_input(program, input));
+        let row = projected_row(program, &output);
+        append_project_on(
+            program,
+            input,
+            left.row,
+            row,
+            projection.iter().map(|p| &p.value),
+        )
     } else {
         // Keep scan allocation in SQL order, even when the join swaps operands.
-        let mut relations = [left.scan(program)?, right.scan(program)?];
+        let mut relations = [
+            left.scan(program, empty_input == Some(usize::from(swapped)))?,
+            right.scan(program, empty_input == Some(usize::from(!swapped)))?,
+        ];
+        if empty_input.is_some() {
+            condition.value =
+                super::filter::conjunction::literal(&mut program.table.type_table, true);
+        }
         if swapped {
             relations.swap(0, 1);
         }
         for filter in &condition.filters {
             filter.attach(program, &mut relations);
         }
-        for filter in &selection.filters {
-            filter.attach(program, &mut relations);
-        }
-        let (relation, row) = build_join(
-            program,
-            relations,
-            physical_kind,
-            reduced,
-            &fields,
-            inputs[0].columns.len(),
-            &condition.value,
-        )?;
-        let relation = selection.filters.iter().fold(relation, |relation, filter| {
-            filter.after_join(program, relation)
-        });
+        let (relation, row) = if let Some(project) = early_project {
+            project.append(
+                program,
+                relations,
+                inputs,
+                &fields,
+                physical_kind,
+                &selection,
+            )?
+        } else {
+            for filter in &selection.filters {
+                filter.attach(program, &mut relations);
+            }
+            let (relation, row) = if let Some(project) = projected_on(&condition) {
+                project.append_after_reduction(
+                    program,
+                    relations,
+                    inputs,
+                    &fields,
+                    physical_kind,
+                    reduced,
+                )?
+            } else {
+                build_join(
+                    program,
+                    relations,
+                    physical_kind,
+                    reduced,
+                    &fields,
+                    left_width,
+                    &condition.value,
+                )?
+            };
+            let relation = selection.filters.iter().fold(relation, |relation, filter| {
+                filter.after_join(program, relation, None)
+            });
+            (relation, row)
+        };
         let (relation, row) = if swapped {
             let row_type = row_type(program, &sql_fields);
             let (first, second) = fields.split_at(inputs[0].columns.len());
@@ -401,10 +496,8 @@ pub(super) fn bind(
             (relation, row)
         };
         if let Some(aggregate) = &aggregate {
-            if swapped || reduced != physical_kind {
-                return Err(unsupported(
-                    "aggregate over a reordered or reduced outer join",
-                ));
+            if reduced != physical_kind {
+                return Err(unsupported("aggregate over a reduced outer join"));
             }
             let output_row = projected_row(program, &output);
             aggregate
@@ -501,24 +594,44 @@ fn build_join(
             declared_row,
         ));
     }
-    let columns: Vec<_> = fields
-        .iter()
-        .map(|f| {
-            let nullable_side = reduced == JoinKind::Left && f.index >= left_width
-                || reduced == JoinKind::Right && f.index < left_width;
-            let ty = if nullable_side { f.output } else { f.column.ty };
-            (f.column.name.clone(), ty)
-        })
-        .collect();
-    let row = projected_row(program, &columns);
+    let physical = reduced_fields(fields, left_width, reduced);
+    let row = row_type(program, &physical);
     let join = append_join(program, inputs, row, reduced, condition)?;
+    Ok(restore_nullability(program, join, fields, &physical))
+}
+
+fn reduced_fields<'a>(fields: &[Field<'a>], left_width: usize, kind: JoinKind) -> Vec<Field<'a>> {
+    fields
+        .iter()
+        .cloned()
+        .map(|mut field| {
+            if !(kind == JoinKind::Full
+                || kind == JoinKind::Left && field.index >= left_width
+                || kind == JoinKind::Right && field.index < left_width)
+            {
+                field.output = field.column.ty;
+            }
+            field
+        })
+        .collect()
+}
+
+fn restore_nullability(
+    program: &mut Program,
+    join: u32,
+    fields: &[Field<'_>],
+    physical: &[Field<'_>],
+) -> (u32, TypeId) {
+    let declared_row = row_type(program, fields);
+    let row = row_type(program, physical);
     if declared_row == row {
-        return Ok((join, row));
+        return (join, row);
     }
     let restore = fields
         .iter()
-        .zip(columns)
-        .map(|(field, (_, ty))| {
+        .zip(physical)
+        .map(|(field, actual)| {
+            let ty = actual.output;
             let value = ProjectValue::Column(ProjectInput {
                 field: field.index as u32,
                 ty,
@@ -536,8 +649,8 @@ fn build_join(
             }
         })
         .collect::<Vec<_>>();
-    Ok((
+    (
         append_project_on(program, join, row, declared_row, restore.iter()),
         declared_row,
-    ))
+    )
 }

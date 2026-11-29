@@ -424,15 +424,21 @@ fn declared_columns(
     Ok((schema, columns))
 }
 
-/// Joins and derived tables use additional level-dependent rewrites.
+/// Derived queries still require additional level-dependent rewrites.
 pub(super) fn supports_unoptimized_select(select: &crate::Select) -> bool {
     match select.from.as_slice() {
         [] => true,
-        [input] => {
-            input.joins.is_empty()
-                && (matches!(input.relation, TableFactor::Table { .. })
-                    || derived::has_derived_input(select) && !subquery::has_query_input(select))
+        [input] if input.joins.is_empty() => {
+            matches!(input.relation, TableFactor::Table { .. })
+                || derived::has_derived_input(select) && !subquery::has_query_input(select)
         }
+        [input] => {
+            matches!(input.relation, TableFactor::Table { .. })
+                && matches!(input.joins.as_slice(), [j] if matches!(j.relation, TableFactor::Table { .. }))
+        }
+        [left, right] => [left, right].iter().all(|input| {
+            input.joins.is_empty() && matches!(input.relation, TableFactor::Table { .. })
+        }),
         _ => false,
     }
 }

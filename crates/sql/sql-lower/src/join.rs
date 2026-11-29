@@ -1,4 +1,4 @@
-//! Lower binary joins between scans. Equality uses an indexed key on each
+//! Lower binary joins between projected or filtered scans. Equality uses an indexed key on each
 //! input. A Cartesian product uses the same circuit with an empty key.
 mod operators;
 mod predicate;
@@ -9,7 +9,7 @@ use super::{
     projection::{expressions, input_schema, quote},
     select_sql::SelectSql,
     source_table::{expression_range, range, Ids, RowLayout},
-    view::{scan_stream, Stream},
+    view::{lower_stream, Stream},
     Error,
 };
 use feldera_sql_rel_model::{
@@ -20,6 +20,28 @@ use feldera_sql_rel_model::{
     statements::StatementSource,
 };
 use serde_json::{json, Value};
+
+/// SQL aliases inside an input are local to its scan, filter and projection
+/// chain. A nested join requires a shared alias scope for its two inputs.
+fn scan_input(program: &Program, mut input: u32) -> Result<RelationForm, Error> {
+    let relations = &program.producers.relations;
+    let form = relations[input as usize].form;
+    loop {
+        let relation = &relations[input as usize];
+        match (relation.form, relation.inputs.as_slice()) {
+            (RelationForm::LogicalTableScan, []) => return Ok(form),
+            (RelationForm::LogicalValues, []) => {
+                return Ok(form);
+            }
+            (RelationForm::LogicalFilter | RelationForm::LogicalProject, [child]) => input = *child,
+            _ => {
+                return Err(Error(
+                    "expected a scan, filter or projection below the join".into(),
+                ))
+            }
+        }
+    }
+}
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -58,30 +80,40 @@ pub(super) fn lower(
     let [left, right] = program.producers.relations[root as usize].inputs.as_slice() else {
         return Err(Error("join requires two relational inputs".into()));
     };
-    let left_form = program.producers.relations[*left as usize].form;
-    let right_form = program.producers.relations[*right as usize].form;
+    let left_form = scan_input(program, *left)?;
+    let right_form = scan_input(program, *right)?;
     let lhs = input_schema(program, *left, schema)?;
     let rhs = input_schema(program, *right, schema)?;
-    let left = scan_stream(checkpoint, program, ids, &lhs, *left, source)?;
-    let right = scan_stream(checkpoint, program, ids, &rhs, *right, source)?;
+    let left = lower_stream(checkpoint, program, ids, &lhs, *left, source)?;
+    let right = lower_stream(checkpoint, program, ids, &rhs, *right, source)?;
     // A filtered scan occupies a derived-table alias before the join names it.
     let mut aliases = 0;
-    let mut from_input = |input: &Stream, form| -> Result<(String, String), Error> {
+    let mut from_input = |input: &Stream,
+                          form,
+                          schema: &CatalogSchema|
+     -> Result<(String, String), Error> {
         let sql = input.origin["sql"]
             .as_str()
             .ok_or_else(|| Error("missing join input SQL".into()))?;
         let sql = match form {
-            RelationForm::LogicalFilter => {
-                aliases += 1;
+            RelationForm::LogicalFilter | RelationForm::LogicalProject => {
+                let select = input
+                    .select
+                    .as_ref()
+                    .ok_or_else(|| Error("missing SELECT for join input".into()))?;
+                let sql =
+                    select.render_sql(schema, form == RelationForm::LogicalProject, aliases)?;
+                aliases += select.alias_count();
                 format!("({sql})")
             }
+            RelationForm::LogicalValues => format!("({sql})"),
             RelationForm::LogicalTableScan => sql
                 .strip_prefix("SELECT *\nFROM ")
                 .ok_or_else(|| Error("missing join table name".into()))?
                 .into(),
             _ => {
                 return Err(Error(
-                    "expected a scan or filtered scan below the join".into(),
+                    "expected a scan, filter or projection below the join".into(),
                 ))
             }
         };
@@ -93,8 +125,8 @@ pub(super) fn lower(
         aliases += 1;
         Ok((format!("{sql} AS `{alias}`"), alias))
     };
-    let (left_sql, l) = from_input(&left, left_form)?;
-    let (right_sql, r) = from_input(&right, right_form)?;
+    let (left_sql, l) = from_input(&left, left_form, &lhs)?;
+    let (right_sql, r) = from_input(&right, right_form, &rhs)?;
     let keyword = kind.to_ascii_uppercase();
     let predicate = Predicate::read(program, root, lhs.columns.len(), |index| {
         let (schema, alias, i) = if index < lhs.columns.len() {

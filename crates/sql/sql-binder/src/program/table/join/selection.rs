@@ -31,6 +31,7 @@ impl Selection {
         tokens: &DeclarationTokens<'_>,
     ) -> Result<Self, Failure> {
         let mut filters = Vec::<JoinFilter>::new();
+        let push_down = program.context.options.language.optimization_level >= 2;
         let mut bind = |expr: &Expr| {
             let filter =
                 JoinFilter::bind(program, expr, inputs, fields, Clause::Where(kind), tokens)?;
@@ -42,6 +43,14 @@ impl Selection {
                 pretty: pretty.into(),
                 diagnostic: diagnostic.into(),
             };
+            if push_down
+                && matches!(
+                    filter.predicate,
+                    filter::Predicate::Constant { value: true, .. }
+                )
+            {
+                return Ok(text);
+            }
             if filter.filters_input()
                 && let Some(i) = filters
                     .iter()
@@ -60,7 +69,7 @@ impl Selection {
         // Each one-sided conjunct can run on its own input of an inner join.
         // Bind outer-join WHERE as a whole before deciding its reduced kind.
         let sql = match expr {
-            Some(expr) if kind == JoinKind::Inner => Some(filter::render_terms(
+            Some(expr) if push_down && kind == JoinKind::Inner => Some(filter::render_terms(
                 expr,
                 &BinaryOperator::And,
                 0,
@@ -138,7 +147,20 @@ impl JoinFilter {
             column,
         )?;
         let both = uses.get() == [true, true];
-        if both && matches!(clause, Clause::Where(kind) if kind != JoinKind::Inner) {
+        let push_down = program.context.options.language.optimization_level >= 2;
+        if push_down
+            && matches!(clause, Clause::On(_))
+            && let filter::Predicate::Expression { value, .. } = &mut predicate
+            && let crate::program::graph::ProjectValue::Call {
+                key: "SqlStdOperatorTable.IS_TRUE",
+                arguments,
+                ..
+            } = value
+            && let [crate::program::graph::TableOperand::Column(c)] = arguments.as_slice()
+        {
+            *value = crate::program::graph::ProjectValue::Column(*c);
+        }
+        if push_down && both && matches!(clause, Clause::Where(kind) if kind != JoinKind::Inner) {
             return Err(unsupported("join WHERE predicate reads both inputs"));
         }
         let side = usize::from(uses.get() == [false, true]);
@@ -153,6 +175,8 @@ impl JoinFilter {
                 Expr::IsNull(_) | Expr::IsTrue(_)
             );
         let placement = match clause {
+            Clause::On(_) if !push_down => Placement::Condition,
+            Clause::Where(_) if !push_down => Placement::Output,
             Clause::Where(_) if above => Placement::Output,
             Clause::Where(JoinKind::Inner) if both => Placement::Condition,
             Clause::On(_)
@@ -165,13 +189,6 @@ impl JoinFilter {
             }
             _ => Placement::Input,
         };
-        if matches!(clause, Clause::On(_))
-            && matches!(predicate, filter::Predicate::Constant { value: false, .. })
-        {
-            return Err(unsupported(
-                "false join condition requires empty join inputs",
-            ));
-        }
         let input_offset = if side == 0 { 0 } else { left_width };
         let mut reduced = kind;
         if placement == Placement::Input
@@ -225,21 +242,37 @@ impl JoinFilter {
     }
 
     pub(super) fn attach(&self, program: &mut Program, inputs: &mut [u32; 2]) {
+        inputs[self.side] = self.attach_to_input(program, inputs[self.side]);
+    }
+
+    pub(super) fn attach_to_input(&self, program: &mut Program, input: u32) -> u32 {
         if self.placement == Placement::Input
             && let filter::Predicate::Expression { value, .. } = &self.predicate
         {
-            let scan = inputs[self.side];
-            let row = program.producers.relations[scan as usize].row;
-            inputs[self.side] = append_filter_on(program, scan, row, value);
+            let row = program.producers.relations[input as usize].row;
+            append_filter_on(program, input, row, value)
+        } else {
+            input
         }
     }
 
-    pub(super) fn after_join(&self, program: &mut Program, join: u32) -> u32 {
+    pub(super) fn after_join(
+        &self,
+        program: &mut Program,
+        join: u32,
+        inserted: Option<usize>,
+    ) -> u32 {
         if self.placement == Placement::Output
             && let filter::Predicate::Expression { value, .. } = &self.predicate
         {
             let row = program.producers.relations[join as usize].row;
-            append_filter_on(program, join, row, value)
+            if let Some(index) = inserted {
+                let mut rebased = value.clone();
+                rebased.visit_columns(&mut |c| c.field += u32::from(c.field as usize >= index));
+                append_filter_on(program, join, row, &rebased)
+            } else {
+                append_filter_on(program, join, row, value)
+            }
         } else {
             join
         }
@@ -278,23 +311,6 @@ fn at_input(
 ) -> filter::Predicate {
     use crate::program::graph::{ProjectValue, TableOperand};
 
-    fn visit(value: &mut ProjectValue, rebase: &impl Fn(&mut ProjectInput)) {
-        match value {
-            ProjectValue::Column(c) => rebase(c),
-            ProjectValue::Call { arguments, .. } => {
-                for argument in arguments {
-                    match argument {
-                        TableOperand::Column(c)
-                        | TableOperand::RepeatedColumn { column: c, .. } => rebase(c),
-                        TableOperand::Computed(v) => visit(v, rebase),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     let filter::Predicate::Expression {
         mut value,
         pretty,
@@ -303,7 +319,7 @@ fn at_input(
     else {
         return predicate;
     };
-    visit(&mut value, &|c| {
+    value.visit_columns(&mut |c| {
         c.field -= offset as u32;
         c.ty = columns[c.field as usize].ty;
     });

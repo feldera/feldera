@@ -169,51 +169,6 @@ impl Operand {
     }
 }
 
-/// Calcite compares Rex operands independently of their source positions. Its
-/// checked addition and multiplication also compare equal with reversed operands.
-fn same_integer_expression(left: &TableOperand, right: &TableOperand) -> bool {
-    if left.ty() != right.ty() {
-        return false;
-    }
-    match (left, right) {
-        (TableOperand::Column(a), TableOperand::Column(b)) => a.field == b.field,
-        (TableOperand::Integer { value: a, .. }, TableOperand::Integer { value: b, .. }) => a == b,
-        (TableOperand::Null(_), TableOperand::Null(_)) => true,
-        (TableOperand::Computed(a), TableOperand::Computed(b)) => {
-            let (
-                ProjectValue::Call {
-                    key: left_key,
-                    arguments: lhs,
-                    ..
-                },
-                ProjectValue::Call {
-                    key: right_key,
-                    arguments: rhs,
-                    ..
-                },
-            ) = (a.as_ref(), b.as_ref())
-            else {
-                return false;
-            };
-            left_key == right_key
-                && lhs.len() == rhs.len()
-                && (lhs
-                    .iter()
-                    .zip(rhs)
-                    .all(|(a, b)| same_integer_expression(a, b))
-                    || matches!(
-                        *left_key,
-                        "SqlStdOperatorTable.CHECKED_PLUS" | "SqlStdOperatorTable.CHECKED_MULTIPLY"
-                    ) && lhs
-                        .iter()
-                        .rev()
-                        .zip(rhs)
-                        .all(|(a, b)| same_integer_expression(a, b)))
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn bind(
     types: &mut TypeTable,
     [left, right]: [&Expr; 2],
@@ -319,7 +274,7 @@ pub(super) fn bind(
                 diagnostic,
             });
         }
-        (a, b) if arithmetic.reduce_constants && same_integer_expression(a, b) => {
+        (a, b) if arithmetic.reduce_constants && super::conjunction::same_operand(a, b) => {
             let equal = constant(std::cmp::Ordering::Equal);
             if !equal || !lhs.nullable {
                 return Ok(Predicate::Constant {

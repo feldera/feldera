@@ -63,7 +63,7 @@ enum CastSource {
     Other,
 }
 
-enum Operand {
+pub(crate) enum Operand {
     Column(usize),
     Integer(SignedInteger),
     Literal(Box<super::literal::ProjectedLiteral>),
@@ -72,6 +72,11 @@ enum Operand {
 }
 
 impl Operand {
+    pub(crate) fn from_root(program: &Program, id: ExprId) -> Result<Self, Error> {
+        let mut limits = ValidationLimits::default();
+        Self::resolve(program, id, &mut limits.references, limits.depth)
+    }
+
     fn resolve(
         program: &Program,
         id: ExprId,
@@ -117,13 +122,25 @@ impl Operand {
         }
     }
 
-    fn digest(&self) -> String {
+    pub(crate) fn digest(&self) -> String {
         match self {
             Self::Column(index) => format!("${index}"),
             Self::Integer(integer) => integer.digest(),
             Self::Literal(value) => value.digest.clone(),
             Self::Array(array) => array.digest.clone(),
             Self::Call(call) => call.digest(),
+        }
+    }
+
+    pub(crate) fn folded_null_test(&self) -> Option<bool> {
+        let Self::Call(call) = self else { return None };
+        match call.call {
+            Call::NullTest {
+                negated,
+                operand_nullable: false,
+                ..
+            } => Some(negated),
+            _ => None,
         }
     }
 
@@ -193,7 +210,7 @@ impl Operand {
         self.digest()
     }
 
-    fn sql(
+    pub(crate) fn sql(
         &self,
         field: &impl Fn(usize, u8) -> Result<String, Error>,
         min_precedence: u8,
@@ -214,7 +231,11 @@ impl Operand {
         }
     }
 
-    fn lower(&self, ids: &mut Ids, parameter: &mut RowParameter) -> Result<Value, Error> {
+    pub(crate) fn lower(
+        &self,
+        ids: &mut Ids,
+        parameter: &mut RowParameter,
+    ) -> Result<Value, Error> {
         match self {
             Self::Column(index) => parameter.read_owned(ids, *index),
             Self::Integer(integer) => Ok(integer.lower(ids)),

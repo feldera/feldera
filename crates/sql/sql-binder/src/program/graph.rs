@@ -232,6 +232,23 @@ impl TableOperand {
 }
 
 impl ProjectValue {
+    pub(super) fn visit_columns(&mut self, visit: &mut impl FnMut(&mut ProjectInput)) {
+        match self {
+            Self::Column(c) => visit(c),
+            Self::Call { arguments, .. } => {
+                for operand in arguments {
+                    match operand {
+                        TableOperand::Column(c)
+                        | TableOperand::RepeatedColumn { column: c, .. } => visit(c),
+                        TableOperand::Computed(value) => value.visit_columns(visit),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Calcite wraps a decimal call in a CAST to retain its inferred precision and scale.
     pub(super) fn annotate_decimal(self, position: ObjectPosition) -> Self {
         Self::Call {

@@ -32,14 +32,14 @@ pub(super) struct Predicate {
     pub(super) position: Value,
 }
 
-pub(super) fn call(program: &Program, id: ExprId) -> Result<(&str, &[ExprId]), Error> {
+pub(super) fn call(program: &Program, id: ExprId) -> Result<Option<(&str, &[ExprId])>, Error> {
     let expr = &program.expressions.expressions[id.0 as usize];
     let ObjectKind::Call {
         operator,
         arguments,
     } = &expr.kind
     else {
-        return Err(Error("expected a join condition call".into()));
+        return Ok(None);
     };
     let operator = &program.expressions.operators[operator.0 as usize];
     match &program.expressions.operator_objects[operator.object.0 as usize] {
@@ -47,7 +47,9 @@ pub(super) fn call(program: &Program, id: ExprId) -> Result<(&str, &[ExprId]), E
             registry,
             registry_version,
             key,
-        } if registry == "calcite-s1-fixture" && registry_version == "1" => Ok((key, arguments)),
+        } if registry == "calcite-s1-fixture" && registry_version == "1" => {
+            Ok(Some((key, arguments)))
+        }
         _ => Err(Error("unsupported join operator registry".into())),
     }
 }
@@ -81,13 +83,10 @@ impl Predicate {
                 position,
             });
         }
-        let (key, arguments) = call(program, *id)?;
-        let conjunction = key == "SqlStdOperatorTable.AND";
-        let terms = if conjunction {
-            arguments
-        } else {
-            std::slice::from_ref(id)
-        };
+        let conjuncts = call(program, *id)?
+            .filter(|(key, _)| *key == "SqlStdOperatorTable.AND")
+            .map(|(_, arguments)| arguments);
+        let terms = conjuncts.unwrap_or_else(|| std::slice::from_ref(id));
         if terms.is_empty() {
             return Err(Error("empty join predicate".into()));
         }
@@ -120,7 +119,7 @@ impl Predicate {
             keys.push(key);
             digests.push(digest);
         }
-        let digest = if conjunction {
+        let digest = if conjuncts.is_some() {
             format!("AND({})", digests.join(", "))
         } else {
             digests.pop().expect("one condition")
@@ -141,7 +140,9 @@ impl Equality {
         id: ExprId,
         left_width: usize,
     ) -> Result<Option<(Self, String)>, Error> {
-        let (key, arguments) = call(program, id)?;
+        let Some((key, arguments)) = call(program, id)? else {
+            return Ok(None);
+        };
         let symbol = match key {
             "SqlStdOperatorTable.EQUALS" => "=",
             "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM" => "IS NOT DISTINCT FROM",

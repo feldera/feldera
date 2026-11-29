@@ -14,12 +14,12 @@ use crate::{
     frel::CALCITE,
     program::{
         graph::{TableOperand, insert_type},
-        table::filter::{Predicate, boolean, range},
+        table::filter::{Predicate, boolean, conjunction, range},
     },
 };
 use feldera_sql_rel_model::{
     diagnostics::FrontendWarning, expression_objects::ObjectPosition, literals::LiteralValue,
-    program::Program, relation_metadata::Coordinates, types::TypeKind,
+    program::Program, types::TypeKind,
 };
 use sqlparser_064::ast::BinaryOperator;
 use std::collections::{BTreeMap, HashSet};
@@ -32,10 +32,21 @@ pub(super) struct Condition {
     pub(super) has_residual: bool,
 }
 
+impl Condition {
+    pub(super) fn never_matches(&self) -> bool {
+        matches!(
+            self.value,
+            ProjectValue::Literal {
+                value: LiteralValue::Boolean { value: false },
+                ..
+            }
+        )
+    }
+}
+
 struct Term {
     value: ProjectValue,
     columns: Option<[u32; 2]>,
-    position: Coordinates,
     warning: Option<FrontendWarning>,
 }
 
@@ -66,6 +77,7 @@ pub(super) fn bind(
     };
     let mut terms = Vec::new();
     let mut filters: Vec<JoinFilter> = Vec::new();
+    let optimize = program.context.options.language.optimization_level >= 2;
     let text = super::super::filter::render_terms(expr, &BinaryOperator::And, 0, &mut |term| {
         if let Some((term, sql)) = equality(program, term, fields, tokens)? {
             terms.push(term);
@@ -80,19 +92,16 @@ pub(super) fn bind(
             pretty: pretty.into(),
             diagnostic: diagnostic.into(),
         };
-        if filter.in_join_condition() {
-            if let Predicate::Expression { value, .. } = filter.predicate {
-                let ProjectValue::Call {
-                    position: ObjectPosition::Present { position, .. },
-                    ..
-                } = &value
-                else {
-                    return Err(unsupported(
-                        "join residual requires a positioned Boolean call",
-                    ));
-                };
+        if filter.in_join_condition() || matches!(clause, Clause::On(_)) && filter.empty() {
+            let value = match filter.predicate {
+                Predicate::Expression { value, .. } => Some(value),
+                Predicate::Constant { value, .. } if !optimize || !value => {
+                    Some(conjunction::literal(&mut program.table.type_table, value))
+                }
+                Predicate::Constant { .. } => None,
+            };
+            if let Some(value) = value {
                 terms.push(Term {
-                    position: position.clone(),
                     value,
                     columns: None,
                     warning: None,
@@ -131,16 +140,51 @@ pub(super) fn bind(
             "an unkeyed disjunctive ON condition requires an input projection",
         ));
     }
-    if terms
-        .iter()
-        .filter_map(|term| term.columns)
-        .flatten()
-        .any(|column| !columns.insert(column))
+    if optimize
+        && terms
+            .iter()
+            .filter_map(|term| term.columns)
+            .flatten()
+            .any(|column| !columns.insert(column))
     {
         return Err(unsupported(
             "repeated join key requires predicate simplification",
         ));
     }
+    if optimize {
+        remove_redundant_null_tests(&mut terms, &mut filters, inputs[0].columns.len());
+        intersect_bounds(&mut terms)?;
+    }
+    let has_residual = terms.iter().any(|term| term.columns.is_none());
+    let warnings = terms
+        .iter_mut()
+        .filter_map(|term| term.warning.take())
+        .collect();
+    let values = terms.into_iter().map(|term| term.value).collect();
+    let value = if optimize {
+        conjunction::compose_for_match(&mut program.table.type_table, values)
+    } else {
+        conjunction::compose(&mut program.table.type_table, values)
+    };
+    let mut condition = Condition {
+        value,
+        sql: Some(text),
+        warnings,
+        filters,
+        has_residual,
+    };
+    if optimize && condition.never_matches() {
+        // A false ON conjunct makes the other ON predicates immaterial.
+        condition.filters.clear();
+    }
+    Ok(condition)
+}
+
+fn remove_redundant_null_tests(
+    terms: &mut Vec<Term>,
+    filters: &mut Vec<JoinFilter>,
+    left_width: usize,
+) {
     // Ordinary equality already rejects NULL on either key.
     let required_keys: HashSet<u32> = terms
         .iter()
@@ -157,52 +201,21 @@ pub(super) fn bind(
         .flatten()
         .collect();
     let redundant_null_test = |value: &ProjectValue, offset: u32| {
-        matches!(value,
-        ProjectValue::Call{key:"SqlStdOperatorTable.IS_NOT_NULL",arguments,..} if
-            matches!(arguments.as_slice(), [TableOperand::Column(c)] if required_keys.contains(&(c.field+offset))))
+        let ProjectValue::Call {
+            key: "SqlStdOperatorTable.IS_NOT_NULL",
+            arguments,
+            ..
+        } = value
+        else {
+            return false;
+        };
+        matches!(arguments.as_slice(), [TableOperand::Column(c)] if required_keys.contains(&(c.field + offset)))
     };
     terms.retain(|term| !redundant_null_test(&term.value, 0));
-    filters.retain(|filter| !matches!(&filter.predicate, Predicate::Expression {value,..} if redundant_null_test(value,if filter.side==0 {0} else {inputs[0].columns.len() as u32})));
-    let has_residual = terms.iter().any(|term| term.columns.is_none());
-    intersect_bounds(&mut terms)?;
-    let warnings = terms
-        .iter_mut()
-        .filter_map(|term| term.warning.take())
-        .collect();
-    let value = if terms.is_empty() {
-        ProjectValue::Literal {
-            ty: insert_type(&mut program.table.type_table, boolean(false)),
-            value: LiteralValue::Boolean { value: true },
-        }
-    } else if terms.len() == 1 {
-        terms.pop().expect("single join condition").value
-    } else {
-        let types = &mut program.table.type_table;
-        let nullable = terms
-            .iter()
-            .any(|term| types.types[term.value.ty().0 as usize].nullable);
-        let mut range = terms[0].position.clone();
-        for term in &terms[1..] {
-            range.cover(&term.position);
-        }
-        ProjectValue::Call {
-            registry: CALCITE,
-            key: "SqlStdOperatorTable.AND",
-            ty: insert_type(types, boolean(nullable)),
-            position: ObjectPosition::Present {
-                position: range,
-                internal: None,
-            },
-            arguments: terms.into_iter().map(|term| term.value.into()).collect(),
-        }
-    };
-    Ok(Condition {
-        value,
-        sql: Some(text),
-        warnings,
-        filters,
-        has_residual,
-    })
+    filters.retain(|filter| {
+        let offset = if filter.side == 0 { 0 } else { left_width as u32 };
+        !matches!(&filter.predicate, Predicate::Expression { value, .. } if redundant_null_test(value, offset))
+    });
 }
 
 fn intersect_bounds(terms: &mut Vec<Term>) -> Result<(), Failure> {
@@ -228,19 +241,11 @@ fn intersect_bounds(terms: &mut Vec<Term>) -> Result<(), Failure> {
                 "single-input outer join condition requires a projected predicate",
             ));
         }
-        let ProjectValue::Call {
-            position: ObjectPosition::Present { position, .. },
-            ..
-        } = &value
-        else {
-            return Err(unsupported("expected a positioned range predicate"));
-        };
-        let mut span = position.clone();
-        // Deduplication retains the source range of the enclosing AND.
+        // Composition covers the source spans of duplicate calls before
+        // discarding them. Keep both here so the enclosing AND gets that span.
         if range::duplicates(&terms[first].value, &terms[second].value) {
-            span.cover(&terms[second].position);
+            continue;
         }
-        terms[first].position = span;
         terms[first].value = value;
         removed.insert(second);
     }
@@ -359,12 +364,8 @@ fn equality(
                 },
                 arguments: columns.into_iter().map(TableOperand::Column).collect(),
                 ty,
-                position: ObjectPosition::Present {
-                    position: position.clone(),
-                    internal,
-                },
+                position: ObjectPosition::Present { position, internal },
             },
-            position,
             warning,
         },
         QueryText {

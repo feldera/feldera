@@ -78,7 +78,6 @@ impl Order {
                 position: ObjectPosition::user(position.clone()),
             },
             columns: None,
-            position: position.clone(),
             warning: None,
         })
     }

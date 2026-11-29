@@ -282,12 +282,13 @@ pub(super) fn scan_stream(
         select.project(&projection)?;
         let relation_id = ids.relation(root);
         relation = json!({"ref":relation_id});
-        input_origin = projection.with_sql(
-            &input_origin,
-            relation_id,
-            user_plan_id,
-            select.sql(schema)?,
-        )?;
+        let identity = fields.len() == scan.input.columns.len()
+            && fields.iter().enumerate().all(|(i, field)| {
+                matches!(field, super::projection::Field::Column(index) if *index == i)
+                    && scan.input.columns[i].name.name == schema.columns[i].name.name
+            });
+        let sql = select.render_sql(schema, !identity, 0)?;
+        input_origin = projection.with_sql(&input_origin, relation_id, user_plan_id, sql)?;
         let map = projection.map(program, ids, &source_id, input_origin.clone(), generated)?;
         generated += 1;
         output_type = reference(&map["outputType"])?;
@@ -486,13 +487,13 @@ pub(super) fn lower_stream(
         Properties::Aggregate { .. } => {
             super::grouping::lower(checkpoint, program, ids, schema, root, source)
         }
-        Properties::Filter { .. } if super::filter::over_join(program, root) => {
-            let (join, predicate) = super::filter::Predicate::resolve(program, root)?;
-            let input = super::projection::input_schema(program, join, schema)?;
-            let stream = super::join::lower(checkpoint, program, ids, &input, join, source)?;
+        Properties::Filter { .. } if super::filter::over_relation(program, root) => {
+            let (child, predicate) = super::filter::Predicate::resolve(program, root)?;
+            let input = super::projection::input_schema(program, child, schema)?;
+            let stream = lower_stream(checkpoint, program, ids, &input, child, source)?;
             predicate
                 .expect("resolved filter")
-                .over_join(checkpoint, program, ids, &input, root, stream)
+                .over_relation(checkpoint, program, ids, &input, root, stream)
         }
         Properties::Join { .. } => {
             super::join::lower(checkpoint, program, ids, schema, root, source)

@@ -23,12 +23,12 @@ use feldera_sql_rel_model::{
 };
 use serde_json::{json, Value};
 
-pub(super) fn over_join(program: &Program, id: u32) -> bool {
+pub(super) fn over_relation(program: &Program, id: u32) -> bool {
     matches!(
         program.properties.relations[id as usize].fields,
         Properties::Filter { .. }
     ) && matches!(program.producers.relations[id as usize].inputs.as_slice(), &[child]
-            if matches!(program.properties.relations[child as usize].fields, Properties::Join { .. }))
+            if matches!(program.properties.relations[child as usize].fields, Properties::Join { .. } | Properties::Project { .. } | Properties::Values { .. }))
 }
 
 fn field_name(schema: &CatalogSchema, index: usize) -> Result<String, Error> {
@@ -219,7 +219,7 @@ impl Predicate {
             "sql":sql,"statefulSqlName":null,"origin":input["origin"]}))
     }
 
-    pub(super) fn over_join(
+    pub(super) fn over_relation(
         &self,
         checkpoint: &mut Value,
         program: &Program,
@@ -228,13 +228,22 @@ impl Predicate {
         root: u32,
         mut stream: Stream,
     ) -> Result<Stream, Error> {
-        let select: &mut SelectSql = stream
+        let input = program.producers.relations[root as usize].inputs[0];
+        let fields = &program.properties.relations[input as usize].fields;
+        let join_input = matches!(fields, Properties::Join { .. });
+        if matches!(fields, Properties::Values { .. }) {
+            stream.select = Some(SelectSql::filtered_values(&stream.origin, schema)?);
+        }
+        let select = stream
             .select
             .as_mut()
-            .ok_or_else(|| Error("missing SELECT for filtered join".into()))?;
+            .ok_or_else(|| Error("missing SELECT for filter input".into()))?;
+        if matches!(fields, Properties::Project { .. }) {
+            select.wrap(schema)?;
+        }
         let (condition, predicate) =
             self.render(&|i, precedence| select.column_sql(i, precedence))?;
-        let sql = select.filter_join(schema, &predicate)?;
+        let sql = select.filter(schema, &predicate, join_input)?;
         let id = ids.relation(root);
         let origin = Self::origin(&stream.origin, id, ids.plan(root)?, &condition, sql)?;
         let generated = checkpoint["next_generated_name"]
@@ -296,7 +305,7 @@ impl Predicate {
             } => {
                 let mut body = expression.lower(ids, &mut parameter)?;
                 let result = if *nullable {
-                    let mut boolean = match body["type"].get("position") {
+                    let mut boolean = match parameter.type_position(&body["type"]) {
                         Some(position) => ids.node("DBSPTypeBool", position),
                         None => ids.generated("DBSPTypeBool"),
                     };

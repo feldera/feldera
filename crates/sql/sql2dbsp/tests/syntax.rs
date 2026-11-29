@@ -225,6 +225,113 @@ fn advisory_preview_distinguishes_sql_errors_from_unsupported_programs() {
 }
 
 #[test]
+fn join_predicate_pushdown_respects_the_optimization_level() {
+    use serde_json::Value;
+
+    let sql = "CREATE TABLE l(k INT, x INT); CREATE TABLE r(k INT, y INT);
+               CREATE VIEW v AS SELECT l.x, r.y FROM l JOIN r
+               ON l.k = r.k AND r.y > 0 WHERE l.x > 0;";
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let relations = program["producers"]["relations"].as_array().unwrap();
+        let node = |id: &Value| &relations[id.as_u64().unwrap() as usize];
+        let project = relations
+            .iter()
+            .find(|r| r["form"] == "LogicalProject")
+            .unwrap();
+        let input = node(&project["inputs"][0]);
+        let join = if level == "2" {
+            input
+        } else {
+            assert_eq!(input["form"], "LogicalFilter");
+            node(&input["inputs"][0])
+        };
+        assert_eq!(join["form"], "LogicalJoin");
+        for id in join["inputs"].as_array().unwrap() {
+            let expected = if level == "2" {
+                "LogicalFilter"
+            } else {
+                "LogicalTableScan"
+            };
+            assert_eq!(node(id)["form"], expected);
+        }
+    }
+}
+
+#[test]
+fn projected_join_predicate_keeps_its_input_alias_scope() {
+    let sql = "CREATE TABLE l(k INT, x INT NOT NULL); CREATE TABLE r(k INT NOT NULL, y INT);
+               CREATE VIEW v AS SELECT r.y, l.x FROM l LEFT JOIN r ON r.y IS NULL WHERE r.k=3;";
+    let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let operators = checkpoint["circuit"]["allOperators"].as_array().unwrap();
+    let origins: Vec<_> = operators
+        .iter()
+        .map(|op| &op["provenance"]["relation"])
+        .collect();
+    let filter = origins
+        .iter()
+        .find(|rel| {
+            rel["digest"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("LogicalFilter.(input=LogicalProject"))
+        })
+        .unwrap();
+    let join = origins
+        .iter()
+        .find(|rel| {
+            rel["digest"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("LogicalJoin."))
+        })
+        .unwrap();
+    assert!(filter["sql"]
+        .as_str()
+        .unwrap()
+        .contains(") AS `t1`\nWHERE `k` = 3"));
+    assert!(join["sql"]
+        .as_str()
+        .unwrap()
+        .contains(") AS `t2`\nWHERE `k` = 3) AS `t3`"));
+}
+
+#[test]
+fn impossible_outer_join_uses_the_nullable_input_only_when_projected() {
+    let tables = "CREATE TABLE l(b BOOLEAN, n INT); CREATE TABLE r(b BOOLEAN, n INT);";
+    for (column, expected_join) in [("l.b", false), ("r.b", true)] {
+        let sql = format!(
+            "{tables} CREATE VIEW v AS SELECT {column} FROM l LEFT JOIN r ON l.b AND l.b IS NULL;"
+        );
+        let output = invoke("--emit-s1", &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let relations = program["producers"]["relations"].as_array().unwrap();
+        for form in ["LogicalJoin", "LogicalValues"] {
+            assert_eq!(
+                relations.iter().any(|r| r["form"] == form),
+                expected_join,
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
 fn between_in_a_join_shares_its_value_operand() {
     let sql = "CREATE TABLE a(lo TIMESTAMP, hi TIMESTAMP); CREATE TABLE b(t TIMESTAMP);                CREATE VIEW v AS SELECT b.t FROM a, b WHERE b.t BETWEEN a.lo AND a.hi;";
     let result = invoke("--emit-s1", sql);
