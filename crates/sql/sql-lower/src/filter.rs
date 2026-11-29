@@ -45,6 +45,7 @@ pub(super) struct Predicate {
 }
 
 enum Condition {
+    Constant(bool),
     Field(BooleanField),
     Scalar {
         expression: Box<Computed>,
@@ -96,6 +97,17 @@ impl Predicate {
             ),
             ObjectPosition::Absent {} => range(0, 0, 0, 0),
         };
+        if let ObjectKind::Literal { literal } = &expr.kind {
+            if let (feldera_sql_rel_model::literals::LiteralValue::Boolean { value }, false) =
+                (&literal.value, type_of(root).nullable)
+            {
+                return Ok(Self {
+                    position,
+                    condition: Condition::Constant(*value),
+                });
+            }
+            return Err(Error("expected a required Boolean filter literal".into()));
+        }
         if matches!(expr.kind, ObjectKind::InputRef { .. }) {
             return Ok(Self {
                 position,
@@ -177,6 +189,7 @@ impl Predicate {
             Condition::Scalar { expression, .. } => {
                 Ok((expression.digest(), expression.sql(column)?))
             }
+            Condition::Constant(value) => Ok((value.to_string(), value.to_string().to_uppercase())),
             Condition::Field(field) => field.render(column),
         }
     }
@@ -265,6 +278,12 @@ impl Predicate {
     ) -> Result<Value, Error> {
         let mut parameter = RowParameter::new(ids, layout, ordinal)?;
         let (result, body) = match &self.condition {
+            Condition::Constant(value) => {
+                let mut body = crate::values::scalar::boolean_literal(ids, *value);
+                let refer = reference(&body["type"])?;
+                let ty = std::mem::replace(&mut body["type"], refer);
+                (ty, body)
+            }
             Condition::Field(field) => field.lower(ids, &mut parameter, &self.position)?,
             Condition::Scalar {
                 expression,

@@ -32,6 +32,21 @@ pub(super) enum Predicate {
 }
 
 impl Predicate {
+    /// At low optimization levels the filter stays in the plan, but Calcite
+    /// still knows that its input to duplicate elimination has zero rows.
+    pub(super) fn is_false_literal(&self) -> bool {
+        matches!(
+            self,
+            Self::Expression {
+                value: ProjectValue::Literal {
+                    value: feldera_sql_rel_model::literals::LiteralValue::Boolean { value: false },
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
     pub(super) fn intersect(self, other: Self, context: range::Context) -> Result<Self, Failure> {
         let (
             Self::Expression {
@@ -110,11 +125,17 @@ pub(super) fn render_terms(
 }
 
 pub(super) fn bind_columns(
-    types: &mut feldera_sql_rel_model::TypeTable,
+    program: &mut feldera_sql_rel_model::program::Program,
     expression: &Expr,
     tokens: &DeclarationTokens<'_>,
     column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
 ) -> Result<Predicate, Failure> {
+    let reduce = program.context.options.language.optimization_level >= 2;
+    let arithmetic = super::arithmetic::Arithmetic {
+        tokens,
+        reduce_constants: reduce,
+    };
+    let types = &mut program.table.type_table;
     let boolean_column = |expression| {
         let (input, pretty, diagnostic) = column(expression)?;
         if !matches!(types.types[input.ty.0 as usize].kind, TypeKind::Boolean {}) {
@@ -128,6 +149,16 @@ pub(super) fn bind_columns(
         Expr::Value(value) => match value.value {
             Value::Boolean(value) => {
                 let text = if value { "TRUE" } else { "FALSE" };
+                if !value && !reduce {
+                    return Ok(Predicate::Expression {
+                        value: ProjectValue::Literal {
+                            ty: insert_type(types, boolean(false)),
+                            value: feldera_sql_rel_model::literals::LiteralValue::Boolean { value },
+                        },
+                        pretty: text.into(),
+                        diagnostic: text.into(),
+                    });
+                }
                 return Ok(Predicate::Constant {
                     value,
                     pretty: text.into(),
@@ -150,7 +181,7 @@ pub(super) fn bind_columns(
             let suffix = if negated { "IS NOT NULL" } else { "IS NULL" };
             let pretty = format!("{pretty} {suffix}");
             let diagnostic = format!("({diagnostic} {suffix})");
-            if !types.types[input.ty.0 as usize].nullable {
+            if !types.types[input.ty.0 as usize].nullable && (reduce || negated) {
                 return Ok(Predicate::Constant {
                     value: negated,
                     pretty,
@@ -206,6 +237,9 @@ pub(super) fn bind_columns(
             op: BinaryOperator::Or,
             ..
         } => {
+            if !reduce {
+                return Err(unsupported("unreduced OR filter"));
+            }
             return points::bind(types, expression, tokens, column);
         }
         Expr::BinaryOp {
@@ -213,17 +247,20 @@ pub(super) fn bind_columns(
             op: sqlparser_064::ast::BinaryOperator::And,
             right,
         } => {
+            if !reduce {
+                return Err(unsupported("unreduced AND filter"));
+            }
             let mut comparison = |expr: &Expr| {
                 let (expr, depth) = crate::program::without_parentheses(expr);
                 let Expr::BinaryOp { left, op, right } = expr else {
                     return Err(unsupported("expected an integer comparison in AND"));
                 };
-                comparison::bind(types, left, op, right, &column, tokens, depth)
+                comparison::bind(types, left, op, right, &column, &arithmetic, depth)
             };
             return comparison(left)?.intersect(comparison(right)?, range::Context::Filter);
         }
         Expr::BinaryOp { left, op, right } => {
-            return comparison::bind(types, left, op, right, &column, tokens, enclosing);
+            return comparison::bind(types, left, op, right, &column, &arithmetic, enclosing);
         }
         _ => return Err(unsupported("predicate outside the table filter slice")),
     };

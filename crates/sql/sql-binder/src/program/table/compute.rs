@@ -27,6 +27,11 @@ pub(super) fn projection(
 ) -> Result<Projection, Failure> {
     let (inner, enclosing) = crate::program::without_parentheses(expression);
     let column = |expr: &Expr| references.bind(expr);
+    let fold = program.context.options.language.optimization_level >= 2;
+    let arithmetic = super::arithmetic::Arithmetic {
+        tokens,
+        reduce_constants: fold,
+    };
     let types = &mut program.table.type_table;
     let (value, pretty, diagnostic) = match inner {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
@@ -50,10 +55,10 @@ pub(super) fn projection(
             let decimal = matches!(target, TypeKind::Decimal { .. });
             let same_kind = source.kind == target;
             let nullable = safe || source.nullable;
-            let value = if same_kind && (!safe || (source.nullable && !decimal)) {
+            let value = if fold && same_kind && (!safe || (source.nullable && !decimal)) {
                 ProjectValue::Column(input)
             } else {
-                let annotate = decimal && (safe || !source.kind.fits_decimal(&target));
+                let annotate = decimal && (!fold || safe || !source.kind.fits_decimal(&target));
                 let ty = insert_type(
                     types,
                     SqlType {
@@ -64,7 +69,7 @@ pub(super) fn projection(
                 );
                 // SAFE_CAST to the same scalar type only widens nullability.
                 // Calcite retains both calls for a DECIMAL precision annotation.
-                let widen_only = safe && same_kind && !decimal;
+                let widen_only = fold && safe && same_kind && !decimal;
                 let position = if widen_only {
                     ObjectPosition::Absent {}
                 } else if postfix {
@@ -90,13 +95,10 @@ pub(super) fn projection(
                 }
             };
             let sql = |column: &str, quoted| {
-                let target = spelling.spelling(quoted);
-                if postfix {
-                    format!("({column} :: {target})")
-                } else if safe {
+                if safe {
                     spelling.safe_cast(column, quoted)
                 } else {
-                    format!("CAST({column} AS {target})")
+                    spelling.cast(column, quoted, postfix)
                 }
             };
             (value, sql(&pretty, true), sql(&diagnostic, false))
@@ -124,13 +126,13 @@ pub(super) fn projection(
             )
         }
         Expr::BinaryOp { left, op, right } => {
-            super::arithmetic::infix(types, [left, right], op, column, tokens, enclosing)?
+            arithmetic.infix(types, [left, right], op, column, enclosing)?
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();
             if name == "MOD" {
-                super::arithmetic::modulo(
+                arithmetic.modulo(
                     types,
                     &arguments,
                     column,

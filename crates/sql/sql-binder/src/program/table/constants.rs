@@ -91,10 +91,14 @@ pub(super) fn fixed_column(
 }
 
 pub(super) fn apply_filtered_projection<'a>(
-    types: &mut TypeTable,
+    program: &mut feldera_sql_rel_model::program::Program,
     projection: impl IntoIterator<Item = &'a mut ProjectValue>,
     predicate: Option<&filter::Predicate>,
 ) -> bool {
+    if program.context.options.language.optimization_level < 2 {
+        return false;
+    }
+    let types = &mut program.table.type_table;
     if let Some((field, literal)) = fixed_column(types, predicate) {
         substitute(types, projection, |i| (i == field).then_some(literal))
     } else {

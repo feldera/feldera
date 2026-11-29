@@ -71,15 +71,7 @@ impl CellText {
                 operand,
                 target,
                 postfix,
-            } => {
-                let value = operand.render(quoted);
-                let ty = target.spelling(quoted);
-                Cow::Owned(if *postfix {
-                    format!("({value} :: {ty})")
-                } else {
-                    format!("CAST({value} AS {ty})")
-                })
-            }
+            } => Cow::Owned(target.cast(&operand.render(quoted), quoted, *postfix)),
         }
     }
 }

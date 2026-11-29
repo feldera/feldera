@@ -145,7 +145,7 @@ impl<'a> Scope<'a> {
         expr: &Expr,
         tokens: &DeclarationTokens<'_>,
     ) -> Result<filter::Predicate, Failure> {
-        filter::bind_columns(&mut program.table.type_table, expr, tokens, |expr| {
+        filter::bind_columns(program, expr, tokens, |expr| {
             let field = self.field(self.ordinal(expr, tokens)?);
             let (pretty, diagnostic) = field.render();
             Ok((field.input(), pretty, diagnostic))

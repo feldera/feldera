@@ -41,9 +41,16 @@ use serde_json::{json, Value};
 
 pub(crate) struct Computed {
     call: Call,
+    cast_source: Option<CastSource>,
     pub(super) result: ColumnLayout,
     nullable_output: Option<ColumnLayout>,
     position: Value,
+}
+
+#[derive(PartialEq)]
+enum CastSource {
+    Character,
+    Other,
 }
 
 enum Operand {
@@ -107,6 +114,37 @@ impl Operand {
             Self::Literal(value) => value.digest.clone(),
             Self::Array(array) => array.digest.clone(),
             Self::Call(call) => call.digest(),
+        }
+    }
+
+    fn is_null_literal(&self) -> bool {
+        match self {
+            Self::Literal(value) => {
+                value.value.is_null() && !matches!(value.ty.kind, TypeKind::Variant {})
+            }
+            Self::Call(call) => matches!(
+                &call.call,
+                Call::Arithmetic {
+                    null_result: Some(_),
+                    ..
+                }
+            ),
+            _ => false,
+        }
+    }
+
+    // Calcite's SQL printer omits a single cast from character data in a
+    // comparison. The Rex digest and the executable expression keep the cast.
+    fn comparison_operand(&self, other: &Self) -> &Self {
+        let Self::Call(call) = self else { return self };
+        if call.cast_source != Some(CastSource::Character)
+            || matches!(other, Self::Call(other) if other.cast_source.is_some())
+        {
+            return self;
+        }
+        match &call.call {
+            Call::Cast { argument, .. } | Call::TypedCast { argument, .. } => argument,
+            _ => self,
         }
     }
 
@@ -186,6 +224,7 @@ enum Call {
     NullTest {
         argument: Operand,
         negated: bool,
+        operand_nullable: bool,
     },
     Arithmetic {
         left: Operand,
@@ -195,6 +234,7 @@ enum Call {
         reuse_left_type: bool,
         casts: [OperandCast; 2],
         same_operand_type: bool,
+        null_result: Option<Box<SqlType>>,
     },
     DateDiff(Box<DateDiff>),
     Remainder(Box<remainder::Remainder>),
@@ -300,6 +340,8 @@ impl Computed {
                 let castable_literal = matches!(source.kind, ObjectKind::Literal { .. })
                     && (safe
                         || matches!(input.kind, TypeKind::Integer { signed: true, .. })
+                        || (matches!(input.kind, TypeKind::Character { .. })
+                            && matches!(result.kind, TypeKind::Integer { signed: true, .. }))
                         || (matches!(input.kind, TypeKind::Decimal { .. })
                             && matches!(result.kind, TypeKind::Character { .. })));
                 (matches!(source.kind, ObjectKind::InputRef { .. })
@@ -649,15 +691,15 @@ impl Computed {
                 &[arg],
             ) => {
                 let source = &program.expressions.expressions[arg.0 as usize];
-                if !program.table.type_table.types[source.ty.0 as usize].nullable
-                    || result.nullable
-                    || !matches!(result.kind, TypeKind::Boolean {})
-                {
-                    return Err(Error("expected a nullable operand and a required BOOLEAN result in the null test".into()));
+                if result.nullable || !matches!(result.kind, TypeKind::Boolean {}) {
+                    return Err(Error(
+                        "expected a required BOOLEAN result in the null test".into(),
+                    ));
                 }
                 Call::NullTest {
                     argument: Operand::resolve(program, arg, budget, child_depth)?,
                     negated: key == "SqlStdOperatorTable.IS_NOT_NULL",
+                    operand_nullable: program.table.type_table.types[source.ty.0 as usize].nullable,
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.IS_TRUE", &[arg])
@@ -766,12 +808,13 @@ impl Computed {
                 let left_type = ty(left);
                 let right_type = ty(right);
                 operation_nullable = left_type.nullable || right_type.nullable;
-                if left_type
-                    .kind
-                    .arithmetic_result(symbol, &right_type.kind)
-                    .as_ref()
-                    != Some(&result.kind)
-                {
+                let inferred = match (&left_type.kind, &right_type.kind) {
+                    (TypeKind::Null {}, other) | (other, TypeKind::Null {}) => {
+                        other.common_numeric_operand(other).cloned()
+                    }
+                    (left, right) => left.arithmetic_result(symbol, right),
+                };
+                if inferred.as_ref() != Some(&result.kind) {
                     return Err(Error(
                         "arithmetic result differs from its inferred SQL type".into(),
                     ));
@@ -794,9 +837,16 @@ impl Computed {
                         "nullable arithmetic requires a nullable result".into(),
                     ));
                 }
+                let left = Operand::resolve(program, left, budget, child_depth)?;
+                let right = Operand::resolve(program, right, budget, child_depth)?;
+                let null_result = [&left, &right]
+                    .iter()
+                    .any(|arg| arg.is_null_literal())
+                    .then(|| Box::new(result.clone()));
                 Call::Arithmetic {
-                    left: Operand::resolve(program, left, budget, child_depth)?,
-                    right: Operand::resolve(program, right, budget, child_depth)?,
+                    left,
+                    right,
+                    null_result,
                     symbol,
                     opcode,
                     casts,
@@ -915,6 +965,22 @@ impl Computed {
         };
         Ok(Self {
             call,
+            cast_source: match (key.as_str(), arguments.as_slice()) {
+                ("SqlStdOperatorTable.CAST", &[child]) => {
+                    let ty = program.expressions.expressions[child.0 as usize].ty;
+                    Some(
+                        if matches!(
+                            program.table.type_table.types[ty.0 as usize].kind,
+                            TypeKind::Character { .. }
+                        ) {
+                            CastSource::Character
+                        } else {
+                            CastSource::Other
+                        },
+                    )
+                }
+                _ => None,
+            },
             result: ColumnLayout::lower(
                 &program
                     .table
@@ -963,6 +1029,7 @@ impl Computed {
             Call::NullTest {
                 ref argument,
                 negated,
+                ..
             } => format!(
                 "{}({})",
                 if negated { "IS NOT NULL" } else { "IS NULL" },
@@ -1054,20 +1121,28 @@ impl Computed {
                 ref right,
                 symbol,
                 ..
-            }
-            | Call::Comparison {
+            } => format!(
+                "{} {symbol} {}",
+                left.sql(column, self.precedence())?,
+                right.sql(column, self.precedence() + 1)?
+            ),
+            Call::Comparison {
                 ref left,
                 ref right,
                 symbol,
                 ..
             } => format!(
                 "{} {symbol} {}",
-                left.sql(column, self.precedence())?,
-                right.sql(column, self.precedence() + 1)?
+                left.comparison_operand(right)
+                    .sql(column, self.precedence())?,
+                right
+                    .comparison_operand(left)
+                    .sql(column, self.precedence() + 1)?
             ),
             Call::NullTest {
                 ref argument,
                 negated,
+                ..
             } => format!(
                 "{} {}",
                 argument.sql(column, self.precedence())?,
@@ -1174,8 +1249,14 @@ impl Computed {
                 }
             }
             Call::NullTest {
+                negated,
+                operand_nullable: false,
+                ..
+            } => crate::values::scalar::boolean_literal(ids, negated),
+            Call::NullTest {
                 ref argument,
                 negated,
+                ..
             } => {
                 let value = match argument {
                     Operand::Column(index) => parameter.read(ids, *index)?,
@@ -1210,6 +1291,17 @@ impl Computed {
                 expr["opcode"] = "IS_TRUE".into();
                 expr["source"] = argument.lower(ids, parameter)?;
                 expr
+            }
+            Call::Arithmetic {
+                null_result: Some(ref ty),
+                ..
+            } => {
+                let mut layout = self.result.node(ids);
+                crate::values::scalar::ScalarLiteral::resolve(
+                    ty,
+                    &feldera_sql_rel_model::literals::LiteralValue::Null {},
+                )?
+                .expression(ids, ty, &mut layout, None)?
             }
             Call::Arithmetic {
                 ref left,

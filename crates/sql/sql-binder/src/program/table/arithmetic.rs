@@ -15,129 +15,215 @@ use feldera_sql_rel_model::{
     types::{SqlType, TypeKind},
 };
 
-pub(super) fn infix(
-    types: &mut TypeTable,
-    operands: [&Expr; 2],
-    op: &BinaryOperator,
-    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
-    tokens: &DeclarationTokens<'_>,
-    enclosing: usize,
-) -> Result<(ProjectValue, String, String), Failure> {
-    let [left, right] = operands;
-    let position = if *op == BinaryOperator::Modulo {
-        // Calcite replaces the infix operator with a MOD call at parser
-        // position zero, then extends its range to cover the operands.
-        let mut range = tokens.arithmetic_position(left, right, 0)?;
-        range.line = 0;
-        range.column = 0;
-        ObjectPosition::Present {
-            position: range,
-            internal: None,
+use sqlparser_064::ast::{CastKind, Spanned};
+
+pub(super) struct Arithmetic<'a, 'sql> {
+    pub(super) tokens: &'a DeclarationTokens<'sql>,
+    pub(super) reduce_constants: bool,
+}
+
+impl Arithmetic<'_, '_> {
+    pub(super) fn infix(
+        &self,
+        types: &mut TypeTable,
+        operands: [&Expr; 2],
+        op: &BinaryOperator,
+        column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+        enclosing: usize,
+    ) -> Result<(ProjectValue, String, String), Failure> {
+        let [left, right] = operands;
+        let tokens = self.tokens;
+        let position = if *op == BinaryOperator::Modulo {
+            // Calcite replaces the infix operator with a MOD call at parser
+            // position zero, then extends its range to cover the operands.
+            let mut range = tokens.arithmetic_position(left, right, 0)?;
+            range.line = 0;
+            range.column = 0;
+            ObjectPosition::Present {
+                position: range,
+                internal: None,
+            }
+        } else {
+            ObjectPosition::user(tokens.arithmetic_position(left, right, enclosing)?)
+        };
+        self.bind(types, operands, &op.to_string(), column, position)
+    }
+
+    pub(super) fn modulo(
+        &self,
+        types: &mut TypeTable,
+        arguments: &[&Expr],
+        column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+        position: Coordinates,
+    ) -> Result<(ProjectValue, String, String), Failure> {
+        let &[left, right] = arguments else {
+            return Err(unsupported("MOD expects two operands"));
+        };
+        self.bind(
+            types,
+            [left, right],
+            "MOD",
+            column,
+            ObjectPosition::user(position),
+        )
+    }
+
+    fn bind(
+        &self,
+        types: &mut TypeTable,
+        [left, right]: [&Expr; 2],
+        symbol: &str,
+        column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+        position: ObjectPosition,
+    ) -> Result<(ProjectValue, String, String), Failure> {
+        let (lhs, left_pretty, left_diagnostic) = self.operand(types, left, &column, None)?;
+        let left_prefix = (symbol != "MOD").then_some(left);
+        let (mut rhs, right_pretty, right_diagnostic) =
+            self.operand(types, right, &column, left_prefix)?;
+        // For ordinary infix arithmetic Rex infers a bare NULL on the right
+        // from the left operand. MOD has an independent divisor type.
+        if !self.reduce_constants
+            && !matches!(symbol, "MOD" | "%")
+            && matches!(rhs, TableOperand::Null(ty) if matches!(types.types[ty.0 as usize].kind, TypeKind::Null {}))
+        {
+            let left_type = &types.types[lhs.ty().0 as usize];
+            rhs = TableOperand::Null(insert_type(
+                types,
+                SqlType {
+                    nullable: true,
+                    ..left_type.clone()
+                },
+            ));
         }
-    } else {
-        ObjectPosition::user(tokens.arithmetic_position(left, right, enclosing)?)
-    };
-    bind(types, left, &op.to_string(), right, column, position)
-}
+        let left_type = &types.types[lhs.ty().0 as usize];
+        let right_type = &types.types[rhs.ty().0 as usize];
+        let kind = match (&left_type.kind, &right_type.kind) {
+            (left, right) if matches!(symbol, "MOD" | "%") => left.arithmetic_result("MOD", right),
+            (TypeKind::Null {}, ty) | (ty, TypeKind::Null {}) => {
+                ty.common_numeric_operand(ty).cloned()
+            }
+            (left, right) => left.arithmetic_result(symbol, right),
+        }
+        .ok_or_else(|| unsupported("arithmetic operands require compatible numeric types"))?;
+        let key = arithmetic_key(symbol, matches!(kind, TypeKind::Integer { .. }))?;
+        let decimal = matches!(kind, TypeKind::Decimal { .. });
+        let result = SqlType {
+            kind,
+            nullable: left_type.nullable || right_type.nullable,
+            origin: Origin::Absent {},
+        };
+        let ty = insert_type(types, result);
+        let mut value = ProjectValue::Call {
+            registry: CALCITE,
+            key,
+            arguments: vec![lhs, rhs],
+            ty,
+            position: position.clone(),
+        };
+        if decimal {
+            value = value.annotate_decimal(position);
+        }
+        if self.reduce_constants {
+            super::constants::substitute(types, [&mut value], |_| None);
+        }
+        let (pretty, diagnostic) = if symbol == "MOD" {
+            (
+                format!("MOD({left_pretty}, {right_pretty})"),
+                format!("(MOD({left_diagnostic}, {right_diagnostic}))"),
+            )
+        } else {
+            (
+                format!("{left_pretty} {symbol} {right_pretty}"),
+                format!("({left_diagnostic} {symbol} {right_diagnostic})"),
+            )
+        };
+        Ok((value, pretty, diagnostic))
+    }
 
-pub(super) fn modulo(
-    types: &mut TypeTable,
-    arguments: &[&Expr],
-    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
-    position: Coordinates,
-) -> Result<(ProjectValue, String, String), Failure> {
-    let &[left, right] = arguments else {
-        return Err(unsupported("MOD expects two operands"));
-    };
-    bind(
-        types,
-        left,
-        "MOD",
-        right,
-        column,
-        ObjectPosition::user(position),
-    )
-}
-
-fn bind(
-    types: &mut TypeTable,
-    left: &Expr,
-    symbol: &str,
-    right: &Expr,
-    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
-    position: ObjectPosition,
-) -> Result<(ProjectValue, String, String), Failure> {
-    let mut operand = |expr: &Expr| -> Result<_, Failure> {
-        let (expr, _) = crate::program::without_parentheses(expr);
-        if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            let (input, pretty, diagnostic) = column(expr)?;
+    fn operand(
+        &self,
+        types: &mut TypeTable,
+        expr: &Expr,
+        column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+        preceding: Option<&Expr>,
+    ) -> Result<(TableOperand, String, String), Failure> {
+        let (inner, enclosing) = crate::program::without_parentheses(expr);
+        if matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            let (input, pretty, diagnostic) = column(inner)?;
             return Ok((TableOperand::Column(input), pretty, diagnostic));
         }
-        let cell = Cell::numeric_operand(expr)?;
-        let ty = insert_type(types, cell.sql_type());
-        let input = match cell.value {
-            LiteralValue::Integer { value } => TableOperand::Integer {
-                ty,
-                value: value
-                    .parse()
-                    .map_err(|_| unsupported("integer operand exceeds BIGINT"))?,
-            },
-            LiteralValue::Null {} => TableOperand::Null(ty),
-            value @ LiteralValue::Decimal { .. } => {
-                TableOperand::Computed(Box::new(ProjectValue::Literal { ty, value }))
-            }
-            _ => return Err(unsupported("expected an exact numeric arithmetic literal")),
+        if !self.reduce_constants
+            && let Some(value) = self.text_cast(types, inner, enclosing, preceding)?
+        {
+            return Ok(value);
+        }
+        let cell = Cell::numeric_operand(inner)?;
+        if !matches!(
+            cell.value,
+            LiteralValue::Integer { .. } | LiteralValue::Null {} | LiteralValue::Decimal { .. }
+        ) {
+            return Err(unsupported("expected an exact numeric arithmetic literal"));
+        }
+        let (value, pretty, diagnostic) = cell.into_projection(types, self.tokens, expr)?;
+        Ok((value.into(), pretty, diagnostic))
+    }
+
+    /// Without relational folding, a cast of character text stays in Rex.
+    /// Numeric literals can still take their target width during conversion.
+    pub(super) fn text_cast(
+        &self,
+        types: &mut TypeTable,
+        expr: &Expr,
+        enclosing: usize,
+        preceding: Option<&Expr>,
+    ) -> Result<Option<(TableOperand, String, String)>, Failure> {
+        let Expr::Cast {
+            kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
+            expr: child,
+            data_type,
+            format: None,
+        } = expr
+        else {
+            return Ok(None);
         };
-        Ok((
-            input,
-            cell.text.render(true).into_owned(),
-            cell.text.render(false).into_owned(),
-        ))
-    };
-    let (lhs, left_pretty, left_diagnostic) = operand(left)?;
-    let (rhs, right_pretty, right_diagnostic) = operand(right)?;
-    if !matches!(lhs, TableOperand::Column(_)) && !matches!(rhs, TableOperand::Column(_)) {
-        return Err(unsupported(
-            "arithmetic over a table requires a column operand",
-        ));
+        let cell = Cell::parse(child)?;
+        if !matches!(cell.kind, TypeKind::Character { .. }) {
+            return Ok(None);
+        }
+        let (target, spelling) = super::null_cast_type(data_type)?;
+        if !matches!(target, TypeKind::Integer { signed: true, .. }) {
+            return Err(unsupported("expected a signed integer literal cast"));
+        }
+        let postfix = *kind == CastKind::DoubleColon;
+        let position = if postfix
+            && enclosing == 0
+            && let Some(left) = preceding
+        {
+            self.tokens.arithmetic_position(left, expr, 0)?
+        } else if postfix {
+            self.tokens.postfix_cast_position(child, enclosing)?
+        } else {
+            self.tokens.cast_position(child.span(), enclosing)?
+        };
+        let (input, pretty, diagnostic) = cell.into_projection(types, self.tokens, child)?;
+        let value = ProjectValue::Call {
+            registry: CALCITE,
+            key: "SqlStdOperatorTable.CAST",
+            arguments: vec![input.into()],
+            ty: insert_type(
+                types,
+                SqlType {
+                    kind: target,
+                    nullable: false,
+                    origin: Origin::Absent {},
+                },
+            ),
+            position: ObjectPosition::user(position),
+        };
+        Ok(Some((
+            value.into(),
+            spelling.cast(&pretty, true, postfix),
+            spelling.cast(&diagnostic, false, postfix),
+        )))
     }
-    let left_type = &types.types[lhs.ty().0 as usize];
-    let right_type = &types.types[rhs.ty().0 as usize];
-    let kind = match (&left_type.kind, &right_type.kind) {
-        (left, right) if matches!(symbol, "MOD" | "%") => left.arithmetic_result("MOD", right),
-        (TypeKind::Null {}, ty) | (ty, TypeKind::Null {}) => ty.common_numeric_operand(ty).cloned(),
-        (left, right) => left.arithmetic_result(symbol, right),
-    }
-    .ok_or_else(|| unsupported("arithmetic operands require compatible numeric types"))?;
-    let key = arithmetic_key(symbol, matches!(kind, TypeKind::Integer { .. }))?;
-    let decimal = matches!(kind, TypeKind::Decimal { .. });
-    let result = SqlType {
-        kind,
-        nullable: left_type.nullable || right_type.nullable,
-        origin: Origin::Absent {},
-    };
-    let ty = insert_type(types, result);
-    let mut value = ProjectValue::Call {
-        registry: CALCITE,
-        key,
-        arguments: vec![lhs, rhs],
-        ty,
-        position: position.clone(),
-    };
-    if decimal {
-        value = value.annotate_decimal(position);
-    }
-    super::constants::substitute(types, [&mut value], |_| None);
-    let (pretty, diagnostic) = if symbol == "MOD" {
-        (
-            format!("MOD({left_pretty}, {right_pretty})"),
-            format!("(MOD({left_diagnostic}, {right_diagnostic}))"),
-        )
-    } else {
-        (
-            format!("{left_pretty} {symbol} {right_pretty}"),
-            format!("({left_diagnostic} {symbol} {right_diagnostic})"),
-        )
-    };
-    Ok((value, pretty, diagnostic))
 }

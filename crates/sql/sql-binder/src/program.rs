@@ -343,10 +343,12 @@ fn bind_query(
     let (with, body) = crate::query_parts(query)?;
     if program.context.options.language.optimization_level < 2
         && (with.is_some()
-            || !matches!(body, crate::SetExpr::Select(select) if select.from.is_empty()))
+            || !body
+                .as_select()
+                .is_some_and(table::supports_unoptimized_select))
     {
         return Err(unsupported(
-            "relational optimizer levels 0 and 1 currently support constant SELECT queries",
+            "unimplemented relational rewrites at SQL optimization levels 0 and 1",
         ));
     }
     if let Some(with) = with {

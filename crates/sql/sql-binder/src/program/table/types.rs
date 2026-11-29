@@ -37,6 +37,15 @@ impl TypeSpelling {
             &self.diagnostic
         }
     }
+    pub(in crate::program) fn cast(&self, operand: &str, quoted: bool, postfix: bool) -> String {
+        let ty = self.spelling(quoted);
+        if postfix {
+            format!("({operand} :: {ty})")
+        } else {
+            format!("CAST({operand} AS {ty})")
+        }
+    }
+
     pub(in crate::program) fn safe_cast(&self, operand: &str, quoted: bool) -> String {
         let cast = format!("SAFE_CAST({operand} AS {})", self.spelling(quoted));
         if quoted { cast } else { format!("({cast})") }

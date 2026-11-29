@@ -421,6 +421,15 @@ fn declared_columns(
     Ok((schema, columns))
 }
 
+/// Joins and derived tables use additional level-dependent rewrites.
+pub(super) fn supports_unoptimized_select(select: &crate::Select) -> bool {
+    match select.from.as_slice() {
+        [] => true,
+        [input] => input.joins.is_empty() && matches!(input.relation, TableFactor::Table { .. }),
+        _ => false,
+    }
+}
+
 fn bind_select(
     program: &mut Program,
     select: &crate::Select,
@@ -465,9 +474,7 @@ fn bind_select(
         .selection
         .as_ref()
         .map(|expression| {
-            filter::bind_columns(&mut program.table.type_table, expression, tokens, |expr| {
-                references.bind(expr)
-            })
+            filter::bind_columns(program, expression, tokens, |expr| references.bind(expr))
         })
         .transpose()
         .map_err(report_expression_error)?;
@@ -490,7 +497,7 @@ fn bind_select(
     let rewritten_project = aggregate.is_none()
         && grouping.is_none()
         && apply_filtered_projection(
-            &mut program.table.type_table,
+            program,
             projection.iter_mut().map(|p| &mut p.value),
             predicate.as_ref(),
         );
@@ -537,7 +544,11 @@ fn bind_select(
     ) {
         append_values(program, view_row, 0, Vec::new())?
     } else {
-        let project = if let Some(grouping) = &mut grouping {
+        let project = if let Some(grouping) = &mut grouping
+            && !predicate
+                .as_ref()
+                .is_some_and(filter::Predicate::is_false_literal)
+        {
             Some(grouping.append(
                 program,
                 scan_row,

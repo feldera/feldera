@@ -566,7 +566,7 @@ impl BoundAggregate {
             .iter()
             .map(|input| input.value.clone())
             .collect();
-        super::apply_filtered_projection(&mut program.table.type_table, &mut inputs, predicate);
+        super::apply_filtered_projection(program, &mut inputs, predicate);
         let distinct_outputs =
             (self.distinct_select && !empty && !self.projects_all_keys(projection))
                 .then(|| super::grouping::DistinctOutputs::new(program, projection));

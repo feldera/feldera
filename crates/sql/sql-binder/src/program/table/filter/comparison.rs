@@ -141,6 +141,12 @@ impl Operand {
                     arguments: vec![column.clone()],
                     ty,
                     position: match crate::program::without_parentheses(expr) {
+                        (Expr::Cast { .. }, _)
+                            if let TableOperand::Computed(value) = column
+                                && let ProjectValue::Call { position, .. } = value.as_ref() =>
+                        {
+                            position.clone()
+                        }
                         (Expr::Function(call), depth) => {
                             ObjectPosition::user(tokens.call_position(call.name.span(), depth)?)
                         }
@@ -211,7 +217,7 @@ pub(super) fn bind(
     op: &BinaryOperator,
     right: &Expr,
     column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
-    tokens: &DeclarationTokens<'_>,
+    arithmetic: &super::super::arithmetic::Arithmetic<'_, '_>,
     enclosing: usize,
 ) -> Result<Predicate, Failure> {
     let (key, token) = match op {
@@ -223,7 +229,8 @@ pub(super) fn bind(
         BinaryOperator::GtEq => ("SqlStdOperatorTable.GREATER_THAN_OR_EQUAL", ">="),
         _ => return Err(unsupported("predicate outside the table filter slice")),
     };
-    let mut operand = |expr: &Expr| {
+    let tokens = arithmetic.tokens;
+    let mut operand = |expr: &Expr, preceding: Option<&Expr>| {
         let (inner, enclosing) = crate::program::without_parentheses(expr);
         let (value, pretty, diagnostic) = match inner {
             Expr::Function(function) => {
@@ -231,23 +238,41 @@ pub(super) fn bind(
                 if !name.eq_ignore_ascii_case("MOD") {
                     return Err(unsupported("unsupported comparison operand function"));
                 }
-                super::super::arithmetic::modulo(
+                arithmetic.modulo(
                     types,
                     &args,
                     column,
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
             }
-            Expr::BinaryOp { left, op, right } => super::super::arithmetic::infix(
-                types,
-                [left, right],
-                op,
-                column,
-                tokens,
-                enclosing,
-            )?,
+            Expr::BinaryOp { left, op, right } => {
+                arithmetic.infix(types, [left, right], op, column, enclosing)?
+            }
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 return Operand::column(types, column(inner)?);
+            }
+            Expr::Cast { .. } if !arithmetic.reduce_constants => {
+                let Some((value, pretty, diagnostic)) =
+                    arithmetic.text_cast(types, inner, enclosing, preceding)?
+                else {
+                    return Operand::literal(types, inner);
+                };
+                return Ok(Operand {
+                    width: signed_width(&types.types[value.ty().0 as usize].kind)?,
+                    nullable: false,
+                    value,
+                    pretty,
+                    diagnostic,
+                });
+            }
+            Expr::UnaryOp { expr, .. }
+                if !arithmetic.reduce_constants
+                    && matches!(
+                        crate::program::without_parentheses(expr).0,
+                        Expr::Cast { .. }
+                    ) =>
+            {
+                return Err(unsupported("unreduced negated cast in comparison"));
             }
             _ => return Operand::literal(types, inner),
         };
@@ -260,8 +285,8 @@ pub(super) fn bind(
             diagnostic,
         })
     };
-    let mut lhs = operand(left)?;
-    let mut rhs = operand(right)?;
+    let mut lhs = operand(left, None)?;
+    let mut rhs = operand(right, Some(left))?;
     if lhs.width.bits() < rhs.width.bits() {
         lhs.widen(types, rhs.width, left, tokens)?;
     } else if rhs.width.bits() < lhs.width.bits() {
@@ -282,14 +307,16 @@ pub(super) fn bind(
         }
     };
     let (key, arguments, nullable) = match (&lhs.value, &rhs.value) {
-        (TableOperand::Integer { value: a, .. }, TableOperand::Integer { value: b, .. }) => {
+        (TableOperand::Integer { value: a, .. }, TableOperand::Integer { value: b, .. })
+            if arithmetic.reduce_constants =>
+        {
             return Ok(Predicate::Constant {
                 value: constant(a.cmp(b)),
                 pretty,
                 diagnostic,
             });
         }
-        (a, b) if same_integer_expression(a, b) => {
+        (a, b) if arithmetic.reduce_constants && same_integer_expression(a, b) => {
             let equal = constant(std::cmp::Ordering::Equal);
             if !equal || !lhs.nullable {
                 return Ok(Predicate::Constant {

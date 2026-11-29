@@ -188,7 +188,7 @@ impl Grouping {
         // before predicate constants are substituted. DISTINCT substitutes
         // constants in the SELECT list before introducing the aggregate.
         apply_filtered_projection(
-            &mut program.table.type_table,
+            program,
             self.keys.iter_mut().map(|p| &mut p.value),
             predicate,
         );
@@ -207,7 +207,9 @@ impl Grouping {
         let root = program.table.relations;
         let mut values = self.outputs.clone();
         let known = |i: u32| KnownValue::from_project(&self.keys[i as usize].value);
-        substitute(&mut program.table.type_table, &mut values, known);
+        if program.context.options.language.optimization_level >= 2 {
+            substitute(&mut program.table.type_table, &mut values, known);
+        }
         let renamed_constant = explicit
             && identity_keys
             && key_row != view_row

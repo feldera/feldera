@@ -619,6 +619,24 @@ fn constant_folding_respects_the_sql_optimization_level() {
     );
 }
 
+fn calls_named<'a>(
+    s1: &'a serde_json::Value,
+    name: &'a str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    let graph = &s1["expressions"];
+    graph["expressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(move |expr| {
+            let Some(op) = expr["kind"]["operator"].as_u64() else {
+                return false;
+            };
+            let object = graph["operators"][op as usize]["object"].as_u64().unwrap();
+            graph["operator_objects"][object as usize]["key"] == name
+        })
+}
+
 #[test]
 fn time_casts_and_null_arithmetic_with_relational_folding_disabled() {
     let sql = "CREATE VIEW v AS SELECT INTERVAL '1' HOUR + '12:34:56'::TIME AS a, \
@@ -632,18 +650,7 @@ fn time_casts_and_null_arithmetic_with_relational_folding_disabled() {
     );
     let s1: serde_json::Value = serde_json::from_slice(&bound.stdout).unwrap();
     let expressions = s1["expressions"]["expressions"].as_array().unwrap();
-    let operators = s1["expressions"]["operator_objects"].as_array().unwrap();
-    let call = |key: &str| {
-        expressions
-            .iter()
-            .find(|e| {
-                e["kind"]["operator"]
-                    .as_u64()
-                    .is_some_and(|id| operators[id as usize]["key"] == key)
-            })
-            .unwrap()
-    };
-    let cast = call("SqlStdOperatorTable.CAST");
+    let cast = calls_named(&s1, "SqlStdOperatorTable.CAST").next().unwrap();
     assert_eq!(
         cast["position"]["position"]["column"],
         sql.find("SELECT").unwrap() + 1
@@ -651,7 +658,10 @@ fn time_casts_and_null_arithmetic_with_relational_folding_disabled() {
     assert!(expressions.iter().any(|e| e["kind"]["literal"]["value"]
         ["nanoseconds_since_midnight"]
         == 45_296_100_000_000_u64));
-    call("SqlStdOperatorTable.MINUS_DATE");
+    assert_eq!(
+        calls_named(&s1, "SqlStdOperatorTable.MINUS_DATE").count(),
+        1
+    );
     let lowered = invoke_with_args(&["--lower-s1", "test", "abi", "-"], &s1.to_string());
     assert!(
         lowered.status.success(),
@@ -671,8 +681,102 @@ fn time_casts_and_null_arithmetic_with_relational_folding_disabled() {
 }
 
 #[test]
+fn table_projections_retain_unreduced_casts_and_lower_null_arithmetic() {
+    let sql = "CREATE TABLE t(id INT); CREATE VIEW v AS SELECT \
+               id + '2'::BIGINT AS a, CAST(id AS INT) AS b, id * NULL AS c FROM t;";
+    for level in ["0", "1", "2"] {
+        let bound = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            bound.status.success(),
+            "{}",
+            String::from_utf8_lossy(&bound.stderr)
+        );
+        let s1: serde_json::Value = serde_json::from_slice(&bound.stdout).unwrap();
+        let casts = calls_named(&s1, "SqlStdOperatorTable.CAST").count();
+        assert_eq!(casts, if level == "2" { 0 } else { 2 });
+        let output = invoke_with_args(&["--lower-s1", "test", "abi", "-"], &s1.to_string());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let s2: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let project = s2["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let null = &project["function"]["body"]["fields"][2];
+        assert_eq!(null["class"], "DBSPI32Literal");
+        assert!(null.get("value").is_none());
+    }
+}
+
+#[test]
+fn unreduced_filter_keeps_casts_in_the_circuit_and_uses_calcite_sql_in_provenance() {
+    for (predicate, expected_sql) in [
+        ("a <= '3'::INT", "`a` <= _UTF-8'3'"),
+        ("'3'::INT <= a", "_UTF-8'3' <= `a`"),
+        (
+            "a <= '3'::BIGINT",
+            "CAST(`a` AS BIGINT) <= CAST(_UTF-8'3' AS BIGINT)",
+        ),
+    ] {
+        let sql =
+            format!("CREATE TABLE t(a INT); CREATE VIEW v AS SELECT a FROM t WHERE {predicate};");
+        let result = invoke_with_args(&["-O", "1", "--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let s2: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let filter = s2["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPFilterOperator")
+            .unwrap();
+        let sql = filter["provenance"]["relation"]["sql"].as_str().unwrap();
+        assert_eq!(
+            sql.lines().last(),
+            Some(format!("WHERE {expected_sql}").as_str())
+        );
+        assert!(filter["function"]["body"]
+            .to_string()
+            .contains("DBSPCastExpression"));
+    }
+}
+
+#[test]
+fn unreduced_empty_input_needs_no_duplicate_elimination() {
+    for select in [
+        "SELECT DISTINCT a FROM t WHERE FALSE",
+        "SELECT 1 FROM t WHERE FALSE GROUP BY a",
+    ] {
+        let sql = format!("CREATE TABLE t(a INT); CREATE VIEW v AS {select};");
+        let result = invoke_with_args(&["-O", "1", "--emit-s1", "-"], &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let s1: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let kinds: Vec<_> = s1["properties"]["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rel| rel["fields"]["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"filter"));
+        assert!(!kinds.contains(&"aggregate"));
+    }
+}
+
+#[test]
 fn lower_submissions_preserves_runtime_options_and_streaming_sources() {
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     let mut request = json!({"id":"runtime", "submissions":[
         {"sql":"CREATE TABLE t(k INT, v BIGINT)", "many":false, "batch":0},

@@ -8,6 +8,17 @@ use feldera_sql_rel_model::{
 };
 use serde_json::Value;
 
+/// A required Boolean literal owns its generated type until a closure shares it.
+pub(crate) fn boolean_literal(ids: &mut Ids, value: bool) -> Value {
+    let mut ty = ids.generated("DBSPTypeBool");
+    ty["code"] = "BOOL".into();
+    ty["mayBeNull"] = false.into();
+    let mut literal = ids.generated("DBSPBoolLiteral");
+    literal["type"] = ty;
+    literal["value"] = value.into();
+    literal
+}
+
 pub(crate) struct ScalarLiteral {
     pub(crate) digest: String,
     pub(crate) sql: String,

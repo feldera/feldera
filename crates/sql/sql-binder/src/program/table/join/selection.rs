@@ -130,8 +130,7 @@ impl JoinFilter {
         };
         // Bind against the validated output. Pushing the predicate changes
         // field reference types but preserves the result types of its calls.
-        let mut predicate =
-            filter::bind_columns(&mut program.table.type_table, expression, tokens, column)?;
+        let mut predicate = filter::bind_columns(program, expression, tokens, column)?;
         let both = uses.get() == [true, true];
         if both && matches!(clause, Clause::Where(kind) if kind != JoinKind::Inner) {
             return Err(unsupported("join WHERE predicate reads both inputs"));
