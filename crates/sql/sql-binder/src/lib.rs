@@ -1374,6 +1374,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn membership_filters_preserve_the_outer_bag() {
+        use feldera_sql_rel_model::relation_properties::{JoinKind, Properties};
+        for right in [
+            "SELECT * FROM UNNEST(ARRAY[3,5,5])",
+            "SELECT n FROM allowed",
+        ] {
+            let sql = format!(
+                "CREATE TABLE items(n BIGINT, s BIGINT); CREATE TABLE allowed(n BIGINT);
+                CREATE VIEW v AS SELECT n, s FROM items WHERE s IS NOT NULL AND n IN ({right});"
+            );
+            let p = bind_sql("membership".into(), &sql).unwrap();
+            let root = *p.producers.roots.last().unwrap() as usize;
+            let join = p.producers.relations[root].inputs[0] as usize;
+            assert!(matches!(
+                p.properties.relations[join].fields,
+                Properties::Join {
+                    join_kind: JoinKind::Inner,
+                    ..
+                }
+            ));
+            let inputs = &p.producers.relations[join].inputs;
+            assert!(matches!(
+                p.properties.relations[inputs[0] as usize].fields,
+                Properties::Filter { .. }
+            ));
+            assert!(
+                matches!(&p.properties.relations[inputs[1] as usize].fields, Properties::Aggregate {group,calls,..} if group == &[0] && calls.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn lateral_unnest_keeps_left_fields_and_expands_the_selected_collection() {
+        use feldera_sql_rel_model::relation_properties::Properties;
+        let sql = "CREATE TABLE orders(id INT, tags VARCHAR ARRAY);
+            CREATE VIEW v AS SELECT o.id, element, n FROM orders AS o
+            CROSS JOIN UNNEST(o.tags) WITH ORDINALITY AS u(element,n);";
+        let p = bind_sql("unnest".into(), sql).unwrap();
+        assert!(p.properties.relations.iter().any(|r| matches!(&r.fields, Properties::Uncollect {
+            passthrough, collections, ordinality: true,.. } if passthrough == &[0,1] && collections == &[1])));
+        assert!(
+            p.statements
+                .last()
+                .unwrap()
+                .source()
+                .statement_text
+                .contains("UNNEST(`o`.`tags`) WITH ORDINALITY")
+        );
+    }
+
+    #[test]
+    fn constant_false_over_values_keeps_the_projection_type() {
+        use feldera_sql_rel_model::relation_properties::Properties;
+        let sql = "CREATE VIEW v AS SELECT CAST(NULL AS BIGINT) AS n FROM (VALUES (1)) AS u(k) WHERE FALSE;";
+        let p = bind_sql("filtered values".into(), sql).unwrap();
+        let output = p.producers.roots.last().copied().unwrap() as usize;
+        assert!(matches!(
+            p.properties.relations[output].fields,
+            Properties::Values { tuples: 0 }
+        ));
+        assert!(
+            p.catalog
+                .schemas
+                .last()
+                .unwrap()
+                .columns
+                .iter()
+                .any(|c| c.name.name == "n")
+        );
+    }
+
+    #[test]
     fn having_reads_the_grouped_boolean_and_the_projection_reads_the_grouped_minimum() {
         use feldera_sql_rel_model::{
             operators::OperatorObject,

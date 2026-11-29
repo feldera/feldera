@@ -131,6 +131,7 @@ pub(in crate::program) fn bind(
     tokens: &DeclarationTokens<'_>,
     names: &mut super::QueryContext,
     depth: usize,
+    in_set: bool,
 ) -> Result<BoundQuery, Failure> {
     if depth >= ValidationLimits::default().depth {
         return Err(unsupported("set expression exceeds the validation depth"));
@@ -140,19 +141,19 @@ pub(in crate::program) fn bind(
             super::join::bind(program, select, tokens, names, depth + 1)
         }
         SetExpr::Select(select) if derived::has_derived_input(select) => {
-            if depth != 0 {
+            if in_set {
                 return Err(unsupported(
                     "mixed literal and nonliteral set operands require relational simplification",
                 ));
             }
             derived::prepare(program, select, tokens, names)?.append(program)
         }
-        SetExpr::Select(select) => bind_select(program, select, tokens, None),
+        SetExpr::Select(select) => bind_select(program, select, tokens, None, names, depth),
         SetExpr::SetOperation {
             op, set_quantifier, ..
         } => {
             let operation = SetOperation::from_ast(*op, *set_quantifier)?;
-            bind_set(program, operation, body, tokens, names, depth + 1)
+            bind_set(program, operation, body, tokens, names, depth + 1, in_set)
         }
         _ => Err(unsupported("expected SELECT or a positional set operation")),
     }
@@ -165,6 +166,7 @@ fn bind_set(
     tokens: &DeclarationTokens<'_>,
     names: &mut super::QueryContext,
     depth: usize,
+    in_set: bool,
 ) -> Result<BoundQuery, Failure> {
     // Calcite combines a left-associated chain of identical operations into
     // one n-ary relation. EXCEPT preserves the order of the right inputs.
@@ -185,7 +187,7 @@ fn bind_set(
     }
     let values_select = |expr: &SetExpr| expr.as_select().is_some_and(derived::has_derived_input);
     if values_select(left) && operands.iter().all(|operand| values_select(operand)) {
-        if depth != 1 {
+        if in_set {
             return Err(unsupported(
                 "nested sets over VALUES require relational simplification",
             ));
@@ -216,8 +218,10 @@ fn bind_set(
             expr.as_select().expect("table SELECT"),
             tokens,
             Some(&arms[i]),
+            names,
+            depth,
         ),
-        None => bind(program, expr, tokens, names, depth),
+        None => bind(program, expr, tokens, names, depth, true),
     };
     let mut result = bind_operand(program, 0, operands[0])?;
     let mut inputs = vec![result.relation];

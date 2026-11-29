@@ -3,6 +3,7 @@
 mod condition;
 mod projected;
 mod selection;
+mod unnest;
 
 use super::scope::{Field, resolve};
 use super::{
@@ -286,6 +287,16 @@ pub(in crate::program) fn bind(
         separator,
         on,
     } = join_clause(&select.from)?;
+    if crate::program::unnest::is_unnest(right) {
+        let clause = JoinClause {
+            left,
+            right,
+            kind,
+            separator,
+            on,
+        };
+        return unnest::bind(program, select, tokens, context, depth, clause);
+    }
     // Calcite normalizes RIGHT to LEFT and projects the original column order.
     let swapped = kind == JoinKind::Right;
     let physical_kind = if swapped { JoinKind::Left } else { kind };

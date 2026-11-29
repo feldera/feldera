@@ -444,26 +444,13 @@ pub(super) fn projection(
                 let arg =
                     crate::program::array::unary_argument(&name, &arguments, tokens, &position)?;
                 references.check_argument_names(&arguments, tokens)?;
-                let (input, pretty, diagnostic) = column(arg)?;
-                let result = crate::program::collection_length::result_type(
-                    length, types, input.ty, tokens, &position,
-                )?;
-                let display = crate::program::source::SqlDisplay::collection_length(
+                crate::program::collection_length::over_column(
                     length,
-                    &pretty,
-                    &diagnostic,
-                );
-                (
-                    ProjectValue::Call {
-                        registry: CALCITE,
-                        key: length.key,
-                        arguments: vec![TableOperand::Column(input)],
-                        ty: insert_type(types, result),
-                        position: ObjectPosition::user(position),
-                    },
-                    display.pretty,
-                    display.diagnostic,
-                )
+                    types,
+                    column(arg)?,
+                    tokens,
+                    position,
+                )?
             } else if let Some(operation) = ArrayReduction::named(&name) {
                 references.check_argument_names(&arguments, tokens)?;
                 let bound = crate::program::array::reduction::over_table(

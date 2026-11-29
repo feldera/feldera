@@ -457,6 +457,8 @@ pub(super) fn append_uncollect(
     input: u32,
     row: TypeId,
     ordinality: bool,
+    passthrough: std::ops::Range<u32>,
+    collection: u32,
 ) -> u32 {
     let relation = program.table.relations;
     let input_row = program.producers.relations[input as usize].row;
@@ -474,8 +476,8 @@ pub(super) fn append_uncollect(
             outer: false,
             expand_struct_fields: true,
             aliases: Vec::new(),
-            passthrough: Vec::new(),
-            collections: vec![0],
+            passthrough: passthrough.collect(),
+            collections: vec![collection],
         },
         environment,
         Vec::new(),

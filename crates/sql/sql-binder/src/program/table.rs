@@ -21,6 +21,7 @@ pub(super) mod join;
 mod keys;
 mod logic;
 mod map_lookup;
+mod membership;
 pub(super) mod properties;
 mod scope;
 mod searched_case;
@@ -595,11 +596,16 @@ fn bind_select(
     select: &crate::Select,
     tokens: &DeclarationTokens<'_>,
     casts: Option<&[sets::widen::ColumnCast]>,
+    names: &mut QueryContext,
+    depth: usize,
 ) -> Result<BoundQuery, Failure> {
     if aggregate::expressions::needed(select) {
-        return aggregate::expressions::bind(program, select, tokens);
+        return aggregate::expressions::bind(program, select, tokens, names, depth);
     }
     crate::check_select_clauses(select, true)?;
+    if select.selection.as_ref().is_some_and(membership::contains) {
+        return membership::project(program, select, tokens, names, depth, casts);
+    }
     let GroupByExpr::Expressions(groups, _) = &select.group_by else {
         return Err(unsupported("expected ordinary grouping expressions"));
     };

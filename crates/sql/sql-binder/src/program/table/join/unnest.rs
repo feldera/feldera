@@ -1,0 +1,128 @@
+//! A lateral UNNEST expands each input row while retaining its columns.
+use super::{
+    BoundQuery, DeclarationTokens, Failure, Field, Input, JoinClause, Program, QueryText, Select,
+    TableColumn,
+};
+use crate::program::{
+    graph, projected_row,
+    unnest::{Source, from_sql},
+};
+use crate::{Expr, Value, unsupported};
+use feldera_sql_rel_model::relation_properties::JoinKind;
+use sqlparser_064::ast::GroupByExpr;
+
+pub(super) fn bind(
+    program: &mut Program,
+    select: &Select,
+    tokens: &DeclarationTokens,
+    context: &mut super::super::QueryContext,
+    depth: usize,
+    clause: JoinClause<'_>,
+) -> Result<BoundQuery, Failure> {
+    if clause.kind != JoinKind::Inner
+        || clause.on.is_some_and(|e| !matches!(crate::program::without_parentheses(e).0, Expr::Value(v) if matches!(v.value, Value::Boolean(true))))
+        || select.distinct.is_some() || select.selection.is_some()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(keys,_) if keys.is_empty()) {
+        return Err(unsupported("expected an inner UNNEST without filtering or grouping"));
+    }
+    let left = Input::bind(program, clause.left, tokens, context, depth, false)?;
+    let source = Source::parse(clause.right)?;
+    let scope = super::super::ColumnReferences::validated(&left.columns, &left.qualifier);
+    let (collection, pretty, diagnostic) = scope.bind(source.collection)?;
+    let layout = source.fields(program, collection.ty)?;
+    let qualifier = &layout.table.0.name;
+    if *qualifier == left.qualifier {
+        return Err(unsupported("duplicate relation name in UNNEST join"));
+    }
+    let right: Vec<_> = layout
+        .names
+        .iter()
+        .zip(&layout.columns)
+        .map(|((name, _), (_, ty))| TableColumn {
+            name: name.clone(),
+            ty: *ty,
+        })
+        .collect();
+    let fields: Vec<_> = left
+        .columns
+        .iter()
+        .map(|c| (c, &left.qualifier))
+        .chain(right.iter().map(|c| (c, qualifier)))
+        .enumerate()
+        .map(|(index, (column, qualifier))| Field {
+            index,
+            column,
+            qualifier,
+            output: column.ty,
+        })
+        .collect();
+    let projection = super::projection(select, &fields, tokens)?;
+    let render = |quoted, argument| {
+        let columns = super::render_projection(&projection, quoted);
+        let right = from_sql(
+            quoted,
+            argument,
+            source.ordinality,
+            source.alias,
+            &layout.table,
+            &layout.names,
+        );
+        let on = if clause.on.is_some() { " ON TRUE" } else { "" };
+        format!(
+            "{} {columns}\nFROM {}{}{right}{on}",
+            crate::program::select_keyword(select),
+            left.sql(quoted),
+            clause.separator
+        )
+    };
+    let text = QueryText {
+        pretty: render(true, &pretty),
+        diagnostic: render(false, &diagnostic),
+    };
+    // The physical element of an array keeps the source field name. The SQL
+    // alias only names the field in the enclosing SELECT scope.
+    let input = left.scan(program, false, context)?;
+    let row_fields = left
+        .columns
+        .iter()
+        .map(|c| (c.name.name.as_str(), c.ty))
+        .chain(layout.columns.iter().map(|&(name, ty)| {
+            let name = if name == "EXPR$0" {
+                left.columns[collection.field as usize].name.name.as_str()
+            } else {
+                name
+            };
+            (name, ty)
+        }));
+    let row = graph::insert_row_fields(program, row_fields);
+    let mut relation = graph::append_uncollect(
+        program,
+        input,
+        row,
+        source.ordinality,
+        0..left.columns.len() as u32,
+        collection.field,
+    );
+    let output: Vec<_> = projection
+        .iter()
+        .map(|p| (p.name.clone(), p.value.ty()))
+        .collect();
+    if !super::identity_projection(fields.len(), &projection) {
+        let result = projected_row(program, &output);
+        relation = graph::append_project_on(
+            program,
+            relation,
+            row,
+            result,
+            projection.iter().map(|p| &p.value),
+        );
+    }
+    Ok(BoundQuery {
+        relation,
+        fields: output,
+        text,
+        warnings: left.warnings,
+        kind: "SELECT",
+        projection_history: Default::default(),
+    })
+}

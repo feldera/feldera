@@ -17,6 +17,14 @@ use std::ops::ControlFlow;
 
 pub(in crate::program::table) fn needed(select: &Select) -> bool {
     select.having.is_some()
+        || (select
+            .selection
+            .as_ref()
+            .is_some_and(table::membership::contains)
+            && select
+                .projection
+                .iter()
+                .any(|item| Call::from_item(item).is_some()))
         || select.projection.iter().any(|item| {
             let Ok((expr, _)) = table::projection_item(item) else {
                 return false;
@@ -98,6 +106,8 @@ pub(in crate::program::table) fn bind(
     program: &mut Program,
     select: &Select,
     tokens: &DeclarationTokens,
+    names: &mut table::QueryContext,
+    depth: usize,
 ) -> Result<BoundQuery, Failure> {
     let GroupByExpr::Expressions(groups, modifiers) = &select.group_by else {
         return Err(unsupported("unsupported grouping set"));
@@ -202,22 +212,41 @@ pub(in crate::program::table) fn bind(
         .map(|expr| table::bind_operand(program, expr, grouped, tokens))
         .transpose()?;
     let scope = ColumnReferences::validated(&columns, &table.qualifier);
-    let predicate = select
+    let membership = if select
         .selection
         .as_ref()
-        .map(|expr| {
-            filter::bind_columns(program, expr, scope.spelling(), tokens, |expr| {
-                scope.bind(expr)
+        .is_some_and(table::membership::contains)
+    {
+        Some(table::membership::bind(
+            program,
+            select,
+            &table,
+            schema,
+            &columns,
+            tokens,
+            (names, depth),
+        )?)
+    } else {
+        None
+    };
+    let predicate = if membership.is_none() {
+        select
+            .selection
+            .as_ref()
+            .map(|expr| {
+                filter::bind_columns(program, expr, scope.spelling(), tokens, |expr| {
+                    scope.bind(expr)
+                })
             })
-        })
-        .transpose()?;
-    let mut text = table::render_table_query(
-        select,
-        &table,
-        scope,
-        &fields,
-        predicate.as_ref().map(filter::Predicate::render),
-    )?;
+            .transpose()?
+    } else {
+        None
+    };
+    let selection_text = membership
+        .as_ref()
+        .map(|input| input.text())
+        .or_else(|| predicate.as_ref().map(filter::Predicate::render));
+    let mut text = table::render_table_query(select, &table, scope, &fields, selection_text)?;
     aggregate.render_grouping(&mut text);
     let scan_row = graph::insert_row_fields(
         program,
@@ -226,14 +255,13 @@ pub(in crate::program::table) fn bind(
             .map(|column| (column.name.name.as_str(), column.ty)),
     );
     let row = projected_row(program, &group_fields);
-    let (mut relation, scan_required) = aggregate.append(
-        program,
-        super::AggregateInput::table(scan_row, columns.len()),
-        row,
-        &projection,
-        predicate.as_ref(),
-    )?;
-    if scan_required {
+    let input = match &membership {
+        Some(input) => super::AggregateInput::relation(program, input.relation, columns.len()),
+        None => super::AggregateInput::table(scan_row, columns.len()),
+    };
+    let (mut relation, scan_required) =
+        aggregate.append(program, input, row, &projection, predicate.as_ref())?;
+    if scan_required && membership.is_none() {
         if let Some(filter::Predicate::Expression { value, .. }) = &predicate {
             graph::append_table_filter(program, scan_row, value);
         }
@@ -265,6 +293,17 @@ pub(in crate::program::table) fn bind(
             out_row,
             fields.iter().map(|p| &p.value),
         );
+    }
+    aggregate
+        .warnings
+        .extend(crate::program::equality::comparisons(
+            select,
+            &program.table.type_table,
+            tokens,
+            |expr| scope.column_type(expr),
+        )?);
+    if let Some(input) = membership {
+        aggregate.warnings.extend(input.warnings);
     }
     Ok(BoundQuery {
         relation,

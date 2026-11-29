@@ -47,7 +47,11 @@ pub(super) fn prepare(
     tokens: &DeclarationTokens<'_>,
     names: &mut super::QueryContext,
 ) -> Result<ValuesQuery, Failure> {
-    crate::check_select_clauses(select, false)?;
+    crate::check_select_clauses(select, true)?;
+    if !matches!(&select.group_by, sqlparser_064::ast::GroupByExpr::Expressions(keys, _) if keys.is_empty())
+    {
+        return Err(unsupported("aggregate over a literal VALUES table"));
+    }
     let [
         TableWithJoins {
             relation:
@@ -132,10 +136,63 @@ pub(super) fn prepare(
         }
         text
     };
-    let text = QueryText {
+    let mut text = QueryText {
         pretty: render(true),
         diagnostic: render(false),
     };
+    if let Some(selection) = &select.selection {
+        let scope = super::ColumnReferences::validated(&columns, &qualifier.name);
+        let predicate =
+            super::filter::bind_columns(program, selection, scope.spelling(), tokens, |expr| {
+                scope.bind(expr)
+            })?;
+        let (pretty, diagnostic) = predicate.render();
+        text.pretty.push_str(&format!("\nWHERE {pretty}"));
+        text.diagnostic.push_str(&format!("\nWHERE {diagnostic}"));
+        let fields: Vec<_> = projection
+            .iter()
+            .map(|f| (f.name.clone(), f.value.ty()))
+            .collect();
+        let output = crate::program::projected_row(program, &fields);
+        let relation = if matches!(
+            predicate,
+            super::filter::Predicate::Constant { value: false, .. }
+        ) {
+            crate::program::graph::append_values(program, output, 0, Vec::new())?
+        } else {
+            if let Some(name) = physical_name {
+                input[0].0 = name;
+            }
+            let (rows, _) = values::prepare(program, constructor, tokens, &cells, input, None)?;
+            let mut rows = rows.into_literals()?;
+            rows.alias = Some(alias_hint()?);
+            let input_row = rows.row;
+            let relation = rows.append(program)?;
+            let filtered = match predicate {
+                super::filter::Predicate::Constant { .. } => relation,
+                super::filter::Predicate::Expression { value, .. } => {
+                    crate::program::graph::append_filter_on(program, relation, input_row, &value)
+                }
+            };
+            if super::identity_projection(columns.len(), &projection) {
+                filtered
+            } else {
+                crate::program::graph::append_project_on(
+                    program,
+                    filtered,
+                    input_row,
+                    output,
+                    projection.iter().map(|f| &f.value),
+                )
+            }
+        };
+        return Ok(ValuesQuery {
+            rows: values::PreparedRows::Relation(relation),
+            values_source: None,
+            fields,
+            text,
+        });
+    }
     let Some(selected) = selected else {
         let mut projection = projection;
         let fields = projection

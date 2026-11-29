@@ -39,6 +39,28 @@ pub(super) fn result_type(
     Err(tokens.compilation_error(position.clone(), format!("Cannot apply '{name}' to arguments of type '{name}(<{operand}>)'. Supported form(s): {signatures}")))
 }
 
+pub(super) fn over_column(
+    function: CollectionLength,
+    types: &mut TypeTable,
+    (column, pretty, diagnostic): (graph::ProjectInput, String, String),
+    tokens: &DeclarationTokens,
+    position: Coordinates,
+) -> Result<(graph::ProjectValue, String, String), Failure> {
+    let result = result_type(function, types, column.ty, tokens, &position)?;
+    let display = SqlDisplay::collection_length(function, &pretty, &diagnostic);
+    Ok((
+        graph::ProjectValue::Call {
+            registry: crate::frel::CALCITE,
+            key: function.key,
+            arguments: vec![graph::TableOperand::Column(column)],
+            ty: graph::insert_type(types, result),
+            position: ObjectPosition::user(position),
+        },
+        display.pretty,
+        display.diagnostic,
+    ))
+}
+
 pub(super) fn bind(
     program: &mut Program,
     scope: &ConstantScope<'_>,

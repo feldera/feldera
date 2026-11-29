@@ -390,7 +390,7 @@ fn bind_query(
         crate::SetExpr::Select(select) if table::subquery::has_query_input(select) => {
             table::subquery::bind_derived(program, select, tokens, names, depth + 1)
         }
-        _ => table::sets::bind(program, body, tokens, names, 0),
+        _ => table::sets::bind(program, body, tokens, names, depth, false),
     }
 }
 

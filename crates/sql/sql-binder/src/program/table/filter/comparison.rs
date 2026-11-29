@@ -218,17 +218,30 @@ impl<'a> Comparison<'a> {
             let (value, pretty, diagnostic) = match inner {
                 Expr::Function(function) => {
                     let (name, args) = crate::scalar_args(function)?;
-                    if !name.eq_ignore_ascii_case("MOD") {
+                    let position = tokens.call_position(function.name.span(), enclosing)?;
+                    if let Some(length) = feldera_sql_rel_model::operators::CollectionLength::named(
+                        &name.to_ascii_uppercase(),
+                    ) {
+                        let arg = crate::program::array::unary_argument(
+                            length.name,
+                            &args,
+                            tokens,
+                            &position,
+                        )?;
+                        crate::program::collection_length::over_column(
+                            length,
+                            types,
+                            column(arg)?,
+                            tokens,
+                            position,
+                        )?
+                    } else if name.eq_ignore_ascii_case("MOD") {
+                        arithmetic
+                            .modulo(types, &args, column, position)?
+                            .expression
+                    } else {
                         return Err(unsupported("unsupported comparison operand function"));
                     }
-                    arithmetic
-                        .modulo(
-                            types,
-                            &args,
-                            column,
-                            tokens.call_position(function.name.span(), enclosing)?,
-                        )?
-                        .expression
                 }
                 Expr::BinaryOp { left, op, right } => {
                     arithmetic
