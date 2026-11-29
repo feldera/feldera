@@ -1,5 +1,6 @@
 //! Scalar calls over fields of a projected row.
 
+mod array_item;
 mod arrays_overlap;
 mod case;
 mod datetime_constructor;
@@ -110,7 +111,7 @@ impl Operand {
                     [program.expressions.operators[operator.0 as usize].object.0 as usize]
                     == OperatorObject::array_constructor() =>
             {
-                ArrayConstructor::resolve(program, id)
+                ArrayConstructor::resolve_child(program, id, budget, depth)
                     .map(Box::new)
                     .map(Self::Array)
             }
@@ -242,7 +243,7 @@ impl Operand {
             Self::Column(index) => parameter.read_owned(ids, *index),
             Self::Integer(integer) => Ok(integer.lower(ids)),
             Self::Literal(value) => value.lower(ids),
-            Self::Array(array) => array.lower(ids),
+            Self::Array(array) => array.lower(ids, parameter),
             Self::Call(call) => call.lower(ids, parameter),
         }
     }
@@ -295,6 +296,7 @@ enum Call {
     Remainder(Box<remainder::Remainder>),
     DatetimeConstructor(Box<DatetimeConstructor>),
     FloatTest(Box<FloatTest>),
+    ArrayItem(Box<array_item::ArrayItem>),
     ArraysOverlap(Box<ArraysOverlap>),
     NegateNumber(Operand),
     TimeInterval {
@@ -450,6 +452,16 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            ("calcite-s1-fixture", feldera_sql_rel_model::operators::ITEM_KEY, &[array, index]) => {
+                Call::ArrayItem(Box::new(array_item::ArrayItem::resolve(
+                    program,
+                    array,
+                    index,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
             ("calcite-s1-fixture", "SqlStdOperatorTable.SEARCH", &[column, bounds])
                 if matches!(
                     program.table.type_table.types
@@ -661,6 +673,8 @@ impl Computed {
                 program,
                 [left, right],
                 result,
+                budget,
+                child_depth,
             )?)),
             ("feldera-s1-builtins", key, args)
                 if let Some(function) = [
@@ -1103,7 +1117,7 @@ impl Computed {
                 let argument = match (&ty.kind, &node.kind) {
                     (TypeKind::Null {}, ObjectKind::Literal { .. }) => ArrayLengthArgument::Null,
                     (TypeKind::Array { .. }, _) => ArrayLengthArgument::Constructor(Box::new(
-                        ArrayConstructor::resolve(program, arg)?,
+                        ArrayConstructor::resolve_child(program, arg, budget, child_depth)?,
                     )),
                     _ => return Err(Error("expected an ARRAY length operand".into())),
                 };
@@ -1256,6 +1270,7 @@ impl Computed {
             Call::Blackbox(ref arg) => format!("blackbox({})", arg.digest()),
             Call::Json(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
+            Call::ArrayItem(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateNumber(ref value) => format!("-({})", value.digest()),
             Call::Remainder(ref call) => call.digest(),
@@ -1398,6 +1413,7 @@ impl Computed {
             Call::Blackbox(ref arg) => format!("BLACKBOX({})", arg.sql(column, 0)?),
             Call::Json(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
+            Call::ArrayItem(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateNumber(ref value) => format!("- {}", value.sql(column, self.precedence())?),
             Call::Remainder(ref call) => call.sql(column)?,
@@ -1640,7 +1656,7 @@ impl Computed {
                 expr
             }
             Call::ArrayLength { ref argument, .. } => {
-                let value = argument.lower(ids)?;
+                let value = argument.lower(ids, parameter)?;
                 self.apply(ids, argument.function(), vec![value])
             }
             Call::Temporal(ref call) => call.lower(ids, self, parameter)?,
@@ -1681,6 +1697,7 @@ impl Computed {
                 }
             }
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
+            Call::ArrayItem(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,

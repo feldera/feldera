@@ -37,6 +37,20 @@ pub(super) fn projection(
     let mut evaluation_failed = false;
     let mut before_evaluation = None;
     let (value, pretty, diagnostic) = match inner {
+        expr if let Some((array, index)) = crate::program::array::subscript(expr) => {
+            let bound = super::array_item::projection(
+                program,
+                (array, index),
+                references,
+                tokens,
+                ordinal,
+                ObjectPosition::user(tokens.coordinates(tokens.literal_span(expression)?)?),
+            )?;
+            reduced = bound.reduced;
+            evaluation_failed = bound.evaluation_failed;
+            before_evaluation = bound.before_evaluation;
+            bound.expression
+        }
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
             cell.into_projection(types, tokens, expression)?

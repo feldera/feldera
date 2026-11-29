@@ -1,6 +1,8 @@
 //! Type and render scalar literal ARRAY constructors before folding their consumers.
 
 pub(super) mod empty_cast;
+mod item;
+pub(super) use item::{bind as item, fold_index, prevents_fold as item_prevents_fold, subscript};
 mod transform;
 pub(super) use transform::{bind as transform, result_type as transform_result_type};
 
@@ -13,7 +15,7 @@ use super::{
 use crate::{Expr, Failure, unsupported};
 use feldera_sql_rel_model::{
     TypeId, TypeTable,
-    expression_objects::ObjectPosition,
+    expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     literals::{DecimalRounding, LiteralValue},
     operators::{OperatorObject, RuntimeFunction},
@@ -210,6 +212,84 @@ impl LiteralArray {
     }
 }
 
+/// Bind expressions in a homogeneous constructor using the surrounding scalar scope.
+pub(super) fn computed(
+    program: &mut Program,
+    array: &Array,
+    position: Coordinates,
+    mut operand: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
+) -> Result<ConstantOperand, Failure> {
+    let elements = array
+        .elem
+        .iter()
+        .map(|expr| operand(program, expr))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = elements
+        .first()
+        .ok_or_else(|| unsupported("empty ARRAY requires an inferred element type"))?;
+    let types = &mut program.table.type_table;
+    let mut common = types.types[first.ty.0 as usize].clone();
+    for arg in &elements {
+        let ty = &types.types[arg.ty.0 as usize];
+        if ty.kind != common.kind {
+            return Err(unsupported("computed ARRAY elements require a common type"));
+        }
+        common.nullable |= ty.nullable;
+    }
+    let element = graph::insert_type(types, common.clone());
+    let ty = graph::insert_type(
+        &mut program.table.type_table,
+        SqlType {
+            kind: TypeKind::Array {
+                element,
+                cardinality: Cardinality::Unbounded,
+            },
+            nullable: false,
+            origin: Origin::Absent {},
+        },
+    );
+    let render = |quoted| -> Result<String, Failure> {
+        let fields = elements
+            .iter()
+            .map(|element| {
+                let text = if quoted {
+                    &element.display.pretty
+                } else {
+                    &element.display.diagnostic
+                };
+                let ty = &program.table.type_table.types[element.ty.0 as usize];
+                if ty.nullable == common.nullable {
+                    Ok(text.clone())
+                } else {
+                    Ok(format!(
+                        "CAST({text} AS {})",
+                        cast_type(&common.kind, quoted)?
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        Ok(fields.join(", "))
+    };
+    let mut display = SqlDisplay::atom(format!("ARRAY[{}]", render(true)?));
+    display.diagnostic = format!("(ARRAY[{}])", render(false)?);
+    let reduction_changed = elements.iter().any(|element| element.reduction_changed);
+    let roots = elements.into_iter().map(|element| element.root).collect();
+    let root = graph::append_constant_call(
+        program,
+        OperatorObject::array_constructor(),
+        roots,
+        ty,
+        ObjectPosition::user(position),
+    );
+    Ok(ConstantOperand {
+        root,
+        ty,
+        folded: false,
+        reduction_changed,
+        display,
+    })
+}
+
 fn element_value(kind: &TypeKind, value: &LiteralValue) -> Result<LiteralValue, Failure> {
     if let TypeKind::Decimal { scale, .. } = *kind
         && !matches!(value, LiteralValue::Null {})
@@ -272,7 +352,7 @@ fn cast_type(kind: &TypeKind, quoted: bool) -> Result<String, Failure> {
 }
 
 // Calls with these operand types are excluded by ReduceExpressionsRule.
-fn can_fold_elements(kind: &TypeKind) -> bool {
+pub(super) fn can_fold_elements(kind: &TypeKind) -> bool {
     !matches!(
         kind,
         TypeKind::Time { .. }
@@ -291,14 +371,16 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
     let mut candidates = roots.to_vec();
     for root in roots {
         let expr = &program.expressions.expressions[root.0 as usize];
-        if let feldera_sql_rel_model::expression_objects::ObjectKind::Call {
+        if let ObjectKind::Call {
             operator,
             arguments,
         } = &expr.kind
         {
             let object = &program.expressions.operator_objects
                 [program.expressions.operators[operator.0 as usize].object.0 as usize];
-            if RuntimeFunction::ArraySlice.matches(object) {
+            if RuntimeFunction::ArraySlice.matches(object)
+                || matches!(object, OperatorObject::Builtin { key, .. } if key == feldera_sql_rel_model::operators::ITEM_KEY)
+            {
                 candidates.extend(arguments.first());
             } else if RuntimeFunction::ArraysOverlap.matches(object) {
                 candidates.extend(arguments);
@@ -306,16 +388,24 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
         }
     }
     for root in candidates {
-        let expr = &mut program.expressions.expressions[root.0 as usize];
+        let expr = &program.expressions.expressions[root.0 as usize];
         if let TypeKind::Array { element, .. } = types[expr.ty.0 as usize].kind
             && can_fold_elements(&types[element.0 as usize].kind)
-            && let feldera_sql_rel_model::expression_objects::ObjectKind::Call { operator, .. } =
-                expr.kind
+            && let ObjectKind::Call {
+                operator,
+                arguments,
+            } = &expr.kind
+            && arguments.iter().all(|id| {
+                matches!(
+                    program.expressions.expressions[id.0 as usize].kind,
+                    ObjectKind::Literal { .. }
+                )
+            })
             && program.expressions.operator_objects
                 [program.expressions.operators[operator.0 as usize].object.0 as usize]
                 == OperatorObject::array_constructor()
         {
-            expr.position = ObjectPosition::Absent {};
+            program.expressions.expressions[root.0 as usize].position = ObjectPosition::Absent {};
         }
     }
 }

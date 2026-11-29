@@ -16,6 +16,16 @@ pub(in crate::projection) enum ArrayArgument {
 
 impl ArrayArgument {
     pub(in crate::projection) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
+        let mut limits = feldera_sql_rel_model::ValidationLimits::default();
+        Self::resolve_child(program, id, &mut limits.references, limits.depth)
+    }
+
+    pub(in crate::projection) fn resolve_child(
+        program: &Program,
+        id: ExprId,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<Self, Error> {
         Ok(match program.expressions.expressions[id.0 as usize].kind {
             ObjectKind::InputRef { object } => {
                 Self::Column(program.table.objects[object.0 as usize].field as usize)
@@ -26,7 +36,9 @@ impl ArrayArgument {
             ObjectKind::Call { .. } if let Some(cast) = EmptyArrayCast::resolve(program, id)? => {
                 Self::EmptyCast(Box::new(cast))
             }
-            _ => Self::Constructor(Box::new(ArrayConstructor::resolve(program, id)?)),
+            _ => Self::Constructor(Box::new(ArrayConstructor::resolve_child(
+                program, id, budget, depth,
+            )?)),
         })
     }
 
@@ -61,7 +73,7 @@ impl ArrayArgument {
             Self::Column(i) if owned => row.read_cloned(ids, *i),
             Self::Column(i) => row.read(ids, *i),
             Self::Literal(lit) => lit.lower(ids),
-            Self::Constructor(a) => a.lower(ids),
+            Self::Constructor(a) => a.lower(ids, row),
             Self::EmptyCast(a) => Ok(a.lower(ids)),
         }
     }

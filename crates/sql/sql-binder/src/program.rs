@@ -364,6 +364,42 @@ fn bind_query(
     }
 }
 
+/// Calcite evaluates reducible operands in a single project as a batch.
+fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
+    use crate::Expr;
+    let inner = without_parentheses(expr).0;
+    if let Some((_, arg)) = null_test::NullTest::parse(inner) {
+        return batch_fold_fails(arg, scope);
+    }
+    if let Some((array, index)) = array::subscript(inner) {
+        return array::item_prevents_fold(array, index, scope)
+            || batch_fold_fails(array, scope)
+            || batch_fold_fails(index, scope);
+    }
+    if let Expr::Array(array) = inner {
+        return array.elem.iter().any(|arg| batch_fold_fails(arg, scope));
+    }
+    if let Some(arg) = variant_cast::operand_of_cast(inner) {
+        return batch_fold_fails(arg, scope);
+    }
+    if let Expr::Function(call) = inner
+        && let Ok((name, args)) = super::scalar_args(call)
+        && name.eq_ignore_ascii_case("ABS")
+        && let [arg] = args.as_slice()
+    {
+        return batch_fold_fails(arg, scope);
+    }
+    table::Remainder::parse(inner).is_some_and(|op| op.prevents_batch_fold())
+        || numeric_cast::decimal_overflows(inner)
+        || truncation::fold_overflows(inner)
+        || string_slice::fold_fails(inner)
+        || text_function::date_fold_fails(inner)
+        || float_predicate::fold_fails(inner)
+        || matches!(inner, Expr::BinaryOp { .. })
+            && super::bind(inner, scope, 0)
+                .is_ok_and(|bound| super::constant::runtime_error(&bound))
+}
+
 fn constant_select(
     program: &mut Program,
     select: &crate::Select,
@@ -395,37 +431,9 @@ fn constant_select(
     // The reference executor evaluates a project's reducible expressions in one
     // batch. A checked arithmetic failure leaves every candidate unreduced.
     let fold = program.context.options.language.optimization_level >= 2
-        && (projections.len() == 1
-            || !projections.iter().any(|(expr, _)| {
-                let (mut inner, _) = without_parentheses(expr);
-                // Strict runtime calls retain their Rex node, but the reducer
-                // still evaluates their constant operands with the projection.
-                loop {
-                    let operand = if let Some((_, arg)) = null_test::NullTest::parse(inner) {
-                        arg
-                    } else if let Some(arg) = variant_cast::operand_of_cast(inner) {
-                        arg
-                    } else if let super::Expr::Function(call) = inner
-                        && let Ok((name, args)) = super::scalar_args(call)
-                        && name.eq_ignore_ascii_case("ABS")
-                        && let [arg] = args.as_slice()
-                    {
-                        *arg
-                    } else {
-                        break;
-                    };
-                    inner = without_parentheses(operand).0;
-                }
-                table::Remainder::parse(inner).is_some_and(|op| op.prevents_batch_fold())
-                    || numeric_cast::decimal_overflows(inner)
-                    || truncation::fold_overflows(inner)
-                    || string_slice::fold_fails(inner)
-                    || text_function::date_fold_fails(inner)
-                    || float_predicate::fold_fails(inner)
-                    || matches!(inner, super::Expr::BinaryOp { .. })
-                        && super::bind(inner, &scope, 0)
-                            .is_ok_and(|bound| super::constant::runtime_error(&bound))
-            }));
+        && !projections
+            .iter()
+            .any(|(expr, _)| batch_fold_fails(expr, &scope));
     let mut reduced = false;
     for (index, (expr, alias)) in projections.into_iter().enumerate() {
         let ConstantOperand {
@@ -449,7 +457,7 @@ fn constant_select(
         pretty.push(display.pretty);
         diagnostic.push(display.diagnostic);
     }
-    if reduced {
+    if fold && reduced {
         array::replace_folded_constructors(program, &roots);
     }
     let keyword = select_keyword(select);
@@ -630,6 +638,17 @@ fn constant_call(
     use super::{Expr, Spanned};
     use sqlparser_064::keywords::Keyword;
     let (expr, enclosing) = without_parentheses(expr);
+    if let Some((array, index)) = array::subscript(expr) {
+        let position = tokens
+            .coordinates(tokens.parenthesized_span(tokens.literal_span(expr)?, enclosing)?)?;
+        return array::item(program, array, index, position, fold, |program, arg| {
+            if let Some(arithmetic) = table::constant_infix(program, tokens, arg, fold)? {
+                return Ok(arithmetic);
+            }
+            constant_operand(program, scope, tokens, aliases, arg, fold)
+        })
+        .map(Some);
+    }
     if let Some((test, arg)) = null_test::NullTest::parse(expr) {
         return test
             .bind_constant(program, arg, tokens, enclosing, |program| {
@@ -702,9 +721,16 @@ fn constant_call(
         return Ok(Some(operand));
     }
     if let Expr::Array(array) = expr {
-        return array::LiteralArray::parse(array)?
-            .projection(program, tokens, expr, enclosing, fold)
-            .map(Some);
+        let position = tokens.scalar_array_position(expr, enclosing)?;
+        if let Ok(literals) = array::LiteralArray::parse(array) {
+            return literals
+                .projection(program, tokens, expr, enclosing, fold)
+                .map(Some);
+        }
+        return array::computed(program, array, position, |program, arg| {
+            constant_operand(program, scope, tokens, aliases, arg, fold)
+        })
+        .map(Some);
     }
     if let Some(slice) = string_slice::SliceSyntax::parse(expr) {
         return string_slice::bind(program, slice, tokens, enclosing, fold).map(Some);

@@ -70,6 +70,8 @@ impl ArraysOverlap {
         program: &Program,
         ids: [ExprId; 2],
         result: &SqlType,
+        budget: &mut usize,
+        depth: usize,
     ) -> Result<Self, Error> {
         let types = &program.table.type_table;
         let arg_types = ids.map(|id| program.expressions.expressions[id.0 as usize].ty);
@@ -138,8 +140,8 @@ impl ArraysOverlap {
         let [left, right] = ids;
         Ok(Self {
             args: [
-                ArrayArgument::resolve(program, left)?,
-                ArrayArgument::resolve(program, right)?,
+                ArrayArgument::resolve_child(program, left, budget, depth)?,
+                ArrayArgument::resolve_child(program, right, budget, depth)?,
             ],
             call,
         })

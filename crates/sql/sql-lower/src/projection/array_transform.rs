@@ -156,7 +156,7 @@ impl ArrayCall {
             };
         }
         let input = match &self.input {
-            Input::Constructor(array) => array.lower(ids)?,
+            Input::Constructor(array) => array.lower(ids, parameter)?,
             Input::Column(index) => parameter.read_cloned(ids, *index)?,
         };
         if let Action::Apply(function) = self.action {

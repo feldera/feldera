@@ -121,6 +121,8 @@ impl Field {
                     && matches!(
                         ty.kind,
                         TypeKind::Boolean {}
+                            | TypeKind::Date {}
+                            | TypeKind::Uuid {}
                             | TypeKind::Float { .. }
                             | TypeKind::Decimal { .. }
                             | TypeKind::Character { .. }
@@ -180,7 +182,7 @@ impl Field {
         let expression = match self {
             Self::Computed(call) => call.lower(ids, parameter),
             Self::ArrayTransform(call) => call.lower(ids, parameter),
-            Self::Array(array) => array.lower(ids),
+            Self::Array(array) => array.lower(ids, parameter),
             Self::Split(call) => call.lower(ids, parameter),
             Self::ArraySlice(call) => call.lower(ids, parameter),
             Self::Literal(value) => value.lower(ids),
@@ -191,8 +193,9 @@ impl Field {
             }
             Self::Column(i) => parameter.read_owned(ids, *i),
         }?;
-        // The projected tuple owns the result of a cast to a non-Copy type.
-        if expression["class"] == "DBSPCastExpression" && output.column_layout(index).needs_clone()
+        // The projected tuple owns values produced by casts and array reads.
+        if (expression["class"] == "DBSPCastExpression" || expression["opcode"] == "SQL_INDEX")
+            && output.column_layout(index).needs_clone()
         {
             let mut clone = ids.node("DBSPCloneExpression", &expression["position"]);
             clone["type"] = reference(&expression["type"])?;

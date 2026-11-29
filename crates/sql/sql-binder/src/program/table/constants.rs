@@ -171,19 +171,19 @@ fn restore_executor_input(types: &TypeTable, field: &mut Projection) -> Option<P
     Some(std::mem::replace(&mut field.value, original))
 }
 
-/// Substitute known fields inside a remainder before testing its nullness.
-/// Keep the substituted call in Rex until the enclosing batch succeeds.
-fn remainder_nullness(
+/// Evaluate a nested operand with known column values. Keep its original
+/// expression until the surrounding projection has finished reducing.
+fn reduced_operand(
     types: &mut TypeTable,
     value: &mut ProjectValue,
     known: &dyn Fn(u32) -> Option<KnownValue>,
-) -> (Changes, Option<bool>) {
+) -> (Changes, Option<KnownValue>) {
     let mut changes = reduce(types, [&mut *value], known, true);
-    let null = KnownValue::from_project(value).map(|v| matches!(v, KnownValue::Null(_)));
+    let constant = KnownValue::from_project(value);
     if let Some((_, original)) = changes.before_evaluation.pop() {
         *value = original;
     }
-    (changes, null)
+    (changes, constant)
 }
 
 impl KnownValue {
@@ -401,6 +401,35 @@ pub(super) fn reduce<'a>(
                         _ => {}
                     }
                 }
+                if *key == feldera_sql_rel_model::operators::ITEM_KEY
+                    && let [source, index_arg] = arguments.as_mut_slice()
+                {
+                    let constant = match index_arg {
+                        TableOperand::Null(ty) => Some(KnownValue::Null(*ty)),
+                        TableOperand::Integer { ty, value } => Some(KnownValue::Integer {
+                            ty: *ty,
+                            value: *value,
+                        }),
+                        TableOperand::Computed(child) => {
+                            let (nested, constant) = reduced_operand(types, child, &known);
+                            if nested.failed {
+                                changes.failed_fields.push(index);
+                            }
+                            if !nested.substituted.is_empty() {
+                                changes.substituted.push(index);
+                            }
+                            constant
+                        }
+                        _ => None,
+                    };
+                    if let Some(constant) = constant
+                        && let Some(result) =
+                            super::array_item::selected(types, source, constant, *ty)
+                    {
+                        folded.push((index, value, result));
+                    }
+                    continue;
+                }
                 if let Some(test) = crate::program::null_test::NullTest::from_key(key) {
                     if let [TableOperand::Computed(child)] = arguments.as_mut_slice()
                         && matches!(
@@ -411,15 +440,16 @@ pub(super) fn reduce<'a>(
                             }
                         )
                     {
-                        let (nested, null) = remainder_nullness(types, child, &known);
+                        let (nested, constant) = reduced_operand(types, child, &known);
                         if nested.failed {
                             changes.failed_fields.push(index);
                         }
                         if !nested.substituted.is_empty() {
                             changes.substituted.push(index);
                         }
-                        if let Some(null) = null {
-                            let replacement = test.literal(*ty, null);
+                        if let Some(constant) = constant {
+                            let replacement =
+                                test.literal(*ty, matches!(constant, KnownValue::Null(_)));
                             folded.push((index, value, replacement));
                         }
                         continue;

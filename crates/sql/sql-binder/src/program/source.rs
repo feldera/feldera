@@ -358,6 +358,23 @@ impl<'a> DeclarationTokens<'a> {
     pub(super) fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {
         use sqlparser_064::ast::Spanned;
         let (inner, enclosing) = super::without_parentheses(expr);
+        if let Expr::Array(array) = inner {
+            return match &array.quoted_spans {
+                Some(spans) => self.parenthesized_span(spans.source, enclosing),
+                None => self.array_span(array, enclosing),
+            };
+        }
+        if let Some((array, index)) = super::array::subscript(inner) {
+            let left = self.literal_span(array)?;
+            let (index, _) = self.infix_operand(index, 0)?;
+            let next = self.tokens.partition_point(|t| t.span.start < index.end);
+            let close = self
+                .tokens
+                .get(next)
+                .filter(|t| t.token == Token::RBracket)
+                .ok_or_else(|| unsupported("missing closing array subscript bracket"))?;
+            return self.parenthesized_span(left.union(&close.span), enclosing);
+        }
         if let Expr::Function(call) = inner
             && matches!(call.args, sqlparser_064::ast::FunctionArguments::List(_))
         {

@@ -4,8 +4,9 @@
 mod argument;
 pub(super) use argument::ArrayArgument;
 
-use super::{interval_count::cast, literal::ProjectedLiteral};
+use super::{computed::Operand, interval_count::cast, literal::ProjectedLiteral};
 use crate::{
+    closure::RowParameter,
     source_table::{expression_range, ColumnLayout, Ids},
     view::reference,
     Error,
@@ -21,7 +22,7 @@ use serde_json::Value;
 
 pub(crate) struct ArrayConstructor {
     layout: ColumnLayout,
-    elements: Vec<ProjectedLiteral>,
+    elements: Vec<(Operand, bool)>,
     element_nullable: bool,
     position: Value,
     pub(super) digest: String,
@@ -30,6 +31,22 @@ pub(crate) struct ArrayConstructor {
 
 impl ArrayConstructor {
     pub(super) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
+        let mut limits = feldera_sql_rel_model::ValidationLimits::default();
+        Self::resolve_child(program, id, &mut limits.references, limits.depth)
+    }
+
+    pub(super) fn resolve_child(
+        program: &Program,
+        id: ExprId,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<Self, Error> {
+        let child_depth = depth
+            .checked_sub(1)
+            .ok_or_else(|| Error("array constructor exceeds expression depth limit".into()))?;
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| Error("array constructor exceeds expression reference limit".into()))?;
         let expr = &program.expressions.expressions[id.0 as usize];
         let ObjectKind::Call {
             operator,
@@ -62,16 +79,28 @@ impl ArrayConstructor {
         let mut digests = Vec::with_capacity(args.len());
         let mut texts = Vec::with_capacity(args.len());
         for id in args {
-            let cell = ProjectedLiteral::resolve(program, *id)?;
-            let ty = &cell.ty;
+            let expr = &program.expressions.expressions[id.0 as usize];
+            let ty = &types.types[expr.ty.0 as usize];
             if ty.kind != element_type.kind || (ty.nullable && !element_type.nullable) {
                 return Err(Error(
                     "ARRAY element differs from the inferred common type".into(),
                 ));
             }
-            digests.push(cell.digest.clone());
-            texts.push(cell.value.sql.clone());
-            elements.push(cell);
+            let cell = if matches!(expr.kind, ObjectKind::Literal { .. }) {
+                Operand::Literal(Box::new(ProjectedLiteral::resolve(program, *id)?))
+            } else {
+                Operand::resolve(program, *id, budget, child_depth)?
+            };
+            digests.push(cell.digest());
+            let sql = match &cell {
+                Operand::Literal(lit) if lit.has_wrapper() => lit.sql(),
+                _ => cell.sql(
+                    &|_, _| Err(Error("array constructor requires an input column".into())),
+                    0,
+                )?,
+            };
+            texts.push(sql);
+            elements.push((cell, ty.nullable));
         }
         let layout = types
             .column_type(result)
@@ -93,13 +122,13 @@ impl ArrayConstructor {
         array
     }
 
-    pub(super) fn lower(&self, ids: &mut Ids) -> Result<Value, Error> {
+    pub(super) fn lower(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
         let ty = self.layout.node(ids);
         let element = reference(&ty["typeArgs"][0])?;
         let mut data = Vec::with_capacity(self.elements.len());
-        for cell in &self.elements {
-            let literal = cell.lower(ids)?;
-            data.push(if self.element_nullable && !cell.ty.nullable {
+        for (cell, nullable) in &self.elements {
+            let literal = cell.lower(ids, row)?;
+            data.push(if self.element_nullable && !nullable {
                 cast(ids, &self.position, literal, element.clone())
             } else {
                 literal
@@ -139,9 +168,9 @@ impl ArrayLengthArgument {
         }
     }
 
-    pub(super) fn lower(&self, ids: &mut Ids) -> Result<Value, Error> {
+    pub(super) fn lower(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
         if let Self::Constructor(array) = self {
-            return array.lower(ids);
+            return array.lower(ids, row);
         }
         // nullLiteralToNullArray supplies the runtime overload with a nullable NULL ARRAY.
         let element = ids.singleton(feldera_sql_ir::TypeKind::Null, "NULL", true);

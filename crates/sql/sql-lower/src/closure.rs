@@ -181,7 +181,7 @@ impl RowParameter {
     }
 
     pub(super) fn array_element_type(&self, index: usize) -> Result<&Value, Error> {
-        self.ty["type"]["tupFields"][index]["typeArgs"]
+        self.ty["type"]["tupFields"][self.local_column(index)?]["typeArgs"]
             .get(0)
             .ok_or_else(|| Error("expected an array element in the parameter tuple".into()))
     }

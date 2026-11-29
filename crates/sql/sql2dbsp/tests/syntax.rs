@@ -1168,6 +1168,60 @@ fn variant_extraction_is_nullable_for_sql_null_json_null_and_failed_conversions(
 }
 
 #[test]
+fn array_reads_use_one_based_indices_and_borrow_the_input() {
+    let sql = "CREATE TABLE t(a VARCHAR ARRAY, i INT);
+               CREATE VIEW v AS SELECT a[i], ARRAY[4,5][1], ARRAY[4,5][0] FROM t;";
+    for level in ["0", "2"] {
+        let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let fields = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|operator| operator["function"]["body"]["fields"].as_array())
+            .unwrap();
+        assert_eq!(fields[0]["class"], "DBSPCloneExpression");
+        let read = &fields[0]["expression"];
+        assert_eq!(read["opcode"], "SQL_INDEX");
+        assert_eq!(read["left"]["class"], "DBSPFieldExpression");
+        if level == "2" {
+            assert_eq!(fields[1]["source"]["value"], "4");
+            assert_eq!(fields[2]["class"], "DBSPI32Literal");
+            assert!(fields[2].get("value").is_none());
+        } else {
+            assert_eq!(fields[1]["opcode"], "SQL_INDEX");
+            assert_eq!(fields[2]["opcode"], "SQL_INDEX");
+        }
+    }
+}
+
+#[test]
+fn array_subscript_preserves_errors_in_unselected_elements() {
+    let sql = "CREATE VIEW v AS SELECT ARRAY[1 / 0, 2][2], 2 + 3;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["body"]["fields"].as_array())
+        .unwrap();
+    assert_eq!(fields[0]["opcode"], "SQL_INDEX");
+    assert_eq!(fields[0]["left"]["data"][0]["opcode"], "DIV");
+    assert_eq!(fields[1]["opcode"], "ADD");
+}
+
+#[test]
 fn decimal_projection_truncates_toward_zero_and_preserves_siblings_on_overflow() {
     for (literal, fits) in [("-1.29", true), ("-100", false)] {
         let sql = format!("CREATE VIEW v AS SELECT {literal}::DECIMAL(2,1), 2+3;");

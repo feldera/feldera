@@ -122,6 +122,58 @@ impl<'a> Remainder<'a> {
     }
 }
 
+/// Preserve Rex simplification of an integer index even when a sibling
+/// prevents executor reduction of the projection.
+pub(in crate::program) fn constant_infix(
+    program: &mut Program,
+    tokens: &DeclarationTokens,
+    expr: &Expr,
+    fold: bool,
+) -> Result<Option<ConstantOperand>, Failure> {
+    let (Expr::BinaryOp { left, op, right }, enclosing) = without_parentheses(expr) else {
+        return Ok(None);
+    };
+    if !matches!(
+        op,
+        BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+    ) || ![left, right].iter().all(|arg| {
+        Cell::numeric_operand(without_parentheses(arg).0)
+            .is_ok_and(|cell| matches!(cell.kind, TypeKind::Integer { signed: true, .. }))
+    }) {
+        return Ok(None);
+    }
+    let arithmetic = Arithmetic {
+        tokens,
+        reduce_constants: program.context.options.language.optimization_level >= 2,
+    };
+    let bound = arithmetic.infix(
+        &mut program.table.type_table,
+        [left, right],
+        op,
+        |_| Err(unsupported("expected a constant array index")),
+        enclosing,
+    )?;
+    let (value, pretty, diagnostic) = bound.expression;
+    let value = if fold {
+        value
+    } else {
+        bound.before_evaluation.unwrap_or(value)
+    };
+    let folded = matches!(value, ProjectValue::Integer { .. } | ProjectValue::Null(_));
+    let mut display = SqlDisplay::atom(pretty);
+    display.diagnostic = diagnostic;
+    Ok(Some(ConstantOperand {
+        ty: value.ty(),
+        root: compose_expression(program, &value, &[]),
+        folded,
+        reduction_changed: folded,
+        display,
+    }))
+}
+
 impl Arithmetic<'_, '_> {
     pub(super) fn infix(
         &self,

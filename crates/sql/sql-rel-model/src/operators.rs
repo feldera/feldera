@@ -159,6 +159,7 @@ pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompile
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 /// Registry key for Calcite's SPLIT function.
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
+pub const ITEM_KEY: &str = "SqlStdOperatorTable.ITEM";
 pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
 
@@ -311,6 +312,33 @@ impl RuntimeFunction {
             }
         }
     }
+}
+
+/// An array read can return NULL for a missing index or element.
+pub fn array_item_result(
+    types: &TypeTable,
+    array: TypeId,
+    index: TypeId,
+) -> Option<crate::types::SqlType> {
+    use crate::types::{SqlType, TypeKind};
+    let TypeKind::Array { element, .. } = types.types.get(array.0 as usize)?.kind else {
+        return None;
+    };
+    if !matches!(
+        types.types.get(index.0 as usize)?.kind,
+        TypeKind::Integer { signed: true, .. } | TypeKind::Null {}
+    ) {
+        return None;
+    }
+    let element = types.types.get(element.0 as usize)?;
+    // Calcite applies a separate field-nullability rule to structured elements.
+    if matches!(element.kind, TypeKind::Row { .. }) {
+        return None;
+    }
+    Some(SqlType {
+        nullable: true,
+        ..element.clone()
+    })
 }
 
 /// Feldera's three-argument ARRAY_SLICE retains the input element type.

@@ -2,7 +2,8 @@
 
 mod aggregate;
 mod arithmetic;
-pub(super) use arithmetic::Remainder;
+mod array_item;
+pub(super) use arithmetic::{Remainder, constant_infix};
 mod attributes;
 mod compute;
 mod constants;
@@ -726,8 +727,17 @@ fn append_projection(
     width: usize,
     fields: &[Projection],
 ) -> Option<u32> {
-    (!identity_projection(width, fields))
-        .then(|| append_table_project(program, output, input, fields.iter().map(|p| &p.value)))
+    if identity_projection(width, fields) {
+        return None;
+    }
+    let relation = append_table_project(program, output, input, fields.iter().map(|p| &p.value));
+    if fields.iter().any(|p| p.reduced) && !fields.iter().any(|p| p.evaluation_failed) {
+        let roots = program.expressions.relation_uses[relation as usize]
+            .roots
+            .clone();
+        super::array::replace_folded_constructors(program, &roots);
+    }
+    Some(relation)
 }
 
 /// Lookup always uses the table scope. Calcite's query copy for supplementary
@@ -847,7 +857,8 @@ fn bind_field(
 ) -> Result<Projection, Failure> {
     let inner = super::without_parentheses(expression).0;
     let field = match inner {
-        Expr::Cast { .. }
+        Expr::CompoundFieldAccess { .. }
+        | Expr::Cast { .. }
         | Expr::Extract { .. }
         | Expr::IsNull(_)
         | Expr::IsNotNull(_)
