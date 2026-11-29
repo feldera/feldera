@@ -236,7 +236,7 @@ pub(super) fn bind_rows(
     let has_cast = rows
         .iter()
         .flatten()
-        .any(|cell| matches!(cell.text, CellText::CastNull(_)));
+        .any(|cell| matches!(cell.text, CellText::Cast { .. }));
     let mut selected = vec![false; input.len()];
     for &index in &ordinals {
         selected[index] = true;

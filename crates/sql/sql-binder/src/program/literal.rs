@@ -22,7 +22,6 @@ use std::borrow::Cow;
 pub(super) enum CellText {
     Literal(String),
     NumericInterval(super::source::SqlDisplay),
-    CastNull(super::table::TypeSpelling),
     Cast {
         operand: Box<Self>,
         target: super::table::TypeSpelling,
@@ -31,6 +30,14 @@ pub(super) enum CellText {
 }
 
 impl CellText {
+    pub(super) fn cast_null(target: super::table::TypeSpelling, postfix: bool) -> Self {
+        Self::Cast {
+            operand: Box::new(Self::Literal("NULL".into())),
+            target,
+            postfix,
+        }
+    }
+
     pub(super) fn render(&self, quoted: bool) -> Cow<'_, str> {
         match self {
             Self::Literal(text) => Cow::Borrowed(text),
@@ -39,7 +46,6 @@ impl CellText {
             } else {
                 &text.diagnostic
             }),
-            Self::CastNull(ty) => Cow::Owned(format!("CAST(NULL AS {})", ty.spelling(quoted))),
             Self::Cast {
                 operand,
                 target,
@@ -235,7 +241,7 @@ impl Cell {
         match expr {
             Expr::Nested(expr) => Self::parse(expr),
             Expr::Cast {
-                kind: CastKind::Cast,
+                kind: syntax @ (CastKind::Cast | CastKind::DoubleColon),
                 expr,
                 data_type,
                 format: None,
@@ -244,7 +250,7 @@ impl Cell {
                 Ok(Self {
                     kind,
                     value: LiteralValue::Null {},
-                    text: CellText::CastNull(ty),
+                    text: CellText::cast_null(ty, *syntax == CastKind::DoubleColon),
                 })
             }
             Expr::Identifier(ident)

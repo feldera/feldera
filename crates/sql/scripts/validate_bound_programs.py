@@ -785,6 +785,13 @@ CASES = {
                           " CAST(NULL AS TIME) AS t, CAST(NULL AS UUID) AS u;",
     "cast_null_aliases": "CREATE VIEW v AS SELECT CAST((NULL) AS INT2) AS i,"
                          " CAST(NULL AS TEXT) AS s, CAST(NULL AS BYTEA) AS b, UNKNOWN AS flag;",
+    "postfix_null": "CREATE VIEW v AS SELECT (NULL)::INT2 AS i, NULL::DECIMAL(12,2) AS n,"
+                    " NULL::DATE AS d, NULL::VARCHAR(4) AS s, NULL::INT ARRAY AS a;",
+    "postfix_null_slice": "CREATE VIEW v AS SELECT"
+                          " ARRAY_SLICE(ARRAY[1,2], CAST(1 AS SMALLINT), NULL::BIGINT) AS a;",
+    "postfix_null_values": "CREATE VIEW v(i, s) AS VALUES (NULL::BIGINT, 'a'), (2, NULL::VARCHAR(3));",
+    "postfix_null_insert": "CREATE TABLE t(i BIGINT, s VARCHAR(12));"
+                           " INSERT INTO t VALUES (1, NULL::VARCHAR(2)), (NULL::SMALLINT, 'b');",
     "cast_null_insert": "CREATE TABLE t(k BIGINT, s VARCHAR(12), b BOOLEAN);"
                         " INSERT INTO t VALUES (1, 'x', TRUE), (CAST(NULL AS SMALLINT), 'abc', UNKNOWN),"
                         " (2147483648, CAST(NULL AS VARCHAR(8)), NULL); CREATE VIEW v AS SELECT * FROM t;",

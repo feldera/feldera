@@ -51,7 +51,7 @@ pub(super) fn bind(
         // With two unknowns it also infers that type for the value.
         let ty = DataType::Decimal(ExactNumberInfo::PrecisionAndScale(38, 19));
         let (kind, text) = null_cast_type(&ty)?;
-        scale.text = CellText::CastNull(text);
+        scale.text = CellText::cast_null(text, false);
         if matches!(value.kind, TypeKind::Null {}) {
             value.kind = kind;
             value.display = SqlDisplay::literal(&scale.text);

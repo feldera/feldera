@@ -507,15 +507,11 @@ fn composite_null_cast(
     {
         let (ty, spelling) =
             table::bind_null_cast(&mut program.table.type_table, aliases, data_type)?;
-        let cast = |quoted| match kind {
-            sqlparser_064::ast::CastKind::Cast => {
-                format!("CAST(NULL AS {})", spelling.spelling(quoted))
-            }
-            _ => format!("(NULL :: {})", spelling.spelling(quoted)),
-        };
-        let mut display = source::SqlDisplay::atom(cast(true));
-        display.diagnostic = cast(false);
-        return Ok(Some((ty, display)));
+        let text = literal::CellText::cast_null(
+            spelling,
+            *kind == sqlparser_064::ast::CastKind::DoubleColon,
+        );
+        return Ok(Some((ty, source::SqlDisplay::literal(&text))));
     }
     Ok(None)
 }
