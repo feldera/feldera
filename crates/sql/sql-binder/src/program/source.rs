@@ -424,6 +424,22 @@ impl<'a> DeclarationTokens<'a> {
         ))
     }
 
+    /// Calcite parses an unparenthesized chain in one expression list. A
+    /// postfix cast in a later comparison inherits the start of that list.
+    pub(super) fn infix_chain_position(
+        &self,
+        first: &Expr,
+        term: &Expr,
+    ) -> Result<Option<Coordinates>, Failure> {
+        let (span, extends_to_start) = self.infix_operand(term, 0)?;
+        if !extends_to_start {
+            return Ok(None);
+        }
+        let (start, _) = self.infix_operand(first, 0)?;
+        self.coordinates(self.include_preceding(start.union(&span)))
+            .map(Some)
+    }
+
     /// A bare postfix cast extends Calcite's infix range to the
     /// preceding token. Parentheses around the cast or call delimit it.
     pub(super) fn arithmetic_position(

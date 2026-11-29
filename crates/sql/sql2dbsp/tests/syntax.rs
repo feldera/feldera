@@ -785,6 +785,84 @@ fn boolean_projections_preserve_nullable_types_and_reduce_repeated_terms() {
 }
 
 #[test]
+fn disjoint_integer_bounds_preserve_nulls_and_endpoint_order() {
+    let sql = "CREATE TABLE t(i INT); CREATE VIEW v AS
+               SELECT (i >= 5) OR (0 > i) AS outside FROM t;";
+    for level in ["0", "2"] {
+        let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let map = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let expression = &map["function"]["body"]["fields"][0];
+        assert_eq!(expression["type"]["mayBeNull"], true);
+        assert_eq!(expression["opcode"], "OR");
+        if level == "0" {
+            assert_eq!(expression["left"]["opcode"], "GTE");
+            assert_eq!(expression["right"]["left"]["value"], "0");
+        } else {
+            assert_eq!(expression["left"]["opcode"], "LT");
+            assert_eq!(expression["left"]["right"]["value"], "0");
+            assert_eq!(expression["right"]["opcode"], "GTE");
+            assert_eq!(expression["right"]["right"]["value"], "5");
+        }
+    }
+}
+
+#[test]
+fn filter_comparison_spans_follow_the_infix_expression_list() {
+    let prefix = "CREATE TABLE t(i BIGINT); CREATE VIEW v AS SELECT i FROM t WHERE ";
+    for (predicate, op, expected_root, expected_right) in [
+        ("((i > 1 AND i < 4))", "AND", "i > 1 AND i < 4", "i < 4"),
+        (
+            "i < 0 OR i > 5::BIGINT",
+            "OR",
+            "WHERE i < 0 OR i > 5::BIGINT",
+            "WHERE i < 0 OR i > 5::BIGINT",
+        ),
+        (
+            "(i < 0 OR (i > 5::BIGINT))",
+            "OR",
+            "(i < 0 OR (i > 5::BIGINT))",
+            "(i > 5::BIGINT)",
+        ),
+    ] {
+        let sql = format!("{prefix}{predicate};");
+        let result = invoke_with_args(&["-O", "0", "--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let filter = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["class"] == "DBSPFilterOperator")
+            .unwrap();
+        let condition = &filter["function"]["body"]["source"];
+        assert_eq!(condition["opcode"], op);
+        for (expr, expected) in [
+            (condition, expected_root),
+            (&condition["right"], expected_right),
+        ] {
+            let start = expr["position"]["start_column"].as_u64().unwrap() as usize - 1;
+            let end = expr["position"]["end_column"].as_u64().unwrap() as usize;
+            assert_eq!(&sql[start..end], expected);
+        }
+    }
+}
+
+#[test]
 fn binary_slice_uses_nullable_column_indices_and_preserves_cast_origin() {
     let sql = "CREATE TABLE t(b VARBINARY NOT NULL, i SMALLINT, j BIGINT NOT NULL); CREATE VIEW v AS SELECT SUBSTRING(b FROM i FOR j) AS s FROM t;";
     for level in ["0", "2"] {

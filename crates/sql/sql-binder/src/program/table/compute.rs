@@ -167,6 +167,23 @@ pub(super) fn projection(
                 format!("({diagnostic} {})", test.sql),
             )
         }
+        expr if let Some((bounds, op)) = super::filter::integer_bounds(expr) => {
+            let spelling = if references.written_only {
+                super::filter::QuerySpelling::Parsed
+            } else {
+                super::filter::QuerySpelling::Validated
+            };
+            let (value, text) = super::filter::bind_integer_bounds(
+                types,
+                bounds,
+                op,
+                enclosing,
+                spelling,
+                &arithmetic,
+                &column,
+            )?;
+            (value, text.pretty, text.diagnostic)
+        }
         Expr::BinaryOp {
             op: sqlparser_064::ast::BinaryOperator::And | sqlparser_064::ast::BinaryOperator::Or,
             ..

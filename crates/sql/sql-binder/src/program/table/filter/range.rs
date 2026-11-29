@@ -1,4 +1,4 @@
-//! Calcite intersects comparisons on the same column into one Rex predicate.
+//! Combine ordered comparisons on one integer column into a Rex predicate.
 
 use super::{ProjectInput, ProjectValue, TableOperand};
 use crate::{Failure, frel::CALCITE, unsupported};
@@ -6,6 +6,7 @@ use feldera_sql_rel_model::{
     TypeId,
     expression_objects::ObjectPosition,
     literals::{Literal, LiteralValue},
+    operators::BooleanConnective,
     search::{SearchBound, SearchRange},
     source::Origin,
 };
@@ -102,13 +103,10 @@ pub(in crate::program::table) enum Context {
     Join,
 }
 
-/// A filter accumulates bounds in encounter order. A join simplifies its ON
-/// terms before pushing them, preserving the surviving term's source range.
-pub(in crate::program::table) fn intersect(
-    left: &ProjectValue,
-    right: &ProjectValue,
-    context: Context,
-) -> Result<Option<ProjectValue>, Failure> {
+fn comparisons<'a>(
+    left: &'a ProjectValue,
+    right: &'a ProjectValue,
+) -> Result<(Comparison<'a>, Comparison<'a>, ObjectPosition), Failure> {
     let (Some(a), Some(b)) = (Comparison::read(left), Comparison::read(right)) else {
         return Err(unsupported("expected two integer column bounds"));
     };
@@ -119,8 +117,6 @@ pub(in crate::program::table) fn intersect(
     {
         return Err(unsupported("expected bounds on one integer column"));
     }
-    let (a_lower, a_closed) = a.bound()?;
-    let (b_lower, b_closed) = b.bound()?;
     let (
         ObjectPosition::Present {
             position: first, ..
@@ -138,6 +134,82 @@ pub(in crate::program::table) fn intersect(
         position: span,
         internal: None,
     };
+    Ok((a, b, position))
+}
+
+fn search(
+    operand: &Comparison<'_>,
+    ty: TypeId,
+    position: ObjectPosition,
+    ranges: Vec<SearchRange>,
+) -> ProjectValue {
+    ProjectValue::Call {
+        registry: CALCITE,
+        key: "SqlStdOperatorTable.SEARCH",
+        arguments: vec![
+            operand.operand.clone(),
+            TableOperand::SearchRanges {
+                ty: operand.literal_type,
+                ranges,
+            },
+        ],
+        ty,
+        position,
+    }
+}
+
+/// Build the intersection or union of two half-lines when both endpoints
+/// survive simplification. Keep the first written operand's implicit cast.
+pub(super) fn two_sided(
+    left: &ProjectValue,
+    right: &ProjectValue,
+    op: BooleanConnective,
+) -> Result<ProjectValue, Failure> {
+    let (a, b, position) = comparisons(left, right)?;
+    let (a_lower, a_closed) = a.bound()?;
+    let (b_lower, b_closed) = b.bound()?;
+    if a_lower == b_lower {
+        return Err(unsupported("expected a lower and an upper integer bound"));
+    }
+    let (lower, upper, lower_closed, upper_closed) = if a_lower {
+        (&a, &b, a_closed, b_closed)
+    } else {
+        (&b, &a, b_closed, a_closed)
+    };
+    let ranges = match op {
+        BooleanConnective::And if lower.literal < upper.literal => vec![SearchRange {
+            lower: lower.endpoint(lower_closed),
+            upper: upper.endpoint(upper_closed),
+        }],
+        BooleanConnective::Or if upper.literal < lower.literal => vec![
+            SearchRange {
+                lower: SearchBound::Unbounded {},
+                upper: upper.endpoint(upper_closed),
+            },
+            SearchRange {
+                lower: lower.endpoint(lower_closed),
+                upper: SearchBound::Unbounded {},
+            },
+        ],
+        _ => {
+            return Err(unsupported(
+                "integer bounds simplify to a point, a constant or a null test",
+            ));
+        }
+    };
+    Ok(search(&a, left.ty(), position, ranges))
+}
+
+/// A filter accumulates bounds in encounter order. A join simplifies its ON
+/// terms before pushing them, preserving the surviving term's source range.
+pub(in crate::program::table) fn intersect(
+    left: &ProjectValue,
+    right: &ProjectValue,
+    context: Context,
+) -> Result<Option<ProjectValue>, Failure> {
+    let (a, b, position) = comparisons(left, right)?;
+    let (a_lower, a_closed) = a.bound()?;
+    let (b_lower, b_closed) = b.bound()?;
     let compare = |key, position| ProjectValue::Call {
         registry: CALCITE,
         key,
@@ -195,17 +267,5 @@ pub(in crate::program::table) fn intersect(
         lower: lower.endpoint(lower_closed),
         upper: upper.endpoint(upper_closed),
     };
-    Ok(Some(ProjectValue::Call {
-        registry: CALCITE,
-        key: "SqlStdOperatorTable.SEARCH",
-        arguments: vec![
-            a.operand.clone(),
-            TableOperand::SearchRanges {
-                ty: a.literal_type,
-                ranges: vec![range],
-            },
-        ],
-        ty: left.ty(),
-        position,
-    }))
+    Ok(Some(search(&a, left.ty(), position, vec![range])))
 }

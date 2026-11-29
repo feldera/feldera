@@ -13,6 +13,7 @@ use crate::{
 };
 use feldera_sql_rel_model::{
     expression_objects::ObjectPosition,
+    operators::BooleanConnective,
     source::Origin,
     types::{SqlType, TypeKind},
 };
@@ -131,6 +132,97 @@ pub(super) enum QuerySpelling {
     Validated,
 }
 
+pub(super) fn integer_bounds(expr: &Expr) -> Option<([&Expr; 2], BooleanConnective)> {
+    let Expr::BinaryOp { left, op, right } = expr else {
+        return None;
+    };
+    let op = match op {
+        BinaryOperator::And => BooleanConnective::And,
+        BinaryOperator::Or => BooleanConnective::Or,
+        _ => return None,
+    };
+    let operands = [left.as_ref(), right.as_ref()];
+    let ordered = operands.iter().all(|e| {
+        matches!(
+            crate::program::without_parentheses(e).0,
+            Expr::BinaryOp {
+                op: BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                ..
+            }
+        )
+    });
+    ordered.then_some((operands, op))
+}
+
+pub(super) fn bind_integer_bounds(
+    types: &mut feldera_sql_rel_model::TypeTable,
+    [left, right]: [&Expr; 2],
+    op: BooleanConnective,
+    enclosing: usize,
+    spelling: QuerySpelling,
+    arithmetic: &super::arithmetic::Arithmetic<'_, '_>,
+    column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+) -> Result<(ProjectValue, QueryText), Failure> {
+    let mut term = |expr: &Expr| {
+        let (Expr::BinaryOp { left, op, right }, parens) =
+            crate::program::without_parentheses(expr)
+        else {
+            return Err(unsupported("expected an integer comparison"));
+        };
+        match comparison::bind(
+            types,
+            [left, right],
+            op,
+            column,
+            arithmetic,
+            parens,
+            spelling,
+        )? {
+            Predicate::Expression {
+                value,
+                pretty,
+                diagnostic,
+            } => Ok((value, QueryText { pretty, diagnostic })),
+            _ => Err(unsupported("expected a comparison on a column")),
+        }
+    };
+    let (lhs, lhs_text) = term(left)?;
+    let (mut rhs, rhs_text) = term(right)?;
+    if let ProjectValue::Call { position, .. } = &mut rhs
+        && let Some(span) = arithmetic.tokens.infix_chain_position(left, right)?
+    {
+        *position = ObjectPosition::user(span);
+    }
+    let value = if arithmetic.reduce_constants {
+        range::two_sided(&lhs, &rhs, op)?
+    } else {
+        let nullable =
+            types.types[lhs.ty().0 as usize].nullable || types.types[rhs.ty().0 as usize].nullable;
+        ProjectValue::Call {
+            registry: CALCITE,
+            key: op.key(),
+            ty: insert_type(types, boolean(nullable)),
+            arguments: vec![lhs.into(), rhs.into()],
+            position: ObjectPosition::user(
+                arithmetic
+                    .tokens
+                    .arithmetic_position(left, right, enclosing)?,
+            ),
+        }
+    };
+    let op = op.sql();
+    Ok((
+        value,
+        QueryText {
+            pretty: format!("{} {op} {}", lhs_text.pretty, rhs_text.pretty),
+            diagnostic: format!("({} {op} {})", lhs_text.diagnostic, rhs_text.diagnostic),
+        },
+    ))
+}
+
 pub(super) fn bind_columns(
     program: &mut feldera_sql_rel_model::program::Program,
     expression: &Expr,
@@ -240,6 +332,19 @@ pub(super) fn bind_columns(
                 format!("{pretty} IS TRUE"),
                 format!("({diagnostic} IS TRUE)"),
             )
+        }
+        expr if let Some((bounds, op)) = integer_bounds(expr)
+            && (!reduce || op == BooleanConnective::Or) =>
+        {
+            // SqlToRel rebuilds the WHERE conjunction from its terms.
+            let enclosing = if op == BooleanConnective::And {
+                0
+            } else {
+                enclosing
+            };
+            let (value, text) =
+                bind_integer_bounds(types, bounds, op, enclosing, spelling, &arithmetic, &column)?;
+            (value, text.pretty, text.diagnostic)
         }
         Expr::BinaryOp {
             op: BinaryOperator::Or,

@@ -150,6 +150,8 @@ impl Predicate {
             "SqlStdOperatorTable.IS_NULL"
                 | "SqlStdOperatorTable.IS_NOT_NULL"
                 | "SqlStdOperatorTable.SEARCH"
+                | "SqlStdOperatorTable.AND"
+                | "SqlStdOperatorTable.OR"
         ) && super::integer::comparison(key).is_none()
         {
             return Err(Error("unsupported comparison operator".into()));

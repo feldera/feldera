@@ -77,7 +77,11 @@ impl Logic {
         for (operand, _) in &self.operands {
             let sql = operand.sql(column, 0)?;
             let nested_or = matches!(operand, Operand::Call(call)
-                if matches!(&call.call, super::Call::Logic(logic) if logic.connective == BooleanConnective::Or));
+            if match &call.call {
+                super::Call::Logic(logic) => logic.connective == BooleanConnective::Or,
+                super::Call::Search(range) => range.is_disjunction(),
+                _ => false,
+            });
             operands.push(if self.connective == BooleanConnective::And && nested_or {
                 format!("({sql})")
             } else {

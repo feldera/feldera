@@ -1,4 +1,4 @@
-//! Expand a bounded integer SEARCH into the two comparisons that DBSP evaluates.
+//! Lower integer SEARCH intervals and their complements to ordered comparisons.
 
 use super::Operand;
 use crate::{closure::RowParameter, integer::SignedInteger, source_table::Ids, Error};
@@ -7,8 +7,9 @@ use feldera_sql_rel_model::{
     expression_objects::ObjectKind,
     expressions::ExprId,
     literals::LiteralValue,
+    operators::BooleanConnective,
     program::Program,
-    search::{SearchBound, UnknownAs},
+    search::{SearchBound, SearchRange, UnknownAs},
     types::{IntegerWidth, SqlType, TypeKind},
 };
 use serde_json::Value;
@@ -35,6 +36,15 @@ impl Endpoint {
         })
     }
 
+    fn comparison(&self, lower: bool) -> (&'static str, &'static str) {
+        match (lower, self.closed) {
+            (true, true) => (">=", "GTE"),
+            (true, false) => (">", "GT"),
+            (false, true) => ("<=", "LTE"),
+            (false, false) => ("<", "LT"),
+        }
+    }
+
     fn digest(&self) -> String {
         match self.value.width {
             IntegerWidth::I64 => format!("{}L:BIGINT", self.value.value),
@@ -46,8 +56,9 @@ impl Endpoint {
 pub(super) struct IntegerRange {
     operand: Operand,
     nullable: bool,
-    lower: Endpoint,
-    upper: Endpoint,
+    first: Endpoint,
+    second: Endpoint,
+    connective: BooleanConnective,
 }
 
 impl IntegerRange {
@@ -68,9 +79,6 @@ impl IntegerRange {
         else {
             return Err(Error("expected a NULL-preserving SEARCH argument".into()));
         };
-        let [range] = ranges.as_slice() else {
-            return Err(Error("expected one contiguous SEARCH range".into()));
-        };
         let ty = &program.table.type_table.types[expression.ty.0 as usize];
         let TypeKind::Integer {
             signed: true,
@@ -85,9 +93,24 @@ impl IntegerRange {
         {
             return Err(Error("inconsistent SEARCH range or result type".into()));
         }
-        let lower = Endpoint::read(&range.lower, width)?;
-        let upper = Endpoint::read(&range.upper, width)?;
-        if lower.value.value >= upper.value.value {
+        let (first, second, connective) = match ranges.as_slice() {
+            [range] => (&range.lower, &range.upper, BooleanConnective::And),
+            [SearchRange {
+                lower: SearchBound::Unbounded {},
+                upper,
+            }, SearchRange {
+                lower,
+                upper: SearchBound::Unbounded {},
+            }] => (upper, lower, BooleanConnective::Or),
+            _ => {
+                return Err(Error(
+                    "expected a bounded integer interval or its complement".into(),
+                ))
+            }
+        };
+        let first = Endpoint::read(first, width)?;
+        let second = Endpoint::read(second, width)?;
+        if first.value.value >= second.value.value {
             return Err(Error(
                 "expected a SEARCH range with distinct endpoints".into(),
             ));
@@ -105,25 +128,54 @@ impl IntegerRange {
         Ok(Self {
             operand,
             nullable: ty.nullable,
-            lower,
-            upper,
+            first,
+            second,
+            connective,
         })
     }
 
+    pub(super) fn is_disjunction(&self) -> bool {
+        self.connective == BooleanConnective::Or
+    }
+
     pub(super) fn digest(&self) -> String {
-        let open = if self.lower.closed { '[' } else { '(' };
-        let close = if self.upper.closed { ']' } else { ')' };
-        let suffix = if self.lower.value.width == IntegerWidth::I32 {
+        let first = self.first.digest();
+        let second = self.second.digest();
+        let open = |closed| if closed { '[' } else { '(' };
+        let close = |closed| if closed { ']' } else { ')' };
+        let intervals = if self.is_disjunction() {
+            format!(
+                "(-∞..{first}{}, {}{second}..+∞)",
+                close(self.first.closed),
+                open(self.second.closed)
+            )
+        } else {
+            format!(
+                "{}{first}..{second}{}",
+                open(self.first.closed),
+                close(self.second.closed)
+            )
+        };
+        let suffix = if self.first.value.width == IntegerWidth::I32 {
             String::new()
         } else {
-            format!(":{}", self.lower.value.sql_type())
+            format!(":{}", self.first.value.sql_type())
         };
         format!(
-            "SEARCH({}, Sarg[{open}{}..{}{close}]{suffix})",
-            self.operand.digest(),
-            self.lower.digest(),
-            self.upper.digest()
+            "SEARCH({}, Sarg[{intervals}]{suffix})",
+            self.operand.digest()
         )
+    }
+
+    fn comparisons(&self) -> [(&Endpoint, &'static str, &'static str); 2] {
+        [
+            (&self.first, !self.is_disjunction()),
+            (&self.second, self.is_disjunction()),
+        ]
+        .map(|(endpoint, lower)| {
+            let (symbol, opcode) = endpoint.comparison(lower);
+            (endpoint, symbol, opcode)
+        })
     }
 
     pub(super) fn sql(
@@ -131,11 +183,12 @@ impl IntegerRange {
         field: &impl Fn(usize, u8) -> Result<String, Error>,
     ) -> Result<String, Error> {
         let column = self.operand.sql(field, 2)?;
-        let lower = if self.lower.closed { ">=" } else { ">" };
-        let upper = if self.upper.closed { "<=" } else { "<" };
+        let [(first, left, _), (second, right, _)] = self.comparisons();
         Ok(format!(
-            "{column} {lower} {} AND {column} {upper} {}",
-            self.lower.value.value, self.upper.value.value
+            "{column} {left} {} {} {column} {right} {}",
+            first.value.value,
+            self.connective.sql(),
+            second.value.value
         ))
     }
 
@@ -151,18 +204,8 @@ impl IntegerRange {
         };
         let mut both = ids.node("DBSPBinaryExpression", position);
         both["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
-        for (field, endpoint, opcode) in [
-            (
-                "left",
-                &self.lower,
-                if self.lower.closed { "GTE" } else { "GT" },
-            ),
-            (
-                "right",
-                &self.upper,
-                if self.upper.closed { "LTE" } else { "LT" },
-            ),
-        ] {
+        for (field, (endpoint, _, opcode)) in ["left", "right"].into_iter().zip(self.comparisons())
+        {
             let mut comparison = ids.node("DBSPBinaryExpression", position);
             comparison["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
             comparison["left"] = self.operand.lower(ids, row)?;
@@ -170,7 +213,7 @@ impl IntegerRange {
             comparison["opcode"] = opcode.into();
             both[field] = comparison;
         }
-        both["opcode"] = "AND".into();
+        both["opcode"] = self.connective.sql().into();
         Ok(both)
     }
 }
