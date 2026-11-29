@@ -2304,6 +2304,8 @@ fn exists_join_preserves_outer_rows_and_shares_identical_table_scans() {
             ("EXISTS (SELECT DISTINCT b FROM s WHERE b=1)", 1, 2),
             ("EXISTS (SELECT 1 FROM t WHERE i IS NULL)", 1, 1),
             ("EXISTS (SELECT 1 FROM t AS other_t)", 1, 2),
+            ("EXISTS (SELECT t.i FROM s WHERE b=t.i)", 1, 2),
+            ("NOT EXISTS (SELECT t.i FROM s WHERE t.i=b)", 1, 2),
         ] {
             let sql = format!(
                 "CREATE TABLE t(i INT); CREATE TABLE s(b INT); CREATE VIEW v AS SELECT i FROM t WHERE {predicate};"
@@ -2321,6 +2323,36 @@ fn exists_join_preserves_outer_rows_and_shares_identical_table_scans() {
             assert_eq!(count("LogicalAggregate"), aggregates, "{sql}");
             assert_eq!(count("LogicalJoin"), 1, "{sql}");
         }
+    }
+}
+
+#[test]
+fn correlated_exists_pushes_the_outer_expression_and_keeps_the_join_key() {
+    let sql = "CREATE TABLE t(a INT, k INT, unused INT); CREATE TABLE s(b INT);
+               CREATE VIEW v AS SELECT a+1 FROM t WHERE EXISTS (SELECT t.k FROM s WHERE b=t.k);";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let relations = checkpoint["calcite_plan"]["v"]["rels"].as_array().unwrap();
+        let join = relations
+            .iter()
+            .find(|r| r["relOp"] == "LogicalJoin")
+            .unwrap();
+        let input = relations
+            .iter()
+            .find(|r| r["id"] == join["inputs"][0])
+            .unwrap();
+        assert_eq!(input["fields"], serde_json::json!(["k", "EXPR$0"]));
+        let operators = checkpoint["circuit"]["allOperators"].as_array().unwrap();
+        assert!(operators
+            .iter()
+            .filter_map(|op| op["provenance"]["relation"]["sql"].as_str())
+            .any(|sql| sql.contains("INNER JOIN") && sql.contains("`a` + 1 AS `EXPR$0`")));
     }
 }
 

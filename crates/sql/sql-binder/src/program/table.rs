@@ -578,8 +578,9 @@ fn bind_select(
     };
     let report_expression_error =
         |failure: Failure| failure.with_compiler_diagnostic(tokens.sql, None);
-    let (aggregate, mut projection) = table_projection(program, select, groups, references, tokens)
-        .map_err(report_expression_error)?;
+    let (aggregate, mut projection) =
+        table_projection(program, select, groups, references, None, tokens)
+            .map_err(report_expression_error)?;
     if let Some(casts) = casts {
         sets::widen::apply(program, &mut projection, casts, tokens, groups.is_empty())?;
     }
@@ -664,14 +665,7 @@ fn bind_select(
             return Err(unsupported("aggregate over a data-dependent EXISTS"));
         }
         let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
-        let (relation, row) = join.append(program, scan, columns, &input)?;
-        super::graph::append_project_on(
-            program,
-            relation,
-            row,
-            view_row,
-            projection.iter().map(|p| &p.value),
-        )
+        join.append(program, scan, columns, &input, &projection, view_row)?
     } else if let Some(aggregate) = &aggregate {
         let (root, scan_required) = aggregate.append(
             program,
@@ -741,6 +735,7 @@ fn table_projection(
     select: &crate::Select,
     groups: &[Expr],
     references: ColumnReferences<'_>,
+    outer: Option<ColumnReferences<'_>>,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<(Option<aggregate::BoundAggregate>, Vec<Projection>), Failure> {
     let mut aggregate = aggregate::BoundAggregate::bind(
@@ -752,7 +747,7 @@ fn table_projection(
     )?;
     let fields = match &mut aggregate {
         Some(aggregate) => std::mem::take(&mut aggregate.projection),
-        None => bind_projection(program, &select.projection, references, tokens)?,
+        None => bind_projection_with_outer(program, &select.projection, references, outer, tokens)?,
     };
     Ok((aggregate, fields))
 }
@@ -864,6 +859,15 @@ impl<'a> ColumnReferences<'a> {
         Ok(())
     }
 
+    /// A local qualifier hides an outer table of the same name, including
+    /// when the named column does not exist in the local row.
+    fn owns(self, reference: &ColumnRef<'_>) -> bool {
+        match reference.qualifier {
+            Some(name) => declarations::resolved_name(name) == self.qualifier,
+            None => reference.ordinal(self.columns, self.qualifier).is_ok(),
+        }
+    }
+
     fn bind(self, expr: &Expr) -> Result<(ProjectInput, String, String), Failure> {
         let expr = super::without_parentheses(expr).0;
         let reference = ColumnRef::parse(expr)?;
@@ -890,6 +894,16 @@ fn bind_projection(
     program: &mut Program,
     items: &[SelectItem],
     references: ColumnReferences<'_>,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<Vec<Projection>, Failure> {
+    bind_projection_with_outer(program, items, references, None, tokens)
+}
+
+fn bind_projection_with_outer(
+    program: &mut Program,
+    items: &[SelectItem],
+    references: ColumnReferences<'_>,
+    outer: Option<ColumnReferences<'_>>,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Vec<Projection>, Failure> {
     let ColumnReferences {
@@ -939,14 +953,15 @@ fn bind_projection(
         }
 
         let (expression, alias) = projection_item(item)?;
-        let field = bind_field(
-            program,
-            expression,
-            alias,
-            references,
-            tokens,
-            projection.len(),
-        )?;
+        // The wildcard always expands the local row. A named SELECT item
+        // inside EXISTS can instead denote a column of the enclosing query.
+        let scope = outer
+            .filter(|_| {
+                ColumnRef::parse(super::without_parentheses(expression).0)
+                    .is_ok_and(|column| !references.owns(&column))
+            })
+            .unwrap_or(references);
+        let field = bind_field(program, expression, alias, scope, tokens, projection.len())?;
         names.record(&field.name.name);
         projection.push(field);
     }

@@ -1,5 +1,7 @@
 //! Bind an EXISTS filter. Preserve outer-row multiplicities when its answer depends on table data.
 
+mod correlation;
+mod projection;
 mod rows;
 pub(super) use rows::ExistsJoin;
 use rows::Scan;
@@ -19,7 +21,7 @@ use std::cell::Cell;
 
 pub(super) enum Selection {
     Scalar(Predicate),
-    Join(Box<ExistsJoin>, QueryText),
+    Join(ExistsJoin, QueryText),
 }
 
 impl Selection {
@@ -136,13 +138,7 @@ pub(super) fn bind(
             } else {
                 None
             };
-            Ok(Selection::Join(
-                Box::new(ExistsJoin {
-                    scan: *scan,
-                    negation,
-                }),
-                sql,
-            ))
+            Ok(Selection::Join(ExistsJoin { scan, negation }, sql))
         }
     }
 }
@@ -168,25 +164,20 @@ fn table_cardinality(
         qualifier: &input.qualifier,
         written_only: outer.written_only,
     };
-    let (aggregate, fields) = super::table_projection(program, select, groups, local, tokens)?;
+    // DISTINCT retains its projected fields as grouping keys. Ordinary
+    // projections are validated here and then discarded by EXISTS.
+    let projected_outer = select.distinct.is_none().then_some(outer);
+    let (aggregate, fields) =
+        super::table_projection(program, select, groups, local, projected_outer, tokens)?;
     let correlated = Cell::new(false);
     let predicate = select
         .selection
         .as_ref()
         .map(|expr| {
             filter::bind_columns(program, expr, local.spelling(), tokens, |expr| {
-                match local.bind(expr) {
-                    Ok(field) => return Ok(field),
-                    Err(error)
-                        if super::ColumnRef::parse(expr)?
-                            .qualifier
-                            .is_some_and(|name| {
-                                super::declarations::resolved_name(name) == local.qualifier
-                            }) =>
-                    {
-                        return Err(error);
-                    }
-                    Err(_) => {}
+                let reference = super::ColumnRef::parse(expr)?;
+                if local.owns(&reference) {
+                    return local.bind(expr);
                 }
                 let (mut input, pretty, diagnostic) = outer.bind(expr)?;
                 correlated.set(true);
@@ -222,10 +213,19 @@ fn table_cardinality(
     {
         Cardinality::Known { nonempty: false }
     } else {
-        if correlated.get() {
-            return Err(unsupported("EXISTS requires a correlated join condition"));
-        }
+        let correlation = if correlated.get() {
+            if select.distinct.is_some() {
+                return Err(unsupported("correlated EXISTS over a DISTINCT subquery"));
+            }
+            Some(correlation::EqualityKey::bind(
+                predicate.as_ref(),
+                &columns,
+            )?)
+        } else {
+            None
+        };
         Cardinality::Scan(Box::new(Scan {
+            correlation,
             hint: super::scan_hint(&input, &select.from[0].relation, tokens)?,
             table: input.name,
             schema,

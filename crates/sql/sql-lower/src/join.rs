@@ -104,8 +104,11 @@ pub(super) fn lower(
                     .select
                     .as_ref()
                     .ok_or_else(|| Error("missing SELECT for join input".into()))?;
-                let sql =
-                    select.render_sql(schema, form != RelationForm::LogicalFilter, aliases)?;
+                let sql = if form == RelationForm::LogicalFilter {
+                    select.render_sql(schema, false, aliases)?
+                } else {
+                    select.derived_projection(schema, aliases)?
+                };
                 aliases += select.alias_count();
                 format!("({sql})")
             }

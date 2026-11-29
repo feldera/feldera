@@ -320,11 +320,15 @@ impl SelectSql {
         self.render_sql(schema, true, 0)
     }
 
-    pub(super) fn derived_projection(&self, schema: &CatalogSchema) -> Result<String, Error> {
+    pub(super) fn derived_projection(
+        &self,
+        schema: &CatalogSchema,
+        offset: usize,
+    ) -> Result<String, Error> {
         Ok(format!(
             "SELECT {}\n{}",
             self.columns(schema, true)?,
-            self.from.render(0)
+            self.from.render(offset)
         ))
     }
 

@@ -1,4 +1,4 @@
-//! Lower an uncorrelated existence test to a join with a Boolean indicator.
+//! Build the input and join that implement a table-dependent existence test.
 
 use crate::{
     Failure,
@@ -22,6 +22,7 @@ use feldera_sql_rel_model::{
 };
 
 pub(super) struct Scan {
+    pub(super) correlation: Option<super::correlation::EqualityKey>,
     pub(super) schema: u32,
     pub(super) table: String,
     pub(super) row: TypeId,
@@ -99,8 +100,62 @@ impl DistinctKeys {
     }
 }
 
+pub(super) struct JoinInput {
+    pub(super) relation: u32,
+    pub(super) fields: Vec<(Name, TypeId)>,
+    pub(super) condition: ProjectValue,
+}
+
+impl Scan {
+    fn uncorrelated_input(
+        &self,
+        program: &mut Program,
+        mut inner: u32,
+        negated: bool,
+    ) -> JoinInput {
+        if let Some(filter) = &self.filter {
+            inner = append_filter_on(program, inner, self.row, filter);
+        }
+        if let Some(keys) = &self.distinct_keys {
+            inner = keys.append(program, inner, self.row);
+        }
+        let inner_row = program.producers.relations[inner as usize].row;
+        let indicator = filter::conjunction::literal(&mut program.table.type_table, true);
+        let ty = indicator.ty();
+        let indicator_row = insert_row_fields(program, [("i", ty)]);
+        inner = append_project_on(program, inner, inner_row, indicator_row, [&indicator]);
+        if !negated
+            && !self
+                .distinct_keys
+                .as_ref()
+                .is_some_and(|keys| keys.at_most_one)
+        {
+            // A duplicate inner match must not duplicate the outer row.
+            inner = append_aggregate_on(
+                program,
+                inner,
+                indicator_row,
+                indicator_row,
+                vec![0],
+                vec![],
+            );
+        }
+        JoinInput {
+            relation: inner,
+            fields: vec![(
+                Name {
+                    name: "i".into(),
+                    quoted: true,
+                },
+                ty,
+            )],
+            condition: indicator,
+        }
+    }
+}
+
 pub(in crate::program::table) struct ExistsJoin {
-    pub(super) scan: Scan,
+    pub(super) scan: Box<Scan>,
     /// The generated IS NULL test inherits the position of NOT EXISTS.
     pub(super) negation: Option<Coordinates>,
 }
@@ -112,10 +167,12 @@ impl ExistsJoin {
         outer: u32,
         columns: &[TableColumn],
         outer_table: &crate::TableInput,
-    ) -> Result<(u32, TypeId), Failure> {
+        projection: &[Projection],
+        view_row: TypeId,
+    ) -> Result<u32, Failure> {
         let scan = &self.scan;
         // Calcite interns scans by table and alias within one query.
-        let mut inner = if scan.table == outer_table.name
+        let inner = if scan.table == outer_table.name
             && scan.hint.list == [outer_table.qualifier.as_str()]
         {
             outer
@@ -128,67 +185,79 @@ impl ExistsJoin {
                 scan.hint.clone(),
             )?
         };
-        if let Some(filter) = &scan.filter {
-            inner = append_filter_on(program, inner, scan.row, filter);
-        }
-        if let Some(keys) = &scan.distinct_keys {
-            inner = keys.append(program, inner, scan.row);
-        }
-        let inner_row = program.producers.relations[inner as usize].row;
-        let indicator = filter::conjunction::literal(&mut program.table.type_table, true);
-        let required = indicator.ty();
-        let indicator_row = insert_row_fields(program, [("i", required)]);
-        inner = append_project_on(program, inner, inner_row, indicator_row, [&indicator]);
-        let (kind, marker_type) = if self.negation.is_some() {
-            (
-                JoinKind::Left,
-                insert_type(&mut program.table.type_table, filter::boolean(true)),
-            )
-        } else {
-            // One inner match per outer row, even when the subquery returns duplicates.
-            if !scan
-                .distinct_keys
-                .as_ref()
-                .is_some_and(|keys| keys.at_most_one)
-            {
-                inner = append_aggregate_on(
+        let negated = self.negation.is_some();
+        let (outer, input) = match &scan.correlation {
+            Some(key) => {
+                let (outer, outer_key) = if negated {
+                    (
+                        super::projection::OuterProjection::unchanged(outer, columns, projection),
+                        key.outer,
+                    )
+                } else {
+                    super::projection::OuterProjection::push(
+                        program, outer, columns, projection, key.outer,
+                    )
+                };
+                let input = key.append(
                     program,
                     inner,
-                    indicator_row,
-                    indicator_row,
-                    vec![0],
-                    vec![],
+                    scan.row,
+                    outer_key,
+                    outer.fields.len(),
+                    negated,
                 );
+                (outer, input)
             }
-            (JoinKind::Inner, required)
+            None => (
+                super::projection::OuterProjection::unchanged(outer, columns, projection),
+                scan.uncorrelated_input(program, inner, negated),
+            ),
         };
-        let mut fields = columns
-            .iter()
-            .map(|c| (c.name.clone(), c.ty))
-            .collect::<Vec<_>>();
-        fields.push((
-            Name {
-                name: "i".into(),
-                quoted: true,
-            },
-            marker_type,
-        ));
+        let mut fields = outer.fields.clone();
+        let kind = if self.negation.is_some() {
+            let mut nullable = Default::default();
+            for (name, ty) in input.fields {
+                let ty = crate::program::table::types::nullable_type(
+                    &mut program.table.type_table,
+                    ty,
+                    &mut nullable,
+                    feldera_sql_rel_model::ValidationLimits::default().depth,
+                )?;
+                fields.push((name, ty));
+            }
+            JoinKind::Left
+        } else {
+            fields.extend(input.fields);
+            JoinKind::Inner
+        };
         let row = projected_row(program, &fields);
-        let mut relation = append_join(program, [outer, inner], row, kind, &indicator)?;
+        let mut relation = append_join(
+            program,
+            [outer.relation, input.relation],
+            row,
+            kind,
+            &input.condition,
+        )?;
         if let Some(position) = &self.negation {
             let marker = ProjectValue::Column(ProjectInput {
-                field: columns.len() as u32,
-                ty: marker_type,
+                field: (fields.len() - 1) as u32,
+                ty: fields.last().expect("existence indicator").1,
             });
             let missing = ProjectValue::Call {
                 registry: CALCITE,
                 key: "SqlStdOperatorTable.IS_NULL",
-                ty: required,
+                ty: insert_type(&mut program.table.type_table, filter::boolean(false)),
                 position: ObjectPosition::user(position.clone()),
                 arguments: vec![marker.into()],
             };
             relation = append_filter_on(program, relation, row, &missing);
         }
-        Ok((relation, row))
+        Ok(outer.finish(
+            program,
+            relation,
+            row,
+            view_row,
+            scan.correlation.is_some() && !negated,
+        ))
     }
 }

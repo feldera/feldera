@@ -140,7 +140,7 @@ impl SetQuery<'_> {
                     &stream.select,
                 ) {
                     (Properties::Project { .. }, Some(select)) => {
-                        select.derived_projection(schema)?
+                        select.derived_projection(schema, 0)?
                     }
                     _ => operand.clone(),
                 };
