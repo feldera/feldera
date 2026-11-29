@@ -1147,6 +1147,85 @@ fn typeof_null_in_defaults_and_values_uses_the_validated_string() {
 }
 
 #[test]
+fn map_folding_keeps_the_first_key_order_and_last_value() {
+    let sql = "CREATE VIEW v AS SELECT MAP[2,ARRAY[1],1,ARRAY[2],2,ARRAY[3]] AS x;";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "build", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let map = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| op["function"]["body"]["fields"].get(0))
+            .unwrap();
+        assert_eq!(map["class"], "DBSPMapExpression");
+        let keys: Vec<_> = map["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key["value"].as_str().unwrap())
+            .collect();
+        let values: Vec<_> = map["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|array| array["data"][0]["value"].as_str().unwrap())
+            .collect();
+        let warnings = doc["diagnostics"]["messages"].as_array().unwrap();
+        if level == "0" {
+            assert_eq!(keys, ["2", "1", "2"]);
+            assert_eq!(values, ["1", "2", "3"]);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(
+                warnings[0]["message"],
+                "MAP constructor contains two identical keys: 2"
+            );
+            assert_eq!(
+                warnings[0]["range"]["start_column"],
+                sql.find("MAP[").unwrap() + 1
+            );
+            assert_eq!(
+                warnings[0]["range"]["end_column"],
+                sql.rfind(']').unwrap() + 1
+            );
+        } else {
+            assert_eq!(keys, ["2", "1"]);
+            assert_eq!(values, ["3", "2"]);
+            assert!(warnings.is_empty());
+        }
+    }
+}
+
+#[test]
+fn map_validation_reports_the_constructor_and_invalid_key_types() {
+    for (expr, expected, located) in [
+        ("MAP[]", "Map requires at least 2 arguments", true),
+        ("MAP[1]", "Map requires an even number of arguments", true),
+        ("MAP[NULL,2]", "MAP key type cannot be NULL", false),
+        ("MAP[MAP[1,2],3]", "MAP key type cannot be MAP", false),
+    ] {
+        let sql = format!("CREATE VIEW v AS SELECT {expr} AS x;");
+        let output = invoke("--preview", &sql);
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["status"], "error", "{sql}");
+        let error = &doc["messages"][0];
+        assert_eq!(error["error_type"], "Compilation error");
+        assert_eq!(error["message"], expected);
+        if located {
+            assert_eq!(error["start_column"], sql.find(expr).unwrap() + 1);
+            assert_eq!(error["end_column"], sql.find(expr).unwrap() + expr.len());
+        } else {
+            assert_eq!(error["start_line_number"], 0);
+        }
+    }
+}
+
+#[test]
 fn standalone_unnest_expands_array_elements_and_map_entries() {
     let map = r#"JSON_EACH_BIGINT(PARSE_JSON('{"a":2}'))"#;
     for level in ["0", "2"] {

@@ -8,6 +8,7 @@
 pub mod catalog;
 pub mod column_type;
 pub mod compilation_context;
+pub mod constant_collection;
 pub mod diagnostics;
 pub mod expression_objects;
 mod expression_validation;

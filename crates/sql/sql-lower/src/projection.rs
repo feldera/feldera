@@ -14,17 +14,17 @@ mod split;
 mod temporal;
 mod text_function;
 pub(super) use computed::{Computed, Operand};
-pub(super) use field::{aliased, quote, Field};
+pub(super) use field::{Field, aliased, quote};
 
 use super::{
-    source_table::{stream_type, Ids, RowLayout},
-    view::reference,
     Error,
+    source_table::{Ids, RowLayout, stream_type},
+    view::reference,
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, program::Program, relation_properties::Properties,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn line_suffix(range: &Value) -> String {
     let start = range["start_line_number"].as_u64().unwrap_or(0);
@@ -56,9 +56,41 @@ pub(super) fn expressions(
     Ok(&usage.roots)
 }
 
+/// Java compiles a view's relational inputs before its outer projection.
+pub(super) fn view_expression_warnings(
+    program: &Program,
+    root: u32,
+    context: &Value,
+    precision_warnings: &mut std::collections::HashSet<(&'static str, u32)>,
+    messages: &mut Vec<Value>,
+) -> Result<(), Error> {
+    let mut pending = vec![(root, false)];
+    let mut visited = std::collections::HashSet::new();
+    while let Some((relation, inputs_done)) = pending.pop() {
+        if inputs_done {
+            expression_warnings(program, relation, context, precision_warnings, messages)?;
+        } else if visited.insert(relation) {
+            if matches!(
+                program.properties.relations[relation as usize].fields,
+                Properties::Project { .. }
+            ) {
+                pending.push((relation, true));
+            }
+            pending.extend(
+                program.producers.relations[relation as usize]
+                    .inputs
+                    .iter()
+                    .rev()
+                    .map(|&input| (input, false)),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// ExpressionCompiler converts each result type before visiting the operands
 /// and checks function-specific arguments after those visits.
-pub(super) fn expression_warnings(
+fn expression_warnings(
     program: &Program,
     root: u32,
     context: &Value,
@@ -106,6 +138,7 @@ pub(super) fn expression_warnings(
                     call.warn(program, root, context, messages);
                 }
                 text_function::check_arguments(program, expr, context, messages);
+                computed::warn_duplicate_keys(program, id, context, messages)?;
                 computed::warn_float_overlap(program, expr, context, messages);
                 computed::warn_rounding(program, expr, context, messages)?;
             }

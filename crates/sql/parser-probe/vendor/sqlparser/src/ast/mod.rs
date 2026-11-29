@@ -755,6 +755,9 @@ impl fmt::Display for DictionaryField {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
 pub struct Map {
+    /// MAP keyword and closing delimiter, when captured by the parser.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub tokens: Option<Box<MapTokens>>,
     /// Entries of the map as key/value pairs.
     pub entries: Vec<MapEntry>,
     /// A final key without a value. Feldera validates the arity after parsing.
@@ -763,6 +766,17 @@ pub struct Map {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub trailing_key: Option<Box<Expr>>,
+}
+
+/// Source tokens delimiting an entire map constructor.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct MapTokens {
+    /// The MAP keyword.
+    pub keyword: AttachedToken,
+    /// The final bracket or brace.
+    pub close: AttachedToken,
 }
 
 impl Display for Map {

@@ -290,10 +290,21 @@ impl ColumnLayout {
 
     // DBSPTypeNull prints "null" as a field and "null?" inside a generic type.
     fn type_argument(&self, repr: Repr) -> Cow<'_, str> {
-        if self.class == CircuitType::Null {
-            Cow::Borrowed("null?")
-        } else {
-            self.display(repr)
+        // Collection arguments use the Java stream printer, even when the
+        // containing struct uses the type's standalone string representation.
+        match self.class {
+            CircuitType::Null => Cow::Borrowed("null?"),
+            CircuitType::ShortInterval | CircuitType::LongInterval => {
+                let name = if self.class == CircuitType::ShortInterval {
+                    "ShortInterval"
+                } else {
+                    "LongInterval"
+                };
+                let suffix = if self.nullable { "?" } else { "" };
+                let units = self.properties["units"].as_str().expect("interval units");
+                Cow::Owned(format!("{name}{suffix}({units})"))
+            }
+            _ => self.display(repr),
         }
     }
 

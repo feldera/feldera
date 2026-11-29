@@ -12,6 +12,7 @@ mod integer_cast;
 mod interval;
 mod literal;
 mod literal_type;
+mod map;
 mod math;
 mod names;
 mod null_test;
@@ -790,6 +791,10 @@ fn constant_call(
     }
     if let Some(operand) = pattern::bind(program, expr, tokens, enclosing, fold)? {
         return Ok(Some(operand));
+    }
+    if let Expr::Map(map) = expr {
+        let position = tokens.coordinates(tokens.parenthesized_span(expr.span(), enclosing)?)?;
+        return map::bind(program, scope, map, position, batch).map(Some);
     }
     if let Expr::Array(array) = expr {
         let position = tokens.scalar_array_position(expr, enclosing)?;

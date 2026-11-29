@@ -84,6 +84,20 @@ impl IntervalLiteral {
         })
     }
 
+    /// SQL spelling used in DBSP literal diagnostics.
+    pub(crate) fn diagnostic_sql(&self, unit: IntervalStorageUnit) -> String {
+        if unit == IntervalStorageUnit::Months {
+            return format!("INTERVAL {} MONTHS", self.payload);
+        }
+        let seconds = self.payload / 1_000_000;
+        let micros = self.payload % 1_000_000;
+        if micros > 0 {
+            format!("INTERVAL {seconds}.{micros:06} SECONDS")
+        } else {
+            format!("INTERVAL {seconds} SECONDS")
+        }
+    }
+
     pub(crate) fn lower(&self, ids: &mut Ids) -> Value {
         let position = range(0, 0, 0, 0);
         let mut ty = ids.node(&format!("DBSPType{}Interval", self.class), &position);

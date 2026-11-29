@@ -10,6 +10,7 @@ mod float_predicate;
 mod interval_product;
 mod json;
 mod logic;
+mod map;
 mod pattern;
 mod remainder;
 mod rounding;
@@ -18,40 +19,41 @@ mod search;
 mod string_slice;
 mod text_points;
 use self::json::JsonCall;
-pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
+pub(super) use arrays_overlap::warn_float_overlap;
 use float_math::MathCall;
 use float_predicate::FloatTest;
-pub(super) use rounding::warn_rounding;
+pub(super) use map::warn_duplicate_keys;
 use rounding::RoundingCall;
+pub(super) use rounding::warn_rounding;
 use runtime_constructor::RuntimeConstructor;
 
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
     date_diff::DateDiff,
-    interval_count::{cast, Datetime, IntervalCount},
+    interval_count::{Datetime, IntervalCount, cast},
     temporal::{Operation, TemporalCall},
     text_function::TextCall,
 };
 use crate::{
+    Error,
     closure::RowParameter,
     integer::SignedInteger,
-    source_table::{range, ColumnLayout, Ids},
-    Error,
+    source_table::{ColumnLayout, Ids, range},
 };
 use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
+    ValidationLimits,
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     operators::{
-        ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
-        Truncation, TruthTest, ABS_KEY, SIGN_KEY,
+        ABS_KEY, ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
+        SIGN_KEY, Truncation, TruthTest,
     },
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
-    ValidationLimits,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(crate) struct Computed {
     call: Call,
@@ -301,6 +303,7 @@ enum Call {
     ArrayItem(Box<array_item::ArrayItem>),
     ArrayReduction(Box<array_reduction::Reduction>),
     ArraySort(Box<array_sort::ArraySort>),
+    Map(map::MapConstructor),
     ArraysOverlap(Box<ArraysOverlap>),
     NegateNumber(Operand),
     TimeInterval {
@@ -449,6 +452,7 @@ impl Computed {
                 key.as_str(),
                 "SqlStdOperatorTable.NOT" | "SqlStdOperatorTable.AND" | "SqlStdOperatorTable.OR"
             )
+            && key != feldera_sql_rel_model::operators::MAP_CONSTRUCTOR_KEY
             && !decimal_cast
             && !scalar_cast
         {
@@ -456,6 +460,15 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            ("calcite-s1-fixture", feldera_sql_rel_model::operators::MAP_CONSTRUCTOR_KEY, args) => {
+                Call::Map(map::MapConstructor::resolve(
+                    program,
+                    result,
+                    args,
+                    budget,
+                    child_depth,
+                )?)
+            }
             ("calcite-s1-fixture", feldera_sql_rel_model::operators::SORT_ARRAY_KEY, args) => {
                 Call::ArraySort(Box::new(array_sort::ArraySort::resolve(
                     program,
@@ -1297,6 +1310,7 @@ impl Computed {
             Call::Json(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
             Call::ArrayItem(ref call) => call.digest(),
+            Call::Map(ref map) => map.digest(),
             Call::ArraySort(ref call) => call.digest(),
             Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
@@ -1442,6 +1456,7 @@ impl Computed {
             Call::Json(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArrayItem(ref call) => call.sql(column)?,
+            Call::Map(ref map) => map.sql(column)?,
             Call::ArraySort(ref call) => call.sql(column)?,
             Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
@@ -1728,6 +1743,7 @@ impl Computed {
             }
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayItem(ref call) => call.lower(ids, self, parameter)?,
+            Call::Map(ref map) => map.lower(ids, self, parameter)?,
             Call::ArraySort(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,

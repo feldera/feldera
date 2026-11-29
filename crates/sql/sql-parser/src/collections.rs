@@ -1,7 +1,7 @@
 //! Parse Feldera's MAP, MULTISET and ROW constructors.
 
 use sqlparser_064::{
-    ast::{Expr, Ident, Map, MapEntry},
+    ast::{Expr, Ident, Map, MapEntry, MapTokens},
     keywords::Keyword,
     parser::{Parser, ParserError},
     tokenizer::Token,
@@ -61,6 +61,7 @@ fn non_query_element(parser: &mut Parser) -> Result<Expr, ParserError> {
 
 pub(super) fn parse_map(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.expect_keyword_is(Keyword::MAP)?;
+    let start = parser.get_current_token().clone();
     parser.expect_token(&Token::LBracket)?;
     let mut entries = Vec::new();
     let mut trailing_key = None;
@@ -84,6 +85,10 @@ pub(super) fn parse_map(parser: &mut Parser) -> Result<Expr, ParserError> {
         }
     }
     Ok(Expr::Map(Map {
+        tokens: Some(Box::new(MapTokens {
+            keyword: start.into(),
+            close: parser.get_current_token().clone().into(),
+        })),
         entries,
         trailing_key,
     }))

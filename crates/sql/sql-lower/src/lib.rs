@@ -275,7 +275,7 @@ pub fn lower_program(
                 Statement::CreateView { root, .. }
                     if matches!(
                         program.properties.relations[root.relation as usize].fields,
-                        Properties::Values { .. } | Properties::Project { .. }
+                        Properties::Values { .. } | Properties::Project { .. } | Properties::Uncollect { .. }
                     ) =>
                 {
                     source_table::range(0, 0, 0, 0)
@@ -317,21 +317,16 @@ pub fn lower_program(
             ..
         } = statement
         {
-            if matches!(
-                program.properties.relations[root.relation as usize].fields,
-                feldera_sql_rel_model::relation_properties::Properties::Project { .. }
-            ) {
-                let messages = checkpoint["diagnostics"]["messages"]
-                    .as_array_mut()
-                    .expect("system diagnostics");
-                projection::expression_warnings(
-                    program,
-                    root.relation,
-                    &context,
-                    &mut precision_warnings,
-                    messages,
-                )?;
-            }
+            let messages = checkpoint["diagnostics"]["messages"]
+                .as_array_mut()
+                .expect("system diagnostics");
+            projection::view_expression_warnings(
+                program,
+                root.relation,
+                &context,
+                &mut precision_warnings,
+                messages,
+            )?;
             view::lower(
                 &mut checkpoint,
                 program,

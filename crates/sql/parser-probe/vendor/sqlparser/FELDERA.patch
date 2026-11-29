@@ -5535,3 +5535,66 @@
 +        }))
 @@ -17885,0 +17892 @@
 +                        utf16_columns: false,
+--- a/src/ast/mod.rs
++++ b/src/ast/mod.rs
+@@ -546,0 +547,4 @@
++
++    /// Opening and closing brackets of an ordinary array constructor.
++    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
++    pub brackets: Option<Box<ArrayBrackets>>,
+@@ -551,0 +556,11 @@
++/// The two delimiters of a bracketed array expression.
++#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
++pub struct ArrayBrackets {
++    /// Opening bracket.
++    pub open: AttachedToken,
++    /// Closing bracket.
++    pub close: AttachedToken,
++}
++
+@@ -742,0 +758,3 @@
++    /// MAP keyword and closing delimiter, when captured by the parser.
++    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
++    pub tokens: Option<Box<MapTokens>>,
+@@ -750,0 +769,11 @@
++}
++
++/// Source tokens delimiting an entire map constructor.
++#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
++pub struct MapTokens {
++    /// The MAP keyword.
++    pub keyword: AttachedToken,
++    /// The final bracket or brace.
++    pub close: AttachedToken,
+--- a/src/ast/spans.rs
++++ b/src/ast/spans.rs
+@@ -1879 +1879,3 @@
+-            Expr::Map(_) => Span::empty(),
++            Expr::Map(map) => map.tokens.as_deref().map_or(Span::empty(), |tokens| {
++                tokens.keyword.0.span.union(&tokens.close.0.span)
++            }),
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -3343,0 +3344 @@
++        let open = self.get_current_token().clone();
+@@ -3345 +3346 @@
+-        self.expect_token(&Token::RBracket)?;
++        let close = self.expect_token(&Token::RBracket)?;
+@@ -3346,0 +3348 @@
++            brackets: Some(Box::new(ArrayBrackets { open: open.into(), close: close.into() })),
+@@ -3908,0 +3911 @@
++        let start = self.get_current_token().clone();
+@@ -3911 +3914 @@
+-        self.expect_token(&Token::RBrace)?;
++        let end = self.expect_token(&Token::RBrace)?;
+@@ -3912,0 +3916 @@
++            tokens: Some(Box::new(MapTokens { keyword: start.into(), close: end.into() })),
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -838 +838 @@
+-                if s == '\n' {
++                if s == '\n' || (s == '\r' && self.peekable.peek() != Some(&'\n')) {

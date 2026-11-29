@@ -410,7 +410,10 @@ fn compare_elements(left: &LiteralValue, right: &LiteralValue) -> Option<std::cm
     }
 }
 
-fn element_value(kind: &TypeKind, value: &LiteralValue) -> Result<LiteralValue, Failure> {
+pub(super) fn element_value(
+    kind: &TypeKind,
+    value: &LiteralValue,
+) -> Result<LiteralValue, Failure> {
     if let TypeKind::Decimal { scale, .. } = *kind
         && !matches!(value, LiteralValue::Null {})
     {
@@ -424,7 +427,7 @@ fn element_value(kind: &TypeKind, value: &LiteralValue) -> Result<LiteralValue, 
     }
 }
 
-fn cast_type(kind: &TypeKind, quoted: bool) -> Result<String, Failure> {
+pub(super) fn cast_type(kind: &TypeKind, quoted: bool) -> Result<String, Failure> {
     Ok(match kind {
         TypeKind::Integer {
             width,
@@ -484,7 +487,7 @@ pub(super) fn can_fold_elements(kind: &TypeKind) -> bool {
 }
 
 /// The rule compares the whole batch of Rex digests. When any value changes,
-/// all reducible ARRAY roots receive the executor's synthesized source position.
+/// all reducible collection roots receive the executor's synthesized source position.
 pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId]) {
     // The reducer also visits array constructors inside retained runtime calls.
     let mut candidates = roots.to_vec();
@@ -509,7 +512,7 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
     let mut constructors = Vec::new();
     for root in candidates {
         constructors.clear();
-        if collect_constant_array(program, root, &mut constructors) {
+        if visit_constant_collection(program, root, &mut |id| constructors.push(id)) {
             for id in &constructors {
                 program.expressions.expressions[id.0 as usize].position = ObjectPosition::Absent {};
             }
@@ -517,27 +520,43 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
     }
 }
 
-fn collect_constant_array(program: &Program, id: ExprId, constructors: &mut Vec<ExprId>) -> bool {
+pub(super) fn is_constant_collection(program: &Program, id: ExprId) -> bool {
+    visit_constant_collection(program, id, &mut |_| {})
+}
+
+fn visit_constant_collection(
+    program: &Program,
+    id: ExprId,
+    visit: &mut impl FnMut(ExprId),
+) -> bool {
     let graph = &program.expressions;
     let expr = &graph.expressions[id.0 as usize];
     if matches!(expr.kind, ObjectKind::Literal { .. }) {
         return true;
     }
     let types = &program.table.type_table.types;
-    let TypeKind::Array { element, .. } = types[expr.ty.0 as usize].kind else {
-        return false;
-    };
     let Some((operator, args)) = graph.scalar_call(id) else {
         return false;
     };
-    if operator != &OperatorObject::array_constructor()
-        || !can_fold_elements(&types[element.0 as usize].kind)
-    {
+    let reducible = match types[expr.ty.0 as usize].kind {
+        TypeKind::Array { element, .. } => {
+            operator == &OperatorObject::array_constructor()
+                && can_fold_elements(&types[element.0 as usize].kind)
+        }
+        TypeKind::Map { key, value } => {
+            matches!(operator, OperatorObject::Builtin { key: name, .. } if name == feldera_sql_rel_model::operators::MAP_CONSTRUCTOR_KEY)
+                && [key, value]
+                    .iter()
+                    .all(|ty| can_fold_elements(&types[ty.0 as usize].kind))
+        }
+        _ => false,
+    };
+    if !reducible {
         return false;
     }
-    constructors.push(id);
+    visit(id);
     args.iter()
-        .all(|child| collect_constant_array(program, *child, constructors))
+        .all(|child| visit_constant_collection(program, *child, visit))
 }
 
 pub(super) fn length(

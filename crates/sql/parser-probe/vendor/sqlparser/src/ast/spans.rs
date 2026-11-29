@@ -1876,7 +1876,9 @@ impl Spanned for Expr {
             Expr::Struct { .. } => Span::empty(),
             Expr::Named { .. } => Span::empty(),
             Expr::Dictionary(_) => Span::empty(),
-            Expr::Map(_) => Span::empty(),
+            Expr::Map(map) => map.tokens.as_deref().map_or(Span::empty(), |tokens| {
+                tokens.keyword.0.span.union(&tokens.close.0.span)
+            }),
             Expr::Interval(interval) => interval.value.span(),
             Expr::QualifiedDateTimeDifference { span, .. } => *span,
             Expr::Wildcard(token) => token.0.span,

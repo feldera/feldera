@@ -3908,10 +3908,12 @@ impl<'a> Parser<'a> {
     ///
     /// [map]: https://duckdb.org/docs/sql/data_types/map.html#creating-maps
     fn parse_duckdb_map_literal(&mut self) -> Result<Expr, ParserError> {
+        let start = self.get_current_token().clone();
         self.expect_token(&Token::LBrace)?;
         let fields = self.parse_comma_separated0(Self::parse_duckdb_map_field, Token::RBrace)?;
-        self.expect_token(&Token::RBrace)?;
+        let end = self.expect_token(&Token::RBrace)?;
         Ok(Expr::Map(Map {
+            tokens: Some(Box::new(MapTokens { keyword: start.into(), close: end.into() })),
             entries: fields,
             trailing_key: None,
         }))
