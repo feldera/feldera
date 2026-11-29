@@ -145,18 +145,17 @@ pub(super) fn projection(
                 }
             };
             let (pretty, diagnostic) = render(input);
-            let sql = |column, quoted| {
+            let sql = |column: &str, quoted| {
                 let target = spelling.spelling(quoted);
                 if postfix {
                     format!("({column} :: {target})")
-                } else if safe && !quoted {
-                    format!("(SAFE_CAST({column} AS {target}))")
+                } else if safe {
+                    spelling.safe_cast(column, quoted)
                 } else {
-                    let name = if safe { "SAFE_CAST" } else { "CAST" };
-                    format!("{name}({column} AS {target})")
+                    format!("CAST({column} AS {target})")
                 }
             };
-            (value, sql(pretty, true), sql(diagnostic, false))
+            (value, sql(&pretty, true), sql(&diagnostic, false))
         }
         Expr::Extract { field, expr, .. } => {
             let input = argument(expr)?;

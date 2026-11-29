@@ -91,6 +91,21 @@ SAFE_COLUMN_CAST_CASES = {
     },
 }
 
+SAFE_LITERAL_CAST_CASES = {
+    "safe_boolean_literals": "CREATE VIEW v AS SELECT SAFE_CAST(' TrUe ' AS BOOLEAN),"
+                             " SAFE_CAST('no' AS BOOL), SAFE_CAST(0 AS BOOLEAN), SAFE_CAST(FALSE AS BOOLEAN);",
+    "safe_integer_literals": "CREATE VIEW v AS SELECT SAFE_CAST(' +127' AS TINYINT),"
+                             " SAFE_CAST('128' AS TINYINT), SAFE_CAST('-9223372036854775808' AS BIGINT),"
+                             " SAFE_CAST('１２' AS INTEGER), SAFE_CAST('𝟙' AS INTEGER);",
+    "safe_float_literals": "CREATE VIEW v AS SELECT SAFE_CAST('Infinity' AS REAL),"
+                           " SAFE_CAST('nan' AS DOUBLE), SAFE_CAST('NaN' AS REAL),"
+                           " SAFE_CAST('-0.0' AS DOUBLE), SAFE_CAST('1.0000000596046447753906251' AS REAL);",
+    "safe_null_literals": "CREATE VIEW v AS SELECT SAFE_CAST(NULL AS DATE), SAFE_CAST(NULL AS CHAR(2)),"
+                          " SAFE_CAST(NULL AS DECIMAL(9,4)), SAFE_CAST(NULL AS BIGINT UNSIGNED);",
+    "safe_literal_batch_error": "CREATE VIEW v AS SELECT SAFE_CAST('true' AS BOOLEAN),"
+                                " SAFE_CAST('NaN' AS REAL), SAFE_CAST('x' AS INTEGER), 1 / 0;",
+}
+
 INTEGER_PROJECTION_CASES = {
     name: f"CREATE TABLE t({columns}); CREATE VIEW v AS SELECT {projection} FROM t{predicate};"
     for name, columns, projection, predicate in (
@@ -947,6 +962,7 @@ CASES = {
     **COLUMN_CAST_CASES,
     **TEMPORAL_COLUMN_CAST_CASES,
     **SAFE_COLUMN_CAST_CASES,
+    **SAFE_LITERAL_CAST_CASES,
     **NUMERIC_COLUMN_CASES,
     **INTEGER_PROJECTION_CASES,
     **INTEGER_COMPARISONS,

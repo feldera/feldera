@@ -63,46 +63,6 @@ impl<'a> FloatCast<'a> {
         })
     }
 
-    /// Calcite screens the alphabet before calling Java's decimal floating-point parser.
-    fn value(&self) -> Option<LiteralValue> {
-        let text = match &self.literal.value {
-            LiteralValue::Null {} => return Some(LiteralValue::Null {}),
-            LiteralValue::Character { value } => {
-                let value = value.trim_matches(|c| c <= ' ');
-                if !matches!(value, "NaN" | "Infinity" | "+Infinity" | "-Infinity")
-                    && !value.bytes().all(|b| {
-                        b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')
-                    })
-                {
-                    return None;
-                }
-                std::borrow::Cow::Borrowed(value)
-            }
-            LiteralValue::Integer { .. } | LiteralValue::Decimal { .. } => {
-                self.literal.text.render(false)
-            }
-            LiteralValue::Float64 { bits } => {
-                return Some(match self.flavor {
-                    FloatFlavor::Real => LiteralValue::Float32 {
-                        bits: (f64::from_bits(*bits) as f32).to_bits(),
-                    },
-                    FloatFlavor::Double => LiteralValue::Float64 { bits: *bits },
-                    _ => return None,
-                });
-            }
-            _ => return None,
-        };
-        match self.flavor {
-            FloatFlavor::Real => Some(LiteralValue::Float32 {
-                bits: text.parse::<f32>().ok()?.to_bits(),
-            }),
-            FloatFlavor::Double => Some(LiteralValue::Float64 {
-                bits: text.parse::<f64>().ok()?.to_bits(),
-            }),
-            _ => None,
-        }
-    }
-
     fn bind(
         self,
         program: &mut Program,
@@ -120,7 +80,7 @@ impl<'a> FloatCast<'a> {
                 origin: feldera_sql_rel_model::source::Origin::Absent {},
             },
         );
-        let value = self.value();
+        let value = self.literal.float_value(self.flavor);
         if value.is_none() && !matches!(self.literal.value, LiteralValue::Character { .. }) {
             return Err(unsupported("unsupported literal cast to REAL or DOUBLE"));
         }
@@ -169,7 +129,8 @@ pub(super) fn fold_fails(expr: &Expr) -> bool {
     let [arg] = args.as_slice() else { return false };
     FloatPredicate::named(&name.to_ascii_uppercase()).is_some()
         && FloatCast::parse(arg).is_some_and(|cast| {
-            matches!(cast.literal.value, LiteralValue::Character { .. }) && cast.value().is_none()
+            matches!(cast.literal.value, LiteralValue::Character { .. })
+                && cast.literal.float_value(cast.flavor).is_none()
         })
 }
 

@@ -34,7 +34,7 @@ constructed from the SQL. [Bootstrap provenance](evidence/a-binder-constant-prog
 | P2 | Java imported Rust-written S3 for all [8,571 classic cases](evidence/p2-classic-worker.json) and reproduced the generated workspace and persistent-ID hash inputs. All [8,527 Gen-2 cases](evidence/p2-gen2-worker.json) matched the Java circuit after canonicalization. Both populations matched the Java dataflow. All [8,256 classic runtime cases](evidence/p2-classic-runtime.json) passed. The [hybrid driver](evidence/p2-hybrid-worker.json), checkpoint restores and [one-CPU-hour decoder campaign](evidence/p2-decoder-campaign.json) passed the local gates. | Independent maintainer acceptance under PLAN.md §4.1. |
 | P3 | Build `d325a41b8` matched all 17,098 frozen compilations through 6,996,738 ordered S4 observations and emission. Build `10a4d9029` passed all 8,256 executable classic cases. Build `084caac1d` matched 216 selected compilations, passed 352 nightly optimizer tests, and restored COUNT and LATENESS in both directions. [Full replay](evidence/p3-asof-window-keys.json) · [Runtime](evidence/p3-constant-views-and-static-windows.json) · [Selected replay and restores](evidence/p3-static-value-constructors.json) · [DATE defaults](evidence/p3-date-default-year-range.json) | Finish the remaining Java paths for window sharing and expression analysis, and run the exit checks on the finished build, including the three latency modes. Independent maintainer acceptance and 30 qualifying field-shadow days with at least 200 distinct programs per day remain open. [Demo comparisons](evidence/p3-product-demos.json) · [Cold compilation](BENCHMARKS.md#cold-compilation-across-output-modes-2026-11-25) |
 | P4 | Rust S1-to-S2 lowering for keyed and unkeyed tables, view chains, table scans, literal rows, column projections and selected integer comparisons. Java resumes Rust checkpoints. | Query operators and scalar expressions through S2, then corpus parity. |
-| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 3,037 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark builds and links supported classic pipelines, including Nexmark Q1 and Q2. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
+| P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 3,079 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark builds and links supported classic pipelines, including Nexmark Q1 and Q2. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
 
 The P2 checkpoint test compiled the same grouped COUNT through Java and the hybrid driver,
 then built each generated Rust file as a separate executable. Each executable restored the
@@ -307,6 +307,12 @@ a value or NULL. A matrix of 462 conversions matched direct Java binding and
 independent S2 lowering on both engines. The four new frozen programs also
 matched on both engines. All 3,033 previously bound programs retained
 byte-identical S1.
+
+An additional 42 frozen programs with literal `SAFE_CAST` expressions
+matched direct Java binding and independent S2 lowering on both engines.
+Directed cases also check signed-zero spelling in generated SQL, conversion
+of an out-of-range integer to NULL, supplementary characters, and a divide
+by zero that leaves sibling casts for runtime evaluation.
 
 The runner writes `circuit.json`, the bound S1
 and optimized S3 checkpoints, `lowered/schema.json`, `lowered/dataflow.json`, structured diagnostics in `lowered/diagnostics.json` and per-stage wall times. The benchmark alternates fresh-process Java and mixed

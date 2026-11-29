@@ -77,6 +77,44 @@ pub(super) struct Cell {
 }
 
 impl Cell {
+    /// Calcite screens the alphabet before calling Java's decimal floating-point parser.
+    pub(super) fn float_value(&self, flavor: FloatFlavor) -> Option<LiteralValue> {
+        let text = match &self.value {
+            LiteralValue::Null {} => return Some(LiteralValue::Null {}),
+            LiteralValue::Character { value } => {
+                let value = value.trim_matches(|c| c <= ' ');
+                if !matches!(value, "NaN" | "Infinity" | "+Infinity" | "-Infinity")
+                    && !value.bytes().all(|b| {
+                        b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')
+                    })
+                {
+                    return None;
+                }
+                std::borrow::Cow::Borrowed(value)
+            }
+            LiteralValue::Integer { .. } | LiteralValue::Decimal { .. } => self.text.render(false),
+            LiteralValue::Float64 { bits } => {
+                return Some(match flavor {
+                    FloatFlavor::Real => LiteralValue::Float32 {
+                        bits: (f64::from_bits(*bits) as f32).to_bits(),
+                    },
+                    FloatFlavor::Double => LiteralValue::Float64 { bits: *bits },
+                    _ => return None,
+                });
+            }
+            _ => return None,
+        };
+        match flavor {
+            FloatFlavor::Real => Some(LiteralValue::Float32 {
+                bits: text.parse::<f32>().ok()?.to_bits(),
+            }),
+            FloatFlavor::Double => Some(LiteralValue::Float64 {
+                bits: text.parse::<f64>().ok()?.to_bits(),
+            }),
+            _ => None,
+        }
+    }
+
     fn character(text: &str, prefix: &str, metadata: CharacterMetadata) -> Self {
         Self {
             value: LiteralValue::Character { value: text.into() },
@@ -361,7 +399,7 @@ impl Cell {
                         if *v { "TRUE" } else { "FALSE" }.into(),
                     ),
                     Value::SingleQuotedString(text)
-                        if text.bytes().all(|b| !b.is_ascii_control()) =>
+                        if text.bytes().all(|b| !b.is_ascii_control() || b == b'\t') =>
                     {
                         return Ok(Self::character(text, "", CharacterMetadata::implicit()));
                     }

@@ -37,6 +37,10 @@ impl TypeSpelling {
             &self.diagnostic
         }
     }
+    pub(in crate::program) fn safe_cast(&self, operand: &str, quoted: bool) -> String {
+        let cast = format!("SAFE_CAST({operand} AS {})", self.spelling(quoted));
+        if quoted { cast } else { format!("({cast})") }
+    }
 }
 
 /// Calcite preserves the declared name of an attribute whose type goes

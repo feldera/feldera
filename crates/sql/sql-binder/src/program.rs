@@ -17,6 +17,7 @@ mod order;
 mod pattern;
 mod rounding;
 mod runtime_call;
+mod safe_cast;
 mod settings;
 mod source;
 mod split;
@@ -420,6 +421,9 @@ fn constant_operand(
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     use sqlparser_064::ast::Spanned;
+    if let Some(operand) = safe_cast::literal(program, tokens, expr, fold)? {
+        return Ok(operand);
+    }
     if let Some((ty, display)) = composite_null_cast(program, aliases, expr)? {
         return Ok(ConstantOperand {
             root: graph::append_literal(

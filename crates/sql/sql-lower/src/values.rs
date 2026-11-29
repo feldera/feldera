@@ -280,8 +280,12 @@ fn float_spelling(wide: f64, printed: &str) -> (String, String) {
         if !digest.contains('E') {
             digest.push_str("E0");
         }
-        feldera_sql_rel_model::literals::scientific_notation(printed)
-            .expect("a finite Java floating-point spelling is decimal")
+        if wide.to_bits() == (-0.0_f64).to_bits() {
+            "CAST('-0.0' AS DOUBLE)".into()
+        } else {
+            feldera_sql_rel_model::literals::scientific_notation(printed)
+                .expect("a finite Java floating-point spelling is decimal")
+        }
     } else {
         // Calcite spells non-finite SQL literals as DOUBLE at both widths.
         format!("CAST('{digest}' AS DOUBLE)")

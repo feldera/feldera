@@ -57,6 +57,9 @@ impl Operand {
         budget: &mut usize,
         depth: usize,
     ) -> Result<Self, Error> {
+        if let Some(value) = super::literal::ProjectedLiteral::wrapped(program, id)? {
+            return Ok(Self::Literal(Box::new(value)));
+        }
         match program.expressions.expressions[id.0 as usize].kind {
             ObjectKind::InputRef { object } => Ok(Self::Column(
                 program.table.objects[object.0 as usize].field as usize,
@@ -287,9 +290,11 @@ impl Computed {
             ("SqlStdOperatorTable.CAST" | "SqlLibraryOperators.SAFE_CAST", [arg]) => {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
-                let substituted_integer = matches!(source.kind, ObjectKind::Literal { .. })
-                    && matches!(input.kind, TypeKind::Integer { signed: true, .. });
-                (matches!(source.kind, ObjectKind::InputRef { .. }) || substituted_integer)
+                let castable_literal = matches!(source.kind, ObjectKind::Literal { .. })
+                    && (safe || matches!(input.kind, TypeKind::Integer { signed: true, .. }));
+                (matches!(source.kind, ObjectKind::InputRef { .. })
+                    || castable_literal
+                    || (safe && program.non_bmp_literal_input(*arg).is_some()))
                     && (position.is_some()
                         || (!safe
                             && !input.nullable
