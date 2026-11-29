@@ -1362,6 +1362,7 @@ Spike 1 confirms the two "carried" cells. One component writes each part in each
 | IR changes for Gen-2 | A change of the IR JSON that the Gen-2 engine needs is made in Java and in `sql-ir` in the same pull request while the Java mid-end is in use, with the forge contract tests. | Always |
 | Structural notice | A structural change of the IR or of the pass order between P1 and M1 needs a notice to the port team 2 weeks before the merge. | Always |
 | Corpus rule | Each Java front-end change adds a corpus case: from P5a for syntax, from P5b for types and functions, from P5c for plans. | Always |
+| Java reference defects | When a reproducer establishes that Java gives the wrong result, fix Java and add a regression for the intended behavior. Regenerate the affected comparisons against that build and fix Rust wherever it differs. Record which cases changed. | All parity work |
 | Calcite upgrades | Each change of `calcite_version.env` makes the type-probe table, the S1 dumps and the C0 and C1 goldens again in CI. Differences are port work. Calcite stays at one commit from the start of P5d to M2. | Always |
 
 ### 7.5 Deployment identity, fallback, and state
