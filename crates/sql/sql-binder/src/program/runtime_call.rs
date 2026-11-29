@@ -165,19 +165,12 @@ fn untyped_null_name(
     function: RuntimeFunction,
     args: &[&Expr],
 ) -> Option<(TypeId, LiteralValue)> {
-    if function == RuntimeFunction::Json(JsonFunction::TypeOf)
-        && let [argument] = args
-        && super::literal::is_null_literal(argument)
-    {
-        let ty = graph::insert_type(&mut program.table.type_table, SqlType::varchar(false));
-        return Some((
-            ty,
-            LiteralValue::Character {
-                value: "NULL".into(),
-            },
-        ));
+    if function != RuntimeFunction::Json(JsonFunction::TypeOf) {
+        return None;
     }
-    None
+    let cell = Cell::typeof_null(args)?;
+    let ty = graph::insert_type(&mut program.table.type_table, cell.sql_type());
+    Some((ty, cell.value))
 }
 
 pub(super) fn bind(

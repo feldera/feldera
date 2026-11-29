@@ -873,6 +873,48 @@ fn typeof_null_returns_a_required_string_and_unknown_is_a_nullable_boolean_defau
 }
 
 #[test]
+fn typeof_null_in_defaults_and_values_uses_the_validated_string() {
+    let sql = "CREATE TABLE t(s VARCHAR NOT NULL DEFAULT TYPEOF((NULL)));
+               CREATE VIEW w AS SELECT s FROM t;
+               CREATE VIEW v AS SELECT x FROM (VALUES (TYPEOF(NULL)), ('z')) t(x);";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let table = program["catalog"]["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"]["name"] == "t")
+            .unwrap();
+        let graph = &program["expressions"];
+        let default_site = table["values"].as_u64().unwrap() as usize;
+        let default = graph["value_uses"][default_site]["roots"][0]
+            .as_u64()
+            .unwrap() as usize;
+        let literal = &graph["expressions"][default];
+        assert_eq!(literal["kind"]["literal"]["value"]["value"], "NULL");
+        let values = program["properties"]["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| r["fields"]["kind"] == "values")
+            .unwrap();
+        let roots = graph["relation_uses"][values]["roots"].as_array().unwrap();
+        assert_eq!(roots.len(), 2);
+        for (root, expected) in roots.iter().zip(["NULL", "z"]) {
+            let expr = &graph["expressions"][root.as_u64().unwrap() as usize];
+            assert_eq!(expr["kind"]["literal"]["value"]["value"], expected);
+            assert_eq!(expr["ty"], literal["ty"]);
+        }
+    }
+}
+
+#[test]
 fn typeof_distinguishes_untyped_null_from_nullable_and_required_variants() {
     fn function_name(expression: &serde_json::Value) -> &str {
         expression["function"]["path"]["components"][0]["identifier"]

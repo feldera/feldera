@@ -101,9 +101,17 @@ pub(super) fn bind(
             )));
         }
         let sql = literal.text.render(true);
-        let root = match defaults.entry(sql.to_string()) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => *entry.insert(literal.emit(program, tokens, expr)?.0),
+        let root = if matches!(
+            literal.text,
+            crate::program::literal::CellText::FoldedCall(_)
+        ) {
+            // Each validated call has its own Rex result, even for identical defaults.
+            literal.emit(program, tokens, expr)?.0
+        } else {
+            match defaults.entry(sql.to_string()) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => *entry.insert(literal.emit(program, tokens, expr)?.0),
+            }
         };
         values.default = Some(add("DEFAULT", &SqlDisplay::literal(&literal.text), root));
     }

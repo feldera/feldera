@@ -21,6 +21,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -845,6 +846,17 @@ public class RegressionTests extends SqlIoTest {
                  first | last
                 --------------
                  1     | 2""");
+    }
+
+    @Test
+    public void typeOfNullDefault() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(s VARCHAR NOT NULL DEFAULT TYPEOF((NULL)));
+                CREATE VIEW v AS SELECT s FROM t;""");
+        var table = ccs.getCircuit().getInput(new ProgramIdentifier("t", false));
+        var value = table.getMetadata().getColumnMetadata(0).defaultValue;
+        Assert.assertTrue(value instanceof DBSPStringLiteral text && text.value != null
+                && text.value.toJavaString().equals("NULL"));
     }
 
     @Test

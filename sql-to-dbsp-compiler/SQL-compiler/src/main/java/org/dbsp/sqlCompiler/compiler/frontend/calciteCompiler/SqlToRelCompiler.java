@@ -100,6 +100,7 @@ import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSetOption;
 import org.apache.calcite.sql.SqlTypeNameSpec;
 import org.apache.calcite.sql.SqlUserDefinedTypeNameSpec;
+import org.apache.calcite.sql.SqlUtil;
 import org.apache.calcite.sql.SqlWithItem;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.OracleSqlDialect;
@@ -1262,7 +1263,7 @@ public class SqlToRelCompiler implements IWritesLogs {
 
     RexNode validateLateness(SqlIdentifier columnName, SqlDataTypeSpec columnType,
                              SqlNode value, SourceFileContents sources) {
-        if (org.apache.calcite.sql.SqlUtil.isNullLiteral(value, true))
+        if (SqlUtil.isNullLiteral(value, true))
             throw new CompilationError("LATENESS must not be NULL", CalciteObject.create(value));
         // The generated SQL contains a reformatted copy of 'value', so problems are reported at all of 'value'
         UnaryOperator<SqlParserPos> remap = generated -> value.getParserPosition();
@@ -1409,10 +1410,13 @@ public class SqlToRelCompiler implements IWritesLogs {
             CreateViewStatement cv = (CreateViewStatement) lastStatement;
             RelNode node = cv.getRel();
             if (node instanceof LogicalValues values) {
-                // UNKNOWN needs a validator to supply its BOOLEAN type. The original
-                // SQL node belongs to the outer statement, not the synthesized SELECT.
+                // The outer SQL node has not been validated. UNKNOWN needs its
+                // BOOLEAN type and TYPEOF(NULL) needs the registered convertlet.
                 if (value instanceof SqlLiteral literal && literal.getTypeName() == SqlTypeName.BOOLEAN
                         && literal.getValue() == null)
+                    return values.getTuples().get(0).get(0);
+                if (value instanceof SqlCall call && call.getOperator().getName().equalsIgnoreCase("TYPEOF")
+                        && call.operandCount() == 1 && SqlUtil.isNullLiteral(call.operand(0), false))
                     return values.getTuples().get(0).get(0);
                 Utilities.enforce(this.converter != null);
                 return this.converter.convertExpression(value);

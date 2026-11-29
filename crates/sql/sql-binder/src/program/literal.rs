@@ -42,6 +42,7 @@ pub(super) fn has_supplementary_string(expression: &impl sqlparser_064::ast::Vis
 
 pub(super) enum CellText {
     Literal(String),
+    FoldedCall(&'static str),
     NumericInterval(super::source::SqlDisplay),
     Cast {
         operand: Box<Self>,
@@ -62,6 +63,7 @@ impl CellText {
     pub(super) fn render(&self, quoted: bool) -> Cow<'_, str> {
         match self {
             Self::Literal(text) => Cow::Borrowed(text),
+            Self::FoldedCall(text) => Cow::Borrowed(text),
             Self::NumericInterval(text) => Cow::Borrowed(if quoted {
                 &text.pretty
             } else {
@@ -415,9 +417,30 @@ impl Cell {
         })
     }
 
+    /// The TYPEOF convertlet resolves its untyped NULL operand during SQL conversion.
+    pub(super) fn typeof_null(args: &[&Expr]) -> Option<Self> {
+        let [arg] = args else { return None };
+        is_null_literal(arg).then(|| Self {
+            value: LiteralValue::Character {
+                value: "NULL".into(),
+            },
+            kind: SqlType::varchar(false).kind,
+            text: CellText::FoldedCall("TYPEOF(NULL)"),
+        })
+    }
+
     pub(super) fn parse(expr: &Expr) -> Result<Self, Failure> {
         match expr {
             Expr::Nested(expr) => Self::parse(expr),
+            Expr::Function(function) => {
+                let (name, args) = crate::scalar_args(function)?;
+                if name.eq_ignore_ascii_case("TYPEOF")
+                    && let Some(value) = Self::typeof_null(&args)
+                {
+                    return Ok(value);
+                }
+                Err(unsupported("expected a literal VALUES element"))
+            }
             Expr::Cast { .. } => Self::parse_null_cast(expr, super::table::null_cast_type),
             Expr::Identifier(ident)
                 if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("UNKNOWN") =>

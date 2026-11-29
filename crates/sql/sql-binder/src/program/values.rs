@@ -374,13 +374,13 @@ pub(super) fn bind_rows(
         None => ((0..input.len()).collect(), input.clone()),
     };
     let row = super::projected_row(program, &fields);
-    // A CAST makes Calcite convert VALUES rows to projections before
+    // A CAST or scalar call makes Calcite convert VALUES rows to projects before
     // reducing them back to literals. All cells inherit their column's
     // common type, including bare NULL and fields in other columns.
-    let has_cast = rows
+    let has_expression = rows
         .iter()
         .flatten()
-        .any(|cell| matches!(cell.text, CellText::Cast { .. }));
+        .any(|cell| matches!(cell.text, CellText::Cast { .. } | CellText::FoldedCall(_)));
     let mut selected = vec![false; input.len()];
     for &index in &ordinals {
         selected[index] = true;
@@ -390,7 +390,7 @@ pub(super) fn bind_rows(
     for cells in rows {
         let mut row_roots = Vec::with_capacity(input.len());
         for (i, (cell, (_, column_type))) in cells.iter().zip(&input).enumerate() {
-            let (ty, value) = coerce(program, cell, *column_type, has_cast, projected)?;
+            let (ty, value) = coerce(program, cell, *column_type, has_expression, projected)?;
             row_roots.push(selected[i].then(|| {
                 let id = literals.len();
                 literals.push((ty, value));
