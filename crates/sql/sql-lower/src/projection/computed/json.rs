@@ -36,7 +36,10 @@ impl JsonCall {
         let expressions = &program.expressions.expressions;
         let types = &program.table.type_table;
         let inputs: Vec<_> = ids.iter().map(|id| expressions[id.0 as usize].ty).collect();
-        if function.result(types, &inputs).as_ref() != Some(result) {
+        if !function
+            .result(types, &inputs)
+            .is_some_and(|ty| ty.matches(types, result))
+        {
             return Err(Error(format!("invalid {} signature", function.name())));
         }
         let mut arguments = Vec::with_capacity(ids.len());
@@ -140,29 +143,27 @@ fn runtime_name(
     inputs: &[TypeId],
 ) -> Result<String, Error> {
     let flat = flat_variant(program)?;
-    let variant = if flat { "FV" } else { "V" };
-    let (base, suffix) = match function {
-        JsonFunction::Parse if flat => ("parse_json_fv", "s"),
-        JsonFunction::Parse => ("parse_json", "s"),
-        JsonFunction::TryParse if flat => ("try_parse_json_fv", "s"),
-        JsonFunction::TryParse => ("try_parse_json", "s"),
-        JsonFunction::VariantNull => {
-            return Ok(if flat {
-                "variantnull_fv"
-            } else {
-                "variantnull"
+    let mut name = function.name().to_ascii_lowercase();
+    let suffix = match function {
+        JsonFunction::VariantNull | JsonFunction::TypeOf => {
+            if flat {
+                name.push_str("_fv");
             }
-            .into());
+            if function == JsonFunction::TypeOf {
+                let nullable = program.table.type_table.types[inputs[0].0 as usize].nullable;
+                name.push(if nullable { 'N' } else { '_' });
+            }
+            return Ok(name);
         }
-        JsonFunction::TypeOf => {
-            let base = if flat { "typeof_fv" } else { "typeof" };
-            let nullable = program.table.type_table.types[inputs[0].0 as usize].nullable;
-            return Ok(format!("{base}{}", if nullable { "N" } else { "_" }));
+        JsonFunction::Parse | JsonFunction::TryParse => {
+            if flat {
+                name.push_str("_fv");
+            }
+            "s"
         }
-        JsonFunction::ToJson => ("to_json", variant),
-        JsonFunction::Merge => ("variant_merge", variant),
+        _ if flat => "FV",
+        _ => "V",
     };
-    let mut name = String::from(base);
     for input in inputs {
         name.push('_');
         name.push_str(suffix);

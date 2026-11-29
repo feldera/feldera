@@ -12,6 +12,7 @@ mod extract;
 mod float_math;
 mod float_predicate;
 mod json;
+mod result;
 mod string_slice;
 mod text_function;
 mod truncation;
@@ -23,6 +24,7 @@ pub use extract::extract_operand;
 pub use float_math::FloatMath;
 pub use float_predicate::FloatPredicate;
 pub use json::JsonFunction;
+pub use result::FunctionResult;
 pub use string_slice::StringSlice;
 pub use text_function::TextFunction;
 pub use truncation::Truncation;
@@ -265,24 +267,32 @@ impl RuntimeFunction {
         self,
         types: &TypeTable,
         arguments: impl AsRef<[TypeId]>,
-    ) -> Option<crate::types::SqlType> {
+    ) -> Option<FunctionResult> {
         use crate::types::{Precision, SqlType, TimeZone, TypeKind};
         let arguments = arguments.as_ref();
         if arguments.len() != self.arity() {
             return None;
         }
-        match self {
-            Self::Json(function) => function.result(types, arguments),
+        let known = match self {
+            Self::Json(function) => return function.result(types, arguments),
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
             Self::Sequence => {
-                let integer = SqlType::signed_integer(crate::types::IntegerWidth::I32, false);
-                let element = types.types.iter().position(|ty| ty == &integer)?;
-                sequence_result(
-                    types,
-                    arguments.try_into().ok()?,
-                    TypeId(element.try_into().ok()?),
-                )
+                let mut nullable = false;
+                for id in arguments {
+                    let input = types.types.get(id.0 as usize)?;
+                    if !matches!(
+                        input.kind,
+                        TypeKind::Integer { signed: true, .. } | TypeKind::Null {}
+                    ) {
+                        return None;
+                    }
+                    nullable |= input.nullable;
+                }
+                return Some(FunctionResult::Array {
+                    element: SqlType::signed_integer(crate::types::IntegerWidth::I32, false),
+                    nullable,
+                });
             }
             Self::Abs => {
                 let operand = types.types.get(arguments[0].0 as usize)?;
@@ -327,40 +337,9 @@ impl RuntimeFunction {
                     origin: Origin::Absent {},
                 })
             }
-        }
+        };
+        known.map(FunctionResult::Known)
     }
-}
-
-/// The result contains required INTEGER elements regardless of either bound's
-/// width. The caller supplies the S1 type ID so replay preserves type identity.
-pub fn sequence_result(
-    types: &TypeTable,
-    bounds: [TypeId; 2],
-    element: TypeId,
-) -> Option<crate::types::SqlType> {
-    use crate::types::{Cardinality, IntegerWidth, SqlType, TypeKind};
-    if types.types.get(element.0 as usize)? != &SqlType::signed_integer(IntegerWidth::I32, false) {
-        return None;
-    }
-    let mut nullable = false;
-    for id in bounds {
-        let input = types.types.get(id.0 as usize)?;
-        if !matches!(
-            input.kind,
-            TypeKind::Integer { signed: true, .. } | TypeKind::Null {}
-        ) {
-            return None;
-        }
-        nullable |= input.nullable;
-    }
-    Some(SqlType {
-        kind: TypeKind::Array {
-            element,
-            cardinality: Cardinality::Unbounded,
-        },
-        nullable,
-        origin: Origin::Absent {},
-    })
 }
 
 /// An array read can return NULL for a missing index or element.

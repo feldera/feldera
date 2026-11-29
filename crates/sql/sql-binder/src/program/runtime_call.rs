@@ -23,7 +23,7 @@ use feldera_sql_rel_model::{
     operators::{JsonFunction, OperatorObject, RuntimeFunction, TextFunction},
     program::Program,
     relation_metadata::Coordinates,
-    types::{IntegerWidth, SqlType, TypeKind},
+    types::TypeKind,
 };
 
 fn check_arity(
@@ -42,8 +42,7 @@ fn check_arity(
         if function.arity() == 1 { "" } else { "s" }
     );
     Err(match function {
-        RuntimeFunction::Sequence
-        | RuntimeFunction::Json(JsonFunction::TypeOf | JsonFunction::VariantNull) => {
+        RuntimeFunction::Sequence | RuntimeFunction::Json(_) => {
             tokens.compilation_error(position.clone(), message)
         }
         _ => unsupported(message),
@@ -58,12 +57,16 @@ fn result_type(
     position: &Coordinates,
 ) -> Result<TypeId, Failure> {
     let args: Vec<_> = args.collect();
-    if function == RuntimeFunction::Sequence {
-        graph::insert_type(types, SqlType::signed_integer(IntegerWidth::I32, false));
-    }
-    let ty = function.result(types, &args).ok_or_else(|| {
-        if function == RuntimeFunction::Json(JsonFunction::TypeOf) {
-            tokens.compilation_error(position.clone(), "TYPEOF expects a VARIANT argument".into())
+    let result = function.result(types, &args).ok_or_else(|| {
+        if let RuntimeFunction::Json(json) = function
+            && json.takes_variant()
+        {
+            let message = if function.arity() == 1 {
+                format!("{} expects a VARIANT argument", function.name())
+            } else {
+                format!("{} expects two VARIANT arguments", function.name())
+            };
+            tokens.compilation_error(position.clone(), message)
         } else if function == RuntimeFunction::Sequence {
             tokens.compilation_error(
                 position.clone(),
@@ -85,6 +88,7 @@ fn result_type(
             unsupported(format!("invalid argument types for {}", function.name()))
         }
     })?;
+    let ty = result.resolve(|component| graph::insert_type(types, component));
     Ok(graph::insert_type(types, ty))
 }
 

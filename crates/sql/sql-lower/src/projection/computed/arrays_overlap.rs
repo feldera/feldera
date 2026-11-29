@@ -75,10 +75,9 @@ impl ArraysOverlap {
     ) -> Result<Self, Error> {
         let types = &program.table.type_table;
         let arg_types = ids.map(|id| program.expressions.expressions[id.0 as usize].ty);
-        if RuntimeFunction::ArraysOverlap
+        if !RuntimeFunction::ArraysOverlap
             .result(types, arg_types)
-            .as_ref()
-            != Some(result)
+            .is_some_and(|ty| ty.matches(types, result))
         {
             return Err(Error("invalid ARRAYS_OVERLAP signature".into()));
         }

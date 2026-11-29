@@ -49,14 +49,10 @@ impl RuntimeConstructor {
         let types = &program.table.type_table;
         let expressions = &program.expressions.expressions;
         let argument_types: Vec<_> = ids.iter().map(|id| expressions[id.0 as usize].ty).collect();
-        let expected = match (function, &result.kind, argument_types.as_slice()) {
-            (RuntimeFunction::Sequence, TypeKind::Array { element, .. }, &[lo, hi]) => {
-                feldera_sql_rel_model::operators::sequence_result(types, [lo, hi], *element)
-            }
-            (RuntimeFunction::Sequence, _, _) => None,
-            _ => function.result(types, &argument_types),
-        };
-        if expected.as_ref() != Some(result) {
+        if !function
+            .result(types, &argument_types)
+            .is_some_and(|ty| ty.matches(types, result))
+        {
             return Err(Error(format!(
                 "invalid argument or result types for {}",
                 function.name()

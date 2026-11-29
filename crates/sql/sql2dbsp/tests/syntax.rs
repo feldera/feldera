@@ -1147,6 +1147,66 @@ fn typeof_null_in_defaults_and_values_uses_the_validated_string() {
 }
 
 #[test]
+fn json_object_functions_preserve_collection_types_and_variant_overloads() {
+    for (mode, variant) in [("on", "FV"), ("off", "V")] {
+        let sql = format!(
+            "SET feldera_flat_variant = '{mode}';
+             CREATE TABLE t(v VARIANT, n VARIANT NOT NULL);
+             CREATE VIEW w AS SELECT JSON_KEYS(v), JSON_OBJECT_KEYS(n),
+                 JSON_EACH_BIGINT(v), JSON_EACH_STRING(n), JSON_EACH_BOOLEAN(v),
+                 JSON_EACH_DATE(n), JSON_EACH_TIME(v), JSON_EACH_TIMESTAMP(n),
+                 JSON_KEYS(NULL), JSON_EACH_DATE(NULL) FROM t;"
+        );
+        let result = invoke_with_args(&["--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let fields = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| op["function"]["body"]["fields"].as_array())
+            .unwrap();
+        let calls = [
+            ("json_keys", None),
+            ("json_object_keys", None),
+            ("json_each_bigint", Some("INT64")),
+            ("json_each_string", Some("STRING")),
+            ("json_each_boolean", Some("BOOL")),
+            ("json_each_date", Some("DATE")),
+            ("json_each_time", Some("TIME")),
+            ("json_each_timestamp", Some("TIMESTAMP")),
+        ];
+        assert_eq!(fields.len(), calls.len() + 2);
+        for (i, (name, value_type)) in calls.into_iter().enumerate() {
+            let nullable = i % 2 == 0;
+            let field = &fields[i];
+            let suffix = if nullable { "N" } else { "" };
+            assert_eq!(
+                field["function"]["path"]["components"][0]["identifier"],
+                format!("{name}_{variant}{suffix}")
+            );
+            assert_eq!(field["type"]["mayBeNull"], nullable);
+            let components = field["type"]["typeArgs"].as_array().unwrap();
+            assert_eq!(components[0]["code"], "STRING");
+            assert_eq!(components[0]["mayBeNull"], false);
+            if let Some(value_type) = value_type {
+                assert_eq!(field["type"]["code"], "MAP");
+                assert_eq!(components[1]["code"], value_type);
+                assert_eq!(components[1]["mayBeNull"], true);
+            } else {
+                assert_eq!(field["type"]["code"], "ARRAY");
+            }
+        }
+        assert_eq!(fields[8]["class"], "DBSPArrayExpression");
+        assert_eq!(fields[9]["class"], "DBSPMapExpression");
+    }
+}
+
+#[test]
 fn typeof_distinguishes_untyped_null_from_nullable_and_required_variants() {
     fn function_name(expression: &serde_json::Value) -> &str {
         expression["function"]["path"]["components"][0]["identifier"]
@@ -1677,6 +1737,9 @@ fn quoted_column_references_preserve_case_and_diagnostic_spelling() {
 fn variant_function_errors_point_to_the_call() {
     for (sql, expected) in [
         ("CREATE VIEW w AS SELECT TYPEOF(1);", "VARIANT"),
+        ("CREATE VIEW w AS SELECT JSON_KEYS(1);", "VARIANT"),
+        ("CREATE VIEW w AS SELECT JSON_OBJECT_KEYS();", "1 argument"),
+        ("CREATE TABLE t(x BOOLEAN);\nCREATE VIEW w AS SELECT JSON_EACH_DATE(x) FROM t;", "VARIANT"),
         (
             "CREATE TABLE t(x BOOLEAN);\nCREATE VIEW w AS SELECT TYPEOF(x) FROM t;",
             "VARIANT",
@@ -1834,7 +1897,7 @@ fn constant_folding_respects_the_sql_optimization_level() {
         assert_eq!(direct.stdout, replay.stdout);
     }
     assert_eq!(
-        invoke_with_args(&["-O", "3", "--emit-s1", "-"], sql)
+        invoke_with_args(&["-O", "3", "--emit-s1", "-"], "")
             .status
             .code(),
         Some(2)
