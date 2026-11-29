@@ -159,7 +159,7 @@ pub(super) fn bind_columns(
             )
         }
         Expr::BinaryOp { left, op, right } => {
-            return comparison::bind(types, left, op, right, &column, tokens);
+            return comparison::bind(types, left, op, right, &column, tokens, enclosing);
         }
         _ => return Err(unsupported("predicate outside the table filter slice")),
     };

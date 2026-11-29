@@ -390,30 +390,50 @@ impl<'a> DeclarationTokens<'a> {
         self.coordinates(self.parenthesized_span(operands, enclosing)?)
     }
 
-    /// A bare postfix cast extends Calcite's arithmetic range to the
-    /// preceding token. Parentheses around the cast or the call delimit it.
+    /// Recover infix operands from tokens. sqlparser's expression span can
+    /// omit a postfix cast target, even inside a signed or compound operand.
+    fn infix_operand(&self, expr: &Expr, depth: usize) -> Result<(Span, bool), Failure> {
+        if depth >= feldera_sql_rel_model::ValidationLimits::default().depth {
+            return Err(unsupported("infix operand exceeds expression depth limit"));
+        }
+        let (inner, parens) = super::without_parentheses(expr);
+        let (span, bare_postfix) = match inner {
+            Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr,
+                ..
+            } => (self.postfix_cast_span(expr)?, true),
+            Expr::UnaryOp {
+                op:
+                    sqlparser_064::ast::UnaryOperator::Plus | sqlparser_064::ast::UnaryOperator::Minus,
+                expr,
+            } => {
+                let (operand, bare) = self.infix_operand(expr, depth + 1)?;
+                (self.literal_span(inner)?.union(&operand), bare)
+            }
+            Expr::BinaryOp { left, right, .. } => {
+                let (lhs, left_cast) = self.infix_operand(left, depth + 1)?;
+                let (rhs, right_cast) = self.infix_operand(right, depth + 1)?;
+                (lhs.union(&rhs), left_cast || right_cast)
+            }
+            _ => (self.literal_span(inner)?, false),
+        };
+        Ok((
+            self.parenthesized_span(span, parens)?,
+            bare_postfix && parens == 0,
+        ))
+    }
+
+    /// A bare postfix cast extends Calcite's infix range to the
+    /// preceding token. Parentheses around the cast or call delimit it.
     pub(super) fn arithmetic_position(
         &self,
         left: &Expr,
         right: &Expr,
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
-        let operand = |expr: &Expr| {
-            let (inner, depth) = super::without_parentheses(expr);
-            if let Expr::Cast {
-                kind: CastKind::DoubleColon,
-                expr: value,
-                ..
-            } = inner
-            {
-                let span = self.postfix_cast_span(value)?;
-                Ok((self.parenthesized_span(span, depth)?, depth == 0))
-            } else {
-                Ok::<_, Failure>((self.literal_span(expr)?, false))
-            }
-        };
-        let (lhs, left_postfix) = operand(left)?;
-        let (rhs, right_postfix) = operand(right)?;
+        let (lhs, left_postfix) = self.infix_operand(left, 0)?;
+        let (rhs, right_postfix) = self.infix_operand(right, 0)?;
         let span = self.parenthesized_span(lhs.union(&rhs), enclosing)?;
         self.coordinates(if enclosing == 0 && (left_postfix || right_postfix) {
             self.include_preceding(span)
@@ -681,77 +701,6 @@ impl<'a> DeclarationTokens<'a> {
             }
         }
         Err(unsupported("missing closing parenthesis of scalar call"))
-    }
-
-    /// sqlparser spans omit CAST syntax and wrapping parentheses. Calcite
-    /// also starts an unparenthesized postfix cast at the WHERE token.
-    pub(super) fn comparison_position(
-        &self,
-        left: &Expr,
-        right: &Expr,
-    ) -> Result<Coordinates, Failure> {
-        use sqlparser_064::ast::Spanned;
-        let anchor = self
-            .tokens
-            .partition_point(|t| t.span.start < left.span().start);
-        let start = self.tokens[..anchor]
-            .iter()
-            .rposition(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::WHERE))
-            .ok_or_else(|| unsupported("missing WHERE before integer comparison"))?
-            + 1;
-        let operator = self.tokens[start..]
-            .iter()
-            .position(|t| {
-                matches!(
-                    t.token,
-                    Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
-                )
-            })
-            .ok_or_else(|| unsupported("missing comparison operator"))?
-            + start;
-        let rhs_end = right.span().end;
-        let mut depth = 0usize;
-        let mut bare_postfix = false;
-        for token in &self.tokens[start..operator] {
-            match token.token {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth = depth.checked_sub(1).ok_or_else(|| {
-                        unsupported("unexpected closing parenthesis in comparison")
-                    })?
-                }
-                Token::DoubleColon => bare_postfix |= depth == 0,
-                _ => {}
-            }
-        }
-        let mut end = operator + 1;
-        while let Some(token) = self.tokens.get(end) {
-            if token.token == Token::DoubleColon {
-                bare_postfix |= depth == 0;
-                // The binder accepts only scalar signed integer target names here.
-                end += 2;
-                continue;
-            }
-            if token.span.start >= rhs_end && depth == 0 {
-                break;
-            }
-            match token.token {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth = depth.checked_sub(1).ok_or_else(|| {
-                        unsupported("unexpected closing parenthesis in comparison")
-                    })?
-                }
-                _ => {}
-            }
-            end += 1;
-        }
-        let start = if bare_postfix { start - 1 } else { start };
-        self.token_range(
-            self.tokens
-                .get(start..end)
-                .ok_or_else(|| unsupported("missing integer comparison operand"))?,
-        )
     }
 
     /// The parser spans the operand. Calcite includes the postfix predicate

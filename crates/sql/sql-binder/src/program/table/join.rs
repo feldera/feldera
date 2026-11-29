@@ -301,12 +301,19 @@ pub(super) fn bind(
             });
         }
     }
-    let condition = condition::bind(program, on, &fields, tokens)?;
+    let condition = condition::bind(program, on, inputs, physical_kind, &fields, tokens)?;
     let selection = select
         .selection
         .as_ref()
         .map(|expr| {
-            selection::JoinFilter::bind(program, expr, inputs, &fields, physical_kind, tokens)
+            selection::JoinFilter::bind(
+                program,
+                expr,
+                inputs,
+                &fields,
+                selection::Clause::Where(physical_kind),
+                tokens,
+            )
         })
         .transpose()?;
     let mut sql_fields = fields.clone();
@@ -317,14 +324,29 @@ pub(super) fn bind(
         field.index = index;
     }
     let mut projection = projection(select, &sql_fields, tokens)?;
-    let rewritten_project = selection.as_ref().is_some_and(|filter| {
+    let mut rewritten_project = false;
+    if selection.as_ref().is_some_and(|selection| {
+        selection.filters_input() && condition.filters.iter().any(|on| on.side == selection.side)
+    }) {
+        return Err(unsupported(
+            "ON and WHERE predicates on the same input require a combined filter",
+        ));
+    }
+    let reduced = selection
+        .as_ref()
+        .map_or(physical_kind, |selection| selection.kind);
+    let fixed_inputs = condition
+        .filters
+        .iter()
+        .filter(|_| reduced == JoinKind::Inner);
+    for filter in selection.iter().chain(fixed_inputs) {
         let offset = if (filter.side == 1) != swapped {
             left.columns.len()
         } else {
             0
         };
-        filter.substitute(program, &mut projection, offset)
-    });
+        rewritten_project |= filter.substitute(program, &mut projection, offset);
+    }
     let output = projection
         .iter()
         .map(|p| (p.name.clone(), p.value.ty()))
@@ -338,10 +360,11 @@ pub(super) fn bind(
         if swapped {
             relations.swap(0, 1);
         }
-        let mut reduced = physical_kind;
+        for filter in &condition.filters {
+            filter.attach(program, &mut relations);
+        }
         if let Some(filter) = &selection {
             filter.attach(program, &mut relations);
-            reduced = filter.kind;
         }
         let (relation, row) = build_join(
             program,

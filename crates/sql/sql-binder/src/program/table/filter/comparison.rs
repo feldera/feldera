@@ -212,6 +212,7 @@ pub(super) fn bind(
     right: &Expr,
     column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
     tokens: &DeclarationTokens<'_>,
+    enclosing: usize,
 ) -> Result<Predicate, Failure> {
     let (key, token) = match op {
         BinaryOperator::Eq => ("SqlStdOperatorTable.EQUALS", "="),
@@ -305,7 +306,7 @@ pub(super) fn bind(
             lhs.nullable || rhs.nullable,
         ),
     };
-    let position = ObjectPosition::user(tokens.comparison_position(left, right)?);
+    let position = ObjectPosition::user(tokens.arithmetic_position(left, right, enclosing)?);
     Ok(Predicate::Expression {
         value: ProjectValue::Call {
             registry: CALCITE,

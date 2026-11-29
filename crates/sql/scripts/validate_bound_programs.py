@@ -43,6 +43,11 @@ JOIN_CASES = {
                             "ON b.y=a.x AND (a.z IS NOT DISTINCT FROM b.z AND a.y=b.x);",
     "composite_left_join": "CREATE TABLE a(x INT, y INT); CREATE TABLE b(x INT, y INT); "
                            "CREATE VIEW j AS SELECT b.y, a.x FROM a LEFT JOIN b ON a.x=b.y AND a.y=b.x;",
+    "right_join_on_input": JOIN_TABLES + "SELECT * FROM a RIGHT JOIN b ON a.k=b.k AND a.v=0;",
+    "join_on_and_where": JOIN_TABLES + "SELECT a.v, b.v AS price FROM a JOIN b "
+                                       "ON a.k=b.k AND b.v=5 WHERE a.v=6;",
+    "join_on_and_unmatched": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b "
+                                           "ON a.k=b.k AND b.v=5 WHERE b.k IS NULL;",
     **{f"outer_join_boolean_{label}":
        "CREATE TABLE a(k INT); CREATE TABLE b(k INT, flag BOOLEAN NOT NULL); "
        f"CREATE VIEW v AS SELECT * FROM a LEFT JOIN b ON a.k=b.k WHERE {predicate};"

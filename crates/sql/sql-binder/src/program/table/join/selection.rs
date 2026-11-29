@@ -1,5 +1,5 @@
-//! Bind single-input WHERE predicates against the SQL join output, then place
-//! them on a scan or on the joined rows using Calcite's outer-join rules.
+//! Place single-input predicates before or after a join. ON sees the input
+//! column types, while WHERE sees the output after null extension.
 
 use super::{Field, Input, render_column, resolve};
 use crate::{
@@ -13,6 +13,12 @@ use crate::{
 };
 use feldera_sql_rel_model::{program::Program, relation_properties::JoinKind};
 use std::cell::Cell;
+
+#[derive(Clone, Copy)]
+pub(super) enum Clause {
+    On(JoinKind),
+    Where(JoinKind),
+}
 
 pub(super) struct JoinFilter {
     pub(super) side: usize,
@@ -28,7 +34,7 @@ impl JoinFilter {
         expression: &Expr,
         inputs: [&Input; 2],
         fields: &[Field<'_>],
-        kind: JoinKind,
+        clause: Clause,
         tokens: &DeclarationTokens<'_>,
     ) -> Result<Self, Failure> {
         // Bind the names in the complete join scope before numbering columns
@@ -48,7 +54,10 @@ impl JoinFilter {
             Ok((
                 ProjectInput {
                     field: field.index as u32,
-                    ty: field.output,
+                    ty: match clause {
+                        Clause::Where(_) => field.output,
+                        Clause::On(_) => field.column.ty,
+                    },
                 },
                 pretty,
                 diagnostic,
@@ -59,21 +68,40 @@ impl JoinFilter {
         let mut predicate =
             filter::bind_columns(&mut program.table.type_table, expression, tokens, column)?;
         let side = side.get().unwrap_or(0);
+        let kind = match clause {
+            Clause::Where(kind) | Clause::On(kind) => kind,
+        };
         let null_extended = kind == JoinKind::Full || kind == JoinKind::Left && side == 1;
-        // Calcite keeps IS NULL and IS TRUE above null-extended inputs. A
-        // bare Boolean field, like an ordinary comparison, can reduce the join.
-        let above = null_extended
+        let above = matches!(clause, Clause::Where(_))
+            && null_extended
             && matches!(
                 crate::program::without_parentheses(expression).0,
                 Expr::IsNull(_) | Expr::IsTrue(_)
             );
+        if matches!(clause, Clause::On(_)) {
+            match predicate {
+                filter::Predicate::Constant { value: false, .. } => {
+                    return Err(unsupported(
+                        "false join condition requires empty join inputs",
+                    ));
+                }
+                filter::Predicate::Expression { .. }
+                    if !(kind == JoinKind::Inner || kind == JoinKind::Left && side == 1) =>
+                {
+                    return Err(unsupported(
+                        "join condition on a preserved input requires residual evaluation",
+                    ));
+                }
+                _ => {}
+            }
+        }
         let input_offset = if side == 0 { 0 } else { left_width };
         let mut reduced = kind;
         if !above && matches!(predicate, filter::Predicate::Expression { .. }) {
-            reduced = match (kind, side) {
-                (JoinKind::Left, 1) => JoinKind::Inner,
-                (JoinKind::Full, 0) => JoinKind::Left,
-                (JoinKind::Full, 1) => JoinKind::Right,
+            reduced = match (clause, side) {
+                (Clause::Where(JoinKind::Left), 1) => JoinKind::Inner,
+                (Clause::Where(JoinKind::Full), 0) => JoinKind::Left,
+                (Clause::Where(JoinKind::Full), 1) => JoinKind::Right,
                 _ => kind,
             };
             predicate = at_input(program, predicate, &inputs[side].columns, input_offset);
@@ -92,6 +120,10 @@ impl JoinFilter {
             self.predicate,
             filter::Predicate::Constant { value: false, .. }
         )
+    }
+
+    pub(super) fn filters_input(&self) -> bool {
+        !self.above && matches!(self.predicate, filter::Predicate::Expression { .. })
     }
 
     pub(super) fn attach(&self, program: &mut Program, inputs: &mut [u32; 2]) {

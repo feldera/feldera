@@ -2,8 +2,10 @@
 //! in Rex while retaining the SQL grouping in its diagnostic text.
 
 use super::{
-    DeclarationTokens, Expr, Failure, Field, ProjectInput, ProjectValue, QueryText, render_column,
-    resolve, unsupported, without_parentheses,
+    DeclarationTokens, Expr, Failure, Field, Input, ProjectInput, ProjectValue, QueryText,
+    render_column, resolve,
+    selection::{Clause, JoinFilter},
+    unsupported, without_parentheses,
 };
 use crate::{
     Value,
@@ -13,6 +15,7 @@ use crate::{
         table::filter::boolean,
     },
 };
+use feldera_sql_rel_model::relation_properties::JoinKind;
 use feldera_sql_rel_model::{
     TypeId, ValidationLimits, diagnostics::FrontendWarning, expression_objects::ObjectPosition,
     literals::LiteralValue, program::Program, relation_metadata::Coordinates, types::TypeKind,
@@ -24,6 +27,7 @@ pub(super) struct Condition {
     pub(super) value: ProjectValue,
     pub(super) sql: QueryText,
     pub(super) warnings: Vec<FrontendWarning>,
+    pub(super) filters: Vec<JoinFilter>,
 }
 
 struct Term {
@@ -53,6 +57,8 @@ impl Term {
 pub(super) fn bind(
     program: &mut Program,
     expr: Option<&Expr>,
+    inputs: [&Input; 2],
+    kind: JoinKind,
     fields: &[Field<'_>],
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Condition, Failure> {
@@ -70,10 +76,35 @@ pub(super) fn bind(
                 diagnostic: sql.into(),
             },
             warnings: vec![],
+            filters: vec![],
         });
     };
     let mut terms = Vec::new();
-    let text = collect(program, expr, fields, tokens, &mut terms, 0)?;
+    let mut filters: Vec<JoinFilter> = Vec::new();
+    let text = render_conjunction(expr, 0, &mut |term| {
+        if let Some((term, sql)) = equality(program, term, fields, tokens)? {
+            terms.push(term);
+            return Ok(sql);
+        }
+        let filter = JoinFilter::bind(program, term, inputs, fields, Clause::On(kind), tokens)?;
+        let (pretty, diagnostic) = filter.predicate.render();
+        let sql = QueryText {
+            pretty: pretty.into(),
+            diagnostic: diagnostic.into(),
+        };
+        if matches!(
+            filter.predicate,
+            crate::program::table::filter::Predicate::Expression { .. }
+        ) {
+            if filters.iter().any(|prior| prior.side == filter.side) {
+                return Err(unsupported(
+                    "multiple join predicates on one input require a combined filter",
+                ));
+            }
+            filters.push(filter);
+        }
+        Ok(sql)
+    })?;
     let mut columns = HashSet::new();
     if terms
         .iter()
@@ -88,7 +119,12 @@ pub(super) fn bind(
         .iter_mut()
         .filter_map(|term| term.warning.take())
         .collect();
-    let value = if terms.len() == 1 {
+    let value = if terms.is_empty() {
+        ProjectValue::Literal {
+            ty: insert_type(&mut program.table.type_table, boolean(false)),
+            value: LiteralValue::Boolean { value: true },
+        }
+    } else if terms.len() == 1 {
         terms.pop().expect("single equality").into_call()
     } else {
         let types = &mut program.table.type_table;
@@ -120,16 +156,14 @@ pub(super) fn bind(
             diagnostic: format!(" ON {}", text.diagnostic),
         },
         warnings,
+        filters,
     })
 }
 
-fn collect(
-    program: &mut Program,
+fn render_conjunction(
     expr: &Expr,
-    fields: &[Field<'_>],
-    tokens: &DeclarationTokens<'_>,
-    terms: &mut Vec<Term>,
     depth: usize,
+    leaf: &mut impl FnMut(&Expr) -> Result<QueryText, Failure>,
 ) -> Result<QueryText, Failure> {
     if depth >= ValidationLimits::default().depth {
         return Err(unsupported("join predicate exceeds expression depth limit"));
@@ -149,9 +183,9 @@ fn collect(
         right,
     } = without_parentheses(expr).0
     {
-        let lhs = collect(program, left, fields, tokens, terms, depth + 1)?;
+        let lhs = render_conjunction(left, depth + 1, leaf)?;
         let parens = is_and(right);
-        let rhs = collect(program, right, fields, tokens, terms, depth + 1)?;
+        let rhs = render_conjunction(right, depth + 1, leaf)?;
         return Ok(QueryText {
             pretty: if parens {
                 format!("{} AND ({})", lhs.pretty, rhs.pretty)
@@ -161,9 +195,7 @@ fn collect(
             diagnostic: format!("({} AND {})", lhs.diagnostic, rhs.diagnostic),
         });
     }
-    let (term, sql) = equality(program, expr, fields, tokens)?;
-    terms.push(term);
-    Ok(sql)
+    leaf(expr)
 }
 
 fn equality(
@@ -171,7 +203,7 @@ fn equality(
     expr: &Expr,
     fields: &[Field<'_>],
     tokens: &DeclarationTokens<'_>,
-) -> Result<(Term, QueryText), Failure> {
+) -> Result<Option<(Term, QueryText)>, Failure> {
     let types = &mut program.table.type_table;
     let (left, right, enclosing, spelling) = match without_parentheses(expr) {
         (
@@ -194,13 +226,25 @@ fn equality(
         (Expr::IsNotDistinctFrom(left, right), enclosing) => {
             (left, right, enclosing, "IS NOT DISTINCT FROM")
         }
-        _ => return Err(unsupported("expected equality between join columns")),
+        _ => return Ok(None),
     };
+    let column = |e: &Expr| {
+        matches!(
+            without_parentheses(e).0,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        )
+    };
+    if !column(left) || !column(right) {
+        return Ok(None);
+    }
     let lhs = resolve(fields, left, tokens)?;
     let rhs = resolve(fields, right, tokens)?;
     let a = &types.types[lhs.column.ty.0 as usize];
     let b = &types.types[rhs.column.ty.0 as usize];
-    if lhs.qualifier == rhs.qualifier || a.kind != b.kind {
+    if lhs.qualifier == rhs.qualifier {
+        return Ok(None);
+    }
+    if a.kind != b.kind {
         return Err(unsupported(
             "join condition requires predicate pushdown or coercion",
         ));
@@ -247,7 +291,7 @@ fn equality(
     });
     let (l, ld) = render_column(lhs.qualifier, &lhs.column.name.name);
     let (r, rd) = render_column(rhs.qualifier, &rhs.column.name.name);
-    Ok((
+    Ok(Some((
         Term {
             columns,
             ty,
@@ -264,5 +308,5 @@ fn equality(
             pretty: format!("{l} {spelling} {r}"),
             diagnostic: format!("({ld} {spelling} {rd})"),
         },
-    ))
+    )))
 }
