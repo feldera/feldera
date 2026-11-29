@@ -1154,6 +1154,11 @@ fn standalone_unnest_expands_array_elements_and_map_entries() {
             ("CAST(NULL AS INT ARRAY)", " AS t(x)", vec![("INT32", true)]),
             ("SEQUENCE(1,3)", "", vec![("INT32", false)]),
             (
+                "ARRAY[1,NULL,1]",
+                " WITH ORDINALITY AS t(value, ord)",
+                vec![("INT32", true), ("INT32", false)],
+            ),
+            (
                 map,
                 r#" AS "Table"("Key", v)"#,
                 vec![("STRING", false), ("INT64", true)],
@@ -1178,6 +1183,17 @@ fn standalone_unnest_expands_array_elements_and_map_entries() {
                 .unwrap();
             assert_eq!(components.len(), fields.len());
             assert_eq!(flatmap["function"]["shuffle"]["inputLength"], fields.len());
+            if alias.contains("WITH ORDINALITY") {
+                let index = &flatmap["function"]["ordinalityIndexType"];
+                assert_eq!(index["code"], "INT32");
+                assert_eq!(index["mayBeNull"], false);
+                assert_eq!(
+                    doc["calcite_plan"]["v"]["rels"].as_array().unwrap().last().unwrap()["withOrdinality"],
+                    true
+                );
+            } else {
+                assert!(flatmap["function"].get("ordinalityIndexType").is_none());
+            }
             for (component, (code, nullable)) in components.iter().zip(fields) {
                 assert_eq!(component["code"], code, "{sql}");
                 assert_eq!(component["mayBeNull"], nullable, "{sql}");
@@ -1186,7 +1202,7 @@ fn standalone_unnest_expands_array_elements_and_map_entries() {
     }
     for input in [
         "UNNEST(ARRAY[1], ARRAY[2])",
-        "UNNEST(ARRAY[1]) WITH ORDINALITY",
+        "UNNEST(JSON_EACH_BIGINT(NULL)) WITH ORDINALITY",
         "UNNEST(ARRAY[1]) AS t(a,b)",
         "UNNEST(1)",
         "UNNEST(JSON_EACH_BIGINT(NULL)) AS t(x,x)",

@@ -27,7 +27,7 @@ pub(super) fn bind(
         name: _,
         alias,
         args: Some(args),
-        with_ordinality: false,
+        with_ordinality,
         with_hints,
         optimizer_hints,
         version: None,
@@ -65,11 +65,16 @@ pub(super) fn bind(
     .pop()
     .expect("bound one collection");
     let types = &program.table.type_table.types;
-    let columns = match types[argument.ty.0 as usize].kind {
+    let mut columns = match types[argument.ty.0 as usize].kind {
         TypeKind::Array { element, .. }
             if !matches!(types[element.0 as usize].kind, TypeKind::Row { .. }) =>
         {
             vec![("EXPR$0", element)]
+        }
+        TypeKind::Map { .. } if *with_ordinality => {
+            return Err(unsupported(
+                "UNNEST with ORDINALITY not supported for MAP values",
+            ));
         }
         TypeKind::Map { key, value } => vec![("KEY", key), ("VALUE", value)],
         _ => {
@@ -78,6 +83,9 @@ pub(super) fn bind(
             ));
         }
     };
+    if *with_ordinality {
+        columns.push(("ORDINALITY", graph::integer_type(program)));
+    }
     let table_name = alias
         .as_ref()
         .map(|alias| identifier(&alias.name))
@@ -85,15 +93,17 @@ pub(super) fn bind(
     let alias_columns = alias
         .as_ref()
         .map_or(&[][..], |alias| alias.columns.as_slice());
-    let names = if alias_columns.is_empty() {
-        if columns.len() == 1 {
-            vec![table_name.clone()]
-        } else {
-            columns
-                .iter()
-                .map(|(name, _)| generated_name(name))
-                .collect()
-        }
+    let names: Vec<_> = if alias_columns.is_empty() {
+        columns
+            .iter()
+            .map(|(name, _)| {
+                if *name == "EXPR$0" {
+                    table_name.clone()
+                } else {
+                    generated_name(name)
+                }
+            })
+            .collect()
     } else {
         if alias_columns.len() != columns.len()
             || alias_columns.iter().any(|col| col.data_type.is_some())
@@ -116,11 +126,12 @@ pub(super) fn bind(
         graph::append_project(program, input_row, vec![argument.root])?;
     }
     let row = graph::insert_row_fields(program, columns.iter().copied());
-    let relation = graph::append_uncollect(program, input, row);
+    let relation = graph::append_uncollect(program, input, row, *with_ordinality);
     let text = QueryText {
         pretty: query_text(
             true,
             &argument.display.pretty,
+            *with_ordinality,
             alias.as_ref(),
             &table_name,
             &names,
@@ -128,6 +139,7 @@ pub(super) fn bind(
         diagnostic: query_text(
             false,
             &argument.display.diagnostic,
+            *with_ordinality,
             alias.as_ref(),
             &table_name,
             &names,
@@ -163,6 +175,7 @@ fn generated_name(value: &str) -> (Name, TypeSpelling) {
 fn query_text(
     quoted: bool,
     argument: &str,
+    with_ordinality: bool,
     alias: Option<&TableAlias>,
     table: &(Name, TypeSpelling),
     columns: &[(Name, TypeSpelling)],
@@ -183,6 +196,9 @@ fn query_text(
         .collect::<Vec<_>>()
         .join(", ");
     let mut text = format!("SELECT {projection}\nFROM UNNEST({argument})");
+    if with_ordinality {
+        text.push_str(" WITH ORDINALITY");
+    }
     if let Some(alias) = alias {
         text.push_str(" AS ");
         text.push_str(table.1.spelling(quoted));

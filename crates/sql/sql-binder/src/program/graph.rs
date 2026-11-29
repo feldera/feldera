@@ -337,7 +337,12 @@ pub(super) fn append_project_on<'a>(
     relation
 }
 
-pub(super) fn append_uncollect(program: &mut Program, input: u32, row: TypeId) -> u32 {
+pub(super) fn append_uncollect(
+    program: &mut Program,
+    input: u32,
+    row: TypeId,
+    ordinality: bool,
+) -> u32 {
     let relation = program.table.relations;
     let input_row = program.producers.relations[input as usize].row;
     let (_, environment) = table_input(program, input_row, &[input]);
@@ -350,7 +355,7 @@ pub(super) fn append_uncollect(program: &mut Program, input: u32, row: TypeId) -
             constants: Vec::new(),
         },
         Properties::Uncollect {
-            ordinality: false,
+            ordinality,
             outer: false,
             expand_struct_fields: true,
             aliases: Vec::new(),
