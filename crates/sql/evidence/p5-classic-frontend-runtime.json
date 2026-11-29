@@ -1888,5 +1888,91 @@
     "input_commands": 4712,
     "expected_runtime_errors": 102,
     "batch_receipts_sha256": "e1158bf7ea4c9aa43c663a5b1e8d2dff94882cc3b2583b4e7e8241b6beda5977"
+  },
+  "searched_case": {
+    "implementation_commit": "a6f042d42",
+    "classic_lowering": {
+      "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "worker_sha256": "bd40fbba9dc8b28d7f8ba6d1db1fb0b89f106f7185d8cc42db2218d31c6f900f",
+      "supported_sha256": "8148781dbf1d42fb80d4325bf2273638b82552e58957513d8ec2d95a6f008df5",
+      "lowered": 4433,
+      "refused": 4138
+    },
+    "previously_supported_byte_identical": 4401,
+    "java_s2_comparisons": {
+      "case-mixed-reduction": {
+        "inputs_sha256": "3deae90747a79c157e8a249dfd3a8455f19ae9ea6a0e3e260e7146d228af5581",
+        "matched": 480,
+        "imported_and_optimized_by_java": 480
+      },
+      "searched-case-constant-n29": {
+        "inputs_sha256": "bc857783b96d59b499920a99d1ae4d977a64535082210147eac24d412cc46ce8",
+        "matched": 340,
+        "imported_and_optimized_by_java": 340
+      },
+      "searched-case-batch-edge": {
+        "inputs_sha256": "bf054b02071ce833d45cf9126851c50a8284fe2bf25ac2a6fc45e6a037b5db58",
+        "matched": 384,
+        "imported_and_optimized_by_java": 384
+      },
+      "conditional-cast-origin": {
+        "inputs_sha256": "93f20863d403b0b2361190c6c1bc4199bbdb3cae8e65715b38f0bef0b65354d1",
+        "matched": 84,
+        "imported_and_optimized_by_java": 84
+      },
+      "searched-case-siblings-n29": {
+        "inputs_sha256": "114a17a9d0563d9e905243d448a9366f232053f95569dc5a7b74daad740e0b3e",
+        "matched": 160,
+        "imported_and_optimized_by_java": 160
+      },
+      "text-integer-origin": {
+        "inputs_sha256": "0410f92e66921fe057a50cc58fa3672643bf961d4744f410b836927c12520da2",
+        "matched": 1024,
+        "imported_and_optimized_by_java": 1024
+      },
+      "searched-case-table-n29": {
+        "inputs_sha256": "e879aa4e1f13d7f0e7d9cc267751ba146192e1d3daebed481605a728da16bfaa",
+        "matched": 88,
+        "imported_and_optimized_by_java": 88
+      },
+      "searched-case-n29-a": {
+        "inputs_sha256": "da396b4049a70722de8a17f1176e5ffc5165bff0d6cc737fe93f81ddbe38d839",
+        "matched": 12,
+        "imported_and_optimized_by_java": 12
+      },
+      "searched-case-logic-n29": {
+        "inputs_sha256": "24da9e44e08e8903d28cec37f35ebe8328248a039c3b2033a5cf7c75963fe585",
+        "matched": 60,
+        "imported_and_optimized_by_java": 60
+      },
+      "searched-case-extended-n29": {
+        "inputs_sha256": "8927d87d857a49566438bc322f05bc43143509fc12dbf7577be5456e46dcacff",
+        "matched": 124,
+        "imported_and_optimized_by_java": 124
+      },
+      "case-reachable-final": {
+        "inputs_sha256": "0e99c7af6746b9dcdbd08f750140a4fa0ce670594e9e69e35340d4096cb0dfbe",
+        "matched": 32,
+        "imported_and_optimized_by_java": 32
+      }
+    },
+    "gen2_availability": {
+      "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+      "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "compiler_sha256": "bd40fbba9dc8b28d7f8ba6d1db1fb0b89f106f7185d8cc42db2218d31c6f900f",
+      "cases": 8571,
+      "bound": 4403,
+      "lowered": 4403,
+      "binder_refusals_by_category": {
+        "outside_scope": 4058,
+        "unsupported_column_type": 98,
+        "unresolved_column": 12
+      }
+    },
+    "executed": 4387,
+    "compile_only": 46,
+    "input_commands": 4770,
+    "expected_runtime_errors": 114,
+    "batch_receipts_sha256": "d8c3a41be7223d33a1b2e1720a809d43b06e64c29e4e5b35a071470ab7361d38"
   }
 }

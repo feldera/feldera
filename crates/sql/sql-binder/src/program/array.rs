@@ -69,15 +69,7 @@ impl LiteralArray {
         let cells = array
             .elem
             .iter()
-            .map(|expr| {
-                if let Expr::Cast { expr: input, .. } = expr
-                    && Cell::parse(input)
-                        .is_ok_and(|cell| matches!(cell.value, LiteralValue::Integer { .. }))
-                {
-                    return Cell::numeric_operand(expr);
-                }
-                Cell::parse(expr)
-            })
+            .map(Cell::with_integer_width_cast)
             .collect::<Result<Vec<_>, _>>()?;
         let mut element = SqlType {
             kind: TypeKind::Null {},

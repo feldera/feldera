@@ -341,6 +341,18 @@ impl Cell {
         })
     }
 
+    /// RexBuilder can change the width of an integer literal without running the
+    /// constant executor. Keep the inner CAST in the validated SQL spelling.
+    pub(super) fn with_integer_width_cast(expr: &Expr) -> Result<Self, Failure> {
+        let (inner, _) = super::without_parentheses(expr);
+        if let Expr::Cast { expr: arg, .. } = inner
+            && Self::parse(arg).is_ok_and(|cell| matches!(cell.value, LiteralValue::Integer { .. }))
+        {
+            return Self::numeric_operand(inner);
+        }
+        Self::parse(expr)
+    }
+
     /// Fold an integer or character literal explicitly cast to a signed integer.
     /// Keep the cast in the validated SQL text even when its Rex value is a literal.
     pub(super) fn numeric_operand(expr: &Expr) -> Result<Self, Failure> {

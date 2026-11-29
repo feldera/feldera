@@ -168,7 +168,7 @@ fn operand(expr: &Expr, tokens: &DeclarationTokens) -> Result<FoldedString, Fail
     match cast(expr, tokens)? {
         Some(value) => Ok(value),
         None => Ok(FoldedString {
-            cell: Cell::parse(expr)?,
+            cell: Cell::with_integer_width_cast(expr)?,
             changed: false,
         }),
     }
@@ -216,8 +216,10 @@ pub(super) fn projection(
         data_type,
         format: None,
     } = inner
-        && let (Ok(input), Ok((target, spelling))) =
-            (Cell::parse(operand), null_cast_type(data_type))
+        && let (Ok(input), Ok((target, spelling))) = (
+            Cell::with_integer_width_cast(operand),
+            null_cast_type(data_type),
+        )
     {
         let encodes_text = matches!(
             (&input.kind, &target),
