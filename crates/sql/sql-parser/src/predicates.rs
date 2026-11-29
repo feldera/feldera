@@ -2,7 +2,8 @@
 //! from the implicit name of the preceding SELECT item.
 
 use sqlparser_064::{
-    ast::{Expr, MultisetPredicate},
+    ast::{BinaryOperator, Expr, MultisetPredicate, UnaryOperator},
+    dialect::{Dialect, Precedence},
     keywords::Keyword,
     parser::{Parser, ParserError},
     tokenizer::{Token, TokenWithSpan},
@@ -19,9 +20,122 @@ fn keyword(token: &TokenWithSpan) -> Keyword {
     }
 }
 
+/// These operator names can also be unquoted identifiers or projection aliases.
+pub(super) fn period_operator(parser: &Parser) -> Option<(BinaryOperator, usize)> {
+    let first = parser.peek_token_ref();
+    let op = match keyword(first) {
+        Keyword::CONTAINS => BinaryOperator::PeriodContains,
+        Keyword::EQUALS => BinaryOperator::PeriodEquals,
+        Keyword::OVERLAPS => BinaryOperator::Overlaps,
+        Keyword::PRECEDES => BinaryOperator::Precedes,
+        Keyword::SUCCEEDS => BinaryOperator::Succeeds,
+        _ if matches!(&first.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("IMMEDIATELY")) =>
+        {
+            let op = match keyword(parser.peek_nth_token_ref(1)) {
+                Keyword::PRECEDES => BinaryOperator::ImmediatelyPrecedes,
+                Keyword::SUCCEEDS => BinaryOperator::ImmediatelySucceeds,
+                _ => return None,
+            };
+            return Some((op, 2));
+        }
+        _ => return None,
+    };
+    Some((op, 1))
+}
+
+/// Calcite looks ahead three tokens from the operator. A two-word operator
+/// needs only the start of an operand. A one-word operator can also see the
+/// token after a prefix sign, opening parenthesis or typed-literal keyword.
+pub(super) fn period_has_operand(parser: &Parser, width: usize) -> Result<bool, ParserError> {
+    if let Some(error) = super::diagnostic::backslash(parser, width) {
+        return Err(error);
+    }
+    let first = parser.peek_nth_token_ref(width);
+    let missing_operand =
+        || super::diagnostic::located("expected a period operand", parser.peek_token_ref().span);
+    if !super::grammar::starts_value_expression(&first.token) {
+        // Only a single word can name the preceding projection.
+        return if width == 1 {
+            Ok(false)
+        } else {
+            Err(missing_operand())
+        };
+    }
+    if width == 2 {
+        return Ok(true);
+    }
+    let next = parser.peek_nth_token_ref(width + 1);
+    let starts_value = super::grammar::starts_value_expression(&next.token);
+    let present = match &first.token {
+        Token::LParen => {
+            starts_value
+                || matches!(
+                    keyword(next),
+                    Keyword::SELECT
+                        | Keyword::FROM
+                        | Keyword::TABLE
+                        | Keyword::WITH
+                        | Keyword::VALUES
+                        | Keyword::VALUE
+                )
+        }
+        Token::Plus | Token::Minus => starts_value,
+        Token::Word(_) => match keyword(first) {
+            Keyword::NOT | Keyword::UNIQUE | Keyword::EXISTS | Keyword::INTERVAL => starts_value,
+            kw => super::temporal_types::starts_literal_or_call(kw, &next.token).unwrap_or(true),
+        },
+        _ => true,
+    };
+    if present {
+        Ok(true)
+    } else {
+        Err(missing_operand())
+    }
+}
+
+pub(super) fn exists_or_unique(parser: &mut Parser, keyword: Keyword) -> Result<Expr, ParserError> {
+    let start = parser.next_token().span;
+    // Both Calcite prefix operators include addition in their operand.
+    let precedence = super::FelderaDialect.prec_value(Precedence::PlusMinus) - 1;
+    let operand = parser.parse_subexpr(precedence)?;
+    if keyword == Keyword::UNIQUE {
+        return Ok(Expr::Unique {
+            expr: Box::new(operand),
+            span: start.union(&parser.get_current_token().span),
+        });
+    }
+    Ok(match operand {
+        Expr::Subquery(subquery) => Expr::Exists {
+            subquery,
+            negated: false,
+        },
+        expr => Expr::UnaryOp {
+            op: UnaryOperator::Exists,
+            expr: Box::new(expr),
+        },
+    })
+}
+
 pub(super) fn prefix_not(parser: &mut Parser) -> Result<Expr, ParserError> {
     if super::grammar::starts_value_expression(&parser.peek_nth_token_ref(1).token) {
         parser.advance_token();
+        if parser.peek_keyword(Keyword::EXISTS) {
+            let expr =
+                parser.parse_subexpr(super::FelderaDialect.prec_value(Precedence::UnaryNot))?;
+            return Ok(match expr {
+                Expr::Exists {
+                    subquery,
+                    negated: false,
+                } => Expr::Exists {
+                    subquery,
+                    negated: true,
+                },
+                expr => Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    expr: Box::new(expr),
+                },
+            });
+        }
         return parser.parse_not();
     }
 

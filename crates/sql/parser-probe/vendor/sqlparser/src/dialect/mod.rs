@@ -1140,6 +1140,11 @@ pub trait Dialect: Debug + Any {
         None
     }
 
+    /// Consume a dialect-specific binary operator, leaving its right operand for the parser.
+    fn parse_extra_binary_operator(&self, _parser: &mut Parser) -> Option<BinaryOperator> {
+        None
+    }
+
     /// Dialect-specific precedence override
     ///
     /// This method is called to get the precedence of the next token.

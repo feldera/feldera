@@ -2245,6 +2245,7 @@ impl fmt::Display for Expr {
                     }
                 }
                 UnaryOperator::Not
+                | UnaryOperator::Exists
                 | UnaryOperator::BitwiseNot
                 | UnaryOperator::Hash
                 | UnaryOperator::AtDashAt

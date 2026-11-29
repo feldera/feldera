@@ -44,6 +44,21 @@ pub(super) fn zoned_literal(parser: &mut Parser) -> Result<Expr, ParserError> {
     }))
 }
 
+/// Look ahead from a typed literal or a date/time constructor name.
+pub(super) fn starts_literal_or_call(keyword: Keyword, next: &Token) -> Option<bool> {
+    let quoted = matches!(next, Token::SingleQuotedString(_));
+    match keyword {
+        Keyword::DATE | Keyword::DATETIME => Some(quoted || *next == Token::LParen),
+        Keyword::TIME | Keyword::TIMESTAMP => Some(
+            quoted
+                || *next == Token::LParen
+                || matches!(next, Token::Word(w) if w.keyword == Keyword::WITH),
+        ),
+        Keyword::UUID => Some(quoted),
+        _ => None,
+    }
+}
+
 pub(super) fn parse_cast(parser: &mut Parser) -> Result<Expr, ParserError> {
     let kind = if parser.parse_keyword(Keyword::CAST) {
         CastKind::Cast

@@ -53,6 +53,8 @@ pub enum UnaryOperator {
     Minus,
     /// Not, e.g. `NOT(true)`
     Not,
+    /// EXISTS applied to a scalar operand before validation.
+    Exists,
     /// Absolute value, e.g. `@ -9` (PostgreSQL-specific)
     PGAbs,
     /// Cube root, e.g. `||/27` (PostgreSQL-specific)
@@ -81,6 +83,7 @@ impl fmt::Display for UnaryOperator {
             UnaryOperator::Hash => "#",
             UnaryOperator::Minus => "-",
             UnaryOperator::Not => "NOT",
+            UnaryOperator::Exists => "EXISTS",
             UnaryOperator::PGAbs => "@",
             UnaryOperator::PGCubeRoot => "||/",
             UnaryOperator::PGPostfixFactorial => "!",
@@ -282,6 +285,18 @@ pub enum BinaryOperator {
     /// Specifies a test for an overlap between two datetime periods:
     /// ISO/IEC 9075-2:2016, `overlaps predicate`
     Overlaps,
+    /// Whether a period contains an instant or a period.
+    PeriodContains,
+    /// SQL period equality.
+    PeriodEquals,
+    /// Whether the left period ends before the right period starts.
+    Precedes,
+    /// Whether the right period ends before the left period starts.
+    Succeeds,
+    /// Whether the left period ends where the right period starts.
+    ImmediatelyPrecedes,
+    /// Whether the right period ends where the left period starts.
+    ImmediatelySucceeds,
     /// SQL multiset membership.
     MemberOf,
     /// `##` Point of closest proximity (PostgreSQL/Redshift geometric operator)
@@ -400,6 +415,12 @@ impl fmt::Display for BinaryOperator {
             }
             BinaryOperator::MemberOf => f.write_str("MEMBER OF"),
             BinaryOperator::Overlaps => f.write_str("OVERLAPS"),
+            BinaryOperator::PeriodContains => f.write_str("CONTAINS"),
+            BinaryOperator::PeriodEquals => f.write_str("EQUALS"),
+            BinaryOperator::Precedes => f.write_str("PRECEDES"),
+            BinaryOperator::Succeeds => f.write_str("SUCCEEDS"),
+            BinaryOperator::ImmediatelyPrecedes => f.write_str("IMMEDIATELY PRECEDES"),
+            BinaryOperator::ImmediatelySucceeds => f.write_str("IMMEDIATELY SUCCEEDS"),
             BinaryOperator::DoubleHash => f.write_str("##"),
             BinaryOperator::LtDashGt => f.write_str("<->"),
             BinaryOperator::AndLt => f.write_str("&<"),

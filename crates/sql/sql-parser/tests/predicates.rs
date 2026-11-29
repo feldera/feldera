@@ -1,6 +1,77 @@
 use feldera_sql_parser::{emit_statements, parse};
 
 #[test]
+fn period_predicates_bind_at_comparison_precedence_and_can_name_columns() {
+    use feldera_sql_parser::FelderaDialect;
+    use sqlparser_064::{
+        ast::{BinaryOperator, Expr},
+        parser::Parser,
+    };
+    for operator in [
+        BinaryOperator::PeriodContains,
+        BinaryOperator::PeriodEquals,
+        BinaryOperator::Overlaps,
+        BinaryOperator::Precedes,
+        BinaryOperator::Succeeds,
+        BinaryOperator::ImmediatelyPrecedes,
+        BinaryOperator::ImmediatelySucceeds,
+    ] {
+        let sql = format!("a + b {operator} c AND d");
+        let mut parser = Parser::new(&FelderaDialect).try_with_sql(&sql).unwrap();
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            ..
+        } = parser.parse_expr().unwrap()
+        else {
+            panic!("expected AND in {sql}");
+        };
+        assert!(
+            matches!(*left, Expr::BinaryOp { ref op, left, .. } if *op == operator
+            && matches!(*left, Expr::BinaryOp { op: BinaryOperator::Plus, .. }))
+        );
+    }
+    let sql = "SELECT (DATE '2020-06-21', DATE '2020-06-22') CONTAINS TIME '12:00:00' AS res";
+    let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+    assert_eq!(
+        emit_statements(&parse(&formatted[0]).unwrap()).unwrap(),
+        formatted
+    );
+    assert_eq!(
+        emit_statements(&parse("SELECT 1 contains FROM t").unwrap()).unwrap(),
+        ["SELECT 1 AS contains FROM t"]
+    );
+    for sql in ["SELECT a CONTAINS +", "SELECT a IMMEDIATELY SUCCEEDS"] {
+        let error = feldera_sql_parser::syntax_diagnostic(sql).unwrap().unwrap();
+        assert_eq!(error.span.unwrap().start.column, 10, "{sql}");
+    }
+}
+
+#[test]
+fn exists_preserves_scalar_operands_and_negated_subqueries() {
+    use feldera_sql_parser::FelderaDialect;
+    use sqlparser_064::{
+        ast::{BinaryOperator, Expr, UnaryOperator},
+        parser::Parser,
+    };
+    let mut parser = Parser::new(&FelderaDialect)
+        .try_with_sql("EXISTS 1 + 2")
+        .unwrap();
+    assert!(
+        matches!(parser.parse_expr().unwrap(), Expr::UnaryOp { op: UnaryOperator::Exists, expr }
+        if matches!(*expr, Expr::BinaryOp { op: BinaryOperator::Plus, .. }))
+    );
+    let mut parser = Parser::new(&FelderaDialect)
+        .try_with_sql("NOT EXISTS (SELECT 1)")
+        .unwrap();
+    assert!(matches!(
+        parser.parse_expr().unwrap(),
+        Expr::Exists { negated: true, .. }
+    ));
+    assert!(parse("SELECT DATE E'x'").is_err());
+}
+
+#[test]
 fn rlike_distinguishes_an_escape_operand_from_an_alias() {
     for (sql, expected) in [
         (

@@ -438,6 +438,16 @@ and their 34,015 formatted submissions are byte-identical to the previous run.
 Another 135 directed cases matched on verdict, with 114 matching rejection
 diagnostics and 21 matching formatter ASTs.
 
+The Rust parser recognizes all seven SQL period predicates, including the
+two-word forms, and preserves scalar operands of `EXISTS` and `NOT EXISTS`.
+All 1,329 distinct submissions captured from 1,333 JUnit diagnostic assertions
+and all 279 Python diagnostic inputs matched the pinned Java parser on syntax.
+Across these two populations, all 20 rejections matched on class, severity,
+start and snippet, and all 1,588 acceptances retained their AST after formatting.
+Another 944 directed period and expression cases passed the same comparisons,
+as did the 2,136-case grammar suite. All 5,553 distinct frozen formatter
+outputs were byte-identical to the preceding run.
+
 With the corrected pinned Java parser, all 8,571 original and formatted
 programs matched on parsed ASTs, bound schemas and diagnostics. Strict typed
 S1 comparison also matched all 8,571 programs across 29 shards, including

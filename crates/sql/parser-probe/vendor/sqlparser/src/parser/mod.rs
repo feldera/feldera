@@ -4007,6 +4007,13 @@ impl<'a> Parser<'a> {
         if let Some(infix) = self.dialect.parse_infix(self, &expr, precedence) {
             return infix;
         }
+        if let Some(op) = self.dialect.parse_extra_binary_operator(self) {
+            return Ok(Expr::BinaryOp {
+                left: Box::new(expr),
+                op,
+                right: Box::new(self.parse_subexpr(precedence)?),
+            });
+        }
 
         let dialect = self.dialect;
 

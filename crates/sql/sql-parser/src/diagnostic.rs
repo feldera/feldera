@@ -19,11 +19,28 @@ pub(super) fn located(message: impl Into<String>, span: Span) -> ParserError {
     }
 }
 
+/// JavaCC reports a bare backslash at the next column when it reaches EOF
+/// immediately after reading it. Whitespace after it keeps the original range.
+pub(super) fn backslash(parser: &Parser, offset: usize) -> Option<ParserError> {
+    let token = parser.peek_nth_token_ref(offset);
+    if token.token != Token::Backslash {
+        return None;
+    }
+    let next = parser.peek_nth_token_ref(offset + 1);
+    let span = if next.token == Token::EOF && token.span.end == next.span.start {
+        Span::new(token.span.end, token.span.end)
+    } else {
+        token.span
+    };
+    Some(located("unexpected backslash in SQL", span))
+}
+
 /// Upstream combines punctuation from several dialects into one token.
 /// JavaCC reports the individual Feldera token at which the expression fails.
 pub(super) fn invalid_operator(parser: &Parser, prefix: bool) -> Option<ParserError> {
     let token = parser.peek_token_ref();
     let (offset, width) = match token.token {
+        Token::Backslash => return backslash(parser, 0),
         Token::DoubleEq
         | Token::DoubleTilde
         | Token::DoubleTildeAsterisk

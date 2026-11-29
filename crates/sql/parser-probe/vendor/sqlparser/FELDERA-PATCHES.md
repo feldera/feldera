@@ -157,3 +157,9 @@ DML targets can carry parenthesized column declarations, including qualified
 names, types and NOT NULL. The AST retains EXTEND, list boundaries, target
 hints and aliases so formatting preserves Calcite's interpretation of INSERT,
 UPDATE, DELETE and MERGE. Ordinary named targets keep their original AST form.
+
+The dialect can consume a multiword binary operator while the Pratt parser keeps
+ownership of its left operand. Feldera uses this for SQL period comparisons.
+The AST distinguishes each operator, including IMMEDIATELY PRECEDES and
+IMMEDIATELY SUCCEEDS. A scalar EXISTS operand survives parsing so the binder
+can validate it. A subquery operand retains the existing EXISTS representation.

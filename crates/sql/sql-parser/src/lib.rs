@@ -201,12 +201,34 @@ impl Dialect for FelderaDialect {
         None
     }
 
+    fn parse_extra_binary_operator(
+        &self,
+        parser: &mut Parser,
+    ) -> Option<sqlparser_064::ast::BinaryOperator> {
+        let (operator, width) = predicates::period_operator(parser)?;
+        for _ in 0..width {
+            parser.advance_token();
+        }
+        Some(operator)
+    }
+
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
         if let Some(error) = diagnostic::invalid_operator(parser, false) {
             return Some(Err(error));
         }
         if predicates::ends_expression(parser) {
             return Some(Ok(self.prec_unknown()));
+        }
+        if let Some((_, width)) = predicates::period_operator(parser) {
+            return Some(
+                predicates::period_has_operand(parser, width).map(|present| {
+                    if present {
+                        self.prec_value(sqlparser_064::dialect::Precedence::Eq)
+                    } else {
+                        self.prec_unknown()
+                    }
+                }),
+            );
         }
         // Calcite requires IS in the postfix null test. An adjacent NOT NULL
         // can instead be a column or type modifier for the enclosing parser.
@@ -585,10 +607,20 @@ impl Dialect for FelderaDialect {
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         if parser.peek_token_ref().token == Token::LParen
-            && parser.peek_nth_token_ref(1).token == Token::RParen
+            && (parser.peek_nth_token_ref(1).token == Token::RParen
+                || matches!(&parser.peek_nth_token_ref(1).token, Token::Word(w) if matches!(w.keyword, Keyword::PARTITION | Keyword::LATERAL)))
         {
             return Some(Err(diagnostic::located(
-                "expected an expression inside parentheses",
+                "expected an expression or query inside parentheses",
+                parser.peek_token_ref().span,
+            )));
+        }
+        if matches!(parser.peek_token_ref().token, Token::Plus | Token::Minus)
+            && parser.get_current_token().token == Token::LParen
+            && !grammar::starts_value_expression(&parser.peek_nth_token_ref(1).token)
+        {
+            return Some(Err(diagnostic::located(
+                "expected an operand after the sign",
                 parser.peek_token_ref().span,
             )));
         }
@@ -610,14 +642,16 @@ impl Dialect for FelderaDialect {
         {
             return Some(temporal_types::zoned_literal(parser));
         }
-        if parser.peek_keyword(Keyword::UUID)
-            && !matches!(
-                parser.peek_nth_token_ref(1).token,
-                Token::SingleQuotedString(_)
-            )
+        if matches!(&parser.peek_token_ref().token, Token::Word(word)
+            if temporal_types::starts_literal_or_call(word.keyword, &parser.peek_nth_token_ref(1).token) == Some(false))
         {
+            let message = if parser.peek_keyword(Keyword::UUID) {
+                "UUID requires a single-quoted literal"
+            } else {
+                "expected a quoted datetime literal or a constructor call"
+            };
             return Some(Err(diagnostic::located(
-                "UUID requires a single-quoted literal",
+                message,
                 parser.peek_token_ref().span,
             )));
         }
@@ -687,15 +721,8 @@ impl Dialect for FelderaDialect {
         if let Some(function) = sql_json::JsonFunction::peek(parser) {
             return Some(function.parse(parser));
         }
-        if parser.peek_keyword(Keyword::UNIQUE) {
-            let start = parser.next_token().span;
-            // Calcite places UNIQUE at the additive level and includes a
-            // following addition in its operand, before comparison predicates.
-            let precedence = self.prec_value(sqlparser_064::dialect::Precedence::PlusMinus) - 1;
-            return Some(parser.parse_subexpr(precedence).map(|expr| Expr::Unique {
-                expr: Box::new(expr),
-                span: start.union(&parser.get_current_token().span),
-            }));
+        if let Some(keyword) = parser.peek_one_of_keywords(&[Keyword::UNIQUE, Keyword::EXISTS]) {
+            return Some(predicates::exists_or_unique(parser, keyword));
         }
         if parser.peek_keyword(Keyword::CONVERT)
             && parser.peek_nth_token_ref(1).token == Token::LParen
