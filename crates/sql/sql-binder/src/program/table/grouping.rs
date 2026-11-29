@@ -329,7 +329,7 @@ impl DistinctOutputs {
     }
 }
 
-fn group_expression(
+pub(super) fn group_expression(
     program: &mut Program,
     expr: &Expr,
     projection: &[Projection],

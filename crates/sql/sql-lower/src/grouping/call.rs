@@ -12,7 +12,7 @@ use serde_json::Value;
 
 enum Function {
     Count(Option<u32>),
-    Sum(u32),
+    NumericFold(super::sum::NumericFold, u32),
     Min(u32),
     Max(u32),
 }
@@ -58,13 +58,20 @@ impl Call {
             {
                 Function::Count(call.arguments.first().copied())
             }
-            ("SqlStdOperatorTable.SUM", &[i])
+            ("SqlStdOperatorTable.SUM" | "SqlStdOperatorTable.AVG", &[i])
                 if matches!(
                     result.kind,
                     TypeKind::Integer { .. } | TypeKind::Decimal { .. }
                 ) =>
             {
-                Function::Sum(i)
+                Function::NumericFold(
+                    if key == "SqlStdOperatorTable.AVG" {
+                        super::sum::NumericFold::Average
+                    } else {
+                        super::sum::NumericFold::Sum
+                    },
+                    i,
+                )
             }
             ("SqlStdOperatorTable.MIN", &[i]) => Function::Min(i),
             ("SqlStdOperatorTable.MAX", &[i]) => Function::Max(i),
@@ -86,7 +93,7 @@ impl Call {
             Function::Count(i) => ("COUNT", i),
             Function::Min(i) => ("MIN", Some(i)),
             Function::Max(i) => ("MAX", Some(i)),
-            Function::Sum(i) => ("SUM", Some(i)),
+            Function::NumericFold(kind, i) => (kind.name(), Some(i)),
         }
     }
 
@@ -120,7 +127,7 @@ impl Call {
     ) -> Result<(NodeId, ExpressionId), Error> {
         match self.function {
             Function::Count(i) => self.count(i, edit, row, result, next),
-            Function::Sum(i) => self.sum(i, edit, row, result, next),
+            Function::NumericFold(kind, i) => self.numeric_fold(kind, i, edit, row, result, next),
             Function::Min(i) | Function::Max(i) => self.extremum(
                 i,
                 matches!(self.function, Function::Min(_)),

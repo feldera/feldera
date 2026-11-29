@@ -1300,6 +1300,20 @@ CASES = {
     "repeated_column": "CREATE TABLE sensors(id INT NOT NULL, y BIGINT);\n"
                        "CREATE VIEW visible AS SELECT id, id AS another FROM sensors;",
     "sum": METERS + "SELECT SUM(reading) AS total FROM meters;",
+    "daily_bid_statistics": (
+        "CREATE TABLE bid(auction BIGINT, ts TIMESTAMP, price BIGINT); "
+        "CREATE VIEW v AS SELECT auction, CAST(ts AS DATE) AS 'day', COUNT(*) AS n, "
+        "COUNT(*) FILTER (WHERE price >= 10 AND price < 20) AS mid, "
+        "MIN(price), MAX(price), AVG(price), SUM(price) FROM bid GROUP BY auction, CAST(ts AS DATE);"
+    ),
+    "filtered_average_key": (
+        "CREATE TABLE t(k BOOLEAN, n DECIMAL(6,2)); "
+        "CREATE VIEW v AS SELECT k, AVG(n) FILTER (WHERE k), COUNT(k) FROM t GROUP BY k;"
+    ),
+    "aliased_aggregate_key": (
+        "CREATE TABLE t(k INT, ts TIMESTAMP); "
+        "CREATE VIEW v AS SELECT CAST(ts AS DATE) AS k, AVG(k) FROM t GROUP BY 1;"
+    ),
     "count": METERS + "SELECT COUNT(reading) AS samples FROM meters;",
     "count_star": METERS + "SELECT COUNT(*) AS samples FROM meters;",
     "filtered_count_star": METERS + "SELECT COUNT(*) AS samples FROM meters WHERE reading > 0;",

@@ -119,7 +119,9 @@ CASES = {
     **COMPILER_SETTING_CASES,
     **SUBQUERY_CASES,
     **COLUMN_VALUE_CASES,
-    "runtime_integer_divide": BINDING_CASES["runtime_integer_divide"],
+    **{name: BINDING_CASES[name] for name in (
+        "runtime_integer_divide", "daily_bid_statistics", "filtered_average_key", "aliased_aggregate_key",
+    )},
     **COLUMN_CAST_CASES,
     **TEMPORAL_COLUMN_CAST_CASES,
     **SAFE_COLUMN_CAST_CASES,

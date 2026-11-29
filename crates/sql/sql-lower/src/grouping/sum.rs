@@ -1,5 +1,5 @@
-//! A linear SUM tracks the sum, the count of contributing values, and row
-//! multiplicity. The count distinguishes an empty sum from a sum of zero.
+//! Linear SUM and AVG track the total, the number of contributing values and
+//! the row multiplicity. The count distinguishes an empty input from a zero total.
 
 use super::{
     count::weight,
@@ -12,9 +12,25 @@ use feldera_sql_ir::{
     TypeId, TypeKind,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NumericFold {
+    Sum,
+    Average,
+}
+
+impl NumericFold {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Sum => "SUM",
+            Self::Average => "AVG",
+        }
+    }
+}
+
 impl Call {
-    pub(super) fn sum(
+    pub(super) fn numeric_fold(
         &self,
+        kind: NumericFold,
         index: u32,
         edit: &mut CircuitEditor,
         row: ExpressionId,
@@ -25,19 +41,21 @@ impl Call {
         let empty = edit.typed_null(result)?;
         let input = edit.dereference(row)?;
         let arg = edit.tuple_field(input, index as usize)?;
-        let partial = accumulator_type(edit, result)?;
+        let nullable_partial = accumulator_type(edit, result)?;
+        let partial = edit.with_nullability(nullable_partial, false)?;
         let zero = edit.numeric_zero(partial)?;
-        let cast = edit.cast(arg.into(), arg, edit.expression_type(zero)?)?;
-        let cast = if cast != arg {
-            located(edit, cast, &self.position)?
-        } else {
-            arg
-        };
-        let contribution = self.contribution(edit, row, arg, cast, zero)?;
+        let cast = self.cast_at_call(edit, arg, edit.expression_type(zero)?)?;
+        let contribution = self.contribution(kind, edit, row, arg, cast, zero)?;
         let one = weight(edit, row, 1)?;
         let zero = weight(edit, row, 0)?;
-        let present = self.contribution(edit, row, arg, one, zero)?;
-        let one = weight(edit, row, 1)?;
+        let present = self.contribution(kind, edit, row, arg, one, zero)?;
+        let one = match kind {
+            NumericFold::Sum => weight(edit, row, 1)?,
+            NumericFold::Average => {
+                let ty = edit.with_nullability(nullable_partial, false)?;
+                edit.numeric_one(ty)?
+            }
+        };
         let body = edit.tuple_expr(row.into(), false, &[contribution, present, one])?;
         let map = edit.closure_from_variables(body, &[row])?;
 
@@ -48,8 +66,21 @@ impl Call {
         let nonempty = edit.binary_expression(row.into(), boolean, BinaryOp::Neq, count, zero)?;
         let nonempty = located(edit, nonempty, &self.position)?;
         let total = edit.tuple_field(tuple, 0)?;
-        let total = edit.cast(total.into(), total, result)?;
-        let total = located(edit, total, &self.position)?;
+        let total = if kind == NumericFold::Average {
+            let count = edit.tuple_field(tuple, 1)?;
+            let divisor = self.cast_at_call(edit, count, nullable_partial)?;
+            let quotient = edit.binary_expression(
+                row.into(),
+                nullable_partial,
+                BinaryOp::Div,
+                total,
+                divisor,
+            )?;
+            located(edit, quotient, &self.position)?
+        } else {
+            total
+        };
+        let total = self.cast_at_call(edit, total, result)?;
         let finish = self.choose(edit, nonempty, total, empty)?;
         let post = edit.closure_from_variables(finish, &[tuple])?;
         let sum = edit.inner_at(
@@ -65,28 +96,44 @@ impl Call {
         Ok((sum, empty))
     }
 
+    fn cast_at_call(
+        &self,
+        edit: &mut CircuitEditor,
+        input: ExpressionId,
+        ty: TypeId,
+    ) -> Result<ExpressionId, Error> {
+        let cast = edit.cast(input.into(), input, ty)?;
+        if cast == input {
+            Ok(input)
+        } else {
+            located(edit, cast, &self.position)
+        }
+    }
+
     fn contribution(
         &self,
+        kind: NumericFold,
         edit: &mut CircuitEditor,
         row: ExpressionId,
         arg: ExpressionId,
         value: ExpressionId,
         zero: ExpressionId,
     ) -> Result<ExpressionId, Error> {
-        let present = if edit.nullable(edit.expression_type(arg)?)? {
-            let null = edit.null_test(arg)?;
-            Some(edit.make_expr(
-                null.into(),
-                Expr::Unary,
-                edit.expression_type(null)?,
-                [
-                    ("source", edge(null)),
-                    ("opcode", Field::Data("NOT".into())),
-                ],
-            )?)
-        } else {
-            None
-        };
+        let present =
+            if kind == NumericFold::Average || edit.nullable(edit.expression_type(arg)?)? {
+                let null = edit.null_test(arg)?;
+                Some(edit.make_expr(
+                    null.into(),
+                    Expr::Unary,
+                    edit.expression_type(null)?,
+                    [
+                        ("source", edge(null)),
+                        ("opcode", Field::Data("NOT".into())),
+                    ],
+                )?)
+            } else {
+                None
+            };
         let filter = if let Some(index) = self.filter {
             let input = edit.dereference(row)?;
             Some(edit.tuple_field(input, index as usize)?)
@@ -146,7 +193,6 @@ fn accumulator_type(edit: &mut CircuitEditor, result: TypeId) -> Result<TypeId, 
             [
                 ("precision", Field::Data(precision.into())),
                 ("scale", Field::Data(scale.into())),
-                ("mayBeNull", Field::Data(false.into())),
             ],
         )?;
         return Ok(edit.type_id(id)?);
@@ -160,15 +206,5 @@ fn accumulator_type(edit: &mut CircuitEditor, result: TypeId) -> Result<TypeId, 
         Some(64 | 128) => 128,
         _ => return Err(Error("unsupported SUM accumulator width".into())),
     };
-    let id = edit.empty_origin_node(
-        result.into(),
-        InnerKind::Type(TypeKind::Integer),
-        [
-            ("width", Field::Data(width.into())),
-            ("signed", Field::Data(true.into())),
-            ("code", Field::Data(format!("INT{width}").into())),
-            ("mayBeNull", Field::Data(false.into())),
-        ],
-    )?;
-    Ok(edit.type_id(id)?)
+    Ok(edit.integer_type(result, width, true, true)?)
 }

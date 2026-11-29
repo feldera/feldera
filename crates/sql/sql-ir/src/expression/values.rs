@@ -58,6 +58,20 @@ impl CircuitEditor {
         .map(ExpressionId)
     }
 
+    /// Build the unit multiplicity in the widened accumulator of an exact numeric AVG.
+    pub fn numeric_one(&mut self, ty: TypeId) -> Result<ExpressionId, Error> {
+        match self.type_kind(ty)? {
+            Ty::Integer => self.small_integer_literal(ty, 1),
+            Ty::Decimal => self.make_expr(
+                ty.into(),
+                Expr::DecimalLiteral,
+                ty,
+                [("value", Field::Data("1".into()))],
+            ),
+            _ => Err(Error::new("expected an exact numeric type for one")),
+        }
+    }
+
     fn small_integer_literal(&mut self, ty: TypeId, value: u8) -> Result<ExpressionId, Error> {
         let node = self.node(ty.0)?;
         let width = self.number(ty, "width")?;

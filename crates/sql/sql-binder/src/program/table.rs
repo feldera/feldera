@@ -566,7 +566,7 @@ fn bind_select(
         warnings.extend(grouping.warnings);
     }
     if let Some(aggregate) = aggregate {
-        aggregate.render_grouping(&mut view_source, columns, &input.qualifier);
+        aggregate.render_grouping(&mut view_source);
         warnings.extend(aggregate.warnings);
     }
     Ok(BoundQuery {
@@ -766,7 +766,11 @@ impl Projection {
 
     fn apply_alias(&mut self, alias: Option<&Ident>) {
         if let Some(alias) = alias {
-            let (mut name, spelling) = identifier(alias);
+            let (mut name, mut spelling) = identifier(alias);
+            // The MySQL-style string alias is rendered as bare text in diagnostics.
+            if alias.quote_style == Some('\'') {
+                spelling.diagnostic.clone_from(&name.name);
+            }
             name.quoted = name.name != name.name.to_lowercase();
             self.name = name;
             self.alias = Some(spelling);
