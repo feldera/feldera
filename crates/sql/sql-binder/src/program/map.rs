@@ -183,12 +183,14 @@ fn fold_duplicates(
     };
     let mut indices = HashMap::new();
     let mut kept = Vec::new();
-    for pair in roots.chunks_exact(2) {
-        match indices.entry(read(pair[0])?) {
-            Entry::Occupied(entry) => kept[*entry.get() + 1] = pair[1],
+    let (pairs, remainder) = roots.as_chunks::<2>();
+    debug_assert!(remainder.is_empty());
+    for &[key, value] in pairs {
+        match indices.entry(read(key)?) {
+            Entry::Occupied(entry) => kept[*entry.get() + 1] = value,
             Entry::Vacant(entry) => {
                 entry.insert(kept.len());
-                kept.extend_from_slice(pair);
+                kept.extend([key, value]);
             }
         }
     }
