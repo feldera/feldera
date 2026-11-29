@@ -161,6 +161,13 @@ suites also matched on all 552 cases. Across the frozen classic population,
 the same 3,633 programs lowered with byte-identical checkpoints, and all
 3,591 executable programs passed the runtime replay.
 
+At `296d2a22f`, lenient primary-key handling added 22 classic programs.
+All 22 matched Java's S2 circuit and checkpoint envelope, and the preceding
+3,633 supported checkpoints retained identical bytes. All 3,613 executable
+programs passed across 3,968 input commands in 84 batches, including 67
+expected runtime errors. The other 42 were compile-only. The default Gen-2
+profile lowered 3,647 programs.
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported
