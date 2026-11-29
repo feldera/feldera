@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "2b4bcdad8b5c1fea7d0e806e93735348dd90bf94f3c76174722faba718f6b7a9",
-    "supported_sha256": "8bbd6791331555cbb18b0ce5aac7a6f2dca510c88f1a9f2b89a2e2584d58c9e1",
-    "lowered": 3926,
-    "refused": 4645
+    "worker_sha256": "bda352960e0cb5fa375df8c6c89d7a4c1bb171316f76f82e0a7a9c06fe4344e1",
+    "supported_sha256": "99810da4eb6021da2da1c2beb936cc09efc6eb805af097e495a883d1a0549159",
+    "lowered": 3947,
+    "refused": 4624
   },
-  "refusals_sha256": "f38bb4b50923d4baa1b75a3e4b4fc4770f6a32057f63a5b57eb709b10fce2ffc",
+  "refusals_sha256": "55fe54e2c1164256c2677266975d57bbe6a5ccf16cca44cb6e3b920839fbbd0a",
   "runtime": {
-    "population_sha256": "8bbd6791331555cbb18b0ce5aac7a6f2dca510c88f1a9f2b89a2e2584d58c9e1",
-    "worker_sha256": "2b4bcdad8b5c1fea7d0e806e93735348dd90bf94f3c76174722faba718f6b7a9",
+    "population_sha256": "99810da4eb6021da2da1c2beb936cc09efc6eb805af097e495a883d1a0549159",
+    "worker_sha256": "bda352960e0cb5fa375df8c6c89d7a4c1bb171316f76f82e0a7a9c06fe4344e1",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 3884,
+    "executed": 3905,
     "compile_only": 42,
-    "batches": 89,
-    "total_frozen_cases": 3926,
-    "input_commands": 4255,
+    "batches": 91,
+    "total_frozen_cases": 3947,
+    "input_commands": 4276,
     "expected_runtime_errors": 73,
     "catalog_cases": 0,
-    "handle_cases": 3884,
-    "batch_receipts_sha256": "8668bf93178b192f9d5dd9a2b50b9304fbb25c796f0bf38c0887cf25552ca1ca",
+    "handle_cases": 3905,
+    "batch_receipts_sha256": "3f084ec500a1e6cde033488f2fa382d47219d16c666dbfc95d65c41ab45634df",
     "environment": {
       "classpath_sha256": [
         "8baba9249019fabe69fe1896ee013dc4600e5907a23fa06373d1fe573409dbf8",
@@ -207,12 +207,12 @@
   "default_gen2": {
     "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
     "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "compiler_sha256": "cb8339ea3c3279a210dc713eaaa89020172c7ab63b9e6d024bbfdb8e56c53408",
+    "compiler_sha256": "bda352960e0cb5fa375df8c6c89d7a4c1bb171316f76f82e0a7a9c06fe4344e1",
     "cases": 8571,
-    "bound": 3850,
-    "lowered": 3850,
+    "bound": 3888,
+    "lowered": 3888,
     "binder_refusals_by_category": {
-      "outside_scope": 4612,
+      "outside_scope": 4574,
       "unsupported_column_type": 89,
       "unresolved_column": 20
     }
@@ -893,5 +893,33 @@
         "matched": 240
       }
     }
+  },
+  "array_sort": {
+    "compiler_source": "fcfbecc10",
+    "newly_supported": 21,
+    "previously_supported_byte_identical": 3926,
+    "java_s2_comparisons": {
+      "sort-arrays-final": {
+        "inputs_sha256": "5727f2ebbcd09fb1216a766561d22af5f2029082d6be6587b8b1162ae9d07b03",
+        "matched": 21,
+        "mismatches": 0
+      },
+      "sort-arrays-p5-v2": {
+        "inputs_sha256": "2a71bb139f53692b8d90ad84b357365d2ce73aac38ed33e350de810b1c8e3228",
+        "matched": 132,
+        "mismatches": 0
+      },
+      "sort-arrays-p5-edges-v1": {
+        "inputs_sha256": "43c68f30987b1a1f065f4adf7b74f8f59c32cd8883df5726effe385f4f257669",
+        "matched": 168,
+        "mismatches": 0
+      },
+      "sort-arrays-p5-siblings-v1": {
+        "inputs_sha256": "7e0ada8e14e5919a6c6be9e053d1d63c44df893fbce2c0042c79a1513380354f",
+        "matched": 70,
+        "mismatches": 8
+      }
+    },
+    "mismatch_scope": "At optimization level 2, the Java reference sorts a shared literal array in place. The four affected projections were each compared in classic and Gen-2."
   }
 }
