@@ -4,8 +4,8 @@
 use super::{Call, Input, Projection};
 use crate::program::graph::{ProjectInput, ProjectValue};
 use crate::program::table::{
-    DeclarationTokens, Expr, Failure, QueryText, SelectItem, TableColumn, bind_field,
-    column_ordinal, grouping, projection_item, unsupported,
+    DeclarationTokens, Expr, Failure, QueryText, SelectItem, grouping, projection_item,
+    scope::Scope, unsupported,
 };
 use feldera_sql_rel_model::{diagnostics::FrontendWarning, program::Program};
 use sqlparser_064::ast::{Spanned, visit_expressions};
@@ -25,8 +25,8 @@ impl GroupKeys {
         program: &mut Program,
         items: &[SelectItem],
         groups: &[Expr],
-        columns: &[TableColumn],
-        qualifier: &str,
+        scope: Scope<'_>,
+        input_names: &[String],
         tokens: &DeclarationTokens<'_>,
     ) -> Result<Self, Failure> {
         let mut selected = Vec::with_capacity(items.len());
@@ -40,7 +40,7 @@ impl GroupKeys {
                 ));
                 selected.push(None);
             } else {
-                let field = bind_field(program, expr, alias, columns, qualifier, tokens, index)?;
+                let field = scope.project(program, expr, alias, tokens, index)?;
                 names.push(field.name.name.clone());
                 selected.push(Some(field));
             }
@@ -68,8 +68,7 @@ impl GroupKeys {
                         "Aggregate expression is illegal in GROUP BY clause".into(),
                     ))
                 },
-                columns,
-                qualifier,
+                scope,
                 tokens,
             )?;
             let original = match selected_index {
@@ -96,9 +95,9 @@ impl GroupKeys {
             }
             let ordinal = inputs.len() as u32;
             ordinals.insert(key.pretty.clone(), ordinal);
-            let column = column_ordinal(inner, columns, qualifier).ok().map(|index| {
+            let column = scope.ordinal(inner, tokens).ok().map(|index| {
                 grouped_columns.insert(index as u32, ordinal);
-                &columns[index].name.name
+                &input_names[index]
             });
             let name = selected
                 .iter()
@@ -128,7 +127,7 @@ impl GroupKeys {
                 let (expr, _) = projection_item(item)?;
                 let ungrouped = visit_expressions(expr, |part| {
                     let inner = crate::program::without_parentheses(part).0;
-                    if let Ok(column) = column_ordinal(inner, columns, qualifier)
+                    if let Ok(column) = scope.ordinal(inner, tokens)
                         && !grouped_columns.contains_key(&(column as u32))
                     {
                         return ControlFlow::Break((
@@ -143,7 +142,7 @@ impl GroupKeys {
                     // a column that isn't individually grouped.
                     let scalar = crate::program::without_parentheses(expr).0;
                     if grouped_columns.len() != inputs.len()
-                        && column_ordinal(scalar, columns, qualifier).is_err()
+                        && scope.ordinal(scalar, tokens).is_err()
                     {
                         return Err(unsupported("SELECT reads an ungrouped column"));
                     }

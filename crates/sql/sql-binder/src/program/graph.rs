@@ -339,8 +339,26 @@ pub(super) fn append_aggregate(
     group: Vec<u32>,
     calls: Vec<Aggregate>,
 ) -> u32 {
+    append_aggregate_on(
+        program,
+        program.table.relations + 1,
+        output_row,
+        input_row,
+        group,
+        calls,
+    )
+}
+
+pub(super) fn append_aggregate_on(
+    program: &mut Program,
+    input: u32,
+    output_row: TypeId,
+    input_row: TypeId,
+    group: Vec<u32>,
+    calls: Vec<Aggregate>,
+) -> u32 {
     let relation = program.table.relations;
-    let inputs = vec![relation + 1];
+    let inputs = vec![input];
     let (_, environment) = table_input(program, input_row, &inputs);
     append_relation(
         program,

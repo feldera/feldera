@@ -91,7 +91,11 @@ pub(super) fn lower(
         .iter()
         .map(|call| Call::from_call(program, call))
         .collect::<Result<Vec<_>, _>>()?;
-    select.group(group, &aggregates, &child_schema)?;
+    let projected_input = matches!(
+        program.properties.relations[*input as usize].fields,
+        Properties::Project { .. }
+    );
+    select.group(group, &aggregates, &child_schema, projected_input)?;
     let id = ids.relation(root);
     let input_id = ids.relation(*input);
     let text = child.origin["text"]

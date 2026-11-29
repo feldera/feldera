@@ -1,0 +1,149 @@
+//! Resolve column ordinals, qualifiers, and validated types in a SELECT scope.
+use super::{
+    DeclarationTokens, Expr, Failure, Ident, Program, Projection, TableColumn, TypeId, bind_field,
+    column_ordinal, column_projection, filter, render_column, unsupported,
+};
+use crate::program::{
+    graph::{ProjectInput, ProjectValue},
+    without_parentheses,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Field<'a> {
+    pub(super) column: &'a TableColumn,
+    pub(super) qualifier: &'a str,
+    pub(super) index: usize,
+    pub(super) output: TypeId,
+}
+
+pub(super) fn resolve<'a>(
+    fields: &'a [Field<'a>],
+    expr: &Expr,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<&'a Field<'a>, Failure> {
+    let (qualifier, id) = match without_parentheses(expr).0 {
+        Expr::Identifier(id) => (None, id),
+        Expr::CompoundIdentifier(ids) => match ids.as_slice() {
+            [q, id] if q.quote_style.is_none() => (Some(q.value.to_lowercase()), id),
+            _ => return Err(unsupported("expected a column of a join input")),
+        },
+        _ => return Err(unsupported("expected a join column")),
+    };
+    let name = super::name(&id.value);
+    let mut matches = fields.iter().filter(|f| {
+        id.quote_style.is_none()
+            && f.column.name == name
+            && qualifier.as_deref().is_none_or(|q| f.qualifier == q)
+    });
+    let field = matches
+        .next()
+        .ok_or_else(|| unsupported("unknown column in join"))?;
+    if matches.next().is_some() {
+        return Err(tokens.compilation_error(
+            tokens.literal_position(expr)?,
+            format!("Column '{}' is ambiguous", name.name),
+        ));
+    }
+    Ok(field)
+}
+
+impl Field<'_> {
+    pub(super) fn project(&self, alias: Option<&Ident>) -> Projection {
+        let mut projection = column_projection(self.index, self.column, self.qualifier, alias);
+        projection.value = ProjectValue::Column(self.input());
+        projection
+    }
+
+    fn input(&self) -> ProjectInput {
+        ProjectInput {
+            field: self.index as u32,
+            ty: self.output,
+        }
+    }
+
+    pub(super) fn render(&self) -> (String, String) {
+        render_column(self.qualifier, &self.column.name.name)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Scope<'a> {
+    Table(&'a [TableColumn], &'a str),
+    Join(&'a [Field<'a>]),
+}
+
+impl<'a> Scope<'a> {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Table(cols, _) => cols.len(),
+            Self::Join(fields) => fields.len(),
+        }
+    }
+
+    pub(super) fn field(self, index: usize) -> Field<'a> {
+        match self {
+            Self::Table(columns, qualifier) => {
+                let column = &columns[index];
+                Field {
+                    column,
+                    index,
+                    qualifier,
+                    output: column.ty,
+                }
+            }
+            Self::Join(fields) => fields[index],
+        }
+    }
+
+    /// SQL uses each table's original column names. The physical join row
+    /// disambiguates names across both inputs when naming argument fields.
+    pub(super) fn input_names(self) -> Vec<String> {
+        let mut names = crate::program::OutputNames::default();
+        (0..self.len())
+            .map(|index| {
+                let name = &self.field(index).column.name.name;
+                names.disambiguate(name).unwrap_or_else(|| name.clone())
+            })
+            .collect()
+    }
+
+    pub(super) fn ordinal(
+        self,
+        expr: &Expr,
+        tokens: &DeclarationTokens<'_>,
+    ) -> Result<usize, Failure> {
+        match self {
+            Self::Table(columns, qualifier) => column_ordinal(expr, columns, qualifier),
+            Self::Join(fields) => Ok(resolve(fields, expr, tokens)?.index),
+        }
+    }
+
+    pub(super) fn project(
+        self,
+        program: &mut Program,
+        expr: &Expr,
+        alias: Option<&Ident>,
+        tokens: &DeclarationTokens<'_>,
+        ordinal: usize,
+    ) -> Result<Projection, Failure> {
+        match self {
+            Self::Table(columns, qualifier) => {
+                bind_field(program, expr, alias, columns, qualifier, tokens, ordinal)
+            }
+            Self::Join(fields) => Ok(resolve(fields, expr, tokens)?.project(alias)),
+        }
+    }
+
+    pub(super) fn predicate(
+        self,
+        program: &mut Program,
+        expr: &Expr,
+        tokens: &DeclarationTokens<'_>,
+    ) -> Result<filter::Predicate, Failure> {
+        filter::bind_columns(&mut program.table.type_table, expr, tokens, |expr| {
+            let field = self.field(self.ordinal(expr, tokens)?);
+            let (pretty, diagnostic) = field.render();
+            Ok((field.input(), pretty, diagnostic))
+        })
+    }
+}

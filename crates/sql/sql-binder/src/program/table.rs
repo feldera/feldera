@@ -12,6 +12,7 @@ mod filter;
 mod grouping;
 mod join;
 pub(super) mod properties;
+mod scope;
 use constants::apply_filtered_projection;
 pub(super) mod sets;
 pub(super) mod subquery;
@@ -437,9 +438,14 @@ fn bind_select(
     let columns = columns.as_slice();
     let report_expression_error =
         |failure: Failure| failure.with_compiler_diagnostic(tokens.sql, None);
-    let mut aggregate =
-        aggregate::BoundAggregate::bind(program, select, groups, columns, &input.qualifier, tokens)
-            .map_err(report_expression_error)?;
+    let mut aggregate = aggregate::BoundAggregate::bind(
+        program,
+        select,
+        groups,
+        scope::Scope::Table(columns, &input.qualifier),
+        tokens,
+    )
+    .map_err(report_expression_error)?;
     let mut projection = if let Some(aggregate) = &mut aggregate {
         std::mem::take(&mut aggregate.projection)
     } else {
@@ -509,9 +515,8 @@ fn bind_select(
     let root = if let Some(aggregate) = &aggregate {
         let (root, scan_required) = aggregate.append(
             program,
-            scan_row,
+            aggregate::AggregateInput::table(scan_row, columns.len()),
             view_row,
-            columns,
             &projection,
             predicate.as_ref(),
         )?;

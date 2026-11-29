@@ -124,10 +124,15 @@ pub(super) fn project(
     from: QueryText,
     query: &mut BoundQuery,
 ) -> Result<(), Failure> {
-    check_select_clauses(select, false)?;
-    if matches!(select.distinct, Some(Distinct::Distinct)) {
-        return Err(unsupported("DISTINCT over a subquery requires grouping"));
+    check_select_clauses(select, true)?;
+    if select.selection.is_some() {
+        return Err(unsupported(
+            "WHERE over a derived query requires filter placement",
+        ));
     }
+    let sqlparser_064::ast::GroupByExpr::Expressions(groups, _) = &select.group_by else {
+        return Err(unsupported("expected ordinary grouping expressions"));
+    };
     let columns = query
         .fields
         .iter()
@@ -136,9 +141,25 @@ pub(super) fn project(
             ty: *ty,
         })
         .collect::<Vec<_>>();
-    let fields = bind_projection(program, &select.projection, &columns, qualifier, tokens)?;
+    let mut aggregate = super::aggregate::BoundAggregate::bind(
+        program,
+        select,
+        groups,
+        super::scope::Scope::Table(&columns, qualifier),
+        tokens,
+    )?;
+    let fields = match &mut aggregate {
+        Some(aggregate) => std::mem::take(&mut aggregate.projection),
+        None if !groups.is_empty() || matches!(select.distinct, Some(Distinct::Distinct)) => {
+            return Err(unsupported(
+                "grouping a derived query without aggregate calls",
+            ));
+        }
+        None => bind_projection(program, &select.projection, &columns, qualifier, tokens)?,
+    };
     let identity = identity_projection(columns.len(), &fields);
-    if !identity
+    if aggregate.is_none()
+        && !identity
         && !matches!(
             program.properties.relations[query.relation as usize].fields,
             Properties::Scan { .. } | Properties::Filter { .. }
@@ -165,6 +186,49 @@ pub(super) fn project(
         .iter()
         .map(|f| (f.name.clone(), f.value.ty()))
         .collect();
+    if let Some(mut aggregate) = aggregate {
+        if !matches!(
+            program.properties.relations[query.relation as usize].fields,
+            Properties::Project { .. }
+                | Properties::Aggregate { .. }
+                | Properties::Scan { .. }
+                | Properties::Filter { .. }
+                | Properties::Join { .. }
+        ) {
+            return Err(unsupported(
+                "aggregate simplification over this derived relation",
+            ));
+        }
+        let input = aggregate.prepare_derived_input(program, query.relation, columns.len())?;
+        let relation = input.id(program);
+        let hint = Hint {
+            name: "alias".into(),
+            position: tokens.relation_position(&select.from[0].relation)?,
+            inherit_path: Vec::new(),
+            list: vec![qualifier.to_owned()],
+            options: Vec::new(),
+        };
+        if !query.rewritten_project {
+            // A projected argument above a base scan takes the alias of its
+            // derived SELECT. A nested aggregate retains its own alias.
+            let root = if matches!(
+                program.properties.relations[query.relation as usize].fields,
+                Properties::Scan { .. } | Properties::Filter { .. }
+            ) {
+                relation
+            } else {
+                query.relation
+            };
+            let filtered_join = selects_filtered_join(&select.from[0].relation);
+            apply_derived_hint(program, root, hint, filtered_join);
+        }
+        let row = crate::program::projected_row(program, &query.fields);
+        query.relation = aggregate.append(program, input, row, &fields, None)?.0;
+        aggregate.render_grouping(&mut query.text);
+        query.warnings.extend(aggregate.warnings);
+        query.rewritten_project = false;
+        return Ok(());
+    }
     if !identity {
         query.rewritten_project = false;
         let input_row = program.producers.relations[query.relation as usize].row;
@@ -205,4 +269,45 @@ pub(super) fn project(
         program.producers.relations[relation].row = row;
     }
     Ok(())
+}
+
+fn selects_filtered_join(input: &TableFactor) -> bool {
+    let TableFactor::Derived { subquery, .. } = input else {
+        return false;
+    };
+    let SetExpr::Select(select) = subquery.body.as_ref() else {
+        return false;
+    };
+    select.selection.is_some()
+        && (select.from.len() > 1 || select.from.iter().any(|f| !f.joins.is_empty()))
+}
+
+/// A derived SELECT keeps its alias on its root and propagates it through
+/// unary operators to the underlying join. Calcite records the path before
+/// a WHERE moves into the join or down to an input.
+fn apply_derived_hint(program: &mut Program, root: u32, mut hint: Hint, filtered_join: bool) {
+    let mut id = root;
+    loop {
+        let relation = &mut program.properties.relations[id as usize];
+        if matches!(relation.fields, Properties::Join { .. }) {
+            if filtered_join {
+                hint.inherit_path.push(0);
+            }
+            relation.metadata.hints.push(hint);
+            return;
+        }
+        if id == root
+            && matches!(
+                relation.fields,
+                Properties::Project { .. } | Properties::Aggregate { .. }
+            )
+        {
+            relation.metadata.hints.push(hint.clone());
+        }
+        let [child] = program.producers.relations[id as usize].inputs.as_slice() else {
+            return;
+        };
+        hint.inherit_path.push(0);
+        id = *child;
+    }
 }

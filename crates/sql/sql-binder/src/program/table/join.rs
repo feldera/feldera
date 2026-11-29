@@ -3,10 +3,11 @@
 mod condition;
 mod selection;
 
+use super::scope::{Field, resolve};
 use super::{
     BoundQuery, DeclarationTokens, Failure, Projection, QueryText, TableColumn, append_table_scan,
-    column_projection, declared_columns, identity_projection, insert_row_fields, projection_item,
-    render_column, render_projection, unsupported,
+    declared_columns, identity_projection, insert_row_fields, projection_item, render_column,
+    render_projection, unsupported,
 };
 use crate::{
     Expr, Select, SelectItem, Spanned, TableFactor, TableInput,
@@ -84,45 +85,6 @@ impl Input {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Field<'a> {
-    column: &'a TableColumn,
-    qualifier: &'a str,
-    index: usize,
-    output: TypeId,
-}
-
-fn resolve<'a>(
-    fields: &'a [Field<'a>],
-    expr: &Expr,
-    tokens: &DeclarationTokens<'_>,
-) -> Result<&'a Field<'a>, Failure> {
-    let (qualifier, id) = match without_parentheses(expr).0 {
-        Expr::Identifier(id) => (None, id),
-        Expr::CompoundIdentifier(ids) => match ids.as_slice() {
-            [q, id] if q.quote_style.is_none() => (Some(q.value.to_lowercase()), id),
-            _ => return Err(unsupported("expected a column of a join input")),
-        },
-        _ => return Err(unsupported("expected a join column")),
-    };
-    let name = super::name(&id.value);
-    let mut matches = fields.iter().filter(|f| {
-        id.quote_style.is_none()
-            && f.column.name == name
-            && qualifier.as_deref().is_none_or(|q| f.qualifier == q)
-    });
-    let field = matches
-        .next()
-        .ok_or_else(|| unsupported("unknown column in join"))?;
-    if matches.next().is_some() {
-        return Err(tokens.compilation_error(
-            tokens.literal_position(expr)?,
-            format!("Column '{}' is ambiguous", name.name),
-        ));
-    }
-    Ok(field)
-}
-
 fn projection(
     select: &Select,
     fields: &[Field<'_>],
@@ -130,14 +92,6 @@ fn projection(
 ) -> Result<Vec<Projection>, Failure> {
     let mut names = OutputNames::default();
     let mut result = Vec::new();
-    let project = |field: &Field, alias| {
-        let mut p = column_projection(field.index, field.column, field.qualifier, alias);
-        p.value = ProjectValue::Column(ProjectInput {
-            field: field.index as u32,
-            ty: field.output,
-        });
-        p
-    };
     for item in &select.projection {
         let (qualifier, options) = match item {
             SelectItem::Wildcard(options) => (None, options),
@@ -147,7 +101,7 @@ fn projection(
             ) => (Some(local_name(q)?.value.to_lowercase()), options),
             _ => {
                 let (expr, alias) = projection_item(item)?;
-                let p = project(resolve(fields, expr, tokens)?, alias);
+                let p = resolve(fields, expr, tokens)?.project(alias);
                 names.record(&p.name.name);
                 result.push(p);
                 continue;
@@ -161,7 +115,7 @@ fn projection(
             .iter()
             .filter(|f| qualifier.as_deref().is_none_or(|q| q == f.qualifier))
         {
-            let mut p = project(field, None);
+            let mut p = field.project(None);
             if let Some(name) = names.disambiguate(&p.name.name) {
                 let mut output = p.name.clone();
                 output.name = name;
@@ -240,16 +194,11 @@ pub(super) fn bind(
     tokens: &DeclarationTokens<'_>,
 ) -> Result<BoundQuery, Failure> {
     crate::check_select_clauses(select, true)?;
-    if !matches!(&select.group_by, sqlparser_064::ast::GroupByExpr::Expressions(groups, _) if groups.is_empty())
-    {
-        return Err(unsupported("GROUP BY over a join requires grouping"));
-    }
-    if matches!(
-        select.distinct,
-        Some(sqlparser_064::ast::Distinct::Distinct)
-    ) {
-        return Err(unsupported("DISTINCT over a join requires grouping"));
-    }
+    let sqlparser_064::ast::GroupByExpr::Expressions(groups, _) = &select.group_by else {
+        return Err(unsupported(
+            "expected ordinary grouping expressions over a join",
+        ));
+    };
     let JoinClause {
         left,
         right,
@@ -335,7 +284,25 @@ pub(super) fn bind(
     for (index, field) in sql_fields.iter_mut().enumerate() {
         field.index = index;
     }
-    let mut projection = projection(select, &sql_fields, tokens)?;
+    let mut aggregate = super::aggregate::BoundAggregate::bind(
+        program,
+        select,
+        groups,
+        super::scope::Scope::Join(&sql_fields),
+        tokens,
+    )?;
+    let mut projection = match &mut aggregate {
+        Some(aggregate) => std::mem::take(&mut aggregate.projection),
+        None if !groups.is_empty()
+            || matches!(
+                select.distinct,
+                Some(sqlparser_064::ast::Distinct::Distinct)
+            ) =>
+        {
+            return Err(unsupported("grouping a join without aggregate calls"));
+        }
+        None => projection(select, &sql_fields, tokens)?,
+    };
     let mut rewritten_project = false;
     let fixed_inputs = condition
         .filters
@@ -347,7 +314,21 @@ pub(super) fn bind(
         } else {
             0
         };
-        rewritten_project |= filter.substitute(program, &mut projection, offset);
+        if aggregate.is_some() {
+            if filter.empty()
+                || super::constants::fixed_column(
+                    &mut program.table.type_table,
+                    Some(&filter.predicate),
+                )
+                .is_some()
+            {
+                return Err(unsupported(
+                    "aggregate over a join with constant input fields",
+                ));
+            }
+        } else {
+            rewritten_project |= filter.substitute(program, &mut projection, offset);
+        }
     }
     // Constant substitution uses the validated join. A subsequent reduction
     // may push more ON predicates down without making them SELECT constants.
@@ -419,7 +400,23 @@ pub(super) fn bind(
         } else {
             (relation, row)
         };
-        if identity_projection(fields.len(), &projection) {
+        if let Some(aggregate) = &aggregate {
+            if swapped || reduced != physical_kind {
+                return Err(unsupported(
+                    "aggregate over a reordered or reduced outer join",
+                ));
+            }
+            let output_row = projected_row(program, &output);
+            aggregate
+                .append(
+                    program,
+                    super::aggregate::AggregateInput::relation(program, relation, fields.len()),
+                    output_row,
+                    &projection,
+                    None,
+                )?
+                .0
+        } else if identity_projection(fields.len(), &projection) {
             relation
         } else {
             let output_row = projected_row(program, &output);
@@ -458,16 +455,21 @@ pub(super) fn bind(
         }
         sql
     };
+    let mut text = QueryText {
+        pretty: sql(true),
+        diagnostic: sql(false),
+    };
+    if let Some(aggregate) = aggregate {
+        aggregate.render_grouping(&mut text);
+        condition.warnings.extend(aggregate.warnings);
+    }
     Ok(BoundQuery {
         rewritten_project,
         kind: "SELECT",
         fields: output,
         warnings: condition.warnings,
         relation,
-        text: QueryText {
-            pretty: sql(true),
-            diagnostic: sql(false),
-        },
+        text,
     })
 }
 

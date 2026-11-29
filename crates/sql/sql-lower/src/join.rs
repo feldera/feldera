@@ -49,7 +49,7 @@ pub(super) fn lower(
     if !variables.is_empty()
         || !system_fields.is_empty()
         || !prop.metadata.traits.is_empty()
-        || !prop.metadata.only_alias_hints()
+        || !prop.metadata.hints.iter().all(|hint| hint.is_alias())
     {
         return Err(Error(
             "unsupported join correlation, system columns or hint".into(),

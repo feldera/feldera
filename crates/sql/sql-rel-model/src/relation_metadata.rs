@@ -35,12 +35,9 @@ impl RelationMetadata {
     /// Calcite records CTE references as alias hints on the relation they name.
     /// The non-scan operators omit these hints from their S2 digests.
     pub fn only_alias_hints(&self) -> bool {
-        self.hints.iter().all(|hint| {
-            hint.name == "alias"
-                && matches!(hint.list.as_slice(), [name] if !name.is_empty())
-                && hint.options.is_empty()
-                && hint.inherit_path.is_empty()
-        })
+        self.hints
+            .iter()
+            .all(|hint| hint.is_alias() && hint.inherit_path.is_empty())
     }
 }
 
@@ -82,6 +79,16 @@ pub struct Hint {
     pub list: Vec<String>,
     /// A map has no semantic order. The wire sorts keys and rejects duplicates.
     pub options: Vec<HintOption>,
+}
+
+impl Hint {
+    /// Alias hints identify a relation in validated SQL. A join can inherit one
+    /// from an enclosing subquery.
+    pub fn is_alias(&self) -> bool {
+        self.name == "alias"
+            && matches!(self.list.as_slice(), [name] if !name.is_empty())
+            && self.options.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]

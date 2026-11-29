@@ -15,6 +15,7 @@ pub(super) struct SelectSql {
     expressions: Vec<SqlExpression>,
     from: String,
     grouped: bool,
+    joined: bool,
     aliases: usize,
 }
 
@@ -40,6 +41,7 @@ impl SelectSql {
             expressions: names(schema),
             from,
             grouped: false,
+            joined: false,
             aliases: usize::from(filtered),
         })
     }
@@ -63,7 +65,9 @@ impl SelectSql {
             expressions,
             from,
             grouped: false,
-            aliases,
+            joined: true,
+            // A join exposes its input aliases. It introduces no alias of its own.
+            aliases: aliases - 1,
         }
     }
 
@@ -72,6 +76,7 @@ impl SelectSql {
             expressions: names(schema),
             from: format!("FROM ({sql}) AS `t`"),
             grouped: false,
+            joined: false,
             aliases: 1,
         }
     }
@@ -124,8 +129,17 @@ impl SelectSql {
     }
 
     fn wrap(&mut self, input: &CatalogSchema) -> Result<(), Error> {
-        self.from = format!("FROM ({}) AS `{}`", self.render(input, true)?, self.alias());
+        let alias = self.alias();
+        self.from = format!("FROM ({}) AS `{alias}`", self.render(input, true)?);
         self.expressions = names(input);
+        if self.joined {
+            // Calcite qualifies references when wrapping a multi-input SELECT.
+            for (expression, column) in self.expressions.iter_mut().zip(&input.columns) {
+                expression.text = format!("`{alias}`.{}", expression.text);
+                expression.qualified_column = Some(column.name.name.clone());
+            }
+            self.joined = false;
+        }
         self.grouped = false;
         Ok(())
     }
@@ -189,8 +203,11 @@ impl SelectSql {
         keys: &[u32],
         aggregates: &[super::grouping::Call],
         input: &CatalogSchema,
+        projected_input: bool,
     ) -> Result<(), Error> {
-        if self.grouped {
+        // RelToSqlConverter can inline a global aggregate over a projected
+        // grouped expression. Another GROUP BY needs a derived SELECT.
+        if self.grouped && (!keys.is_empty() || !projected_input) {
             self.wrap(input)?;
         }
         let mut outputs: Vec<_> = keys

@@ -5,8 +5,8 @@
 use super::constants::{KnownValue, substitute};
 use super::{
     DeclarationTokens, Expr, Failure, ProjectInput, ProjectValue, Projection, QueryText,
-    SelectItem, TableColumn, TypeId, apply_filtered_projection, bind_projection, filter,
-    identity_projection, unsupported,
+    TableColumn, TypeId, apply_filtered_projection, filter, identity_projection, scope::Scope,
+    unsupported,
 };
 use crate::program::{
     OutputNames,
@@ -57,8 +57,7 @@ impl Grouping {
                     expr,
                     projection.iter().map(|field| field.name.name.as_str()),
                     |index| Ok(projection[index].clone()),
-                    columns,
-                    qualifier,
+                    Scope::Table(columns, qualifier),
                     tokens,
                 )?;
                 warnings.extend(crate::program::equality::key(
@@ -340,8 +339,7 @@ pub(super) fn group_expression<'a>(
     expr: &Expr,
     names: impl ExactSizeIterator<Item = &'a str>,
     selected: impl FnOnce(usize) -> Result<Projection, Failure>,
-    columns: &[TableColumn],
-    qualifier: &str,
+    scope: Scope<'_>,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<(Projection, Option<usize>), Failure> {
     if let Expr::Value(value) = expr
@@ -361,9 +359,14 @@ pub(super) fn group_expression<'a>(
     }
     if let Expr::Identifier(id) = expr
         && id.quote_style.is_none()
-        && !columns
-            .iter()
-            .any(|col| col.name.name.eq_ignore_ascii_case(&id.value))
+        && !(0..scope.len()).any(|i| {
+            scope
+                .field(i)
+                .column
+                .name
+                .name
+                .eq_ignore_ascii_case(&id.value)
+        })
     {
         let alias = id.value.to_lowercase();
         let mut matching = names.enumerate().filter(|(_, name)| *name == alias);
@@ -378,9 +381,7 @@ pub(super) fn group_expression<'a>(
         }
     }
     let (expr, _) = crate::program::without_parentheses(expr);
-    let item = SelectItem::UnnamedExpr(expr.clone());
-    let mut fields = bind_projection(program, &[item], columns, qualifier, tokens)?;
-    Ok((fields.pop().expect("one scalar grouping expression"), None))
+    Ok((scope.project(program, expr, None, tokens, 0)?, None))
 }
 
 /// Resolve SELECT expressions against the *grouped* row. Each column read

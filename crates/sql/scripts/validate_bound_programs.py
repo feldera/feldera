@@ -1306,6 +1306,17 @@ CASES = {
         "CREATE VIEW v AS SELECT a.id, b.price FROM auctions a, bids b "
         "WHERE a.id = b.auction AND b.placed BETWEEN a.opens AND a.closes;"
     ),
+    "nested_auction_aggregates": (
+        "CREATE TABLE a(k BIGINT, c BIGINT, opens TIMESTAMP NOT NULL, closes TIMESTAMP); "
+        "CREATE TABLE b(k BIGINT, x BIGINT, placed TIMESTAMP NOT NULL); "
+        "CREATE VIEW v AS SELECT q.c, AVG(q.final) FROM (SELECT MAX(b.x) AS final, a.c "
+        "FROM a, b WHERE a.k = b.k AND b.placed BETWEEN a.opens AND a.closes "
+        "GROUP BY a.k, a.c) q GROUP BY q.c;"
+    ),
+    "hidden_self_join_group_keys": (
+        "CREATE TABLE t(k INT, x BIGINT); CREATE VIEW v AS SELECT SUM(l.x), COUNT(r.x) "
+        "FROM t l JOIN t r ON l.k = r.k GROUP BY l.k, r.k;"
+    ),
     "hidden_group_key": (
         "CREATE TABLE t(k INT, category INT, price BIGINT); "
         "CREATE VIEW v AS SELECT MAX(price) AS final, category FROM t GROUP BY k, category;"
