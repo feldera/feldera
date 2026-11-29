@@ -168,6 +168,14 @@ programs passed across 3,968 input commands in 84 batches, including 67
 expected runtime errors. The other 42 were compile-only. The default Gen-2
 profile lowered 3,647 programs.
 
+At `ef45b652a`, temporal formatting added 29 classic programs. All matched
+Java's S2 circuit and checkpoint envelope. All 3,642 executable programs
+passed across 3,997 input commands, including 67 expected runtime errors.
+Another 42 programs were compile-only. The temporal formatting suites matched
+Java on 333 cases across optimization levels 0, 1 and 2. At `65227ee1b`,
+all 66 control-character cases and 106 temporal conversion boundary cases
+also matched.
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported
