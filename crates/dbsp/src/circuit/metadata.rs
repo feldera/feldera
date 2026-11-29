@@ -655,7 +655,7 @@ pub type MetaLabel = Cow<'static, str>;
 /// Batches here don't have to be DBSP `Batch`s. These can be vector of tuples or
 /// anything else that has a size.
 // TODO: add a histogram.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BatchSizeStats {
     /// Smallest batch size.
     min: usize,
@@ -711,6 +711,13 @@ impl BatchSizeStats {
                 MetaItem::Count(self.total),
             ),
         ]))
+    }
+}
+
+impl Default for BatchSizeStats {
+    /// Statistics of no batches, the same as [`BatchSizeStats::new`].
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1101,5 +1108,24 @@ impl From<TotalSize> for MetaItem {
                 Self::bytes(size.shared_bytes()),
             ),
         ]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BatchSizeStats, MetaItem};
+
+    /// Statistics made by `default` report the smallest batch they counted, as those of `new` do.
+    #[test]
+    fn default_batch_statistics_report_the_smallest_batch() {
+        assert_eq!(BatchSizeStats::default(), BatchSizeStats::new());
+        let mut stats = BatchSizeStats::default();
+        for size in [6, 2, 4] {
+            stats.add_batch(size);
+        }
+        let MetaItem::Map(figures) = stats.metadata() else {
+            panic!("batch statistics are a map of figures");
+        };
+        assert_eq!(figures["min_records_count"], MetaItem::Count(2));
     }
 }
