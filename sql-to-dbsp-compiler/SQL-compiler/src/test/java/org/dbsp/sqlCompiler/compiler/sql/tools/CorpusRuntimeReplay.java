@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.commons.codec.digest.DigestUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.DBSPDeclaration;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
@@ -104,7 +105,9 @@ public final class CorpusRuntimeReplay {
         } else {
             Path scratch = Files.createTempDirectory("p2-runtime-");
             try {
-                var restored = P2Artifacts.classicRuntime(record, scratch, worker, formatter);
+                if (formatter != null)
+                    record = P2Artifacts.formatRuntimeCase((ObjectNode) record, formatter, scratch);
+                var restored = P2Artifacts.classicRuntime(record, scratch, worker);
                 compiler = restored.compiler();
                 circuit = restored.circuit();
             } finally {

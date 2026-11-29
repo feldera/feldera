@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.sql.tools;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
@@ -10,7 +11,6 @@ import org.dbsp.sqlCompiler.compiler.backend.CircuitReplay;
 import org.dbsp.sqlCompiler.compiler.backend.ToJsonOuterVisitor;
 import org.dbsp.util.Utilities;
 
-import javax.annotation.Nullable;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -70,8 +70,28 @@ final class P2Artifacts {
 
     record RuntimeCircuit(DBSPCompiler compiler, DBSPCircuit circuit) {}
 
+    static JsonNode formatRuntimeCase(ObjectNode record, Path formatter, Path directory) throws IOException {
+        var mapper = Utilities.deterministicObjectMapper();
+        ObjectNode result = mapper.createObjectNode().setAll(record);
+        var formatted = result.putArray("submissions");
+        var original = record.required("submissions");
+        for (var submission : original) {
+            var sql = formatSubmission(submission.required("sql").textValue(), formatter, directory);
+            var copy = formatted.addObject();
+            copy.setAll((ObjectNode) submission);
+            copy.put("sql", sql);
+        }
+        var panic = record.required("expected_runtime_error");
+        if (panic.isTextual()) {
+            var options = mapper.treeToValue(record.required("options"), CompilerOptions.class);
+            result.put("expected_runtime_error",
+                    FormattedRuntimeError.translate(panic.textValue(), options, original, formatted));
+        }
+        return result;
+    }
+
     /** The classic printer needs the catalog and sources restored alongside the worker's circuit. */
-    static RuntimeCircuit classicRuntime(JsonNode record, Path directory, String worker, @Nullable Path formatter)
+    static RuntimeCircuit classicRuntime(JsonNode record, Path directory, String worker)
             throws IOException {
         var effective = record.has("compilation_options") ? record.get("compilation_options") : record.required("options");
         CompilerOptions options = Utilities.deterministicObjectMapper().treeToValue(effective, CompilerOptions.class);
@@ -87,8 +107,6 @@ final class P2Artifacts {
             if (submission.required("batch").asInt() != 0)
                 throw new IOException("Multiple compilation batches require state replay");
             var sql = submission.required("sql").asText();
-            if (formatter != null)
-                sql = formatSubmission(sql, formatter, directory);
             if (submission.required("many").asBoolean())
                 compiler.submitStatementsForCompilation(sql);
             else

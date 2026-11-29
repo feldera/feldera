@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.parser.SqlParseException;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.util.Utilities;
@@ -40,12 +41,10 @@ public final class ParserSemanticProbe {
         catch (Exception error) { throw new ComparisonFailure(phase, error); }
     }
 
-    private static Parsed parse(JsonNode input) throws Exception {
-        var mapper = Utilities.deterministicObjectMapper();
-        var compiler = new DBSPCompiler(mapper.treeToValue(input.path("options"), CompilerOptions.class));
+    static List<SqlNode> parseSubmissions(CompilerOptions options, JsonNode submissions) throws SqlParseException {
+        var compiler = new DBSPCompiler(options);
         var nodes = new ArrayList<SqlNode>();
-        var ranges = mapper.createArrayNode();
-        for (var submission: input.path("submissions")) {
+        for (var submission: submissions) {
             List<SqlNode> parsed;
             if (submission.path("many").asBoolean() && submission.path("sql").asText().isEmpty()) {
                 compiler.getSqlToRelCompiler().emptyStatement();
@@ -58,13 +57,20 @@ public final class ParserSemanticProbe {
                 parsed = List.of(compiler.getSqlToRelCompiler().parse(
                         submission.path("sql").textValue(), true, false));
             }
-            for (var node: parsed) {
-                nodes.add(node);
-                var range = node.getParserPosition();
-                var position = ranges.addObject();
-                position.put("line", range.getLineNum()).put("column", range.getColumnNum())
-                        .put("end_line", range.getEndLineNum()).put("end_column", range.getEndColumnNum());
-            }
+            nodes.addAll(parsed);
+        }
+        return nodes;
+    }
+
+    private static Parsed parse(JsonNode input) throws Exception {
+        var mapper = Utilities.deterministicObjectMapper();
+        var nodes = parseSubmissions(mapper.treeToValue(input.required("options"), CompilerOptions.class),
+                input.required("submissions"));
+        var ranges = mapper.createArrayNode();
+        for (var node: nodes) {
+            var range = node.getParserPosition();
+            ranges.addObject().put("line", range.getLineNum()).put("column", range.getColumnNum())
+                    .put("end_line", range.getEndLineNum()).put("end_column", range.getEndColumnNum());
         }
         return new Parsed(nodes, ranges);
     }

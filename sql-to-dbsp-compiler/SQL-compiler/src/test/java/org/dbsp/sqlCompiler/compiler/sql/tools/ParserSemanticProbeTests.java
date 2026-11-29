@@ -7,13 +7,29 @@ import org.apache.calcite.sql.SqlSampleSpec;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.util.Utilities;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.math.BigDecimal;
+import java.io.IOException;
 
 public class ParserSemanticProbeTests {
+    @Test public void formattedRuntimeErrorsFollowTheOriginalExpression() throws Exception {
+        var pair = pair("SELECT CAST(1 AS INT),\n  CAST(1 AS INT)",
+                "SELECT CAST(1 AS INT), CAST(1 AS INT)");
+        var original = pair.required("original").required("submissions");
+        var formatted = pair.required("emitted").required("submissions");
+        var options = new CompilerOptions();
+        Assert.assertEquals("line 1 column 24: overflow", FormattedRuntimeError.translate(
+                "line 2 column 3: overflow", options, original, formatted));
+        Assert.assertThrows(IOException.class, () -> FormattedRuntimeError.translate(
+                "line 2 column 1: overflow", options, original, formatted));
+        String jsonError = "JSON input ended at line 2 column 3";
+        Assert.assertEquals(jsonError, FormattedRuntimeError.translate(jsonError, options, original, formatted));
+    }
+
     private static ObjectNode pair(String original, String emitted) {
         var input = Utilities.deterministicObjectMapper().createObjectNode().put("id", "semantic-test");
         input.putObject("original").putArray("submissions").addObject()
