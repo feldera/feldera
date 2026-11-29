@@ -564,8 +564,9 @@ impl Computed {
                     child_depth,
                 )?))
             }
-            ("feldera-s1-builtins", key, args)
-                if let Some(function) = JsonFunction::from_key(key) =>
+            (registry, key, args)
+                if let Some(function) = JsonFunction::from_key(key)
+                    && registry == function.registry() =>
             {
                 Call::Json(Box::new(JsonCall::resolve(
                     program,

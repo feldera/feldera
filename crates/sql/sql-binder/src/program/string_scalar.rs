@@ -10,35 +10,6 @@ use feldera_sql_rel_model::{
     types::{CharacterMetadata, IntegerWidth, Precision, SqlType, TypeKind},
 };
 
-/// The SQL-to-rel conversion resolves TYPEOF(NULL) before optimizer rules run.
-pub(super) fn type_of_null(program: &mut Program) -> ConstantOperand {
-    let ty = graph::insert_type(
-        &mut program.table.type_table,
-        SqlType {
-            kind: TypeKind::Character {
-                fixed: false,
-                length: Precision::Unspecified,
-                metadata: CharacterMetadata::implicit(),
-            },
-            nullable: false,
-            origin: Origin::Absent {},
-        },
-    );
-    ConstantOperand {
-        root: graph::append_literal(
-            program,
-            ty,
-            LiteralValue::Character {
-                value: "NULL".into(),
-            },
-        ),
-        ty,
-        folded: true,
-        reduction_changed: false,
-        display: SqlDisplay::atom("TYPEOF(NULL)".into()),
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Function {
     Length,

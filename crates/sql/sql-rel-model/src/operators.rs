@@ -218,9 +218,16 @@ impl RuntimeFunction {
         }
     }
 
+    pub fn registry(self) -> &'static str {
+        match self {
+            Self::Json(function) => function.registry(),
+            _ => "feldera-s1-builtins",
+        }
+    }
+
     pub fn operator(self) -> OperatorObject {
         OperatorObject::Builtin {
-            registry: "feldera-s1-builtins".into(),
+            registry: self.registry().into(),
             registry_version: "1".into(),
             key: self.key().into(),
         }
@@ -228,11 +235,12 @@ impl RuntimeFunction {
 
     pub fn matches(self, operator: &OperatorObject) -> bool {
         matches!(operator, OperatorObject::Builtin { registry, registry_version, key }
-            if registry == "feldera-s1-builtins" && registry_version == "1" && key == self.key())
+            if registry == self.registry() && registry_version == "1" && key == self.key())
     }
 
     pub fn arity(self) -> usize {
         match self {
+            Self::Json(JsonFunction::VariantNull) => 0,
             Self::Json(JsonFunction::Merge) | Self::ArraysOverlap => 2,
             Self::Blackbox | Self::Json(_) => 1,
             Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,

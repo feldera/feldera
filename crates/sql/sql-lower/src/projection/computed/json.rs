@@ -1,7 +1,8 @@
-//! Lower strict JSON conversions using the program's VARIANT representation.
+//! Lower JSON conversions and VARIANT type inspection using the program's VARIANT representation.
 use super::{Call, Computed, Operand};
-use crate::{closure::RowParameter, source_table::Ids, values::scalar::ScalarLiteral, Error};
+use crate::{Error, closure::RowParameter, source_table::Ids, values::scalar::ScalarLiteral};
 use feldera_sql_rel_model::{
+    TypeId,
     expression_objects::{ExpressionObject, ObjectKind},
     expressions::ExprId,
     literals::LiteralValue,
@@ -9,7 +10,6 @@ use feldera_sql_rel_model::{
     program::Program,
     statements::Statement,
     types::{SqlType, TypeKind},
-    TypeId,
 };
 use serde_json::Value;
 
@@ -66,7 +66,10 @@ impl JsonCall {
         let args: Vec<_> = self.arguments.iter().map(Operand::digest).collect();
         format!(
             "{}({})",
-            self.function.name().to_ascii_lowercase(),
+            match self.function {
+                JsonFunction::TypeOf | JsonFunction::VariantNull => self.function.name().to_owned(),
+                _ => self.function.name().to_ascii_lowercase(),
+            },
             args.join(", ")
         )
     }
@@ -139,6 +142,19 @@ fn runtime_name(
         JsonFunction::Parse => ("parse_json", "s"),
         JsonFunction::TryParse if flat => ("try_parse_json_fv", "s"),
         JsonFunction::TryParse => ("try_parse_json", "s"),
+        JsonFunction::VariantNull => {
+            return Ok(if flat {
+                "variantnull_fv"
+            } else {
+                "variantnull"
+            }
+            .into());
+        }
+        JsonFunction::TypeOf => {
+            let base = if flat { "typeof_fv" } else { "typeof" };
+            let nullable = program.table.type_table.types[inputs[0].0 as usize].nullable;
+            return Ok(format!("{base}{}", if nullable { "N" } else { "_" }));
+        }
         JsonFunction::ToJson => ("to_json", variant),
         JsonFunction::Merge => ("variant_merge", variant),
     };

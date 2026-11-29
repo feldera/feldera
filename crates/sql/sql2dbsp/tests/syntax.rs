@@ -873,6 +873,66 @@ fn typeof_null_returns_a_required_string_and_unknown_is_a_nullable_boolean_defau
 }
 
 #[test]
+fn typeof_distinguishes_untyped_null_from_nullable_and_required_variants() {
+    fn function_name(expression: &serde_json::Value) -> &str {
+        expression["function"]["path"]["components"][0]["identifier"]
+            .as_str()
+            .unwrap()
+    }
+    for (mode, nullable, required, constructor) in [
+        ("on", "typeof_fvN", "typeof_fv_", "variantnull_fv"),
+        ("off", "typeofN", "typeof_", "variantnull"),
+    ] {
+        let sql = format!(
+            "SET feldera_flat_variant = '{mode}';
+             CREATE TABLE t(v VARIANT);
+             CREATE VIEW w AS SELECT TYPEOF(NULL) AS a, TYPEOF(v) AS b,
+                                     TYPEOF(VARIANTNULL()) AS c FROM t;"
+        );
+        let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let map = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operator| operator["class"] == "DBSPMapOperator")
+            .unwrap();
+        let fields = &map["function"]["body"]["fields"];
+        assert_eq!(fields[0]["value"], "NULL");
+        assert_eq!(function_name(&fields[1]), nullable);
+        assert_eq!(function_name(&fields[2]), required);
+        assert_eq!(function_name(&fields[2]["arguments"][0]), constructor);
+    }
+}
+
+#[test]
+fn variant_function_errors_point_to_the_call() {
+    for (sql, expected) in [
+        ("CREATE VIEW w AS SELECT TYPEOF(1);", "VARIANT"),
+        (
+            "CREATE TABLE t(x BOOLEAN);\nCREATE VIEW w AS SELECT TYPEOF(x) FROM t;",
+            "VARIANT",
+        ),
+        ("CREATE VIEW w AS SELECT TYPEOF();", "TYPEOF"),
+        ("CREATE VIEW w AS SELECT VARIANTNULL(1);", "VARIANTNULL"),
+    ] {
+        let output = invoke("--preview", sql);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["status"], "error");
+        let error = &report["messages"][0];
+        assert_eq!(error["error_type"], "Compilation error");
+        assert_eq!(error["start_line_number"], sql.lines().count());
+        assert_eq!(error["start_column"], 25);
+        assert!(error["message"].as_str().unwrap().contains(expected));
+    }
+}
+
+#[test]
 fn constant_folding_respects_the_sql_optimization_level() {
     let sql = "CREATE VIEW v AS SELECT 1 + 2 AS x;";
     for level in ["0", "1", "2"] {

@@ -675,12 +675,6 @@ fn constant_call(
     };
     let (name, arguments) = super::scalar_args(function)?;
     let name = name.to_ascii_uppercase();
-    if name == "TYPEOF"
-        && let [arg] = arguments.as_slice()
-        && literal::is_null_literal(arg)
-    {
-        return Ok(Some(string_scalar::type_of_null(program)));
-    }
     if (!fold || name == "PI")
         && let Some(math) = FloatMath::named(&name)
     {

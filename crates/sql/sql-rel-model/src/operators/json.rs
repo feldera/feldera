@@ -11,10 +11,19 @@ pub enum JsonFunction {
     TryParse,
     ToJson,
     Merge,
+    TypeOf,
+    VariantNull,
 }
 
 impl JsonFunction {
-    const ALL: [Self; 4] = [Self::Parse, Self::TryParse, Self::ToJson, Self::Merge];
+    const ALL: [Self; 6] = [
+        Self::Parse,
+        Self::TryParse,
+        Self::ToJson,
+        Self::Merge,
+        Self::TypeOf,
+        Self::VariantNull,
+    ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|f| f.name() == name)
@@ -24,17 +33,28 @@ impl JsonFunction {
         Self::ALL.into_iter().find(|f| f.key() == key)
     }
 
+    pub fn registry(self) -> &'static str {
+        match self {
+            Self::TypeOf | Self::VariantNull => "calcite-s1-fixture",
+            _ => "feldera-s1-builtins",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Parse => "PARSE_JSON",
             Self::TryParse => "TRY_PARSE_JSON",
             Self::ToJson => "TO_JSON",
             Self::Merge => "VARIANT_MERGE",
+            Self::TypeOf => "TYPEOF",
+            Self::VariantNull => "VARIANTNULL",
         }
     }
 
     pub(super) fn key(self) -> &'static str {
         match self {
+            Self::TypeOf => "SqlStdOperatorTable.TYPEOF",
+            Self::VariantNull => "SqlStdOperatorTable.VARIANTNULL",
             Self::Parse => {
                 "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ParseJsonFunction#parse_json"
             }
@@ -67,6 +87,10 @@ impl JsonFunction {
                     .then(|| variant(self == Self::TryParse || input.nullable))
             }
             (Self::ToJson, [id]) => accepts_variant(ty(id)?).then(|| SqlType::varchar(true)),
+            (Self::VariantNull, []) => Some(variant(false)),
+            (Self::TypeOf, [id]) => {
+                matches!(ty(id)?.kind, TypeKind::Variant {}).then(|| SqlType::varchar(false))
+            }
             (Self::Merge, [left, right]) => {
                 let (left, right) = (ty(left)?, ty(right)?);
                 (accepts_variant(left) && accepts_variant(right))

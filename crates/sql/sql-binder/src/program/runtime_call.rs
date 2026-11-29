@@ -22,15 +22,27 @@ use feldera_sql_rel_model::{
     types::{SqlType, TypeKind},
 };
 
-fn check_arity(function: RuntimeFunction, args: &[&Expr]) -> Result<(), Failure> {
-    if args.len() != function.arity() {
-        return Err(unsupported(format!(
-            "{} expects {} arguments",
-            function.name(),
-            function.arity()
-        )));
+fn check_arity(
+    function: RuntimeFunction,
+    args: &[&Expr],
+    tokens: &DeclarationTokens,
+    position: &Coordinates,
+) -> Result<(), Failure> {
+    if args.len() == function.arity() {
+        return Ok(());
     }
-    Ok(())
+    let message = format!(
+        "{} expects {} argument{}",
+        function.name(),
+        function.arity(),
+        if function.arity() == 1 { "" } else { "s" }
+    );
+    Err(match function {
+        RuntimeFunction::Json(JsonFunction::TypeOf | JsonFunction::VariantNull) => {
+            tokens.compilation_error(position.clone(), message)
+        }
+        _ => unsupported(message),
+    })
 }
 
 fn result_type(
@@ -42,7 +54,9 @@ fn result_type(
 ) -> Result<TypeId, Failure> {
     let args: Vec<_> = args.collect();
     let ty = function.result(types, &args).ok_or_else(|| {
-        if function == RuntimeFunction::ArraysOverlap
+        if function == RuntimeFunction::Json(JsonFunction::TypeOf) {
+            tokens.compilation_error(position.clone(), "TYPEOF expects a VARIANT argument".into())
+        } else if function == RuntimeFunction::ArraysOverlap
             && args.iter().all(|id| {
                 matches!(
                     types.types[id.0 as usize].kind,
@@ -144,6 +158,28 @@ fn coerce_json_constant(
     Ok(())
 }
 
+/// The SQL-to-rel convertlet for TYPEOF resolves an untyped NULL before
+/// optimization. A typed VARIANT, including SQL NULL, goes through sqllib.
+fn untyped_null_name(
+    program: &mut Program,
+    function: RuntimeFunction,
+    args: &[&Expr],
+) -> Option<(TypeId, LiteralValue)> {
+    if function == RuntimeFunction::Json(JsonFunction::TypeOf)
+        && let [argument] = args
+        && super::literal::is_null_literal(argument)
+    {
+        let ty = graph::insert_type(&mut program.table.type_table, SqlType::varchar(false));
+        return Some((
+            ty,
+            LiteralValue::Character {
+                value: "NULL".into(),
+            },
+        ));
+    }
+    None
+}
+
 pub(super) fn bind(
     function: RuntimeFunction,
     program: &mut Program,
@@ -152,7 +188,16 @@ pub(super) fn bind(
     tokens: &DeclarationTokens,
     mut operand: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
-    check_arity(function, args)?;
+    check_arity(function, args, tokens, &position)?;
+    if let Some((ty, value)) = untyped_null_name(program, function, args) {
+        return Ok(ConstantOperand {
+            root: graph::append_literal(program, ty, value),
+            ty,
+            folded: true,
+            reduction_changed: false,
+            display: SqlDisplay::atom("TYPEOF(NULL)".into()),
+        });
+    }
     let values = args
         .iter()
         .map(|arg| {
@@ -194,7 +239,8 @@ pub(super) fn bind(
             position,
         );
     }
-    let wrapped = matches!(function, RuntimeFunction::Json(_))
+    let wrapped = function.registry() == FELDERA
+        && matches!(function, RuntimeFunction::Json(_))
         && args
             .iter()
             .any(|arg| super::literal::has_supplementary_string(*arg));
@@ -239,9 +285,16 @@ pub(super) fn over_columns(
     tokens: &DeclarationTokens,
 ) -> Result<(ProjectValue, String, String), Failure> {
     if let ColumnFunction::Runtime(runtime) = function {
-        check_arity(runtime, args)?;
+        check_arity(runtime, args, tokens, &position)?;
+        if let Some((ty, value)) = untyped_null_name(program, runtime, args) {
+            return Ok((
+                ProjectValue::Literal { ty, value },
+                "TYPEOF(NULL)".into(),
+                "TYPEOF(NULL)".into(),
+            ));
+        }
     }
-    let mut wrapped = matches!(function, ColumnFunction::Runtime(RuntimeFunction::Json(_)))
+    let mut wrapped = matches!(function, ColumnFunction::Runtime(runtime @ RuntimeFunction::Json(_)) if runtime.registry() == FELDERA)
         && args
             .iter()
             .any(|arg| super::literal::has_supplementary_string(*arg));
@@ -346,10 +399,10 @@ pub(super) fn over_columns(
         show_json_cast(pretty, diagnostic);
     }
     let argument_types = values.iter().map(|(arg, _, _)| arg.ty());
-    let (name, key, ty) = match function {
+    let (name, registry, key, ty) = match function {
         ColumnFunction::Runtime(runtime) => {
             let ty = result_type(runtime, types, argument_types, tokens, &position)?;
-            (runtime.name(), runtime.key(), ty)
+            (runtime.name(), runtime.registry(), runtime.key(), ty)
         }
         ColumnFunction::Format(format) => {
             let inputs = argument_types
@@ -358,7 +411,12 @@ pub(super) fn over_columns(
             let ty = format
                 .result(&inputs)
                 .ok_or_else(|| unsupported(format!("unsupported {} signature", format.sql_name)))?;
-            (format.sql_name, format.key, graph::insert_type(types, ty))
+            (
+                format.sql_name,
+                FELDERA,
+                format.key,
+                graph::insert_type(types, ty),
+            )
         }
     };
     let pretty = display(
@@ -371,7 +429,7 @@ pub(super) fn over_columns(
     );
     let position = ObjectPosition::user(position);
     let mut call = ProjectValue::Call {
-        registry: FELDERA,
+        registry,
         key,
         arguments: values.into_iter().map(|(value, _, _)| value).collect(),
         ty,
