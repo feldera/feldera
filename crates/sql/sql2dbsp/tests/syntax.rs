@@ -1147,9 +1147,10 @@ fn typeof_null_in_defaults_and_values_uses_the_validated_string() {
 }
 
 #[test]
-fn projected_float_casts_preserve_precision_and_signed_zero() {
+fn projected_floats_preserve_precision_and_signed_zero() {
     let sql = "CREATE VIEW v AS SELECT '1.0000000596046448'::float4 AS f,
-               CAST('-0' AS DOUBLE) AS z, 'NaN'::float8 AS n;";
+               CAST('-0' AS DOUBLE) AS z, 'NaN'::float8 AS n,
+               POWER(-2,-1075) AS underflow, POWER(-2,-1073) AS subnormal;";
     let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], sql);
     assert!(
         output.status.success(),
@@ -1177,7 +1178,9 @@ fn projected_float_casts_preserve_precision_and_signed_zero() {
         [
             u64::from(1f32.to_bits() + 1),
             (-0f64).to_bits(),
-            f64::NAN.to_bits()
+            f64::NAN.to_bits(),
+            (-0f64).to_bits(),
+            (-0f64).to_bits() | 2,
         ]
     );
 }
@@ -1396,6 +1399,29 @@ fn failed_map_lookup_operand_preserves_a_siblings_runtime_expression() {
         .unwrap();
     assert_eq!(fields[0]["class"], "DBSPApplyExpression");
     assert_eq!(fields[1]["opcode"], "ADD");
+}
+
+#[test]
+fn map_lookup_binds_a_computed_key_alongside_a_constant_projection() {
+    let sql = "CREATE TABLE t(k INT, m MAP<INT,INT>);
+               CREATE VIEW v AS SELECT MAP_CONTAINS_KEY(m,k+1), POWER(3,2) FROM t;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["body"]["fields"].as_array())
+        .unwrap();
+    let key = &fields[0]["arguments"][1];
+    assert_eq!(key["opcode"], "ADD");
+    assert_eq!(key["left"]["fieldNo"], 0);
+    assert_eq!(fields[1]["value"], 9f64.to_bits());
 }
 
 #[test]

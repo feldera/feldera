@@ -30,6 +30,11 @@ pub fn trigonometric_kernel(
     })
 }
 
+/// Janino converts exact SQL numbers to double before calling Math.pow.
+pub fn janino_exact_power(base: f64, exponent: f64) -> f64 {
+    libm::pow(base, exponent)
+}
+
 pub(crate) fn registered(name: &str) -> bool {
     trigonometric_kernel(name, crate::SemanticsProfile::Runtime).is_some()
         || matches!(

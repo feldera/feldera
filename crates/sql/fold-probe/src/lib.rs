@@ -24,7 +24,7 @@ mod uuid;
 
 pub use binary::{fit_binary, hex_bytes};
 pub use casts::fit_character;
-pub use math::trigonometric_kernel;
+pub use math::{janino_exact_power, trigonometric_kernel};
 pub use model::{Expression, Refusal, SqlType};
 pub use pattern::LikeOperator;
 pub use profile::SemanticsProfile;

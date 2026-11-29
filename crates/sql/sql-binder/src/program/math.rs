@@ -2,7 +2,7 @@
 
 use super::{ConstantFolding, ConstantOperand, graph, source::SqlDisplay};
 use crate::{Expr, Failure, unsupported};
-use feldera_fold_probe::{SemanticsProfile, trigonometric_kernel};
+use feldera_fold_probe::{SemanticsProfile, janino_exact_power, trigonometric_kernel};
 use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     literals::LiteralValue,
@@ -119,19 +119,23 @@ fn fold_exact(name: &str, operands: &[&LiteralValue]) -> Result<LiteralValue, Fa
     if operands.iter().any(|v| matches!(v, LiteralValue::Null {})) {
         return Ok(LiteralValue::Null {});
     }
-    let [value] = operands else {
-        return Err(unsupported(format!("unsupported exact {name} fold")));
-    };
-    let kernel = trigonometric_kernel(name, SemanticsProfile::LegacyJanino)
-        .ok_or_else(|| unsupported(format!("unsupported exact {name} fold")))?;
-    let (text, _) = value
-        .as_exact_decimal()
-        .and_then(|n| n.sql_and_digest())
-        .ok_or_else(|| unsupported("expected an exact numeric math operand"))?;
-    let n = kernel(
+    let number = |value: &LiteralValue| -> Result<f64, Failure> {
+        let (text, _) = value
+            .as_exact_decimal()
+            .and_then(|n| n.sql_and_digest())
+            .ok_or_else(|| unsupported("expected an exact numeric math operand"))?;
         text.parse()
-            .map_err(|_| unsupported("invalid numeric math operand"))?,
-    );
+            .map_err(|_| unsupported("invalid numeric math operand"))
+    };
+    let n = match (name, operands) {
+        ("POWER", [base, exponent]) => janino_exact_power(number(base)?, number(exponent)?),
+        (_, [value]) => {
+            let kernel = trigonometric_kernel(name, SemanticsProfile::LegacyJanino)
+                .ok_or_else(|| unsupported(format!("unsupported exact {name} fold")))?;
+            kernel(number(value)?)
+        }
+        _ => return Err(unsupported(format!("unsupported exact {name} fold"))),
+    };
     Ok(LiteralValue::Float64 {
         bits: if n.is_nan() { f64::NAN } else { n }.to_bits(),
     })

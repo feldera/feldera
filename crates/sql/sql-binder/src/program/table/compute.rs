@@ -8,7 +8,6 @@ use crate::{
     scalar_args, unsupported,
 };
 use feldera_sql_rel_model::{
-    catalog::Name,
     expression_objects::ObjectPosition,
     operators::{
         ArrayReduction, ArrayTransform, CollectionLength, FloatPredicate, SIGN_KEY, Truncation,
@@ -346,7 +345,9 @@ pub(super) fn projection(
                 let pos = tokens.call_position(function.name.span(), enclosing)?;
                 references.check_argument_names(&arguments, tokens)?;
                 let args = crate::program::map_lookup::arguments(&arguments, tokens, &pos)?;
-                let bound = super::map_lookup::projection(program, args, references, tokens, pos)?;
+                let bound = super::map_lookup::projection(
+                    program, expression, args, references, tokens, pos, ordinal,
+                )?;
                 reduced = bound.reduced;
                 before_evaluation = bound.before_evaluation;
                 evaluation_failed = bound.evaluation_failed;
@@ -511,19 +512,11 @@ pub(super) fn projection(
         }
         _ => return Err(unsupported("expression outside the computed table slice")),
     };
-    let mut result = Projection {
+    Ok(super::ProjectionExpression {
         reduced,
         before_evaluation,
         evaluation_failed,
-        alias: None,
-        name: Name {
-            name: format!("EXPR${ordinal}"),
-            quoted: true,
-        },
-        value,
-        pretty,
-        diagnostic,
-    };
-    result.apply_alias(alias);
-    Ok(result)
+        expression: (value, pretty, diagnostic),
+    }
+    .into_field(ordinal, alias))
 }

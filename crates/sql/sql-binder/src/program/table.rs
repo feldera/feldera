@@ -5,6 +5,7 @@ mod arithmetic;
 mod array_item;
 pub(super) use arithmetic::{Remainder, constant_infix};
 mod attributes;
+mod closed;
 mod compute;
 mod constants;
 pub(super) mod cte;
@@ -100,6 +101,27 @@ pub(in crate::program) struct ProjectionExpression {
     pub(in crate::program) before_evaluation: Option<ProjectValue>,
     pub(in crate::program) evaluation_failed: bool,
     pub(in crate::program) expression: (ProjectValue, String, String),
+}
+
+impl ProjectionExpression {
+    fn into_field(self, ordinal: usize, alias: Option<&Ident>) -> Projection {
+        let (value, pretty, diagnostic) = self.expression;
+        let mut field = Projection {
+            reduced: self.reduced,
+            before_evaluation: self.before_evaluation,
+            evaluation_failed: self.evaluation_failed,
+            alias: None,
+            name: Name {
+                name: format!("EXPR${ordinal}"),
+                quoted: true,
+            },
+            value,
+            pretty,
+            diagnostic,
+        };
+        field.apply_alias(alias);
+        field
+    }
 }
 
 #[derive(Clone)]
@@ -872,6 +894,31 @@ fn bind_projection(
 }
 
 fn bind_field(
+    program: &mut Program,
+    expression: &Expr,
+    alias: Option<&Ident>,
+    references: ColumnReferences,
+    tokens: &DeclarationTokens<'_>,
+    ordinal: usize,
+) -> Result<Projection, Failure> {
+    let checkpoint = super::graph::ExpressionCheckpoint::new(program);
+    let result = bind_table_field(program, expression, alias, references, tokens, ordinal);
+    match result {
+        Err(error) if error.category == "outside_scope" && closed::is_closed(expression) => {
+            checkpoint.restore(program);
+            closed::projection(
+                program,
+                expression,
+                tokens,
+                super::array::Context::Projection,
+            )
+            .map(|projection| projection.into_field(ordinal, alias))
+        }
+        result => result,
+    }
+}
+
+fn bind_table_field(
     program: &mut Program,
     expression: &Expr,
     alias: Option<&Ident>,

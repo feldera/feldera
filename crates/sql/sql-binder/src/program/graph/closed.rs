@@ -4,10 +4,12 @@ use super::{ExpressionCheckpoint, ProjectValue, insert_operator};
 use crate::{Failure, unsupported};
 use feldera_sql_rel_model::{
     TypeId,
-    expression_objects::{ExpressionObject, ObjectKind},
+    expression_objects::{ExpressionObject, ObjectKind, ObjectPosition},
     expressions::{ExprId, ResolvedOperator},
+    literals::LiteralValue,
     operators::OperatorObject,
     program::Program,
+    source::Origin,
 };
 use std::rc::Rc;
 
@@ -27,6 +29,28 @@ impl ExpressionCheckpoint {
     ) -> Result<ProjectValue, Failure> {
         let table = &mut program.expressions;
         let ty = table.expressions[root.0 as usize].ty;
+        // Ordinary literals already have a row-projection representation. Keeping it
+        // lets the existing VALUES and filter rules propagate the value directly.
+        if let ExpressionObject {
+            position: ObjectPosition::Absent {},
+            kind: ObjectKind::Literal { literal },
+            ..
+        } = &table.expressions[root.0 as usize]
+            && matches!(literal.origin, Origin::Absent {})
+        {
+            let value = match &literal.value {
+                LiteralValue::Null {} => ProjectValue::Null(ty),
+                LiteralValue::Integer { value } if let Ok(value) = value.parse::<i64>() => {
+                    ProjectValue::Integer { ty, value }
+                }
+                value => ProjectValue::Literal {
+                    ty,
+                    value: value.clone(),
+                },
+            };
+            self.restore(program);
+            return Ok(value);
+        }
         let start = self.expressions as u32;
         let mut expressions = table.expressions.split_off(self.expressions);
         let operators = table
