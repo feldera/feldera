@@ -40,7 +40,7 @@ describe('PipelineVersion.svelte', () => {
     // The click and the new version arrive in the same update, as they do in the app.
     ;(button.element() as HTMLButtonElement).click()
     await rerender({ ...props, runtimeVersion: '1.2.3' })
-    await expect.element(button.element().parentElement!.querySelector('svg')!).toBeVisible()
+    await expect.element(button.element().querySelector('svg')!).toBeVisible()
     // Gives the popover time to reposition. A poll would pass before it moves.
     await new Promise((resolve) => setTimeout(resolve, REPOSITION_WAIT_MS))
 
