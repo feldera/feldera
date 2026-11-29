@@ -302,23 +302,15 @@ pub(super) fn bind(
         }
     }
     let mut condition = condition::bind(program, on, inputs, physical_kind, &fields, tokens)?;
-    let selection = select
-        .selection
-        .as_ref()
-        .map(|expr| {
-            selection::JoinFilter::bind(
-                program,
-                expr,
-                inputs,
-                &fields,
-                selection::Clause::Where(physical_kind),
-                tokens,
-            )
-        })
-        .transpose()?;
-    let reduced = selection
-        .as_ref()
-        .map_or(physical_kind, |selection| selection.kind);
+    let selection = selection::Selection::bind(
+        program,
+        select.selection.as_ref(),
+        inputs,
+        &fields,
+        physical_kind,
+        tokens,
+    )?;
+    let reduced = selection.kind;
     let mut sql_fields = fields.clone();
     if swapped {
         sql_fields.rotate_left(inputs[0].columns.len());
@@ -332,7 +324,7 @@ pub(super) fn bind(
         .filters
         .iter()
         .filter(|_| reduced == JoinKind::Inner);
-    for filter in selection.iter().chain(fixed_inputs) {
+    for filter in selection.filters.iter().chain(fixed_inputs) {
         let offset = if (filter.side == 1) != swapped {
             left.columns.len()
         } else {
@@ -345,7 +337,7 @@ pub(super) fn bind(
     if reduced != physical_kind && condition.has_residual {
         condition = condition::bind(program, on, inputs, reduced, &fields, tokens)?;
     }
-    if selection.as_ref().is_some_and(|selection| {
+    if selection.filters.iter().any(|selection| {
         selection.filters_input() && condition.filters.iter().any(|on| on.side == selection.side)
     }) {
         return Err(unsupported(
@@ -356,7 +348,7 @@ pub(super) fn bind(
         .iter()
         .map(|p| (p.name.clone(), p.value.ty()))
         .collect::<Vec<_>>();
-    let relation = if selection.as_ref().is_some_and(selection::JoinFilter::empty) {
+    let relation = if selection.filters.iter().any(selection::JoinFilter::empty) {
         let output_row = projected_row(program, &output);
         append_values(program, output_row, 0, vec![])?
     } else {
@@ -368,7 +360,7 @@ pub(super) fn bind(
         for filter in &condition.filters {
             filter.attach(program, &mut relations);
         }
-        if let Some(filter) = &selection {
+        for filter in &selection.filters {
             filter.attach(program, &mut relations);
         }
         let (relation, row) = build_join(
@@ -380,9 +372,9 @@ pub(super) fn bind(
             inputs[0].columns.len(),
             &condition.value,
         )?;
-        let relation = selection
-            .as_ref()
-            .map_or(relation, |filter| filter.after_join(program, relation));
+        let relation = selection.filters.iter().fold(relation, |relation, filter| {
+            filter.after_join(program, relation)
+        });
         let (relation, row) = if swapped {
             let row_type = row_type(program, &sql_fields);
             let (first, second) = fields.split_at(inputs[0].columns.len());
@@ -429,10 +421,13 @@ pub(super) fn bind(
             "{} {columns}\nFROM {left}{separator}{right}{tail}",
             crate::program::select_keyword(select)
         );
-        if let Some(filter) = &selection {
-            let (pretty, diagnostic) = filter.predicate.render();
+        if let Some(text) = &selection.sql {
             sql.push_str("\nWHERE ");
-            sql.push_str(if quoted { pretty } else { diagnostic });
+            sql.push_str(if quoted {
+                &text.pretty
+            } else {
+                &text.diagnostic
+            });
         }
         sql
     };

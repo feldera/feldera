@@ -1,9 +1,12 @@
 //! Bind a predicate on a single plain table.
 
 mod comparison;
+mod points;
 pub(super) mod range;
 
-use super::{ProjectInput, ProjectValue, TableColumn, TableOperand, column_ordinal, render_column};
+use super::{
+    ProjectInput, ProjectValue, QueryText, TableColumn, TableOperand, column_ordinal, render_column,
+};
 use crate::{
     Expr, Failure, Value,
     frel::CALCITE,
@@ -16,6 +19,7 @@ use feldera_sql_rel_model::{
     source::Origin,
     types::{SqlType, TypeKind},
 };
+use sqlparser_064::ast::BinaryOperator;
 
 pub(super) enum Predicate {
     Constant {
@@ -73,6 +77,39 @@ impl Predicate {
             } => (pretty, diagnostic),
         }
     }
+}
+
+/// Render the original SQL grouping while binding flattened Rex terms.
+pub(super) fn render_terms(
+    expr: &Expr,
+    connective: &BinaryOperator,
+    depth: usize,
+    leaf: &mut impl FnMut(&Expr) -> Result<QueryText, Failure>,
+) -> Result<QueryText, Failure> {
+    if depth >= feldera_sql_rel_model::ValidationLimits::default().depth {
+        return Err(unsupported("predicate exceeds expression depth limit"));
+    }
+    let Expr::BinaryOp { left, op, right } = crate::program::without_parentheses(expr).0 else {
+        return leaf(expr);
+    };
+    if op != connective {
+        return leaf(expr);
+    }
+    let operand = |expr: &Expr, text: String, right: bool| {
+        let parens = matches!(crate::program::without_parentheses(expr).0, Expr::BinaryOp { op, .. }
+            if (right && op == connective) || (*connective == BinaryOperator::And && *op == BinaryOperator::Or));
+        if parens { format!("({text})") } else { text }
+    };
+    let lhs = render_terms(left, connective, depth + 1, leaf)?;
+    let rhs = render_terms(right, connective, depth + 1, leaf)?;
+    Ok(QueryText {
+        diagnostic: format!("({} {op} {})", lhs.diagnostic, rhs.diagnostic),
+        pretty: format!(
+            "{} {op} {}",
+            operand(left, lhs.pretty, false),
+            operand(right, rhs.pretty, true)
+        ),
+    })
 }
 
 pub(super) fn bind(
@@ -190,6 +227,12 @@ pub(super) fn bind_columns(
                 format!("{pretty} IS TRUE"),
                 format!("({diagnostic} IS TRUE)"),
             )
+        }
+        Expr::BinaryOp {
+            op: BinaryOperator::Or,
+            ..
+        } => {
+            return points::bind(types, expression, tokens, column);
         }
         Expr::BinaryOp {
             left,

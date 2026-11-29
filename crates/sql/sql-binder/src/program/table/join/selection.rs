@@ -1,7 +1,7 @@
 //! Place single-input predicates before or after a join. ON sees the input
 //! column types, while WHERE sees the output after null extension.
 
-use super::{Field, Input, render_column, resolve};
+use super::{Field, Input, QueryText, render_column, resolve};
 use crate::{
     Expr, Failure,
     program::{
@@ -12,7 +12,64 @@ use crate::{
     unsupported,
 };
 use feldera_sql_rel_model::{program::Program, relation_properties::JoinKind};
+use sqlparser_064::ast::BinaryOperator;
 use std::cell::Cell;
+
+pub(super) struct Selection {
+    pub(super) filters: Vec<JoinFilter>,
+    pub(super) sql: Option<QueryText>,
+    pub(super) kind: JoinKind,
+}
+
+impl Selection {
+    pub(super) fn bind(
+        program: &mut Program,
+        expr: Option<&Expr>,
+        inputs: [&Input; 2],
+        fields: &[Field<'_>],
+        kind: JoinKind,
+        tokens: &DeclarationTokens<'_>,
+    ) -> Result<Self, Failure> {
+        let mut filters = Vec::<JoinFilter>::new();
+        let mut bind = |expr: &Expr| {
+            let filter =
+                JoinFilter::bind(program, expr, inputs, fields, Clause::Where(kind), tokens)?;
+            let (pretty, diagnostic) = filter.predicate.render();
+            let text = QueryText {
+                pretty: pretty.into(),
+                diagnostic: diagnostic.into(),
+            };
+            if filter.filters_input()
+                && let Some(i) = filters
+                    .iter()
+                    .position(|f| f.filters_input() && f.side == filter.side)
+            {
+                let prior = filters.remove(i);
+                filters.insert(
+                    i,
+                    prior.combine_bounds(filter, filter::range::Context::Filter)?,
+                );
+            } else {
+                filters.push(filter);
+            }
+            Ok(text)
+        };
+        // Each one-sided conjunct can run on its own input of an inner join.
+        // Bind outer-join WHERE as a whole before deciding its reduced kind.
+        let sql = match expr {
+            Some(expr) if kind == JoinKind::Inner => Some(filter::render_terms(
+                expr,
+                &BinaryOperator::And,
+                0,
+                &mut bind,
+            )?),
+            Some(expr) => Some(bind(expr)?),
+            None => None,
+        };
+        let kind = filters.first().map_or(kind, |f| f.kind);
+        Ok(Self { filters, sql, kind })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Clause {
@@ -133,14 +190,16 @@ impl JoinFilter {
         self.placement == Placement::Condition
     }
 
-    pub(super) fn combine_bounds(mut self, other: Self) -> Result<Self, Failure> {
-        self.predicate = self
-            .predicate
-            .intersect(other.predicate, filter::range::Context::Join)?;
-        if self.empty() {
+    pub(super) fn combine_bounds(
+        mut self,
+        other: Self,
+        context: filter::range::Context,
+    ) -> Result<Self, Failure> {
+        self.predicate = self.predicate.intersect(other.predicate, context)?;
+        if context == filter::range::Context::Join && self.empty() {
             return Err(unsupported("empty join range requires an empty input"));
         }
-        self.derived_from_bounds = true;
+        self.derived_from_bounds = context == filter::range::Context::Join;
         Ok(self)
     }
 

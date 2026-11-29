@@ -17,8 +17,8 @@ use crate::{
 };
 use feldera_sql_rel_model::relation_properties::JoinKind;
 use feldera_sql_rel_model::{
-    ValidationLimits, diagnostics::FrontendWarning, expression_objects::ObjectPosition,
-    literals::LiteralValue, program::Program, relation_metadata::Coordinates, types::TypeKind,
+    diagnostics::FrontendWarning, expression_objects::ObjectPosition, literals::LiteralValue,
+    program::Program, relation_metadata::Coordinates, types::TypeKind,
 };
 use sqlparser_064::ast::BinaryOperator;
 use std::collections::{BTreeMap, HashSet};
@@ -66,7 +66,7 @@ pub(super) fn bind(
     };
     let mut terms = Vec::new();
     let mut filters: Vec<JoinFilter> = Vec::new();
-    let text = render_conjunction(expr, 0, &mut |term| {
+    let text = super::super::filter::render_terms(expr, &BinaryOperator::And, 0, &mut |term| {
         if let Some((term, sql)) = equality(program, term, fields, tokens)? {
             terms.push(term);
             return Ok(sql);
@@ -98,7 +98,7 @@ pub(super) fn bind(
         } else if filter.filters_input() {
             if let Some(index) = filters.iter().position(|prior| prior.side == filter.side) {
                 let prior = filters.remove(index);
-                filters.insert(index, prior.combine_bounds(filter)?);
+                filters.insert(index, prior.combine_bounds(filter, range::Context::Join)?);
             } else {
                 filters.push(filter);
             }
@@ -106,6 +106,17 @@ pub(super) fn bind(
         Ok(sql)
     })?;
     let mut columns = HashSet::new();
+    if matches!(
+        without_parentheses(expr).0,
+        Expr::BinaryOp {
+            op: BinaryOperator::Or,
+            ..
+        }
+    ) {
+        return Err(unsupported(
+            "an unkeyed disjunctive ON condition requires an input projection",
+        ));
+    }
     if terms
         .iter()
         .filter_map(|term| term.columns)
@@ -230,44 +241,6 @@ fn intersect_bounds(terms: &mut Vec<Term>) -> Result<(), Failure> {
             .collect();
     }
     Ok(())
-}
-
-fn render_conjunction(
-    expr: &Expr,
-    depth: usize,
-    leaf: &mut impl FnMut(&Expr) -> Result<QueryText, Failure>,
-) -> Result<QueryText, Failure> {
-    if depth >= ValidationLimits::default().depth {
-        return Err(unsupported("join predicate exceeds expression depth limit"));
-    }
-    let is_and = |expr: &Expr| {
-        matches!(
-            without_parentheses(expr).0,
-            Expr::BinaryOp {
-                op: BinaryOperator::And,
-                ..
-            }
-        )
-    };
-    if let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::And,
-        right,
-    } = without_parentheses(expr).0
-    {
-        let lhs = render_conjunction(left, depth + 1, leaf)?;
-        let parens = is_and(right);
-        let rhs = render_conjunction(right, depth + 1, leaf)?;
-        return Ok(QueryText {
-            pretty: if parens {
-                format!("{} AND ({})", lhs.pretty, rhs.pretty)
-            } else {
-                format!("{} AND {}", lhs.pretty, rhs.pretty)
-            },
-            diagnostic: format!("({} AND {})", lhs.diagnostic, rhs.diagnostic),
-        });
-    }
-    leaf(expr)
 }
 
 fn equality(

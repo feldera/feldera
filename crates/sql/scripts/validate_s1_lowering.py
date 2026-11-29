@@ -26,7 +26,7 @@ CASES = {
         "null_safe_required_key", "null_safe_nullable_keys", "composite_outer_join", "composite_left_join",
         "left_join_preserved_condition", "full_join_pair_condition", "join_key_in_pair_condition",
         "join_arithmetic_conditions", "join_required_arithmetic_bound", "right_join_on_input",
-        "outer_join_integer_range", "join_pushed_point",
+        "outer_join_integer_range", "join_pushed_point", "join_text_choices",
         "join_on_and_where", "join_on_and_unmatched",
         "comma_join", "cross_join", "true_join", "binary_inner_join", "floating_join",
         "binary_left_join", "binary_right_join", "binary_full_join", "right_self_join", "outer_record",

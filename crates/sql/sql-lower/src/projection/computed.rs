@@ -5,6 +5,7 @@ mod datetime_constructor;
 mod float_predicate;
 mod remainder;
 mod search;
+mod text_points;
 pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
 use datetime_constructor::DatetimeConstructor;
@@ -168,6 +169,7 @@ enum OperandCast {
 
 enum Call {
     Search(search::IntegerRange),
+    TextPoints(Box<text_points::TextPoints>),
     Comparison {
         left: Operand,
         right: Operand,
@@ -317,9 +319,30 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            ("calcite-s1-fixture", "SqlStdOperatorTable.SEARCH", &[column, bounds])
+                if matches!(
+                    program.table.type_table.types
+                        [program.expressions.expressions[column.0 as usize].ty.0 as usize]
+                        .kind,
+                    TypeKind::Character { .. }
+                ) =>
+            {
+                Call::TextPoints(Box::new(text_points::TextPoints::resolve(
+                    program,
+                    column,
+                    bounds,
+                    result,
+                    child_depth,
+                )?))
+            }
             ("calcite-s1-fixture", "SqlStdOperatorTable.SEARCH", &[column, bounds]) => {
                 Call::Search(search::IntegerRange::resolve(
-                    program, column, bounds, result, budget, child_depth,
+                    program,
+                    column,
+                    bounds,
+                    result,
+                    budget,
+                    child_depth,
                 )?)
             }
             (
@@ -891,6 +914,7 @@ impl Computed {
     pub(crate) fn digest(&self) -> String {
         match self.call {
             Call::Search(ref range) => range.digest(),
+            Call::TextPoints(ref points) => points.digest(),
             Call::Arithmetic {
                 ref left,
                 ref right,
@@ -986,7 +1010,7 @@ impl Computed {
                 ..
             } => 3,
             Call::Arithmetic { .. } => 4,
-            Call::Comparison { .. } => 2,
+            Call::Comparison { .. } | Call::TextPoints(_) => 2,
             Call::IsTrue(_) | Call::NullTest { .. } => 1,
             Call::Not(_) | Call::Search(_) => 0,
             _ => u8::MAX,
@@ -999,6 +1023,7 @@ impl Computed {
     ) -> Result<String, Error> {
         Ok(match self.call {
             Call::Search(ref range) => range.sql(column)?,
+            Call::TextPoints(ref points) => points.sql(column)?,
             Call::Arithmetic {
                 ref left,
                 ref right,
@@ -1094,6 +1119,7 @@ impl Computed {
     ) -> Result<Value, Error> {
         let expr = match self.call {
             Call::Search(ref range) => range.lower(ids, parameter, &self.position)?,
+            Call::TextPoints(ref points) => points.lower(ids, parameter, &self.position)?,
             Call::Comparison {
                 ref left,
                 ref right,

@@ -100,15 +100,10 @@ impl Predicate {
         for &term in terms {
             let Some((key, digest)) = Equality::read(program, term, left_width)? else {
                 let (test, scope, digest, condition) =
-                    Test::read(program, term, left_width, &column)?;
+                    Test::read(program, term, left_width, &column, !sql.is_empty())?;
                 tests.add(scope, test);
                 digests.push(digest);
-                // The range expands to AND. As a right operand it retains its grouping.
-                if !sql.is_empty() && call(program, term)?.0 == "SqlStdOperatorTable.SEARCH" {
-                    sql.push(format!("({condition})"));
-                } else {
-                    sql.push(condition);
-                }
+                sql.push(condition);
                 continue;
             };
             if !left.insert(key.left) || !right.insert(key.right) {

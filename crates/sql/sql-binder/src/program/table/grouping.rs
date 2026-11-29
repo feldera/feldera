@@ -392,7 +392,7 @@ fn remap_inputs(value: &mut ProjectValue, keys: &HashMap<u32, u32>) -> Result<()
                     TableOperand::Column(input) => remap(input),
                     TableOperand::Null(_)
                     | TableOperand::Integer { .. }
-                    | TableOperand::SearchRange { .. } => Ok(()),
+                    | TableOperand::SearchRanges { .. } => Ok(()),
                     TableOperand::Computed(value) => remap_inputs(value, keys),
                 })
         }

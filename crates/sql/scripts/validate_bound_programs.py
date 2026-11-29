@@ -57,6 +57,9 @@ JOIN_CASES = {
     "outer_join_integer_range": JOIN_TABLES + "SELECT * FROM a FULL JOIN b "
                                             "ON a.v<9 AND a.k=b.k AND a.v>=-2;",
     "join_pushed_point": JOIN_TABLES + "SELECT * FROM a JOIN b ON a.k=b.k AND a.v>=2 AND a.v<=2;",
+    "join_text_choices": "CREATE TABLE a(k INT, category BIGINT); CREATE TABLE p(k INT, state VARCHAR); "
+                         "CREATE VIEW v AS SELECT p.state FROM a JOIN p ON a.k=p.k "
+                         "WHERE a.category=10 AND (p.state='OR' OR p.state='ID' OR p.state='CA');",
     "join_on_and_where": JOIN_TABLES + "SELECT a.v, b.v AS price FROM a JOIN b "
                                        "ON a.k=b.k AND b.v=5 WHERE a.v=6;",
     "join_on_and_unmatched": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b "
@@ -990,6 +993,8 @@ GROUPING_CASES = {
 }
 
 NULL_AND_COMPARISON_CASES = {
+    "four_text_choices": "CREATE TABLE t(s VARCHAR NOT NULL); CREATE VIEW v AS SELECT s FROM t "
+                         "WHERE s='y' OR s='a' OR s='b' OR s='x' OR s='a';",
     "literal_left": "CREATE TABLE t(a SMALLINT, b INT);"
                     " CREATE VIEW v AS SELECT b FROM t WHERE /* threshold */ ('5'::BIGINT) <= a;",
     "constant_filters": "CREATE TABLE t(a INT); CREATE VIEW v AS SELECT a FROM t WHERE 1 < 2;"

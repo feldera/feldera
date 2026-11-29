@@ -200,9 +200,9 @@ pub(in crate::program::table) fn intersect(
         key: "SqlStdOperatorTable.SEARCH",
         arguments: vec![
             a.operand.clone(),
-            TableOperand::SearchRange {
+            TableOperand::SearchRanges {
                 ty: a.literal_type,
-                range: Box::new(range),
+                ranges: vec![range],
             },
         ],
         ty: left.ty(),

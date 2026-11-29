@@ -144,7 +144,7 @@ fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue {
         TableOperand::Column(column) => ProjectValue::Column(*column),
         TableOperand::Null(ty) => ProjectValue::Null(*ty),
         TableOperand::Computed(value) => *value.clone(),
-        TableOperand::SearchRange { .. } => {
+        TableOperand::SearchRanges { .. } => {
             unreachable!("a SEARCH argument is never a scalar result")
         }
     };

@@ -60,6 +60,7 @@ impl Test {
         id: ExprId,
         left_width: usize,
         column: &impl Fn(usize) -> Result<String, Error>,
+        after_conjunct: bool,
     ) -> Result<(Self, Scope, String, String), Error> {
         let (key, args) = call(program, id)?;
         let expr = &program.expressions.expressions[id.0 as usize];
@@ -92,6 +93,14 @@ impl Test {
                 format!("{} {reversed} {}", column(left)?, column(right)?)
             }
             _ => expression.sql(&|i, _| column(i))?,
+        };
+        let sql = if after_conjunct
+            && key == "SqlStdOperatorTable.SEARCH"
+            && expression.precedence() == 0
+        {
+            format!("({sql})")
+        } else {
+            sql
         };
         let digest = expression.digest();
         Ok((
