@@ -61,6 +61,26 @@ cases carried compile-only assertions. The verifier checked all 271 batch
 logs against the frozen sources and generated test names.
 [Classic runtime results](evidence/p2-classic-runtime.json)
 
+The P5 classic runtime replay starts from the original SQL submissions and
+uses each test's effective options. Rust produced S2 for 1,842 of the 8,571
+programs and refused 6,729. Of the 1,842, 40 have no runtime assertion.
+All 1,802 executable cases passed their captured assertions across 2,077
+input commands, including 32 expected runtime errors. Each of the 43 batch
+logs identifies the Rust S2 imports and the generated tests that ran.
+[Rust front-end runtime results](evidence/p5-classic-frontend-runtime.json)
+
+To reproduce the measurement, supply the frozen JSONL population, the classic
+runtime capture directory and a classpath containing the current Java test
+classes. The first command records each refusal and writes the supported
+population. The verifier checks the receipts against that population.
+
+```sh
+python3 crates/sql/scripts/measure_runtime_lowering.py "$population" "$corpus" "$audit" --worker "$compiler"
+python3 crates/sql/scripts/run_p2_runtime.py "$audit/supported.jsonl" "$corpus" "$run" \
+  --worker "$compiler" --classpath "$classpath" --rust-frontend --rust-optimizer-passes
+python3 crates/sql/scripts/verify_p2_runtime.py "$audit/supported.jsonl" "$corpus" "$run"
+```
+
 All 8,571 classic and 8,527 Gen-2 inputs matched the Java optimizer tail on
 both sides of its persistent-ID hash pass. The checks compare graph structure,
 sharing, provenance, operator order, annotations and all 15 statistics counters.

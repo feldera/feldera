@@ -20,6 +20,7 @@ const USAGE: &str =
     "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --preview | --schema | --emit-plan) FILE
        sql2dbsp [--engine classic|gen2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions) FILE
        sql2dbsp [--engine classic|gen2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
+       sql2dbsp --lower-submissions PRODUCER RUNTIME_ABI REQUEST.json
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
        sql2dbsp --s3-worker PRODUCER RUNTIME_ABI CHECKPOINT NEW_ATTEMPT_DIR
@@ -49,6 +50,12 @@ enum OptimizerPass {
     FuseIntoArrayAgg,
 }
 
+enum LowerInput<'a> {
+    Sql(CompilationMode<'a>),
+    S1,
+    Submissions,
+}
+
 enum Command<'a> {
     Syntax,
     SyntaxDiagnostics,
@@ -70,7 +77,7 @@ enum Command<'a> {
     Submissions(CompilationMode<'a>),
     Plan,
     Lower {
-        source_mode: Option<CompilationMode<'a>>,
+        input: LowerInput<'a>,
         producer: &'a str,
         runtime: &'a str,
     },
@@ -147,10 +154,16 @@ impl<'a> Command<'a> {
                 };
                 Some((Self::Optimizer(pass, next.to_str()?.parse().ok()?), file))
             }
-            [mode, producer, runtime, file] if mode == "--emit-s2" || mode == "--lower-s1" => {
+            [mode, producer, runtime, file] => {
+                let input = match mode.to_str()? {
+                    "--emit-s2" => LowerInput::Sql(compilation),
+                    "--lower-s1" => LowerInput::S1,
+                    "--lower-submissions" => LowerInput::Submissions,
+                    _ => return None,
+                };
                 Some((
                     Self::Lower {
-                        source_mode: (mode == "--emit-s2").then_some(compilation),
+                        input,
                         producer: producer.to_str()?,
                         runtime: runtime.to_str()?,
                     },
@@ -326,22 +339,27 @@ impl<'a> Command<'a> {
                 )?;
             }
             Self::Lower {
-                source_mode,
+                input,
                 producer,
                 runtime,
             } => {
                 let filename = filename.map(|f| f.to_string_lossy());
-                let (program, input) = match source_mode {
-                    Some(mode) => (
+                let (program, input) = match input {
+                    LowerInput::Sql(mode) => (
                         mode.bind_sql(name(), source)?,
                         feldera_sql_lower::Input::Sql(filename.as_deref()),
                     ),
-                    None => {
+                    LowerInput::S1 => {
                         let wire = feldera_sql_ir::parse_json(source.as_bytes())?;
                         (
                             serde_json::from_value(wire)?,
                             feldera_sql_lower::Input::Checkpoint,
                         )
+                    }
+                    LowerInput::Submissions => {
+                        let request: feldera_sql_binder::RuntimeSubmissions =
+                            serde_json::from_str(source)?;
+                        (request.bind()?, feldera_sql_lower::Input::Checkpoint)
                     }
                 };
                 let circuit = feldera_sql_lower::lower_program(&program, input, producer, runtime)?;

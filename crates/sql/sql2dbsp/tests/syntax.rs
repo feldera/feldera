@@ -586,6 +586,65 @@ fn binding_submissions_preserves_the_api_source_and_batch_boundary() {
 }
 
 #[test]
+fn lower_submissions_preserves_runtime_options_and_streaming_sources() {
+    use serde_json::{Value, json};
+
+    let mut request = json!({"id":"runtime", "submissions":[
+        {"sql":"CREATE TABLE t(k INT, v BIGINT)", "many":false, "batch":0},
+        {"sql":"INSERT INTO t VALUES (1, 2); CREATE VIEW x AS SELECT v FROM t", "many":true, "batch":0}
+    ]});
+    let bound = invoke_with_args(
+        &["--engine", "classic", "--bind-submissions", "-"],
+        &request.to_string(),
+    );
+    let bound: Value = serde_json::from_slice(&bound.stdout).unwrap();
+    request["options"] = bound["context"]["options"].clone();
+    for (testing, streaming) in [(true, false), (false, true)] {
+        let options = &mut request["options"];
+        options["languageOptions"]["streaming"] = streaming.into();
+        for option in ["testing", "emitHandles", "trimInputs"] {
+            options["ioOptions"][option] = testing.into();
+        }
+        let run = invoke_with_args(
+            &["--lower-submissions", "build", "abi", "-"],
+            &request.to_string(),
+        );
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let s2: Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(s2["sources"], bound["context"]["sources"]);
+        for option in ["testing", "emitHandles", "trimInputs"] {
+            assert_eq!(s2["options"]["ioOptions"][option], testing);
+        }
+        let messages = s2["diagnostics"]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.iter().any(|m| m["type"] == "Statement ignored"),
+            !testing
+        );
+        let sources: Vec<_> = s2["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| op["class"] == "DBSPSourceMultisetOperator")
+            .collect();
+        assert_eq!(sources.len(), 3);
+        for op in sources {
+            assert_eq!(
+                op["metadata"]["changes"],
+                if streaming {
+                    "AppendOnly"
+                } else {
+                    "Unrestricted"
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn worker_publishes_resource_limits_without_artifacts() {
     let dir = tempfile::tempdir().unwrap();
     let checkpoint = dir.path().join("input.json");

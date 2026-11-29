@@ -28,10 +28,10 @@ class RuntimeReceiptTests(unittest.TestCase):
         self.case_digest = hashlib.sha256(bytes.fromhex(file_hash(source))).hexdigest()
         (self.root / "compile-only.json").write_text("[]")
         (self.root / "environment.json").write_text("{}")
-        (self.root / "complete.json").write_text(json.dumps({
-            "population_sha256": file_hash(self.population), "batches": 1,
-            "batch_size": 32, "executed": 1, "compile_only": 0,
-        }))
+        settings = {"population_sha256": file_hash(self.population), "batch_size": 32}
+        (self.root / "run.json").write_text(json.dumps(settings))
+        (self.root / "complete.json").write_text(json.dumps(
+            {**settings, "batches": 1, "executed": 1, "compile_only": 0}))
 
     def check_cargo_result(self, result):
         name = case_name(0, self.key)
@@ -49,6 +49,19 @@ class RuntimeReceiptTests(unittest.TestCase):
     def test_stale_executable_with_same_number_of_passing_tests(self):
         with self.assertRaisesRegex(ValueError, "Missing named Rust test"):
             self.check_cargo_result(case_name(0, "Example#different/0"))
+
+    def test_java_frontend_cannot_satisfy_rust_frontend_receipt(self):
+        for filename in ("run.json", "complete.json"):
+            report = self.root / filename
+            report.write_text(json.dumps({**json.loads(report.read_text()), "frontend": "rust"}))
+        with self.assertRaisesRegex(ValueError, "Missing or unexpected Rust S2"):
+            self.check_cargo_result(case_name(0, self.key))
+
+    def test_completed_run_cannot_drop_the_frontend_setting(self):
+        manifest = self.root / "run.json"
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "frontend": "rust"}))
+        with self.assertRaisesRegex(ValueError, "settings differ"):
+            self.check_cargo_result(case_name(0, self.key))
 
     def test_unexpected_should_panic(self):
         with self.assertRaisesRegex(ValueError, "Runtime error expectation disagrees"):

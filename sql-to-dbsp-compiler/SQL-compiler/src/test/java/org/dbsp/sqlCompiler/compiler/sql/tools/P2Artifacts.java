@@ -90,18 +90,27 @@ final class P2Artifacts {
         return result;
     }
 
-    /** The classic printer needs the catalog and sources restored alongside the worker's circuit. */
-    static RuntimeCircuit classicRuntime(JsonNode record, Path directory, String worker)
-            throws IOException {
-        var effective = record.has("compilation_options") ? record.get("compilation_options") : record.required("options");
-        CompilerOptions options = Utilities.deterministicObjectMapper().treeToValue(effective, CompilerOptions.class);
-        if (options.ioOptions.gen2)
-            throw new IOException("Classic runtime replay requires classic compiler options");
-        var seam = directory.resolve("front.json");
-        options.ioOptions.writeS3 = seam.toString();
-        options.ioOptions.dumpProducerCommit = record.required("producer_commit").asText();
-        options.ioOptions.dumpRuntimeAbi = record.required("runtime_commit").asText();
-        options.ioOptions.rustOptimizerPasses = Boolean.getBoolean("feldera.runtime.rustOptimizerPasses");
+    private static RuntimeCircuit fromRustFrontend(JsonNode record, JsonNode effective, CompilerOptions options,
+                                                   Path directory, String worker) throws IOException {
+        var request = Utilities.deterministicObjectMapper().createObjectNode();
+        request.put("id", record.required("source_test").asText() + "/" + record.required("case_index").asInt());
+        request.set("submissions", record.required("submissions"));
+        request.set("options", effective);
+        Path input = directory.resolve("request.json");
+        Files.writeString(input, request.toString());
+        Path checkpoint = directory.resolve("rust-s2.json");
+        run(new ProcessBuilder(worker, "--lower-submissions", options.ioOptions.dumpProducerCommit,
+                options.ioOptions.dumpRuntimeAbi, input.toString()).redirectOutput(checkpoint.toFile()));
+        DBSPCompiler compiler = DBSPCompiler.forCircuitReplay(options);
+        DBSPCircuit circuit = CircuitReplay.read(compiler, checkpoint, CircuitReplay.Stage.S2);
+        compiler.throwIfErrorsOccurred();
+        if (circuit == null)
+            throw new IOException("Rust front end produced no circuit");
+        System.out.println("rust-frontend-s2\t" + request.required("id").asText());
+        return new RuntimeCircuit(compiler, circuit);
+    }
+
+    private static RuntimeCircuit fromJavaFrontend(JsonNode record, CompilerOptions options) throws IOException {
         var compiler = new DBSPCompiler(options);
         for (var submission : record.required("submissions")) {
             if (submission.required("batch").asInt() != 0)
@@ -116,7 +125,25 @@ final class P2Artifacts {
         compiler.throwIfErrorsOccurred();
         if (direct == null)
             throw new IOException("SQL submission produced no circuit");
-        CircuitReplay.write(compiler, direct, seam, CircuitReplay.Stage.S3);
+        return new RuntimeCircuit(compiler, direct);
+    }
+
+    /** The classic printer needs the catalog and sources restored alongside the worker's circuit. */
+    static RuntimeCircuit classicRuntime(JsonNode record, Path directory, String worker)
+            throws IOException {
+        var effective = record.has("compilation_options") ? record.get("compilation_options") : record.required("options");
+        CompilerOptions options = Utilities.deterministicObjectMapper().treeToValue(effective, CompilerOptions.class);
+        if (options.ioOptions.gen2)
+            throw new IOException("Classic runtime replay requires classic compiler options");
+        var seam = directory.resolve("front.json");
+        options.ioOptions.writeS3 = seam.toString();
+        options.ioOptions.dumpProducerCommit = record.required("producer_commit").asText();
+        options.ioOptions.dumpRuntimeAbi = record.required("runtime_commit").asText();
+        options.ioOptions.rustOptimizerPasses = Boolean.getBoolean("feldera.runtime.rustOptimizerPasses");
+        RuntimeCircuit front = Boolean.getBoolean("feldera.runtime.rustFrontend")
+                ? fromRustFrontend(record, effective, options, directory, worker)
+                : fromJavaFrontend(record, options);
+        CircuitReplay.write(front.compiler(), front.circuit(), seam, CircuitReplay.Stage.S3);
         var attempt = directory.resolve("worker");
         run(worker, "--s3-worker", options.ioOptions.dumpProducerCommit, options.ioOptions.dumpRuntimeAbi,
                 seam.toString(), attempt.toString());

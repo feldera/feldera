@@ -1,0 +1,63 @@
+{
+  "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
+  "availability": {
+    "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+    "worker_sha256": "254ecbc057a8c0cbae80cfe8528a90dab28b6c6bec2e34548e5c52e43368e8c9",
+    "supported_sha256": "7f11c9ac31517d31611f7ae1a149ad59fafc12406d4b148d9d799d3fb53ec86a",
+    "lowered": 1842,
+    "refused": 6729
+  },
+  "refusals_sha256": "f6429d384377b9c0c359faa0992b008b4231adcf9ba027d7f58889b8de771db4",
+  "runtime": {
+    "population_sha256": "7f11c9ac31517d31611f7ae1a149ad59fafc12406d4b148d9d799d3fb53ec86a",
+    "worker_sha256": "254ecbc057a8c0cbae80cfe8528a90dab28b6c6bec2e34548e5c52e43368e8c9",
+    "batch_size": 48,
+    "rust_min_stack": 8388608,
+    "case_named_tests": true,
+    "frontend": "rust",
+    "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
+    "executed": 1802,
+    "compile_only": 40,
+    "batches": 43,
+    "total_frozen_cases": 1842,
+    "input_commands": 2077,
+    "expected_runtime_errors": 32,
+    "catalog_cases": 0,
+    "handle_cases": 1802,
+    "batch_receipts_sha256": "2956a8f4a7c604910acb570ca3e5038ffc62b021ec5757274d7dadba4a3f574b",
+    "environment": {
+      "classpath_sha256": [
+        "c9d6596881a1d86fee1bffa8602a5a6145590cf42a3bf5aa769bc24935cff7a6",
+        "9fef5dd344831c980466fec0c283735008ba64352f03852f0ff750380ca1a35a",
+        "70196aaeaa3bf5168ac4e4d3cac3058eb355d7b15892b86e76ecc4d93705058e",
+        "7272981ce682abcd1c5170b3ef70e7bc7824ce09b3632102faabb84b85a3b289",
+        "5e88f79d6bcc0c06974faecccb330ae7b04dc1eaae4002fe55ef2fadfe00eca2",
+        "12b165b531308292c3585dace16288b3282a68b0512e60573e144aeb75588782",
+        "8df04117a991e202015c3311e4d429cced0302068818a5f8e7f28387a624f620",
+        "76089e7e3a25e438cc5c71f8ca2639ee3e9debc551b238fbe01aea0037bbaa3e",
+        "210f6976ec16cb90598c60d2ce6d7aae32940c9abcec656f5792a4dcb7a4b6b7",
+        "e72902cf221f74a4a9c94ab804b8952d843d12771731793ebe6c334884df8463",
+        "f5311d0c47d7469961b5a831679a5d6b41360f1e63bdf8949b5218ec6265fe1d",
+        "d00cbbdd193b5888300c5b724f6a59068329c611ba4ba3780ca6a6b8f643faf4",
+        "592824c134f047f21054b9c54655d6b89f33ac2ebf4fb92536335429f80a57d2",
+        "946e4d84f6e89f53139481e5771ffe622cc3dbe49028589c2e363d1f81415fea",
+        "12b165b531308292c3585dace16288b3282a68b0512e60573e144aeb75588782",
+        "8df04117a991e202015c3311e4d429cced0302068818a5f8e7f28387a624f620",
+        "76089e7e3a25e438cc5c71f8ca2639ee3e9debc551b238fbe01aea0037bbaa3e",
+        "210f6976ec16cb90598c60d2ce6d7aae32940c9abcec656f5792a4dcb7a4b6b7",
+        "e72902cf221f74a4a9c94ab804b8952d843d12771731793ebe6c334884df8463",
+        "f5311d0c47d7469961b5a831679a5d6b41360f1e63bdf8949b5218ec6265fe1d",
+        "d00cbbdd193b5888300c5b724f6a59068329c611ba4ba3780ca6a6b8f643faf4",
+        "592824c134f047f21054b9c54655d6b89f33ac2ebf4fb92536335429f80a57d2",
+        "8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3",
+        "66fdef91e9739348df7a096aa384a5685f4e875584cce89386a7a47251c4d8e9",
+        "766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7"
+      ],
+      "test_manifest_sha256": "86962638f99fc1555ef5f4384f39c4059902e4d3f4dbf4c59b72c3a7943bceac",
+      "test_lock_sha256": "25cac7fffc13522659eb4d06adbc58c05703743735d7421f015d9f5273b76523",
+      "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: aarch64-apple-darwin\nrelease: 1.99.0\nLLVM version: 23.1.1",
+      "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+      "java": "openjdk version \"27.0.1.1\" 2026-11-17\nOpenJDK Runtime Environment Homebrew (build 27.0.1.1)\nOpenJDK 64-Bit Server VM Homebrew (build 27.0.1.1, mixed mode, sharing)"
+    }
+  }
+}

@@ -89,10 +89,9 @@ def create_test_project(project, package="temp"):
     (project / "Cargo.lock").write_text(rename_test_package(runtime_lockfile(), package))
 
 
-def inventory(population, corpus):
-    groups = defaultdict(list)
+def frozen_cases(population, corpus):
+    """Read each classic capture and check it against the original SQL submissions."""
     seen = set()
-    compile_only = []
     with population.open() as records:
         for line in records:
             source = json.loads(line)
@@ -108,12 +107,20 @@ def inventory(population, corpus):
                     or (case["source_test"], case["case_index"]) != (method, int(index))
                     or any(case[k] != source[k] for k in ("program", "submissions"))):
                 raise ValueError(f"Runtime case differs from frozen SQL input {key}")
-            if not case["commands"] and case["expected_runtime_error"] is None:
-                compile_only.append(key)
-                continue
-            options = case["options"]
-            catalog = not options["ioOptions"]["emitHandles"]
-            groups[catalog, json.dumps(options, sort_keys=True)].append((key, path))
+            yield source, path, case
+
+
+def inventory(population, corpus):
+    groups = defaultdict(list)
+    compile_only = []
+    for source, path, case in frozen_cases(population, corpus):
+        key = source["id"]
+        if not case["commands"] and case["expected_runtime_error"] is None:
+            compile_only.append(key)
+            continue
+        options = case["options"]
+        catalog = not options["ioOptions"]["emitHandles"]
+        groups[catalog, json.dumps(options, sort_keys=True)].append((key, path))
     if not groups:
         raise ValueError("Corpus contains no runtime cases")
     return groups, compile_only
@@ -124,10 +131,18 @@ def case_name(index, case_id):
     return f"test{index}_{hashlib.sha256(java_name.encode()).hexdigest()}"
 
 
+def verify_rust_frontend(log, text, ids):
+    observed = re.findall(r"^rust-frontend-s2\t(.+)$", text, re.M)
+    if observed != ids:
+        raise ValueError(f"Missing or unexpected Rust S2 runtime compilations in {log}")
+
+
 def run_batch(cases, catalog, args, project, log, lane):
     source = project / "src/lib.rs"
     source.unlink(missing_ok=True)
     jvm = ["java", "-ea", "-Xmx2g"]
+    if args.rust_frontend:
+        jvm.append("-Dfeldera.runtime.rustFrontend=true")
     if args.rust_optimizer_passes:
         jvm += ["-Dfeldera.runtime.rustOptimizerPasses=true", "-Xss8m",
                 f"-Djava.library.path={args.worker.parent}"]
@@ -146,6 +161,8 @@ def run_batch(cases, catalog, args, project, log, lane):
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         output.write(result.stdout)
         result.check_returncode()
+    if args.rust_frontend:
+        verify_rust_frontend(log, log.read_text(), [case_id for case_id, _ in cases])
     passed = re.findall(rb"^test (test[0-9]+_[0-9a-f]{64})(?: - should panic)? \.\.\. ok$", result.stdout, re.M)
     expected = {case_name(i, key).encode() for i, (key, _) in enumerate(cases)}
     if len(passed) != len(cases) or set(passed) != expected:
@@ -158,6 +175,8 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("--worker", required=True, type=Path)
     parser.add_argument("--classpath", required=True)
+    parser.add_argument("--rust-frontend", action="store_true",
+                        help="bind the captured submissions in Rust and resume at the Rust S2 checkpoint")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="run the installed native optimizer passes before the S3 worker")
     parser.add_argument("--format-sql", type=Path, metavar="SQL2DBSP",
@@ -180,6 +199,8 @@ def main():
     manifest = {"population_sha256": hashlib.sha256(args.population.read_bytes()).hexdigest(),
                 "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(),
                 "batch_size": args.batch_size, "rust_min_stack": 8388608, "case_named_tests": True}
+    if args.rust_frontend:
+        manifest["frontend"] = "rust"
     if args.format_sql:
         args.format_sql = args.format_sql.resolve(strict=True)
         manifest["formatter_sha256"] = file_hash(args.format_sql)
@@ -219,6 +240,8 @@ def main():
             # Cargo identifies path packages with the same name and version by a common
             # artifact filename. Give each frozen batch a different package and executable.
             build_key = digest.copy()
+            if args.rust_frontend:
+                build_key.update(b"rust-frontend")
             if args.format_sql:
                 build_key.update(bytes.fromhex(manifest["formatter_sha256"]))
             package = "p2_c7_" + build_key.hexdigest()

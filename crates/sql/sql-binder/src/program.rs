@@ -40,7 +40,7 @@ use super::{
 use feldera_sql_rel_model::{
     TypeId,
     catalog::{CatalogSchema, Column, Name},
-    compilation_context::{InputSource, SourceState},
+    compilation_context::{CompilerOptions, InputSource, SourceState},
     diagnostics::DiagnosticBoundary,
     expression_objects::ValueUse,
     input_uses::InputOwner,
@@ -145,7 +145,7 @@ impl CompilationMode<'_> {
         let mut starts = Vec::new();
         let statements = feldera_sql_parser::parse_at_with_starts(sql, 0, |loc| starts.push(loc))
             .map_err(parse_failure)?;
-        bind_statements(self, id, &statements, &starts, sql, true)
+        bind_statements(self.prelude()?, id, &statements, &starts, sql, true)
     }
 
     /// Preserve per-call statement boundaries and source lines across a batch.
@@ -154,58 +154,92 @@ impl CompilationMode<'_> {
         id: String,
         submissions: &[Submission],
     ) -> Result<Program, Failure> {
-        let mut starts = Vec::new();
-        let (statements, source) = super::parse_submissions(submissions, |loc| starts.push(loc))?;
-        let mut program = bind_statements(
-            self,
-            id,
-            &statements,
-            &starts,
-            &source,
-            submissions.iter().any(|s| s.many),
-        )?;
-        // The API retains each submitted string verbatim in its whole-program buffer.
-        // Its separate line index drops trailing empty lines from each append.
-        let text = &mut program.context.sources.program;
-        text.clear();
-        for submission in submissions {
-            text.push_str(&submission.sql);
-            text.push('\n');
+        bind_batch(self.prelude()?, id, submissions)
+    }
+
+    fn prelude(self) -> Result<Program, Failure> {
+        let mut prelude = system_program()?;
+        let options = &mut prelude.context.options;
+        options.io.gen2 = self.engine == Engine::Gen2;
+        options.language.incrementalize = self.profile != SqlProfile::Batch;
+        if self.profile == SqlProfile::Pipeline {
+            options.language.generate_input_for_every_table = true;
+            options.language.ignore_order_by = true;
+            options.io.emit_json_errors = true;
         }
-        Ok(program)
+        if let Some(workspace) = self.workspace {
+            if self.engine != Engine::Classic
+                || workspace.crate_name.is_empty()
+                || workspace.runtime_path.is_empty()
+            {
+                return Err(unsupported(
+                    "workspace output requires a classic engine, crate name and runtime path",
+                ));
+            }
+            options.io.crates = workspace.crate_name.into();
+            options.io.runtime_path = workspace.runtime_path.into();
+        }
+        Ok(prelude)
     }
 }
 
+fn system_program() -> Result<Program, Failure> {
+    serde_json::from_str(include_str!("system_catalog.json"))
+        .map_err(|e| unsupported(format!("invalid compiler system catalog: {e}")))
+}
+
+/// Bind the original API submissions with the options captured for a runtime
+/// test. The lowerer checks the supported S2 option profile before publication.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSubmissions {
+    id: String,
+    submissions: Vec<Submission>,
+    options: CompilerOptions,
+}
+
+impl RuntimeSubmissions {
+    pub fn bind(self) -> Result<Program, Failure> {
+        let mut prelude = system_program()?;
+        prelude.context.options = self.options;
+        bind_batch(prelude, self.id, &self.submissions)
+    }
+}
+
+fn bind_batch(
+    prelude: Program,
+    id: String,
+    submissions: &[Submission],
+) -> Result<Program, Failure> {
+    let mut starts = Vec::new();
+    let (statements, source) = super::parse_submissions(submissions, |loc| starts.push(loc))?;
+    let mut program = bind_statements(
+        prelude,
+        id,
+        &statements,
+        &starts,
+        &source,
+        submissions.iter().any(|s| s.many),
+    )?;
+    // The API retains each submitted string verbatim in its whole-program buffer.
+    // Its separate line index drops trailing empty lines from each append.
+    let text = &mut program.context.sources.program;
+    text.clear();
+    for submission in submissions {
+        text.push_str(&submission.sql);
+        text.push('\n');
+    }
+    Ok(program)
+}
+
 fn bind_statements(
-    mode: CompilationMode<'_>,
+    prelude: Program,
     id: String,
     statements: &[ParsedStatement],
     starts: &[crate::Location],
     sql: &str,
     many: bool,
 ) -> Result<Program, Failure> {
-    let mut prelude: Program = serde_json::from_str(include_str!("system_catalog.json"))
-        .map_err(|e| unsupported(format!("invalid compiler system catalog: {e}")))?;
-    let options = &mut prelude.context.options;
-    options.io.gen2 = mode.engine == Engine::Gen2;
-    options.language.incrementalize = mode.profile != SqlProfile::Batch;
-    if mode.profile == SqlProfile::Pipeline {
-        options.language.generate_input_for_every_table = true;
-        options.language.ignore_order_by = true;
-        options.io.emit_json_errors = true;
-    }
-    if let Some(workspace) = mode.workspace {
-        if mode.engine != Engine::Classic
-            || workspace.crate_name.is_empty()
-            || workspace.runtime_path.is_empty()
-        {
-            return Err(unsupported(
-                "workspace output requires a classic engine, crate name and runtime path",
-            ));
-        }
-        options.io.crates = workspace.crate_name.into();
-        options.io.runtime_path = workspace.runtime_path.into();
-    }
     match statements {
         [ParsedStatement::Upstream(statement)]
             if matches!(statement.as_ref(), Upstream::CreateView(_)) =>

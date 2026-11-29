@@ -6,11 +6,14 @@ import json
 from pathlib import Path
 import re
 
-from run_p2_runtime import case_name, file_hash, inventory
+from run_p2_runtime import case_name, file_hash, inventory, verify_rust_frontend
 
 
 def verify(population, corpus, directory):
     run = json.loads((directory / "complete.json").read_bytes())
+    manifest = json.loads((directory / "run.json").read_bytes())
+    if manifest != {k: v for k, v in run.items() if k not in ("executed", "compile_only", "batches")}:
+        raise ValueError("Completed runtime settings differ from the original run")
     if file_hash(population) != run["population_sha256"]:
         raise ValueError("Population digest differs from the completed run")
     groups, compile_only = inventory(population, corpus)
@@ -34,6 +37,8 @@ def verify(population, corpus, directory):
         if file_hash(log) != batch["log_sha256"]:
             raise ValueError(f"Log digest differs at {receipt}")
         text = log.read_text()
+        if run.get("frontend") == "rust":
+            verify_rust_frontend(log, text, batch["ids"])
         declarations = re.findall(r"^(test[0-9]+_[0-9a-f]{64})\t(.+)$", text, re.M)
         successes = re.findall(r"^test (test[0-9]+_[0-9a-f]{64})( - should panic)? \.\.\. ok$", text, re.M)
         if len(declarations) != len(entries) or len(successes) != len(entries):

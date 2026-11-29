@@ -71,16 +71,27 @@ pub fn lower_program(
     system::check_catalog(program, &checkpoint["circuit"])?;
     let options =
         serde_json::to_value(&program.context.options).map_err(|e| Error(e.to_string()))?;
-    // These options select the optimizer and emitter behavior after S2. Ordered
-    // queries that need sort operators still go through the normal relation checks.
+    // Copy options the binder and lowerer handle, and those consumed after S2.
+    // The remaining effective options must match the supported system profile.
     for key in [
         "incrementalize",
         "generateInputForEveryTable",
         "ignoreOrderBy",
+        "streaming",
+        "unrestrictedIOTypes",
+        "throwOnError",
     ] {
         checkpoint["options"]["languageOptions"][key] = options["languageOptions"][key].clone();
     }
-    for key in ["gen2", "runtimePath", "emitJsonErrors", "enterprise"] {
+    for key in [
+        "gen2",
+        "runtimePath",
+        "emitJsonErrors",
+        "enterprise",
+        "testing",
+        "emitHandles",
+        "trimInputs",
+    ] {
         checkpoint["options"]["ioOptions"][key] = options["ioOptions"][key].clone();
     }
     let multi_crates = !program.context.options.io.crates.is_empty();
@@ -183,9 +194,8 @@ pub fn lower_program(
             columns,
         } = statement
         {
-            // This profile builds a pipeline. Literal inserts have no circuit
-            // state and no table contents consumer. Testing mode and inserts
-            // that read another table require an actual DML evaluator.
+            // Literal inserts have no circuit state. The runtime test corpus
+            // carries their input rows in its captured commands.
             let warnings = feldera_sql_rel_model::literal_insert::validate(
                 program,
                 &program.statements[..index],
@@ -208,11 +218,13 @@ pub fn lower_program(
             let messages = checkpoint["diagnostics"]["messages"]
                 .as_array_mut()
                 .expect("system diagnostics");
-            let ignored = feldera_sql_rel_model::literal_insert::ignored_warning(
-                source,
-                &program.diagnostics.before[index].context,
-            );
-            messages.push(wire_warning(&ignored));
+            if !program.context.options.io.testing {
+                let ignored = feldera_sql_rel_model::literal_insert::ignored_warning(
+                    source,
+                    &program.diagnostics.before[index].context,
+                );
+                messages.push(wire_warning(&ignored));
+            }
             // Java constructs the VALUES row type before visiting its literal
             // cells. Each cell can retain a narrower fractional precision.
             let row = program.producers.relations[*relation as usize].row;
@@ -379,6 +391,17 @@ pub fn lower_program(
         return Err(Error(format!("{}: {}", first["type"], first["message"])));
     }
     let graph = &mut checkpoint["circuit"];
+    if program.context.options.language.streaming {
+        // Streaming applies to every table, including the two compiler-owned sources.
+        for operator in graph["allOperators"]
+            .as_array_mut()
+            .expect("circuit operators")
+        {
+            if operator["class"] == "DBSPSourceMultisetOperator" {
+                operator["metadata"]["changes"] = "AppendOnly".into();
+            }
+        }
+    }
     origin_order::assign(graph)?;
     let circuit = Circuit::from_json(graph.take()).map_err(|e| Error(e.to_string()))?;
     circuit.provenance().map_err(|e| Error(e.to_string()))?;
