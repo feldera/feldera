@@ -487,7 +487,10 @@ impl<'a> DeclarationTokens<'a> {
         child: Span,
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
-        self.call_position(self.prefix_keyword(child, &[Keyword::CAST])?, enclosing)
+        self.call_position(
+            self.prefix_keyword(child, &[Keyword::CAST, Keyword::SAFE_CAST])?,
+            enclosing,
+        )
     }
 
     /// The postfix CAST span omits its target in sqlparser. Calcite starts a bare

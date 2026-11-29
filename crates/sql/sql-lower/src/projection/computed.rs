@@ -226,6 +226,7 @@ enum Call {
         digest_type: String,
         required: bool,
         cast_operand: bool,
+        safe: bool,
     },
     NumericUnary {
         digest_name: &'static str,
@@ -281,19 +282,30 @@ impl Computed {
         }
         let decimal_cast =
             key == "SqlStdOperatorTable.CAST" && matches!(result.kind, TypeKind::Decimal { .. });
+        let safe = key == "SqlLibraryOperators.SAFE_CAST";
         let scalar_cast = match (key.as_str(), arguments.as_slice()) {
-            ("SqlStdOperatorTable.CAST", [arg]) => {
+            ("SqlStdOperatorTable.CAST" | "SqlLibraryOperators.SAFE_CAST", [arg]) => {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
                 let substituted_integer = matches!(source.kind, ObjectKind::Literal { .. })
                     && matches!(input.kind, TypeKind::Integer { signed: true, .. });
                 (matches!(source.kind, ObjectKind::InputRef { .. }) || substituted_integer)
+                    && (position.is_some()
+                        || (!safe
+                            && !input.nullable
+                            && result.nullable
+                            && input.kind == result.kind))
+                    && (!safe || result.nullable)
                     && (!input.nullable || result.nullable)
                     && input.kind.supports_column_cast_to(&result.kind)
             }
             _ => false,
         };
-        if position.is_none() && key != "SqlStdOperatorTable.IS_TRUE" && !decimal_cast {
+        if position.is_none()
+            && key != "SqlStdOperatorTable.IS_TRUE"
+            && !decimal_cast
+            && !scalar_cast
+        {
             return Err(Error("missing scalar call position".into()));
         }
         let mut operation_nullable = result.nullable;
@@ -413,9 +425,11 @@ impl Computed {
             {
                 Call::NegateFloat(Operand::resolve(program, arg, budget, child_depth)?)
             }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
-                if decimal_cast || scalar_cast =>
-            {
+            (
+                "calcite-s1-fixture",
+                "SqlStdOperatorTable.CAST" | "SqlLibraryOperators.SAFE_CAST",
+                &[arg],
+            ) if decimal_cast || scalar_cast => {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
                 if !scalar_cast
@@ -445,6 +459,7 @@ impl Computed {
                         crate::values::type_name::Spelling::LiteralDigest,
                     )?,
                     required: !result.nullable,
+                    safe,
                     cast_operand: source.ty != expr.ty
                         && !(input.nullable == result.nullable && precision_only),
                 }
@@ -926,6 +941,11 @@ impl Computed {
             } => format!("{digest_name}({})", argument.digest()),
             Call::TypedCast {
                 ref argument,
+                safe: true,
+                ..
+            } => format!("SAFE_CAST({})", argument.digest()),
+            Call::TypedCast {
+                ref argument,
                 digest_type: ref sql_type,
                 required,
                 ..
@@ -1032,6 +1052,12 @@ impl Computed {
             Call::TypedCast {
                 ref argument,
                 ref sql_type,
+                safe: true,
+                ..
+            } => format!("SAFE_CAST({} AS {sql_type})", argument.sql(column, 0)?),
+            Call::TypedCast {
+                ref argument,
+                ref sql_type,
                 ..
             }
             | Call::Cast {
@@ -1070,7 +1096,10 @@ impl Computed {
                 ref argument,
                 negated,
             } => {
-                let value = argument.lower(ids, parameter)?;
+                let value = match argument {
+                    Operand::Column(index) => parameter.read(ids, *index)?,
+                    _ => argument.lower(ids, parameter)?,
+                };
                 null_test(ids, value, negated, &self.position)
             }
             Call::Not(ref argument) | Call::NegateFloat(ref argument) => {
@@ -1193,12 +1222,17 @@ impl Computed {
             Call::TypedCast {
                 ref argument,
                 cast_operand,
+                safe,
                 ..
             } => {
                 let source = argument.lower(ids, parameter)?;
                 if cast_operand {
                     let ty = self.result.node(ids);
-                    cast(ids, &self.position, source, ty)
+                    let mut expr = cast(ids, &self.position, source, ty);
+                    if safe {
+                        expr["safe"] = "SqlSafe".into();
+                    }
+                    expr
                 } else {
                     source
                 }

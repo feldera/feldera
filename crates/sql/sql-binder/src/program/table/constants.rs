@@ -1,6 +1,7 @@
 //! Propagate known column values across filters and grouping keys. A projection
 //! keeps its declared type even when substitution proves its value non-null.
 
+mod cast;
 mod decimal;
 
 use super::{ProjectInput, ProjectValue, TableOperand, TypeId, filter};
@@ -175,7 +176,18 @@ pub(super) fn substitute<'a>(
     let mut changed = false;
     let mut folded = Vec::new();
     let mut evaluation_failed = false;
+    let mut executor_casts = Vec::new();
+    let mut casts_evaluable = true;
     for value in values {
+        if let Some(reduction) = cast::substitute(types, value, &known) {
+            changed = true;
+            match reduction {
+                cast::Reduction::Simple(replacement) => folded.push((value, replacement)),
+                cast::Reduction::Executor(replacement) => executor_casts.push((value, replacement)),
+                cast::Reduction::Unavailable => casts_evaluable = false,
+            }
+            continue;
+        }
         if let Some(replacement) = decimal::simplify(types, value, &known) {
             folded.push((value, replacement));
             continue;
@@ -260,27 +272,6 @@ pub(super) fn substitute<'a>(
                         folded.push((value, replacement));
                         continue;
                     }
-                }
-                if replaced_column
-                    && *key == "SqlStdOperatorTable.CAST"
-                    && matches!(arguments.as_slice(), [TableOperand::Null(_)])
-                {
-                    let replacement = ProjectValue::Null(*ty);
-                    folded.push((value, replacement));
-                    continue;
-                }
-                if replaced_column
-                    && *key == "SqlStdOperatorTable.CAST"
-                    && let [TableOperand::Integer { value: number, .. }] = arguments.as_slice()
-                    && let TypeKind::Integer {
-                        width,
-                        signed: true,
-                    } = types.types[ty.0 as usize].kind
-                    && width.contains_signed(*number)
-                {
-                    let replacement = integer_result(types, *number, *ty);
-                    folded.push((value, replacement));
-                    continue;
                 }
                 let [left, right] = arguments.as_slice() else {
                     continue;
@@ -390,6 +381,9 @@ pub(super) fn substitute<'a>(
     // Calcite evaluates a projection's reducible constants together. A
     // checked arithmetic error leaves that batch for runtime evaluation.
     if !evaluation_failed {
+        if casts_evaluable {
+            folded.extend(executor_casts);
+        }
         for (field, replacement) in folded {
             changed = true;
             *field = replacement;

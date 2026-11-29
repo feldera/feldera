@@ -47,7 +47,11 @@ fn eval(key: &str, left: &ExactDecimal, right: &ExactDecimal, scale: u32) -> Opt
     })
 }
 
-fn folded(types: &mut TypeTable, ty: TypeId, number: ExactDecimal) -> Option<ProjectValue> {
+pub(super) fn folded(
+    types: &mut TypeTable,
+    ty: TypeId,
+    number: ExactDecimal,
+) -> Option<ProjectValue> {
     let target = &types.types[ty.0 as usize];
     let TypeKind::Decimal {
         precision, scale, ..
@@ -94,12 +98,6 @@ pub(super) fn simplify(
     let [operand] = arguments.as_slice() else {
         return None;
     };
-    if let TableOperand::Column(column) = operand {
-        return match known(column.field)? {
-            KnownValue::Null(_) => Some(ProjectValue::Null(*ty)),
-            integer => folded(types, *ty, number(&integer.operand())?),
-        };
-    }
     let TableOperand::Computed(inner) = operand else {
         return None;
     };
@@ -112,29 +110,6 @@ pub(super) fn simplify(
     else {
         return None;
     };
-    if *key == "SqlStdOperatorTable.CAST"
-        && let [TableOperand::Column(column)] = arguments.as_slice()
-    {
-        let replacement = known(column.field)?;
-        if matches!(replacement, KnownValue::Null(_)) {
-            return Some(ProjectValue::Null(*ty));
-        }
-        let operand = replacement.operand();
-        // If the number overflows, Rex retains both the conversion and its
-        // precision annotation, with the now-known number as the operand.
-        return folded(types, *ty, number(&operand)?).or_else(|| {
-            Some(
-                ProjectValue::Call {
-                    registry: crate::frel::CALCITE,
-                    key: "SqlStdOperatorTable.CAST",
-                    arguments: vec![operand],
-                    ty: *ty,
-                    position: inner_position.clone(),
-                }
-                .annotate_decimal(position.clone()),
-            )
-        });
-    }
     if !matches!(
         *key,
         "SqlStdOperatorTable.PLUS" | "SqlStdOperatorTable.MINUS" | "SqlStdOperatorTable.MULTIPLY"

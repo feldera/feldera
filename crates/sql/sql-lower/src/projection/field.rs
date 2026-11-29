@@ -104,7 +104,10 @@ impl Field {
                 {
                     return Err(Error("unsupported projection call".into()));
                 }
-                if matches!(ty.kind, TypeKind::Decimal { .. })
+                if matches!(
+                    program.expressions.expressions[input.0 as usize].kind,
+                    ObjectKind::InputRef { .. }
+                ) || matches!(ty.kind, TypeKind::Decimal { .. })
                     && !matches!(
                         program.expressions.expressions[input.0 as usize].kind,
                         ObjectKind::Literal { .. }
@@ -120,6 +123,7 @@ impl Field {
                     && matches!(
                         ty.kind,
                         TypeKind::Boolean {}
+                            | TypeKind::Float { .. }
                             | TypeKind::Decimal { .. }
                             | TypeKind::Character { .. }
                             | TypeKind::Binary { .. }

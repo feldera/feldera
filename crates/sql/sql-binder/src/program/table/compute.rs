@@ -89,7 +89,7 @@ pub(super) fn projection(
             )
         }
         Expr::Cast {
-            kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
+            kind: kind @ (CastKind::Cast | CastKind::DoubleColon | CastKind::SafeCast),
             expr,
             data_type,
             format: None,
@@ -100,28 +100,40 @@ pub(super) fn projection(
             if !source.kind.supports_column_cast_to(&target) {
                 return Err(unsupported("unsupported column cast"));
             }
+            let safe = *kind == CastKind::SafeCast;
             let postfix = *kind == CastKind::DoubleColon;
-            let value = if source.kind == target {
+            let decimal = matches!(target, TypeKind::Decimal { .. });
+            let same_kind = source.kind == target;
+            let nullable = safe || source.nullable;
+            let value = if same_kind && (!safe || (source.nullable && !decimal)) {
                 ProjectValue::Column(input)
             } else {
-                let annotate = matches!(target, TypeKind::Decimal { .. })
-                    && !source.kind.fits_decimal(&target);
+                let annotate = decimal && (safe || !source.kind.fits_decimal(&target));
                 let ty = insert_type(
                     types,
                     SqlType {
                         kind: target,
-                        nullable: source.nullable,
+                        nullable,
                         origin: Origin::Absent {},
                     },
                 );
-                let position = ObjectPosition::user(if postfix {
-                    tokens.postfix_cast_position(expr, enclosing)?
+                // SAFE_CAST to the same scalar type only widens nullability.
+                // Calcite retains both calls for a DECIMAL precision annotation.
+                let widen_only = safe && same_kind && !decimal;
+                let position = if widen_only {
+                    ObjectPosition::Absent {}
+                } else if postfix {
+                    ObjectPosition::user(tokens.postfix_cast_position(expr, enclosing)?)
                 } else {
-                    tokens.cast_position(expr.span(), enclosing)?
-                });
+                    ObjectPosition::user(tokens.cast_position(expr.span(), enclosing)?)
+                };
                 let cast = ProjectValue::Call {
                     registry: CALCITE,
-                    key: "SqlStdOperatorTable.CAST",
+                    key: if safe && !widen_only {
+                        "SqlLibraryOperators.SAFE_CAST"
+                    } else {
+                        "SqlStdOperatorTable.CAST"
+                    },
                     arguments: vec![TableOperand::Column(input)],
                     ty,
                     position: position.clone(),
@@ -137,8 +149,11 @@ pub(super) fn projection(
                 let target = spelling.spelling(quoted);
                 if postfix {
                     format!("({column} :: {target})")
+                } else if safe && !quoted {
+                    format!("(SAFE_CAST({column} AS {target}))")
                 } else {
-                    format!("CAST({column} AS {target})")
+                    let name = if safe { "SAFE_CAST" } else { "CAST" };
+                    format!("{name}({column} AS {target})")
                 }
             };
             (value, sql(pretty, true), sql(diagnostic, false))

@@ -62,6 +62,35 @@ TEMPORAL_COLUMN_CAST_CASES = {
                          " CAST(a AS VARCHAR), CAST(a AS TIME(2)) FROM t WHERE a IS NULL;",
 }
 
+SAFE_COLUMN_CAST_CASES = {
+    "safe_cast_columns": "CREATE TABLE t(s VARCHAR, n BIGINT, a SMALLINT NOT NULL, b BOOLEAN NOT NULL);"
+                         " CREATE VIEW v AS SELECT SAFE_CAST(s AS INTEGER), SAFE_CAST(n AS SMALLINT),"
+                         " SAFE_CAST(a AS BIGINT), SAFE_CAST(n AS VARCHAR), SAFE_CAST(n AS BIGINT),"
+                         " SAFE_CAST(a AS SMALLINT), SAFE_CAST(b AS BOOLEAN) FROM t;",
+    "safe_cast_decimal": "CREATE TABLE t(s VARCHAR, a SMALLINT NOT NULL, b DECIMAL(5,3));"
+                         " CREATE VIEW v AS SELECT SAFE_CAST(s AS DECIMAL(9,3)),"
+                         " SAFE_CAST(a AS DECIMAL(12,2)), SAFE_CAST(b AS DECIMAL(5,3)) FROM t;",
+    "safe_cast_temporal": "CREATE TABLE t(s VARCHAR NOT NULL, d DATE, z TIMESTAMP NOT NULL);"
+                          " CREATE VIEW v AS SELECT SAFE_CAST(s AS DATE), SAFE_CAST(d AS TIMESTAMP),"
+                          " SAFE_CAST(z AS TIME), SAFE_CAST(z AS TIMESTAMP), SAFE_CAST(d AS DATE) FROM t;",
+    "safe_cast_known_null": "CREATE TABLE t(s VARCHAR); CREATE VIEW v AS SELECT SAFE_CAST(s AS DOUBLE),"
+                            " SAFE_CAST(s AS CHAR(5)), SAFE_CAST(s AS DECIMAL(4,2)), SAFE_CAST(s AS DATE)"
+                            " FROM t WHERE s IS NULL;",
+    **{
+        f"safe_cast_filter_{name}":
+            "CREATE TABLE t(n INTEGER); CREATE VIEW v AS SELECT SAFE_CAST(n AS TINYINT),"
+            f" SAFE_CAST(n AS {unsigned}), SAFE_CAST(n AS REAL), SAFE_CAST(n AS DOUBLE),"
+            " SAFE_CAST(n AS CHAR(3)), SAFE_CAST(n AS VARCHAR), SAFE_CAST(n AS DECIMAL(5,2))"
+            f" FROM t WHERE n = {number};"
+        for name, number, unsigned in (
+            ("in_range", 7, "TINYINT UNSIGNED"),
+            ("negative", -21, "TINYINT UNSIGNED"),
+            ("overflow", 1000, "TINYINT UNSIGNED"),
+            ("deferred", 1000, "INTEGER UNSIGNED"),
+        )
+    },
+}
+
 INTEGER_PROJECTION_CASES = {
     name: f"CREATE TABLE t({columns}); CREATE VIEW v AS SELECT {projection} FROM t{predicate};"
     for name, columns, projection, predicate in (
@@ -917,6 +946,7 @@ CASES = {
     "runtime_integer_divide": "CREATE VIEW v AS SELECT 1 / 0, 2 / (1 / 0), (3 / 0) / 2;",
     **COLUMN_CAST_CASES,
     **TEMPORAL_COLUMN_CAST_CASES,
+    **SAFE_COLUMN_CAST_CASES,
     **NUMERIC_COLUMN_CASES,
     **INTEGER_PROJECTION_CASES,
     **INTEGER_COMPARISONS,
