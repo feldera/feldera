@@ -2,8 +2,8 @@
 
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter, projection::interval_count::cast, source_table::Ids, view::reference,
-    Error,
+    closure::ExpressionInputs, projection::interval_count::cast, source_table::Ids,
+    view::reference, Error,
 };
 use feldera_sql_rel_model::{
     expressions::ExprId,
@@ -114,12 +114,12 @@ impl SearchedCase {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         call: &Computed,
     ) -> Result<Value, Error> {
         let mut target = None;
         let mut lower_arm =
-            |arm: &Arm, ids: &mut Ids, row: &mut RowParameter| -> Result<Value, Error> {
+            |arm: &Arm, ids: &mut Ids, row: &mut dyn ExpressionInputs| -> Result<Value, Error> {
                 if !arm.cast {
                     return arm.value.lower(ids, row);
                 }

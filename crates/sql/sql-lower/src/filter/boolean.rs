@@ -1,6 +1,7 @@
 //! Read a Boolean field as a filter operand. A bare nullable field needs a
 //! WRAP_BOOL at the filter boundary, while IS TRUE is an explicit SQL call.
 use super::{range, reference, Error, Ids, RowParameter};
+use crate::closure::ExpressionInputs;
 use feldera_sql_rel_model::{
     expression_objects::ObjectKind, expressions::ExprId, program::Program, types::TypeKind,
 };

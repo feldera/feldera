@@ -14,17 +14,17 @@ mod split;
 mod temporal;
 mod text_function;
 pub(super) use computed::{Computed, Operand};
-pub(super) use field::{Field, aliased, quote};
+pub(super) use field::{aliased, quote, Field};
 
 use super::{
-    Error,
-    source_table::{Ids, RowLayout, stream_type},
+    source_table::{stream_type, Ids, RowLayout},
     view::reference,
+    Error,
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, program::Program, relation_properties::Properties,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn line_suffix(range: &Value) -> String {
     let start = range["start_line_number"].as_u64().unwrap_or(0);
@@ -37,8 +37,11 @@ fn line_suffix(range: &Value) -> String {
 }
 
 /// Calcite renders warning operands against the enclosing projection's output row.
-fn diagnostic_column(program: &Program, relation: u32, index: usize) -> Result<String, Error> {
-    let row = program.producers.relations[relation as usize].row;
+fn diagnostic_column(
+    program: &Program,
+    row: feldera_sql_rel_model::TypeId,
+    index: usize,
+) -> Result<String, Error> {
     let feldera_sql_rel_model::types::TypeKind::Row { fields, .. } =
         &program.table.type_table.types[row.0 as usize].kind
     else {
@@ -82,7 +85,14 @@ pub(super) fn view_expression_warnings(
     let mut visited = std::collections::HashSet::new();
     while let Some((relation, inputs_done)) = pending.pop() {
         if inputs_done {
-            expression_warnings(program, relation, context, precision_warnings, messages)?;
+            expression_warnings(
+                program,
+                expressions(program, relation)?,
+                program.producers.relations[relation as usize].row,
+                context,
+                precision_warnings,
+                messages,
+            )?;
         } else if visited.insert(relation) {
             if matches!(
                 program.properties.relations[relation as usize].fields,
@@ -104,9 +114,10 @@ pub(super) fn view_expression_warnings(
 
 /// ExpressionCompiler converts each result type before visiting the operands
 /// and checks function-specific arguments after those visits.
-fn expression_warnings(
+pub(super) fn expression_warnings(
     program: &Program,
-    root: u32,
+    roots: &[feldera_sql_rel_model::expressions::ExprId],
+    row: feldera_sql_rel_model::TypeId,
     context: &Value,
     precision_warnings: &mut std::collections::HashSet<(&'static str, u32)>,
     messages: &mut Vec<Value>,
@@ -116,11 +127,7 @@ fn expression_warnings(
         Enter,
         LeaveCall,
     }
-    let mut pending: Vec<_> = expressions(program, root)?
-        .iter()
-        .rev()
-        .map(|&id| (id, Visit::Enter))
-        .collect();
+    let mut pending: Vec<_> = roots.iter().rev().map(|&id| (id, Visit::Enter)).collect();
     let mut visited = std::collections::HashSet::new();
     while let Some((id, visit)) = pending.pop() {
         let expr = &program.expressions.expressions[id.0 as usize];
@@ -149,13 +156,13 @@ fn expression_warnings(
             }
             Visit::LeaveCall => {
                 if let Some(call) = array_transform::ArrayCall::resolve(program, expr)? {
-                    call.warn(program, root, context, messages);
+                    call.warn(program, row, context, messages);
                 }
                 text_function::check_arguments(program, expr, context, messages);
                 computed::warn_duplicate_keys(program, id, context, messages)?;
-                computed::warn_map_lookup(program, root, id, context, messages)?;
+                computed::warn_map_lookup(program, row, id, context, messages)?;
                 computed::warn_array_float_equality(program, expr, context, messages);
-                computed::warn_untyped_null(program, root, id, context, messages)?;
+                computed::warn_untyped_null(program, row, id, context, messages)?;
                 computed::warn_rounding(program, expr, context, messages)?;
             }
             Visit::Enter => {}

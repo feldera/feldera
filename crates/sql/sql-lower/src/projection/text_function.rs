@@ -2,10 +2,10 @@
 
 use super::{computed::Operand, literal::ProjectedLiteral};
 use crate::{
-    Error,
-    closure::RowParameter,
-    source_table::{ColumnLayout, Ids, expression_range},
+    closure::ExpressionInputs,
+    source_table::{expression_range, ColumnLayout, Ids},
     values::scalar::ScalarLiteral,
+    Error,
 };
 use feldera_sql_ir::TypeKind as CircuitType;
 use feldera_sql_rel_model::{
@@ -102,7 +102,7 @@ impl TextCall {
         &self,
         ids: &mut Ids,
         expression: &super::computed::Computed,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let parse = self.function.parses_text();
         let regex = self.function.uses_regex();

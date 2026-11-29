@@ -1,6 +1,7 @@
 //! Coerce set operands after duplicate elimination and, for EXCEPT, negation.
 //! Rows with NULL in a nonnullable result field cannot contribute to the set.
 use super::{Port, SetWriter};
+use crate::closure::ExpressionInputs;
 use crate::{
     closure::{ParameterField, RowParameter},
     source_table::{range, stream_type, Ids, RowLayout},

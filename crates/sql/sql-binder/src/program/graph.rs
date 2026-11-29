@@ -229,6 +229,12 @@ pub(super) enum ProjectValue {
         ty: TypeId,
         value: i64,
     },
+    Function {
+        object: OperatorObjectId,
+        arguments: Vec<TableOperand>,
+        ty: TypeId,
+        position: ObjectPosition,
+    },
     Call {
         registry: &'static str,
         key: &'static str,
@@ -291,7 +297,7 @@ impl ProjectValue {
     pub(super) fn visit_columns(&mut self, visit: &mut impl FnMut(&mut ProjectInput)) {
         match self {
             Self::Column(c) => visit(c),
-            Self::Call { arguments, .. } => {
+            Self::Call { arguments, .. } | Self::Function { arguments, .. } => {
                 for operand in arguments {
                     match operand {
                         TableOperand::Column(c)
@@ -321,7 +327,10 @@ impl ProjectValue {
             Self::Null(ty) => *ty,
             Self::Column(input) => input.ty,
             Self::Constant(scalar) => scalar.ty,
-            Self::Call { ty, .. } | Self::Integer { ty, .. } | Self::Literal { ty, .. } => *ty,
+            Self::Call { ty, .. }
+            | Self::Function { ty, .. }
+            | Self::Integer { ty, .. }
+            | Self::Literal { ty, .. } => *ty,
         }
     }
 }
@@ -368,6 +377,79 @@ pub(super) fn append_project_on<'a>(
         Vec::new(),
     );
     relation
+}
+
+/// A window evaluates its aggregate in a dedicated environment containing
+/// the input columns followed by any frame constants.
+pub(super) fn append_row_number(
+    program: &mut Program,
+    child: u32,
+    row: TypeId,
+    result: TypeId,
+    group: feldera_sql_rel_model::relation_properties::WindowGroup,
+    position: ObjectPosition,
+) -> Result<u32, Failure> {
+    let relation = program.table.relations;
+    let types = &mut program.table.type_table;
+    let mut input_row =
+        types.types[program.producers.relations[child as usize].row.0 as usize].clone();
+    let TypeKind::Row { struct_kind, .. } = &mut input_row.kind else {
+        return Err(unsupported("expected window input row"));
+    };
+    *struct_kind = StructKind::FullyQualified;
+    let input_row = insert_type(types, input_row);
+    let owner = InputEnvironmentId(program.table.environments.len() as u32);
+    program.table.environments.push(InputEnvironment {
+        owner: InputOwner::Window {
+            relation,
+            inputs: vec![child],
+        },
+        row: input_row,
+    });
+    let environment = add_environment(program, owner);
+    let object = insert_operator(
+        program,
+        OperatorObject::Builtin {
+            registry: crate::frel::CALCITE.to_owned(),
+            registry_version: "1".to_owned(),
+            key: "SqlStdOperatorTable.ROW_NUMBER".to_owned(),
+        },
+    );
+    let graph = &mut program.expressions;
+    let operator = OperatorId(graph.operators.len() as u32);
+    graph.operators.push(ResolvedOperator {
+        object,
+        parameters: vec![],
+        result,
+    });
+    let root = ExprId(graph.expressions.len() as u32);
+    graph.expressions.push(ExpressionObject {
+        ty: result,
+        position,
+        kind: ObjectKind::WindowAggregate {
+            operator,
+            arguments: vec![],
+            ordinal: 0,
+            distinct: false,
+            ignore_nulls: false,
+        },
+    });
+    append_relation(
+        program,
+        InputProducer {
+            form: RelationForm::LogicalWindow,
+            inputs: vec![child],
+            row,
+            constants: vec![],
+        },
+        Properties::Window {
+            groups: vec![group],
+        },
+        environment,
+        vec![root],
+        vec![],
+    );
+    Ok(relation)
 }
 
 pub(super) fn append_uncollect(
@@ -639,20 +721,29 @@ fn write_table_expression(
         ProjectValue::Column(column) => resolve(program, *column),
         ProjectValue::Integer { ty, value } => append_integer(program, *ty, *value),
         ProjectValue::Call {
-            registry,
-            key,
             arguments,
             ty,
             position,
+            ..
+        }
+        | ProjectValue::Function {
+            arguments,
+            ty,
+            position,
+            ..
         } => {
-            let object = insert_operator(
-                program,
-                OperatorObject::Builtin {
-                    registry: (*registry).into(),
-                    registry_version: "1".into(),
-                    key: (*key).into(),
-                },
-            );
+            let object = match value {
+                ProjectValue::Function { object, .. } => *object,
+                ProjectValue::Call { registry, key, .. } => insert_operator(
+                    program,
+                    OperatorObject::Builtin {
+                        registry: (*registry).into(),
+                        registry_version: "1".into(),
+                        key: (*key).into(),
+                    },
+                ),
+                _ => unreachable!(),
+            };
             let operator = OperatorId(program.expressions.operators.len() as u32);
             program.expressions.operators.push(ResolvedOperator {
                 object,

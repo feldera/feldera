@@ -11,7 +11,7 @@ use super::{
     render_projection, unsupported,
 };
 use crate::{
-    Expr, Select, SelectItem, Spanned, TableFactor, TableInput,
+    Expr, Select, SelectItem, Spanned, TableFactor,
     frel::CALCITE,
     local_name,
     program::{
@@ -29,12 +29,25 @@ use sqlparser_064::ast::{
     WildcardAdditionalOptions,
 };
 
+enum JoinSource {
+    Table {
+        schema: u32,
+        name: String,
+        hint: Hint,
+    },
+    Relation {
+        id: u32,
+    },
+}
+
 struct Input {
-    table: TableInput,
+    qualifier: String,
+    source: JoinSource,
+    sql: QueryText,
     columns: Vec<TableColumn>,
-    schema: u32,
     row: TypeId,
-    hint: Hint,
+    warnings: Vec<feldera_sql_rel_model::diagnostics::FrontendWarning>,
+    allocated: std::ops::Range<u32>,
 }
 
 impl Input {
@@ -42,7 +55,44 @@ impl Input {
         program: &mut Program,
         factor: &TableFactor,
         tokens: &DeclarationTokens<'_>,
+        context: &mut super::QueryContext,
+        depth: usize,
+        eager: bool,
     ) -> Result<Self, Failure> {
+        let first = program.table.relations;
+        if matches!(factor, TableFactor::Derived { .. }) {
+            let (qualifier, sql, mut query) =
+                super::subquery::bind_input(program, factor, tokens, context, depth)?;
+            let id = query.relation;
+            query.projection_history.attach(program, id);
+            let hint = Hint {
+                name: "alias".into(),
+                position: tokens.relation_position(factor)?,
+                inherit_path: Vec::new(),
+                list: vec![qualifier.clone()],
+                options: Vec::new(),
+            };
+            super::subquery::apply_derived_hint(
+                program,
+                id,
+                hint,
+                super::subquery::selects_filtered_join(factor),
+            );
+            let columns = query
+                .fields
+                .into_iter()
+                .map(|(name, ty)| TableColumn { name, ty })
+                .collect();
+            return Ok(Self {
+                qualifier,
+                source: JoinSource::Relation { id },
+                sql,
+                columns,
+                row: program.producers.relations[id as usize].row,
+                warnings: query.warnings,
+                allocated: first..program.table.relations,
+            });
+        }
         let table = crate::table_factor_input(factor, false)?;
         let (schema, columns) = declared_columns(program, &table)?;
         let row = insert_row_fields(
@@ -50,37 +100,67 @@ impl Input {
             columns.iter().map(|c| (c.name.name.as_str(), c.ty)),
         );
         let hint = super::scan_hint(&table, factor, tokens)?;
+        let sql = QueryText {
+            pretty: format!("`schema`.`{}` AS `{}`", table.name, table.qualifier),
+            diagnostic: format!("schema.{} AS {}", table.name, table.qualifier),
+        };
+        // A derived right input may allocate scans while binding. In that case
+        // allocate the named left scan now to preserve SQL construction order.
+        let source = if eager {
+            JoinSource::Relation {
+                id: append_table_scan(program, schema, row, table.name, hint)?,
+            }
+        } else {
+            JoinSource::Table {
+                schema,
+                name: table.name,
+                hint,
+            }
+        };
         Ok(Self {
-            table,
+            qualifier: table.qualifier,
+            source,
+            sql,
             columns,
-            schema,
             row,
-            hint,
+            warnings: vec![],
+            allocated: first..program.table.relations,
         })
     }
 
-    fn scan(&self, program: &mut Program, empty: bool) -> Result<u32, Failure> {
+    fn scan(
+        &self,
+        program: &mut Program,
+        empty: bool,
+        context: &mut super::QueryContext,
+    ) -> Result<u32, Failure> {
         if empty {
+            self.discard(context);
             return append_values(program, self.row, 0, Vec::new());
         }
-        append_table_scan(
-            program,
-            self.schema,
-            self.row,
-            self.table.name.clone(),
-            self.hint.clone(),
-        )
-    }
-
-    fn sql(&self, quoted: bool) -> String {
-        let table = &self.table.name;
-        let alias = &self.table.qualifier;
-        if quoted {
-            format!("`schema`.`{table}` AS `{alias}`")
-        } else {
-            format!("schema.{table} AS {alias}")
+        match &self.source {
+            JoinSource::Table { schema, name, hint } => {
+                append_table_scan(program, *schema, self.row, name.clone(), hint.clone())
+            }
+            JoinSource::Relation { id } => Ok(*id),
         }
     }
+
+    fn discard(&self, context: &mut super::QueryContext) {
+        context.discarded_join_inputs.extend(self.allocated.clone());
+    }
+
+    fn sql(&self, quoted: bool) -> &str {
+        if quoted {
+            &self.sql.pretty
+        } else {
+            &self.sql.diagnostic
+        }
+    }
+}
+
+pub(in crate::program) fn is_join(select: &Select) -> bool {
+    select.from.len() > 1 || select.from.iter().any(|from| !from.joins.is_empty())
 }
 
 fn projection(
@@ -186,10 +266,12 @@ fn join_clause(from: &[TableWithJoins]) -> Result<JoinClause<'_>, Failure> {
     })
 }
 
-pub(super) fn bind(
+pub(in crate::program) fn bind(
     program: &mut Program,
     select: &Select,
     tokens: &DeclarationTokens<'_>,
+    context: &mut super::QueryContext,
+    depth: usize,
 ) -> Result<BoundQuery, Failure> {
     crate::check_select_clauses(select, true)?;
     let sqlparser_064::ast::GroupByExpr::Expressions(groups, _) = &select.group_by else {
@@ -208,14 +290,15 @@ pub(super) fn bind(
     let swapped = kind == JoinKind::Right;
     let physical_kind = if swapped { JoinKind::Left } else { kind };
     let right_position = right.span();
-    let left = Input::bind(program, left, tokens)?;
-    let right = Input::bind(program, right, tokens)?;
-    if left.table.qualifier == right.table.qualifier {
+    let right_is_derived = matches!(right, TableFactor::Derived { .. });
+    let left = Input::bind(program, left, tokens, context, depth, right_is_derived)?;
+    let right = Input::bind(program, right, tokens, context, depth, false)?;
+    if left.qualifier == right.qualifier {
         return Err(tokens.compilation_error(
             tokens.coordinates(right_position)?,
             format!(
                 "Duplicate relation name '{}' in FROM clause",
-                right.table.qualifier
+                right.qualifier
             ),
         ));
     }
@@ -242,7 +325,7 @@ pub(super) fn bind(
             };
             fields.push(Field {
                 column,
-                qualifier: &input.table.qualifier,
+                qualifier: &input.qualifier,
                 index: fields.len(),
                 output: ty,
             });
@@ -394,6 +477,8 @@ pub(super) fn bind(
         .map(|p| (p.name.clone(), p.value.ty()))
         .collect::<Vec<_>>();
     let relation = if selection.filters.iter().any(selection::JoinFilter::empty) {
+        left.discard(context);
+        right.discard(context);
         let output_row = projected_row(program, &output);
         append_values(program, output_row, 0, vec![])?
     } else if empty_input == Some(1)
@@ -412,7 +497,8 @@ pub(super) fn bind(
     {
         // With no matches, a LEFT JOIN contributes exactly one row per left
         // row. A project reading only that row can use the scan directly.
-        let scan = left.scan(program, false)?;
+        right.discard(context);
+        let scan = left.scan(program, false, context)?;
         let input = selection
             .filters
             .iter()
@@ -428,8 +514,8 @@ pub(super) fn bind(
     } else {
         // Keep scan allocation in SQL order, even when the join swaps operands.
         let mut relations = [
-            left.scan(program, empty_input == Some(usize::from(swapped)))?,
-            right.scan(program, empty_input == Some(usize::from(!swapped)))?,
+            left.scan(program, empty_input == Some(usize::from(swapped)), context)?,
+            right.scan(program, empty_input == Some(usize::from(!swapped)), context)?,
         ];
         if empty_input.is_some() {
             condition.value =
@@ -562,6 +648,8 @@ pub(super) fn bind(
         warnings.extend(aggregate.warnings);
     }
     warnings.extend(comparisons(&program.table.type_table)?);
+    warnings.extend(left.warnings);
+    warnings.extend(right.warnings);
     Ok(BoundQuery {
         projection_history: super::subquery::ProjectionHistory::after_rewrite(
             program,

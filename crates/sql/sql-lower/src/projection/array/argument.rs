@@ -1,7 +1,7 @@
 use super::{ArrayConstructor, EmptyArrayCast};
 use crate::projection::{array_transform::ArrayCall, computed::Computed};
 use crate::{
-    closure::RowParameter, projection::literal::ProjectedLiteral, source_table::Ids, Error,
+    closure::ExpressionInputs, projection::literal::ProjectedLiteral, source_table::Ids, Error,
 };
 use feldera_sql_rel_model::{
     expression_objects::ObjectKind, expressions::ExprId, operators::OperatorObject,
@@ -82,7 +82,7 @@ impl ArrayArgument {
             Self::Computed(call) => call.sql(&|i, _| column(i)),
             Self::Column(i) => column(*i),
             Self::Literal(lit) => Ok(lit.value.sql.clone()),
-            Self::Constructor(a) => a.sql(&|i,_| column(i)),
+            Self::Constructor(a) => a.sql(&|i, _| column(i)),
             Self::EmptyCast(a) => Ok(a.sql.clone()),
             Self::Transform(a) => a.sql(column),
         }
@@ -91,7 +91,7 @@ impl ArrayArgument {
     pub(in crate::projection) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         owned: bool,
     ) -> Result<Value, Error> {
         match self {

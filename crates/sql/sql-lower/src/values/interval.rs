@@ -142,6 +142,7 @@ fn magnitude(mut remaining: u128, scale: usize, fields: &[IntervalUnit]) -> Resu
             Hour => 3_600_000,
             Minute => 60_000,
             Second => 1000,
+            Millisecond => 1,
         };
         let amount = remaining / divisor;
         remaining %= divisor;

@@ -166,7 +166,7 @@ impl ProjectedCondition {
             index,
             Field {
                 column: &extra,
-                qualifier: &input.table.qualifier,
+                qualifier: &input.qualifier,
                 index,
                 output,
             },

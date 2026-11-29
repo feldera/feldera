@@ -25,43 +25,44 @@ mod runtime_constructor;
 mod search;
 mod string_slice;
 mod text_points;
+mod user_function;
 use self::json::JsonCall;
 pub(super) use array_flatten::warn_untyped_null;
-use arrays_overlap::ArraysOverlap;
 pub(super) use arrays_overlap::warn_array_float_equality;
+use arrays_overlap::ArraysOverlap;
 use float_math::MathCall;
 use float_predicate::FloatTest;
 pub(super) use map::warn_duplicate_keys;
-use rounding::RoundingCall;
 pub(super) use rounding::warn_rounding;
+use rounding::RoundingCall;
 use runtime_constructor::RuntimeConstructor;
 
 use super::{
     array::{ArrayConstructor, CollectionLengthArgument, EmptyArrayCast},
     date_diff::DateDiff,
-    interval_count::{Datetime, IntervalCount, cast},
+    interval_count::{cast, Datetime, IntervalCount},
     temporal::{Operation, TemporalCall},
     text_function::TextCall,
 };
 use crate::{
-    Error,
-    closure::RowParameter,
+    closure::ExpressionInputs,
     integer::SignedInteger,
-    source_table::{ColumnLayout, Ids, range},
+    source_table::{range, ColumnLayout, Ids},
+    Error,
 };
 use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
-    ValidationLimits,
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     operators::{
-        ABS_KEY, ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
-        SIGN_KEY, Truncation, TruthTest,
+        ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
+        Truncation, TruthTest, ABS_KEY, SIGN_KEY,
     },
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
+    ValidationLimits,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(crate) struct Computed {
     call: Call,
@@ -266,7 +267,7 @@ impl Operand {
     pub(crate) fn lower(
         &self,
         ids: &mut Ids,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         match self {
             Self::Column(index) => parameter.read_owned(ids, *index),
@@ -278,7 +279,11 @@ impl Operand {
         }
     }
 
-    fn lower_cast_source(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
+    fn lower_cast_source(
+        &self,
+        ids: &mut Ids,
+        row: &mut dyn ExpressionInputs,
+    ) -> Result<Value, Error> {
         let source = self.lower(ids, row)?;
         if matches!(self, Self::Call(call) if call.result.needs_clone())
             && matches!(
@@ -304,6 +309,7 @@ enum OperandCast {
 }
 
 enum Call {
+    UserFunction(user_function::UserFunction),
     Search(search::IntegerRange),
     Pattern(Box<pattern::Pattern>),
     TextPoints(Box<text_points::TextPoints>),
@@ -441,11 +447,39 @@ impl Computed {
         };
         let operator = program.expressions.operators[operator.0 as usize].object;
         let result = &program.table.type_table.types[expr.ty.0 as usize];
+        let object = &program.expressions.operator_objects[operator.0 as usize];
+        if let OperatorObject::Function {
+            name,
+            parameters,
+            generated,
+            ..
+        } = object
+        {
+            let call = user_function::UserFunction::resolve(
+                program,
+                name,
+                parameters,
+                arguments,
+                *generated,
+                budget,
+                child_depth,
+            )?;
+            return Ok(Self {
+                call: Call::UserFunction(call),
+                result: crate::functions::layout(program, expr.ty)?,
+                nullable_output: None,
+                cast_source: None,
+                position: position.map_or_else(
+                    || range(0, 0, 0, 0),
+                    |p| range(p.line, p.column, p.end_line, p.end_column),
+                ),
+            });
+        }
         let OperatorObject::Builtin {
             registry,
             registry_version,
             key,
-        } = &program.expressions.operator_objects[operator.0 as usize]
+        } = object
         else {
             return Err(Error("expected a built-in projection operator".into()));
         };
@@ -574,11 +608,20 @@ impl Computed {
                 child_depth,
             )?)),
             ("feldera-s1-builtins", key, &[array, search])
-                if let Some(op) = [RuntimeFunction::ArrayContains, RuntimeFunction::ArrayPosition]
-                    .into_iter().find(|op| op.key() == key) =>
+                if let Some(op) = [
+                    RuntimeFunction::ArrayContains,
+                    RuntimeFunction::ArrayPosition,
+                ]
+                .into_iter()
+                .find(|op| op.key() == key) =>
             {
                 Call::ArraySearch(Box::new(array_search::ArraySearch::resolve(
-                    program, op, [array, search], result, budget, child_depth,
+                    program,
+                    op,
+                    [array, search],
+                    result,
+                    budget,
+                    child_depth,
                 )?))
             }
             (
@@ -1168,16 +1211,32 @@ impl Computed {
                 "calcite-s1-fixture",
                 key @ ("SqlStdOperatorTable.DATETIME_PLUS" | "SqlStdOperatorTable.MINUS_DATE"),
                 &[time, interval],
-            ) if matches!(result.kind, TypeKind::Time { .. }) => {
+            ) if matches!(
+                result.kind,
+                TypeKind::Time { .. } | TypeKind::Timestamp { .. }
+            ) =>
+            {
                 let ty = |id: ExprId| {
                     &program.table.type_table.types
                         [program.expressions.expressions[id.0 as usize].ty.0 as usize]
                 };
-                if ty(time)
-                    .kind
-                    .time_interval_result(&ty(interval).kind)
-                    .as_ref()
-                    != Some(&result.kind)
+                let derived = match (&ty(time).kind, &ty(interval).kind) {
+                    (
+                        TypeKind::Timestamp {
+                            precision: Precision::Specified(p),
+                            zone: TimeZone::None,
+                        },
+                        TypeKind::Interval {
+                            start: feldera_sql_rel_model::types::IntervalUnit::Millisecond,
+                            ..
+                        },
+                    ) => Some(TypeKind::Timestamp {
+                        precision: Precision::Specified((*p).max(3)),
+                        zone: TimeZone::None,
+                    }),
+                    (clock, interval) => clock.time_interval_result(interval),
+                };
+                if derived.as_ref() != Some(&result.kind)
                     || result.nullable != (ty(time).nullable || ty(interval).nullable)
                 {
                     return Err(Error(
@@ -1466,6 +1525,7 @@ impl Computed {
                 let [left, right] = &call.operands;
                 format!("div_null({}, {})", left.digest(), right.digest())
             }
+            Call::UserFunction(ref fun) => fun.digest(),
             Call::Search(ref range) => range.digest(),
             Call::Pattern(ref pattern) => pattern.digest(),
             Call::TextPoints(ref points) => points.digest(),
@@ -1541,8 +1601,8 @@ impl Computed {
             } => format!("CAST({}):{digest_type}", argument.digest()),
             Call::IntervalProduct(ref product) => format!(
                 "*({}, {})",
-                product.magnitude.digest(),
-                product.unit.digest()
+                product.operands()[0].digest(),
+                product.operands()[1].digest()
             ),
             Call::IntervalCount(ref count) => count.digest(),
             Call::DatetimeCast(ref value) => value.digest(),
@@ -1607,6 +1667,7 @@ impl Computed {
                     right.sql(column, 0)?
                 )
             }
+            Call::UserFunction(ref fun) => fun.sql(column)?,
             Call::Search(ref range) => range.sql(column)?,
             Call::Pattern(ref pattern) => pattern.sql(column, false)?,
             Call::TextPoints(ref points) => points.sql(column)?,
@@ -1702,8 +1763,8 @@ impl Computed {
             } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
             Call::IntervalProduct(ref product) => format!(
                 "{} * {}",
-                product.magnitude.sql(column, 4)?,
-                product.unit.sql(column, 5)?
+                product.operands()[0].sql(column, 4)?,
+                product.operands()[1].sql(column, 5)?
             ),
             Call::IntervalCount(ref count) => count.sql(),
             Call::DatetimeCast(ref value) => value.sql(),
@@ -1745,7 +1806,7 @@ impl Computed {
     pub(crate) fn lower(
         &self,
         ids: &mut Ids,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         // Java lowers any call with SQL NULL as its result type to a NULL literal.
         if self.result.is_null_type() {
@@ -1754,6 +1815,7 @@ impl Computed {
             return Ok(literal);
         }
         let expr = match self.call {
+            Call::UserFunction(ref fun) => fun.lower(ids, self, parameter)?,
             Call::Search(ref range) => range.lower(ids, parameter, &self.position)?,
             Call::Pattern(ref pattern) => pattern.lower(ids, parameter, self)?,
             Call::TextPoints(ref points) => points.lower(ids, parameter, &self.position)?,
@@ -1954,7 +2016,9 @@ impl Computed {
             Call::TimeInterval {
                 interval: Operand::Literal(ref value),
                 ..
-            } if value.value.is_null() => runtime_constructor::null_time(ids),
+            } if value.value.is_null() => {
+                runtime_constructor::null_datetime(ids, self.result.is_timestamp())
+            }
             Call::TimeInterval {
                 ref time,
                 ref interval,
@@ -1963,7 +2027,11 @@ impl Computed {
                 // makeBinaryExpression applies strict NULL propagation after
                 // lowering its operands, even when relational folding is off.
                 let left = time.lower(ids, parameter)?;
-                if left["class"] == "DBSPTimeLiteral" && left.get("value").is_none() {
+                if matches!(
+                    left["class"].as_str(),
+                    Some("DBSPTimeLiteral" | "DBSPTimestampLiteral")
+                ) && left.get("value").is_none()
+                {
                     left
                 } else {
                     let mut expr = ids.node("DBSPTimeAddSub", &self.position);
@@ -2097,6 +2165,11 @@ impl Computed {
 }
 
 pub(super) fn function_path(ids: &mut Ids, identifier: &str) -> Value {
+    let ty = ids.singleton(CircuitType::Any, "ANY", false);
+    typed_function_path(ids, identifier, ty)
+}
+
+fn typed_function_path(ids: &mut Ids, identifier: &str, ty: Value) -> Value {
     let mut segment = ids.generated("DBSPSimplePathSegment");
     segment["identifier"] = identifier.into();
     segment["genericArgs"] = json!([]);
@@ -2104,7 +2177,7 @@ pub(super) fn function_path(ids: &mut Ids, identifier: &str) -> Value {
     path["components"] = vec![segment].into();
     let mut function = ids.generated("DBSPPathExpression");
     function["path"] = path;
-    function["type"] = ids.singleton(CircuitType::Any, "ANY", false);
+    function["type"] = ty;
     function
 }
 
@@ -2141,7 +2214,7 @@ fn required_boolean_type(
     ids: &mut Ids,
     value: &mut Value,
     nullable: bool,
-    row: &RowParameter,
+    row: &dyn ExpressionInputs,
 ) -> Result<Value, Error> {
     if !nullable {
         let ty = crate::view::reference(&value["type"])?;

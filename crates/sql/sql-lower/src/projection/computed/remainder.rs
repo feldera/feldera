@@ -1,7 +1,7 @@
 //! Integral MOD returns the divisor's SQL type. DBSP computes at the wider width.
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::interval_count::cast,
     source_table::{ColumnLayout, Ids},
     values::scalar::ScalarLiteral,
@@ -113,7 +113,7 @@ impl Remainder {
         &self,
         ids: &mut Ids,
         computed: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let (common, widen, nullable, cast_result) = match &self.operation {
             Operation::Integer {

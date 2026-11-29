@@ -1,0 +1,59 @@
+//! COALESCE keeps the operand types in its signature and returns their least
+//! common type. Any required operand makes the result required.
+use super::{ColumnReferences, DeclarationTokens, ProjectValue, bind_operand};
+use crate::{
+    Expr, Failure,
+    frel::CALCITE,
+    program::{graph::insert_type, literal_type::common_type},
+    unsupported,
+};
+use feldera_sql_rel_model::{
+    expression_objects::ObjectPosition, program::Program, relation_metadata::Coordinates,
+};
+
+pub(super) fn bind(
+    program: &mut Program,
+    args: &[&Expr],
+    scope: ColumnReferences,
+    tokens: &DeclarationTokens,
+    position: Coordinates,
+) -> Result<(ProjectValue, String, String), Failure> {
+    let mut values = Vec::with_capacity(args.len());
+    let mut pretty = Vec::with_capacity(args.len());
+    let mut diagnostic = Vec::with_capacity(args.len());
+    let mut result = None;
+    let mut nullable = true;
+    for arg in args {
+        let (value, q, d) = bind_operand(program, arg, scope, tokens)?.expression;
+        let ty = value.ty();
+        let types = &mut program.table.type_table;
+        nullable &= types.types[ty.0 as usize].nullable;
+        result = Some(match result {
+            Some(other) => common_type(types, other, ty)?,
+            None => ty,
+        });
+        values.push(value.into());
+        pretty.push(q);
+        diagnostic.push(d);
+    }
+    let types = &mut program.table.type_table;
+    let result = result.ok_or_else(|| unsupported("COALESCE requires an operand"))?;
+    let ty = insert_type(
+        types,
+        feldera_sql_rel_model::types::SqlType {
+            nullable,
+            ..types.types[result.0 as usize].clone()
+        },
+    );
+    Ok((
+        ProjectValue::Call {
+            registry: CALCITE,
+            key: "SqlStdOperatorTable.COALESCE",
+            arguments: values,
+            ty,
+            position: ObjectPosition::user(position),
+        },
+        format!("COALESCE({})", pretty.join(", ")),
+        format!("(COALESCE({}))", diagnostic.join(", ")),
+    ))
+}

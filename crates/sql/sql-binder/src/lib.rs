@@ -10,7 +10,7 @@ pub use schema::{preview_schema, preview_schema_and_diagnostics};
 
 pub use program::{
     CompilationMode, Engine, RuntimeSubmissions, SqlProfile, WorkspaceOutput,
-    bind_constant_program, bind_sql, bind_submissions, bind_table_program,
+    bind_constant_program, bind_sql, bind_sql_with_options, bind_submissions, bind_table_program,
 };
 
 use feldera_sql_parser::{Statement, parse as parse_feldera};
@@ -1372,6 +1372,52 @@ impl CompilerDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joins_a_ranked_input_to_a_grouped_query() {
+        use feldera_sql_rel_model::{
+            relation_metadata::{Direction, NullOrder},
+            relation_properties::Properties,
+        };
+        let sql = "CREATE TABLE events(g INT, n BIGINT, t BIGINT); CREATE VIEW v AS
+            SELECT r.g, a.n FROM (SELECT e.*, ROW_NUMBER() OVER (
+                PARTITION BY g ORDER BY t DESC, COALESCE(n, -1) DESC) AS rn
+                FROM events e WHERE n IS NOT NULL AND t IS NOT NULL) r
+            JOIN (SELECT g, MIN(n) AS n FROM events GROUP BY g) a ON r.g = a.g WHERE r.rn = 1;";
+        let program = bind_sql("rank".into(), sql).unwrap();
+        let group = program
+            .properties
+            .relations
+            .iter()
+            .find_map(|relation| match &relation.fields {
+                Properties::Window { groups } => groups.first(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(group.keys, [0]);
+        assert_eq!(
+            group
+                .collation
+                .iter()
+                .map(|key| key.field)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert!(
+            group
+                .collation
+                .iter()
+                .all(|key| key.direction == Direction::Descending
+                    && key.null_direction == NullOrder::Last)
+        );
+        assert!(
+            program
+                .properties
+                .relations
+                .iter()
+                .any(|r| matches!(r.fields, Properties::Join { .. }))
+        );
+    }
 
     #[test]
     fn common_table_names_are_local_to_the_query_that_declares_them() {

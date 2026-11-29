@@ -1,7 +1,7 @@
 //! Lower Feldera's three-argument ARRAY_SLICE with the runtime's signed 32-bit offsets.
 use super::{array::ArrayArgument, computed::function_path, interval_count::cast};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{expression_range, ColumnLayout, Ids},
     Error,
 };
@@ -84,7 +84,11 @@ impl ArraySlice {
         ))
     }
 
-    pub(super) fn lower(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
+    pub(super) fn lower(
+        &self,
+        ids: &mut Ids,
+        row: &mut dyn ExpressionInputs,
+    ) -> Result<Value, Error> {
         let mut args = vec![self.array.lower(ids, row, true)?];
         for (arg, target) in &self.indices {
             let value = arg.lower(ids, row, false)?;

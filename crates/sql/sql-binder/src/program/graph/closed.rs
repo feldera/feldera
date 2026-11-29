@@ -162,6 +162,33 @@ impl ClosedScalar {
         true
     }
 
+    /// Read a closed ARRAY of integer or NULL literals without evaluating runtime operators.
+    pub(in crate::program) fn integer_array(&self) -> Option<Vec<Option<i64>>> {
+        let ObjectKind::Call {
+            operator,
+            arguments,
+        } = &self.expressions[self.root.0 as usize].kind
+        else {
+            return None;
+        };
+        if self.operators[operator.0 as usize].1 != OperatorObject::array_constructor() {
+            return None;
+        }
+        arguments
+            .iter()
+            .map(|arg| {
+                let ObjectKind::Literal { literal } = &self.expressions[arg.0 as usize].kind else {
+                    return None;
+                };
+                match &literal.value {
+                    LiteralValue::Integer { value } => value.parse().ok().map(Some),
+                    LiteralValue::Null {} => Some(None),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn append(&self, program: &mut Program) -> ExprId {
         let first_operator = program.expressions.operators.len() as u32;
         for (signature, object) in &self.operators {

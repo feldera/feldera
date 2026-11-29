@@ -1,7 +1,7 @@
 //! Lower LIKE and ILIKE after binding, including explicit SQL escapes.
 
 use super::{Computed, Operand};
-use crate::{closure::RowParameter, source_table::Ids, Error};
+use crate::{closure::ExpressionInputs, source_table::Ids, Error};
 use feldera_sql_ir::TypeKind as CircuitType;
 use feldera_sql_rel_model::{
     expressions::ExprId,
@@ -108,7 +108,7 @@ impl Pattern {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         call: &Computed,
     ) -> Result<Value, Error> {
         // The Java compiler casts untyped NULL to VARCHAR before checking

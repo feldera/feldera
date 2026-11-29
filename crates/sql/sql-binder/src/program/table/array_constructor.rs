@@ -151,3 +151,158 @@ pub(super) fn bind(
         evaluation_failed: failed,
     })
 }
+
+/// CAST of a constructed array changes the element type while preserving
+/// the element nullability inferred from its inputs.
+pub(super) fn cast(
+    program: &mut Program,
+    array: &Expr,
+    target: &crate::DataType,
+    scope: ColumnReferences,
+    tokens: &DeclarationTokens<'_>,
+    enclosing: usize,
+) -> Result<(graph::ProjectValue, String, String), Failure> {
+    let (source, sql, diagnostic) = bind_operand(program, array, scope, tokens)?.expression;
+    let types = &mut program.table.type_table;
+    let TypeKind::Array { element, .. } = types.types[source.ty().0 as usize].kind else {
+        return Err(crate::unsupported("expected an ARRAY expression"));
+    };
+    let (target, spelling) = super::declare_type(
+        types,
+        &Default::default(),
+        target,
+        false,
+        feldera_sql_rel_model::ValidationLimits::default().depth,
+    )?;
+    let TypeKind::Array {
+        element: target_element,
+        cardinality,
+    } = types.types[target.0 as usize].kind
+    else {
+        return Err(crate::unsupported("expected an ARRAY cast target"));
+    };
+    let from = &types.types[element.0 as usize];
+    let to = &types.types[target_element.0 as usize];
+    if from.kind != to.kind && !from.kind.supports_column_cast_to(&to.kind) {
+        return Err(crate::unsupported("unsupported ARRAY element cast"));
+    }
+    let output_element = SqlType {
+        nullable: from.nullable,
+        ..to.clone()
+    };
+    let element = graph::insert_type(types, output_element);
+    let ty = graph::insert_type(
+        types,
+        SqlType {
+            nullable: false,
+            origin: Origin::Absent {},
+            kind: TypeKind::Array {
+                element,
+                cardinality,
+            },
+        },
+    );
+    let value = if source.ty() == ty {
+        source
+    } else {
+        graph::ProjectValue::Call {
+            registry: CALCITE,
+            key: "SqlStdOperatorTable.CAST",
+            arguments: vec![source.into()],
+            ty,
+            position: ObjectPosition::user(
+                tokens.cast_position(tokens.literal_span(array)?, enclosing)?,
+            ),
+        }
+    };
+    Ok((
+        value,
+        spelling.cast(&sql, true, false),
+        spelling.cast(&diagnostic, false, false),
+    ))
+}
+
+/// Fold integer ARRAY casts after CASE selects a constant arm. Each intervening
+/// element cast must succeed before it can be removed.
+pub(super) fn fold_integer_cast(
+    types: &mut feldera_sql_rel_model::TypeTable,
+    value: &ProjectValue,
+    target: feldera_sql_rel_model::TypeId,
+) -> Option<ProjectValue> {
+    use graph::TableOperand;
+    let mut casts = vec![target];
+    let mut source = value;
+    let values = loop {
+        match source {
+            ProjectValue::Call {
+                key: "SqlStdOperatorTable.CAST",
+                arguments,
+                ty,
+                ..
+            } => {
+                let [TableOperand::Computed(inner)] = arguments.as_slice() else {
+                    return None;
+                };
+                casts.push(*ty);
+                source = inner;
+            }
+            ProjectValue::Constant(scalar) => break scalar.integer_array()?,
+            _ => return None,
+        }
+    };
+    for ty in casts {
+        let TypeKind::Array { element, .. } = types.types[ty.0 as usize].kind else {
+            return None;
+        };
+        let element = &types.types[element.0 as usize];
+        let TypeKind::Integer {
+            signed: true,
+            width,
+        } = element.kind
+        else {
+            return None;
+        };
+        if values.iter().any(|n| match n {
+            Some(n) => !width.contains_signed(*n),
+            None => !element.nullable,
+        }) {
+            return None;
+        }
+    }
+    let output = types.types[target.0 as usize].clone();
+    let TypeKind::Array { element, .. } = output.kind else {
+        return None;
+    };
+    let literal_type = graph::insert_type(
+        types,
+        SqlType {
+            nullable: false,
+            ..types.types[element.0 as usize].clone()
+        },
+    );
+    let ty = graph::insert_type(
+        types,
+        SqlType {
+            nullable: false,
+            ..output
+        },
+    );
+    let arguments = values
+        .into_iter()
+        .map(|n| match n {
+            Some(value) => TableOperand::Integer {
+                value,
+                ty: literal_type,
+            },
+            None => TableOperand::Null(element),
+        })
+        .collect();
+    let array = ProjectValue::Call {
+        registry: CALCITE,
+        key: ARRAY_CONSTRUCTOR_KEY,
+        arguments,
+        ty,
+        position: ObjectPosition::Absent {},
+    };
+    Some(super::constants::as_output(&array.into(), target))
+}

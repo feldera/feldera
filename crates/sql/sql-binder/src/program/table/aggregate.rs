@@ -216,31 +216,51 @@ impl BoundAggregate {
                 return Err(unsupported("expected COUNT(DISTINCT column) on its own"));
             }
             plan.distinct_argument |= distinct;
-            let (column, (pretty, diagnostic)) = match list.args.as_slice() {
+            // SQL-to-Rel projects the argument once before aggregating. Keep
+            // its validated spelling for the view and its type for overload
+            // resolution, even when a later COUNT rewrite drops the input.
+            let (input, pretty, diagnostic) = match list.args.as_slice() {
                 [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] => {
-                    let index = scope.ordinal(argument, tokens)?;
-                    let field = scope.field(index);
-                    (
-                        Some(index),
-                        super::ColumnRef::parse(argument)?
-                            .render(field.qualifier, &field.column.name.name),
-                    )
+                    if matches!(
+                        crate::program::without_parentheses(argument).0,
+                        Expr::BinaryOp { .. }
+                    ) {
+                        let projection = scope.project(program, argument, None, tokens, index)?;
+                        let ty = projection.value.ty();
+                        let ordinal =
+                            plan.add_input(projection.pretty.clone(), projection.value, None);
+                        (
+                            Some((ordinal, ty)),
+                            projection.pretty,
+                            projection.diagnostic,
+                        )
+                    } else {
+                        let index = scope.ordinal(argument, tokens)?;
+                        let field = scope.field(index);
+                        let (pretty, diagnostic) = super::ColumnRef::parse(argument)?
+                            .render(field.qualifier, &field.column.name.name);
+                        (
+                            Some((
+                                plan.add_column(index, scope, &input_names[index]),
+                                field.output,
+                            )),
+                            pretty,
+                            diagnostic,
+                        )
+                    }
                 }
                 [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
                     if name == "COUNT" && !distinct =>
                 {
-                    (None, ("*".into(), "*".into()))
+                    (None, "*".into(), "*".into())
                 }
-                _ => {
-                    return Err(unsupported(
-                        "expected a direct aggregate column or COUNT(*)",
-                    ));
-                }
+                _ => return Err(unsupported("expected an aggregate argument or COUNT(*)")),
             };
-            if let Some(index) = column.filter(|_| distinct) {
+            let argument_type = input.map(|(_, ty)| ty);
+            if let Some(ty) = argument_type.filter(|_| distinct) {
                 plan.warnings.extend(crate::program::equality::key(
                     &program.table.type_table,
-                    scope.field(index).output,
+                    ty,
                     "COUNT(DISTINCT)",
                     tokens,
                     || tokens.call_position(call.name.span(), 0),
@@ -257,7 +277,7 @@ impl BoundAggregate {
             let ty = result_type(
                 program,
                 &name,
-                column.map(|index| scope.field(index).output),
+                argument_type,
                 groups.is_empty() || call.filter.is_some(),
             )?;
             let distinct_text = if distinct { "DISTINCT " } else { "" };
@@ -280,16 +300,13 @@ impl BoundAggregate {
             // Calcite rewrites a non-distinct COUNT of a guaranteed non-null field to COUNT(*).
             // SQL-to-Rel assigns projection names before removing unused COUNT
             // arguments. A later FILTER keeps its original synthetic field name.
-            let input = column.map(|index| plan.add_column(index, scope, &input_names[index]));
-            let arguments = column
-                .zip(input)
-                .filter(|&(index, _)| {
+            let arguments = input
+                .filter(|(_, ty)| {
                     name != "COUNT"
                         || distinct
-                        || program.table.type_table.types[scope.field(index).output.0 as usize]
-                            .nullable
+                        || program.table.type_table.types[ty.0 as usize].nullable
                 })
-                .map(|(_, input)| input)
+                .map(|(ordinal, _)| ordinal)
                 .into_iter()
                 .collect();
             let filter = if let Some(predicate) = &call.filter {
@@ -453,11 +470,11 @@ impl BoundAggregate {
     fn add_input(&mut self, sql: String, value: ProjectValue, name: Option<&str>) -> u32 {
         // FILTER wraps nullable predicates in IS TRUE. Its nonnullable result
         // needs a separate field when the same predicate is also a grouping key.
-        if let Some(index) = self
-            .inputs
-            .iter()
-            .position(|input| input.sql == sql && input.value.ty() == value.ty())
-        {
+        if let Some(index) = self.inputs.iter().position(|input| {
+            (input.sql == sql && input.value.ty() == value.ty())
+                || matches!(value, ProjectValue::Call { .. })
+                    && filter::conjunction::same_value(&input.value, &value)
+        }) {
             return index as u32;
         }
         let index = self.inputs.len() as u32;

@@ -1,6 +1,6 @@
 //! Bind scalar projections over a table row.
 
-use super::{ColumnReferences, ProjectValue, Projection, TableOperand};
+use super::{ColumnReferences, ProjectValue, Projection, ProjectionExpression, TableOperand};
 use crate::{
     Expr, Failure, Spanned,
     frel::CALCITE,
@@ -74,6 +74,14 @@ pub(super) fn projection(
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
             cell.into_projection(types, tokens, expression)?
+        }
+        Expr::Cast {
+            kind: CastKind::Cast,
+            expr,
+            data_type: target @ crate::DataType::Array(_),
+            format: None,
+        } if matches!(crate::program::without_parentheses(expr).0, Expr::Array(_)) => {
+            super::array_constructor::cast(program, expr, target, references, tokens, enclosing)?
         }
         Expr::Cast {
             kind: kind @ (CastKind::Cast | CastKind::DoubleColon | CastKind::SafeCast),
@@ -335,7 +343,23 @@ pub(super) fn projection(
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();
-            if name == "MOD" {
+            if name == "COALESCE" {
+                super::coalesce::bind(
+                    program,
+                    &arguments,
+                    references,
+                    tokens,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
+            } else if name == "TIMESTAMPADD" {
+                super::timestamp_add::bind(
+                    program,
+                    &arguments,
+                    references,
+                    tokens,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
+            } else if name == "MOD" {
                 let bound = arithmetic.modulo(
                     types,
                     &arguments,
@@ -501,6 +525,16 @@ pub(super) fn projection(
                 )?
             } else {
                 if name != "SIGN" {
+                    if let Some(bound) = super::functions::call(
+                        program,
+                        crate::local_name(&function.name)?,
+                        &arguments,
+                        references,
+                        tokens,
+                        tokens.call_position(function.name.span(), enclosing)?,
+                    )? {
+                        return Ok(ProjectionExpression::new(bound).into_field(ordinal, alias));
+                    }
                     return Err(unsupported(format!(
                         "unsupported projected function {name}"
                     )));

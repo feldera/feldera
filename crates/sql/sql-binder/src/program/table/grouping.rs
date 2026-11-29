@@ -405,7 +405,7 @@ pub(super) fn remap_inputs(
         | ProjectValue::Null(_)
         | ProjectValue::Integer { .. }
         | ProjectValue::Literal { .. } => Ok(()),
-        ProjectValue::Call { arguments, .. } => {
+        ProjectValue::Call { arguments, .. } | ProjectValue::Function { arguments, .. } => {
             arguments
                 .iter_mut()
                 .try_for_each(|argument| match argument {

@@ -1,7 +1,7 @@
 //! Array transformations retained by Calcite's constant reduction.
 use super::{array::ArrayConstructor, computed::function_path};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{expression_range, ColumnLayout, Ids},
     Error,
 };
@@ -151,7 +151,7 @@ impl ArrayCall {
         column: impl Fn(usize) -> Result<String, Error>,
     ) -> Result<String, Error> {
         let argument = match &self.input {
-            Input::Constructor(array) => array.sql(&|i,_| column(i))?,
+            Input::Constructor(array) => array.sql(&|i, _| column(i))?,
             Input::Column(index) => column(*index)?,
         };
         Ok(format!("{}({argument})", self.operation.name()))
@@ -160,7 +160,7 @@ impl ArrayCall {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         if matches!(self.action, Action::CompactEmpty) {
             return match &self.input {
@@ -191,7 +191,7 @@ impl ArrayCall {
     pub(super) fn warn(
         &self,
         program: &Program,
-        relation: u32,
+        row: feldera_sql_rel_model::TypeId,
         context: &Value,
         messages: &mut Vec<Value>,
     ) {
@@ -214,7 +214,7 @@ impl ArrayCall {
                     "no null elements in the array"
                 };
                 let sql = self
-                    .sql(|index| super::diagnostic_column(program, relation, index))
+                    .sql(|index| super::diagnostic_column(program, row, index))
                     .unwrap_or_else(|_| self.digest());
                 (
                     "unnecessary function call",

@@ -1,7 +1,7 @@
 //! SORT_ARRAY keeps its optional direction in the plan and passes it to sqllib explicitly.
 use super::Computed;
 use crate::{
-    closure::RowParameter, projection::array::ArrayArgument, source_table::Ids,
+    closure::ExpressionInputs, projection::array::ArrayArgument, source_table::Ids,
     values::scalar::boolean_literal, Error,
 };
 use feldera_sql_rel_model::{
@@ -82,7 +82,7 @@ impl ArraySort {
         &self,
         ids: &mut Ids,
         computed: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         if computed.result.is_null_type() {
             let mut literal = ids.generated("DBSPNullLiteral");

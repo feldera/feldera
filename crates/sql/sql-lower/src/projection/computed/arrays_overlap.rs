@@ -1,11 +1,11 @@
 //! ARRAYS_OVERLAP uses the first array's element type to align its operands.
 use super::Computed;
 use crate::{
-    Error,
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::{array::ArrayArgument, interval_count::cast},
     source_table::{ColumnLayout, Ids},
     view::reference,
+    Error,
 };
 use feldera_sql_rel_model::{
     column_type::ColumnType,
@@ -176,7 +176,7 @@ impl ArraysOverlap {
         &self,
         ids: &mut Ids,
         computed: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let Some(call) = &self.call else {
             let mut literal = ids.generated("DBSPBoolLiteral");

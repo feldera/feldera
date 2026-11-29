@@ -7,6 +7,7 @@ mod array_item;
 pub(super) use arithmetic::{Remainder, constant_infix};
 mod attributes;
 pub(super) mod closed;
+mod coalesce;
 mod compute;
 mod constants;
 pub(super) mod cte;
@@ -14,8 +15,9 @@ mod declarations;
 pub(super) mod derived;
 mod exists;
 mod filter;
+mod functions;
 mod grouping;
-mod join;
+pub(super) mod join;
 mod keys;
 mod logic;
 mod map_lookup;
@@ -27,8 +29,10 @@ pub(super) use filter::comparison::constant as constant_comparison;
 pub(super) use searched_case::constant as constant_case;
 pub(super) mod sets;
 pub(super) mod subquery;
+mod timestamp_add;
 mod types;
 mod wildcard;
+mod window;
 
 pub(super) use declarations::{Aliases, identifier};
 pub(super) use types::declare_type;
@@ -71,6 +75,8 @@ pub(super) struct QueryContext {
     pub(super) pruned_projects: bool,
     /// Branch nodes that set simplification can make unreachable.
     pub(super) set_branches: HashSet<u32>,
+    /// Subtrees eliminated by an empty join input.
+    pub(super) discarded_join_inputs: HashSet<u32>,
 }
 
 impl QueryContext {
@@ -194,6 +200,7 @@ pub(super) fn bind_parsed_table(
         types: declarations::register(&mut program, parsed, &declarations)?,
         ..Default::default()
     };
+    functions::register(&mut program, parsed, &declarations, &names.types)?;
     let policy = super::settings::register(&mut program, parsed, &declarations)?;
     let mut defaults = attributes::DefaultLiterals::new();
     for (parsed_statement, tokens) in parsed.iter().zip(&declarations) {
@@ -222,7 +229,7 @@ pub(super) fn bind_parsed_table(
             return Err(unsupported("expected CREATE TABLE or CREATE VIEW"));
         };
         let bound = match statement.as_ref() {
-            Upstream::Set(_) => continue,
+            Upstream::Set(_) | Upstream::CreateFunction(_) => continue,
             Upstream::CreateTable(table) => declare_table(
                 &mut program,
                 table,
@@ -589,15 +596,15 @@ fn bind_select(
     tokens: &DeclarationTokens<'_>,
     casts: Option<&[sets::widen::ColumnCast]>,
 ) -> Result<BoundQuery, Failure> {
-    if select.from.len() > 1 || select.from.iter().any(|input| !input.joins.is_empty()) {
-        return join::bind(program, select, tokens);
-    }
     crate::check_select_clauses(select, true)?;
     let GroupByExpr::Expressions(groups, _) = &select.group_by else {
         return Err(unsupported("expected ordinary grouping expressions"));
     };
     let (input, schema, columns) = resolve_table(program, select)?;
     let columns = columns.as_slice();
+    if let Some(window) = window::RowNumber::find(select)? {
+        return window.bind(program, select, tokens, &input, schema, columns);
+    }
     let copied_select = super::literal::has_supplementary_string(select);
     let references = ColumnReferences {
         columns,

@@ -1,6 +1,8 @@
 //! Lower ELEMENT, ARRAY_MIN, and ARRAY_MAX to their sqllib overloads.
 use super::Computed;
-use crate::{closure::RowParameter, projection::array::ArrayArgument, source_table::Ids, Error};
+use crate::{
+    closure::ExpressionInputs, projection::array::ArrayArgument, source_table::Ids, Error,
+};
 use feldera_sql_rel_model::{
     expressions::ExprId,
     operators::ArrayReduction,
@@ -67,7 +69,7 @@ impl Reduction {
         &self,
         ids: &mut Ids,
         computed: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let Some(function) = &self.function else {
             let mut value = ids.generated("DBSPNullLiteral");

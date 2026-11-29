@@ -1,7 +1,7 @@
 //! Lower alternating MAP keys and values to DBSP's two ordered lists.
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::{interval_count::cast, literal::ProjectedLiteral},
     source_table::Ids,
     view::reference,
@@ -90,7 +90,7 @@ impl MapConstructor {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let ty = call.result.node(ids);
         let mut entries = [Vec::new(), Vec::new()];

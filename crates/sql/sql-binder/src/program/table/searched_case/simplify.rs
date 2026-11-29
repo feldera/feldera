@@ -184,6 +184,12 @@ pub(super) fn case(
         kept.pop();
     }
     if kept.is_empty() {
+        if matches!(types.types[result.0 as usize].kind, TypeKind::Array { .. })
+            && let Some(array) =
+                super::super::array_constructor::fold_integer_cast(types, &default, result)
+        {
+            return Ok(array);
+        }
         default.simplify_literal_casts();
         return Ok(as_output(&default.into(), result));
     }

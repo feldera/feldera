@@ -206,7 +206,7 @@ impl ProjectionHistory {
 /// A derived SELECT keeps its alias on its root and propagates it through
 /// unary operators to the underlying join. Calcite records the path before
 /// a WHERE moves into the join or down to an input.
-pub(super) fn apply_derived_hint(
+pub(in crate::program::table) fn apply_derived_hint(
     program: &mut Program,
     root: u32,
     mut hint: Hint,
@@ -215,6 +215,12 @@ pub(super) fn apply_derived_hint(
     let mut id = root;
     loop {
         let relation = &mut program.properties.relations[id as usize];
+        if matches!(relation.fields, Properties::Window { .. }) {
+            // The validated ranking projection contributes one edge above the window.
+            hint.inherit_path.push(0);
+            relation.metadata.hints.push(hint);
+            return;
+        }
         if matches!(relation.fields, Properties::Join { .. }) {
             if filtered_join {
                 hint.inherit_path.push(0);

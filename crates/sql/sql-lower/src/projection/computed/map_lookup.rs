@@ -2,22 +2,22 @@
 
 use super::{Computed, Operand};
 use crate::{
-    Error,
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::interval_count::cast,
-    source_table::{ColumnLayout, Ids, expression_range},
+    source_table::{expression_range, ColumnLayout, Ids},
     view::reference,
+    Error,
 };
 use feldera_sql_rel_model::{
-    ValidationLimits,
     column_type::ColumnType,
     diagnostics::{floating_equality_message, floating_subject, floating_type},
     expressions::ExprId,
     operators::{MapLookup, OperatorObject},
     program::Program,
     types::{SqlType, TypeKind},
+    ValidationLimits,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(super) struct LookupCall {
     map: Operand,
@@ -117,7 +117,7 @@ impl LookupCall {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let Some(function) = &self.function else {
             let mut value = ids.generated("DBSPBoolLiteral");
@@ -152,7 +152,7 @@ impl LookupCall {
 
 pub(in crate::projection) fn warn(
     program: &Program,
-    relation: u32,
+    row: feldera_sql_rel_model::TypeId,
     id: ExprId,
     context: &Value,
     messages: &mut Vec<Value>,
@@ -195,7 +195,7 @@ pub(in crate::projection) fn warn(
             limits.depth,
         )?;
         let text = call
-            .sql(&|index, _| crate::projection::diagnostic_column(program, relation, index))
+            .sql(&|index, _| crate::projection::diagnostic_column(program, row, index))
             .unwrap_or_else(|_| call.digest());
         warn(
             "unnecessary function call",

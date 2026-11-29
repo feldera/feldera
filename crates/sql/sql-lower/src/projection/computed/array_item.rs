@@ -1,8 +1,8 @@
 //! SQL array reads borrow the collection and return a nullable element.
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter, projection::array::ArrayArgument, source_table::Ids, view::reference,
-    Error,
+    closure::ExpressionInputs, projection::array::ArrayArgument, source_table::Ids,
+    view::reference, Error,
 };
 use feldera_sql_ir::BinaryOp;
 use feldera_sql_rel_model::{
@@ -62,7 +62,7 @@ impl ArrayItem {
         &self,
         ids: &mut Ids,
         computed: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let mut array = self.array.lower(ids, row, false)?;
         let ty = if let ArrayArgument::Column(i) = self.array {

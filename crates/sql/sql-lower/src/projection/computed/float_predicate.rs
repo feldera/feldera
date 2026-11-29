@@ -1,6 +1,6 @@
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::interval_count::cast,
     source_table::{ColumnLayout, Ids},
     Error,
@@ -91,7 +91,7 @@ impl FloatTest {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         if self.null_literal {
             let mut literal = ids.generated("DBSPBoolLiteral");

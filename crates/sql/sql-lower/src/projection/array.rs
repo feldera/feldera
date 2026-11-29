@@ -6,7 +6,7 @@ pub(super) use argument::ArrayArgument;
 
 use super::{computed::Operand, interval_count::cast, literal::ProjectedLiteral};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{expression_range, ColumnLayout, Ids},
     view::reference,
     Error,
@@ -223,7 +223,11 @@ impl ArrayConstructor {
         array
     }
 
-    pub(super) fn lower(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
+    pub(super) fn lower(
+        &self,
+        ids: &mut Ids,
+        row: &mut dyn ExpressionInputs,
+    ) -> Result<Value, Error> {
         let ty = self.layout.node(ids);
         let element = reference(&ty["typeArgs"][0])?;
         let mut data = Vec::with_capacity(self.elements.len());
@@ -268,7 +272,11 @@ impl CollectionLengthArgument {
         }
     }
 
-    pub(super) fn lower(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
+    pub(super) fn lower(
+        &self,
+        ids: &mut Ids,
+        row: &mut dyn ExpressionInputs,
+    ) -> Result<Value, Error> {
         match self {
             Self::Map(operand) => return operand.lower(ids, row),
             Self::Array(array) => return array.lower(ids, row, true),

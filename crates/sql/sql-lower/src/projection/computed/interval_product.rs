@@ -1,10 +1,10 @@
-//! A numeric interval constructor has number-first Rex operands. DBSP scales
+//! Rex preserves SQL operand order. DBSP takes the interval first, scales
 //! the interval in months or seconds and then truncates to the declared unit.
-use super::{Computed, Operand, cast};
+use super::{cast, Computed, Operand};
 use crate::{
-    Error,
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{ColumnLayout, Ids},
+    Error,
 };
 use feldera_sql_ir::BinaryOp;
 use feldera_sql_rel_model::{
@@ -15,8 +15,9 @@ use feldera_sql_rel_model::{
 use serde_json::Value;
 
 pub(super) struct IntervalProduct {
-    pub(super) magnitude: Operand,
-    pub(super) unit: Operand,
+    magnitude: Operand,
+    unit: Operand,
+    unit_first: bool,
     promoted_integer: Option<ColumnLayout>,
     finest: Option<ColumnLayout>,
 }
@@ -33,6 +34,12 @@ impl IntervalProduct {
             &program.table.type_table.types
                 [program.expressions.expressions[id.0 as usize].ty.0 as usize]
         };
+        let unit_first = matches!(ty(number).kind, TypeKind::Interval { .. });
+        let (number, unit) = if unit_first {
+            (unit, number)
+        } else {
+            (number, unit)
+        };
         let input = ty(number);
         let TypeKind::Interval {
             start,
@@ -44,9 +51,10 @@ impl IntervalProduct {
                 "expected a single interval unit for a numeric constructor".into(),
             ));
         };
-        if ty(unit) != result || result.nullable || input.nullable {
+        if ty(unit).kind != result.kind || result.nullable != (ty(unit).nullable || input.nullable)
+        {
             return Err(Error(
-                "expected a required numeric magnitude and matching interval unit".into(),
+                "numeric magnitude and interval unit do not match the product type".into(),
             ));
         }
         let promotion = if start.is_year_month() {
@@ -85,16 +93,25 @@ impl IntervalProduct {
         Ok(Self {
             magnitude: Operand::resolve(program, number, budget, depth)?,
             unit: Operand::resolve(program, unit, budget, depth)?,
+            unit_first,
             promoted_integer,
             finest,
         })
+    }
+
+    pub(super) fn operands(&self) -> [&Operand; 2] {
+        if self.unit_first {
+            [&self.unit, &self.magnitude]
+        } else {
+            [&self.magnitude, &self.unit]
+        }
     }
 
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
         call: &Computed,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let mut number = self.magnitude.lower(ids, parameter)?;
         if let Some(promoted) = &self.promoted_integer {

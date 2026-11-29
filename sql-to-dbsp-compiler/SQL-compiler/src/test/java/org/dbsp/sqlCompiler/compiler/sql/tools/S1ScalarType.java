@@ -202,6 +202,7 @@ final class S1ScalarType {
             case "hour" -> TimeUnit.HOUR;
             case "minute" -> TimeUnit.MINUTE;
             case "second" -> TimeUnit.SECOND;
+            case "millisecond" -> TimeUnit.MILLISECOND;
             default -> throw new IOException("Unsupported interval unit: " + name);
         };
     }
@@ -216,6 +217,7 @@ final class S1ScalarType {
             case HOUR -> 5;
             case MINUTE -> 6;
             case SECOND -> 7;
+            case MILLISECOND -> 8;
             default -> throw new IllegalArgumentException("Unsupported interval unit");
         };
     }
@@ -310,7 +312,7 @@ final class S1ScalarType {
                     default -> throw new IOException("Unknown interval end variant");
                 };
                 int leading = precision(kind.path("leading_precision"));
-                if (leading == 0 || (endUnit != null && (start.yearMonth != endUnit.yearMonth
+                if (leading == 0 || (endUnit != null && (endUnit == TimeUnit.MILLISECOND || start.yearMonth != endUnit.yearMonth
                         || intervalRank(start) >= intervalRank(endUnit))))
                     throw new IOException("Invalid interval qualifier bounds or leading precision");
                 result = factory.createSqlIntervalType(new SqlIntervalQualifier(start,

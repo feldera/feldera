@@ -1,4 +1,5 @@
 //! Expand a single ARRAY or MAP from a constant relational input.
+use crate::closure::ExpressionInputs;
 use crate::{
     closure::RowParameter,
     projection::input_schema,

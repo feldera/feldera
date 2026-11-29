@@ -4,11 +4,11 @@ mod null_elements;
 
 use super::{Computed, Operand};
 use crate::{
-    Error,
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::{array::ArrayArgument, interval_count::cast},
     source_table::{ColumnLayout, Ids},
     view::reference,
+    Error,
 };
 use feldera_sql_rel_model::{
     expressions::ExprId,
@@ -116,7 +116,7 @@ impl ArrayRemove {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let array = self.array.lower(ids, row, true)?;
         let cast_target = match &self.search {

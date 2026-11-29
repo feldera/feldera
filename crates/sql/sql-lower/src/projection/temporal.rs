@@ -153,7 +153,7 @@ impl TemporalCall {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut crate::closure::RowParameter,
+        row: &mut dyn crate::closure::ExpressionInputs,
     ) -> Result<Value, Error> {
         let argument = match &self.argument {
             Argument::Column(index) => row.read(ids, *index)?,

@@ -45,6 +45,39 @@ pub(super) struct ParameterField {
     pub(super) null_type: bool,
 }
 
+/// An expression reads fields by ordinal. A closure borrows a tuple, while a
+/// SQL function receives each argument by value.
+pub(crate) trait ExpressionInputs {
+    fn field(&self, index: usize) -> Result<&ParameterField, Error>;
+    fn collection_argument_type(&self, index: usize, argument: usize) -> Result<&Value, Error>;
+    fn type_position<'a>(&'a self, ty: &'a Value) -> Option<&'a Value>;
+    fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error>;
+
+    fn field_type(&self, index: usize) -> Result<&Value, Error> {
+        Ok(&self.field(index)?.ty)
+    }
+    fn field_nullable(&self, index: usize) -> Result<bool, Error> {
+        Ok(self.field(index)?.nullable)
+    }
+    fn array_element_type(&self, index: usize) -> Result<&Value, Error> {
+        self.collection_argument_type(index, 0)
+    }
+    fn read_owned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        if self.field(index)?.needs_clone {
+            self.read_cloned(ids, index)
+        } else {
+            self.read(ids, index)
+        }
+    }
+    fn read_cloned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        let field = self.read(ids, index)?;
+        let mut clone = ids.generated("DBSPCloneExpression");
+        clone["type"] = field["type"].clone();
+        clone["expression"] = field;
+        Ok(clone)
+    }
+}
+
 impl RowParameter {
     pub(super) fn new(ids: &mut Ids, layout: &RowLayout<'_>, ordinal: u64) -> Result<Self, Error> {
         let position = super::source_table::range(0, 0, 0, 0);
@@ -152,16 +185,17 @@ impl RowParameter {
             .checked_sub(self.first_column)
             .ok_or_else(|| Error("field precedes input row".into()))
     }
+}
 
-    pub(super) fn field_nullable(&self, index: usize) -> Result<bool, Error> {
+impl ExpressionInputs for RowParameter {
+    fn field(&self, index: usize) -> Result<&ParameterField, Error> {
         self.fields
             .get(self.local_column(index)?)
-            .map(|f| f.nullable)
             .ok_or_else(|| Error("field outside input row".into()))
     }
 
     /// A column expression references the type already defined in the input tuple.
-    pub(super) fn type_position<'a>(&'a self, ty: &'a Value) -> Option<&'a Value> {
+    fn type_position<'a>(&'a self, ty: &'a Value) -> Option<&'a Value> {
         if let Some(id) = ty.get("node") {
             self.fields
                 .iter()
@@ -173,58 +207,13 @@ impl RowParameter {
         }
     }
 
-    pub(super) fn field_type(&self, index: usize) -> Result<&Value, Error> {
-        self.fields
-            .get(self.local_column(index)?)
-            .map(|field| &field.ty)
-            .ok_or_else(|| Error("field outside input row".into()))
-    }
-
-    pub(super) fn array_element_type(&self, index: usize) -> Result<&Value, Error> {
-        self.collection_argument_type(index, 0)
-    }
-
-    pub(super) fn collection_argument_type(
-        &self,
-        index: usize,
-        argument: usize,
-    ) -> Result<&Value, Error> {
+    fn collection_argument_type(&self, index: usize, argument: usize) -> Result<&Value, Error> {
         self.ty["type"]["tupFields"][self.local_column(index)?]["typeArgs"]
             .get(argument)
             .ok_or_else(|| Error("expected a collection component in the parameter tuple".into()))
     }
 
-    /// Tuple-cast reduction substitutes a separate variable path for each field.
-    pub(super) fn read_cast_field(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
-        if index != 0 {
-            self.variable = ids.generated("DBSPVariablePath");
-            self.variable["type"] = reference(&self.ty)?;
-            self.variable["variable"] = self.name.clone().into();
-        }
-        self.read_owned(ids, index)
-    }
-
-    pub(super) fn read_owned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
-        let field = self
-            .fields
-            .get(self.local_column(index)?)
-            .ok_or_else(|| Error("field outside input row".into()))?;
-        if field.needs_clone {
-            self.read_cloned(ids, index)
-        } else {
-            self.read(ids, index)
-        }
-    }
-
-    pub(super) fn read_cloned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
-        let field = self.read(ids, index)?;
-        let mut clone = ids.generated("DBSPCloneExpression");
-        clone["type"] = field["type"].clone();
-        clone["expression"] = field;
-        Ok(clone)
-    }
-
-    pub(super) fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+    fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
         let column = self.local_column(index)?;
         let field_type = self.field_type(index)?.clone();
         if self.fields[column].null_type {
@@ -242,6 +231,18 @@ impl RowParameter {
         field["fieldNo"] = column.into();
         Ok(field)
     }
+}
+
+impl RowParameter {
+    /// Tuple-cast reduction substitutes a separate variable path for each field.
+    pub(super) fn read_cast_field(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        if index != 0 {
+            self.variable = ids.generated("DBSPVariablePath");
+            self.variable["type"] = reference(&self.ty)?;
+            self.variable["variable"] = self.name.clone().into();
+        }
+        self.read_owned(ids, index)
+    }
 
     /// Move the parameter tuple definition to an enclosing node that owns it.
     pub(super) fn take_tuple(&mut self) -> Value {
@@ -258,7 +259,9 @@ impl RowParameter {
         // Type-preserving operators such as NOT can return the type of a row
         // field. Java decodes resultType before the parameter tuple.
         if let Some(id) = result.get("node") {
-            let definition = self.ty.get_mut("type")
+            let definition = self
+                .ty
+                .get_mut("type")
                 .and_then(|ty| ty.get_mut("tupFields"))
                 .and_then(Value::as_array_mut)
                 .and_then(|fields| fields.iter_mut().find(|field| field.get("id") == Some(id)));

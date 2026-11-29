@@ -1,7 +1,7 @@
 //! Lower integer SEARCH intervals and their complements to ordered comparisons.
 
 use super::Operand;
-use crate::{closure::RowParameter, integer::SignedInteger, source_table::Ids, Error};
+use crate::{closure::ExpressionInputs, integer::SignedInteger, source_table::Ids, Error};
 use feldera_sql_ir::TypeKind as CircuitType;
 use feldera_sql_rel_model::{
     expression_objects::ObjectKind,
@@ -225,7 +225,7 @@ impl IntegerRange {
     pub(super) fn bounds(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         position: &Value,
     ) -> Result<([Value; 2], bool), Error> {
         let nullable = match &self.operand {
@@ -254,7 +254,7 @@ impl IntegerRange {
     pub(super) fn null_guard(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         position: &Value,
     ) -> Result<Option<Value>, Error> {
         if !self.reject_null || !self.nullable {
@@ -268,7 +268,7 @@ impl IntegerRange {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         position: &Value,
     ) -> Result<Value, Error> {
         let guard = self.null_guard(ids, row, position)?;

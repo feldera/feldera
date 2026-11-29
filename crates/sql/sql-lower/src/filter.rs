@@ -11,6 +11,7 @@ use super::{
     view::Stream,
     Error,
 };
+use crate::closure::ExpressionInputs;
 use boolean::BooleanField;
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,

@@ -264,7 +264,8 @@
         "day",
         "hour",
         "minute",
-        "second"
+        "second",
+        "millisecond"
       ]
     },
     "Origin": {

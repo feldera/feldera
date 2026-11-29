@@ -136,6 +136,9 @@ pub(in crate::program) fn bind(
         return Err(unsupported("set expression exceeds the validation depth"));
     }
     match body {
+        SetExpr::Select(select) if super::join::is_join(select) => {
+            super::join::bind(program, select, tokens, names, depth + 1)
+        }
         SetExpr::Select(select) if derived::has_derived_input(select) => {
             if depth != 0 {
                 return Err(unsupported(

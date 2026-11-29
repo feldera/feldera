@@ -1,10 +1,10 @@
 //! ARRAY_FLATTEN removes one array dimension. A NULL inner array makes the result NULL.
 use super::Computed;
 use crate::{
-    Error,
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::array::ArrayArgument,
-    source_table::{Ids, expression_range},
+    source_table::{expression_range, Ids},
+    Error,
 };
 use feldera_sql_rel_model::{
     expressions::ExprId,
@@ -12,7 +12,7 @@ use feldera_sql_rel_model::{
     program::Program,
     types::{SqlType, TypeKind},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(super) struct Flatten {
     array: ArrayArgument,
@@ -67,7 +67,7 @@ impl Flatten {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         if let Some(name) = &self.overload {
             let arg = self.array.lower(ids, row, true)?;
@@ -82,7 +82,7 @@ impl Flatten {
 
 pub(in crate::projection) fn warn_untyped_null(
     program: &Program,
-    root: u32,
+    row: feldera_sql_rel_model::TypeId,
     id: ExprId,
     context: &Value,
     messages: &mut Vec<Value>,
@@ -100,7 +100,7 @@ pub(in crate::projection) fn warn_untyped_null(
     {
         let range = expression_range(&graph.expressions[id.0 as usize].position);
         let array = ArrayArgument::resolve(program, arg)?;
-        let text = array.sql(&|i| crate::projection::diagnostic_column(program, root, i))?;
+        let text = array.sql(&|i| crate::projection::diagnostic_column(program, row, i))?;
         messages.push(json!({"type":"unnecessary function call","message":format!("ARRAY_FLATTEN({text}){}: always returns NULL", crate::projection::line_suffix(&range)), "warning":true,"continuation":false,"context":context,"range":range}));
     }
     Ok(())

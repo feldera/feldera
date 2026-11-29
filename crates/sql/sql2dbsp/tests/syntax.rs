@@ -116,11 +116,13 @@ fn lenient_keys_preserve_declarations_and_normalize_the_catalog() {
 
     let preview = run(&["--lenient", "--preview", "-"], sql);
     let table = &preview["schema"]["inputs"][0];
-    assert!(table["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|f| f["columntype"]["nullable"] == false));
+    assert!(
+        table["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["columntype"]["nullable"] == false)
+    );
     let warnings = preview["messages"].as_array().unwrap();
     assert_eq!(warnings.len(), 3);
     assert!(warnings.iter().all(|m| m["warning"] == true));
@@ -1611,11 +1613,7 @@ fn standalone_unnest_expands_array_elements_and_map_entries() {
                 assert_eq!(index["code"], "INT32");
                 assert_eq!(index["mayBeNull"], false);
                 assert_eq!(
-                    doc["calcite_plan"]["v"]["rels"]
-                        .as_array()
-                        .unwrap()
-                        .last()
-                        .unwrap()["withOrdinality"],
+                    doc["calcite_plan"]["v"]["rels"].as_array().unwrap().last().unwrap()["withOrdinality"],
                     true
                 );
             } else {
@@ -1995,31 +1993,18 @@ fn array_membership_preserves_comparison_width_and_nullable_keys() {
         SELECT ARRAY_POSITION(ARRAY[i,NULL], k) AS p, ARRAY_CONTAINS(ARRAY[i,k], i) AS b FROM t;";
     for level in ["0", "2"] {
         let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-        let fields = doc["circuit"]["allOperators"]
-            .as_array()
-            .unwrap()
-            .iter()
+        let fields = doc["circuit"]["allOperators"].as_array().unwrap().iter()
             .filter_map(|op| op["function"]["body"]["fields"].as_array())
             .find(|fields| fields.len() == 2 && fields[0]["class"] == "DBSPCastExpression")
             .unwrap();
         let position = &fields[0]["source"];
         assert_eq!(fields[0]["type"]["mayBeNull"], true);
         assert_eq!(position["type"]["mayBeNull"], false);
-        assert_eq!(
-            position["function"]["path"]["components"][0]["identifier"],
-            "array_position_"
-        );
+        assert_eq!(position["function"]["path"]["components"][0]["identifier"], "array_position_");
         assert_eq!(position["arguments"][1]["class"], "DBSPCastExpression");
-        assert_eq!(
-            fields[1]["function"]["path"]["components"][0]["identifier"],
-            "array_contains_"
-        );
+        assert_eq!(fields[1]["function"]["path"]["components"][0]["identifier"], "array_contains_");
         assert_eq!(fields[1]["arguments"][1]["class"], "DBSPSomeExpression");
     }
 }
@@ -2028,18 +2013,10 @@ fn array_membership_preserves_comparison_width_and_nullable_keys() {
 fn array_search_widens_decimals_to_a_fresh_double_type() {
     let sql = "CREATE VIEW v AS SELECT ARRAY_CONTAINS(ARRAY[1.0,2.0],1e0) AS found;";
     let result = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    let args = doc["circuit"]["allOperators"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|op| op["function"]["body"]["fields"][0]["arguments"].as_array())
-        .unwrap();
+    let args = doc["circuit"]["allOperators"].as_array().unwrap().iter()
+        .find_map(|op| op["function"]["body"]["fields"][0]["arguments"].as_array()).unwrap();
     let common = &args[0]["type"]["typeArgs"][0];
     assert_eq!(common["class"], "DBSPTypeDouble");
     assert!(common.get("singleton").is_none());
@@ -2424,10 +2401,12 @@ fn projected_column_null_predicates_keep_nullable_inputs_and_fold_required_colum
         assert_eq!(fields[1]["source"]["class"], "DBSPIsNullExpression");
         assert_eq!(fields[2]["value"], false);
         if level == "0" {
-            assert!(map["provenance"]["relation"]["sql"]
-                .as_str()
-                .unwrap()
-                .contains("(`y` IS NULL) IS NULL"));
+            assert!(
+                map["provenance"]["relation"]["sql"]
+                    .as_str()
+                    .unwrap()
+                    .contains("(`y` IS NULL) IS NULL")
+            );
         }
     }
 }
@@ -2541,14 +2520,18 @@ fn quoted_column_references_preserve_case_and_diagnostic_spelling() {
     );
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let source = &doc["statements"].as_array().unwrap().last().unwrap()["source"];
-    assert!(source["diagnostic_text"]
-        .as_str()
-        .unwrap()
-        .contains(r#"SELECT (S."A" IS NULL), "S"."a""x""#));
-    assert!(source["statement_text"]
-        .as_str()
-        .unwrap()
-        .contains(r#"SELECT `S`.`A` IS NULL, `S`.`a"x`"#));
+    assert!(
+        source["diagnostic_text"]
+            .as_str()
+            .unwrap()
+            .contains(r#"SELECT (S."A" IS NULL), "S"."a""x""#)
+    );
+    assert!(
+        source["statement_text"]
+            .as_str()
+            .unwrap()
+            .contains(r#"SELECT `S`.`A` IS NULL, `S`.`a"x`"#)
+    );
     for invalid in [
         sql.replace(r#""A" IS"#, "a IS"),
         sql.replace(r#""S"."a""x""#, r#"s."a""x""#),
@@ -2571,23 +2554,11 @@ fn quoted_table_columns_resolve_by_name_and_preserve_catalog_spelling() {
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let metadata = &doc["circuit"]["metadata"];
     let fields = |kind: &str, name: &str| {
-        let table = metadata[kind]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|table| table["name"] == name)
-            .unwrap();
-        table["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|field| {
-                (
-                    field["name"].as_str().unwrap(),
-                    field["case_sensitive"].as_bool().unwrap(),
-                )
-            })
-            .collect::<Vec<_>>()
+        let table = metadata[kind].as_array().unwrap().iter()
+            .find(|table| table["name"] == name).unwrap();
+        table["fields"].as_array().unwrap().iter().map(|field| {
+            (field["name"].as_str().unwrap(), field["case_sensitive"].as_bool().unwrap())
+        }).collect::<Vec<_>>()
     };
     assert_eq!(fields("inputs", "t"), [("k", true), ("K", true)]);
     assert_eq!(fields("outputs", "v"), [("K", true), ("k", false)]);
@@ -2599,10 +2570,7 @@ fn variant_function_errors_point_to_the_call() {
         ("CREATE VIEW w AS SELECT TYPEOF(1);", "VARIANT"),
         ("CREATE VIEW w AS SELECT JSON_KEYS(1);", "VARIANT"),
         ("CREATE VIEW w AS SELECT JSON_OBJECT_KEYS();", "1 argument"),
-        (
-            "CREATE TABLE t(x BOOLEAN);\nCREATE VIEW w AS SELECT JSON_EACH_DATE(x) FROM t;",
-            "VARIANT",
-        ),
+        ("CREATE TABLE t(x BOOLEAN);\nCREATE VIEW w AS SELECT JSON_EACH_DATE(x) FROM t;", "VARIANT"),
         (
             "CREATE TABLE t(x BOOLEAN);\nCREATE VIEW w AS SELECT TYPEOF(x) FROM t;",
             "VARIANT",
@@ -2819,9 +2787,11 @@ fn inequality_exists_reuses_the_domain_and_scopes_nested_join_aliases() {
                     .find(|r| r["id"] == joins[0]["inputs"][0])
                     .unwrap();
                 assert_eq!(domain["inputs"][0], joins[1]["inputs"][1]);
-                assert!(join_sql
-                    .iter()
-                    .any(|sql| sql.contains("`t2`.`t1` <> `t1`.`t1`")));
+                assert!(
+                    join_sql
+                        .iter()
+                        .any(|sql| sql.contains("`t2`.`t1` <> `t1`.`t1`"))
+                );
             } else {
                 assert!(
                     join_sql
@@ -3227,14 +3197,8 @@ fn substr_converts_negative_indices_and_nullable_bounds_to_searched_case() {
     );
 
     let negative = fields("0", "SUBSTR('abc', -1) AS s");
-    assert_eq!(
-        negative[0]["arguments"][1]["negative"]["condition"]["opcode"],
-        "LT"
-    );
-    assert_eq!(
-        negative[0]["arguments"][1]["negative"]["positive"]["opcode"],
-        "ADD"
-    );
+    assert_eq!(negative[0]["arguments"][1]["negative"]["condition"]["opcode"], "LT");
+    assert_eq!(negative[0]["arguments"][1]["negative"]["positive"]["opcode"], "ADD");
 
     let wrapped = fields("2", "SUBSTR('😀abc', 1::BIGINT) AS s");
     assert_eq!(
@@ -3398,10 +3362,12 @@ fn retained_patterns_distinguish_untyped_nulls_and_keep_escape_arguments() {
     );
     assert_eq!(fields[2]["source"]["arguments"][2]["value"], "#");
     assert_eq!(fields[3]["arguments"][0]["value"], "😀");
-    assert!(map["provenance"]["relation"]["sql"]
-        .as_str()
-        .unwrap()
-        .contains("(_UTF-8'😀') LIKE (_UTF-8'😀')"));
+    assert!(
+        map["provenance"]["relation"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("(_UTF-8'😀') LIKE (_UTF-8'😀')")
+    );
 }
 
 #[test]
@@ -3516,15 +3482,9 @@ fn retained_math_calls_keep_pi_names_overloads_and_strict_nulls() {
         .unwrap();
     let fields = &map["function"]["body"]["fields"];
     let function = |field: &serde_json::Value| {
-        field["function"]["path"]["components"][0]["identifier"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        field["function"]["path"]["components"][0]["identifier"].as_str().unwrap().to_owned()
     };
-    assert_eq!(
-        checkpoint["calcite_plan"]["v"]["rels"][1]["fields"][0],
-        "pi"
-    );
+    assert_eq!(checkpoint["calcite_plan"]["v"]["rels"][1]["fields"][0], "pi");
     assert_eq!(function(&fields[0]), "pi");
     assert_eq!(function(&fields[1]), "log_d_d");
     assert_eq!(fields[1]["arguments"][0]["class"], "DBSPCastExpression");
@@ -3538,11 +3498,7 @@ fn null_casts_warn_at_the_token_that_omits_decimal_precision() {
     let sql = "CREATE VIEW v AS SELECT ROUND((NULL)::DECIMAL) AS v,\n    CAST(NULL AS /* type */ NUMERIC) AS n;";
     for level in ["0", "2"] {
         let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         let messages = checkpoint["diagnostics"]["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
@@ -4319,8 +4275,7 @@ fn comparison_coercions_preserve_ordered_strings_and_temporal_source_ranges() {
     for (root, fixed) in projections.iter().zip([true, false]) {
         let arg = expression(&expression(root)["kind"]["arguments"][0]);
         assert_eq!(
-            s1["table"]["type_table"]["types"][arg["ty"].as_u64().unwrap() as usize]["kind"]
-                ["fixed"],
+            s1["table"]["type_table"]["types"][arg["ty"].as_u64().unwrap() as usize]["kind"]["fixed"],
             fixed
         );
     }
@@ -4341,10 +4296,12 @@ fn ordering_arrays_of_records_reports_the_source_comparison() {
     assert_eq!(first["start_line_number"], 2);
     assert_eq!(first["start_column"], 25);
     assert_eq!(first["end_column"], 29);
-    assert!(first["message"]
-        .as_str()
-        .unwrap()
-        .contains("contain ROW values"));
+    assert!(
+        first["message"]
+            .as_str()
+            .unwrap()
+            .contains("contain ROW values")
+    );
 }
 
 #[test]

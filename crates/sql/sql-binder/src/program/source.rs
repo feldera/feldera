@@ -928,6 +928,37 @@ impl<'a> DeclarationTokens<'a> {
         self.token_range(&self.tokens)
     }
 
+    /// Preserve the user's expression in the separate SQL function body source.
+    pub(super) fn function_body_text(&self) -> Result<String, Failure> {
+        let body = self
+            .tokens
+            .iter()
+            .skip_while(|t| !matches!(&t.token, Token::Word(w) if w.keyword == Keyword::RETURNS))
+            .skip_while(|t| !matches!(&t.token, Token::Word(w) if w.keyword == Keyword::AS))
+            .nth(1)
+            .ok_or_else(|| unsupported("missing SQL function body"))?;
+        let start = body.span.start;
+        let end = self.tokens.last().expect("function body").span.end;
+        let byte_offset = |location: crate::Location| {
+            let line = self.lines.get(location.line.checked_sub(1)? as usize)?;
+            let column = line
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(line.len()))
+                .nth(location.column.checked_sub(1)? as usize)?;
+            // Each line borrows this submission; slice the original to preserve CR and CRLF.
+            line.as_ptr()
+                .addr()
+                .checked_sub(self.sql.as_ptr().addr())?
+                .checked_add(column)
+        };
+        byte_offset(start)
+            .zip(byte_offset(end))
+            .and_then(|(first, last)| self.sql.get(first..last))
+            .map(str::to_owned)
+            .ok_or_else(|| unsupported("invalid SQL function body range"))
+    }
+
     /// Locate the target type after AS or :: in a cast of a literal.
     pub(super) fn cast_type_position(&self, operand: &Expr) -> Result<Coordinates, Failure> {
         let span = self.literal_span(operand)?;

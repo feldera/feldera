@@ -3,7 +3,7 @@ use super::{
     computed::Computed, interval_count::cast, literal::ProjectedLiteral, split::SplitCall,
 };
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{Ids, RowLayout},
     view::reference,
     Error,
@@ -157,7 +157,7 @@ impl Field {
             Self::Column(i) => quote(column_name(schema, *i)?),
             Self::Computed(call) => call.sql(&|index, _| column_name(schema, index).map(quote))?,
             Self::ArrayTransform(call) => call.sql(|i| column_name(schema, i).map(quote))?,
-            Self::Array(array) => array.sql(&|i,_| column_name(schema,i).map(quote))?,
+            Self::Array(array) => array.sql(&|i, _| column_name(schema, i).map(quote))?,
             Self::ArraySlice(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Split(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Literal(value) => value.sql(),
@@ -172,7 +172,7 @@ impl Field {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
         output: &RowLayout<'_>,
         index: usize,
         position: &Value,

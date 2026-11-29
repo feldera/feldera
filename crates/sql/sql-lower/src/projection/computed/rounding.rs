@@ -1,7 +1,7 @@
 //! Numeric FLOOR, CEIL, ROUND and TRUNCATE retained in a projected expression.
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     integer::SignedInteger,
     source_table::{expression_range, Ids},
     values::scalar::ScalarLiteral,
@@ -153,7 +153,7 @@ impl RoundingCall {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
         call: &Computed,
     ) -> Result<Value, Error> {
         if self.simplifies_to_null() {

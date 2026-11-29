@@ -156,11 +156,7 @@ impl Engine {
 impl CompilationMode<'_> {
     /// Bind a file or the whole contents of standard input.
     pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
-        let sql = source.trim_end_matches('\n');
-        let mut starts = Vec::new();
-        let statements = feldera_sql_parser::parse_at_with_starts(sql, 0, |loc| starts.push(loc))
-            .map_err(parse_failure)?;
-        bind_statements(self.prelude()?, id, &statements, &starts, sql, true)
+        bind_source(self.prelude()?, id, source)
     }
 
     /// Preserve per-call statement boundaries and source lines across a batch.
@@ -203,6 +199,25 @@ impl CompilationMode<'_> {
 fn system_program() -> Result<Program, Failure> {
     serde_json::from_str(include_str!("system_catalog.json"))
         .map_err(|e| unsupported(format!("invalid compiler system catalog: {e}")))
+}
+
+/// Bind a CLI input in a compiler host that supplies its effective options.
+pub fn bind_sql_with_options(
+    options: CompilerOptions,
+    id: String,
+    source: &str,
+) -> Result<Program, Failure> {
+    let mut prelude = system_program()?;
+    prelude.context.options = options;
+    bind_source(prelude, id, source)
+}
+
+fn bind_source(prelude: Program, id: String, source: &str) -> Result<Program, Failure> {
+    let sql = source.trim_end_matches('\n');
+    let mut starts = Vec::new();
+    let statements = feldera_sql_parser::parse_at_with_starts(sql, 0, |loc| starts.push(loc))
+        .map_err(parse_failure)?;
+    bind_statements(prelude, id, &statements, &starts, sql, true)
 }
 
 /// Bind the original API submissions with the options captured for a runtime
@@ -269,7 +284,10 @@ fn bind_statements(
         [ParsedStatement::Upstream(statement), ..]
             if matches!(
                 statement.as_ref(),
-                Upstream::CreateTable(_) | Upstream::CreateView(_) | Upstream::Set(_)
+                Upstream::CreateTable(_)
+                    | Upstream::CreateView(_)
+                    | Upstream::CreateFunction(_)
+                    | Upstream::Set(_)
             ) =>
         {
             table::bind_parsed_table(id, prelude, statements, starts, sql, many)
@@ -365,6 +383,9 @@ fn bind_query(
         }
         crate::SetExpr::Select(select) if unnest::is_input(select) => {
             unnest::bind(program, select, tokens, &names.types)
+        }
+        crate::SetExpr::Select(select) if table::join::is_join(select) => {
+            table::join::bind(program, select, tokens, names, depth + 1)
         }
         crate::SetExpr::Select(select) if table::subquery::has_query_input(select) => {
             table::subquery::bind_derived(program, select, tokens, names, depth + 1)

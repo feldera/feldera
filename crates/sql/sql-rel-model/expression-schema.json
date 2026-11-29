@@ -821,7 +821,8 @@
         "day",
         "hour",
         "minute",
-        "second"
+        "second",
+        "millisecond"
       ]
     },
     "LambdaParameter": {

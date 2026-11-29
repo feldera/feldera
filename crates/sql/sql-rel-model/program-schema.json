@@ -1580,7 +1580,8 @@
         "day",
         "hour",
         "minute",
-        "second"
+        "second",
+        "millisecond"
       ]
     },
     "IoOptions": {

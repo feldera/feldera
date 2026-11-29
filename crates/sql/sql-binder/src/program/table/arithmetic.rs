@@ -318,6 +318,32 @@ impl Arithmetic<'_, '_> {
         } else {
             Default::default()
         };
+        // SQL's arithmetic operators associate to the left. Preserve the
+        // validated tree when a nested operand needs parentheses.
+        let precedence = |op: &str| match op {
+            "+" | "-" => 1,
+            "*" | "/" | "%" => 2,
+            _ => 3,
+        };
+        for (expr, pretty, diagnostic, right_operand) in [
+            (left, &mut left_pretty, &mut left_diagnostic, false),
+            (right, &mut right_pretty, &mut right_diagnostic, true),
+        ] {
+            match without_parentheses(expr).0 {
+                Expr::BinaryOp { op, .. } if symbol != "MOD" => {
+                    let child = precedence(&op.to_string());
+                    if child < precedence(symbol) || right_operand && child == precedence(symbol) {
+                        *pretty = format!("({pretty})");
+                    }
+                }
+                Expr::Function(_)
+                    if diagnostic.starts_with("(MOD(") && diagnostic.ends_with(')') =>
+                {
+                    *diagnostic = diagnostic[1..diagnostic.len() - 1].to_owned();
+                }
+                _ => {}
+            }
+        }
         let (pretty, diagnostic) = if symbol == "MOD" {
             (
                 format!("MOD({left_pretty}, {right_pretty})"),
@@ -341,13 +367,93 @@ impl Arithmetic<'_, '_> {
         &self,
         types: &mut TypeTable,
         expr: &Expr,
-        column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+        column: &dyn Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         preceding: Option<&Expr>,
     ) -> Result<(TableOperand, String, String), Failure> {
         let (inner, enclosing) = crate::program::without_parentheses(expr);
         if matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             let (input, pretty, diagnostic) = column(inner)?;
             return Ok((TableOperand::Column(input), pretty, diagnostic));
+        }
+        let nested = match inner {
+            Expr::BinaryOp { left, op, right } => {
+                Some(self.infix(types, [left, right], op, column, enclosing)?)
+            }
+            expr if let Some(Remainder {
+                operands,
+                function: Some(span),
+            }) = Remainder::parse(expr) =>
+            {
+                Some(self.modulo(
+                    types,
+                    &operands,
+                    column,
+                    self.tokens.call_position(span, enclosing)?,
+                )?)
+            }
+            _ => None,
+        };
+        if let Some(nested) = nested {
+            let (value, sql, diagnostic) = nested.expression;
+            return Ok((value.into(), sql, diagnostic));
+        }
+        if let Expr::Cast {
+            kind: CastKind::Cast,
+            expr: child,
+            data_type,
+            format: None,
+        } = inner
+            && matches!(
+                without_parentheses(child).0,
+                Expr::BinaryOp { .. }
+                    | Expr::Function(_)
+                    | Expr::Identifier(_)
+                    | Expr::CompoundIdentifier(_)
+            )
+        {
+            let (arg, pretty, diagnostic) = self.operand(types, child, column, None)?;
+            let (kind, spelling) = super::null_cast_type(data_type)?;
+            let source = &types.types[arg.ty().0 as usize];
+            if !matches!(
+                (&source.kind, &kind),
+                (
+                    TypeKind::Integer { signed: true, .. },
+                    TypeKind::Integer { signed: true, .. }
+                )
+            ) {
+                return Err(unsupported(
+                    "expected a cast between signed integer arithmetic operands",
+                ));
+            }
+            let value = if source.kind == kind {
+                arg
+            } else {
+                let nullable = source.nullable;
+                let ty = insert_type(
+                    types,
+                    SqlType {
+                        nullable,
+                        origin: Origin::Absent {},
+                        kind,
+                    },
+                );
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.CAST",
+                    arguments: vec![arg],
+                    ty,
+                    position: ObjectPosition::user(
+                        self.tokens
+                            .cast_position(self.tokens.literal_span(child)?, enclosing)?,
+                    ),
+                }
+                .into()
+            };
+            return Ok((
+                value,
+                spelling.cast(&pretty, true, false),
+                spelling.cast(&diagnostic, false, false),
+            ));
         }
         if !self.reduce_constants
             && let Some(value) = self.text_cast(types, inner, enclosing, preceding)?

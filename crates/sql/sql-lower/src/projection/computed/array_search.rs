@@ -4,7 +4,7 @@ mod coercion;
 
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::{array::ArrayArgument, interval_count::cast},
     source_table::{ColumnLayout, Ids},
     view::reference,
@@ -119,7 +119,7 @@ impl ArraySearch {
         ))
     }
 
-    fn lower_key(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
+    fn lower_key(&self, ids: &mut Ids, row: &mut dyn ExpressionInputs) -> Result<Value, Error> {
         let Some(layout) = &self.lift else {
             return self.key.lower(ids, row);
         };
@@ -182,7 +182,7 @@ impl ArraySearch {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let mut array = self.array.lower(ids, row, true)?;
         let mut key = self.lower_key(ids, row)?;

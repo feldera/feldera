@@ -1,6 +1,8 @@
 //! Lower binary string decoders. GUNZIP takes an unbounded VARBINARY.
 use super::{Computed, Operand};
-use crate::{Error, closure::RowParameter, projection::interval_count::cast, source_table::Ids};
+use crate::{
+    closure::ExpressionInputs, projection::interval_count::cast, source_table::Ids, Error,
+};
 use feldera_sql_rel_model::{
     expressions::ExprId,
     operators::BinaryText,
@@ -59,7 +61,7 @@ impl Decode {
         &self,
         ids: &mut Ids,
         expr: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let cast_binary = self.function == BinaryText::Gunzip
             && !matches!(

@@ -259,7 +259,7 @@ impl TypeTable {
                             IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month
                         )
                     };
-                    if start >= end || year_month(*start) != year_month(*end) {
+                    if start >= end || year_month(*start) != year_month(*end) || *end == IntervalUnit::Millisecond {
                         return invalid(
                             path,
                             "interval bounds must increase within one interval family",

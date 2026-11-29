@@ -172,7 +172,7 @@ pub(in crate::program::table) fn project<'a>(
                         },
                     )
                 }
-                ProjectValue::Call { .. } => {
+                ProjectValue::Call { .. } | ProjectValue::Function { .. } => {
                     return Err(unsupported("folding a computed projection over VALUES"));
                 }
             });

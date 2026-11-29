@@ -1,6 +1,6 @@
 //! Lower JSON conversions and VARIANT type inspection using the program's VARIANT representation.
 use super::{Call, Computed, Operand};
-use crate::{closure::RowParameter, source_table::Ids, values::scalar::ScalarLiteral, Error};
+use crate::{closure::ExpressionInputs, source_table::Ids, values::scalar::ScalarLiteral, Error};
 use feldera_sql_rel_model::{
     expression_objects::{ExpressionObject, ObjectKind},
     expressions::ExprId,
@@ -97,7 +97,7 @@ impl JsonCall {
         &self,
         ids: &mut Ids,
         computed: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         match &self.output {
             Output::Apply(name) => {

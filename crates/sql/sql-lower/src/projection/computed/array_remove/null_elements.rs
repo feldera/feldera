@@ -1,11 +1,11 @@
 //! Only a NULL search value can remove elements of a NULL ARRAY. Keep both
 //! argument evaluations in their original order when the key is computed.
 use super::{Computed, Operand};
-use crate::closure::RowParameter;
-use crate::{Error, source_table::Ids, view::reference};
+use crate::closure::ExpressionInputs;
+use crate::{source_table::Ids, view::reference, Error};
 use feldera_sql_ir::TypeKind;
 use feldera_sql_rel_model::types::TypeKind as SqlKind;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn null_literal(ids: &mut Ids) -> Value {
     let mut literal = ids.generated("DBSPNullLiteral");
@@ -19,7 +19,7 @@ pub(super) fn lower(
     overload: &str,
     mut array: Value,
     operand: &Operand,
-    row: &mut RowParameter,
+    row: &mut dyn ExpressionInputs,
     nullable_key: bool,
 ) -> Result<Value, Error> {
     // A discarded literal must never become the defining occurrence of a

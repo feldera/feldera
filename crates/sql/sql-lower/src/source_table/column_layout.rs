@@ -276,6 +276,10 @@ impl ColumnLayout {
         matches!(self.class, CircuitType::Double | CircuitType::Real)
     }
 
+    pub(crate) fn is_timestamp(&self) -> bool {
+        self.class == CircuitType::Timestamp
+    }
+
     pub(crate) fn is_null_type(&self) -> bool {
         self.class == CircuitType::Null
     }

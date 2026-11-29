@@ -389,7 +389,7 @@ pub(super) fn reduce<'a>(
             continue;
         }
         match value {
-            ProjectValue::Constant(_) => {}
+            ProjectValue::Constant(_) | ProjectValue::Function { .. } => {}
             ProjectValue::Column(ProjectInput { field, ty }) => {
                 if let Some(integer) = known(*field) {
                     changes.substituted.push(index);

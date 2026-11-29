@@ -12,13 +12,13 @@ use super::{
 };
 use crate::{Select, SetExpr, check_select_clauses, program::bind_query};
 use feldera_sql_rel_model::{relation_metadata::Hint, relation_properties::Properties};
-use hints::apply_derived_hint;
+pub(super) use hints::apply_derived_hint;
 use sqlparser_064::ast::{Distinct, TableAliasColumnDef, TableFactor, TableWithJoins};
 use std::collections::HashSet;
 
 pub(in crate::program) fn has_query_input(select: &Select) -> bool {
-    matches!(select.from.as_slice(), [TableWithJoins { relation: TableFactor::Derived { subquery, .. }, .. }]
-        if subquery.with.is_some() || !matches!(subquery.body.as_ref(), SetExpr::Values(_)))
+    matches!(select.from.as_slice(), [TableWithJoins { relation: TableFactor::Derived { subquery, .. }, joins }]
+        if joins.is_empty() && (subquery.with.is_some() || !matches!(subquery.body.as_ref(), SetExpr::Values(_))))
 }
 
 pub(in crate::program) fn bind_derived(
@@ -28,25 +28,36 @@ pub(in crate::program) fn bind_derived(
     names: &mut QueryContext,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
-    let [
-        TableWithJoins {
-            relation:
-                TableFactor::Derived {
-                    lateral: false,
-                    subquery,
-                    alias,
-                    sample: None,
-                },
-            joins,
-        },
-    ] = select.from.as_slice()
-    else {
+    let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
         return Err(unsupported("expected a derived query"));
     };
-    if !joins.is_empty() || alias.as_ref().is_some_and(|a| a.at.is_some()) {
-        return Err(unsupported(
-            "unsupported derived query join or positional alias",
-        ));
+    if !joins.is_empty() {
+        return Err(unsupported("expected a single derived query"));
+    }
+    let (qualifier, from, mut query) = bind_input(program, relation, tokens, names, depth)?;
+    project(program, select, tokens, &qualifier, from, &mut query, names)?;
+    query.kind = "SELECT";
+    Ok(query)
+}
+
+pub(super) fn bind_input(
+    program: &mut Program,
+    factor: &TableFactor,
+    tokens: &DeclarationTokens<'_>,
+    names: &mut QueryContext,
+    depth: usize,
+) -> Result<(String, QueryText, BoundQuery), Failure> {
+    let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias,
+        sample: None,
+    } = factor
+    else {
+        return Err(unsupported("expected an inline, non-lateral query"));
+    };
+    if alias.as_ref().is_some_and(|a| a.at.is_some()) {
+        return Err(unsupported("positional alias over a derived query"));
     }
     let (qualifier, spelling) = names.derived_alias(alias.as_ref());
     let mut query = bind_query(program, subquery, tokens, names, depth)?;
@@ -68,17 +79,7 @@ pub(in crate::program) fn bind_derived(
             columns.diagnostic
         ),
     };
-    project(
-        program,
-        select,
-        tokens,
-        &qualifier.name,
-        from,
-        &mut query,
-        names,
-    )?;
-    query.kind = "SELECT";
-    Ok(query)
+    Ok((qualifier.name, from, query))
 }
 
 pub(super) fn column_aliases(
@@ -141,11 +142,6 @@ pub(super) fn project(
     context: &mut QueryContext,
 ) -> Result<(), Failure> {
     check_select_clauses(select, true)?;
-    if select.selection.is_some() {
-        return Err(unsupported(
-            "WHERE over a derived query requires filter placement",
-        ));
-    }
     let sqlparser_064::ast::GroupByExpr::Expressions(groups, _) = &select.group_by else {
         return Err(unsupported("expected ordinary grouping expressions"));
     };
@@ -214,6 +210,47 @@ pub(super) fn project(
         })
     };
     let filtered_join = selects_filtered_join(&select.from[0].relation);
+    if let Some(expr) = &select.selection {
+        let predicate =
+            super::filter::bind_columns(program, expr, scope.spelling(), tokens, |expr| {
+                scope.bind(expr)
+            })?;
+        let (pretty, diagnostic) = predicate.render();
+        query.text.pretty.push_str(&format!("\nWHERE {pretty}"));
+        query
+            .text
+            .diagnostic
+            .push_str(&format!("\nWHERE {diagnostic}"));
+        let original = query.relation;
+        query.projection_history.attach(program, original);
+        apply_derived_hint(program, original, hint()?, filtered_join);
+        let original_row = program.producers.relations[original as usize].row;
+        let (value, _, _) = predicate.into_scalar(&mut program.table.type_table);
+        let filtered =
+            crate::program::graph::append_filter_on(program, original, original_row, &value);
+        let row = crate::program::projected_row(program, &query.fields);
+        query.relation = if let Some(mut aggregate) = aggregate {
+            let input =
+                super::aggregate::AggregateInput::relation(program, filtered, columns.len());
+            aggregate.render_grouping(&mut query.text);
+            let root = aggregate.append(program, input, row, &fields, None)?.0;
+            query.warnings.append(&mut aggregate.warnings);
+            root
+        } else if identity {
+            filtered
+        } else {
+            crate::program::graph::append_project_on(
+                program,
+                filtered,
+                original_row,
+                row,
+                fields.iter().map(|f| &f.value),
+            )
+        };
+        query.projection_history = Default::default();
+        return Ok(());
+    }
+
     if let Some(mut aggregate) = aggregate {
         if !matches!(
             program.properties.relations[query.relation as usize].fields,
@@ -344,7 +381,7 @@ pub(super) fn project(
     Ok(())
 }
 
-fn selects_filtered_join(input: &TableFactor) -> bool {
+pub(super) fn selects_filtered_join(input: &TableFactor) -> bool {
     let TableFactor::Derived { subquery, .. } = input else {
         return false;
     };

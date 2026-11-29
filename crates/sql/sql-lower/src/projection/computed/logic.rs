@@ -3,8 +3,8 @@
 
 use super::{search::IntegerRange, Computed, Operand};
 use crate::{
-    closure::RowParameter, projection::interval_count::cast, source_table::Ids, view::reference,
-    Error,
+    closure::ExpressionInputs, projection::interval_count::cast, source_table::Ids,
+    view::reference, Error,
 };
 use feldera_sql_rel_model::{
     expressions::ExprId,
@@ -113,7 +113,7 @@ impl Logic {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         call: &Computed,
     ) -> Result<Value, Error> {
         let mut terms = Vec::with_capacity(self.operands.len());

@@ -1,7 +1,7 @@
 //! Lower the character SPLIT overloads over columns and retained literals.
 use super::{computed::function_path, literal::ProjectedLiteral};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{expression_range, ColumnLayout, Ids},
     Error,
 };
@@ -127,7 +127,7 @@ impl SplitCall {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        parameter: &mut RowParameter,
+        parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         let mut arguments = Vec::with_capacity(self.arguments.len());
         for arg in &self.arguments {

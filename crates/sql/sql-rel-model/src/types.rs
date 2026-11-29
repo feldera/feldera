@@ -393,6 +393,7 @@ pub enum IntervalUnit {
     Hour,
     Minute,
     Second,
+    Millisecond,
 }
 
 impl IntervalUnit {
@@ -405,6 +406,7 @@ impl IntervalUnit {
         match self {
             Self::Week => Self::Day,
             Self::Quarter => Self::Month,
+            Self::Millisecond => Self::Second,
             field => field,
         }
     }
@@ -420,6 +422,7 @@ impl IntervalUnit {
             Hour => "HOUR",
             Minute => "MINUTE",
             Second => "SECOND",
+            Millisecond => "MILLISECOND",
         }
     }
 
@@ -455,6 +458,7 @@ impl IntervalUnit {
             Year | Month => &[Year, Month],
             Quarter => &[Quarter],
             Week => &[Week],
+            Millisecond => &[Millisecond],
             Day | Hour | Minute | Second => &[Day, Hour, Minute, Second],
         };
         let first = family.iter().position(|unit| *unit == self)?;

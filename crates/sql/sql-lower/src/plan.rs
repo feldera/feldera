@@ -9,7 +9,7 @@ use feldera_sql_rel_model::{
     statements::Statement,
     types::TypeKind,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 /// Write the profiler's query plan for supported bound relational operators.

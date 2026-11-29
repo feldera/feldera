@@ -33,7 +33,10 @@ pub(super) fn number_relations(
         }
         queue.extend(&relations[i].inputs);
     }
-    if context.pruned_projects || !context.set_branches.is_empty() {
+    if context.pruned_projects
+        || !context.set_branches.is_empty()
+        || !context.discarded_join_inputs.is_empty()
+    {
         use feldera_sql_rel_model::input_producers::RelationForm;
         for (id, relation) in relations.iter().enumerate() {
             let removed = match relation.form {
@@ -43,11 +46,11 @@ pub(super) fn number_relations(
                 | RelationForm::LogicalProject => context.set_branches.contains(&(id as u32)),
                 _ => false,
             };
-            if !visited[id] && !removed {
+            if !visited[id] && !removed && !context.discarded_join_inputs.contains(&(id as u32)) {
                 return Err(unsupported("relational rewrite lost an input"));
             }
         }
-        if !context.set_branches.is_empty() {
+        if !context.set_branches.is_empty() || !context.discarded_join_inputs.is_empty() {
             prune::scans(program, &visited);
         }
         program

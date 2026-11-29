@@ -1,7 +1,7 @@
 //! Lower Calcite's strict math functions to sqllib's DOUBLE overloads.
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     projection::interval_count::cast,
     source_table::{ColumnLayout, Ids},
     Error,
@@ -113,7 +113,7 @@ impl MathCall {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         call: &Computed,
     ) -> Result<Value, Error> {
         if self.always_null {

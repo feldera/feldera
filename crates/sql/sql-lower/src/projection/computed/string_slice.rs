@@ -2,7 +2,7 @@
 
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     integer::runtime_i32_cast,
     projection::interval_count::cast,
     source_table::{ColumnLayout, Ids},
@@ -88,7 +88,7 @@ impl SliceCall {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         call: &Computed,
     ) -> Result<Value, Error> {
         if call.result.is_null_type() {

@@ -246,7 +246,13 @@ pub(super) fn bind_columns(
     tokens: &DeclarationTokens<'_>,
     column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
 ) -> Result<Predicate, Failure> {
-    if program.context.options.language.optimization_level < 2 {
+    let inner = crate::program::without_parentheses(expression).0;
+    let simple_bounds = |e: &Expr| {
+        comparison::Comparison::parse(crate::program::without_parentheses(e).0).is_some()
+    };
+    let mixed_conjunction = matches!(inner, Expr::BinaryOp { left, op: BinaryOperator::And, right }
+        if !simple_bounds(left) || !simple_bounds(right));
+    if program.context.options.language.optimization_level < 2 || mixed_conjunction {
         bind_before_reduction(program, expression, spelling, tokens, column)
     } else {
         bind_predicate(program, expression, spelling, tokens, column)

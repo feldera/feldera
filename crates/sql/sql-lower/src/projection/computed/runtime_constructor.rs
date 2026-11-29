@@ -1,7 +1,7 @@
 //! Lower sqllib constructors that convert integer arguments before the call.
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     integer::runtime_i32_cast,
     projection::{interval_count::cast, literal::ProjectedLiteral},
     source_table::{ColumnLayout, Ids},
@@ -146,7 +146,7 @@ impl RuntimeConstructor {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         match &self.emission {
             Emission::NullTime => Ok(null_time(ids)),
@@ -178,7 +178,7 @@ impl RuntimeConstructor {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Vec<Value>, Error> {
         self.arguments
             .iter()
@@ -218,6 +218,19 @@ fn argument_cast(
         (TypeKind::Float { .. }, true) => Ok((None, "d")),
         (TypeKind::Decimal { .. }, true) => Ok((None, "SqlDecimal")),
         _ => Ok((runtime_i32_cast(ty)?, "i32")),
+    }
+}
+
+pub(super) fn null_datetime(ids: &mut Ids, timestamp: bool) -> Value {
+    if timestamp {
+        null_literal(
+            ids,
+            CircuitType::Timestamp,
+            "TIMESTAMP",
+            "DBSPTimestampLiteral",
+        )
+    } else {
+        null_time(ids)
     }
 }
 

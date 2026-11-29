@@ -1,6 +1,6 @@
 //! Calcite renders a point set as IN and expands it to an OR of comparisons.
 use crate::{
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{ColumnLayout, Ids},
     values::{scalar::ScalarLiteral, type_name},
     view::reference,
@@ -110,7 +110,7 @@ impl TextPoints {
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
         position: &Value,
     ) -> Result<Value, Error> {
         let nullable = row.field_nullable(self.field)?;

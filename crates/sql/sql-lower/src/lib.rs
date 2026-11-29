@@ -6,6 +6,7 @@
 
 mod closure;
 mod filter;
+mod functions;
 mod grouping;
 mod integer;
 mod join;
@@ -150,6 +151,16 @@ pub fn lower_program(
         if !statement.source().visible || matches!(statement, Statement::SetOption { .. }) {
             continue;
         }
+        if let Statement::CreateFunction { function, .. } = statement {
+            functions::declare(
+                &mut checkpoint,
+                &mut precision_warnings,
+                &mut ids,
+                program,
+                *function,
+            )?;
+            continue;
+        }
         // Scalar and collection aliases have already been resolved at each
         // use site. Only struct declarations create a DBSP item.
         if let Statement::CreateType {
@@ -275,7 +286,9 @@ pub fn lower_program(
                 Statement::CreateView { root, .. }
                     if matches!(
                         program.properties.relations[root.relation as usize].fields,
-                        Properties::Values { .. } | Properties::Project { .. } | Properties::Uncollect { .. }
+                        Properties::Values { .. }
+                            | Properties::Project { .. }
+                            | Properties::Uncollect { .. }
                     ) =>
                 {
                     source_table::range(0, 0, 0, 0)

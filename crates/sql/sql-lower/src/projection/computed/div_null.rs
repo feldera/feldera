@@ -1,12 +1,12 @@
 //! DIV_NULL uses the SQL quotient type for its result. DBSP chooses operand
 //! types independently, including the unit used for interval arithmetic.
-use super::{Computed, Operand, cast};
+use super::{cast, Computed, Operand};
 use crate::{
-    Error,
-    closure::RowParameter,
+    closure::ExpressionInputs,
     source_table::{ColumnLayout, Ids},
     values::scalar::ScalarLiteral,
     view::reference,
+    Error,
 };
 use feldera_sql_rel_model::{
     expressions::ExprId,
@@ -89,7 +89,7 @@ impl Division {
         &self,
         ids: &mut Ids,
         call: &Computed,
-        row: &mut RowParameter,
+        row: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         if let Operation::Null(ty) = &self.operation {
             let literal = ScalarLiteral::resolve(ty, &LiteralValue::Null {})?;
