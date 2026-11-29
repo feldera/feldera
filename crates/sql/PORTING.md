@@ -386,6 +386,17 @@ and retractions. In the frozen corpus, 16 newly supported programs and 12
 programs with corrected single-quoted alias text matched direct Java,
 independent S2 lowering and S3 replay in classic and Gen-2.
 
+On `a310c83ef`, 20 alternating measured pairs on an Apple M5 Pro compiled
+the shipped Q17 SQL and linked a classic release executable. After two
+warmup pairs, direct Java took 9.883 s median and 10.013 s empirical p95.
+The supervised Rust front end, Rust JNI optimizer passes and remaining
+Java passes and printer took 9.676 s median and 9.765 s p95. The median
+within-pair difference was −0.209 s (95% paired bootstrap interval −0.322
+to −0.132 s). SQL compilation alone took 0.795 s and 0.509 s median,
+respectively. All 22 pairs matched on compiler artifacts and the Cargo
+lockfile. Each build recompiled the 15 generated crates with warm
+dependencies. The linked executables each passed all six snapshots.
+
 For an outer join, Rust retains the validated output nullability when a
 WHERE predicate reduces the physical join to an inner or one-sided join.
 It keeps `IS NULL` and `IS TRUE` on the joined rows when they read a
