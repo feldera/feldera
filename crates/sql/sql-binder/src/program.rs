@@ -762,6 +762,9 @@ fn constant_call(
     }
     if let Expr::Array(array) = expr {
         let position = tokens.scalar_array_position(expr, enclosing)?;
+        if array.empty_closing_bracket.is_some() {
+            return Err(tokens.compilation_error(position, "Require at least 1 argument".into()));
+        }
         if let Ok(literals) = array::LiteralArray::parse(array) {
             return literals
                 .projection(program, tokens, expr, enclosing, fold)
@@ -866,6 +869,7 @@ fn constant_call(
             op,
             &arguments,
             position()?,
+            tokens,
             batch,
             |program, arg| {
                 if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {

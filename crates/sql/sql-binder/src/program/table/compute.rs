@@ -10,10 +10,7 @@ use crate::{
 use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
-    operators::{
-        ArrayReduction, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest,
-        nullable_array_element,
-    },
+    operators::{ArrayReduction, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -340,16 +337,28 @@ pub(super) fn projection(
                 evaluation_failed = bound.evaluation_failed;
                 bound.expression
             } else if let Some(operation) = ArrayReduction::named(&name) {
-                let &[arg] = arguments.as_slice() else {
-                    return Err(unsupported("expected one array operand"));
-                };
+                use crate::program::array::reduction;
+                let range = tokens.call_position(function.name.span(), enclosing)?;
+                // Name resolution precedes overload selection in the validator.
+                for arg in &arguments {
+                    let (operand, _) = crate::program::without_parentheses(arg);
+                    if let Expr::Identifier(name) = operand
+                        && crate::unsupported_niladic(operand).is_none()
+                        && crate::program::math::bare_pi(operand).is_none()
+                        && column(operand).is_err()
+                    {
+                        return Err(tokens.compilation_error(
+                            tokens.coordinates(name.span)?,
+                            format!("Column '{}' not found in any table", name.value),
+                        ));
+                    }
+                }
+                let arg = reduction::argument(operation, &arguments, tokens, &range)?;
                 let (input, pretty, diagnostic) = column(arg)?;
-                let result = nullable_array_element(types, input.ty)
-                    .ok_or_else(|| unsupported("expected a scalar array element"))?;
+                let result = reduction::result_type(operation, types, input.ty, tokens, &range)?;
                 let decimal = matches!(result.kind, TypeKind::Decimal { .. });
                 let ty = insert_type(types, result);
-                let position =
-                    ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
+                let position = ObjectPosition::user(range);
                 let call = ProjectValue::Call {
                     registry: CALCITE,
                     key: operation.key(),

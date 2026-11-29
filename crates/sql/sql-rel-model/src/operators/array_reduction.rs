@@ -24,6 +24,19 @@ impl ArrayReduction {
         }
     }
 
+    pub fn result(
+        self,
+        types: &crate::TypeTable,
+        operand: crate::TypeId,
+    ) -> Option<crate::types::SqlType> {
+        let ty = types.types.get(operand.0 as usize)?;
+        if self == Self::Element && matches!(ty.kind, crate::types::TypeKind::Null {}) {
+            Some(ty.clone())
+        } else {
+            super::nullable_array_element(types, operand)
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Element => "SqlStdOperatorTable.ELEMENT",

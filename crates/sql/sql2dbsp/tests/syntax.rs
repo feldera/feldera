@@ -1260,6 +1260,33 @@ fn array_reductions_preserve_nullable_results_and_element_cardinality_errors() {
 }
 
 #[test]
+fn array_reduction_reports_the_argument_that_failed_validation() {
+    for (expr, bad_sql) in [
+        ("ELEMENT(NULL)", None),
+        ("ARRAY_MIN(NULL)", Some("ARRAY_MIN(NULL)")),
+        ("ARRAY_MAX((ARRAY[]))", Some("(ARRAY[])")),
+        (
+            "ELEMENT(((CAST(ARRAY() AS UUID ARRAY))))",
+            Some("((CAST(ARRAY() AS UUID ARRAY)))"),
+        ),
+    ] {
+        let sql = format!("CREATE VIEW v AS SELECT {expr} AS x;");
+        let output = invoke_with_args(&["--preview", "-"], &sql);
+        let preview: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if let Some(bad_sql) = bad_sql {
+            let start = sql.find(bad_sql).unwrap();
+            assert_eq!(preview["status"], "error");
+            let error = &preview["messages"][0];
+            assert_eq!(error["error_type"], "Compilation error");
+            assert_eq!(error["start_column"], start + 1);
+            assert_eq!(error["end_column"], start + bad_sql.len());
+        } else {
+            assert_eq!(preview["status"], "bound");
+        }
+    }
+}
+
+#[test]
 fn decimal_projection_truncates_toward_zero_and_preserves_siblings_on_overflow() {
     for (literal, fits) in [("-1.29", true), ("-100", false)] {
         let sql = format!("CREATE VIEW v AS SELECT {literal}::DECIMAL(2,1), 2+3;");

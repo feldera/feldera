@@ -53,7 +53,7 @@ pub(in crate::program) fn bind(
     let cast_name = tokens.prefix_keyword(name, &[Keyword::CAST])?;
     if matches!(types.types[component.0 as usize].kind, TypeKind::Uuid {}) {
         return Err(tokens.compilation_error(
-            tokens.call_position(cast_name, 0)?,
+            tokens.call_position(cast_name, outer)?,
             "Cast function cannot convert value of type UNKNOWN NOT NULL ARRAY NOT NULL to type UUID ARRAY NOT NULL".into(),
         ));
     }

@@ -63,11 +63,7 @@ pub(super) fn allows(expression: &Expr) -> bool {
             CeilFloorKind::DateTimeField(_) => true,
             CeilFloorKind::Scale(_) => false,
         },
-        Array(ArrayLiteral {
-            elem: _,
-            named,
-            quoted_spans: _,
-        }) => *named,
+        Array(ArrayLiteral { named, .. }) => *named,
         Prefixed { prefix, .. } => known_charset(&prefix.value),
         Identifier(_)
         | CompoundIdentifier(_)

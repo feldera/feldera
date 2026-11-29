@@ -564,6 +564,16 @@ impl<'a> DeclarationTokens<'a> {
         enclosing: usize,
     ) -> Result<Span, Failure> {
         use sqlparser_064::ast::Spanned;
+        if let Some(close) = &array.empty_closing_bracket {
+            let index = self
+                .tokens
+                .partition_point(|token| token.span.start < close.0.span.start);
+            let open = index
+                .checked_sub(if array.named { 2 } else { 1 })
+                .and_then(|i| self.tokens.get(i))
+                .ok_or_else(|| unsupported("missing opening ARRAY bracket"))?;
+            return self.parenthesized_span(open.span.union(&close.0.span), enclosing);
+        }
         let elements = array.span();
         let first = self
             .tokens

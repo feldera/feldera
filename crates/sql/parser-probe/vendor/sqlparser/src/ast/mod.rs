@@ -545,6 +545,10 @@ pub struct Array {
     /// `true` for  `ARRAY[..]`, `false` for `[..]`
     pub named: bool,
 
+    /// Closing bracket of an empty constructor, which has no element span.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub empty_closing_bracket: Option<Box<AttachedToken>>,
+
     /// Source positions when the elements came from a quoted array literal.
     pub quoted_spans: Option<Box<QuotedArraySpans>>,
 }

@@ -1,17 +1,22 @@
 //! Bind ELEMENT, ARRAY_MIN and ARRAY_MAX over constant array expressions.
 use crate::{
     Expr, Failure,
-    program::{ConstantFolding, ConstantOperand, graph, source::SqlDisplay},
+    program::{
+        ConstantFolding, ConstantOperand, graph,
+        source::{DeclarationTokens, SqlDisplay},
+    },
     unsupported,
 };
 use feldera_sql_rel_model::{
+    TypeId, TypeTable,
     expression_objects::ExpressionObjects,
     expressions::ExprId,
     literals::{LiteralValue, compare_scalars},
-    operators::{ArrayReduction, ArrayTransform, OperatorObject, nullable_array_element},
+    operators::{ArrayReduction, ArrayTransform, OperatorObject},
     program::Program,
     relation_metadata::Coordinates,
-    types::TypeKind,
+    type_name::{Spelling, format_type},
+    types::{SqlType, TypeKind},
 };
 use std::cmp::Ordering;
 
@@ -115,22 +120,64 @@ fn evaluate(
     Ok(Some(selected.cloned().unwrap_or(LiteralValue::Null {})))
 }
 
+pub(in crate::program) fn argument<'a>(
+    op: ArrayReduction,
+    args: &[&'a Expr],
+    tokens: &DeclarationTokens,
+    position: &Coordinates,
+) -> Result<&'a Expr, Failure> {
+    match args {
+        [arg] => Ok(arg),
+        _ => Err(tokens.compilation_error(
+            position.clone(),
+            format!(
+                "Invalid number of arguments to function '{}'. Was expecting 1 arguments",
+                op.name()
+            ),
+        )),
+    }
+}
+
+pub(in crate::program) fn result_type(
+    op: ArrayReduction,
+    types: &TypeTable,
+    input: TypeId,
+    tokens: &DeclarationTokens,
+    position: &Coordinates,
+) -> Result<SqlType, Failure> {
+    if let Some(result) = op.result(types, input) {
+        return Ok(result);
+    }
+    if matches!(
+        types.types[input.0 as usize].kind,
+        TypeKind::Array { .. } | TypeKind::Multiset { .. }
+    ) {
+        return Err(unsupported("structured array or multiset element"));
+    }
+    let ty = format_type(types, input, Spelling::Compact).map_err(unsupported)?;
+    let name = op.name();
+    let signatures = if op == ArrayReduction::Element {
+        "'ELEMENT(<MULTISET>)'\n'ELEMENT(<ARRAY>)'".into()
+    } else {
+        format!("'{name}(<ARRAY>)'")
+    };
+    Err(tokens.compilation_error(position.clone(), format!("Cannot apply '{name}' to arguments of type '{name}(<{ty}>)'. Supported form(s): {signatures}")))
+}
+
 pub(in crate::program) fn bind(
     program: &mut Program,
     op: ArrayReduction,
     args: &[&Expr],
     position: Coordinates,
+    tokens: &DeclarationTokens,
     batch: ConstantFolding<'_>,
     operand: impl FnOnce(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
-    let &[array] = args else {
-        return Err(unsupported("expected one array operand"));
-    };
+    let array = argument(op, args, tokens, &position)?;
     let checkpoint = graph::ExpressionCheckpoint::new(program);
     let array = operand(program, array)?;
     let types = &mut program.table.type_table;
-    let result = nullable_array_element(types, array.ty)
-        .ok_or_else(|| unsupported("expected a scalar array element"))?;
+    let result = result_type(op, types, array.ty, tokens, &position)?;
     let value = if let ConstantFolding::Enabled(failed) = batch {
         evaluate(&program.expressions, op, array.root, &result.kind, failed)?
     } else {
