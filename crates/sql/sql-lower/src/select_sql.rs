@@ -191,6 +191,15 @@ impl SelectSql {
         ))
     }
 
+    pub(super) fn add_window_column(&mut self, sql: String) {
+        self.expressions.push(SqlExpression {
+            text: sql,
+            precedence: u8::MAX,
+            qualified_column: None,
+        });
+        self.aliases += 1;
+    }
+
     pub(super) fn alias_count(&self) -> usize {
         self.aliases
     }

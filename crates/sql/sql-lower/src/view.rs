@@ -539,6 +539,7 @@ impl<'a> Query<'a> {
     ) -> Result<Stream, Error> {
         let program = self.program;
         match program.properties.relations[root as usize].fields {
+            Properties::Window { .. } => super::window::lower(checkpoint, self, ids, schema, root),
             Properties::Uncollect { .. } => {
                 super::uncollect::lower(checkpoint, self, ids, schema, root)
             }

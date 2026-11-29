@@ -21,7 +21,7 @@ fn comparator_type(edit: &mut CircuitEditor, site: NodeId, text: &str) -> Result
     edit.type_id(ty)
 }
 
-pub(super) fn empty_comparator(
+pub fn empty_comparator(
     edit: &mut CircuitEditor,
     site: NodeId,
     row: TypeId,
@@ -36,7 +36,7 @@ pub(super) fn empty_comparator(
     )
 }
 
-pub(super) fn field_comparator(
+pub fn field_comparator(
     edit: &mut CircuitEditor,
     site: NodeId,
     source: ExpressionId,

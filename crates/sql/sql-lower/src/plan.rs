@@ -138,6 +138,11 @@ fn describe(program: &Program, id: u32) -> Result<Value, Error> {
         Properties::Aggregate { group, groups, .. } if groups.as_slice() == [group.as_slice()] => {
             node["group"] = json!(group);
         }
+        Properties::Window { .. } => {
+            node["window#0"] = super::window::Rank::resolve(program, id)?
+                .description()
+                .into();
+        }
         Properties::Set { all } => node["all"] = (*all).into(),
         _ => {
             return Err(Error(format!(

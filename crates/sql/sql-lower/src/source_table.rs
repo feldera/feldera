@@ -234,6 +234,15 @@ impl<'a> RowLayout<'a> {
         Ok(Self { schema, columns })
     }
 
+    pub(super) fn tuple_spelling(&self) -> String {
+        let fields = self
+            .columns
+            .iter()
+            .map(|(ty, _)| ty.display(Repr::Tuple))
+            .collect::<Vec<_>>();
+        format!("Tup{}<{}>", fields.len(), fields.join(", "))
+    }
+
     pub(super) fn structure(&self, ids: &mut Ids, position: &Value) -> Value {
         self.struct_type(ids, position, false)
     }

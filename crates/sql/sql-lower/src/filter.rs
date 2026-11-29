@@ -29,7 +29,7 @@ pub(super) fn over_relation(program: &Program, id: u32) -> bool {
         program.properties.relations[id as usize].fields,
         Properties::Filter { .. }
     ) && matches!(program.producers.relations[id as usize].inputs.as_slice(), &[child]
-            if matches!(program.properties.relations[child as usize].fields, Properties::Join { .. } | Properties::Project { .. } | Properties::Values { .. } | Properties::Aggregate { .. }))
+            if matches!(program.properties.relations[child as usize].fields, Properties::Join { .. } | Properties::Project { .. } | Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Window { .. }))
 }
 
 fn field_name(schema: &CatalogSchema, index: usize) -> Result<String, Error> {

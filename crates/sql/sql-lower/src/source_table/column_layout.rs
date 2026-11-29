@@ -316,7 +316,7 @@ impl ColumnLayout {
         }
     }
 
-    fn display(&self, repr: Repr) -> Cow<'_, str> {
+    pub(super) fn display(&self, repr: Repr) -> Cow<'_, str> {
         if repr == Repr::Struct {
             return Cow::Borrowed(&self.short);
         }

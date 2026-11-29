@@ -21,6 +21,7 @@ mod system;
 mod uncollect;
 mod values;
 mod view;
+mod window;
 
 pub use plan::query_plan;
 

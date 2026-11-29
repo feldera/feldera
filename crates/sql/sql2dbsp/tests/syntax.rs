@@ -4360,3 +4360,32 @@ fn nullable_scalar_calls_preserve_the_value_shared_with_nullif() {
         condition["source"]["left"]["id"]
     );
 }
+
+#[test]
+fn row_number_lowers_partition_order_and_rank_into_the_circuit() {
+    let sql = "CREATE TABLE t(account INT, updated BIGINT, seen BIGINT);
+        CREATE VIEW v AS SELECT t.*, ROW_NUMBER() OVER
+        (PARTITION BY account ORDER BY COALESCE(updated, seen) DESC NULLS LAST) AS rn FROM t;";
+    let result = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let operators = checkpoint["circuit"]["allOperators"].as_array().unwrap();
+    let i = operators
+        .iter()
+        .position(|op| op["class"] == "DBSPRowNumberOperator")
+        .unwrap();
+    assert_eq!(operators[i - 2]["class"], "DBSPMapIndexOperator");
+    assert_eq!(operators[i - 1]["class"], "DBSPDifferentiateOperator");
+    assert_eq!(operators[i + 1]["class"], "DBSPIntegrateOperator");
+    assert_eq!(operators[i + 2]["class"], "DBSPDeindexOperator");
+    let comparator = &operators[i]["function"];
+    assert_eq!(comparator["fieldNo"], 3);
+    assert_eq!(comparator["ascending"], false);
+    assert_eq!(comparator["nullsFirst"], false);
+    let index = &operators[i - 2]["function"]["body"]["fields"][0]["fields"];
+    assert_eq!(index[0]["fieldNo"], 0);
+}
