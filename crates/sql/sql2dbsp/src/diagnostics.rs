@@ -2,7 +2,7 @@
 
 use feldera_sql_source::SourceRange;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::error::Error;
 
 #[derive(Deserialize)]
@@ -66,6 +66,20 @@ pub fn syntax(sql: &str) -> Result<Option<Value>, Box<dyn Error>> {
     Ok(Some(message))
 }
 
+pub(super) fn binding_messages(
+    sql: &str,
+    failure: &feldera_sql_binder::Failure,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    if failure.is_parse_error() {
+        Ok(syntax(sql)?.into_iter().collect())
+    } else {
+        Ok(failure
+            .compiler_diagnostics()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()?)
+    }
+}
+
 /// Advisory front-end result for editors. A valid SQL construct outside the
 /// binder's coverage needs a different verdict from a located compiler error.
 pub fn preview(sql: &str) -> Result<Value, Box<dyn Error>> {
@@ -74,14 +88,7 @@ pub fn preview(sql: &str) -> Result<Value, Box<dyn Error>> {
             Ok(json!({"advisory":true, "status":"bound", "schema":schema, "messages":messages}))
         }
         Err(failure) => {
-            let messages: Vec<_> = if failure.is_parse_error() {
-                syntax(sql)?.into_iter().collect()
-            } else {
-                failure
-                    .compiler_diagnostics()
-                    .map(serde_json::to_value)
-                    .collect::<Result<_, _>>()?
-            };
+            let messages = binding_messages(sql, &failure)?;
             if messages.is_empty() {
                 Ok(
                     json!({"advisory":true, "status":"unsupported", "reason":failure.to_string(), "messages":[]}),

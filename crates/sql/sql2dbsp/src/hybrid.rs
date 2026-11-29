@@ -1,12 +1,15 @@
-//! Run the Java front end, the isolated Rust S3 worker and the classic Java
+//! Run the selected SQL front end, the isolated Rust S3 worker and the classic Java
 //! printer as one compilation. Only a completed attempt becomes visible.
+mod frontend;
 mod package;
 mod supervise;
+
+pub(super) use frontend::run as run_frontend;
 
 use self::supervise::Supervisor;
 use crate::worker::Failure;
 use feldera_sql_binder::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,20 +22,30 @@ use std::{
     time::Duration,
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Frontend {
+    #[default]
+    Java,
+    Rust,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Workspace {
     crate_name: String,
     runtime_sources: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     java_classpath: String,
     producer_commit: String,
     runtime_abi: String,
     engine: Engine,
+    #[serde(default)]
+    frontend: Frontend,
     sql: PathBuf,
     slots: PathBuf,
     deadline_ms: u64,
@@ -44,8 +57,8 @@ struct Request {
     #[serde(default)]
     enterprise: bool,
     /// The caller has established that this revision has no retained state.
-    #[serde(default)]
-    allow_stateless_java_fallback: bool,
+    #[serde(default, alias = "allow_stateless_java_fallback")]
+    allow_stateless_fallback: bool,
 }
 
 /// An error with no path of its own, such as a pipe or signal failure.
@@ -102,6 +115,41 @@ fn messages(file: &Path) -> Result<Value, Failure> {
 }
 
 impl Request {
+    fn read(manifest: &Path) -> io::Result<Self> {
+        let invalid_request = |reason: &dyn std::fmt::Display| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid hybrid request {}: {reason}", manifest.display()),
+            )
+        };
+        let file = File::open(manifest).map_err(|e| invalid_request(&e))?;
+        if file.metadata()?.len() > 1024 * 1024 {
+            return Err(invalid_request(&"the file exceeds one MiB"));
+        }
+        let request: Self = serde_json::from_reader(file).map_err(|e| invalid_request(&e))?;
+        let rejected_field = [
+            (
+                "producer_commit is empty",
+                request.producer_commit.trim().is_empty(),
+            ),
+            (
+                "runtime_abi is empty",
+                request.runtime_abi.trim().is_empty(),
+            ),
+            ("deadline_ms is zero", request.deadline_ms == 0),
+            (
+                "the gen2 engine does not accept a workspace",
+                matches!(request.engine, Engine::Gen2) && request.workspace.is_some(),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(reason, is_rejected)| is_rejected.then_some(reason));
+        if let Some(reason) = rejected_field {
+            return Err(invalid_request(&reason));
+        }
+        Ok(request)
+    }
+
     fn jvm(&self, rust_passes: bool) -> Result<Command, Failure> {
         let mut command = Command::new("java");
         if rust_passes {
@@ -216,12 +264,15 @@ impl Request {
     }
 
     fn front_args(&self, scratch: &Path) -> Vec<OsString> {
-        let mut args = vec![
-            self.sql.clone().into(),
+        let mut args: Vec<OsString> = match self.frontend {
+            Frontend::Java => vec![self.sql.clone().into()],
+            Frontend::Rust => vec!["--read-s2".into(), scratch.join("frontend/s2.json").into()],
+        };
+        args.extend([
             "--write-s3".into(),
             scratch.join("front.s3.json").into(),
             "--noRust".into(),
-        ];
+        ]);
         if self.workspace.is_some() {
             args.extend(["-o".into(), scratch.into()]);
         }
@@ -288,6 +339,9 @@ impl Request {
                 .arg(out.join("dataflow.json"))
                 .args(self.output_args(out)?);
             return self.run_java(supervisor, &mut command, &scratch.join("java.log"));
+        }
+        if self.frontend == Frontend::Rust {
+            frontend::compile(self, supervisor, scratch)?;
         }
         let needs_printer = matches!(self.engine, Engine::Classic) && !self.ir_only;
         if needs_printer && self.rust_optimizer_passes {
@@ -408,36 +462,10 @@ fn file_digest(supervisor: &Supervisor, path: &Path) -> Result<[u8; 32], Failure
 }
 
 pub(super) fn run(manifest: &Path, attempt: &Path) -> io::Result<ExitCode> {
-    let invalid_request = |reason: &dyn std::fmt::Display| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid hybrid request {}: {reason}", manifest.display()),
-        )
-    };
-    let file = File::open(manifest).map_err(|e| invalid_request(&e))?;
-    if file.metadata()?.len() > 1024 * 1024 {
-        return Err(invalid_request(&"the file exceeds one MiB"));
-    }
-    let request: Request = serde_json::from_reader(file).map_err(|e| invalid_request(&e))?;
-    let rejected_field = [
-        (
-            "producer_commit is empty",
-            request.producer_commit.is_empty(),
-        ),
-        ("runtime_abi is empty", request.runtime_abi.is_empty()),
-        ("deadline_ms is zero", request.deadline_ms == 0),
-        (
-            "the gen2 engine does not accept a workspace",
-            matches!(request.engine, Engine::Gen2) && request.workspace.is_some(),
-        ),
-    ]
-    .into_iter()
-    .find_map(|(reason, is_rejected)| is_rejected.then_some(reason));
-    if let Some(reason) = rejected_field {
-        return Err(invalid_request(&reason));
-    }
+    let mut request = Request::read(manifest)?;
     fs::create_dir(attempt)?;
     let mut ready = tempfile::tempdir_in(attempt)?;
+    let requested_frontend = request.frontend;
     let mut family = "hybrid";
     let mut attempts = 0;
     let mut hashes = serde_json::Map::new();
@@ -460,16 +488,21 @@ pub(super) fn run(manifest: &Path, attempt: &Path) -> io::Result<ExitCode> {
         package_sha256 = package.and_then(package::Package::verified_digest);
         let messages = match first {
             Err(failure @ (Failure::Internal(_) | Failure::Limit(_)))
-                if request.allow_stateless_java_fallback =>
+                if request.allow_stateless_fallback =>
             {
                 supervisor.remaining()?;
                 ready = tempfile::tempdir_in(attempt)?;
                 let scratch = tempfile::tempdir_in(attempt)?;
                 let (status, reason, _) = failure.fields();
                 fallback_reason = Some(json!({"status": status, "reason": reason}));
-                family = "java";
+                let java_only = request.frontend == Frontend::Java;
+                if java_only {
+                    family = "java";
+                } else {
+                    request.frontend = Frontend::Java;
+                }
                 attempts += 1;
-                request.attempt(&supervisor, scratch.path(), ready.path(), true)
+                request.attempt(&supervisor, scratch.path(), ready.path(), java_only)
             }
             result => result,
         }?;
@@ -489,6 +522,9 @@ pub(super) fn run(manifest: &Path, attempt: &Path) -> io::Result<ExitCode> {
         "producer_commit":request.producer_commit,"runtime_abi":request.runtime_abi,
         "rust_optimizer_passes":family == "hybrid" && request.rust_optimizer_passes,
         "engine":request.engine,"status":status,"reason":reason,"messages":messages,"attempts":attempts,"artifacts":hashes});
+    if requested_frontend == Frontend::Rust {
+        record["frontend"] = json!(request.frontend);
+    }
     if let Some(reason) = fallback_reason {
         record["fallback_reason"] = reason;
     }
@@ -548,6 +584,7 @@ mod tests {
             ("Optimizer resource limit", "resource_limit"),
             ("S3 export failed", "resource_limit"),
             ("S3 replay failed", "resource_limit"),
+            ("S2 replay failed", "internal_error"),
             ("Error reading file", "internal_error"),
             ("Compiler error", "internal_error"),
             ("Error parsing SQL", "sql_error"),

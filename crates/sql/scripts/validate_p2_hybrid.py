@@ -14,7 +14,8 @@ import time
 import tomllib
 
 
-def check_sql_error(compiler, classpath, directory, name, program, expected, *, engine="classic"):
+def check_sql_error(compiler, classpath, directory, name, program, expected, *, engine="classic",
+                    frontend="java", rust_optimizer_passes=True):
     sql = directory / f"{name}-error.sql"
     sql.write_text(program)
     reference = directory / f"{name}-java.json"
@@ -30,12 +31,14 @@ def check_sql_error(compiler, classpath, directory, name, program, expected, *, 
     request = directory / f"{name}-request.json"
     request.write_text(json.dumps(dict(java_classpath=classpath, engine=engine, sql=str(sql),
         producer_commit="p3-check", runtime_abi="p3-check", slots=str(directory / "slots"),
-        deadline_ms=60000, rust_optimizer_passes=True, allow_stateless_java_fallback=True)))
+        deadline_ms=60000, frontend=frontend, rust_optimizer_passes=rust_optimizer_passes,
+        allow_stateless_fallback=True)))
     attempt = directory / f"{name}-attempt"
     probe = subprocess.run([compiler, "--hybrid", request, attempt], timeout=65)
     result = json.loads((attempt / "result/result.json").read_bytes())
     if (probe.returncode == 0 or result["status"] != "sql_error" or result["messages"] != messages
-            or result["attempts"] != 1 or result["compiler"] != "hybrid" or result["artifacts"]):
+            or result["attempts"] != 1 or result["compiler"] != "hybrid" or result["artifacts"]
+            or result.get("frontend", "java") != frontend):
         raise ValueError(f"Hybrid {name} diagnostic or terminal outcome differs from direct Java")
     return messages
 
@@ -64,7 +67,7 @@ def check_replay_limits(classpath, directory, source):
             assert "without --rust-optimizer-passes" in errors[0]["message"], errors
 
 
-def validate(compiler, comparator, classpath, directory, lateness=False, rust_optimizer_passes=False):
+def validate(compiler, comparator, classpath, directory, lateness=False, rust_optimizer_passes=False, rust_frontend=False):
     directory.mkdir()
     slots = directory / "slots"
     source = directory / "program.sql"
@@ -154,6 +157,20 @@ def validate(compiler, comparator, classpath, directory, lateness=False, rust_op
     sql = finish(start("invalid", sql=str(bad), allow_stateless_java_fallback=True), "invalid", "sql_error")
     assert sql["attempts"] == 1 and any(m["warning"] is False for m in sql["messages"])
 
+    if rust_frontend:
+        candidate = finish(start("rust-workspace", frontend="rust", workspace=workspace),
+                           "rust-workspace", "ok")
+        assert candidate["frontend"] == "rust" and candidate["attempts"] == 1
+        compare_files("rust-workspace", candidate, direct_workspace, workspace_files)
+        candidate = finish(start("rust-gen2", engine="gen2", frontend="rust"), "rust-gen2", "ok")
+        compare_files("rust-gen2", candidate, directory / "gen2-java",
+                      {"schema.json", "dataflow.json", "circuit.json"})
+        error, = check_sql_error(compiler, classpath, directory, "surrogate",
+                                 r'CREATE VIEW v AS SELECT 1 AS U&"\D800";',
+                                 "unpaired UTF-16 surrogate", frontend="rust",
+                                 rust_optimizer_passes=rust_optimizer_passes)
+        assert (error["error_type"], error["start_column"], error["end_column"]) == ("Error parsing SQL", 30, 38)
+
     if rust_optimizer_passes:
         defaults = directory / "temporal-defaults.sql"
         defaults.write_text("""CREATE TABLE t (
@@ -197,27 +214,36 @@ def validate(compiler, comparator, classpath, directory, lateness=False, rust_op
                             f"CREATE TABLE t(x BIGINT ARRAY);\nCREATE VIEW v AS {query};",
                             "NOW() is not supported inside a lambda expression")
 
-    # Hold Java at an ordinary input read so the process cannot finish before cancellation.
+    # Hold the selected front end at an ordinary input read until cancellation.
     with tempfile.TemporaryDirectory() as local:
         pipe = Path(local) / "pending.sql"
         os.mkfifo(pipe)
-        limited = finish(start("deadline", sql=str(pipe), deadline_ms=250), "deadline", "resource_limit")
-        assert limited["attempts"] == 1
-        child = start("cancelled", sql=str(pipe), allow_stateless_java_fallback=True)
-        end = time.monotonic() + 10
-        while not list((directory / "cancelled").glob("*/front.log")):
-            if child.poll() is not None or time.monotonic() >= end:
-                raise RuntimeError("Compiler failed to start its Java stage")
-            time.sleep(.01)
-        child.send_signal(signal.SIGTERM)
-        cancelled = finish(child, "cancelled", "cancelled")
-        assert cancelled["attempts"] == 1
+        for frontend in (["java", "rust"] if rust_frontend else ["java"]):
+            name = f"{frontend}-deadline"
+            limited = finish(start(name, sql=str(pipe), deadline_ms=250, frontend=frontend,
+                                   allow_stateless_fallback=True), name, "resource_limit")
+            assert limited["attempts"] == 1
+            name = f"{frontend}-cancelled"
+            child = start(name, sql=str(pipe), frontend=frontend, allow_stateless_fallback=True)
+            end = time.monotonic() + 10
+            log = "bind.log" if frontend == "rust" else "front.log"
+            while not list((directory / name).glob(f"*/{log}")):
+                if child.poll() is not None or time.monotonic() >= end:
+                    raise RuntimeError(f"Compiler failed to start its {frontend} front end")
+                time.sleep(.01)
+            child.send_signal(signal.SIGTERM)
+            cancelled = finish(child, name, "cancelled")
+            assert cancelled["attempts"] == 1
     missing = str(directory / "absent-compiler.jar")
     primary = finish(start("stateful", java_classpath=missing), "stateful", "internal_error")
     assert primary["compiler"] == "hybrid" and primary["attempts"] == 1
     retried = finish(start("retry", java_classpath=missing, allow_stateless_java_fallback=True),
                      "retry", "internal_error")
     assert retried["compiler"] == "java" and retried["attempts"] == 2
+    if rust_frontend:
+        retry = finish(start("rust-retry", frontend="rust", java_classpath=missing,
+                             allow_stateless_fallback=True), "rust-retry", "internal_error")
+        assert (retry["compiler"], retry["frontend"], retry["attempts"]) == ("hybrid", "java", 2)
 
     check_replay_limits(classpath, directory, source)
     options = os.environ.get("JAVA_TOOL_OPTIONS", "")
@@ -254,7 +280,8 @@ def validate(compiler, comparator, classpath, directory, lateness=False, rust_op
         env = dict(os.environ, FELDERA_TEST_OPTIMIZER_MAX_BYTES="16")
         check_recovery("recovered-native", env, directory / "classic-java",
                        {"schema.json", "dataflow.json", "circuit.rs", "stubs.rs"}, "OptimizerOrder input")
-    return {"classic_workspace_bytes": True, "gen2_canonical_ir": True, "schema_and_dataflow": True,
+    return {**({"rust_frontend_workspace_and_gen2": True} if rust_frontend else {}),
+            "classic_workspace_bytes": True, "gen2_canonical_ir": True, "schema_and_dataflow": True,
             "sql_error_terminal": True, "deadline_terminal": True, "cancellation_terminal": True,
             "validated_artifact_digests": True, "stateful_fallback_refused": True,
             "stateless_retry_bounded": True, "stateless_retry_matches_direct_java": True,
@@ -269,7 +296,8 @@ if __name__ == "__main__":
     parser.add_argument("--comparator", required=True, type=Path)
     parser.add_argument("--classpath", required=True)
     parser.add_argument("--rust-optimizer-passes", action="store_true")
+    parser.add_argument("--rust-frontend", action="store_true", help="also verify Rust binding and lowering in the worker")
     parser.add_argument("--lateness", action="store_true", help="retain a watermark for the checkpoint test")
     args = parser.parse_args()
-    checks = validate(args.compiler.resolve(), args.comparator.resolve(), args.classpath, args.output.resolve(), args.lateness, args.rust_optimizer_passes)
+    checks = validate(args.compiler.resolve(), args.comparator.resolve(), args.classpath, args.output.resolve(), args.lateness, args.rust_optimizer_passes, args.rust_frontend)
     (args.output / "complete.json").write_text(json.dumps(checks, indent=2) + "\n")

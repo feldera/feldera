@@ -79,7 +79,7 @@ pub fn lower_program(
     ] {
         checkpoint["options"]["languageOptions"][key] = options["languageOptions"][key].clone();
     }
-    for key in ["gen2", "runtimePath", "emitJsonErrors"] {
+    for key in ["gen2", "runtimePath", "emitJsonErrors", "enterprise"] {
         checkpoint["options"]["ioOptions"][key] = options["ioOptions"][key].clone();
     }
     let multi_crates = !program.context.options.io.crates.is_empty();

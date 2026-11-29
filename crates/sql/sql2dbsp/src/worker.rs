@@ -10,7 +10,8 @@ use std::{
     process::ExitCode,
 };
 
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Failure {
     Internal(String),
     Limit(String),
@@ -39,6 +40,7 @@ impl Failure {
                     return Err(Self::Limit(format!("{kind}: {message}")));
                 }
                 "Error reading file"
+                | "S2 replay failed"
                 | "Compiler error"
                 | "This is a bug in the compiler (please report it to the developers)" => {
                     return Err(Self::Internal(format!("{kind}: {message}")));

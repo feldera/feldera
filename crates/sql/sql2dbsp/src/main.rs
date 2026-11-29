@@ -367,6 +367,14 @@ fn main() -> ExitCode {
     }
     #[cfg(unix)]
     if let [mode, manifest, attempt] = args.as_slice() {
+        if mode == "--frontend-worker" {
+            return hybrid::run_frontend(Path::new(manifest), Path::new(attempt)).unwrap_or_else(
+                |error| {
+                    eprintln!("could not complete the Rust front end: {error}");
+                    ExitCode::from(2)
+                },
+            );
+        }
         if mode == "--hybrid" {
             return hybrid::run(Path::new(manifest), Path::new(attempt)).unwrap_or_else(|error| {
                 eprintln!("could not complete hybrid compilation: {error}");

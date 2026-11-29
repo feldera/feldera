@@ -233,12 +233,9 @@ impl Supervisor {
                     Some(libc::SIGXFSZ | libc::SIGKILL) => {
                         Err(Failure::Limit(format!("compiler terminated by {status}")))
                     }
-                    Some(libc::SIGABRT) if rust_worker && allocation_failed(stderr)? => {
-                        Err(Failure::Limit(
-                            "S3 worker memory allocation failed. Compile with the Java optimizer"
-                                .into(),
-                        ))
-                    }
+                    Some(libc::SIGABRT) if rust_worker && allocation_failed(stderr)? => Err(
+                        Failure::Limit("Rust compiler worker memory allocation failed".into()),
+                    ),
                     Some(_) => Err(Failure::Internal(format!(
                         "compiler terminated by {status}"
                     ))),
