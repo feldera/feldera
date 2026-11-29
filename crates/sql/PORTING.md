@@ -104,6 +104,14 @@ The five column-pattern matrices had 819 matches and 24 refusals. Both
 compilers agreed on the string returned by `TYPEOF(NULL)`, the Boolean
 `UNKNOWN` default, array reversal with shared input, and CR/LF source spans.
 The default Gen-2 profile lowered 3,549 programs.
+
+At `0d29ba528`, Rust lowered 3,499 of the 8,571 classic programs. All 3,457
+executable cases passed across 3,806 input commands in 79 batches, including
+64 expected runtime errors. The other 42 cases were compile-only. The 105
+newly accepted programs matched Java's S2 circuits and checkpoint envelopes.
+All 3,394 previously accepted checkpoints retained identical bytes. Across
+nine directed join matrices, 1,910 cases matched and 215 were refused. The
+default Gen-2 profile continued to lower 3,549 programs.
 [Rust front-end runtime results](evidence/p5-classic-frontend-runtime.json)
 
 To reproduce the measurement, supply the frozen JSONL population, the classic
