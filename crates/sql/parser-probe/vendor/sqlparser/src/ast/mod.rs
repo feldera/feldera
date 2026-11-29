@@ -544,6 +544,22 @@ pub struct Array {
 
     /// `true` for  `ARRAY[..]`, `false` for `[..]`
     pub named: bool,
+
+    /// Source positions when the elements came from a quoted array literal.
+    pub quoted_spans: Option<Box<QuotedArraySpans>>,
+}
+
+/// A quoted array is parsed from a second input stream.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct QuotedArraySpans {
+    /// `ARRAY` through the closing quote in the containing statement.
+    pub source: Span,
+    /// Braces in the decoded string, in UTF-16 columns with eight-column tabs.
+    pub braces: Span,
+    /// Extent of the operands in the same coordinates as `braces`.
+    pub operands: Span,
 }
 
 impl fmt::Display for Array {

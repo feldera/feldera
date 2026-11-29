@@ -18,7 +18,6 @@ use feldera_sql_rel_model::{
     source::Origin,
     types::{SqlType, TypeKind},
 };
-use sqlparser_064::ast::Spanned;
 use std::collections::HashSet;
 
 pub(in crate::program) fn bind(
@@ -52,7 +51,7 @@ pub(in crate::program) fn bind(
             apply(operation, &mut array)?;
             array.emit(program, ObjectPosition::Absent {})?
         } else {
-            let location = tokens.scalar_array_position(arg.span(), enclosing)?;
+            let location = tokens.scalar_array_position(arg, enclosing)?;
             let (argument, input) = array.emit(program, ObjectPosition::user(location))?;
             let ty = result_type(operation, &mut program.table.type_table, input)?;
             let root = graph::append_constant_call(

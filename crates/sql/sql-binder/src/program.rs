@@ -584,7 +584,7 @@ fn constant_call(
     }
     if let Expr::Array(array) = expr {
         return array::LiteralArray::parse(array)?
-            .projection(program, tokens, expr.span(), enclosing, fold)
+            .projection(program, tokens, expr, enclosing, fold)
             .map(Some);
     }
     if let Expr::Substring {

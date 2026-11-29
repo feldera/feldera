@@ -132,6 +132,15 @@ pub struct Coordinates {
     pub quoted: bool,
 }
 
+impl Coordinates {
+    /// Include an operand in a call's inclusive parser range.
+    pub fn cover(&mut self, other: &Self) {
+        (self.line, self.column) = (self.line, self.column).min((other.line, other.column));
+        (self.end_line, self.end_column) =
+            (self.end_line, self.end_column).max((other.end_line, other.end_column));
+    }
+}
+
 type Result<T> = std::result::Result<T, ValidationError>;
 pub(crate) fn require(value: bool, message: &'static str) -> Result<()> {
     if value {

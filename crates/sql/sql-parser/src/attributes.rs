@@ -8,13 +8,17 @@ use sqlparser_064::{
     tokenizer::{Token, TokenWithSpan},
 };
 
+pub(super) fn binary_digits(text: &str) -> &str {
+    text.trim_matches(['x', 'X', '\''])
+}
+
 pub(super) fn validate_tokens(tokens: &mut [TokenWithSpan]) -> Result<(), ParserError> {
     // Calcite's StringLiteral production trims every x, X and quote from
     // both ends, not just the literal prefix. Preserve that legacy behavior:
     // X'Ax' parses as X'A'; its odd length is rejected later by validation.
     for token in tokens.iter_mut() {
         if let Token::HexStringLiteral(value) = &mut token.token {
-            *value = value.trim_matches(['x', 'X', '\'']).to_owned();
+            *value = binary_digits(value).to_owned();
         }
     }
     let tokens: Vec<_> = tokens

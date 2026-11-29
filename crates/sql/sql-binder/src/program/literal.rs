@@ -303,6 +303,11 @@ impl Cell {
                 let (value, kind, sql) = match &lit.value {
                     Value::Number(digits, false) => return Self::number(digits, false),
                     Value::Null => (LiteralValue::Null {}, TypeKind::Null {}, "NULL".into()),
+                    Value::Unknown => (
+                        LiteralValue::Null {},
+                        TypeKind::Boolean {},
+                        "UNKNOWN".into(),
+                    ),
                     Value::Boolean(v) => (
                         LiteralValue::Boolean { value: *v },
                         TypeKind::Boolean {},

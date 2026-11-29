@@ -31,6 +31,18 @@ impl SourceRange {
             && self.end_column > 0
     }
 
+    /// Convert one-based UTF-16 columns with an exclusive end, as supplied by
+    /// Calcite's parser for a decoded literal.
+    pub fn from_utf16_span(start: (u64, u64), end: (u64, u64)) -> Option<Self> {
+        let range = Self {
+            start_line_number: start.0.try_into().ok()?,
+            start_column: start.1.try_into().ok()?,
+            end_line_number: end.0.try_into().ok()?,
+            end_column: end.1.checked_sub(1)?.try_into().ok()?,
+        };
+        (range.is_valid() && start < end).then_some(range)
+    }
+
     /// Convert a parser span with one-based character columns and an exclusive end.
     pub fn from_character_span(lines: &[&str], start: (u64, u64), end: (u64, u64)) -> Option<Self> {
         fn offset(lines: &[&str], (line, column): (u64, u64)) -> Option<(i32, i32)> {
@@ -77,6 +89,28 @@ impl SourceRange {
 
     /// Decorate the named source lines using the compiler's public snippet format.
     pub fn snippet(self, lines: &[&str]) -> Result<String, &'static str> {
+        self.render_snippet(lines, None)
+    }
+
+    /// A decoded SQL literal uses its own line and column coordinates. Its
+    /// underline can extend past the corresponding line of the outer SQL.
+    pub fn decoded_literal_snippet(self, lines: &[&str]) -> Result<String, &'static str> {
+        // Each input byte advances at most one eight-column tab stop.
+        let max_column = lines
+            .iter()
+            .map(|line| line.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(8)
+            .saturating_add(1);
+        self.render_snippet(lines, Some(max_column))
+    }
+
+    fn render_snippet(
+        self,
+        lines: &[&str],
+        max_column: Option<usize>,
+    ) -> Result<String, &'static str> {
         let mut text = String::new();
         if !self.is_valid() {
             return Ok(text);
@@ -97,7 +131,9 @@ impl SourceRange {
             let end = self.end_column as usize;
             // Calcite columns are UTF-16 code units, inclusive, with one extra
             // position at end-of-line. Check the range before allocating padding.
-            if end <= column || end > lines[first].encode_utf16().count() + 1 {
+            if end <= column
+                || end > max_column.unwrap_or_else(|| lines[first].encode_utf16().count() + 1)
+            {
                 return Err("invalid column range in checkpoint diagnostic");
             }
             if first > 0 && first + 1 == lines.len() {

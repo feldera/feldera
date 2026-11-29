@@ -15,7 +15,28 @@ pub(super) fn located(message: impl Into<String>, span: Span) -> ParserError {
     ParserError::Located {
         message: message.into(),
         diagnostic_class: None,
+        utf16_columns: false,
         span,
+    }
+}
+
+/// A literal was recognized but its value is invalid. Calcite preserves the
+/// literal's position even when a containing production parses a second stream.
+pub(super) fn invalid_literal(message: impl Into<String>, span: Span) -> ParserError {
+    ParserError::Located {
+        message: message.into(),
+        span,
+        diagnostic_class: Some("Error parsing SQL"),
+        utf16_columns: false,
+    }
+}
+
+pub(super) fn decoded(message: impl Into<String>, span: Span) -> ParserError {
+    ParserError::Located {
+        message: message.into(),
+        span,
+        diagnostic_class: None,
+        utf16_columns: true,
     }
 }
 
@@ -107,6 +128,13 @@ pub(super) fn invalid_operator(parser: &Parser, prefix: bool) -> Option<ParserEr
 
 // JavaCC recognizes the JDBC escape prefixes {d, {t, {ts and {fn as one
 // token, even at the start of a longer word. Only ASCII spaces may intervene.
+pub(super) fn jdbc_prefix(text: &str) -> Option<&'static str> {
+    ["ts", "fn", "d", "t"].into_iter().find(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
+}
+
 fn error_token_span(tokens: &[TokenWithSpan], index: usize) -> Span {
     let first = &tokens[index];
     if first.token == Token::DoubleEq {
@@ -124,19 +152,11 @@ fn error_token_span(tokens: &[TokenWithSpan], index: usize) -> Span {
             span,
         }) = next
         {
-            if word.quote_style.is_none() {
-                for prefix in ["ts", "fn", "d", "t"] {
-                    if word
-                        .value
-                        .get(..prefix.len())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-                    {
-                        return Span::new(
-                            first.span.start,
-                            Location::new(span.start.line, span.start.column + prefix.len() as u64),
-                        );
-                    }
-                }
+            if let Some(prefix) = jdbc_prefix(&word.value).filter(|_| word.quote_style.is_none()) {
+                return Span::new(
+                    first.span.start,
+                    Location::new(span.start.line, span.start.column + prefix.len() as u64),
+                );
             }
         }
     }
@@ -149,6 +169,8 @@ pub struct SyntaxDiagnostic {
     pub message: String,
     pub span: Option<Span>,
     pub error_type: &'static str,
+    /// The parser supplied UTF-16 columns from a decoded literal.
+    pub utf16_columns: bool,
 }
 
 /// Inspect syntax independently of name resolution. Recursion-limit failures
@@ -160,11 +182,13 @@ pub fn syntax_diagnostic(sql: &str) -> Result<Option<SyntaxDiagnostic>, ParserEr
         Err(ParserError::Located {
             message,
             diagnostic_class,
+            utf16_columns,
             span,
         }) => {
             return Ok(Some(SyntaxDiagnostic {
                 message,
                 span: Some(span),
+                utf16_columns,
                 error_type: diagnostic_class.unwrap_or("Error parsing SQL"),
             }));
         }
@@ -204,6 +228,7 @@ pub fn syntax_diagnostic(sql: &str) -> Result<Option<SyntaxDiagnostic>, ParserEr
         message,
         span,
         error_type: "Error parsing SQL",
+        utf16_columns: false,
     }))
 }
 

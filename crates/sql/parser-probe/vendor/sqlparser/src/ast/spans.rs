@@ -1949,10 +1949,14 @@ impl Spanned for Array {
     fn span(&self) -> Span {
         let Array {
             elem,
-            named: _, // bool
+            quoted_spans,
+            ..
         } = self;
 
-        union_spans(elem.iter().map(|i| i.span()))
+        quoted_spans.as_ref().map_or_else(
+            || union_spans(elem.iter().map(|i| i.span())),
+            |quoted| quoted.source,
+        )
     }
 }
 

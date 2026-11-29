@@ -90,12 +90,12 @@ pub(super) fn bind(
     if let Some(expr) = default {
         let literal = Cell::parse(expr)?;
         let target = &program.table.type_table.types[ty.0 as usize];
+        let expr_kind = crate::program::without_parentheses(expr).0;
         if !literal.value.fits_scalar_column(target)
             || literal.needs_non_bmp_wrapper()
-            || matches!(
-                crate::program::without_parentheses(expr).0,
-                Expr::Cast { .. } | Expr::Identifier(_)
-            )
+            || matches!(expr_kind, Expr::Cast { .. } | Expr::Identifier(_))
+            // The Java catalog cannot export a BOOLEAN UNKNOWN default.
+            || matches!(expr_kind, Expr::Value(v) if v.value == sqlparser_064::ast::Value::Unknown)
         {
             return Err(unsupported(format!(
                 "unsupported DEFAULT for column {}",

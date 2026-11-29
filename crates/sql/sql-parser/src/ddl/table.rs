@@ -181,6 +181,7 @@ fn column(parser: &mut Parser) -> Result<ColumnDef, ParserError> {
         if let Some((problem, first)) = repeated {
             return Err(ParserError::Located {
                 diagnostic_class: Some("Compilation error"),
+                utf16_columns: false,
                 message: format!("Column '{}' {problem}", name.value),
                 span: first.union(&parser.get_current_token().span),
             });

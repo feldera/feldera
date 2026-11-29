@@ -23,10 +23,7 @@ use feldera_sql_rel_model::{
     source::Origin,
     types::{Cardinality, IntegerWidth, Precision, SqlType, TypeKind},
 };
-use sqlparser_064::{
-    ast::{Array, Spanned},
-    tokenizer::Span,
-};
+use sqlparser_064::ast::Array;
 
 pub(super) struct LiteralArray {
     cells: Vec<Cell>,
@@ -150,13 +147,13 @@ impl LiteralArray {
         &self,
         program: &mut Program,
         tokens: &DeclarationTokens<'_>,
-        span: Span,
+        expr: &Expr,
         enclosing: usize,
         fold: bool,
     ) -> Result<ConstantOperand, Failure> {
         let mut display = SqlDisplay::atom(self.render(true, true)?);
         display.diagnostic = self.render(false, true)?;
-        let position = ObjectPosition::user(tokens.scalar_array_position(span, enclosing)?);
+        let position = ObjectPosition::user(tokens.scalar_array_position(expr, enclosing)?);
         let (root, ty) = self.emit(program, position)?;
         Ok(ConstantOperand {
             root,
@@ -341,7 +338,7 @@ pub(super) fn length(
                 array
                     .emit(
                         program,
-                        ObjectPosition::user(tokens.scalar_array_position(arg.span(), enclosing)?),
+                        ObjectPosition::user(tokens.scalar_array_position(arg, enclosing)?),
                     )?
                     .0
             }

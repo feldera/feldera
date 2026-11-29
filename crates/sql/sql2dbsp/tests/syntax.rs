@@ -621,6 +621,15 @@ fn malformed_unicode_identifiers_have_a_located_syntax_error() {
         assert_eq!(result["status"], "error", "{sql}");
         let message = &result["messages"][0];
         assert_eq!(message["error_type"], "Error parsing SQL");
+        let unit = if sql.contains(r"\DC00") {
+            "DC00"
+        } else {
+            "D800"
+        };
+        assert_eq!(
+            message["message"],
+            format!("Illegal identifier literal 'U+{unit}': unpaired UTF-16 surrogate")
+        );
         let start = sql.find("U&").unwrap();
         let end = start + sql[start + 3..].find('"').unwrap() + 4;
         assert_eq!(message["start_column"], start + 1, "{sql}");

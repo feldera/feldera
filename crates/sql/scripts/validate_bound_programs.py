@@ -538,6 +538,12 @@ STRING_SLICE_CASES = {
 }
 
 LITERAL_ARRAY_CASES = {
+    "quoted_array_projection": "CREATE VIEW v AS SELECT ARRAY '{1,-2,+3}' AS a,"
+                               " ARRAY '{NULL,UNKNOWN}' AS b, UNKNOWN AS c;",
+    "quoted_array_insert": "CREATE TABLE t(a INT ARRAY);\nINSERT INTO t VALUES (ARRAY '{1,2}');",
+    "quoted_array_positions": "CREATE TABLE t(i INT);\nCREATE VIEW v AS SELECT"
+                              " ((ARRAY '  {  -2,3}')) AS a, ARRAY '\t{1,\n2}' AS b;",
+    "unknown_values": "CREATE VIEW v AS SELECT * FROM (VALUES (TRUE),(UNKNOWN)) AS t(b);",
     "array_slice_values": "CREATE VIEW v AS SELECT ARRAY_SLICE(ARRAY['a',NULL,'abc'], -2, 1) AS a,"
                           " ARRAY_SLICE(CAST(NULL AS INT ARRAY), 1, 2) AS b;",
     "array_slice_empty": "CREATE VIEW v AS SELECT ARRAY_SLICE(CAST(ARRAY() AS INT ARRAY), 1, 2);",

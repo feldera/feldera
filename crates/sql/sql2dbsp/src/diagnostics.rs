@@ -38,11 +38,13 @@ pub fn syntax(sql: &str) -> Result<Option<Value>, Box<dyn Error>> {
     let range = diagnostic
         .span
         .and_then(|s| {
-            SourceRange::from_character_span(
-                &lines,
-                (s.start.line, s.start.column),
-                (s.end.line, s.end.column),
-            )
+            let start = (s.start.line, s.start.column);
+            let end = (s.end.line, s.end.column);
+            if diagnostic.utf16_columns {
+                SourceRange::from_utf16_span(start, end)
+            } else {
+                SourceRange::from_character_span(&lines, start, end)
+            }
         })
         .unwrap_or_default();
     let mut message = json!(range);
@@ -54,7 +56,13 @@ pub fn syntax(sql: &str) -> Result<Option<Value>, Box<dyn Error>> {
         .iter()
         .rposition(|line| !line.is_empty())
         .map_or(0, |i| i + 1);
-    message["snippet"] = range.snippet(&lines[..visible])?.into();
+    let lines = &lines[..visible];
+    message["snippet"] = if diagnostic.utf16_columns {
+        range.decoded_literal_snippet(lines)?
+    } else {
+        range.snippet(lines)?
+    }
+    .into();
     Ok(Some(message))
 }
 
@@ -88,6 +96,21 @@ pub fn preview(sql: &str) -> Result<Value, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::syntax;
+
+    #[test]
+    fn quoted_array_grammar_and_literal_value_errors_use_different_sources() {
+        let malformed = syntax("SELECT ARRAY '{1,{2}}'").unwrap().unwrap();
+        assert_eq!(malformed["start_column"], 14);
+        let sql = "\n  SELECT ARRAY '{0, X''?''}'";
+        let invalid = syntax(sql).unwrap().unwrap();
+        assert_eq!(invalid["start_line_number"], 1);
+        assert_eq!(invalid["start_column"], 5);
+        assert_eq!(invalid["end_column"], 8);
+        assert_eq!(
+            invalid["snippet"],
+            "    1|\n          ^^^^\n    2|  SELECT ARRAY '{0, X''?''}'\n"
+        );
+    }
 
     #[test]
     fn duplicate_properties_report_redeclarations_before_value_errors() {

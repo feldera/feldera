@@ -464,6 +464,20 @@ matched Java on verdict, formatted AST for acceptances and structured diagnostic
 for rejections. The 2,736 existing frozen Rust bindings retained byte-identical S1.
 [Shipped example inputs](scripts/parser_example_inputs.py)
 
+Quoted array literals such as `ARRAY '{{1,2},{3,4}}'` now parse into array
+constructors. The parser distinguishes the boolean literal `UNKNOWN` from a
+quoted or qualified column name. Across 165 directed inputs both parsers
+agreed on every verdict, all 71 rejection diagnostics and all 94 accepted
+ASTs after formatting. Four programs matched Java binding and detached S2
+lowering on classic and Gen-2. They exercise array projections, INSERT,
+multiline locations, and nullable boolean VALUES. The frozen binder count
+remains 2,736 of 8,571.
+
+Two reference discrepancies remain. Java reports an internal error for a
+boolean column with `DEFAULT UNKNOWN`. A lone carriage return inside a quoted
+literal can also produce a Java parser position outside the lines saved by
+the S1 exporter.
+
 With the corrected pinned Java parser, all 8,571 original and formatted
 programs matched on parsed ASTs, bound schemas and diagnostics. Strict typed
 S1 comparison also matched all 8,571 programs across 29 shards, including

@@ -7,6 +7,22 @@ use sqlparser_064::{
     tokenizer::{Span, Token, TokenWithSpan},
 };
 
+/// The quoted-array parser already counted UTF-16 code units in its own input.
+fn decoded_array_coordinates(span: Span) -> Result<Coordinates, Failure> {
+    let range = feldera_sql_source::SourceRange::from_utf16_span(
+        (span.start.line, span.start.column),
+        (span.end.line, span.end.column),
+    )
+    .ok_or_else(|| unsupported("invalid source position in quoted array"))?;
+    Ok(Coordinates {
+        line: range.start_line_number as u32,
+        column: range.start_column as u32,
+        end_line: range.end_line_number as u32,
+        end_column: range.end_column as u32,
+        quoted: false,
+    })
+}
+
 pub(super) struct SqlDisplay {
     pub(super) pretty: String,
     pub(super) diagnostic: String,
@@ -370,13 +386,30 @@ impl<'a> DeclarationTokens<'a> {
         self.coordinates(self.parenthesized_span(operands, enclosing)?)
     }
 
-    /// sqlparser's ARRAY span covers its elements. Recover the constructor
-    /// and closing bracket from the original tokens of this scalar array.
+    /// Recover ordinary array brackets from the SQL. Quoted arrays carry
+    /// positions from Calcite's separate input stream for the literal.
     pub(super) fn scalar_array_position(
         &self,
-        elements: Span,
+        expr: &Expr,
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
+        use sqlparser_064::ast::Spanned;
+        let Expr::Array(array) = expr else {
+            return Err(unsupported("expected an ARRAY constructor"));
+        };
+        if let Some(spans) = &array.quoted_spans {
+            if enclosing == 0 {
+                return decoded_array_coordinates(spans.braces);
+            }
+            // Calcite clones the call at the parentheses and includes its
+            // operands, whose positions refer to the decoded string.
+            let mut range = self.coordinates(self.parenthesized_span(spans.source, enclosing)?)?;
+            if spans.operands != Span::empty() {
+                range.cover(&decoded_array_coordinates(spans.operands)?);
+            }
+            return Ok(range);
+        }
+        let elements = array.span();
         let first = self
             .tokens
             .partition_point(|t| t.span.start < elements.start);

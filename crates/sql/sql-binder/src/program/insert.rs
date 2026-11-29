@@ -56,6 +56,7 @@ pub(super) fn bind(
     let SetExpr::Values(values) = query_body(query)? else {
         return Err(unsupported("expected INSERT INTO ... VALUES"));
     };
+    let mut position = tokens.range()?;
     let mut rows = Vec::with_capacity(values.rows.len());
     for row in &values.rows {
         rows.push(
@@ -79,6 +80,11 @@ pub(super) fn bind(
         let mut fields = Vec::with_capacity(cells.len());
         let mut roots = Vec::with_capacity(cells.len());
         for (i, (cell, expr)) in cells.iter().zip(values.rows[0].iter()).enumerate() {
+            // An INSERT includes the range of its VALUES operands, including
+            // constructors that Calcite parsed from the start of a quoted string.
+            if matches!(expr, crate::Expr::Array(array) if array.quoted_spans.is_some()) {
+                position.cover(&tokens.scalar_array_position(expr, 0)?);
+            }
             let (root, ty) = cell.emit(program, tokens, expr)?;
             fields.push((format!("EXPR${i}"), ty));
             roots.push(root);
@@ -120,7 +126,7 @@ pub(super) fn bind(
         format!("{header}\n{values}")
     };
     let text = StatementText {
-        position: tokens.range()?,
+        position,
         pretty: render(true),
         diagnostic: render(false),
     };

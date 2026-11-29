@@ -5483,3 +5483,55 @@
 +        }),
 +    })
 +}
+--- a/src/ast/mod.rs
++++ b/src/ast/mod.rs
+@@ -546,0 +547,16 @@
++
++    /// Source positions when the elements came from a quoted array literal.
++    pub quoted_spans: Option<Box<QuotedArraySpans>>,
++}
++
++/// A quoted array is parsed from a second input stream.
++#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
++pub struct QuotedArraySpans {
++    /// `ARRAY` through the closing quote in the containing statement.
++    pub source: Span,
++    /// Braces in the decoded string, in UTF-16 columns with eight-column tabs.
++    pub braces: Span,
++    /// Extent of the operands in the same coordinates as `braces`.
++    pub operands: Span,
+--- a/src/ast/spans.rs
++++ b/src/ast/spans.rs
+@@ -1952 +1952,2 @@
+-            named: _, // bool
++            quoted_spans,
++            ..
+@@ -1955 +1956,4 @@
+-        union_spans(elem.iter().map(|i| i.span()))
++        quoted_spans.as_ref().map_or_else(
++            || union_spans(elem.iter().map(|i| i.span())),
++            |quoted| quoted.source,
++        )
+--- a/src/ast/value.rs
++++ b/src/ast/value.rs
+@@ -245,0 +246,2 @@
++    /// The SQL boolean literal `UNKNOWN`.
++    Unknown,
+@@ -339,0 +342 @@
++            Value::Unknown => f.write_str("UNKNOWN"),
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -68,0 +69,2 @@
++        /// The span uses UTF-16 columns from a nested input stream.
++        utf16_columns: bool,
+@@ -3344 +3346,5 @@
+-        Ok(Expr::Array(Array { elem: exprs, named }))
++        Ok(Expr::Array(Array {
++            elem: exprs,
++            named,
++            quoted_spans: None,
++        }))
+@@ -17885,0 +17892 @@
++                        utf16_columns: false,

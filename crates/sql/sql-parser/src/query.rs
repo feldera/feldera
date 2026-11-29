@@ -33,6 +33,17 @@ pub(super) fn expression_statement(parser: &mut Parser) -> Result<Box<Query>, Pa
         _ => first.start,
     };
     let span = Span::new(start, parser.get_current_token().span.end);
+    let quoted_array = match &expr {
+        Expr::Array(array) => array.quoted_spans.as_deref().map(|s| s.braces),
+        _ => None,
+    };
+    let invalid_statement = || {
+        let message = "Invalid SQL statement: query or other statement expected";
+        match quoted_array {
+            Some(braces) => super::diagnostic::decoded(message, braces),
+            None => super::diagnostic::located(message, span),
+        }
+    };
     let body = classify(expr);
     if matches!(body, SetExpr::Scalar(_)) {
         if parser
@@ -45,10 +56,14 @@ pub(super) fn expression_statement(parser: &mut Parser) -> Result<Box<Query>, Pa
             );
         }
         if parser.peek_keyword(Keyword::ORDER) {
-            return Err(super::diagnostic::located(
-                "ORDER BY requires a query",
-                parser.peek_token_ref().span,
-            ));
+            if matches!(&parser.peek_nth_token_ref(1).token, Token::Word(w) if w.keyword == Keyword::BY)
+            {
+                return Err(super::diagnostic::located(
+                    "ORDER BY unexpected",
+                    parser.peek_token_ref().span,
+                ));
+            }
+            return Err(invalid_statement());
         }
     }
     let query = parser.parse_set_query(body, true)?;
@@ -56,10 +71,7 @@ pub(super) fn expression_statement(parser: &mut Parser) -> Result<Box<Query>, Pa
         && query.limit_clause.is_none()
         && query.fetch.is_none()
     {
-        return Err(super::diagnostic::located(
-            "Invalid SQL statement: query or other statement expected",
-            span,
-        ));
+        return Err(invalid_statement());
     }
     Ok(query)
 }

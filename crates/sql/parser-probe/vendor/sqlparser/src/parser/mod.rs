@@ -66,6 +66,8 @@ pub enum ParserError {
         message: String,
         /// Optional public diagnostic class supplied by the dialect.
         diagnostic_class: Option<&'static str>,
+        /// The span uses UTF-16 columns from a nested input stream.
+        utf16_columns: bool,
         /// Half-open token range in the input.
         span: Span,
     },
@@ -3341,7 +3343,11 @@ impl<'a> Parser<'a> {
     pub fn parse_array_expr(&mut self, named: bool) -> Result<Expr, ParserError> {
         let exprs = self.parse_comma_separated0(Parser::parse_expr, Token::RBracket)?;
         self.expect_token(&Token::RBracket)?;
-        Ok(Expr::Array(Array { elem: exprs, named }))
+        Ok(Expr::Array(Array {
+            elem: exprs,
+            named,
+            quoted_spans: None,
+        }))
     }
 
     /// Parse the `ON OVERFLOW` clause for `LISTAGG`.
@@ -17883,6 +17889,7 @@ impl<'a> Parser<'a> {
                     Err(ParserError::Located {
                         message: "expected a query or joined table inside parentheses".into(),
                         diagnostic_class: None,
+                        utf16_columns: false,
                         span: relation_start,
                     })
                 } else {

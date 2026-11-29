@@ -1,7 +1,7 @@
 //! A VALUES cell can be a literal or a constructor evaluated by a Project.
 
 use super::super::{array::LiteralArray, literal::Cell, source::DeclarationTokens};
-use crate::{Expr, Failure, Spanned};
+use crate::{Expr, Failure};
 use feldera_sql_rel_model::{
     TypeId, expression_objects::ObjectPosition, expressions::ExprId, program::Program,
 };
@@ -45,7 +45,7 @@ impl InsertValue {
             Self::Array(array) => array.emit(
                 program,
                 ObjectPosition::Present {
-                    position: tokens.scalar_array_position(expr.span(), 0)?,
+                    position: tokens.scalar_array_position(expr, 0)?,
                     internal: Some(false),
                 },
             ),

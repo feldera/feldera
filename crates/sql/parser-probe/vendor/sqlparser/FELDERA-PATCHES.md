@@ -172,3 +172,8 @@ from the preceding period so the output still tokenizes as a qualified name.
 Dialect lookahead before type-prefixed literals and array subscripts lets the
 enclosing grammar consume aliases and report incomplete expressions at the
 same token as Calcite.
+
+The AST distinguishes the boolean literal UNKNOWN from a column name.
+A quoted array retains both its SQL source span and Calcite's positions in
+the decoded literal. Located errors can identify which stream supplied their
+columns.

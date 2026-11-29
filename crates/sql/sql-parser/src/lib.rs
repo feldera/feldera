@@ -35,6 +35,7 @@ mod projection;
 mod reject;
 mod relations;
 mod query;
+mod quoted_array;
 pub(crate) mod reserved;
 mod settings;
 mod sql_json;
@@ -621,6 +622,11 @@ impl Dialect for FelderaDialect {
         {
             return Some(parser.expected_ref("a GROUPING call", parser.peek_token_ref()));
         }
+        if parser.parse_keyword(Keyword::UNKNOWN) {
+            return Some(Ok(Expr::Value(
+                sqlparser_064::ast::Value::Unknown.with_span(parser.get_current_token().span),
+            )));
+        }
         if parser.peek_keyword(Keyword::NOT) {
             return Some(predicates::prefix_not(parser));
         }
@@ -742,6 +748,14 @@ impl Dialect for FelderaDialect {
         }
         if parser.peek_keyword(Keyword::ROW) && parser.peek_nth_token(1).token == Token::LParen {
             return Some(collections::parse_row(parser));
+        }
+        if parser.peek_keyword(Keyword::ARRAY)
+            && matches!(
+                parser.peek_nth_token_ref(1).token,
+                Token::SingleQuotedString(_)
+            )
+        {
+            return Some(quoted_array::parse(parser));
         }
         if parser.peek_keyword(Keyword::MULTISET)
             && matches!(

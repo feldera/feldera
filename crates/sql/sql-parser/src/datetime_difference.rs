@@ -28,16 +28,15 @@ pub(super) fn unit(token: &Token) -> Option<DateTimeField> {
 }
 
 pub(super) fn precision(parser: &mut Parser) -> Result<u64, ParserError> {
-    let start = parser.peek_token().span.start;
-    let value = parser.parse_literal_uint()?;
-    if value > i32::MAX as u64 {
-        Err(super::diagnostic::at(
+    let token = parser.peek_token_ref();
+    if matches!(&token.token, Token::Number(text, false) if text.bytes().all(|ch| ch.is_ascii_digit()) && text.parse::<i32>().is_err())
+    {
+        return Err(super::diagnostic::invalid_literal(
             "interval precision exceeds INTEGER range",
-            start,
-        ))
-    } else {
-        Ok(value)
+            token.span,
+        ));
     }
+    parser.parse_literal_uint()
 }
 
 pub(super) fn trailing_unit(leading: &DateTimeField, token: &Token) -> Option<DateTimeField> {

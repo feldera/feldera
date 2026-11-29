@@ -301,6 +301,17 @@ public class ParserProbeTests {
     }
 
     @Test
+    public void arrayTextAndScalarOrderingReportGrammarErrors() throws IOException {
+        for (String sql: new String[]{"SELECT ARRAY '1'", "a ORDER BY 1",
+                "SELECT ARRAY '{0, DECIMAL ''NaN''}'", "SELECT ARRAY '{INTERVAL ''1'' DAY(3000000000)}'"}) {
+            var parsed = ParserProbe.parse(new DBSPCompiler(new CompilerOptions()), submission(sql));
+            Assert.assertEquals("rejected", parsed.get("verdict").asText());
+            Assert.assertEquals("org.apache.calcite.runtime.CalciteException", parsed.get("cause_type").asText());
+            Assert.assertTrue(parsed.get("column").asInt() > 0);
+        }
+    }
+
+    @Test
     public void nonQueryViewBodyIsASyntaxRejection() throws IOException {
         for (String sql: new String[]{"CREATE VIEW v AS 1", "CREATE VIEW v AS SELE)T 1"}) {
             DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());

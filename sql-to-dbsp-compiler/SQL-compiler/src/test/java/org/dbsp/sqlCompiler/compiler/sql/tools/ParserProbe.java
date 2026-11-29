@@ -145,6 +145,10 @@ public final class ParserProbe {
                 && cause.getClass() == CalciteException.class
                 && (raisedBy(cause, "org.apache.calcite.sql.parser.SqlParserUtil", "checkUnicodeEscapeChar")
                     || raisedBy(cause, "org.dbsp.sqlCompiler.compiler.frontend.parser.UnicodeEscapes", "identifier")
+                    || (raisedBy(cause, "org.dbsp.generated.parser.DbspParserImpl", "OrderBy")
+                        && RESOURCE.illegalOrderBy().ex().getMessage().equals(cause.getMessage()))
+                    || (raisedBy(cause, "org.dbsp.generated.parser.DbspParserImpl", "ArrayConstructor")
+                        && cause.getMessage().startsWith("Illegal array expression '"))
                     || RESOURCE.illegalMinusDate().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.selectExcludeRequiresStar().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.selectReplaceRequiresStar().ex().getMessage().equals(cause.getMessage())
@@ -159,6 +163,7 @@ public final class ParserProbe {
                     || (raisedBy(cause, "org.dbsp.generated.parser.DbspParserImpl", "AddIdentifierSegment")
                         && cause.getMessage().matches("(?s)Length of identifier '.*' must be less than "
                             + "or equal to [0-9]+ characters"))
+                    || invalidDecimalLiteral(cause)
                     || integerLiteralOverflow(error)
                     || unknownCharacterSet(error)
                     || RESOURCE.illegalComma().ex().getMessage().equals(cause.getMessage())
@@ -175,6 +180,14 @@ public final class ParserProbe {
                 frame.getClassName().equals(className) && frame.getMethodName().equals(methodName));
     }
 
+    private static boolean invalidDecimalLiteral(Throwable cause) {
+        var matcher = java.util.regex.Pattern.compile("(?s)Literal '(.*)' can not be parsed to type 'DECIMAL'")
+                .matcher(cause.getMessage());
+        return raisedBy(cause, "org.apache.calcite.sql.parser.SqlParserUtil", "parseDecimalLiteral")
+                && matcher.matches()
+                && RESOURCE.invalidLiteral(matcher.group(1), "DECIMAL").ex().getMessage().equals(cause.getMessage());
+    }
+
     private static boolean integerLiteralOverflow(SqlParseException error) {
         // Both generated productions parse a decimal magnitude as a Java int
         // and deliberately raise invalidLiteral on overflow. Require that
@@ -186,7 +199,8 @@ public final class ParserProbe {
                 .ex().getMessage().equals(cause.getMessage()))
             return false;
         return java.util.Arrays.stream(cause.getStackTrace()).anyMatch(frame ->
-                frame.getClassName().equals("org.dbsp.generated.parser.DbspParserImpl")
+                (frame.getClassName().equals("org.dbsp.generated.parser.DbspParserImpl")
+                        || frame.getClassName().equals("org.apache.calcite.sql.parser.impl.SqlParserImpl"))
                         && (frame.getMethodName().equals("UnsignedIntLiteral")
                             || frame.getMethodName().equals("IntLiteral")));
     }

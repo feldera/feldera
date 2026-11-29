@@ -243,6 +243,8 @@ pub enum Value {
     DoubleQuotedString(String),
     /// Boolean value true or false
     Boolean(bool),
+    /// The SQL boolean literal `UNKNOWN`.
+    Unknown,
     /// `NULL` value
     Null,
     /// `?` or `$` Prepared statement arg placeholder
@@ -337,6 +339,7 @@ impl fmt::Display for Value {
             }
             Value::TripleSingleQuotedRawStringLiteral(v) => write!(f, "R'''{v}'''"),
             Value::TripleDoubleQuotedRawStringLiteral(v) => write!(f, r#"R"""{v}""""#),
+            Value::Unknown => f.write_str("UNKNOWN"),
             Value::Null => write!(f, "NULL"),
             Value::Placeholder(v) => write!(f, "{v}"),
         }

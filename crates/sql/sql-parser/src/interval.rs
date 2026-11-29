@@ -59,7 +59,7 @@ pub(super) fn parse(parser: &mut Parser) -> Result<Expr, ParserError> {
     };
     let interval = qualified_value(parser, value, string)?;
     if empty {
-        return Err(super::diagnostic::located(
+        return Err(super::diagnostic::invalid_literal(
             "INTERVAL requires a nonempty literal",
             keyword.union(&parser.get_current_token().span),
         ));
