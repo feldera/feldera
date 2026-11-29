@@ -2,31 +2,32 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "d2e5d7bfed15b27fb9cad2d83513f6c23151adeb4c0628a66028f4b4bde6b4ac",
-    "supported_sha256": "256a7ecc8f6434dd4c1ad6671c1642bd6b6587ea77b7e618e238d723f5d1a526",
-    "lowered": 4092,
-    "refused": 4479
+    "worker_sha256": "ec67149190376ed939e0c98d092d2a23a3c36445b09d1ade4bb6cf47e6e2186f",
+    "supported_sha256": "34058ec7dc6f2b9de6afb29efc4d0b4154da9f5948b0d0713c417c7c79c57dae",
+    "lowered": 4095,
+    "refused": 4476
   },
-  "refusals_sha256": "cad0c9b85ab7dcab1d29d9aea5c1230e3920b45d9b4d0fc7c63139e6444ee47a",
+  "refusals_sha256": "c8323a507c2bad275b6c794ef0b0918f2b4a15623b1a34993cf07c9237781297",
   "runtime": {
-    "population_sha256": "256a7ecc8f6434dd4c1ad6671c1642bd6b6587ea77b7e618e238d723f5d1a526",
-    "worker_sha256": "d2e5d7bfed15b27fb9cad2d83513f6c23151adeb4c0628a66028f4b4bde6b4ac",
+    "population_sha256": "34058ec7dc6f2b9de6afb29efc4d0b4154da9f5948b0d0713c417c7c79c57dae",
+    "worker_sha256": "ec67149190376ed939e0c98d092d2a23a3c36445b09d1ade4bb6cf47e6e2186f",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 4050,
-    "compile_only": 42,
+    "executed": 4052,
+    "compile_only": 43,
     "batches": 95,
-    "total_frozen_cases": 4092,
-    "input_commands": 4421,
+    "total_frozen_cases": 4095,
+    "input_commands": 4423,
     "expected_runtime_errors": 73,
     "catalog_cases": 0,
-    "handle_cases": 4050,
-    "batch_receipts_sha256": "9948cc69c2efbcb3127f8fa7423b9a8c322575e97d06367f967da4e1471fa812",
+    "handle_cases": 4052,
+    "batch_receipts_sha256": "563d1f5bd5ace8b6ae00eded130157c4a01a3e124c809297f8e34507cc1d62fe",
     "environment": {
       "classpath_sha256": [
+        "49e4fe38c51cdf86c87454f75de6770770831f3c3217e3ad2b08516ef2b2f967",
         "c174ad8b705f7e59f31d125ebdfe6da3b5ccc344d903a8c28e8cfbc21e1f5add",
         "8baba9249019fabe69fe1896ee013dc4600e5907a23fa06373d1fe573409dbf8",
         "c9d6596881a1d86fee1bffa8602a5a6145590cf42a3bf5aa769bc24935cff7a6",
@@ -208,12 +209,12 @@
   "default_gen2": {
     "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
     "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "compiler_sha256": "d2e5d7bfed15b27fb9cad2d83513f6c23151adeb4c0628a66028f4b4bde6b4ac",
+    "compiler_sha256": "ec67149190376ed939e0c98d092d2a23a3c36445b09d1ade4bb6cf47e6e2186f",
     "cases": 8571,
-    "bound": 4033,
-    "lowered": 4033,
+    "bound": 4036,
+    "lowered": 4036,
     "binder_refusals_by_category": {
-      "outside_scope": 4429,
+      "outside_scope": 4426,
       "unsupported_column_type": 89,
       "unresolved_column": 20
     }
@@ -1155,5 +1156,42 @@
         "matched": 28
       }
     }
+  },
+  "collection_length": {
+    "compiler_source": "4130cbb4d",
+    "newly_supported": 3,
+    "previously_supported_byte_identical": 4092,
+    "java_s2_comparisons": {
+      "collection-length-final-v1": {
+        "inputs_sha256": "d2f412a0fe23b7a84e198172171adf0cf1ac268aed8c89e22574d1f70ef6411e",
+        "matched": 3
+      },
+      "map-size-constants-columns-v1": {
+        "inputs_sha256": "ab0a3e6f09df29039bb5454da9ec09f9b021a71631024a6bdfa40a7cbe1b6ab5",
+        "matched": 48
+      },
+      "map-size-array-parity-v1": {
+        "inputs_sha256": "f03b60e8f883b6df8eb9ea2b654bc403a9d0f5013ecefc030a038898f01dc2e5",
+        "matched": 216
+      },
+      "map-size-predicates-v1": {
+        "inputs_sha256": "ff774778d5858aa30e609b30e419e409f42ddceb222ac1d72ae50492905cccd9",
+        "matched": 24
+      },
+      "map-size-fold-siblings-v1": {
+        "inputs_sha256": "f4158f8e0861ca1d27853320247e0ac422b571c4fb2db31f925a854f2ea3fa5d",
+        "matched": 80
+      }
+    },
+    "validation_inputs": 20,
+    "validation_matches": 19,
+    "validation_refusals": {
+      "ARRAY_SIZE(ROW(1,2))": "ROW constructor is outside the scalar binder"
+    },
+    "executed": 4052,
+    "compile_only": 43,
+    "input_commands": 4423,
+    "expected_runtime_errors": 73,
+    "batch_receipts_sha256": "563d1f5bd5ace8b6ae00eded130157c4a01a3e124c809297f8e34507cc1d62fe"
   }
 }
