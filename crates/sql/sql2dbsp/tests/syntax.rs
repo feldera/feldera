@@ -415,6 +415,101 @@ fn chained_projection_aliases_follow_the_surviving_filter_columns() {
 }
 
 #[test]
+fn filtered_aggregate_folds_the_composed_comparison_at_level_two() {
+    let sql = "CREATE TABLE t(k INT, x INT NOT NULL);
+               CREATE VIEW v AS SELECT MAX(a) FILTER (WHERE b>1) AS n
+               FROM (SELECT x AS a,k+2 AS b FROM t WHERE k=2) c;";
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let relations = program["properties"]["relations"].as_array().unwrap();
+        let project = relations
+            .iter()
+            .position(|r| r["fields"]["kind"] == "project")
+            .unwrap();
+        let graph = &program["expressions"];
+        let filter = graph["relation_uses"][project]["roots"][1]
+            .as_u64()
+            .unwrap() as usize;
+        let kind = &graph["expressions"][filter]["kind"];
+        if level == "2" {
+            assert_eq!(kind["literal"]["value"]["value"], true);
+            assert_eq!(
+                relations[project]["metadata"]["hints"],
+                serde_json::json!([])
+            );
+        } else {
+            assert_eq!(kind["kind"], "call");
+        }
+    }
+}
+
+#[test]
+fn composing_without_folding_preserves_the_derived_alias() {
+    for (outer, keeps_alias) in [("a+b", true), ("a/0", true), ("a+1", false)] {
+        let sql = format!(
+            "CREATE TABLE t(k INT);
+            CREATE VIEW v AS SELECT {outer} AS n FROM (SELECT 1 AS a,k AS b FROM t) c;"
+        );
+        let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let project = program["properties"]["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["fields"]["kind"] == "project")
+            .unwrap();
+        let aliases = project["metadata"]["hints"].as_array().unwrap();
+        assert_eq!(
+            aliases.first().and_then(|h| h["list"][0].as_str()),
+            keeps_alias.then_some("c")
+        );
+    }
+}
+
+#[test]
+fn division_by_zero_defers_sibling_folds_across_merged_projections() {
+    let sql = "CREATE TABLE t(k INT);
+               CREATE VIEW v AS SELECT 1+1 AS n, a/0 AS m
+               FROM (SELECT a+1 AS a FROM (SELECT 1 AS a FROM t) d) c;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let project = program["properties"]["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r["fields"]["kind"] == "project")
+        .unwrap();
+    let graph = &program["expressions"];
+    let roots = graph["relation_uses"][project]["roots"].as_array().unwrap();
+    let call = |id: &serde_json::Value| {
+        let kind = &graph["expressions"][id.as_u64().unwrap() as usize]["kind"];
+        let op = &graph["operators"][kind["operator"].as_u64().unwrap() as usize];
+        let name = &graph["operator_objects"][op["object"].as_u64().unwrap() as usize]["key"];
+        (name, &kind["arguments"])
+    };
+    assert_eq!(call(&roots[0]).0, "SqlStdOperatorTable.CHECKED_PLUS");
+    let (divide, operands) = call(&roots[1]);
+    assert_eq!(divide, "SqlStdOperatorTable.CHECKED_DIVIDE");
+    assert_eq!(call(&operands[0]).0, "SqlStdOperatorTable.CHECKED_PLUS");
+}
+
+#[test]
 fn count_over_a_values_cte_preserves_duplicate_rows() {
     let sql = "CREATE VIEW v AS WITH c AS (SELECT * FROM (VALUES (1,2),(1,4),(2,4)) t(k,x))
                SELECT COUNT(*) AS n FROM c;";

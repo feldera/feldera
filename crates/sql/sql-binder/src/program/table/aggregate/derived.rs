@@ -18,6 +18,7 @@ impl BoundAggregate {
         mut relation: u32,
         mut width: usize,
         context: &mut super::super::QueryContext,
+        hints: &mut super::super::subquery::ProjectionHistory,
     ) -> Result<AggregateInput, Failure> {
         let projected = matches!(
             program.properties.relations[relation as usize].fields,
@@ -83,16 +84,14 @@ impl BoundAggregate {
         }
         let output = insert_row_fields(program, self.inputs.iter().map(Input::field));
         let relation = if projected {
-            let fields = self
-                .inputs
-                .iter()
-                .map(|i| {
-                    i.column().ok_or_else(|| {
-                        unsupported("computed aggregate arguments over a derived projection")
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            super::super::subquery::merge_projection(program, relation, output, &fields, context)?
+            super::super::subquery::merge_projection(
+                program,
+                relation,
+                output,
+                self.inputs.iter().map(|input| &input.value),
+                context,
+                hints,
+            )?
         } else if values && program.context.options.language.optimization_level >= 2 {
             super::super::subquery::values::project(
                 program,

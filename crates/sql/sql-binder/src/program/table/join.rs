@@ -557,7 +557,7 @@ pub(super) fn bind(
         condition.warnings.extend(aggregate.warnings);
     }
     Ok(BoundQuery {
-        projection_hints: super::subquery::ProjectionHints::after_rewrite(
+        projection_history: super::subquery::ProjectionHistory::after_rewrite(
             program,
             relation,
             rewritten_fields,

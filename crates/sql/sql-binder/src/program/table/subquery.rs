@@ -1,7 +1,9 @@
 //! Bind a SELECT against the visible columns of an inline relation. Calcite
 //! eliminates identity projections while retaining query-local aliases.
 mod hints;
-pub(in crate::program) use hints::ProjectionHints;
+mod merge;
+pub(in crate::program) use hints::ProjectionHistory;
+pub(super) use merge::merge_projection;
 pub(super) mod values;
 
 use super::{
@@ -223,7 +225,13 @@ pub(super) fn project(
         let values = matches!(original_props.fields, Properties::Values { .. });
         let hinted_values = values && !original_props.metadata.hints.is_empty();
         let input_projection = matches!(original_props.fields, Properties::Project { .. });
-        let input = aggregate.prepare_derived_input(program, original, columns.len(), context)?;
+        let input = aggregate.prepare_derived_input(
+            program,
+            original,
+            columns.len(),
+            context,
+            &mut query.projection_history,
+        )?;
         let relation = input.id(program);
         let original_survives = !input_projection || relation == original;
         let values_keep_hint = values && aggregate.counts_required_column();
@@ -246,7 +254,7 @@ pub(super) fn project(
             Some(original)
         };
         if let Some(root) = hint_root {
-            let hints = &mut query.projection_hints;
+            let hints = &mut query.projection_history;
             if matches!(
                 program.properties.relations[root as usize].fields,
                 Properties::Project { .. }
@@ -266,7 +274,7 @@ pub(super) fn project(
         query.relation = aggregate.append(program, input, row, &fields, None)?.0;
         aggregate.render_grouping(&mut query.text);
         query.warnings.extend(aggregate.warnings);
-        query.projection_hints = Default::default();
+        query.projection_history = Default::default();
         return Ok(());
     }
     let inner = query.relation as usize;
@@ -294,16 +302,14 @@ pub(super) fn project(
                 .is_empty();
     if !identity {
         if merged {
-            let indices = fields
-                .iter()
-                .map(|p| match p.value {
-                    super::ProjectValue::Column(c) => Ok(c.field as usize),
-                    _ => Err(unsupported(
-                        "substituting a computed expression into a derived projection",
-                    )),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            query.relation = merge_projection(program, query.relation, row, &indices, context)?;
+            query.relation = merge_projection(
+                program,
+                query.relation,
+                row,
+                &fields,
+                context,
+                &mut query.projection_history,
+            )?;
         } else if fold_values {
             values::project(
                 program,
@@ -328,7 +334,7 @@ pub(super) fn project(
     if hint_on_input {
         apply_derived_hint(program, hint_root as u32, hint()?, filtered_join);
     } else if !values || relation != inner {
-        query.projection_hints.push(hint()?, filtered_join);
+        query.projection_history.push(hint()?, filtered_join);
     }
     if matches!(
         program.properties.relations[relation].fields,
@@ -338,50 +344,6 @@ pub(super) fn project(
         program.producers.relations[relation].row = row;
     }
     Ok(())
-}
-
-/// Compose positional projections by retaining the inner expression roots.
-/// A merged identity reads its child directly, even if SQL renames its fields.
-pub(super) fn merge_projection(
-    program: &mut Program,
-    relation: u32,
-    output: feldera_sql_rel_model::TypeId,
-    columns: &[usize],
-    context: &mut QueryContext,
-) -> Result<u32, Failure> {
-    use feldera_sql_rel_model::{expression_objects::ObjectKind, types::TypeKind};
-    let i = relation as usize;
-    let Properties::Project { expressions, .. } = &mut program.properties.relations[i].fields
-    else {
-        return Err(unsupported("expected a derived projection"));
-    };
-    let roots = &mut program.expressions.relation_uses[i].roots;
-    context.pruned_projects |= columns.iter().copied().collect::<HashSet<_>>().len() != roots.len();
-    *roots = columns
-        .iter()
-        .map(|&index| {
-            roots
-                .get(index)
-                .copied()
-                .ok_or_else(|| unsupported("derived column is outside its projection"))
-        })
-        .collect::<Result<_, _>>()?;
-    let child = program.producers.relations[i].inputs[0];
-    let row = program.producers.relations[child as usize].row;
-    if let TypeKind::Row { fields, .. } = &program.table.type_table.types[row.0 as usize].kind
-        && roots.len() == fields.len()
-        && roots.iter().enumerate().all(|(i, id)| {
-            matches!(
-            program.expressions.expressions[id.0 as usize].kind, ObjectKind::InputRef { object }
-            if program.table.objects[object.0 as usize].field as usize == i)
-        })
-    {
-        context.pruned_projects = true;
-        return Ok(child);
-    }
-    *expressions = roots.len() as u32;
-    program.producers.relations[i].row = output;
-    Ok(relation)
 }
 
 fn selects_filtered_join(input: &TableFactor) -> bool {

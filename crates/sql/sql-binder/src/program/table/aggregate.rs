@@ -259,6 +259,8 @@ impl BoundAggregate {
                 .unwrap_or_else(|| ("*".into(), "*".into()));
             let distinct_text = if distinct { "DISTINCT " } else { "" };
             let mut output = Projection {
+                reduced: false,
+                before_evaluation: None,
                 alias: None,
                 name: Name {
                     name: format!("EXPR${index}"),

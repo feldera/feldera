@@ -196,15 +196,19 @@ pub(super) fn bind(
                 if !name.eq_ignore_ascii_case("MOD") {
                     return Err(unsupported("unsupported comparison operand function"));
                 }
-                arithmetic.modulo(
-                    types,
-                    &args,
-                    column,
-                    tokens.call_position(function.name.span(), enclosing)?,
-                )?
+                arithmetic
+                    .modulo(
+                        types,
+                        &args,
+                        column,
+                        tokens.call_position(function.name.span(), enclosing)?,
+                    )?
+                    .expression
             }
             Expr::BinaryOp { left, op, right } => {
-                arithmetic.infix(types, [left, right], op, column, enclosing)?
+                arithmetic
+                    .infix(types, [left, right], op, column, enclosing)?
+                    .expression
             }
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 return Operand::column(types, column(inner)?);
@@ -252,30 +256,18 @@ pub(super) fn bind(
     }
     let pretty = format!("{} {token} {}", lhs.pretty, rhs.pretty);
     let diagnostic = format!("({} {token} {})", lhs.diagnostic, rhs.diagnostic);
-    let constant = |ord: std::cmp::Ordering| {
-        use BinaryOperator::*;
-        match op {
-            Eq => ord.is_eq(),
-            NotEq => ord.is_ne(),
-            Lt => ord.is_lt(),
-            LtEq => ord.is_le(),
-            Gt => ord.is_gt(),
-            GtEq => ord.is_ge(),
-            _ => unreachable!("comparison checked above"),
-        }
-    };
     let (key, arguments, nullable) = match (&lhs.value, &rhs.value) {
         (TableOperand::Integer { value: a, .. }, TableOperand::Integer { value: b, .. })
             if arithmetic.reduce_constants =>
         {
             return Ok(Predicate::Constant {
-                value: constant(a.cmp(b)),
+                value: compare(key, a.cmp(b)).expect("bound comparison"),
                 pretty,
                 diagnostic,
             });
         }
         (a, b) if arithmetic.reduce_constants && super::conjunction::same_operand(a, b) => {
-            let equal = constant(std::cmp::Ordering::Equal);
+            let equal = compare(key, std::cmp::Ordering::Equal).expect("bound comparison");
             if !equal || !lhs.nullable {
                 return Ok(Predicate::Constant {
                     value: equal,
@@ -303,4 +295,95 @@ pub(super) fn bind(
         pretty,
         diagnostic,
     })
+}
+
+fn compare(key: &str, ordering: std::cmp::Ordering) -> Option<bool> {
+    Some(match key {
+        "SqlStdOperatorTable.EQUALS" => ordering.is_eq(),
+        "SqlStdOperatorTable.NOT_EQUALS" => ordering.is_ne(),
+        "SqlStdOperatorTable.LESS_THAN" => ordering.is_lt(),
+        "SqlStdOperatorTable.LESS_THAN_OR_EQUAL" => ordering.is_le(),
+        "SqlStdOperatorTable.GREATER_THAN" => ordering.is_gt(),
+        "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL" => ordering.is_ge(),
+        _ => return None,
+    })
+}
+
+/// FILTER wraps a nullable comparison in IS TRUE before projection merging.
+pub(in crate::program::table) fn evaluate_known(
+    types: &mut TypeTable,
+    value: &ProjectValue,
+    known: &impl Fn(u32) -> Option<super::super::constants::KnownValue>,
+) -> Option<ProjectValue> {
+    use super::super::constants::{KnownValue, as_output};
+    let ProjectValue::Call {
+        key, arguments, ty, ..
+    } = value
+    else {
+        return None;
+    };
+    let (inner, truth_test) = match (*key, arguments.as_slice()) {
+        ("SqlStdOperatorTable.IS_TRUE", [TableOperand::Computed(inner)]) => (inner.as_ref(), true),
+        _ => (value, false),
+    };
+    let ProjectValue::Call { key, arguments, .. } = inner else {
+        return None;
+    };
+    let [left, right] = arguments.as_slice() else {
+        return None;
+    };
+    // SUBQUERY projection merging can expose a single required operand even
+    // when the other operand still comes from a row.
+    compare(key, std::cmp::Ordering::Equal)?;
+    let number = |operand: &TableOperand| match operand {
+        TableOperand::Integer { ty, value } => Some(KnownValue::Integer {
+            ty: *ty,
+            value: *value,
+        }),
+        TableOperand::Column(c) => known(c.field),
+        TableOperand::Null(ty) => Some(KnownValue::Null(*ty)),
+        _ => None,
+    };
+    let (left_number, right_number) = (number(left), number(right));
+    let result = match (left_number, right_number) {
+        (Some(KnownValue::Null(_)), _) | (_, Some(KnownValue::Null(_))) => {
+            if !truth_test {
+                return Some(ProjectValue::Null(*ty));
+            }
+            false
+        }
+        (
+            Some(KnownValue::Integer { value: a, .. }),
+            Some(KnownValue::Integer { value: b, .. }),
+        ) => compare(key, a.cmp(&b))?,
+        _ if truth_test => {
+            let argument = |operand: &TableOperand, number: Option<KnownValue>| {
+                number.map_or_else(|| operand.clone(), KnownValue::operand)
+            };
+            let operands = vec![argument(left, left_number), argument(right, right_number)];
+            if operands
+                .iter()
+                .any(|op| types.types[op.ty().0 as usize].nullable)
+            {
+                return None;
+            }
+            let mut comparison = inner.clone();
+            if let ProjectValue::Call {
+                arguments,
+                ty: comparison_ty,
+                ..
+            } = &mut comparison
+            {
+                *arguments = operands;
+                *comparison_ty = *ty;
+            }
+            return Some(comparison);
+        }
+        _ => return None,
+    };
+    let literal = ProjectValue::Literal {
+        ty: insert_type(types, boolean(false)),
+        value: LiteralValue::Boolean { value: result },
+    };
+    Some(as_output(&literal.into(), *ty))
 }

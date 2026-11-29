@@ -122,6 +122,12 @@ cases and 48 VARIANT constructor cases matched Java. The default Gen-2 profile
 lowered 3,567 programs.
 [Rust front-end runtime results](evidence/p5-classic-frontend-runtime.json)
 
+Across 224 chained-projection cases and 144 filtered-aggregate cases, Rust
+matched the classic Java S2 circuit and checkpoint envelope. These cases
+include an outer division by zero that defers evaluation of sibling expressions
+and arithmetic inherited from an inner SELECT. Replaying all 8,571 classic
+inputs preserved the previous 3,518 supported checkpoints byte for byte.
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported

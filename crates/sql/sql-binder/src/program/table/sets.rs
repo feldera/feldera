@@ -240,7 +240,7 @@ fn bind_set(
         ));
     }
 
-    result.projection_hints = Default::default();
+    result.projection_history = Default::default();
     result.kind = keyword;
     result.relation = operation.append(program, inputs, &result.fields)?;
     Ok(result)
@@ -292,7 +292,7 @@ fn literal_set<'a>(
     }
     let relation = append_literal_set(program, op, rows, indices, &fields, merged)?;
     Ok(BoundQuery {
-        projection_hints: Default::default(),
+        projection_history: Default::default(),
         kind: keyword,
         fields,
         warnings: Vec::new(),

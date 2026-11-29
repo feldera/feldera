@@ -502,24 +502,41 @@ fn table_input(
     (input, add_environment(program, input))
 }
 
-fn append_table_expression(
+pub(super) fn append_table_expression(
     program: &mut Program,
     input: InputEnvironmentId,
     value: &ProjectValue,
 ) -> ExprId {
-    write_table_expression(program, input, value, &mut Default::default())
+    write_table_expression(
+        program,
+        value,
+        &mut Default::default(),
+        &|program, column| append_input_ref(program, input, column),
+    )
+}
+
+/// Compose projections by resolving every outer column in the inner
+/// projection's original evaluation environment. Duplicated columns share a root.
+pub(super) fn compose_expression(
+    program: &mut Program,
+    value: &ProjectValue,
+    inputs: &[ExprId],
+) -> ExprId {
+    write_table_expression(program, value, &mut Default::default(), &|_, column| {
+        inputs[column.field as usize]
+    })
 }
 
 fn write_table_expression(
     program: &mut Program,
-    input: InputEnvironmentId,
     value: &ProjectValue,
     repeated: &mut std::collections::HashMap<crate::Location, ExprId>,
+    resolve: &impl Fn(&mut Program, ProjectInput) -> ExprId,
 ) -> ExprId {
     match value {
         ProjectValue::Literal { ty, value } => append_literal(program, *ty, value.clone()),
         ProjectValue::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
-        ProjectValue::Column(column) => append_input_ref(program, input, *column),
+        ProjectValue::Column(column) => resolve(program, *column),
         ProjectValue::Integer { ty, value } => append_integer(program, *ty, *value),
         ProjectValue::Call {
             registry,
@@ -557,8 +574,8 @@ fn write_table_expression(
                     TableOperand::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
                     TableOperand::RepeatedColumn { column, location } => *repeated
                         .entry(*location)
-                        .or_insert_with(|| append_input_ref(program, input, *column)),
-                    TableOperand::Column(column) => append_input_ref(program, input, *column),
+                        .or_insert_with(|| resolve(program, *column)),
+                    TableOperand::Column(column) => resolve(program, *column),
                     TableOperand::Integer { ty, value } => append_integer(program, *ty, *value),
                     TableOperand::SearchRanges { ty, ranges } => {
                         let id = ExprId(program.expressions.expressions.len() as u32);
@@ -573,7 +590,7 @@ fn write_table_expression(
                         id
                     }
                     TableOperand::Computed(expression) => {
-                        write_table_expression(program, input, expression, repeated)
+                        write_table_expression(program, expression, repeated, resolve)
                     }
                 });
             }

@@ -31,7 +31,7 @@ pub(super) struct ValuesQuery {
 impl ValuesQuery {
     pub fn append(self, program: &mut Program) -> Result<BoundQuery, Failure> {
         Ok(BoundQuery {
-            projection_hints: super::subquery::ProjectionHints::from_values(self.values_source),
+            projection_history: super::subquery::ProjectionHistory::from_values(self.values_source),
             kind: "SELECT",
             text: self.text,
             fields: self.fields,

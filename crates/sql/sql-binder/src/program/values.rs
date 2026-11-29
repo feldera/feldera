@@ -50,7 +50,7 @@ pub(super) fn query(
     let relation = body.append(program)?;
     let text = |quoted| render(&rows, quoted, |cell| cell.text.render(quoted));
     Ok(BoundQuery {
-        projection_hints: Default::default(),
+        projection_history: Default::default(),
         warnings: Vec::new(),
         kind: "VALUES",
         fields,

@@ -435,7 +435,7 @@ fn constant_select(
         append_project(program, row, roots)?;
     }
     Ok(BoundQuery {
-        projection_hints: Default::default(),
+        projection_history: Default::default(),
         warnings,
         kind: "SELECT",
         fields,
@@ -1005,7 +1005,7 @@ struct QueryText {
 }
 
 struct BoundQuery {
-    projection_hints: table::subquery::ProjectionHints,
+    projection_history: table::subquery::ProjectionHistory,
     warnings: Vec<feldera_sql_rel_model::diagnostics::FrontendWarning>,
     kind: &'static str,
     fields: Vec<(Name, TypeId)>,
@@ -1035,14 +1035,14 @@ fn append_view(
     query: BoundQuery,
 ) -> Result<(), Failure> {
     let BoundQuery {
-        mut projection_hints,
+        mut projection_history,
         warnings,
         kind,
         fields,
         relation,
         text,
     } = query;
-    projection_hints.attach(program, relation);
+    projection_history.attach(program, relation);
     let statement = StatementText {
         position,
         pretty: format!("{} AS\n{}", declaration.sql(true), text.pretty),

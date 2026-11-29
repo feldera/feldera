@@ -90,6 +90,9 @@ struct DeclaredColumn {
 
 #[derive(Clone)]
 struct Projection {
+    /// Scalar reduction can invalidate the alias on an enclosing derived table.
+    reduced: bool,
+    before_evaluation: Option<ProjectValue>,
     alias: Option<TypeSpelling>,
     name: Name,
     value: ProjectValue,
@@ -515,14 +518,14 @@ fn bind_select(
     } else {
         None
     };
-    let rewritten_fields = if aggregate.is_none() && grouping.is_none() {
-        apply_filtered_projection(
+    let reductions = if aggregate.is_none() && grouping.is_none() {
+        constants::filtered_reductions(
             program,
             projection.iter_mut().map(|p| &mut p.value),
             predicate.as_ref(),
         )
     } else {
-        Vec::new()
+        Default::default()
     };
     let scan_row = insert_row_fields(
         program,
@@ -625,7 +628,9 @@ fn bind_select(
         warnings.extend(aggregate.warnings);
     }
     Ok(BoundQuery {
-        projection_hints: subquery::ProjectionHints::after_rewrite(program, root, rewritten_fields),
+        projection_history: subquery::ProjectionHistory::for_table(
+            program, root, projection, reductions,
+        ),
         warnings,
         kind: "SELECT",
         text: view_source,
@@ -848,6 +853,8 @@ fn make_column_projection(
     alias: Option<&Ident>,
 ) -> Projection {
     let mut result = Projection {
+        reduced: false,
+        before_evaluation: None,
         alias: None,
         name,
         value: ProjectValue::Column(input),

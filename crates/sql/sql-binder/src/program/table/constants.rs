@@ -97,18 +97,70 @@ pub(super) fn apply_filtered_projection<'a>(
     projection: impl IntoIterator<Item = &'a mut ProjectValue>,
     predicate: Option<&filter::Predicate>,
 ) -> Vec<usize> {
+    filtered_reductions(program, projection, predicate)
+        .affected()
+        .collect()
+}
+
+pub(super) fn filtered_reductions<'a>(
+    program: &mut feldera_sql_rel_model::program::Program,
+    projection: impl IntoIterator<Item = &'a mut ProjectValue>,
+    predicate: Option<&filter::Predicate>,
+) -> Changes {
     if program.context.options.language.optimization_level < 2 {
-        return Vec::new();
+        return Changes::default();
     }
     let types = &mut program.table.type_table;
-    if let Some((field, literal)) = fixed_column(types, predicate) {
-        substitute(types, projection, |i| (i == field).then_some(literal))
-    } else {
-        Vec::new()
-    }
+    let Some((field, literal)) = fixed_column(types, predicate) else {
+        return Changes::default();
+    };
+    reduce(types, projection, |i| (i == field).then_some(literal), true)
 }
 
 impl KnownValue {
+    /// Recover an integer or SQL NULL from a previously bound projection.
+    /// A cast that only changes nullability preserves the integer's value.
+    pub(super) fn from_root(
+        program: &feldera_sql_rel_model::program::Program,
+        root: feldera_sql_rel_model::expressions::ExprId,
+    ) -> Option<Self> {
+        use feldera_sql_rel_model::{expression_objects::ObjectKind, operators::OperatorObject};
+        let graph = &program.expressions;
+        let types = &program.table.type_table.types;
+        let mut expr = &graph.expressions[root.0 as usize];
+        if let ObjectKind::Call {
+            operator,
+            arguments,
+        } = &expr.kind
+        {
+            let [child] = arguments.as_slice() else {
+                return None;
+            };
+            let call = &graph.operators[operator.0 as usize];
+            if !matches!(&graph.operator_objects[call.object.0 as usize],
+                OperatorObject::Builtin { registry, key, .. } if registry == crate::frel::CALCITE && key == "SqlStdOperatorTable.CAST")
+            {
+                return None;
+            }
+            let input = &graph.expressions[child.0 as usize];
+            if types[expr.ty.0 as usize].kind != types[input.ty.0 as usize].kind {
+                return None;
+            }
+            expr = input;
+        }
+        let ObjectKind::Literal { literal } = &expr.kind else {
+            return None;
+        };
+        match &literal.value {
+            LiteralValue::Null {} => Some(Self::Null(expr.ty)),
+            LiteralValue::Integer { value } => Some(Self::Integer {
+                ty: expr.ty,
+                value: value.parse().ok()?,
+            }),
+            _ => None,
+        }
+    }
+
     pub(super) fn from_project(value: &ProjectValue) -> Option<Self> {
         match value {
             ProjectValue::Null(ty) => Some(Self::Null(*ty)),
@@ -133,7 +185,7 @@ impl KnownValue {
         }
     }
 
-    fn operand(self) -> TableOperand {
+    pub(super) fn operand(self) -> TableOperand {
         match self {
             Self::Null(ty) => TableOperand::Null(ty),
             Self::Integer { ty, value } => TableOperand::Integer { ty, value },
@@ -184,14 +236,44 @@ pub(super) fn substitute<'a>(
     values: impl IntoIterator<Item = &'a mut ProjectValue>,
     known: impl Fn(u32) -> Option<KnownValue>,
 ) -> Vec<usize> {
-    let mut changed = Vec::new();
+    reduce(types, values, known, true).affected().collect()
+}
+
+#[derive(Default)]
+pub(super) struct Changes {
+    /// Fields whose operator simplified after replacing its operands.
+    pub(super) reduced: Vec<usize>,
+    /// Fields that referenced a known input, even if the call stayed intact.
+    pub(super) substituted: Vec<usize>,
+    /// The projection executor evaluates all reducible expressions in one batch.
+    pub(super) before_evaluation: Vec<(usize, ProjectValue)>,
+    pub(super) failed: bool,
+}
+
+impl Changes {
+    pub(super) fn affected(&self) -> impl Iterator<Item = usize> + '_ {
+        self.reduced.iter().chain(&self.substituted).copied()
+    }
+}
+
+pub(super) fn reduce<'a>(
+    types: &mut TypeTable,
+    values: impl IntoIterator<Item = &'a mut ProjectValue>,
+    known: impl Fn(u32) -> Option<KnownValue>,
+    evaluate_batch: bool,
+) -> Changes {
+    let mut changes = Changes::default();
     let mut folded = Vec::new();
     let mut evaluation_failed = false;
     let mut executor_casts = Vec::new();
     let mut casts_evaluable = true;
     for (index, value) in values.into_iter().enumerate() {
+        if let Some(result) = filter::comparison::evaluate_known(types, value, &known) {
+            folded.push((index, value, result));
+            continue;
+        }
         if let Some(reduction) = cast::substitute(types, value, &known) {
-            changed.push(index);
+            changes.substituted.push(index);
             match reduction {
                 cast::Reduction::Simple(replacement) => folded.push((index, value, replacement)),
                 cast::Reduction::Executor(replacement) => {
@@ -208,7 +290,7 @@ pub(super) fn substitute<'a>(
         match value {
             ProjectValue::Column(ProjectInput { field, ty }) => {
                 if let Some(integer) = known(*field) {
-                    changed.push(index);
+                    changes.substituted.push(index);
                     *value = as_output(&integer.operand(), *ty);
                 }
             }
@@ -224,7 +306,7 @@ pub(super) fn substitute<'a>(
                     match arg {
                         TableOperand::Column(col) => {
                             if let Some(value) = known(col.field) {
-                                changed.push(index);
+                                changes.substituted.push(index);
                                 *arg = value.operand();
                                 replaced_column = true;
                             }
@@ -241,7 +323,7 @@ pub(super) fn substitute<'a>(
                                 && let [TableOperand::Column(col)] = arguments.as_slice()
                                 && matches!(known(col.field), Some(KnownValue::Null(_)))
                             {
-                                changed.push(index);
+                                changes.substituted.push(index);
                                 *arg = TableOperand::Null(*ty);
                             }
                         }
@@ -349,7 +431,7 @@ pub(super) fn substitute<'a>(
                             | "SqlStdOperatorTable.MULTIPLY"
                             | "SqlStdOperatorTable.DIVIDE"
                     ) {
-                        changed.push(index);
+                        changes.reduced.push(index);
                         *value = ProjectValue::Null(*ty);
                     }
                     continue;
@@ -387,7 +469,7 @@ pub(super) fn substitute<'a>(
                     {
                         *cast_pos = position.clone();
                     }
-                    changed.push(index);
+                    changes.reduced.push(index);
                     *value = simplified;
                     continue;
                 }
@@ -422,14 +504,17 @@ pub(super) fn substitute<'a>(
     }
     // Calcite evaluates a projection's reducible constants together. A
     // checked arithmetic error leaves that batch for runtime evaluation.
-    if !evaluation_failed {
+    changes.failed = evaluation_failed;
+    if evaluate_batch && !evaluation_failed {
         if casts_evaluable {
             folded.extend(executor_casts);
         }
         for (index, field, replacement) in folded {
-            changed.push(index);
-            *field = replacement;
+            changes.reduced.push(index);
+            changes
+                .before_evaluation
+                .push((index, std::mem::replace(field, replacement)));
         }
     }
-    changed
+    changes
 }

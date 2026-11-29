@@ -46,6 +46,16 @@ pub(in crate::program::table) fn project<'a>(
     }
     program.expressions.relation_uses[index].roots = result;
     program.producers.relations[index].row = output;
+    // COUNT(*) can replace the tuple under a discarded project. Its next
+    // consumer reuses the input environment for this same VALUES producer.
+    for environment in &mut program.table.environments {
+        if let feldera_sql_rel_model::input_uses::InputOwner::Relations { inputs } =
+            &environment.owner
+            && inputs.as_slice() == [relation]
+        {
+            environment.row = output;
+        }
+    }
     program.properties.relations[index].metadata.hints.clear();
     context.pruned_projects = true;
     Ok(())

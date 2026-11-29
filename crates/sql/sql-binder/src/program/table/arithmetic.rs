@@ -22,6 +22,12 @@ pub(super) struct Arithmetic<'a, 'sql> {
     pub(super) reduce_constants: bool,
 }
 
+pub(super) struct BoundArithmetic {
+    pub(super) reduced: bool,
+    pub(super) before_evaluation: Option<ProjectValue>,
+    pub(super) expression: (ProjectValue, String, String),
+}
+
 impl Arithmetic<'_, '_> {
     pub(super) fn infix(
         &self,
@@ -30,7 +36,7 @@ impl Arithmetic<'_, '_> {
         op: &BinaryOperator,
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         enclosing: usize,
-    ) -> Result<(ProjectValue, String, String), Failure> {
+    ) -> Result<BoundArithmetic, Failure> {
         let [left, right] = operands;
         let tokens = self.tokens;
         let position = if *op == BinaryOperator::Modulo {
@@ -55,7 +61,7 @@ impl Arithmetic<'_, '_> {
         arguments: &[&Expr],
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         position: Coordinates,
-    ) -> Result<(ProjectValue, String, String), Failure> {
+    ) -> Result<BoundArithmetic, Failure> {
         let &[left, right] = arguments else {
             return Err(unsupported("MOD expects two operands"));
         };
@@ -75,7 +81,7 @@ impl Arithmetic<'_, '_> {
         symbol: &str,
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         position: ObjectPosition,
-    ) -> Result<(ProjectValue, String, String), Failure> {
+    ) -> Result<BoundArithmetic, Failure> {
         let (lhs, left_pretty, left_diagnostic) = self.operand(types, left, &column, None)?;
         let left_prefix = (symbol != "MOD").then_some(left);
         let (mut rhs, right_pretty, right_diagnostic) =
@@ -123,9 +129,11 @@ impl Arithmetic<'_, '_> {
         if decimal {
             value = value.annotate_decimal(position);
         }
-        if self.reduce_constants {
-            super::constants::substitute(types, [&mut value], |_| None);
-        }
+        let mut changes = if self.reduce_constants {
+            super::constants::reduce(types, [&mut value], |_| None, true)
+        } else {
+            Default::default()
+        };
         let (pretty, diagnostic) = if symbol == "MOD" {
             (
                 format!("MOD({left_pretty}, {right_pretty})"),
@@ -137,7 +145,11 @@ impl Arithmetic<'_, '_> {
                 format!("({left_diagnostic} {symbol} {right_diagnostic})"),
             )
         };
-        Ok((value, pretty, diagnostic))
+        Ok(BoundArithmetic {
+            reduced: !changes.reduced.is_empty(),
+            before_evaluation: changes.before_evaluation.pop().map(|(_, value)| value),
+            expression: (value, pretty, diagnostic),
+        })
     }
 
     fn operand(

@@ -33,6 +33,8 @@ pub(super) fn projection(
         reduce_constants: fold,
     };
     let types = &mut program.table.type_table;
+    let mut reduced = false;
+    let mut before_evaluation = None;
     let (value, pretty, diagnostic) = match inner {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
@@ -208,7 +210,10 @@ pub(super) fn projection(
             (value, text.pretty, text.diagnostic)
         }
         Expr::BinaryOp { left, op, right } => {
-            arithmetic.infix(types, [left, right], op, column, enclosing)?
+            let bound = arithmetic.infix(types, [left, right], op, column, enclosing)?;
+            reduced = bound.reduced;
+            before_evaluation = bound.before_evaluation;
+            bound.expression
         }
         expression
             if let Some(slice) = crate::program::string_slice::SliceSyntax::parse(expression) =>
@@ -219,12 +224,15 @@ pub(super) fn projection(
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();
             if name == "MOD" {
-                arithmetic.modulo(
+                let bound = arithmetic.modulo(
                     types,
                     &arguments,
                     column,
                     tokens.call_position(function.name.span(), enclosing)?,
-                )?
+                )?;
+                reduced = bound.reduced;
+                before_evaluation = bound.before_evaluation;
+                bound.expression
             } else if name == "SPLIT" {
                 crate::program::split::column_call(
                     types,
@@ -353,6 +361,8 @@ pub(super) fn projection(
         _ => return Err(unsupported("expression outside the computed table slice")),
     };
     let mut result = Projection {
+        reduced,
+        before_evaluation,
         alias: None,
         name: Name {
             name: format!("EXPR${ordinal}"),

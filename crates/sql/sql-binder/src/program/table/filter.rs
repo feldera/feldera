@@ -1,6 +1,6 @@
 //! Bind a predicate on a single plain table.
 
-mod comparison;
+pub(super) mod comparison;
 pub(super) mod conjunction;
 mod points;
 pub(super) mod range;
