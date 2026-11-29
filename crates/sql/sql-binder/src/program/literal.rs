@@ -502,11 +502,7 @@ impl Cell {
                         TypeKind::Boolean {},
                         if *v { "TRUE" } else { "FALSE" }.into(),
                     ),
-                    Value::SingleQuotedString(text)
-                        if text.bytes().all(|b| {
-                            !b.is_ascii_control() || matches!(b, b'\t' | b'\r' | b'\n')
-                        }) =>
-                    {
+                    Value::SingleQuotedString(text) => {
                         return Ok(Self::character(text, "", CharacterMetadata::implicit()));
                     }
                     Value::EscapedStringLiteral(text) | Value::UnicodeStringLiteral(text) => {

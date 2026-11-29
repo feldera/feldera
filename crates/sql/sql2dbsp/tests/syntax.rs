@@ -1352,6 +1352,30 @@ fn variant_function_errors_point_to_the_call() {
 }
 
 #[test]
+fn control_characters_in_strings_survive_binding_and_temporal_coercion() {
+    let value = "a\0\u{b}\u{1f}\u{7f}b";
+    let sql = format!(
+        "CREATE VIEW v AS SELECT '{value}' AS s, FORMAT_DATE('%Y', '\0\u{b}2024-01-01\u{1f}') AS d;"
+    );
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], &sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let s2: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let map = s2["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let fields = &map["function"]["body"]["fields"];
+    assert_eq!(fields[0]["value"], value);
+    assert_eq!(fields[1]["arguments"][1]["value"], 19723);
+}
+
+#[test]
 fn format_calls_keep_runtime_casts_and_fold_datetimes_at_their_own_stage() {
     for (pattern, source) in [("p", "FROM t"), ("'%Y'", "")] {
         for (level, sibling, dates_fold) in [

@@ -66,8 +66,8 @@ pub(in crate::program) fn coerce_text(
     match kind {
         TypeKind::Date {} if reduce => {
             use chrono::{Datelike, NaiveDate};
-            // Avatica's lenient DATE pattern uses Java's ASCII regex whitespace.
-            let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+            // The CAST applies Java String.trim() before Avatica parses the date.
+            let trimmed = text.trim_matches(|c| c <= ' ');
             let (year, rest) = trimmed.split_once('-')?;
             let (month, day) = rest.split_once('-')?;
             let (year, month, day) = (digits(year, 4)?, digits(month, 2)?, digits(day, 2)?);
