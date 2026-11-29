@@ -58,7 +58,7 @@
       <span class="text-base font-medium text-surface-600-400">Pipelines</span>
       <button
         onclick={onclose}
-        class="fd fd-x btn-icon btn-icon-sm text-[16px] text-surface-700-300 hover:bg-row-hover"
+        class="fd fd-x btn-icon btn-icon-sm text-[16px] text-surface-700-300"
         aria-label="Close pipelines list"
       ></button>
     </div>
@@ -76,7 +76,7 @@
         class="flex h-9 flex-nowrap items-center justify-between gap-2 rounded py-2 pr-1 pl-3 {pipelineName ===
         pipeline.name
           ? 'bg-surface-950-50/[0.08] font-medium text-surface-950-50'
-          : 'hover:bg-row-hover'}"
+          : 'hover-bg'}"
         aria-current={pipelineName === pipeline.name ? 'page' : undefined}
         onclick={onaction}
         href={resolve(`/pipelines/${encodeURI(pipeline.name)}/`)}

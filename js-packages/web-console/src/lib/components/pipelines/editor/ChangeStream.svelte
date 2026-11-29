@@ -132,7 +132,7 @@
         <tr
           data-testid="box-changestream-row"
           style="{style} {padding}"
-          class="h-7 whitespace-nowrap select-none hover:bg-row-hover"
+          class="hover-bg-row h-7 whitespace-nowrap select-none"
           oncopy={(e) => {
             e.clipboardData!.setData('text/plain', JSONbig.stringify(row))
             e.preventDefault()

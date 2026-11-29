@@ -6,12 +6,14 @@
   "exports": {
     "./feldera-modern.css": "./feldera-modern.css",
     "./fd.css": "./fd.css",
-    "./scrollbar.css": "./scrollbar.css"
+    "./scrollbar.css": "./scrollbar.css",
+    "./hover.css": "./hover.css"
   },
   "files": [
     "feldera-modern.css",
     "fd.css",
-    "scrollbar.css"
+    "scrollbar.css",
+    "hover.css"
   ],
   "sideEffects": [
     "*.css"

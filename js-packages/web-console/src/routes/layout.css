@@ -217,7 +217,8 @@
   color: var(--color-surface-950-50);
 }
 .preset-outlined-surface-200-800 {
-  background-color: var(--color-control);
+  --hover-base: var(--color-control);
+  background-color: var(--hover-base);
 }
 
 /* On the tinted page, neutral (secondary) buttons, icon buttons, selects and inputs are
@@ -227,48 +228,13 @@
 :is(.btn, .btn-icon):is(.preset-filled-surface-50-950, .preset-tonal-surface),
 .select,
 .input:not([type="range"], [type="file"]) {
-  background-color: var(--color-control);
+  --hover-base: var(--color-control);
+  background-color: var(--hover-base);
   box-shadow: inset 0 0 0 1px var(--color-line);
   &:focus-visible {
     box-shadow: inset 0 0 0 1px var(--color-primary-500);
   }
 }
-
-/* Selects share the buttons' hover, so a select next to a button reacts the same way. */
-.btn,
-.btn-icon,
-.select {
-  &:not(:disabled, .disabled) {
-    &:hover {
-      filter: brightness(93%);
-      &:where(.dark, .dark *) {
-        filter: brightness(130%);
-      }
-    }
-  }
-
-  /* Disabled buttons don't react to hover, including Skeleton's own brightness change. */
-  &:is(:disabled, .disabled):hover {
-    filter: none;
-  }
-}
-
-/* A brightness filter shows nothing on an outlined button's transparent fill, so outlined
-   buttons get a neutral fill on hover instead. */
-:is(.btn, .btn-icon).preset-outlined-surface-200-800:not(:disabled, .disabled):hover {
-  filter: none;
-  background-color: var(--color-surface-100-900);
-}
-
-/* .btn:hover,
-.btn-icon:hover {
-  --tw-brightness: brightness(0.93);
-}
-
-.btn:hover:where(.dark, .dark *),
-.btn-icon:hover:where(.dark, .dark *) {
-  --tw-brightness: brightness(1.3);
-} */
 
 .radio {
   @apply border-none bg-white dark:bg-dark;
@@ -278,12 +244,9 @@
 input:focus {
   outline: none !important;
 }
-.chip {
-  &:hover {
-    @media (hover: hover) {
-      filter: brightness(100%);
-    }
-  }
+/* A chip shows a status, so it does not react to hover. A clickable chip adds `.hover-bg`. */
+.chip:hover {
+  filter: none;
 }
 
 .h3 {

@@ -106,10 +106,8 @@
     data-testid="box-all-bundles"
   >
     {#each history.current as entry (entry.id)}
-      <!-- The page's row hover is darker than the dialog in dark mode, so the row tints
-           with a translucent grey that shows on either. -->
       <button
-        class="group flex min-w-0 items-baseline justify-between gap-6 rounded px-2 py-2 text-left hover:bg-surface-950-50/[0.06] focus-visible:bg-surface-950-50/[0.06]"
+        class="group hover-bg flex min-w-0 items-baseline justify-between gap-6 rounded px-2 py-2 text-left focus-visible:bg-(--hover-fill)"
         title={entry.name}
         onclick={() => openBundle(entry)}
         data-testid="btn-open-bundle-from-list"

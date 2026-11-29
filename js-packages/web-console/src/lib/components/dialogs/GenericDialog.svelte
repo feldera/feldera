@@ -61,7 +61,7 @@
     {#if !noclose}
       <button
         onclick={cancel}
-        class="fd fd-x -mt-0.5 -mr-1 btn-icon btn-icon-sm shrink-0 text-[16px] text-surface-700-300 hover:bg-row-hover"
+        class="fd fd-x -mt-0.5 -mr-1 btn-icon btn-icon-sm shrink-0 text-[16px] text-surface-700-300"
         aria-label="Close dialog"
       ></button>
     {/if}

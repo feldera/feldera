@@ -35,7 +35,7 @@
 
 {#if onDownload}
   <button
-    class="flex h-9 items-center gap-2 rounded px-3 text-left hover:bg-row-hover"
+    class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left"
     onclick={onDownload}
     {disabled}
     data-testid="btn-download-support-bundle"
@@ -43,9 +43,7 @@
     {downloadLabel}
   </button>
 
-  <label
-    class="flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3 hover:bg-row-hover"
-  >
+  <label class="hover-bg flex h-9 cursor-pointer items-center justify-between gap-2 rounded px-3">
     <span>Collect new data</span>
     <input type="checkbox" bind:checked={collectNewData} class="checkbox" />
   </label>
@@ -54,7 +52,7 @@
 {/if}
 
 <button
-  class="flex h-9 items-center gap-2 rounded px-3 text-left hover:bg-row-hover"
+  class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left"
   onclick={onPickBundle}
   {disabled}
   data-testid="btn-upload-support-bundle"

@@ -145,7 +145,7 @@
                 <div class="text-xl font-medium">Explore our communities and documentation</div>
                 <!-- The negative margins keep the title row's height and the ×'s position. -->
                 <button
-                  class="fd fd-x -my-0.5 -mr-2 btn-icon text-[16px] hover:bg-row-hover"
+                  class="fd fd-x -my-0.5 -mr-2 btn-icon text-[16px]"
                   aria-label="Close"
                   onclick={() => (welcomed.value = !welcomed.value)}
                 ></button>

@@ -687,7 +687,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
       >
         {#each buttons as button}
           <button
-            class="flex flex-col gap-0.5 rounded px-3 py-2 text-left hover:bg-row-hover {button.disabled
+            class="hover-bg flex flex-col gap-0.5 rounded px-3 py-2 text-left {button.disabled
               ? 'pointer-events-none'
               : ''}"
             onclick={button.onclick}
@@ -763,7 +763,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
         class="bg-white-dark absolute top-full right-0 z-30 mt-1 flex w-44 flex-col justify-stretch rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
         <button
-          class="flex h-9 items-center gap-2 rounded px-3 text-left hover:bg-row-hover disabled:opacity-50"
+          class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left disabled:opacity-50"
           disabled={!pipelineList.pipelines || unsavedChanges}
           onclick={() => {
             close()
@@ -781,7 +781,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
           {/if}
         </Tooltip>
         <button
-          class="flex h-9 items-center gap-2 rounded px-3 text-left hover:bg-row-hover disabled:opacity-50"
+          class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left disabled:opacity-50"
           disabled={!!deleteDisabledReason}
           onclick={() => {
             close()
@@ -1051,7 +1051,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
       <div class="ml-1 flex h-full border-l border-surface-200-800">
         <button
           aria-label="Clear storage"
-          class="{buttonClass} {shortClass} fd fd-eraser h-full! rounded-l-none! rounded-r-[2px]! {iconClass} hover:filter-none! hover:not-disabled:bg-surface-100-900"
+          class="{buttonClass} {shortClass} fd fd-eraser h-full! rounded-l-none! rounded-r-[2px]! {iconClass}"
           disabled={!isShutdown}
           onclick={() => (globalDialog.dialog = clearDialog)}
         ></button>

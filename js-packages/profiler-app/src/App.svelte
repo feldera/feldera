@@ -136,7 +136,7 @@
 
 {#snippet themeToggle()}
   <button
-    class="btn-icon text-[20px] hover:bg-row-hover fd {theme === 'dark' ? 'fd-sun' : 'fd-moon'}"
+    class="btn-icon text-[20px] fd {theme === 'dark' ? 'fd-sun' : 'fd-moon'}"
     title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
     aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
     onclick={() => (chosenTheme = theme === 'dark' ? 'light' : 'dark')}
@@ -181,7 +181,7 @@
       {#snippet loadProfileControl()}
         <FelderaModernLogoBlack class="h-8 fill-logo px-2 dark:fill-white" />
         <button
-          class="rounded-base bg-primary-500 px-4 py-1.5 text-sm font-medium text-primary-contrast-500 transition-colors hover:bg-primary-500/85"
+          class="hover-bg rounded-base preset-filled-primary-500 px-4 py-1.5 text-sm font-medium transition-colors"
           onclick={() => fileInput?.click()}
         >
           Load Bundle
@@ -217,7 +217,7 @@
           </div>
         {:else}
           <button
-            class="w-full rounded-base bg-primary-500 px-6 py-2 font-medium text-primary-contrast-500 transition-colors hover:bg-primary-500/85"
+            class="hover-bg w-full rounded-base preset-filled-primary-500 px-6 py-2 font-medium transition-colors"
             onclick={() => fileInput?.click()}
           >
             Load Bundle

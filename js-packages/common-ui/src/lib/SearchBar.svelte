@@ -167,7 +167,7 @@
 
 {#if inline}
   <div
-    class="flex items-center gap-1 rounded border border-line bg-white pr-1 transition-colors focus-within:border-primary-500 dark:bg-dark {className}"
+    class="flex items-center gap-1 bg-white-dark rounded border border-line pr-1 transition-colors focus-within:border-primary-500 {className}"
   >
     <span class="flex shrink-0 pl-2 text-[16px] text-surface-600-400" aria-hidden="true">
       {@html searchIcon}
@@ -199,7 +199,7 @@
     <div class="flex shrink-0 items-center gap-1 {results ? '' : 'hidden'}">
       <button
         type="button"
-        class="fd fd-arrow-down btn-icon size-5! min-h-0 rotate-180 p-0 text-[14px] hover:not-disabled:bg-row-hover disabled:opacity-30"
+        class="fd fd-arrow-down btn-icon size-5! min-h-0 rotate-180 p-0 text-[14px] disabled:opacity-30"
         onclick={() => submit('prev')}
         disabled={!hasResults}
         aria-label="Previous match"
@@ -208,7 +208,7 @@
       </button>
       <button
         type="button"
-        class="fd fd-arrow-down btn-icon size-5! min-h-0 p-0 text-[14px] hover:not-disabled:bg-row-hover disabled:opacity-30"
+        class="fd fd-arrow-down btn-icon size-5! min-h-0 p-0 text-[14px] disabled:opacity-30"
         onclick={() => submit('next')}
         disabled={!hasResults}
         aria-label="Next match"
@@ -220,7 +220,7 @@
       <span class="mx-1 h-4 w-px shrink-0 bg-surface-200-800" aria-hidden="true"></span>
       <button
         type="button"
-        class="fd fd-x btn-icon size-5! min-h-0 p-0 text-[14px] hover:bg-row-hover"
+        class="fd fd-x btn-icon size-5! min-h-0 p-0 text-[14px]"
         onclick={close}
         aria-label="Clear search"
         title="Clear search (Esc)"
@@ -232,7 +232,7 @@
 <div class="relative flex items-center {className}">
   <button
     type="button"
-    class="btn-icon p-0.5 text-[16px] hover:bg-row-hover {buttonClass}"
+    class="btn-icon p-0.5 text-[16px] {buttonClass}"
     class:preset-tonal-surface={open}
     onclick={toggle}
     onmousedown={(e) => e.preventDefault()}
@@ -264,7 +264,7 @@
       <span class="w-14 px-1 shrink-0 text-sm whitespace-nowrap text-surface-600-400 text-right">{counterText}</span>
       <button
         type="button"
-        class="fd fd-arrow-down btn-icon rotate-180 p-0 hover:not-disabled:bg-row-hover disabled:opacity-30"
+        class="fd fd-arrow-down btn-icon rotate-180 p-0 disabled:opacity-30"
         onclick={() => submit('prev')}
         disabled={!hasResults}
         aria-label="Previous match"
@@ -273,7 +273,7 @@
       </button>
       <button
         type="button"
-        class="fd fd-arrow-down btn-icon p-0 hover:not-disabled:bg-row-hover disabled:opacity-30"
+        class="fd fd-arrow-down btn-icon p-0 disabled:opacity-30"
         onclick={() => submit('next')}
         disabled={!hasResults}
         aria-label="Next match"
@@ -282,7 +282,7 @@
       </button>
       <button
         type="button"
-        class="fd fd-x btn-icon p-0 ml-2 hover:bg-row-hover"
+        class="fd fd-x btn-icon p-0 ml-2"
         onclick={close}
         aria-label="Close search"
         title="Close search (Esc to clear)"

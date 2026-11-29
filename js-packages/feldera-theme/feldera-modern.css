@@ -1,3 +1,6 @@
+/* The hover and press colours of interactive elements. */
+@import "./hover.css";
+
 [data-theme="feldera-modern-theme"] {
   --text-scaling: 1;
   --base-font-color: var(--color-surface-950);
@@ -220,10 +223,11 @@
 /* ── Light/dark background helpers ───────────────────────────────────────── */
 
 .bg-white-dark {
-  background-color: #ffffff;
+  --hover-base: #ffffff;
+  background-color: var(--hover-base);
 }
 .bg-white-dark:where(.dark, .dark *) {
-  background-color: var(--color-dark);
+  --hover-base: var(--color-dark);
 }
 
 .bg-dark-white {
@@ -242,10 +246,11 @@
 .panel {
   border-radius: 8px;
   border: 1px solid var(--color-line);
-  background-color: #ffffff;
+  --hover-base: #ffffff;
+  background-color: var(--hover-base);
 }
 .panel:where(.dark, .dark *) {
-  background-color: #2a2a2a;
+  --hover-base: #2a2a2a;
 }
 
 /* ── Call to action ──────────────────────────────────────────────────────────
@@ -256,27 +261,6 @@
 .dark {
   --color-primary-500: #fafafa;
   --color-primary-contrast-500: #050505;
-}
-
-/* Skeleton brightens a button on hover, which leaves black unchanged. A filled primary
-   button instead mixes towards its text colour: grey over black, and the reverse in
-   dark mode. */
-.btn[class*="preset-filled-primary-500"]:not(:disabled):hover {
-  filter: none;
-  background-color: color-mix(
-    in oklab,
-    var(--color-primary-500) 84%,
-    var(--color-primary-contrast-500)
-  );
-}
-
-.btn[class*="preset-filled-primary-500"]:not(:disabled):active {
-  filter: none;
-  background-color: color-mix(
-    in oklab,
-    var(--color-primary-500) 72%,
-    var(--color-primary-contrast-500)
-  );
 }
 
 /* Skeleton's switch thumb is always white, which disappears on the near-white checked
@@ -306,7 +290,11 @@
      overrides follow. A `-dot` colour replaces the strong colour for dots and bars where
      the strong colour reads too dark. */
   --color-status-neutral: #0007149f;
-  --color-status-neutral-subtle: #0000330f;
+  --color-status-neutral-subtle: color-mix(
+    in srgb,
+    var(--status-neutral-tint),
+    transparent
+  );
   --color-status-neutral-dot: #8b8d98;
   --color-status-blue: #2f5f8f;
   --color-status-blue-subtle: #e8eff6;
@@ -338,12 +326,13 @@
 
   /* Neutrals for the tinted page: an almost white, neutral grey page, white
      tables, editors, panels and form controls on it, a plain grey for tab bars and
-     toolbars, a plain grey without the tint for hover on rows and cards, and the 1px line
-     of borders and dividers. Tailwind turns them into utilities such as `bg-page`,
-     `bg-toolbar`, `bg-row-hover` and `border-line`. */
+     toolbars, a plain grey without the tint for a highlighted row or chip, and the 1px
+     line of borders and dividers. Tailwind turns them into utilities such as `bg-page`,
+     `bg-toolbar`, `bg-row-highlight` and `border-line`. Hovers use `.hover-bg`, see
+     `hover.css`. */
   --color-page: #fafbf9;
   --color-toolbar: #f5f5f5;
-  --color-row-hover: #f5f5f5;
+  --color-row-highlight: #f5f5f5;
   --color-line: #e2e5de;
   /* Cards set into a panel, such as the Runtime tab's charts and tables: a step darker
      than the white panel, as dark mode sets them a step darker than its grey panel. */
@@ -362,30 +351,64 @@
   --color-accent-subtle: #858a6226;
   /* The Feldera logo on a light page. */
   --color-logo: #3d4030;
-  /* Hover on cards that sit on the page, such as the use-case tiles. */
-  --color-card-hover: #f4f4ef;
   /* Inputs, selects and outlined buttons: white, so they stand out on grey bars. */
   --color-control: #ffffff;
   /* The bar that runs along the top of the page while a page loads. */
   --color-progress: #999b85;
 }
 
+/* The opaque colour and the opacity of each subtle status colour, for `--hover-tint`
+   (see `hover.css`). The dark theme makes each `-subtle` colour from its tint, so that the
+   two values always match. */
+:root {
+  --status-neutral-tint: #000033 5.88%;
+  --status-blue-tint: var(--color-status-blue-subtle) 100%;
+  --status-jade-tint: var(--color-status-jade-subtle) 100%;
+  --status-warning-tint: var(--color-status-warning-subtle) 100%;
+  --status-error-tint: var(--color-status-error-subtle) 100%;
+}
+
 /* Dark counterparts of the status tones (Radix dark steps 11 and 3). */
 .dark {
   --color-status-neutral: #f1f7feb5;
-  --color-status-neutral-subtle: #d3edf81d;
+  --status-neutral-tint: #d3edf8 11.37%;
+  --color-status-neutral-subtle: color-mix(
+    in srgb,
+    var(--status-neutral-tint),
+    transparent
+  );
   --color-status-neutral-dot: #696e77;
   --color-status-blue: #70b8ff;
-  --color-status-blue-subtle: #0077ff3a;
+  --status-blue-tint: #0077ff 22.75%;
+  --color-status-blue-subtle: color-mix(
+    in srgb,
+    var(--status-blue-tint),
+    transparent
+  );
   --color-status-blue-dot: #8faec3;
   --color-status-jade: #1fd8a4;
-  --color-status-jade-subtle: #00f9a51c;
+  --status-jade-tint: #00f9a5 10.98%;
+  --color-status-jade-subtle: color-mix(
+    in srgb,
+    var(--status-jade-tint),
+    transparent
+  );
   --color-status-jade-dot: #a8bc83;
   --color-status-warning: #ffca16;
-  --color-status-warning-subtle: #fa820022;
+  --status-warning-tint: #fa8200 13.33%;
+  --color-status-warning-subtle: color-mix(
+    in srgb,
+    var(--status-warning-tint),
+    transparent
+  );
   --color-status-warning-dot: #d1b16d;
   --color-status-error: #ff9592;
-  --color-status-error-subtle: #f4121227;
+  --status-error-tint: #f41212 15.29%;
+  --color-status-error-subtle: color-mix(
+    in srgb,
+    var(--status-error-tint),
+    transparent
+  );
   --color-status-error-dot: #db857b;
   --color-status-nodata: #45463f;
   --color-status-neutral-pip: #6f727b;
@@ -395,7 +418,7 @@
   --color-status-error-pip: #f0706a;
   --color-page: var(--color-dark);
   --color-toolbar: #222222;
-  --color-row-hover: var(--color-surface-950);
+  --color-row-highlight: var(--color-surface-950);
   --color-line: rgb(255 255 255 / 0.1);
   --color-inset: var(--color-dark);
   --color-chart-line: #a9bab2;
@@ -404,7 +427,6 @@
   --color-accent: #b4c2bb;
   --color-accent-hover: #ccd8d2;
   --color-accent-subtle: #7d8f8733;
-  --color-card-hover: var(--color-surface-950);
   --color-control: var(--color-dark);
 }
 
@@ -433,21 +455,15 @@
   transition: background-color 150ms;
 }
 
-/* Zag tab triggers also carry Skeleton's own tab styles, whose hover tints the tab
-   with the primary colour and brightens it. A tab keeps its text colour instead, and
-   only an unselected tab takes the grey hover fill. */
-.tab:hover {
-  color: inherit;
-  filter: none;
+/* Skeleton's tab trigger tints a hovered tab with the primary colour. A tab keeps its
+   own colours, and only an unselected tab takes the hover colour (see `hover.css`).
+   The selector has zero specificity, so that a selected file tab keeps its fill. */
+:where([data-scope="tabs"][data-part="trigger"]:hover) {
   background-color: transparent;
 }
 
-.tab:not([data-selected], .tab-active, [data-disabled]):hover {
-  background-color: color-mix(
-    in oklab,
-    light-dark(var(--color-surface-100), var(--color-surface-900)) 50%,
-    transparent
-  );
+.tab:hover {
+  color: inherit;
 }
 
 .tab:is([data-selected], .tab-active)::after {

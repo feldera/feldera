@@ -345,7 +345,7 @@
         </div>
         <div class="mt-1 border-t border-surface-100-900 pt-1">
           <button
-            class="flex h-9 w-full min-w-0 items-center gap-2 rounded px-3 text-left text-sm hover:bg-row-hover"
+            class="hover-bg flex h-9 w-full min-w-0 items-center gap-2 rounded px-3 text-left text-sm"
             onclick={() => openCreate(search)}
           >
             <span class="fd fd-plus text-[16px]"></span>
@@ -445,7 +445,7 @@
       <!-- A quiet ghost button, so a column of untagged pipelines doesn't read as a column
         of boxes; it firms up while its row is hovered. -->
       <button
-        class="-ml-2 flex h-6 items-center gap-1 rounded px-2 text-sm whitespace-nowrap text-surface-500 transition-colors group-hover:text-surface-800-200 hover:bg-surface-950-50/[0.08] hover:text-surface-950-50"
+        class="hover-bg -ml-2 flex h-6 items-center gap-1 rounded px-2 text-sm whitespace-nowrap text-surface-500 transition-colors group-hover:text-surface-800-200 hover:text-surface-950-50"
         onclick={open}
       >
         <span class="fd fd-plus text-[14px]"></span>
@@ -456,7 +456,7 @@
 {/snippet}
 
 {#snippet tagRow(tag: string, selected: boolean)}
-  <div class="group/row flex h-9 items-center rounded hover:bg-row-hover">
+  <div class="group/row hover-bg flex h-9 items-center rounded">
     <button
       class="flex h-full flex-1 items-center gap-2 pl-3 text-left text-sm"
       onclick={() => toggleTag(tag)}

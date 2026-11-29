@@ -30,8 +30,8 @@
 
 {#if onclick}
   <button
-    class="{tagChipClasses} hover:bg-row-hover {isHighlighted
-      ? 'border-primary-500 bg-row-hover'
+    class="{tagChipClasses} hover-bg {isHighlighted
+      ? 'border-primary-500 bg-row-highlight'
       : ''} {_class}"
     data-highlighted={isHighlighted || undefined}
     {onclick}

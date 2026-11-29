@@ -493,7 +493,7 @@
 {#snippet pipelinesPanelToggle()}
   <div class="flex h-10 w-10 shrink-0 items-center justify-center border-r border-line">
     <button
-      class="fd fd-panel-left btn-icon btn-icon-sm text-[16px] hover:bg-row-hover {showPipelinesPanel.value
+      class="fd fd-panel-left btn-icon btn-icon-sm text-[16px] {showPipelinesPanel.value
         ? 'text-surface-950-50'
         : 'text-surface-700-300'}"
       aria-label={showPipelinesPanel.value ? 'Collapse pipelines' : 'Open pipelines'}
@@ -507,7 +507,7 @@
     {#each layoutControls as { icon, text, value, show }}
       {#if show !== false}
         <button
-          class="btn btn-sm text-surface-700-300 hover:bg-row-hover hover:text-surface-950-50"
+          class="btn btn-sm text-surface-700-300 hover:text-surface-950-50"
           onclick={() => (value.value = !value.value)}
         >
           <span class="hidden text-md sm:inline">
