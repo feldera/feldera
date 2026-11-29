@@ -366,6 +366,13 @@ classic checkpoints changed and matched independent Java lowering. The other
 4,340 kept identical bytes. All 4,296 executable classic programs passed.
 [Correlated subquery comparisons and runtime receipts](evidence/p5-classic-frontend-runtime.json)
 
+At `0164da508`, all 538 directed cases for nullable correlation keys and
+overlapping bounds matched Java at S2. Java imported and optimized 156 of
+these checkpoints. Both compilers passed the eight incremental input commands
+for EXISTS and NOT EXISTS. The 4,342 frozen classic checkpoints kept their
+previous bytes, and all 4,296 executable classic programs passed.
+[Range comparisons and runtime receipts](evidence/p5-classic-frontend-runtime.json)
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported
