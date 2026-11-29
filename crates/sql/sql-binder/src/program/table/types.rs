@@ -443,6 +443,40 @@ fn scalar_type(data_type: &DataType, nullable: bool) -> Result<(TypeKind, TypeSp
     let integer =
         |width, signed, spelling: &str| (TypeKind::Integer { width, signed }, spelling.into());
     let (kind, spelling): (_, String) = match data_type {
+        DataType::Interval {
+            fields: Some(fields),
+            leading_precision: None,
+            precision: None,
+        } => {
+            use feldera_sql_rel_model::types::{IntervalEnd, IntervalUnit as U};
+            use sqlparser_064::ast::IntervalFields::*;
+            let (start, end) = match fields {
+                Year => (U::Year, None),
+                Quarter => (U::Quarter, None),
+                Month => (U::Month, None),
+                Week => (U::Week, None),
+                Day => (U::Day, None),
+                Hour => (U::Hour, None),
+                Minute => (U::Minute, None),
+                Second => (U::Second, None),
+                YearToMonth => (U::Year, Some(U::Month)),
+                DayToHour => (U::Day, Some(U::Hour)),
+                DayToMinute => (U::Day, Some(U::Minute)),
+                DayToSecond => (U::Day, Some(U::Second)),
+                HourToMinute => (U::Hour, Some(U::Minute)),
+                HourToSecond => (U::Hour, Some(U::Second)),
+                MinuteToSecond => (U::Minute, Some(U::Second)),
+            };
+            (
+                TypeKind::Interval {
+                    start,
+                    end: end.map_or(IntervalEnd::Single, IntervalEnd::Through),
+                    leading_precision: Precision::Unspecified,
+                    fractional_precision: Precision::Unspecified,
+                },
+                format!("INTERVAL {fields}"),
+            )
+        }
         DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
             let (precision, scale, spelling) = match *info {
                 ExactNumberInfo::None => (38, 0, "DECIMAL".into()),

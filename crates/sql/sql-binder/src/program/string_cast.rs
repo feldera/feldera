@@ -204,7 +204,59 @@ pub(super) fn projection(
     program: &mut Program,
     expr: &Expr,
     tokens: &DeclarationTokens,
+    fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
+    if !fold {
+        // Even without relational optimization, RexBuilder converts a
+        // literal to the target width when its value is already representable.
+        let (inner, enclosing) = without_parentheses(expr);
+        let Expr::Cast {
+            kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
+            expr: operand,
+            data_type,
+            format: None,
+        } = inner
+        else {
+            return Ok(None);
+        };
+        let (Ok(input), Ok((target, _))) = (Cell::parse(operand), null_cast_type(data_type)) else {
+            return Ok(None);
+        };
+        if !matches!(
+            (&input.kind, &target),
+            (TypeKind::Character { .. }, TypeKind::Character { .. })
+                | (TypeKind::Binary { .. }, TypeKind::Binary { .. })
+        ) {
+            return Ok(None);
+        }
+        let Some(FoldedString { cell, changed }) = cast(expr, tokens)? else {
+            return Ok(None);
+        };
+        let display = SqlDisplay::literal(&cell.text);
+        if !changed {
+            return Ok(Some(folded(program, target, cell.value, display, false)));
+        }
+        let ty = graph::insert_type(&mut program.table.type_table, cell.sql_type());
+        let (arg, _) = input.emit(program, tokens, operand)?;
+        let position = if *kind == CastKind::DoubleColon {
+            tokens.postfix_cast_position(operand, enclosing)?
+        } else {
+            tokens.cast_position(tokens.literal_span(operand)?, enclosing)?
+        };
+        return Ok(Some(ConstantOperand {
+            root: graph::append_calcite_call(
+                program,
+                "SqlStdOperatorTable.CAST",
+                vec![arg],
+                ty,
+                feldera_sql_rel_model::expression_objects::ObjectPosition::user(position),
+            ),
+            ty,
+            folded: false,
+            reduction_changed: false,
+            display,
+        }));
+    }
     Ok(cast(expr, tokens)?.map(|FoldedString { cell, changed }| {
         let display = SqlDisplay::literal(&cell.text);
         folded(program, cell.kind, cell.value, display, changed)

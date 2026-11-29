@@ -1136,6 +1136,54 @@ fn typeof_distinguishes_untyped_null_from_nullable_and_required_variants() {
 }
 
 #[test]
+fn variant_extraction_is_nullable_for_sql_null_json_null_and_failed_conversions() {
+    let sql = "CREATE VIEW w AS SELECT CAST((CAST('bad' AS VARIANT)) AS INT) AS bad,
+                  CAST((VARIANTNULL()) AS INT) AS json_null,
+                  CAST(CAST(NULL AS VARIANT) AS INT) AS sql_null;";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let map = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let fields = map["function"]["body"]["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 3);
+        for field in &fields[..2] {
+            assert_eq!(field["safe"], "SqlSafe");
+            assert_eq!(field["type"]["mayBeNull"], true);
+            assert_eq!(field["source"]["class"], "DBSPCloneExpression");
+        }
+        assert_eq!(fields[2]["class"], "DBSPI32Literal");
+        assert_eq!(fields[2]["type"]["mayBeNull"], true);
+        assert!(fields[2].get("value").is_none());
+    }
+}
+
+#[test]
+fn safe_cast_to_required_variant_is_rejected_unless_the_cast_folds_away() {
+    let sql = "CREATE VIEW w AS SELECT SAFE_CAST((PARSE_JSON('1')) AS VARIANT) AS v;";
+    for (level, status) in [("0", "error"), ("1", "error"), ("2", "bound")] {
+        let output = invoke_with_args(&["-O", level, "--preview", "-"], sql);
+        let preview: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(preview["status"], status);
+        if status == "error" {
+            let diagnostic = &preview["messages"][0];
+            assert_eq!(diagnostic["error_type"], "Compilation error");
+            assert_eq!(diagnostic["start_column"], 25);
+            assert_eq!(diagnostic["end_column"], 63);
+        }
+    }
+}
+
+#[test]
 fn null_predicates_preserve_sql_null_and_variant_null_through_lowering() {
     let sql = "CREATE VIEW w AS SELECT
         NULL IS NULL AS untyped,

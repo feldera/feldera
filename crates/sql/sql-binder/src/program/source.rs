@@ -358,13 +358,24 @@ impl<'a> DeclarationTokens<'a> {
     pub(super) fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {
         use sqlparser_064::ast::Spanned;
         let (inner, enclosing) = super::without_parentheses(expr);
+        if let Expr::Function(call) = inner
+            && matches!(call.args, sqlparser_064::ast::FunctionArguments::List(_))
+        {
+            return self.call_span(call.name.span(), enclosing);
+        }
         if let Expr::Cast {
-            kind: CastKind::Cast,
+            kind: kind @ (CastKind::Cast | CastKind::SafeCast | CastKind::DoubleColon),
             expr,
             ..
         } = inner
         {
-            let keyword = self.prefix_keyword(expr.span(), &[Keyword::CAST])?;
+            if *kind == CastKind::DoubleColon {
+                return self.parenthesized_span(self.postfix_cast_span(expr)?, enclosing);
+            }
+            let keyword = self.prefix_keyword(
+                self.literal_span(expr)?,
+                &[Keyword::CAST, Keyword::SAFE_CAST],
+            )?;
             return self.call_span(keyword, enclosing);
         }
         let mut span = inner.span();

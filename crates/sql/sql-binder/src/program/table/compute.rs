@@ -47,9 +47,19 @@ pub(super) fn projection(
             data_type,
             format: None,
         } => {
-            let (input, pretty, diagnostic) = column(crate::program::without_parentheses(expr).0)?;
+            let (input, pretty, diagnostic) = if crate::program::variant_cast::operand_of_cast(expr)
+                .is_some()
+            {
+                let field = super::bind_field(program, expr, None, references, tokens, ordinal)?;
+                (field.value, field.pretty, field.diagnostic)
+            } else {
+                let (field, pretty, diagnostic) =
+                    column(crate::program::without_parentheses(expr).0)?;
+                (ProjectValue::Column(field), pretty, diagnostic)
+            };
+            let types = &mut program.table.type_table;
             let (target, spelling) = super::null_cast_type(data_type)?;
-            let source = &types.types[input.ty.0 as usize];
+            let source = &types.types[input.ty().0 as usize];
             if !source.kind.supports_column_cast_to(&target) {
                 return Err(unsupported("unsupported column cast"));
             }
@@ -57,10 +67,18 @@ pub(super) fn projection(
             let postfix = *kind == CastKind::DoubleColon;
             let decimal = matches!(target, TypeKind::Decimal { .. });
             let same_kind = source.kind == target;
-            let nullable = safe || source.nullable;
-            let value = if fold && same_kind && (!safe || (source.nullable && !decimal)) {
-                ProjectValue::Column(input)
+            let nullable = source.cast_result_nullable(&target, safe);
+            let value = if fold && same_kind && (!safe || (nullable == source.nullable && !decimal))
+            {
+                input
             } else {
+                if safe && !nullable {
+                    let position = tokens.cast_position(tokens.literal_span(expr)?, enclosing)?;
+                    return Err(tokens.compilation_error(
+                        position,
+                        crate::program::variant_cast::REQUIRED_VARIANT.into(),
+                    ));
+                }
                 let annotate = decimal && (!fold || safe || !source.kind.fits_decimal(&target));
                 let ty = insert_type(
                     types,
@@ -78,7 +96,9 @@ pub(super) fn projection(
                 } else if postfix {
                     ObjectPosition::user(tokens.postfix_cast_position(expr, enclosing)?)
                 } else {
-                    ObjectPosition::user(tokens.cast_position(expr.span(), enclosing)?)
+                    ObjectPosition::user(
+                        tokens.cast_position(tokens.literal_span(expr)?, enclosing)?,
+                    )
                 };
                 let cast = ProjectValue::Call {
                     registry: CALCITE,
@@ -87,7 +107,7 @@ pub(super) fn projection(
                     } else {
                         "SqlStdOperatorTable.CAST"
                     },
-                    arguments: vec![TableOperand::Column(input)],
+                    arguments: vec![input.into()],
                     ty,
                     position: position.clone(),
                 };

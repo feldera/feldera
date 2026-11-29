@@ -32,6 +32,7 @@ mod text_function;
 mod timestamp_diff;
 mod truncation;
 mod values;
+mod variant_cast;
 
 pub use table::bind_table_program;
 
@@ -401,6 +402,8 @@ fn constant_select(
                 loop {
                     let operand = if let Some((_, arg)) = null_test::NullTest::parse(inner) {
                         arg
+                    } else if let Some(arg) = variant_cast::operand_of_cast(inner) {
+                        arg
                     } else if let super::Expr::Function(call) = inner
                         && let Ok((name, args)) = super::scalar_args(call)
                         && name.eq_ignore_ascii_case("ABS")
@@ -489,6 +492,11 @@ fn constant_operand(
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     use sqlparser_064::ast::Spanned;
+    if let Some(operand) = variant_cast::bind(program, tokens, expr, fold, |program, arg| {
+        constant_operand(program, scope, tokens, aliases, arg, fold)
+    })? {
+        return Ok(operand);
+    }
     if let Some(operand) = safe_cast::literal(program, tokens, expr, fold)? {
         return Ok(operand);
     }
@@ -531,7 +539,7 @@ fn constant_operand(
     if let Some(operand) = integer_cast::unsigned_literal(program, tokens, expr)? {
         return Ok(operand);
     }
-    if fold && let Some(operand) = string_cast::projection(program, expr, tokens)? {
+    if let Some(operand) = string_cast::projection(program, expr, tokens, fold)? {
         return Ok(operand);
     }
     if let Some(operand) = interval::bind(program, expr, tokens, fold)? {

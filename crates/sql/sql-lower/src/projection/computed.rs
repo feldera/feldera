@@ -333,6 +333,7 @@ enum Call {
         digest_type: String,
         required: bool,
         cast_operand: bool,
+        from_variant: bool,
         safe: bool,
     },
     NumericUnary {
@@ -400,7 +401,8 @@ impl Computed {
                         || (matches!(input.kind, TypeKind::Character { .. })
                             && matches!(
                                 result.kind,
-                                TypeKind::Integer { signed: true, .. }
+                                TypeKind::Character { .. }
+                                    | TypeKind::Integer { signed: true, .. }
                                     | TypeKind::Date {}
                                     | TypeKind::Time { .. }
                                     | TypeKind::Timestamp { .. }
@@ -409,8 +411,13 @@ impl Computed {
                             && matches!(
                                 result.kind,
                                 TypeKind::Character { .. } | TypeKind::Integer { signed: true, .. }
-                            )));
+                            ))
+                        || matches!(
+                            (&input.kind, &result.kind),
+                            (TypeKind::Binary { .. }, TypeKind::Binary { .. })
+                        ));
                 (matches!(source.kind, ObjectKind::InputRef { .. })
+                    || input.kind.is_scalar_variant_cast_to(&result.kind)
                     || castable_literal
                     || ((safe
                         || matches!(
@@ -419,6 +426,7 @@ impl Computed {
                         ))
                         && program.non_bmp_literal_input(*arg).is_some()))
                     && (position.is_some()
+                        || input.kind.is_scalar_variant_cast_to(&result.kind)
                         || (!safe
                             && !input.nullable
                             && result.nullable
@@ -706,7 +714,8 @@ impl Computed {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
                 if !scalar_cast
-                    && (input.kind.decimal_dimensions().is_none() && !matches!(input.kind, TypeKind::Null {})
+                    && (input.kind.decimal_dimensions().is_none()
+                        && !matches!(input.kind, TypeKind::Null {})
                         || (input.nullable && !result.nullable))
                 {
                     return Err(Error(
@@ -733,6 +742,7 @@ impl Computed {
                     )?,
                     required: !result.nullable,
                     safe,
+                    from_variant: matches!(input.kind, TypeKind::Variant {}),
                     cast_operand: source.ty != expr.ty
                         && !(input.nullable == result.nullable && precision_only),
                 }
@@ -1698,14 +1708,26 @@ impl Computed {
             Call::TypedCast {
                 ref argument,
                 cast_operand,
+                from_variant,
                 safe,
                 ..
             } => {
-                let source = argument.lower(ids, parameter)?;
+                let mut source = argument.lower(ids, parameter)?;
+                if matches!(argument, Operand::Call(call) if call.result.needs_clone())
+                    && matches!(
+                        source["class"].as_str(),
+                        Some("DBSPCastExpression" | "DBSPApplyExpression")
+                    )
+                {
+                    let mut cloned = ids.node("DBSPCloneExpression", &source["position"]);
+                    cloned["type"] = crate::view::reference(&source["type"])?;
+                    cloned["expression"] = source;
+                    source = cloned;
+                }
                 if cast_operand {
                     let ty = self.result.node(ids);
                     let mut expr = cast(ids, &self.position, source, ty);
-                    if safe {
+                    if safe || from_variant {
                         expr["safe"] = "SqlSafe".into();
                     }
                     expr

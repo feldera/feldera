@@ -46,6 +46,14 @@ impl SqlType {
         }
     }
 
+    /// Wrapping a scalar in VARIANT preserves its nullability. Extracting a
+    /// scalar can return SQL NULL when the stored value cannot be converted.
+    pub fn cast_result_nullable(&self, target: &TypeKind, safe: bool) -> bool {
+        self.nullable
+            || (!matches!(target, TypeKind::Variant {})
+                && (safe || matches!(self.kind, TypeKind::Variant {})))
+    }
+
     /// Scalar column descriptor for the public schema. Keep the key order
     /// used by the Java writer because classic workspaces embed the schema.
     pub fn scalar_column_type(&self) -> Option<serde_json::Value> {
@@ -573,8 +581,36 @@ impl TypeKind {
             .is_some_and(|(a, b)| a != b)
     }
 
+    /// Scalar conversions crossing the VARIANT boundary. Extraction can yield
+    /// SQL NULL even when the VARIANT itself is required.
+    pub fn is_scalar_variant_cast_to(&self, target: &Self) -> bool {
+        let scalar = match (self, target) {
+            (Self::Variant {}, scalar) | (scalar, Self::Variant {}) => scalar,
+            _ => return false,
+        };
+        matches!(
+            scalar,
+            Self::Boolean {}
+                | Self::Integer { .. }
+                | Self::Decimal { .. }
+                | Self::Float { .. }
+                | Self::Character { .. }
+                | Self::Binary { .. }
+                | Self::Date {}
+                | Self::Time { .. }
+                | Self::Timestamp { .. }
+                | Self::Interval { .. }
+                | Self::Uuid {}
+                | Self::Variant {}
+                | Self::Null {}
+        )
+    }
+
     /// Scalar conversions supported for CAST of an input column.
     pub fn supports_column_cast_to(&self, target: &Self) -> bool {
+        if self.is_scalar_variant_cast_to(target) {
+            return true;
+        }
         let numeric = |ty: &Self| {
             matches!(
                 ty,
