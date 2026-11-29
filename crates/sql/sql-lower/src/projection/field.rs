@@ -80,9 +80,15 @@ impl Field {
                 if let Some(call) = ArrayCall::resolve(program, expr)? {
                     return Ok(Self::ArrayTransform(Box::new(call)));
                 }
-                ArrayConstructor::resolve(program, id)
+                if graph.operator_objects[object.0 as usize] == OperatorObject::array_constructor()
+                {
+                    return ArrayConstructor::resolve(program, id)
+                        .map(Box::new)
+                        .map(Self::Array);
+                }
+                Computed::resolve(program, id)
                     .map(Box::new)
-                    .map(Self::Array)
+                    .map(Self::Computed)
             }
             ObjectKind::Call {
                 operator,
@@ -191,16 +197,7 @@ impl Field {
                 }
             }
             Self::Column(i) => {
-                if matches!(
-                    ty,
-                    TypeKind::Character { .. }
-                        | TypeKind::Binary { .. }
-                        | TypeKind::Array { .. }
-                        | TypeKind::Map { .. }
-                        | TypeKind::Row { .. }
-                        | TypeKind::Uuid {}
-                        | TypeKind::Variant {}
-                ) {
+                if output.column_layout(index).needs_clone() {
                     parameter.read_cloned(ids, *i)
                 } else {
                     parameter.read(ids, *i)

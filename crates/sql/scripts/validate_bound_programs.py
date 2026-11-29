@@ -529,6 +529,15 @@ MAKE_DATE_CASES = {
                        " MAKE_DATE(2020,1,CAST(NULL AS INTEGER));",
 }
 
+BLACKBOX_CASES = {
+    "blackbox_literals": "CREATE VIEW v AS SELECT BLACKBOX('blah'), BLACKBOX(1), BLACKBOX(TRUE),"
+                         " BLACKBOX(1e0), BLACKBOX(1.0);",
+    "blackbox_columns": "CREATE TABLE t(a INT ARRAY, b VARCHAR, x INT, d DECIMAL(5,2));"
+                        " CREATE VIEW v AS SELECT BLACKBOX(a), BLACKBOX(b), BLACKBOX(x), BLACKBOX(d) FROM t;",
+    "blackbox_nested": "CREATE VIEW v AS SELECT BLACKBOX(ARRAY[2,3]), BLACKBOX(NULL),"
+                       " BLACKBOX(BLACKBOX(1)), BLACKBOX(CAST(NULL AS INT));",
+}
+
 CLOCK_CONSTRUCTOR_CASES = {
     "make_time_seconds": "CREATE VIEW v AS SELECT MAKE_TIME(10,20,30), MAKE_TIME(10,20,30.25), MAKE_TIME(1,2,3.5e0);",
     "make_timestamp_literals": "CREATE VIEW v AS SELECT MAKE_TIMESTAMP(2024,2,29,1,2,3.5),"
@@ -859,6 +868,7 @@ CASES = {
     **FLOAT_PREDICATE_CASES,
     **MAKE_DATE_CASES,
     **CLOCK_CONSTRUCTOR_CASES,
+    **BLACKBOX_CASES,
     **TIMESTAMP_DIFF_CASES,
     **EXTRACT_CASES,
     **TEMPORAL_TRUNCATION_CASES,

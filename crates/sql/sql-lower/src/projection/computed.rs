@@ -46,6 +46,7 @@ enum Operand {
     Column(usize),
     Integer(SignedInteger),
     Literal(Box<super::literal::ProjectedLiteral>),
+    Array(Box<ArrayConstructor>),
     Call(Box<Computed>),
 }
 
@@ -63,19 +64,26 @@ impl Operand {
             ObjectKind::Literal { ref literal }
                 if matches!(
                     literal.value,
-                    feldera_sql_rel_model::literals::LiteralValue::Null {}
-                        | feldera_sql_rel_model::literals::LiteralValue::Float32 { .. }
-                        | feldera_sql_rel_model::literals::LiteralValue::Float64 { .. }
-                        | feldera_sql_rel_model::literals::LiteralValue::Decimal { .. }
-                        | feldera_sql_rel_model::literals::LiteralValue::Time { .. }
-                        | feldera_sql_rel_model::literals::LiteralValue::Interval { .. }
+                    feldera_sql_rel_model::literals::LiteralValue::Integer { .. }
+                ) && matches!(
+                    program.table.type_table.types[literal.ty.0 as usize].kind,
+                    TypeKind::Integer { signed: true, .. }
                 ) =>
             {
-                super::literal::ProjectedLiteral::resolve(program, id)
-                    .map(Box::new)
-                    .map(Self::Literal)
+                SignedInteger::resolve(program, id).map(Self::Integer)
             }
-            ObjectKind::Literal { .. } => SignedInteger::resolve(program, id).map(Self::Integer),
+            ObjectKind::Literal { .. } => super::literal::ProjectedLiteral::resolve(program, id)
+                .map(Box::new)
+                .map(Self::Literal),
+            ObjectKind::Call { operator, .. }
+                if program.expressions.operator_objects
+                    [program.expressions.operators[operator.0 as usize].object.0 as usize]
+                    == OperatorObject::array_constructor() =>
+            {
+                ArrayConstructor::resolve(program, id)
+                    .map(Box::new)
+                    .map(Self::Array)
+            }
             ObjectKind::Call { .. } => Computed::from_expr(program, id, budget, depth)
                 .map(Box::new)
                 .map(Self::Call),
@@ -90,6 +98,7 @@ impl Operand {
             Self::Column(index) => format!("${index}"),
             Self::Integer(integer) => integer.digest(),
             Self::Literal(value) => value.digest.clone(),
+            Self::Array(array) => array.digest.clone(),
             Self::Call(call) => call.digest(),
         }
     }
@@ -98,7 +107,7 @@ impl Operand {
     // same SQL type. Nullability alone does not distinguish the types.
     fn arithmetic_digest(&self, other: &Self, same_type: bool) -> String {
         let other_identifies_type = match other {
-            Self::Column(_) | Self::Call(_) => true,
+            Self::Column(_) | Self::Call(_) | Self::Array(_) => true,
             Self::Integer(integer) => {
                 integer.width == feldera_sql_rel_model::types::IntegerWidth::I32
             }
@@ -123,6 +132,7 @@ impl Operand {
             Self::Column(index) => field(*index, min_precedence),
             Self::Integer(integer) => Ok(integer.value.to_string()),
             Self::Literal(value) => Ok(value.value.sql.clone()),
+            Self::Array(array) => Ok(array.sql.clone()),
             Self::Call(call) => {
                 let sql = call.sql(field)?;
                 if call.precedence() < min_precedence {
@@ -139,6 +149,7 @@ impl Operand {
             Self::Column(index) => parameter.read(ids, *index),
             Self::Integer(integer) => Ok(integer.lower(ids)),
             Self::Literal(value) => value.lower(ids),
+            Self::Array(array) => array.lower(ids),
             Self::Call(call) => call.lower(ids, parameter),
         }
     }
@@ -161,6 +172,7 @@ enum Call {
     },
     IsTrue(Operand),
     Not(Operand),
+    Blackbox(Operand),
     NullTest {
         argument: Operand,
         negated: bool,
@@ -291,6 +303,12 @@ impl Computed {
                 Call::Rounding(Box::new(RoundingCall::resolve(
                     program, name, args, result,
                 )?))
+            }
+            ("feldera-s1-builtins", feldera_sql_rel_model::operators::BLACKBOX_KEY, &[arg]) => {
+                if expr.ty != program.expressions.expressions[arg.0 as usize].ty {
+                    return Err(Error("BLACKBOX must preserve its argument type".into()));
+                }
+                Call::Blackbox(Operand::resolve(program, arg, budget, child_depth)?)
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.NOT", &[arg]) => {
                 let input = &program.expressions.expressions[arg.0 as usize];
@@ -798,10 +816,16 @@ impl Computed {
         };
         Ok(Self {
             call,
-            result: ColumnLayout::scalar(&feldera_sql_rel_model::types::SqlType {
-                nullable: operation_nullable,
-                ..result.clone()
-            })?,
+            result: ColumnLayout::lower(
+                &program
+                    .table
+                    .type_table
+                    .column_type_of(&SqlType {
+                        nullable: operation_nullable,
+                        ..result.clone()
+                    })
+                    .ok_or_else(|| Error("unsupported projected result type".into()))?,
+            )?,
             nullable_output: (result.nullable != operation_nullable)
                 .then(|| ColumnLayout::scalar(result))
                 .transpose()?,
@@ -855,6 +879,7 @@ impl Computed {
                 format!("{symbol}({}, {})", time.digest(), interval.digest())
             }
             Call::DatetimeConstructor(ref call) => call.digest(),
+            Call::Blackbox(ref arg) => format!("blackbox({})", arg.digest()),
             Call::FloatTest(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateFloat(ref value) => format!("-({})", value.digest()),
@@ -955,6 +980,7 @@ impl Computed {
                 )
             }
             Call::DatetimeConstructor(ref call) => call.sql(column)?,
+            Call::Blackbox(ref arg) => format!("BLACKBOX({})", arg.sql(column, 0)?),
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateFloat(ref value) => format!("- {}", value.sql(column, self.precedence())?),
@@ -1113,6 +1139,22 @@ impl Computed {
                 expr
             }
             Call::DatetimeConstructor(ref call) => call.lower(ids, self, parameter)?,
+            Call::Blackbox(ref arg) => {
+                let mut value = match arg {
+                    Operand::Column(i) if self.result.needs_clone() => {
+                        parameter.read_cloned(ids, *i)?
+                    }
+                    _ => arg.lower(ids, parameter)?,
+                };
+                if self.result.is_null_type() {
+                    value
+                } else {
+                    // Java uses the operand's type object as the result type of BLACKBOX.
+                    let type_ref = crate::view::reference(&value["type"])?;
+                    let ty = std::mem::replace(&mut value["type"], type_ref);
+                    self.apply_typed(ids, "blackbox", vec![value], |_| ty)
+                }
+            }
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,

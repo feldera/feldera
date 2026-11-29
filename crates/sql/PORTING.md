@@ -251,6 +251,15 @@ changes based on `52fe30c58`, before the postfix source-range refinement.
 Both linked executables matched expected rows for positive, negative,
 zero, and NULL auction IDs, duplicate bids, and deletion.
 
+For the same Q2 input, the supervised Rust front end on `86258aa08` took
+8.512 s median and 9.819 s empirical p95 from process launch through release
+linking. Direct Java took 8.855 s and 9.566 s. All 20 alternating measured
+pairs and two warmups matched on emitted artifacts, diagnostics and resolved
+dependencies. Each build compiled nine generated crates from a warm dependency
+cache. The SQL portion alone took 0.452 s and 0.754 s median, respectively.
+Both linked executables produced the expected rows for duplicate bids and a
+retraction. Other compiler checks ran concurrently on this Apple M5 Pro.
+
 Rust binds and lowers `MAKE_TIME` and `MAKE_TIMESTAMP` with integer,
 floating-point, decimal and NULL arguments. All 31 frozen programs that call
 these functions matched Java through S1 replay and S2 lowering in both engines.
@@ -263,6 +272,13 @@ structured warnings for invalid inputs and on deferring timestamp fractions
 longer than six digits to the runtime. This added 37 frozen programs, including
 the two remaining timestamp-constructor programs. Their S1 replay, S2 lowering
 and public outputs matched Java in both engines.
+
+Rust preserves the argument type of `BLACKBOX`, including decimal precision,
+array element nullability, and typed NULLs. All 14 frozen scalar and column
+cases matched Java on both engines through S1 replay and independent S2
+lowering. Three directed programs also cover nested calls, array constructors,
+and owned string and array fields. The frozen `BLACKBOX(MAP['hi',2])` case
+still requires a map constructor in the binder.
 
 The runner writes `circuit.json`, the bound S1
 and optimized S3 checkpoints, `lowered/schema.json`, `lowered/dataflow.json`, structured diagnostics in `lowered/diagnostics.json` and per-stage wall times. The benchmark alternates fresh-process Java and mixed

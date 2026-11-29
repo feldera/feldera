@@ -255,6 +255,23 @@ impl ColumnLayout {
         })
     }
 
+    pub(crate) fn needs_clone(&self) -> bool {
+        matches!(
+            self.class,
+            CircuitType::String
+                | CircuitType::Binary
+                | CircuitType::Array
+                | CircuitType::Map
+                | CircuitType::Struct
+                | CircuitType::Uuid
+                | CircuitType::Variant
+        )
+    }
+
+    pub(crate) fn is_null_type(&self) -> bool {
+        self.class == CircuitType::Null
+    }
+
     // Collection constructors inherit the source of the element or map key.
     // Floating-point and NULL singletons have no source.
     fn source_empty(&self) -> bool {

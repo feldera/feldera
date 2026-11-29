@@ -2,7 +2,7 @@
 
 use crate::{
     Expr, Failure,
-    frel::FELDERA,
+    frel::{CALCITE, FELDERA},
     program::{
         ConstantOperand, graph,
         graph::{ProjectInput, ProjectValue, TableOperand},
@@ -13,8 +13,12 @@ use crate::{
     unsupported,
 };
 use feldera_sql_rel_model::{
-    TypeId, TypeTable, expression_objects::ObjectPosition, operators::RuntimeFunction,
-    program::Program, relation_metadata::Coordinates,
+    TypeId, TypeTable,
+    expression_objects::ObjectPosition,
+    operators::{OperatorObject, RuntimeFunction},
+    program::Program,
+    relation_metadata::Coordinates,
+    types::TypeKind,
 };
 
 fn check_arity(function: RuntimeFunction, args: &[&Expr]) -> Result<(), Failure> {
@@ -37,7 +41,6 @@ fn result_type(
 ) -> Result<TypeId, Failure> {
     let args: Vec<_> = args.collect();
     let ty = function.result(types, &args).ok_or_else(|| {
-        use feldera_sql_rel_model::types::TypeKind;
         if function == RuntimeFunction::ArraysOverlap
             && args.iter().all(|id| {
                 matches!(
@@ -85,13 +88,30 @@ pub(super) fn bind(
         tokens,
         &position,
     )?;
-    let root = graph::append_constant_call(
+    let position = ObjectPosition::user(position);
+    let mut root = graph::append_constant_call(
         program,
         function.operator(),
         values.iter().map(|v| v.root).collect(),
         ty,
-        ObjectPosition::user(position),
+        position.clone(),
     );
+    if matches!(
+        program.table.type_table.types[ty.0 as usize].kind,
+        TypeKind::Decimal { .. }
+    ) {
+        root = graph::append_constant_call(
+            program,
+            OperatorObject::Builtin {
+                registry: CALCITE.into(),
+                registry_version: "1".into(),
+                key: "SqlStdOperatorTable.CAST".into(),
+            },
+            vec![root],
+            ty,
+            position,
+        );
+    }
     let mut sql = SqlDisplay::atom(display(
         function,
         values.iter().map(|v| v.display.pretty.as_str()),
@@ -173,15 +193,19 @@ pub(super) fn over_columns(
     )?;
     let pretty = display(function, values.iter().map(|(_, sql, _)| sql.as_str()));
     let diagnostic = display(function, values.iter().map(|(_, _, sql)| sql.as_str()));
-    Ok((
-        ProjectValue::Call {
-            registry: FELDERA,
-            key: function.key(),
-            arguments: values.into_iter().map(|(value, _, _)| value).collect(),
-            ty,
-            position: ObjectPosition::user(position),
-        },
-        pretty,
-        diagnostic,
-    ))
+    let position = ObjectPosition::user(position);
+    let mut call = ProjectValue::Call {
+        registry: FELDERA,
+        key: function.key(),
+        arguments: values.into_iter().map(|(value, _, _)| value).collect(),
+        ty,
+        position: position.clone(),
+    };
+    if matches!(
+        program.table.type_table.types[ty.0 as usize].kind,
+        TypeKind::Decimal { .. }
+    ) {
+        call = call.annotate_decimal(position);
+    }
+    Ok((call, pretty, diagnostic))
 }
