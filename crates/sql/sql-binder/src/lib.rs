@@ -178,7 +178,17 @@ struct ColumnScope<'a> {
     tokens: OnceCell<Vec<TokenWithSpan>>,
 }
 
-impl ColumnScope<'_> {
+impl<'a> ColumnScope<'a> {
+    fn constant(sql: &'a str) -> Self {
+        Self {
+            columns: &[],
+            qualifier: None,
+            sql,
+            preserve_parentheses: true,
+            tokens: Default::default(),
+        }
+    }
+
     fn resolve(
         &self,
         column: &Ident,

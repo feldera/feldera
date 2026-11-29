@@ -342,6 +342,15 @@ pub(super) fn projection(
                 before_evaluation = bound.before_evaluation;
                 evaluation_failed = bound.evaluation_failed;
                 bound.expression
+            } else if name == "MAP_CONTAINS_KEY" {
+                let pos = tokens.call_position(function.name.span(), enclosing)?;
+                references.check_argument_names(&arguments, tokens)?;
+                let args = crate::program::map_lookup::arguments(&arguments, tokens, &pos)?;
+                let bound = super::map_lookup::projection(program, args, references, tokens, pos)?;
+                reduced = bound.reduced;
+                before_evaluation = bound.before_evaluation;
+                evaluation_failed = bound.evaluation_failed;
+                bound.expression
             } else if let Some(length) = CollectionLength::named(&name) {
                 let position = tokens.call_position(function.name.span(), enclosing)?;
                 let arg =

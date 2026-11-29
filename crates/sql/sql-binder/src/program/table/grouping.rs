@@ -401,9 +401,10 @@ pub(super) fn remap_inputs(
     };
     match value {
         ProjectValue::Column(input) => remap(input),
-        ProjectValue::Null(_) | ProjectValue::Integer { .. } | ProjectValue::Literal { .. } => {
-            Ok(())
-        }
+        ProjectValue::Constant(_)
+        | ProjectValue::Null(_)
+        | ProjectValue::Integer { .. }
+        | ProjectValue::Literal { .. } => Ok(()),
         ProjectValue::Call { arguments, .. } => {
             arguments
                 .iter_mut()

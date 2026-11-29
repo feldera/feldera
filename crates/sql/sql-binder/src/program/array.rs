@@ -35,6 +35,8 @@ use sqlparser_064::ast::Array;
 pub(super) enum Context {
     Projection,
     NestedProjection,
+    /// Map membership propagates inferred key and element types into both operands.
+    MapLookup,
     Unnest,
 }
 
@@ -42,7 +44,7 @@ impl Context {
     pub(super) fn nested(self) -> Self {
         match self {
             Self::Projection | Self::NestedProjection => Self::NestedProjection,
-            Self::Unnest => Self::Unnest,
+            Self::Unnest | Self::MapLookup => self,
         }
     }
 }
@@ -114,12 +116,13 @@ impl LiteralArray {
             };
             // Calcite infers an untyped NULL operand from the first operand
             // before converting the array to its least restrictive element type.
-            let source =
-                if self.context == Context::Projection && matches!(cell.kind, TypeKind::Null {}) {
-                    &self.cells[0].kind
-                } else {
-                    &cell.kind
-                };
+            let source = if matches!(self.context, Context::Projection | Context::MapLookup)
+                && matches!(cell.kind, TypeKind::Null {})
+            {
+                &self.cells[0].kind
+            } else {
+                &cell.kind
+            };
             let cast = validated
                 && (source != &self.element.kind
                     || self.element.nullable != matches!(cell.value, LiteralValue::Null {}));
@@ -504,7 +507,9 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
                 || matches!(object, OperatorObject::Builtin { key, .. } if key == feldera_sql_rel_model::operators::ITEM_KEY)
             {
                 candidates.extend(arguments.first());
-            } else if RuntimeFunction::ArraysOverlap.matches(object) {
+            } else if RuntimeFunction::ArraysOverlap.matches(object)
+                || matches!(object, OperatorObject::Builtin { key, .. } if key == feldera_sql_rel_model::operators::MapLookup::KEY)
+            {
                 candidates.extend(arguments);
             }
         }

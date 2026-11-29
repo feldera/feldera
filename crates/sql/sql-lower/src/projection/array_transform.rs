@@ -213,19 +213,8 @@ impl ArrayCall {
                 } else {
                     "no null elements in the array"
                 };
-                // CalciteRexNode renders the operand in the enclosing Project's output
-                // row. When that row has no field at the input ordinal it prints the Rex digest.
-                let row = program.producers.relations[relation as usize].row;
                 let sql = self
-                    .sql(|index| {
-                        let TypeKind::Row { fields, .. } = &types.types[row.0 as usize].kind else {
-                            return Err(Error("expected a projection row".into()));
-                        };
-                        fields
-                            .get(index)
-                            .map(|f| super::quote(&f.name.name))
-                            .ok_or_else(|| Error("column outside projection row".into()))
-                    })
+                    .sql(|index| super::diagnostic_column(program, relation, index))
                     .unwrap_or_else(|_| self.digest());
                 (
                     "unnecessary function call",

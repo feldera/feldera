@@ -1,5 +1,7 @@
 //! Insert a bound scalar and its relation into the whole-program arenas.
 
+mod closed;
+
 use super::{Failure, USER, unsupported};
 use feldera_sql_rel_model::{
     TypeId, TypeTable,
@@ -188,6 +190,7 @@ pub(super) struct ProjectInput {
 
 #[derive(Clone)]
 pub(super) enum ProjectValue {
+    Constant(std::rc::Rc<closed::ClosedScalar>),
     Literal {
         ty: TypeId,
         value: LiteralValue,
@@ -288,6 +291,7 @@ impl ProjectValue {
         match self {
             Self::Null(ty) => *ty,
             Self::Column(input) => input.ty,
+            Self::Constant(scalar) => scalar.ty,
             Self::Call { ty, .. } | Self::Integer { ty, .. } | Self::Literal { ty, .. } => *ty,
         }
     }
@@ -600,6 +604,7 @@ fn write_table_expression(
     resolve: &impl Fn(&mut Program, ProjectInput) -> ExprId,
 ) -> ExprId {
     match value {
+        ProjectValue::Constant(scalar) => scalar.append(program),
         ProjectValue::Literal { ty, value } => append_literal(program, *ty, value.clone()),
         ProjectValue::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
         ProjectValue::Column(column) => resolve(program, *column),

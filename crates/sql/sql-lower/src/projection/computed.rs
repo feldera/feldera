@@ -11,6 +11,8 @@ mod interval_product;
 mod json;
 mod logic;
 mod map;
+mod map_lookup;
+pub(super) use map_lookup::warn as warn_map_lookup;
 mod pattern;
 mod remainder;
 mod rounding;
@@ -304,6 +306,7 @@ enum Call {
     ArrayReduction(Box<array_reduction::Reduction>),
     ArraySort(Box<array_sort::ArraySort>),
     Map(map::MapConstructor),
+    MapLookup(Box<map_lookup::LookupCall>),
     ArraysOverlap(Box<ArraysOverlap>),
     NegateNumber(Operand),
     TimeInterval {
@@ -473,6 +476,17 @@ impl Computed {
                     child_depth,
                 )?)
             }
+            (
+                "calcite-s1-fixture",
+                feldera_sql_rel_model::operators::MapLookup::KEY,
+                &[map, key],
+            ) => Call::MapLookup(Box::new(map_lookup::LookupCall::resolve(
+                program,
+                [map, key],
+                result,
+                budget,
+                child_depth,
+            )?)),
             ("calcite-s1-fixture", feldera_sql_rel_model::operators::SORT_ARRAY_KEY, args) => {
                 Call::ArraySort(Box::new(array_sort::ArraySort::resolve(
                     program,
@@ -1320,6 +1334,7 @@ impl Computed {
             Call::FloatTest(ref call) => call.digest(),
             Call::ArrayItem(ref call) => call.digest(),
             Call::Map(ref map) => map.digest(),
+            Call::MapLookup(ref lookup) => lookup.digest(),
             Call::ArraySort(ref call) => call.digest(),
             Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
@@ -1468,6 +1483,7 @@ impl Computed {
             Call::FloatTest(ref call) => call.sql(column)?,
             Call::ArrayItem(ref call) => call.sql(column)?,
             Call::Map(ref map) => map.sql(column)?,
+            Call::MapLookup(ref lookup) => lookup.sql(column)?,
             Call::ArraySort(ref call) => call.sql(column)?,
             Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
@@ -1761,6 +1777,7 @@ impl Computed {
             Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayItem(ref call) => call.lower(ids, self, parameter)?,
             Call::Map(ref map) => map.lower(ids, self, parameter)?,
+            Call::MapLookup(ref lookup) => lookup.lower(ids, self, parameter)?,
             Call::ArraySort(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,

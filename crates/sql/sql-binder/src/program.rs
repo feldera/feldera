@@ -15,6 +15,7 @@ mod interval;
 mod literal;
 mod literal_type;
 mod map;
+mod map_lookup;
 mod math;
 mod names;
 mod null_test;
@@ -397,6 +398,12 @@ fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
     }
     if let Expr::Function(call) = inner
         && let Ok((name, args)) = super::scalar_args(call)
+        && name.eq_ignore_ascii_case("MAP_CONTAINS_KEY")
+    {
+        return args.iter().any(|arg| batch_fold_fails(arg, scope));
+    }
+    if let Expr::Function(call) = inner
+        && let Ok((name, args)) = super::scalar_args(call)
         && let [arg] = args.as_slice()
         && {
             let name = name.to_ascii_uppercase();
@@ -498,13 +505,7 @@ fn constant_operands<'a>(
     aliases: &table::Aliases,
     array_context: array::Context,
 ) -> Result<Vec<ConstantOperand>, Failure> {
-    let columns = super::ColumnScope {
-        columns: &[],
-        qualifier: None,
-        sql: tokens.sql,
-        preserve_parentheses: true,
-        tokens: Default::default(),
-    };
+    let columns = super::ColumnScope::constant(tokens.sql);
     let scope = ConstantScope {
         columns: &columns,
         tokens,
@@ -934,6 +935,9 @@ fn constant_call(
             },
         )
         .map(Some);
+    }
+    if name == "MAP_CONTAINS_KEY" {
+        return map_lookup::bind(program, scope, &arguments, position()?, batch).map(Some);
     }
     if name == "SORT_ARRAY" {
         return array::sort::bind(

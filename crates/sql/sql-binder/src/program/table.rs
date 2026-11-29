@@ -15,6 +15,7 @@ mod grouping;
 mod join;
 mod keys;
 mod logic;
+mod map_lookup;
 pub(super) mod properties;
 mod scope;
 use constants::apply_filtered_projection;

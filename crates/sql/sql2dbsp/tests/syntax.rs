@@ -1318,8 +1318,101 @@ fn cardinality_counts_distinct_map_keys_and_preserves_sql_null() {
 }
 
 #[test]
-fn collection_length_errors_identify_the_call_and_operand_type() {
+fn map_membership_folds_present_missing_and_null_keys() {
+    let sql = "CREATE VIEW v AS SELECT MAP_CONTAINS_KEY(MAP[1,4,2,5],2),
+               MAP_CONTAINS_KEY(MAP[1,4],2), MAP_CONTAINS_KEY(NULL,1),
+               MAP_CONTAINS_KEY(NULL,NULL);";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["data"][0]["fields"].as_array())
+        .unwrap();
+    assert_eq!(fields.len(), 4);
+    for (field, expected) in fields.iter().zip([Some(true), Some(false), None, None]) {
+        assert_eq!(field["class"], "DBSPBoolLiteral");
+        assert_eq!(field.get("value").map(|v| v.as_bool().unwrap()), expected);
+    }
+}
+
+#[test]
+fn map_membership_coerces_map_keys_and_reports_null_lookups() {
+    let sql = "CREATE TABLE t(m MAP<INTEGER, VARCHAR>, k BIGINT);
+               CREATE VIEW v AS SELECT MAP_CONTAINS_KEY(m,k) AS member,
+               MAP_CONTAINS_KEY(m,NULL) AS missing FROM t;";
+    let output = invoke_with_args(&["-O", "0", "--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["body"]["fields"].as_array())
+        .unwrap();
+    assert_eq!(
+        fields[0]["function"]["path"]["components"][0]["identifier"],
+        "map_contains_keyNN"
+    );
+    let map = &fields[0]["arguments"][0];
+    assert_eq!(map["class"], "DBSPCastExpression");
+    assert_eq!(map["type"]["typeArgs"][0]["width"], 64);
+    assert_eq!(fields[1]["class"], "DBSPBoolLiteral");
+    assert!(fields[1].get("value").is_none());
+    let warning = &doc["diagnostics"]["messages"][0];
+    assert_eq!(warning["type"], "unnecessary function call");
+    assert_eq!(
+        warning["message"],
+        "MAP_CONTAINS_KEY(`member`, NULL)#3: always returns NULL"
+    );
+}
+
+#[test]
+fn failed_map_lookup_operand_preserves_a_siblings_runtime_expression() {
+    let sql = "CREATE TABLE t(k INT);
+               CREATE VIEW v AS SELECT MAP_CONTAINS_KEY(MAP[1,1/0],k), 1+2 FROM t;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["body"]["fields"].as_array())
+        .unwrap();
+    assert_eq!(fields[0]["class"], "DBSPApplyExpression");
+    assert_eq!(fields[1]["opcode"], "ADD");
+}
+
+#[test]
+fn collection_errors_identify_the_call_and_operand_type() {
     for (call, message) in [
+        (
+            "MAP_CONTAINS_KEY()",
+            "Invalid number of arguments to function 'MAP_CONTAINS_KEY'. Was expecting 2 arguments",
+        ),
+        (
+            "MAP_CONTAINS_KEY(MAP[1,1],'test')",
+            "INTEGER is not comparable to CHAR(4)",
+        ),
+        (
+            "MAP_CONTAINS_KEY(1,2)",
+            "Cannot apply 'MAP_CONTAINS_KEY' to arguments of type 'MAP_CONTAINS_KEY(<INTEGER>, <INTEGER>)'. Supported form(s): 'MAP_CONTAINS_KEY(<EQUIVALENT_TYPE>, <EQUIVALENT_TYPE>)'",
+        ),
         (
             "CARDINALITY()",
             "Invalid number of arguments to function 'CARDINALITY'. Was expecting 1 arguments",

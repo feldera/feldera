@@ -145,6 +145,10 @@ pub(in crate::program::table) fn project<'a>(
                 field
             };
             result.push(match field {
+                ProjectValue::Constant(_) => {
+                    program.expressions.expressions.truncate(first_literal);
+                    return Ok(false);
+                }
                 ProjectValue::Column(c) => roots[i * width + c.field as usize],
                 ProjectValue::Integer { ty, value } => append_integer(program, *ty, *value),
                 ProjectValue::Literal { ty, value } => append_literal(program, *ty, value.clone()),

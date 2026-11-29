@@ -36,6 +36,20 @@ fn line_suffix(range: &Value) -> String {
     }
 }
 
+/// Calcite renders warning operands against the enclosing projection's output row.
+fn diagnostic_column(program: &Program, relation: u32, index: usize) -> Result<String, Error> {
+    let row = program.producers.relations[relation as usize].row;
+    let feldera_sql_rel_model::types::TypeKind::Row { fields, .. } =
+        &program.table.type_table.types[row.0 as usize].kind
+    else {
+        return Err(Error("expected a projection row".into()));
+    };
+    fields
+        .get(index)
+        .map(|field| quote(&field.name.name))
+        .ok_or_else(|| Error("column outside projection row".into()))
+}
+
 pub(super) fn expressions(
     program: &Program,
     root: u32,
@@ -139,6 +153,7 @@ fn expression_warnings(
                 }
                 text_function::check_arguments(program, expr, context, messages);
                 computed::warn_duplicate_keys(program, id, context, messages)?;
+                computed::warn_map_lookup(program, root, id, context, messages)?;
                 computed::warn_float_overlap(program, expr, context, messages);
                 computed::warn_rounding(program, expr, context, messages)?;
             }
