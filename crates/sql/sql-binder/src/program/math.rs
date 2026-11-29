@@ -1,139 +1,16 @@
 //! Bind approximate numeric functions and fold supported literal calls.
 
-use super::{
-    ConstantOperand, graph,
-    literal::Cell,
-    source::{DeclarationTokens, SqlDisplay},
-    table::null_cast_type,
-};
+use super::{ConstantFolding, ConstantOperand, graph, source::SqlDisplay};
 use crate::{Expr, Failure, unsupported};
 use feldera_fold_probe::{SemanticsProfile, trigonometric_kernel};
 use feldera_sql_rel_model::{
-    expression_objects::ObjectPosition,
+    expression_objects::{ObjectKind, ObjectPosition},
     literals::LiteralValue,
-    operators::{FloatMath, OperatorObject},
+    operators::FloatMath,
     program::Program,
-    relation_metadata::Coordinates,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
 };
-use sqlparser_064::ast::{CastKind, Spanned};
-
-pub(super) fn trigonometric_call(
-    program: &mut Program,
-    tokens: &DeclarationTokens<'_>,
-    name: &str,
-    arguments: &[&Expr],
-    position: impl FnOnce() -> Result<Coordinates, Failure>,
-    fold: bool,
-) -> Result<Option<ConstantOperand>, Failure> {
-    let Some(kernel) = trigonometric_kernel(name, SemanticsProfile::LegacyJanino) else {
-        return Ok(None);
-    };
-    let &[argument] = arguments else {
-        return Err(unsupported("expected one trigonometric argument"));
-    };
-    let (argument, enclosing) = super::without_parentheses(argument);
-    // Calcite folds exact SQL numbers here. With an explicitly approximate
-    // argument it converts the literal and leaves the call in a Project.
-    let double = TypeKind::Float {
-        flavor: FloatFlavor::Double,
-    };
-    let (argument, cast) = match argument {
-        Expr::Cast {
-            kind: CastKind::Cast,
-            expr,
-            data_type,
-            format: None,
-        } => {
-            let (kind, spelling) = null_cast_type(data_type)?;
-            if kind != double {
-                return Err(unsupported("expected a DOUBLE trigonometric argument"));
-            }
-            (expr.as_ref(), Some(spelling))
-        }
-        _ => (argument, None),
-    };
-    let Ok(literal) = Cell::parse(argument) else {
-        return Ok(None);
-    };
-    let text = literal.text.render(false);
-    let number: Option<f64> = match literal.value {
-        LiteralValue::Integer { .. } | LiteralValue::Decimal { .. } => Some(
-            text.parse()
-                .map_err(|_| unsupported("invalid numeric trigonometric argument"))?,
-        ),
-        LiteralValue::Null {} if matches!(literal.kind, TypeKind::Null {}) => None,
-        _ => return Err(unsupported("expected an exact number or NULL")),
-    };
-    let ty = graph::insert_type(
-        &mut program.table.type_table,
-        SqlType {
-            kind: double,
-            nullable: number.is_none(),
-            origin: Origin::Absent {},
-        },
-    );
-    let folded = fold && cast.is_none();
-    let builtin = |name: &str| OperatorObject::Builtin {
-        registry: crate::frel::CALCITE.into(),
-        registry_version: "1".into(),
-        key: format!("SqlStdOperatorTable.{name}"),
-    };
-    let input = if fold || (cast.is_some() && number.is_none()) {
-        let value = number.map_or(LiteralValue::Null {}, |n| {
-            let n = if folded { kernel(n) } else { n };
-            LiteralValue::Float64 {
-                bits: if n.is_nan() {
-                    f64::NAN.to_bits()
-                } else {
-                    n.to_bits()
-                },
-            }
-        });
-        graph::append_literal(program, ty, value)
-    } else {
-        let (input, _) = literal.emit(program, tokens, argument)?;
-        if cast.is_some() {
-            graph::append_constant_call(
-                program,
-                builtin("CAST"),
-                vec![input],
-                ty,
-                ObjectPosition::user(tokens.cast_position(argument.span(), enclosing)?),
-            )
-        } else {
-            input
-        }
-    };
-    let root = if folded {
-        input
-    } else {
-        graph::append_constant_call(
-            program,
-            builtin(name),
-            vec![input],
-            ty,
-            ObjectPosition::user(position()?),
-        )
-    };
-    let display = match &cast {
-        None => SqlDisplay::atom(format!("{name}({text})")),
-        Some(cast) => {
-            let render = |quoted| format!("{name}(CAST({text} AS {}))", cast.spelling(quoted));
-            let mut display = SqlDisplay::atom(render(true));
-            display.diagnostic = render(false);
-            display
-        }
-    };
-    Ok(Some(ConstantOperand {
-        root,
-        ty,
-        folded,
-        reduction_changed: folded || (fold && number.is_some()),
-        display,
-    }))
-}
 
 pub(super) fn bare_pi(expr: &Expr) -> Option<&sqlparser_064::ast::Ident> {
     match super::without_parentheses(expr).0 {
@@ -149,7 +26,7 @@ pub(super) fn bind_math(
     function: FloatMath<'_>,
     arguments: &[&Expr],
     position: ObjectPosition,
-    fold_pi: bool,
+    batch: ConstantFolding<'_>,
     bind: impl Fn(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
     if !function.accepts_arity(arguments.len()) {
@@ -158,17 +35,22 @@ pub(super) fn bind_math(
             function.name
         )));
     }
+    let checkpoint = graph::ExpressionCheckpoint::new(program);
+    let mut reducible = true;
     let mut operands = Vec::with_capacity(arguments.len());
     let mut pretty = Vec::with_capacity(arguments.len());
     let mut diagnostic = Vec::with_capacity(arguments.len());
     let mut nullable = false;
+    let mut operand_reduced = false;
     for arg in arguments {
         let bound = bind(program, arg)?;
         let ty = &program.table.type_table.types[bound.ty.0 as usize];
         if !FloatMath::accepts_type(&ty.kind) {
             return Err(unsupported("expected a numeric math operand"));
         }
+        reducible &= bound.folded && !matches!(ty.kind, TypeKind::Float { .. });
         nullable |= ty.nullable;
+        operand_reduced |= bound.reduction_changed;
         operands.push(bound.root);
         pretty.push(bound.display.pretty);
         diagnostic.push(bound.display.diagnostic);
@@ -183,15 +65,42 @@ pub(super) fn bind_math(
             origin: Origin::Absent {},
         },
     );
-    let folded = fold_pi && function.name == "PI";
-    let root = if folded {
-        graph::append_literal(
-            program,
-            ty,
-            LiteralValue::Float64 {
+    let literal = if let ConstantFolding::Enabled(failed) = batch
+        && reducible
+    {
+        match (function.name, operands.as_slice()) {
+            ("PI", []) => Some(LiteralValue::Float64 {
                 bits: std::f64::consts::PI.to_bits(),
-            },
-        )
+            }),
+            // The reference executor leaves the batch intact when it tries
+            // to evaluate SQRT on exact operands. Approximate operands are
+            // ineligible for reduction and their siblings can still fold.
+            ("SQRT", [_]) => {
+                failed.set(true);
+                None
+            }
+            _ => {
+                let literals = operands
+                    .iter()
+                    .map(|id| {
+                        let ObjectKind::Literal { literal } =
+                            &program.expressions.expressions[id.0 as usize].kind
+                        else {
+                            return Err(unsupported("expected a literal math operand"));
+                        };
+                        Ok(&literal.value)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(fold_exact(function.name, &literals)?)
+            }
+        }
+    } else {
+        None
+    };
+    let folded = literal.is_some();
+    let root = if let Some(literal) = literal {
+        checkpoint.restore(program);
+        graph::append_literal(program, ty, literal)
     } else {
         graph::append_constant_call(program, function.operator(), operands, ty, position)
     };
@@ -201,7 +110,29 @@ pub(super) fn bind_math(
         root,
         ty,
         folded,
-        reduction_changed: folded,
+        reduction_changed: folded || operand_reduced,
         display,
+    })
+}
+
+fn fold_exact(name: &str, operands: &[&LiteralValue]) -> Result<LiteralValue, Failure> {
+    if operands.iter().any(|v| matches!(v, LiteralValue::Null {})) {
+        return Ok(LiteralValue::Null {});
+    }
+    let [value] = operands else {
+        return Err(unsupported(format!("unsupported exact {name} fold")));
+    };
+    let kernel = trigonometric_kernel(name, SemanticsProfile::LegacyJanino)
+        .ok_or_else(|| unsupported(format!("unsupported exact {name} fold")))?;
+    let (text, _) = value
+        .as_exact_decimal()
+        .and_then(|n| n.sql_and_digest())
+        .ok_or_else(|| unsupported("expected an exact numeric math operand"))?;
+    let n = kernel(
+        text.parse()
+            .map_err(|_| unsupported("invalid numeric math operand"))?,
+    );
+    Ok(LiteralValue::Float64 {
+        bits: if n.is_nan() { f64::NAN } else { n }.to_bits(),
     })
 }

@@ -1147,6 +1147,72 @@ fn typeof_null_in_defaults_and_values_uses_the_validated_string() {
 }
 
 #[test]
+fn projected_float_casts_preserve_precision_and_signed_zero() {
+    let sql = "CREATE VIEW v AS SELECT '1.0000000596046448'::float4 AS f,
+               CAST('-0' AS DOUBLE) AS z, 'NaN'::float8 AS n;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s1", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let graph = &program["expressions"];
+    let view = program["statements"].as_array().unwrap().last().unwrap();
+    let relation = view["root"]["relation"].as_u64().unwrap() as usize;
+    let roots = graph["relation_uses"][relation]["roots"]
+        .as_array()
+        .unwrap();
+    let bits: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            graph["expressions"][root.as_u64().unwrap() as usize]["kind"]["literal"]["value"]
+                ["bits"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        bits,
+        [
+            u64::from(1f32.to_bits() + 1),
+            (-0f64).to_bits(),
+            f64::NAN.to_bits()
+        ]
+    );
+}
+
+#[test]
+fn approximate_math_preserves_runtime_overloads_and_sibling_folding() {
+    for (call, runtime, sibling) in [
+        ("POWER('2'::float8, 3)", "power_d_i32", "DBSPI32Literal"),
+        ("SQRT(NULL::double)", "sqrt_dN", "DBSPI32Literal"),
+        ("SQRT(4)", "sqrt_d", "DBSPBinaryExpression"),
+        ("EXP('bad'::double)", "exp_d", "DBSPBinaryExpression"),
+    ] {
+        let sql = format!("CREATE VIEW v AS SELECT {call} AS x, 1+2 AS y;");
+        let output = invoke_with_args(&["-O", "2", "--emit-s2", "build", "abi", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fields = program["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| op["function"]["body"]["fields"].as_array())
+            .unwrap();
+        assert_eq!(
+            fields[0]["function"]["path"]["components"][0]["identifier"], runtime,
+            "{sql}"
+        );
+        assert_eq!(fields[1]["class"], sibling, "{sql}");
+    }
+}
+
+#[test]
 fn map_folding_keeps_the_first_key_order_and_last_value() {
     let sql = "CREATE VIEW v AS SELECT MAP[2,ARRAY[1],1,ARRAY[2],2,ARRAY[3]] AS x;";
     for level in ["0", "2"] {

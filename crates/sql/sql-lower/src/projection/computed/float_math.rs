@@ -17,7 +17,8 @@ use serde_json::Value;
 struct Argument {
     operand: Operand,
     nullable: bool,
-    double_cast: Option<ColumnLayout>,
+    cast: Option<ColumnLayout>,
+    suffix: &'static str,
 }
 
 pub(super) struct MathCall {
@@ -46,7 +47,7 @@ impl MathCall {
         };
         let mut arguments = Vec::with_capacity(ids.len());
         let mut nullable = false;
-        for &id in ids {
+        for (index, &id) in ids.iter().enumerate() {
             let expr = &program.expressions.expressions[id.0 as usize];
             let input = &program.table.type_table.types[expr.ty.0 as usize];
             if !FloatMath::accepts_type(&input.kind) {
@@ -55,25 +56,36 @@ impl MathCall {
                     function.name
                 )));
             }
-            let double_cast = (input.kind != double)
-                .then(|| {
-                    ColumnLayout::scalar(&SqlType {
-                        kind: double.clone(),
-                        ..input.clone()
+            // POWER preserves an integer exponent in its i32 runtime overload.
+            let (cast, suffix) = if function.name == "POWER"
+                && index == 1
+                && matches!(input.kind, TypeKind::Integer { .. })
+            {
+                (crate::integer::runtime_i32_cast(input)?, "_i32")
+            } else {
+                let cast = (input.kind != double)
+                    .then(|| {
+                        ColumnLayout::scalar(&SqlType {
+                            kind: double.clone(),
+                            ..input.clone()
+                        })
                     })
-                })
-                .transpose()?;
+                    .transpose()?;
+                (cast, "_d")
+            };
             nullable |= input.nullable;
             arguments.push(Argument {
                 nullable: input.nullable,
                 operand: Operand::resolve(program, id, budget, depth)?,
-                double_cast,
+                cast,
+                suffix,
             });
         }
         if result.kind != double || result.nullable != nullable {
             return Err(Error(format!("unexpected {} result type", function.name)));
         }
-        let always_null = arguments.iter().any(|arg| arg.operand.is_null_literal());
+        let always_null =
+            function.name != "SQRT" && arguments.iter().any(|arg| arg.operand.is_null_literal());
         Ok(Self {
             always_null,
             name: function.name.into(),
@@ -118,8 +130,11 @@ impl MathCall {
             // when Rex declares its result nullable.
             let arg_nullable = value["type"]["mayBeNull"].as_bool().unwrap_or(arg.nullable);
             nullable |= arg_nullable;
-            runtime_function.push_str(if arg_nullable { "_dN" } else { "_d" });
-            if let Some(target) = &arg.double_cast {
+            runtime_function.push_str(arg.suffix);
+            if arg_nullable {
+                runtime_function.push('N');
+            }
+            if let Some(target) = &arg.cast {
                 // ensureDouble inherits the origin of the argument type.
                 let generated = value["type"].get("position").is_none();
                 let mut ty = target.type_node_with_origin(ids, generated);

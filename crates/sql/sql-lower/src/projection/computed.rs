@@ -430,6 +430,9 @@ impl Computed {
                         || matches!(
                             result.kind,
                             TypeKind::Integer { signed: true, .. }
+                                | TypeKind::Float {
+                                    flavor: FloatFlavor::Real | FloatFlavor::Double
+                                }
                                 | TypeKind::Date {}
                                 | TypeKind::Time { .. }
                                 | TypeKind::Timestamp { .. }

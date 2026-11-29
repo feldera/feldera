@@ -18,8 +18,8 @@ impl<'a> FloatMath<'a> {
     pub fn named(name: &'a str) -> Option<Self> {
         let table = match name {
             "PI" => return Some(Self::PI),
-            "LN" | "LOG10" | "EXP" | "CBRT" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS"
-            | "ATAN" | "DEGREES" | "RADIANS" => "SqlStdOperatorTable",
+            "POWER" | "SQRT" | "LN" | "LOG10" | "EXP" | "CBRT" | "SIN" | "COS" | "TAN" | "COT"
+            | "ASIN" | "ACOS" | "ATAN" | "DEGREES" | "RADIANS" => "SqlStdOperatorTable",
             "LOG" | "SINH" | "COSH" | "TANH" | "COTH" | "ASINH" | "ACOSH" | "ATANH" | "SEC"
             | "SECH" | "CSC" | "CSCH" => "SqlLibraryOperators",
             _ => return None,
@@ -44,6 +44,7 @@ impl<'a> FloatMath<'a> {
         match self.name {
             "PI" => count == 0,
             "LOG" => matches!(count, 1 | 2),
+            "POWER" => count == 2,
             _ => count == 1,
         }
     }

@@ -6,6 +6,7 @@ mod date_diff;
 mod diagnostics;
 mod equality;
 mod extract;
+mod float_cast;
 mod float_predicate;
 mod graph;
 mod insert;
@@ -411,7 +412,6 @@ fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
         || truncation::fold_overflows(inner)
         || string_slice::fold_fails(inner)
         || text_function::date_fold_fails(inner)
-        || float_predicate::fold_fails(inner)
         || matches!(inner, Expr::BinaryOp { .. })
             && super::bind(inner, scope, 0)
                 .is_ok_and(|bound| super::constant::runtime_error(&bound))
@@ -627,6 +627,9 @@ fn constant_operand(
         });
     }
 
+    if let Some(operand) = float_cast::bind(program, tokens, expr, batch)? {
+        return Ok(operand);
+    }
     if numeric_cast::decimal_projection(expr).is_some()
         && let Some(operand) = numeric_cast::literal_cast(program, expr, tokens, fold)?
     {
@@ -830,10 +833,7 @@ fn constant_call(
     }
     use feldera_sql_rel_model::{expression_objects::ObjectPosition, operators::FloatMath};
     let math_call = |program: &mut Program, function, args: &[&Expr], position| {
-        math::bind_math(program, function, args, position, fold, |program, arg| {
-            if let Some(value) = float_predicate::literal_float_cast(program, tokens, arg, fold)? {
-                return Ok(value);
-            }
+        math::bind_math(program, function, args, position, batch, |program, arg| {
             constant_operand(program, scope, arg, batch)
         })
     };
@@ -849,9 +849,7 @@ fn constant_call(
     };
     let (name, arguments) = super::scalar_args(function)?;
     let name = name.to_ascii_uppercase();
-    if (!fold || name == "PI")
-        && let Some(math) = FloatMath::named(&name)
-    {
+    if let Some(math) = FloatMath::named(&name) {
         let position = ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
         return math_call(program, math, &arguments, position).map(Some);
     }
@@ -873,7 +871,7 @@ fn constant_call(
             return Err(unsupported(format!("{name} expects one argument")));
         };
         let input =
-            match float_predicate::argument(program, tokens, arg, function.name.span(), fold)? {
+            match float_predicate::argument(program, tokens, arg, function.name.span(), batch)? {
                 Some(input) => input,
                 None => constant_operand(program, scope, arg, batch)?,
             };
@@ -967,7 +965,7 @@ fn constant_call(
     if name == "TIMESTAMPDIFF" {
         return timestamp_diff::bind(program, tokens, &arguments, position()?).map(Some);
     }
-    math::trigonometric_call(program, tokens, &name, &arguments, position, fold)
+    Ok(None)
 }
 
 fn check_prelude(program: &Program) -> Result<(), Failure> {
