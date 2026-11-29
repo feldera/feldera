@@ -57,7 +57,7 @@
     "src/keywords.rs": "f4c5e0b4b61037f71ba0596191934e79fc3e82c8330e33dce13b2e991517722b",
     "src/test_utils.rs": "52ca1b75c49c4335836be305643a516f8de6a002847888778a896edef571ae9b",
     "src/tokenizer.rs": "a73c6a1103004fbda824250a1a454b73f456b51e349fbaecb00cb039d11ebc50",
-    "src/parser/mod.rs": "b26a5a68caa2f3a6d9b19726b83000eea266e2829070725a29920c50b2939e75",
+    "src/parser/mod.rs": "52e40ecb42035b3a9c90bdee8cbcd25e87d38a4831ec4ba9eb841989a85afef2",
     "src/ast/spans.rs": "fc9328531647f75775b1131b4c1f98ab46ef8e28b7c6b1fbf826324a06c45ee3",
     "src/ast/operator.rs": "1ae08f6cfc262b77dbd2b52788d350736d2a9258ead861715ee2cdc06cc3fa4d",
     "src/ast/data_type.rs": "39be85454159372b3ae3b8133d48f735719df4a567c246fab99b1a1a10379597",
@@ -66,16 +66,16 @@
     "src/ast/mod.rs": "b64afe75950d555fe1ee64445c1c85435664b07bd852f664fd9f7aa235d2202a",
     "src/ast/value.rs": "9cabb106050bd5468ae42b8a560a94b51cbdffbb4758a0349b6b99aca442152f",
     "src/ast/visitor.rs": "9a715ab0f3d74ff389db51a80abb4d1199bf7973a2435787b93c3ca30332b729",
-    "src/dialect/mod.rs": "56338ccb4d0e852d7b7a2645853c7dbd06371935b34f1bc1751264171abf48df",
+    "src/dialect/mod.rs": "342dca6bbd6f516ab70ae1fe584f28be94bf9ffd109c613ee9720ec27a3f8b91",
     "src/tokenizer/calcite_escape.rs": "69f0f63faee725715bf0e877964dcac36b2f005a1192c397e7dd76579ff3c059"
   },
   "before_documentation_edits": {
     "README.md": "3f22fcd32dbf34ba4be110fe741d0c41a1b815939eb6ba99f1d8c15091a65f6f",
-    "src/parser/mod.rs": "46e3e0dbee43f64202744e1996e6b5559d14e0120583838bc54429f39c2d2a88",
+    "src/parser/mod.rs": "63bd034a690a2c3e8ce261b2ecc1cb6d7cc9b566e7c075b80174cda45657dfac",
     "src/ast/operator.rs": "27c830aa05b094eb968a263e158e9b0412a875f8beede7c066db0235ae35baea",
     "src/ast/data_type.rs": "d825820903d10ab8991ac26ec8aceaa709bef81899cf2cce1bb37fce9e17e0b5",
     "src/ast/query.rs": "2c69df9c5729e1d711c4b8cfe29f0e360f81f696f91e94e607f59828e0ed2070",
     "src/ast/mod.rs": "21e228db5d18484c05f8f0bd6525f3b9c772c7b3d9db0f8bca60ed8dd5635f32",
-    "src/dialect/mod.rs": "a53c14f71330a074affc97f377d32eaecad11e8b2cf89c04c24da2f8035742bd"
+    "src/dialect/mod.rs": "84fa36a7d723835fd37357bc68f5e8aba59a329cd3ab2efca424bc033d46d076"
   }
 }

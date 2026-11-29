@@ -655,6 +655,11 @@ pub trait Dialect: Debug + Any {
         false
     }
 
+    /// Whether the current left bracket and its lookahead introduce a subscript.
+    fn starts_subscript(&self, _parser: &Parser) -> bool {
+        true
+    }
+
     /// Override a subscript after its opening bracket, including the closing bracket.
     fn parse_subscript(&self, _parser: &mut Parser) -> Option<Result<crate::ast::Subscript, ParserError>> {
         None
@@ -2623,6 +2628,11 @@ pub trait Dialect: Debug + Any {
     /// [PostgreSQL](https://www.postgresql.org/docs/current/functions-xml.html)
     fn supports_xml_expressions(&self) -> bool {
         false
+    }
+
+    /// Whether to try a type name as a literal introducer at this position.
+    fn starts_typed_literal(&self, _parser: &Parser) -> bool {
+        true
     }
 
     /// Whether a custom type name may introduce a typed string.

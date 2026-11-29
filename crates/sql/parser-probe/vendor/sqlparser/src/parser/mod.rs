@@ -1858,7 +1858,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_prefix_inner(&mut self) -> Result<Expr, ParserError> {
+    fn try_typed_literal(&mut self) -> Result<Option<Expr>, ParserError> {
+        if !self.dialect.starts_typed_literal(self) {
+            return Ok(None);
+        }
         // PostgreSQL allows any string literal to be preceded by a type name, indicating that the
         // string literal represents a literal of that type. Some examples:
         //
@@ -1880,7 +1883,7 @@ impl<'a> Parser<'a> {
             Token::Word(w) => Some(w.keyword),
             _ => None,
         };
-        let opt_expr = self.maybe_parse(|parser| {
+        self.maybe_parse(|parser| {
             match parser.parse_type_name()? {
                 DataType::Interval { .. } => parser.parse_interval(),
                 // Custom names need dialect consent, else `NOT 'a'` would read as a typed string.
@@ -1913,9 +1916,11 @@ impl<'a> Parser<'a> {
                     uses_odbc_syntax: false,
                 })),
             }
-        })?;
+        })
+    }
 
-        if let Some(expr) = opt_expr {
+    fn parse_prefix_inner(&mut self) -> Result<Expr, ParserError> {
+        if let Some(expr) = self.try_typed_literal()? {
             return Ok(expr);
         }
 
@@ -2257,8 +2262,10 @@ impl<'a> Parser<'a> {
                 }
             } else if !self.dialect.supports_partiql()
                 && self.peek_token_ref().token == Token::LBracket
+                && self.dialect.starts_subscript(self)
             {
-                self.parse_multi_dim_subscript(&mut chain)?;
+                self.advance_token();
+                self.parse_subscript(&mut chain)?;
             } else {
                 break;
             }

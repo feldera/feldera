@@ -3,7 +3,8 @@
 use crate::{Attribute, create_type, statements::identifier};
 use sqlparser_064::{
     ast::{
-        CreateFunction, CreateFunctionBody, DataType, FunctionReturnType, Ident, ObjectName,
+        CreateFunction, CreateFunctionBody, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+        FunctionArgumentList, FunctionArguments, FunctionReturnType, Ident, ObjectName,
         OperateFunctionArg, Statement, Visit, Visitor,
     },
     keywords::Keyword,
@@ -11,6 +12,27 @@ use sqlparser_064::{
     tokenizer::Token,
 };
 use std::{fmt, ops::ControlFlow};
+
+pub(super) fn positional(name: Ident, args: Vec<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: name.into(),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+                .collect(),
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_distinct: vec![],
+        within_group: vec![],
+    })
+}
 
 pub(super) fn parse(parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let starts_with = |keywords: &[Keyword]| {

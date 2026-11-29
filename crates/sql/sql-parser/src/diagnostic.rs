@@ -4,7 +4,7 @@ use sqlparser_064::{
     ast::DataType,
     keywords::Keyword,
     parser::{Parser, ParserError},
-    tokenizer::{Location, Span, Token, TokenWithSpan},
+    tokenizer::{Location, Span, Token, TokenWithSpan, Whitespace},
 };
 
 pub(super) fn at(message: impl std::fmt::Display, location: Location) -> ParserError {
@@ -105,6 +105,44 @@ pub(super) fn invalid_operator(parser: &Parser, prefix: bool) -> Option<ParserEr
     ))
 }
 
+// JavaCC recognizes the JDBC escape prefixes {d, {t, {ts and {fn as one
+// token, even at the start of a longer word. Only ASCII spaces may intervene.
+fn error_token_span(tokens: &[TokenWithSpan], index: usize) -> Span {
+    let first = &tokens[index];
+    if first.token == Token::DoubleEq {
+        return Span::new(
+            first.span.start,
+            Location::new(first.span.start.line, first.span.start.column + 1),
+        );
+    }
+    if first.token == Token::LBrace {
+        let next = tokens[index + 1..]
+            .iter()
+            .find(|token| !matches!(token.token, Token::Whitespace(Whitespace::Space)));
+        if let Some(TokenWithSpan {
+            token: Token::Word(word),
+            span,
+        }) = next
+        {
+            if word.quote_style.is_none() {
+                for prefix in ["ts", "fn", "d", "t"] {
+                    if word
+                        .value
+                        .get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                    {
+                        return Span::new(
+                            first.span.start,
+                            Location::new(span.start.line, span.start.column + prefix.len() as u64),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    first.span
+}
+
 /// A syntax failure and its original token span. Some tokenizer failures
 /// provide only a point, and some parser errors have no recorded location.
 pub struct SyntaxDiagnostic {
@@ -156,9 +194,9 @@ pub fn syntax_diagnostic(sql: &str) -> Result<Option<SyntaxDiagnostic>, ParserEr
                     return Some(Span::new(last, last));
                 }
                 tokens
-                    .into_iter()
-                    .find(|t| t.span.start == start)
-                    .map(|t| t.span)
+                    .iter()
+                    .position(|t| t.span.start == start)
+                    .map(|index| error_token_span(&tokens, index))
             })
             .unwrap_or(Span::new(start, start))
     });

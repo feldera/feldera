@@ -168,3 +168,7 @@ The Calcite tokenizer distinguishes a lone row-pattern dollar from a
 dollar-prefixed identifier and recognizes punctuated collation names and the
 double-period token. The formatter separates qualified dollar-bearing names
 from the preceding period so the output still tokenizes as a qualified name.
+
+Dialect lookahead before type-prefixed literals and array subscripts lets the
+enclosing grammar consume aliases and report incomplete expressions at the
+same token as Calcite.

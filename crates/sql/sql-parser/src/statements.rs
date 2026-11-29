@@ -243,6 +243,30 @@ fn parse_statement(
             span: Span::new(start, parser.token_at(parser.index() - 1).span.end),
         });
     }
+    if super::grammar::starts_value_expression(&parser.peek_token_ref().token)
+        && parser
+            .peek_one_of_keywords(&[
+                Keyword::SELECT,
+                Keyword::FROM,
+                Keyword::WITH,
+                Keyword::VALUES,
+                Keyword::CREATE,
+                Keyword::DROP,
+                Keyword::INSERT,
+                Keyword::DELETE,
+                Keyword::UPDATE,
+                Keyword::MERGE,
+                Keyword::SET,
+                Keyword::RESET,
+                Keyword::CALL,
+            ])
+            .is_none()
+    {
+        let query = super::query::expression_statement(parser)?;
+        return Ok(Statement::Upstream(Box::new(UpstreamStatement::Query(
+            query,
+        ))));
+    }
     parser
         .parse_statement()
         .map(|statement| Statement::Upstream(Box::new(statement)))

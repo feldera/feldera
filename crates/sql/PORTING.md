@@ -455,7 +455,14 @@ Across 121 directed cases, the parsers agreed on every verdict, all 51 rejection
 diagnostics, and all 70 accepted ASTs after formatting. A separate run on 364
 documentation examples, shipped demos and benchmark queries matched all 305
 acceptances and their formatted ASTs. All 59 remaining inputs were rejected by
-both parsers. Seven rejection ranges still differed at this checkpoint.
+both parsers. After correcting standalone expression diagnostics, VALUES row
+lookahead, and the ranges of JDBC escape prefixes, all 59 rejections matched
+on class, severity, start and snippet. In particular `SELECT REAL 'reading'`
+parses as a column with an alias. A separate literal such as `DECIMAL '1.2'`
+retains its declared type. All 243 directed statement and subscript cases
+matched Java on verdict, formatted AST for acceptances and structured diagnostics
+for rejections. The 2,736 existing frozen Rust bindings retained byte-identical S1.
+[Shipped example inputs](scripts/parser_example_inputs.py)
 
 With the corrected pinned Java parser, all 8,571 original and formatted
 programs matched on parsed ASTs, bound schemas and diagnostics. Strict typed

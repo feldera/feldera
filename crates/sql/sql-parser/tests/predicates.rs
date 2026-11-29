@@ -392,3 +392,79 @@ fn words_that_introduce_foreign_operators_can_be_names() {
         );
     }
 }
+
+#[test]
+fn standalone_scalars_report_the_expression_span_and_pagination_makes_a_query() {
+    use feldera_sql_parser::{Statement, syntax_diagnostic};
+    use sqlparser_064::{
+        ast::{SelectItem, SetExpr, Statement as SqlStatement},
+        tokenizer::{Location, Span},
+    };
+
+    for (sql, line, start, end) in [
+        ("'abc' LIKE 'abc' TRUE", 1, 1, 17),
+        ("SELECT 1;\n x.y AS z", 2, 2, 5),
+        ("(a) LIMIT ALL", 1, 1, 4),
+        ("DECIMAL '1.2'", 1, 9, 14),
+        ("f(x[, y])", 1, 4, 5),
+        ("VALUES ([1,2])", 1, 8, 9),
+        ("MERGE INTO {  target}", 1, 12, 16),
+    ] {
+        let error = syntax_diagnostic(sql).unwrap().unwrap();
+        assert_eq!(
+            error.span,
+            Some(Span::new(
+                Location::new(line, start),
+                Location::new(line, end)
+            )),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "a LIMIT 1",
+        "a LIMIT ALL OFFSET 2",
+        "(SELECT 1) UNION SELECT 2",
+    ] {
+        let formatted = emit_statements(&parse(sql).unwrap()).unwrap();
+        assert_eq!(
+            emit_statements(&parse(&formatted[0]).unwrap()).unwrap(),
+            formatted
+        );
+    }
+    let statements = parse("SELECT REAL 'reading'").unwrap();
+    let [Statement::Upstream(node)] = statements.as_slice() else {
+        panic!("expected a query")
+    };
+    let SqlStatement::Query(query) = node.as_ref() else {
+        panic!("expected a query")
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected a select")
+    };
+    assert!(matches!(select.projection.as_slice(),
+        [SelectItem::ExprWithAlias { expr: sqlparser_064::ast::Expr::Identifier(name), alias }]
+            if name.value == "REAL" && alias.value == "reading"));
+}
+
+#[test]
+fn subscript_operators_take_exactly_one_parenthesized_operand() {
+    for op in ["OFFSET", "ORDINAL", "SAFE_OFFSET", "SAFE_ORDINAL"] {
+        for index in [format!("{op}(n + 1)"), format!("\"{op}\"(1) + 1")] {
+            assert!(
+                feldera_sql_parser::parse(&format!("SELECT a[{index}] FROM t")).is_ok(),
+                "{index}"
+            );
+        }
+        for index in [
+            op.to_owned(),
+            format!("{op}()"),
+            format!("{op}(1, 2)"),
+            format!("{op}(1) + 1"),
+        ] {
+            assert!(
+                feldera_sql_parser::parse(&format!("SELECT a[{index}] FROM t")).is_err(),
+                "{index}"
+            );
+        }
+    }
+}

@@ -59,27 +59,18 @@ pub(super) fn row(
     }
     if row || parser.peek_token().token == Token::LParen {
         let opening = parser.expect_token(&Token::LParen)?;
-        if !row && parser.peek_token_ref().token == Token::RParen {
+        if !row && !starts_field(parser) {
             return Err(crate::diagnostic::located(
                 "expected a nonempty VALUES row",
                 opening.span,
             ));
         }
-        let content = if parser
-            .peek_one_of_keywords(&[
-                Keyword::SELECT,
-                Keyword::WITH,
-                Keyword::VALUES,
-                Keyword::TABLE,
-                Keyword::FROM,
-            ])
-            .is_some()
-        {
+        let content = if starts_query_field(parser) {
             vec![Expr::Subquery(parser.parse_query_or_with_scalar()?)]
         } else {
             let mut fields = vec![field(parser, row, wrapped_row)?];
             while parser.consume_token(&Token::Comma) {
-                if matches!(parser.peek_token_ref().token, Token::RParen | Token::EOF) {
+                if !starts_field(parser) && !(row && parser.peek_token_ref().token == Token::Mul) {
                     return Err(crate::diagnostic::located(
                         "expected a field after comma",
                         parser.get_current_token().span,
@@ -105,6 +96,17 @@ pub(super) fn row(
         // keeps its own source spans. Do not invent source coordinates.
         Ok(Parens::with_empty_span(vec![value_expression(parser)?]))
     }
+}
+
+fn starts_query_field(parser: &Parser) -> bool {
+    parser.peek_one_of_keywords(&[
+        Keyword::SELECT, Keyword::WITH, Keyword::VALUES, Keyword::TABLE, Keyword::FROM
+    ]).is_some()
+}
+
+fn starts_field(parser: &Parser) -> bool {
+    super::grammar::starts_value_expression(&parser.peek_token_ref().token)
+        || parser.peek_keyword(Keyword::DEFAULT) || starts_query_field(parser)
 }
 
 fn value_expression(parser: &mut Parser) -> Result<Expr, ParserError> {

@@ -159,29 +159,6 @@ impl Dialect for FelderaDialect {
         _expr: &Expr,
         _precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
-        let next = &parser.peek_nth_token_ref(1).token;
-        if matches!(
-            parser.peek_token_ref().token,
-            Token::Mul | Token::Plus | Token::Minus | Token::Div
-        ) && !grammar::starts_operand(parser, 1)
-        {
-            return Some(Err(diagnostic::located(
-                "expected an arithmetic operand",
-                parser.peek_token_ref().span,
-            )));
-        }
-        if matches!(
-            parser.peek_token_ref().token,
-            Token::Eq | Token::Neq | Token::Gt | Token::GtEq | Token::Lt | Token::LtEq
-        ) && !grammar::starts_operand(parser, 1)
-            && !(matches!(next, Token::Word(w) if w.keyword == Keyword::ANY)
-                && parser.peek_nth_token_ref(2).token == Token::LParen)
-        {
-            return Some(Err(diagnostic::located(
-                "expected a right operand",
-                parser.peek_token_ref().span,
-            )));
-        }
         if parser.peek_keyword(Keyword::NOT)
             && matches!(&parser.peek_nth_token_ref(1).token, Token::Word(w)
                 if matches!(w.keyword, Keyword::LIKE | Keyword::ILIKE | Keyword::RLIKE))
@@ -214,11 +191,11 @@ impl Dialect for FelderaDialect {
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
-        if let Some(error) = diagnostic::invalid_operator(parser, false) {
-            return Some(Err(error));
-        }
         if predicates::ends_expression(parser) {
             return Some(Ok(self.prec_unknown()));
+        }
+        if let Some(error) = diagnostic::invalid_operator(parser, false) {
+            return Some(Err(error));
         }
         if let Some((_, width)) = predicates::period_operator(parser) {
             return Some(
@@ -579,6 +556,16 @@ impl Dialect for FelderaDialect {
         name: &[sqlparser_064::ast::ObjectNamePart],
     ) -> Option<Result<sqlparser_064::ast::FunctionArgumentList, ParserError>> {
         Some(aggregates::arguments(parser, name))
+    }
+
+    fn starts_typed_literal(&self, parser: &Parser) -> bool {
+        parser.peek_one_of_keywords(&[Keyword::DATE, Keyword::DATETIME, Keyword::TIME,
+            Keyword::TIMESTAMP, Keyword::UUID, Keyword::DECIMAL]).is_some()
+            && matches!(parser.peek_nth_token_ref(1).token, Token::SingleQuotedString(_))
+    }
+
+    fn starts_subscript(&self, parser: &Parser) -> bool {
+        collections::starts_subscript(parser)
     }
 
     fn parse_subscript(

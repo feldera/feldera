@@ -1,11 +1,68 @@
-//! Calcite permits an expression after a WITH list in scalar contexts.
+//! Query and scalar contexts in Calcite’s ordered query-or-expression grammar.
 
 use sqlparser_064::{
-    ast::{Expr, SetExpr},
+    ast::{DataType, Expr, Query, SetExpr},
     keywords::Keyword,
     parser::{Parser, ParserError},
-    tokenizer::Token,
+    tokenizer::{Span, Token},
 };
+
+/// SqlStmt first parses an ordered query or expression, then checks that its
+/// result is a query. A pagination clause wraps even a scalar in a query.
+pub(super) fn expression_statement(parser: &mut Parser) -> Result<Box<Query>, ParserError> {
+    let first = parser.peek_token_ref().span;
+    if matches!(parser.peek_token_ref().token, Token::Plus | Token::Minus)
+        && !super::grammar::starts_value_expression(&parser.peek_nth_token_ref(1).token)
+    {
+        return Err(super::diagnostic::located(
+            "expected an operand after the sign",
+            first,
+        ));
+    }
+    let row_start = parser
+        .peek_keyword(Keyword::ROW)
+        .then(|| parser.peek_nth_token_ref(1).span.start);
+    let expr = parser.parse_expr()?;
+    let start = match &expr {
+        Expr::RowConstructor { .. } => row_start.unwrap_or(first.start),
+        // The numeric literal production assigns the position of the quoted
+        // coefficient to DECIMAL '...'.
+        Expr::TypedString(literal) if matches!(literal.data_type, DataType::Decimal(_)) => {
+            literal.value.span.start
+        }
+        _ => first.start,
+    };
+    let span = Span::new(start, parser.get_current_token().span.end);
+    let body = classify(expr);
+    if matches!(body, SetExpr::Scalar(_)) {
+        if parser
+            .parse_set_operator(&parser.peek_token_ref().token)
+            .is_some()
+        {
+            return parser.expected_ref(
+                "a query as the left operand of a set operation",
+                parser.get_current_token(),
+            );
+        }
+        if parser.peek_keyword(Keyword::ORDER) {
+            return Err(super::diagnostic::located(
+                "ORDER BY requires a query",
+                parser.peek_token_ref().span,
+            ));
+        }
+    }
+    let query = parser.parse_set_query(body, true)?;
+    if matches!(query.body.as_ref(), SetExpr::Scalar(_))
+        && query.limit_clause.is_none()
+        && query.fetch.is_none()
+    {
+        return Err(super::diagnostic::located(
+            "Invalid SQL statement: query or other statement expected",
+            span,
+        ));
+    }
+    Ok(query)
+}
 
 pub(super) fn with_body(
     parser: &mut Parser,

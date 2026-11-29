@@ -162,8 +162,17 @@ pub(super) fn prefix_not(parser: &mut Parser) -> Result<Expr, ParserError> {
 }
 
 pub(super) fn ends_expression(parser: &Parser) -> bool {
-    if parser.peek_token_ref().token == Token::Arrow {
-        return true;
+    // Calcite's lookahead leaves incomplete operators to the enclosing grammar.
+    match parser.peek_token_ref().token {
+        Token::Arrow | Token::DoubleEq | Token::Pipe | Token::ExclamationMark => return true,
+        Token::LBracket => return !super::collections::starts_subscript(parser),
+        Token::Mul | Token::Plus | Token::Minus | Token::Div => return !super::grammar::starts_operand(parser, 1),
+        Token::Eq | Token::Neq | Token::Gt | Token::GtEq | Token::Lt | Token::LtEq => {
+            let quantified = keyword(parser.peek_nth_token_ref(1)) == Keyword::ANY
+                && parser.peek_nth_token_ref(2).token == Token::LParen;
+            return !quantified && !super::grammar::starts_operand(parser, 1);
+        }
+        _ => {}
     }
     let first = keyword(parser.peek_token_ref());
     let next = parser.peek_nth_token_ref(1);

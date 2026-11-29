@@ -7,26 +7,29 @@ use sqlparser_064::{
     tokenizer::Token,
 };
 
+fn is_subscript_operator(token: &Token) -> bool {
+    matches!(token, Token::Word(w) if w.quote_style.is_none()
+        && ["OFFSET", "ORDINAL", "SAFE_OFFSET", "SAFE_ORDINAL"]
+            .iter().any(|name| w.value.eq_ignore_ascii_case(name)))
+}
+
+pub(super) fn starts_subscript(parser: &Parser) -> bool {
+    let operand = &parser.peek_nth_token_ref(1).token;
+    super::grammar::starts_value_expression(operand) || is_subscript_operator(operand)
+}
+
 pub(super) fn subscript(parser: &mut Parser) -> Result<sqlparser_064::ast::Subscript, ParserError> {
-    let start = parser.get_current_token().span;
-    if matches!(
-        parser.peek_token_ref().token,
-        Token::EOF | Token::Colon | Token::DoubleColon | Token::RBracket
-    ) || parser
-        .peek_one_of_keywords(&[
-            Keyword::SELECT,
-            Keyword::WITH,
-            Keyword::TABLE,
-            Keyword::VALUES,
-        ])
-        .is_some()
-    {
-        return Err(crate::diagnostic::located(
-            "expected an index after [",
-            start,
-        ));
-    }
-    let index = parser.parse_expr()?;
+    let index = if is_subscript_operator(&parser.peek_token_ref().token) {
+        let name = parser.parse_identifier()?;
+        if !parser.consume_token(&Token::LParen) {
+            return Err(super::diagnostic::located("expected a parenthesized array index", name.span));
+        }
+        let operand = parser.parse_expr()?;
+        parser.expect_token(&Token::RParen)?;
+        super::functions::positional(name, vec![operand])
+    } else {
+        parser.parse_expr()?
+    };
     parser.expect_token(&Token::RBracket)?;
     Ok(sqlparser_064::ast::Subscript::Index { index })
 }

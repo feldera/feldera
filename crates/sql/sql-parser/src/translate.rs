@@ -1,10 +1,8 @@
 //! Calcite's character-set conversions and type-first MSSQL conversion.
 
+use super::functions::positional;
 use sqlparser_064::{
-    ast::{
-        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
-        Ident,
-    },
+    ast::Expr,
     keywords::Keyword,
     parser::{Parser, ParserError},
     tokenizer::Token,
@@ -33,27 +31,6 @@ pub(super) fn parse(parser: &mut Parser) -> Result<Expr, ParserError> {
     }
     parser.expect_token(&Token::RParen)?;
     Ok(positional(name, args))
-}
-
-fn positional(name: Ident, args: Vec<Expr>) -> Expr {
-    Expr::Function(Function {
-        name: name.into(),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: args
-                .into_iter()
-                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
-                .collect(),
-            clauses: vec![],
-        }),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_distinct: vec![],
-        within_group: vec![],
-    })
 }
 
 pub(super) fn convert(parser: &mut Parser) -> Result<Expr, ParserError> {
