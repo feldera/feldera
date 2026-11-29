@@ -620,9 +620,8 @@ pub(super) fn append_project(
     Ok(())
 }
 
-/// One integer row supplies the input to a constant projection.
-fn zero_row(program: &mut Program) -> (TypeId, TypeId) {
-    let integer = insert_type(
+pub(super) fn integer_type(program: &mut Program) -> TypeId {
+    insert_type(
         &mut program.table.type_table,
         SqlType {
             nullable: false,
@@ -632,7 +631,12 @@ fn zero_row(program: &mut Program) -> (TypeId, TypeId) {
                 signed: true,
             },
         },
-    );
+    )
+}
+
+/// One integer row supplies the input to a constant projection.
+fn zero_row(program: &mut Program) -> (TypeId, TypeId) {
+    let integer = integer_type(program);
     let zero_row = insert_row(program, "ZERO", integer);
     (integer, zero_row)
 }

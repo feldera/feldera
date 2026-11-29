@@ -67,6 +67,7 @@ pub(super) struct BoundAggregate {
     distinct_argument: bool,
     distinct_select: bool,
     direct_input: bool,
+    argument_free: bool,
     pub projection: Vec<Projection>,
 }
 
@@ -178,6 +179,7 @@ impl BoundAggregate {
                 Some(sqlparser_064::ast::Distinct::Distinct)
             ),
             direct_input: false,
+            argument_free: false,
             projection: Vec::with_capacity(items.len()),
         };
         // SQL validation resolves each repeated expression to its last output
@@ -364,6 +366,7 @@ impl BoundAggregate {
         }
         // PruneEmptyRules sees the input projection before unused COUNT columns
         // are removed. Only an identity projection has disappeared at this point.
+        plan.argument_free = plan.inputs.is_empty();
         plan.direct_input = plan.direct_projection(scope.len());
         let mut names = std::collections::HashSet::new();
         for (index, input) in plan.inputs.iter_mut().enumerate() {

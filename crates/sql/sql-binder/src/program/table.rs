@@ -54,14 +54,15 @@ use sqlparser_064::ast::{
 };
 use std::collections::HashSet;
 
-/// Calcite numbers anonymous FROM items in validation order across a SQL program.
+/// State shared by nested queries and successive views in one SQL program.
 #[derive(Default)]
-pub(super) struct QueryNames {
+pub(super) struct QueryContext {
     pub(super) types: Aliases,
     next_anonymous: usize,
+    pub(super) pruned_projects: bool,
 }
 
-impl QueryNames {
+impl QueryContext {
     fn derived_alias(
         &mut self,
         alias: Option<&sqlparser_064::ast::TableAlias>,
@@ -125,9 +126,9 @@ pub(super) fn bind_parsed_table(
         ));
     }
     set_source(&mut program, id, sql, many);
-    let mut names = QueryNames {
+    let mut names = QueryContext {
         types: declarations::register(&mut program, parsed, &declarations)?,
-        next_anonymous: 0,
+        ..Default::default()
     };
     let policy = super::settings::register(&mut program, parsed, &declarations)?;
     let mut defaults = attributes::DefaultLiterals::new();
@@ -174,7 +175,7 @@ pub(super) fn bind_parsed_table(
         }
     }
     super::settings::apply(&mut program, &policy, None)?;
-    finish(program)
+    finish(program, &names)
 }
 
 struct TableColumn {
@@ -514,13 +515,15 @@ fn bind_select(
     } else {
         None
     };
-    let rewritten_project = aggregate.is_none()
-        && grouping.is_none()
-        && apply_filtered_projection(
+    let rewritten_fields = if aggregate.is_none() && grouping.is_none() {
+        apply_filtered_projection(
             program,
             projection.iter_mut().map(|p| &mut p.value),
             predicate.as_ref(),
-        );
+        )
+    } else {
+        Vec::new()
+    };
     let scan_row = insert_row_fields(
         program,
         columns
@@ -622,7 +625,7 @@ fn bind_select(
         warnings.extend(aggregate.warnings);
     }
     Ok(BoundQuery {
-        rewritten_project,
+        projection_hints: subquery::ProjectionHints::after_rewrite(program, root, rewritten_fields),
         warnings,
         kind: "SELECT",
         text: view_source,

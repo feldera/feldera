@@ -1,7 +1,7 @@
 //! Bind a chain of nonrecursive common table expressions. Each reference has
 //! its own SQL qualifier while retaining the producer of the named query.
 use super::{
-    BoundQuery, DeclarationTokens, Failure, Program, QueryNames, QueryText, identifier,
+    BoundQuery, DeclarationTokens, Failure, Program, QueryContext, QueryText, identifier,
     projection_input, subquery, unsupported,
 };
 use crate::{SetExpr, program::bind_query, query_body};
@@ -13,7 +13,7 @@ pub(in crate::program) fn bind(
     with: &With,
     body: &SetExpr,
     tokens: &DeclarationTokens<'_>,
-    names: &mut QueryNames,
+    names: &mut QueryContext,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
     let Some((first, rest)) = with.cte_tables.split_first() else {
@@ -27,14 +27,14 @@ pub(in crate::program) fn bind(
         pretty: String::from("WITH "),
         diagnostic: String::from("WITH "),
     };
-    let mut names = HashSet::new();
+    let mut declared = HashSet::new();
     for (cte, next) in with.cte_tables.iter().zip(
         rest.iter()
             .map(|cte| query_body(&cte.query))
             .chain(std::iter::once(Ok(body))),
     ) {
         let (name, spelling) = identifier(&cte.alias.name);
-        if cte.alias.name.quote_style.is_some() || !names.insert(name.name.clone()) {
+        if cte.alias.name.quote_style.is_some() || !declared.insert(name.name.clone()) {
             return Err(unsupported("expected distinct unquoted common table names"));
         }
         let column_list = subquery::column_aliases(&cte.alias.columns, &mut query)?;
@@ -45,7 +45,7 @@ pub(in crate::program) fn bind(
         {
             return Err(unsupported("unsupported common table modifiers"));
         }
-        if names.len() > 1 {
+        if declared.len() > 1 {
             declarations.pretty.push_str(", ");
             declarations.diagnostic.push_str(", ");
         }
@@ -75,7 +75,15 @@ pub(in crate::program) fn bind(
             ),
             diagnostic: format!("{} AS {}", spelling.spelling(false), input.qualifier),
         };
-        subquery::project(program, select, tokens, &input.qualifier, from, &mut query)?;
+        subquery::project(
+            program,
+            select,
+            tokens,
+            &input.qualifier,
+            from,
+            &mut query,
+            names,
+        )?;
     }
     query.kind = "WITH";
     query.text.pretty = format!("{} {}", declarations.pretty, query.text.pretty);

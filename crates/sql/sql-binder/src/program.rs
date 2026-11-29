@@ -288,20 +288,16 @@ fn bind_parsed_constant(
     let Upstream::CreateView(view) = statement.as_ref() else {
         return Err(unsupported("expected one constant view"));
     };
-    bind_view(
-        &mut program,
-        view,
-        &tokens,
-        &mut table::QueryNames::default(),
-    )?;
-    finish(program)
+    let mut context = table::QueryContext::default();
+    bind_view(&mut program, view, &tokens, &mut context)?;
+    finish(program, &context)
 }
 
 fn bind_view(
     program: &mut Program,
     view: &sqlparser_064::ast::CreateView,
     tokens: &DeclarationTokens<'_>,
-    names: &mut table::QueryNames,
+    names: &mut table::QueryContext,
 ) -> Result<(), Failure> {
     super::validate_plain_view(view)?;
     let declaration = ViewDeclaration::new(view, tokens)?;
@@ -334,27 +330,13 @@ fn bind_query(
     program: &mut Program,
     query: &crate::Query,
     tokens: &DeclarationTokens<'_>,
-    names: &mut table::QueryNames,
+    names: &mut table::QueryContext,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
     if depth >= feldera_sql_rel_model::ValidationLimits::default().depth {
         return Err(unsupported("subquery exceeds the validation depth"));
     }
     let (with, body) = crate::query_parts(query)?;
-    if program.context.options.language.optimization_level < 2
-        && (with.is_some()
-            || !(body
-                .as_select()
-                .is_some_and(table::supports_unoptimized_select)
-                || matches!(
-                    body,
-                    crate::SetExpr::Values(_) | crate::SetExpr::SetOperation { .. }
-                )))
-    {
-        return Err(unsupported(
-            "unimplemented relational rewrites at SQL optimization levels 0 and 1",
-        ));
-    }
     if let Some(with) = with {
         return table::cte::bind(program, with, body, tokens, names, depth + 1);
     }
@@ -453,7 +435,7 @@ fn constant_select(
         append_project(program, row, roots)?;
     }
     Ok(BoundQuery {
-        rewritten_project: false,
+        projection_hints: Default::default(),
         warnings,
         kind: "SELECT",
         fields,
@@ -1029,8 +1011,7 @@ struct QueryText {
 }
 
 struct BoundQuery {
-    /// Filter inference can replace a project after the validator attaches its alias hints.
-    rewritten_project: bool,
+    projection_hints: table::subquery::ProjectionHints,
     warnings: Vec<feldera_sql_rel_model::diagnostics::FrontendWarning>,
     kind: &'static str,
     fields: Vec<(Name, TypeId)>,
@@ -1060,13 +1041,14 @@ fn append_view(
     query: BoundQuery,
 ) -> Result<(), Failure> {
     let BoundQuery {
-        rewritten_project: _,
+        mut projection_hints,
         warnings,
         kind,
         fields,
         relation,
         text,
     } = query;
+    projection_hints.attach(program, relation);
     let statement = StatementText {
         position,
         pretty: format!("{} AS\n{}", declaration.sql(true), text.pretty),
@@ -1143,8 +1125,8 @@ fn append_boundary(program: &mut Program, statement: &StatementText) {
     });
 }
 
-fn finish(mut program: Program) -> Result<Program, Failure> {
-    order::number_relations(&mut program)?;
+fn finish(mut program: Program, context: &table::QueryContext) -> Result<Program, Failure> {
+    order::number_relations(&mut program, context.pruned_projects)?;
     program
         .validate(Default::default(), Default::default(), Default::default())
         .map_err(|error| unsupported(error.to_string()))?;

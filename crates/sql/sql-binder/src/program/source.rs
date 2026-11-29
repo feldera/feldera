@@ -261,6 +261,23 @@ impl<'a> DeclarationTokens<'a> {
         else {
             return self.coordinates(span);
         };
+        // sqlparser starts a VALUES span at its first row. Calcite includes
+        // the constructor keyword in the alias position.
+        if subquery.with.is_none() && matches!(*subquery.body, crate::SetExpr::Values(_)) {
+            let first = self
+                .tokens
+                .partition_point(|token| token.span.start < span.start);
+            let mut before_row = self.tokens[..first].iter().rev();
+            let keyword = before_row.next().and_then(|token| match &token.token {
+                Token::Word(word) if word.keyword == Keyword::ROW => before_row.next(),
+                _ => Some(token),
+            });
+            if let Some(token) = keyword
+                && matches!(&token.token, Token::Word(word) if word.keyword == Keyword::VALUES)
+            {
+                span.start = token.span.start;
+            }
+        }
         if alias
             .as_ref()
             .is_some_and(|alias| !alias.columns.is_empty())

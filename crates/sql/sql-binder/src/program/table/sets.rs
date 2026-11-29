@@ -128,7 +128,7 @@ pub(in crate::program) fn bind(
     program: &mut Program,
     body: &SetExpr,
     tokens: &DeclarationTokens<'_>,
-    names: &mut super::QueryNames,
+    names: &mut super::QueryContext,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
     if depth >= ValidationLimits::default().depth {
@@ -159,7 +159,7 @@ fn bind_set(
     operation: SetOperation,
     body: &SetExpr,
     tokens: &DeclarationTokens<'_>,
-    names: &mut super::QueryNames,
+    names: &mut super::QueryContext,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
     // Calcite combines a left-associated chain of identical operations into
@@ -240,7 +240,7 @@ fn bind_set(
         ));
     }
 
-    result.rewritten_project = false;
+    result.projection_hints = Default::default();
     result.kind = keyword;
     result.relation = operation.append(program, inputs, &result.fields)?;
     Ok(result)
@@ -254,7 +254,7 @@ fn literal_set<'a>(
     mut selects: impl Iterator<Item = &'a Select>,
     merged: bool,
     tokens: &DeclarationTokens<'_>,
-    names: &mut super::QueryNames,
+    names: &mut super::QueryContext,
 ) -> Result<BoundQuery, Failure> {
     // Merging nested set operations interns their subtrees, including
     // projects. A binary ALL operation preserves distinct project instances.
@@ -292,7 +292,7 @@ fn literal_set<'a>(
     }
     let relation = append_literal_set(program, op, rows, indices, &fields, merged)?;
     Ok(BoundQuery {
-        rewritten_project: false,
+        projection_hints: Default::default(),
         kind: keyword,
         fields,
         warnings: Vec::new(),

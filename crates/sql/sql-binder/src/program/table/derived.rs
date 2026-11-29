@@ -23,6 +23,7 @@ pub(in crate::program) fn has_derived_input(select: &Select) -> bool {
 
 pub(super) struct ValuesQuery {
     pub rows: values::PreparedRows,
+    values_source: Option<feldera_sql_rel_model::relation_metadata::Hint>,
     pub fields: Vec<(Name, TypeId)>,
     pub text: QueryText,
 }
@@ -30,7 +31,7 @@ pub(super) struct ValuesQuery {
 impl ValuesQuery {
     pub fn append(self, program: &mut Program) -> Result<BoundQuery, Failure> {
         Ok(BoundQuery {
-            rewritten_project: false,
+            projection_hints: super::subquery::ProjectionHints::from_values(self.values_source),
             kind: "SELECT",
             text: self.text,
             fields: self.fields,
@@ -44,7 +45,7 @@ pub(super) fn prepare(
     program: &mut Program,
     select: &Select,
     tokens: &DeclarationTokens<'_>,
-    names: &mut super::QueryNames,
+    names: &mut super::QueryContext,
 ) -> Result<ValuesQuery, Failure> {
     crate::check_select_clauses(select, false)?;
     let [
@@ -176,6 +177,9 @@ pub(super) fn prepare(
         pretty: render(true),
         diagnostic: render(false),
     };
+    let values_source = (reduce && super::identity_projection(columns.len(), &projection))
+        .then(alias_hint)
+        .transpose()?;
     if reduce
         && !super::identity_projection(columns.len(), &projection)
         && let values::PreparedRows::Literals(result) = &mut bound
@@ -192,6 +196,7 @@ pub(super) fn prepare(
         });
     }
     Ok(ValuesQuery {
+        values_source,
         text,
         fields,
         rows: bound,

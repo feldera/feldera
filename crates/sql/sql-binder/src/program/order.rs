@@ -6,7 +6,12 @@ use crate::{Failure, unsupported};
 use feldera_sql_rel_model::{input_uses::InputOwner, program::Program, statements::Statement};
 use std::collections::VecDeque;
 
-pub(super) fn number_relations(program: &mut Program) -> Result<(), Failure> {
+mod prune;
+
+pub(super) fn number_relations(
+    program: &mut Program,
+    pruned_projects: bool,
+) -> Result<(), Failure> {
     let relations = &program.producers.relations;
     let mut order = Vec::with_capacity(relations.len());
     let mut number = vec![None; relations.len()];
@@ -28,12 +33,29 @@ pub(super) fn number_relations(program: &mut Program) -> Result<(), Failure> {
         }
         queue.extend(&relations[i].inputs);
     }
-    if order.len() != relations.len() {
+    if pruned_projects {
+        // Only projection fusion can orphan a producer. Its child must survive.
+        if relations.iter().zip(&visited).any(|(r, live)| {
+            !live && r.form != feldera_sql_rel_model::input_producers::RelationForm::LogicalProject
+        }) {
+            return Err(unsupported("projection rewrite lost a relational input"));
+        }
+        program
+            .expressions
+            .relation_uses
+            .retain(|site| visited[site.relation as usize]);
+        prune::evaluation_graph(program)?;
+        program.table.relations = order.len() as u32;
+    } else if order.len() != relations.len() {
         return Err(unsupported(
             "bound program contains an unreachable relation",
         ));
     }
-    if order.iter().copied().eq(0..order.len()) {
+    if order
+        .iter()
+        .copied()
+        .eq(0..program.producers.relations.len())
+    {
         return Ok(());
     }
     let remap = |value: &mut u32| {

@@ -332,6 +332,124 @@ fn impossible_outer_join_uses_the_nullable_input_only_when_projected() {
 }
 
 #[test]
+fn derived_projection_pruning_preserves_shared_defaults_and_later_views() {
+    let sql = "CREATE TABLE t(k INT DEFAULT 7, x INT NOT NULL);
+               CREATE VIEW v AS WITH c AS (SELECT x+1 AS extra,k FROM t) SELECT k FROM c;
+               CREATE TABLE u(n INT DEFAULT 7);
+               CREATE VIEW w AS SELECT COUNT(*) AS n FROM (SELECT x,k FROM t) AS c;";
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let relations = program["producers"]["relations"].as_array().unwrap();
+        let aggregate = relations
+            .iter()
+            .find(|r| r["form"] == "LogicalAggregate")
+            .unwrap();
+        assert_eq!(
+            relations[aggregate["inputs"][0].as_u64().unwrap() as usize]["form"],
+            "LogicalTableScan"
+        );
+        let defaults: Vec<_> = program["catalog"]["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|schema| matches!(schema["name"]["name"].as_str(), Some("t" | "u")))
+            .map(|schema| {
+                let site = schema["values"].as_u64().unwrap() as usize;
+                let root = program["expressions"]["value_uses"][site]["roots"][0]
+                    .as_u64()
+                    .unwrap() as usize;
+                assert_eq!(
+                    program["expressions"]["expressions"][root]["kind"]["literal"]["value"]
+                        ["value"],
+                    "7"
+                );
+                root
+            })
+            .collect();
+        assert_eq!(defaults.len(), 2);
+        assert_eq!(defaults[0], defaults[1]);
+    }
+}
+
+#[test]
+fn chained_projection_aliases_follow_the_surviving_filter_columns() {
+    for (field, keeps_aliases) in [("a", true), ("b", false)] {
+        let sql = format!(
+            "CREATE TABLE t(k INT, x INT NOT NULL);
+             CREATE VIEW v AS WITH c AS (SELECT k,x FROM t WHERE k=2),
+                                   d AS (SELECT x AS a,k AS b FROM c)
+                              SELECT {field} FROM d;"
+        );
+        for level in ["0", "1", "2"] {
+            let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], &sql);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let relations = program["properties"]["relations"].as_array().unwrap();
+            let project = relations
+                .iter()
+                .find(|r| r["fields"]["kind"] == "project")
+                .unwrap();
+            let aliases: Vec<_> = project["metadata"]["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hint| hint["list"][0].as_str().unwrap())
+                .collect();
+            if level == "2" && !keeps_aliases {
+                assert!(aliases.is_empty());
+            } else {
+                assert_eq!(aliases, ["c", "d"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn count_over_a_values_cte_preserves_duplicate_rows() {
+    let sql = "CREATE VIEW v AS WITH c AS (SELECT * FROM (VALUES (1,2),(1,4),(2,4)) t(k,x))
+               SELECT COUNT(*) AS n FROM c;";
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let values = program["properties"]["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| r["fields"]["kind"] == "values")
+            .unwrap();
+        assert_eq!(
+            program["properties"]["relations"][values]["fields"]["tuples"],
+            3
+        );
+        let graph = &program["expressions"];
+        let roots = graph["relation_uses"][values]["roots"].as_array().unwrap();
+        assert_eq!(roots.len(), 3);
+        for root in roots {
+            assert_eq!(
+                graph["expressions"][root.as_u64().unwrap() as usize]["kind"]["literal"]["value"]
+                    ["value"],
+                "0"
+            );
+        }
+    }
+}
+
+#[test]
 fn between_in_a_join_shares_its_value_operand() {
     let sql = "CREATE TABLE a(lo TIMESTAMP, hi TIMESTAMP); CREATE TABLE b(t TIMESTAMP);                CREATE VIEW v AS SELECT b.t FROM a, b WHERE b.t BETWEEN a.lo AND a.hi;";
     let result = invoke("--emit-s1", sql);

@@ -283,14 +283,14 @@ impl JoinFilter {
         program: &mut Program,
         projection: &mut [Projection],
         offset: usize,
-    ) -> bool {
+    ) -> Vec<usize> {
         // Projection substitution precedes intersection of the ON bounds.
         if self.derived_from_bounds {
-            return false;
+            return Vec::new();
         }
         let types = &mut program.table.type_table;
         let Some((column, value)) = constants::fixed_column(types, Some(&self.predicate)) else {
-            return false;
+            return Vec::new();
         };
         constants::substitute(
             types,

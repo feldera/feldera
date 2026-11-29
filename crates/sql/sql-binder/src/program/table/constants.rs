@@ -96,15 +96,15 @@ pub(super) fn apply_filtered_projection<'a>(
     program: &mut feldera_sql_rel_model::program::Program,
     projection: impl IntoIterator<Item = &'a mut ProjectValue>,
     predicate: Option<&filter::Predicate>,
-) -> bool {
+) -> Vec<usize> {
     if program.context.options.language.optimization_level < 2 {
-        return false;
+        return Vec::new();
     }
     let types = &mut program.table.type_table;
     if let Some((field, literal)) = fixed_column(types, predicate) {
         substitute(types, projection, |i| (i == field).then_some(literal))
     } else {
-        false
+        Vec::new()
     }
 }
 
@@ -183,30 +183,32 @@ pub(super) fn substitute<'a>(
     types: &mut TypeTable,
     values: impl IntoIterator<Item = &'a mut ProjectValue>,
     known: impl Fn(u32) -> Option<KnownValue>,
-) -> bool {
-    let mut changed = false;
+) -> Vec<usize> {
+    let mut changed = Vec::new();
     let mut folded = Vec::new();
     let mut evaluation_failed = false;
     let mut executor_casts = Vec::new();
     let mut casts_evaluable = true;
-    for value in values {
+    for (index, value) in values.into_iter().enumerate() {
         if let Some(reduction) = cast::substitute(types, value, &known) {
-            changed = true;
+            changed.push(index);
             match reduction {
-                cast::Reduction::Simple(replacement) => folded.push((value, replacement)),
-                cast::Reduction::Executor(replacement) => executor_casts.push((value, replacement)),
+                cast::Reduction::Simple(replacement) => folded.push((index, value, replacement)),
+                cast::Reduction::Executor(replacement) => {
+                    executor_casts.push((index, value, replacement))
+                }
                 cast::Reduction::Unavailable => casts_evaluable = false,
             }
             continue;
         }
         if let Some(replacement) = decimal::simplify(types, value, &known) {
-            folded.push((value, replacement));
+            folded.push((index, value, replacement));
             continue;
         }
         match value {
             ProjectValue::Column(ProjectInput { field, ty }) => {
                 if let Some(integer) = known(*field) {
-                    changed = true;
+                    changed.push(index);
                     *value = as_output(&integer.operand(), *ty);
                 }
             }
@@ -222,7 +224,7 @@ pub(super) fn substitute<'a>(
                     match arg {
                         TableOperand::Column(col) => {
                             if let Some(value) = known(col.field) {
-                                changed = true;
+                                changed.push(index);
                                 *arg = value.operand();
                                 replaced_column = true;
                             }
@@ -239,7 +241,7 @@ pub(super) fn substitute<'a>(
                                 && let [TableOperand::Column(col)] = arguments.as_slice()
                                 && matches!(known(col.field), Some(KnownValue::Null(_)))
                             {
-                                changed = true;
+                                changed.push(index);
                                 *arg = TableOperand::Null(*ty);
                             }
                         }
@@ -254,7 +256,7 @@ pub(super) fn substitute<'a>(
                     match result {
                         Ok(LiteralValue::Null {}) => {
                             let replacement = ProjectValue::Null(*ty);
-                            folded.push((value, replacement));
+                            folded.push((index, value, replacement));
                         }
                         Ok(literal) => {
                             let required = insert_type(
@@ -269,7 +271,7 @@ pub(super) fn substitute<'a>(
                                 value: literal,
                             };
                             let replacement = as_output(&literal.into(), *ty);
-                            folded.push((value, replacement));
+                            folded.push((index, value, replacement));
                         }
                         Err(_) => evaluation_failed = true,
                     }
@@ -309,7 +311,7 @@ pub(super) fn substitute<'a>(
                         _ => None,
                     };
                     if let Some(replacement) = replacement {
-                        folded.push((value, replacement));
+                        folded.push((index, value, replacement));
                         continue;
                     }
                 }
@@ -319,7 +321,7 @@ pub(super) fn substitute<'a>(
                 if matches!(left, TableOperand::Null(_)) || matches!(right, TableOperand::Null(_)) {
                     if replaced_column && *key == "SqlStdOperatorTable.MOD" {
                         let replacement = ProjectValue::Null(*ty);
-                        folded.push((value, replacement));
+                        folded.push((index, value, replacement));
                         continue;
                     }
                     // The executor reduces EXTRACT and DATE_TRUNC on a DATE
@@ -333,7 +335,7 @@ pub(super) fn substitute<'a>(
                         && matches!(types.types[input.0 as usize].kind, TypeKind::Date {})
                     {
                         let replacement = ProjectValue::Null(*ty);
-                        folded.push((value, replacement));
+                        folded.push((index, value, replacement));
                         continue;
                     }
                     if matches!(
@@ -347,7 +349,7 @@ pub(super) fn substitute<'a>(
                             | "SqlStdOperatorTable.MULTIPLY"
                             | "SqlStdOperatorTable.DIVIDE"
                     ) {
-                        changed = true;
+                        changed.push(index);
                         *value = ProjectValue::Null(*ty);
                     }
                     continue;
@@ -385,7 +387,7 @@ pub(super) fn substitute<'a>(
                     {
                         *cast_pos = position.clone();
                     }
-                    changed = true;
+                    changed.push(index);
                     *value = simplified;
                     continue;
                 }
@@ -409,7 +411,7 @@ pub(super) fn substitute<'a>(
                 };
                 if let Some(number) = result.filter(|n| width.contains_signed(*n)) {
                     let replacement = integer_result(types, number, *ty);
-                    folded.push((value, replacement));
+                    folded.push((index, value, replacement));
                 } else {
                     evaluation_failed = true;
                 }
@@ -424,8 +426,8 @@ pub(super) fn substitute<'a>(
         if casts_evaluable {
             folded.extend(executor_casts);
         }
-        for (field, replacement) in folded {
-            changed = true;
+        for (index, field, replacement) in folded {
+            changed.push(index);
             *field = replacement;
         }
     }

@@ -334,7 +334,7 @@ pub(super) fn bind(
     } else {
         None
     };
-    let mut rewritten_project = false;
+    let mut rewritten_fields = Vec::new();
     if optimize {
         let fixed_inputs = condition.filters.iter().filter(|_| {
             reduced == JoinKind::Inner
@@ -359,7 +359,7 @@ pub(super) fn bind(
                     ));
                 }
             } else {
-                rewritten_project |= filter.substitute(program, &mut projection, offset);
+                rewritten_fields.extend(filter.substitute(program, &mut projection, offset));
             }
         }
     }
@@ -557,7 +557,11 @@ pub(super) fn bind(
         condition.warnings.extend(aggregate.warnings);
     }
     Ok(BoundQuery {
-        rewritten_project,
+        projection_hints: super::subquery::ProjectionHints::after_rewrite(
+            program,
+            relation,
+            rewritten_fields,
+        ),
         kind: "SELECT",
         fields: output,
         warnings: condition.warnings,

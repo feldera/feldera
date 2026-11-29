@@ -160,7 +160,8 @@ impl ObjectKind {
             _ => None,
         }
     }
-    pub(crate) fn children(&self) -> impl Iterator<Item = ExprId> + '_ {
+    /// Expression edges in operand order, including lambda parameters and body.
+    pub fn children(&self) -> impl Iterator<Item = ExprId> + '_ {
         let (first, last): (&[ExprId], &[ExprId]) = match self {
             Self::Call { arguments, .. } | Self::WindowAggregate { arguments, .. } => {
                 (arguments, &[])
@@ -170,5 +171,24 @@ impl ObjectKind {
             _ => (&[], &[]),
         };
         first.iter().chain(last).copied()
+    }
+
+    /// Rewrites expression edges while preserving their order and multiplicity.
+    pub fn remap_children(&mut self, mut remap: impl FnMut(&mut ExprId)) {
+        match self {
+            Self::Call { arguments, .. } | Self::WindowAggregate { arguments, .. } => {
+                arguments.iter_mut().for_each(remap)
+            }
+            Self::FieldAccess { input, .. } => remap(input),
+            Self::Lambda { parameters, body } => {
+                parameters.iter_mut().for_each(&mut remap);
+                remap(body);
+            }
+            Self::InputRef { .. }
+            | Self::Correlation { .. }
+            | Self::Literal { .. }
+            | Self::SearchArgument { .. }
+            | Self::LambdaRef { .. } => {}
+        }
     }
 }
