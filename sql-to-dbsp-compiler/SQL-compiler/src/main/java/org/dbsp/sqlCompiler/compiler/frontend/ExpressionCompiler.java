@@ -70,7 +70,9 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPConstructorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPFieldExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPBlockExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
+import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
@@ -211,6 +213,29 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         if (inputRow != null &&
                 !inputRow.getType().is(DBSPTypeRef.class))
             throw new InternalCompilerError("Expected a reference type for row", inputRow.getNode());
+    }
+
+    /** In a NULL ARRAY, only a NULL search key can match an element. */
+    private static DBSPExpression removeFromNullArray(
+            CalciteObject node, DBSPType type, DBSPExpression array, DBSPExpression key) {
+        String removeNull = "array_remove" + array.type.nullableUnderlineSuffix() + "NN";
+        if (key.is(DBSPLiteral.class)) {
+            if (!key.to(DBSPLiteral.class).isNull())
+                return array;
+            return new DBSPApplyExpression(node, removeNull, type, array, new DBSPNullLiteral());
+        }
+
+        // Evaluate each argument once in source order, including a key that can
+        // fail when the array is empty or the key has a non-nullable type.
+        var args = new DBSPLetStatement("remove_args", new DBSPRawTupleExpression(array, key));
+        DBSPExpression input = args.getVarReference().field(0);
+        DBSPExpression result = input.applyCloneIfNeeded();
+        if (key.type.mayBeNull) {
+            DBSPExpression empty = new DBSPApplyExpression(node, removeNull, type,
+                    input.deepCopy().applyCloneIfNeeded(), new DBSPNullLiteral());
+            result = new DBSPIfExpression(node, args.getVarReference().field(1).is_null(), empty, result);
+        }
+        return new DBSPBlockExpression(List.of(args), result);
     }
 
     /** Expand casts to tuple types into component-wise casts */
@@ -1816,6 +1841,9 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         if (arg0.type.is(DBSPTypeNull.class)) {
                             return this.warnAlwaysNull(node, type);
                         }
+
+                        if (elemType.is(DBSPTypeNull.class) && !arg1.type.is(DBSPTypeNull.class))
+                            return removeFromNullArray(node, type, arg0, arg1);
 
                         if (!elemType.sameTypeIgnoringNullability(arg1.type)) {
                             arg1 = arg1.cast(node, elemType.withMayBeNull(arg1.type.mayBeNull),

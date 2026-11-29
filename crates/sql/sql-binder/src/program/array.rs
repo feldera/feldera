@@ -344,12 +344,15 @@ pub(super) fn computed(
         .ok_or_else(|| unsupported("empty ARRAY requires an inferred element type"))?;
     let first = first.ty;
     let types = &mut program.table.type_table;
-    let nested = elements
-        .iter()
-        .any(|arg| matches!(types.types[arg.ty.0 as usize].kind, TypeKind::Array { .. }));
+    let coerce_elements = elements.iter().any(|arg| {
+        matches!(
+            types.types[arg.ty.0 as usize].kind,
+            TypeKind::Array { .. } | TypeKind::Null {}
+        )
+    });
     let mut element = first;
     for arg in &elements[1..] {
-        if nested {
+        if coerce_elements {
             element = super::literal_type::common_type(types, element, arg.ty)?;
         } else {
             let mut ty = types.types[element.0 as usize].clone();
@@ -362,7 +365,7 @@ pub(super) fn computed(
         }
     }
     let common = types.types[element.0 as usize].clone();
-    if nested {
+    if coerce_elements {
         for arg in &mut elements {
             if arg.ty != element {
                 nested::coerce(program, arg, element, batch, first, context)?;
@@ -390,7 +393,7 @@ pub(super) fn computed(
                     &element.display.diagnostic
                 };
                 let ty = &program.table.type_table.types[element.ty.0 as usize];
-                if nested || ty.nullable == common.nullable {
+                if coerce_elements || ty.nullable == common.nullable {
                     Ok(text.clone())
                 } else {
                     Ok(format!(
@@ -535,6 +538,7 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
             let object = &program.expressions.operator_objects
                 [program.expressions.operators[operator.0 as usize].object.0 as usize];
             if RuntimeFunction::ArraySlice.matches(object)
+                || RuntimeFunction::ArrayRemove.matches(object)
                 || RuntimeFunction::ArrayFlatten.matches(object)
                 || matches!(object, OperatorObject::Builtin { key, .. }
                 if key == "SqlStdOperatorTable.CAST"

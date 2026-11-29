@@ -3,6 +3,7 @@
 mod array_flatten;
 mod array_item;
 mod array_reduction;
+mod array_remove;
 mod array_sort;
 mod arrays_overlap;
 mod binary_text;
@@ -26,7 +27,7 @@ mod text_points;
 use self::json::JsonCall;
 pub(super) use array_flatten::warn_untyped_null;
 use arrays_overlap::ArraysOverlap;
-pub(super) use arrays_overlap::warn_float_overlap;
+pub(super) use arrays_overlap::warn_array_float_equality;
 use float_math::MathCall;
 use float_predicate::FloatTest;
 pub(super) use map::warn_duplicate_keys;
@@ -332,6 +333,7 @@ enum Call {
     DivNull(Box<div_null::Division>),
     RuntimeConstructor(Box<RuntimeConstructor>),
     FloatTest(Box<FloatTest>),
+    ArrayRemove(Box<array_remove::ArrayRemove>),
     ArrayFlatten(Box<array_flatten::Flatten>),
     ArrayItem(Box<array_item::ArrayItem>),
     ArrayReduction(Box<array_reduction::Reduction>),
@@ -482,7 +484,8 @@ impl Computed {
                     source.ty,
                     expr.ty,
                 );
-                (widens_nullability
+                (source.ty == expr.ty
+                    || widens_nullability
                     || widens_integer
                     || array_cast
                     || matches!(source.kind, ObjectKind::InputRef { .. })
@@ -547,6 +550,17 @@ impl Computed {
             ) => Call::MapLookup(Box::new(map_lookup::LookupCall::resolve(
                 program,
                 [map, key],
+                result,
+                budget,
+                child_depth,
+            )?)),
+            (
+                "feldera-s1-builtins",
+                feldera_sql_rel_model::operators::ARRAY_REMOVE_KEY,
+                &[array, key],
+            ) => Call::ArrayRemove(Box::new(array_remove::ArrayRemove::resolve(
+                program,
+                [array, key],
                 result,
                 budget,
                 child_depth,
@@ -1483,6 +1497,7 @@ impl Computed {
             Call::MapLookup(ref lookup) => lookup.digest(),
             Call::ArraySort(ref call) => call.digest(),
             Call::BinaryText(ref call) => call.digest(),
+            Call::ArrayRemove(ref call) => call.digest(),
             Call::ArrayFlatten(ref call) => call.digest(),
             Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
@@ -1642,6 +1657,7 @@ impl Computed {
             Call::MapLookup(ref lookup) => lookup.sql(column)?,
             Call::ArraySort(ref call) => call.sql(column)?,
             Call::BinaryText(ref call) => call.sql(column)?,
+            Call::ArrayRemove(ref call) => call.sql(column)?,
             Call::ArrayFlatten(ref call) => call.sql(column)?,
             Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
@@ -1948,6 +1964,7 @@ impl Computed {
             Call::MapLookup(ref lookup) => lookup.lower(ids, self, parameter)?,
             Call::ArraySort(ref call) => call.lower(ids, self, parameter)?,
             Call::BinaryText(ref call) => call.lower(ids, self, parameter)?,
+            Call::ArrayRemove(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayFlatten(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,

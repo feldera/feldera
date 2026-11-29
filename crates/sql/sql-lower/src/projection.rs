@@ -154,7 +154,7 @@ fn expression_warnings(
                 text_function::check_arguments(program, expr, context, messages);
                 computed::warn_duplicate_keys(program, id, context, messages)?;
                 computed::warn_map_lookup(program, root, id, context, messages)?;
-                computed::warn_float_overlap(program, expr, context, messages);
+                computed::warn_array_float_equality(program, expr, context, messages);
                 computed::warn_untyped_null(program, root, id, context, messages)?;
                 computed::warn_rounding(program, expr, context, messages)?;
             }

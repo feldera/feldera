@@ -179,6 +179,7 @@ pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRU
 pub const SEQUENCE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$SequenceFunction#sequence";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
 
+pub const ARRAY_REMOVE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArrayRemoveFunction#array_remove";
 pub const ARRAY_FLATTEN_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ArrayFlattenFunction#array_flatten";
 pub const ARRAYS_OVERLAP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraysOverlapFunction#arrays_overlap";
 pub const BLACKBOX_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$BlackboxFunction#blackbox";
@@ -196,6 +197,7 @@ pub enum RuntimeFunction {
     Json(JsonFunction),
     BinaryText(BinaryText),
     ArrayFlatten,
+    ArrayRemove,
     ArraysOverlap,
     ArraySlice,
     Sequence,
@@ -213,6 +215,7 @@ impl RuntimeFunction {
             "ABS" => Some(Self::Abs),
             "DIV_NULL" => Some(Self::DivNull),
             "FINITE_OR_NULL" => Some(Self::FiniteOrNull),
+            "ARRAY_REMOVE" => Some(Self::ArrayRemove),
             "ARRAY_FLATTEN" => Some(Self::ArrayFlatten),
             "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
             "ARRAY_SLICE" => Some(Self::ArraySlice),
@@ -233,6 +236,7 @@ impl RuntimeFunction {
             Self::DivNull => "DIV_NULL",
             Self::FiniteOrNull => "FINITE_OR_NULL",
             Self::ArrayFlatten => "ARRAY_FLATTEN",
+            Self::ArrayRemove => "ARRAY_REMOVE",
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
             Self::Sequence => "SEQUENCE",
@@ -251,6 +255,7 @@ impl RuntimeFunction {
             Self::DivNull => DIV_NULL_KEY,
             Self::FiniteOrNull => FINITE_OR_NULL_KEY,
             Self::ArrayFlatten => ARRAY_FLATTEN_KEY,
+            Self::ArrayRemove => ARRAY_REMOVE_KEY,
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
             Self::Sequence => SEQUENCE_KEY,
@@ -285,6 +290,7 @@ impl RuntimeFunction {
         match self {
             Self::Json(JsonFunction::VariantNull) => 0,
             Self::Json(JsonFunction::Merge)
+            | Self::ArrayRemove
             | Self::ArraysOverlap
             | Self::Sequence
             | Self::DivNull => 2,
@@ -332,6 +338,33 @@ impl RuntimeFunction {
                 return Some(FunctionResult::Array {
                     element: types.types.get(element.0 as usize)?.clone(),
                     nullable: outer.nullable || inner.nullable,
+                });
+            }
+            Self::ArrayRemove => {
+                let array = types.types.get(arguments[0].0 as usize)?;
+                let TypeKind::Array { element, .. } = array.kind else {
+                    return None;
+                };
+                let element = types.types.get(element.0 as usize)?;
+                let key = types.types.get(arguments[1].0 as usize)?;
+                let numeric = |kind: &TypeKind| {
+                    kind.decimal_dimensions().is_some() || matches!(kind, TypeKind::Float { .. })
+                };
+                if key.kind != element.kind
+                    && !matches!(key.kind, TypeKind::Null {})
+                    && !matches!(element.kind, TypeKind::Null {})
+                    && !(numeric(&key.kind) && numeric(&element.kind))
+                    && !matches!(
+                        (&key.kind, &element.kind),
+                        (TypeKind::Character { .. }, TypeKind::Character { .. })
+                            | (TypeKind::Binary { .. }, TypeKind::Binary { .. })
+                    )
+                {
+                    return None;
+                }
+                return Some(FunctionResult::Array {
+                    element: element.clone(),
+                    nullable: array.nullable,
                 });
             }
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),

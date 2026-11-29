@@ -190,10 +190,16 @@ impl Field {
             Self::Column(i) => parameter.read_owned(ids, *i),
         }?;
         // The projected tuple owns values produced by casts and array reads.
-        if (expression["class"] == "DBSPCastExpression" || expression["opcode"] == "SQL_INDEX")
+        if (matches!(
+            expression["class"].as_str(),
+            Some("DBSPCastExpression" | "DBSPBlockExpression")
+        ) || expression["opcode"] == "SQL_INDEX")
             && output.column_layout(index).needs_clone()
         {
-            let mut clone = ids.node("DBSPCloneExpression", &expression["position"]);
+            let mut clone = match expression.get("position") {
+                Some(position) => ids.node("DBSPCloneExpression", position),
+                None => ids.generated("DBSPCloneExpression"),
+            };
             clone["type"] = reference(&expression["type"])?;
             clone["expression"] = expression;
             Ok(clone)

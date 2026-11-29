@@ -94,7 +94,8 @@ public class FindUsedFields extends SymbolicInterpreter<IUsedFields> {
         IUsedFields symbolicValue = this.currentValue.get(decl);
         Utilities.enforce(symbolicValue != null);
         this.set(var, symbolicValue);
-        if (this.context.stream().anyMatch(DBSPExpressionStatement.class::isInstance))
+        if (this.context.stream().anyMatch(node ->
+                node instanceof DBSPExpressionStatement || node instanceof DBSPLetStatement))
             this.recordStatementRead(var);
     }
 
@@ -412,7 +413,9 @@ public class FindUsedFields extends SymbolicInterpreter<IUsedFields> {
 
     @Override
     public void postorder(DBSPLetStatement statement) {
-        throw new UnimplementedException();
+        if (statement.mutable || statement.initializer == null)
+            throw new UnimplementedException();
+        this.setCurrentValue(statement, this.get(statement.initializer));
     }
 
     @Override

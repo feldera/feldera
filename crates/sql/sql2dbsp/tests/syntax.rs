@@ -1487,6 +1487,14 @@ fn map_lookup_binds_a_computed_key_alongside_a_constant_projection() {
 fn collection_errors_identify_the_call_and_operand_type() {
     for (call, message) in [
         (
+            "ARRAY_REMOVE(ARRAY[1], TRUE)",
+            "INTEGER is not comparable to BOOLEAN",
+        ),
+        (
+            "ARRAY_REMOVE(ARRAY[1])",
+            "Invalid number of arguments to function 'array_remove'. Was expecting 2 arguments",
+        ),
+        (
             "MAP_CONTAINS_KEY()",
             "Invalid number of arguments to function 'MAP_CONTAINS_KEY'. Was expecting 2 arguments",
         ),
@@ -1976,6 +1984,45 @@ fn only_reachable_case_arms_can_defer_sibling_constant_folding() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn array_remove_uses_the_arrays_element_type_and_key_nullability() {
+    let sql = "CREATE VIEW v AS SELECT ARRAY_REMOVE(ARRAY[1,2,2], CAST(2 AS SMALLINT)) AS a,
+        ARRAY_REMOVE(ARRAY[1,NULL], NULL) AS b, ARRAY_REMOVE(ARRAY[NULL,NULL], 2) AS c,
+        ARRAY_REMOVE(ARRAY[NULL],CAST(NULL AS DATE)) AS d, CAST(NULL AS DATE) AS k;";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fields = doc["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|op| {
+                op["function"]["body"]["fields"]
+                    .as_array()
+                    .filter(|f| f.len() == 5)
+            })
+            .unwrap();
+        assert_eq!(
+            fields[0]["function"]["path"]["components"][0]["identifier"],
+            "array_remove___"
+        );
+        assert_eq!(fields[0]["arguments"][1]["class"], "DBSPCastExpression");
+        assert_eq!(
+            fields[1]["function"]["path"]["components"][0]["identifier"],
+            "array_remove_NN"
+        );
+        assert_eq!(fields[2]["class"], "DBSPArrayExpression");
+        assert_eq!(fields[2]["data"].as_array().unwrap().len(), 2);
+        assert_eq!(fields[3]["arguments"][1]["class"], "DBSPNullLiteral");
+        assert_eq!(fields[4]["type"]["class"], "DBSPTypeDate");
     }
 }
 

@@ -1974,5 +1974,44 @@
     "input_commands": 4770,
     "expected_runtime_errors": 114,
     "batch_receipts_sha256": "d8c3a41be7223d33a1b2e1720a809d43b06e64c29e4e5b35a071470ab7361d38"
+  },
+  "array_remove": {
+    "scope": "Original classic submissions and effective options, with the corrected Java NULL-array and immutable-let implementations. Directed cases include typed NULL search keys followed by a sibling of the same type.",
+    "availability": {
+      "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "worker_sha256": "6f32a4f95af7950d49375d6f436ae706493d01557cb5a2b77719f4e3c0d5d5eb",
+      "supported_sha256": "0e0a8adf889bbfb2f04b6d9da7824cb5e1788baee2cadabbe4954a5002436547",
+      "lowered": 4451,
+      "refused": 4120
+    },
+    "gen2_availability": {
+      "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+      "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "compiler_sha256": "6f32a4f95af7950d49375d6f436ae706493d01557cb5a2b77719f4e3c0d5d5eb",
+      "cases": 8571,
+      "bound": 4421,
+      "lowered": 4421,
+      "binder_refusals_by_category": {
+        "outside_scope": 4040,
+        "unsupported_column_type": 98,
+        "unresolved_column": 12
+      }
+    },
+    "previous_classic_checkpoints_byte_identical": 4433,
+    "new_classic_checkpoints_compared_and_imported": 18,
+    "directed_checkpoints_compared_and_imported": 116,
+    "located_rejections_compared": 9,
+    "runtime": {
+      "executed": 4405,
+      "compile_only": 46,
+      "input_commands": 4788,
+      "expected_runtime_errors": 114,
+      "optimizer_library_sha256": "845568d3f3b80980a5fe23c8d21e542f6bc9b25ed26df993947f6f69e0d66dd8",
+      "batch_receipts_sha256": "63c1f97ca2fc6c58327b497750f6ae930227509044644657f885e0ec3d257281"
+    },
+    "incremental_runtime_receipts": {
+      "java": "d10c454f3cc3ec41b64369f8d722019bce5a87eee0391b01485ed3859c3c1776",
+      "rust": "22939bdc1f268c17819ca4ef0417d3bbe9adeef54f29e5470c6736c7ba56231c"
+    }
   }
 }

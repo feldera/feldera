@@ -31,6 +31,21 @@ fn check_arity(
     tokens: &DeclarationTokens,
     position: &Coordinates,
 ) -> Result<(), Failure> {
+    if function == RuntimeFunction::ArrayRemove {
+        if args.len() != function.arity() {
+            return Err(tokens.compilation_error(
+                position.clone(),
+                "Invalid number of arguments to function 'array_remove'. Was expecting 2 arguments"
+                    .into(),
+            ));
+        }
+        if super::literal::is_null_literal(args[0]) {
+            return Err(tokens.compilation_error(
+                tokens.literal_position(args[0])?,
+                "Illegal use of 'NULL'".into(),
+            ));
+        }
+    }
     if args.len() == function.arity() {
         return Ok(());
     }
@@ -74,7 +89,49 @@ fn result_type(
             }
         }
     }
-    let result = function.result(types, &args).ok_or_else(|| {
+    let result = function.result(types, &args);
+    if function == RuntimeFunction::ArrayRemove && result.is_none() {
+        use feldera_sql_rel_model::type_name::{Spelling, format_type};
+        let name = |ty, spelling| format_type(types, ty, spelling).map_err(unsupported);
+        let message = if let TypeKind::Array { element, .. } = types.types[args[0].0 as usize].kind
+        {
+            let element_ty = &types.types[element.0 as usize].kind;
+            let key_ty = &types.types[args[1].0 as usize].kind;
+            let numeric = |ty: &TypeKind| {
+                matches!(
+                    ty,
+                    TypeKind::Integer { .. } | TypeKind::Decimal { .. } | TypeKind::Float { .. }
+                )
+            };
+            let incompatible = |ty: &TypeKind| {
+                matches!(
+                    ty,
+                    TypeKind::Boolean {}
+                        | TypeKind::Character { .. }
+                        | TypeKind::Array { .. }
+                        | TypeKind::Map { .. }
+                )
+            };
+            if !(numeric(element_ty) && incompatible(key_ty)
+                || numeric(key_ty) && incompatible(element_ty))
+            {
+                return Err(unsupported("unsupported ARRAY_REMOVE coercion"));
+            }
+            format!(
+                "{} is not comparable to {}",
+                name(element, Spelling::Compact)?,
+                name(args[1], Spelling::Compact)?
+            )
+        } else {
+            format!(
+                "Cannot apply 'array_remove' to arguments of type 'array_remove(<{}>, <{}>)'. Supported form(s): <ARRAY> array_remove <ARRAY>",
+                name(args[0], Spelling::Signature)?,
+                name(args[1], Spelling::Signature)?
+            )
+        };
+        return Err(tokens.compilation_error(position.clone(), message));
+    }
+    let result = result.ok_or_else(|| {
         if let RuntimeFunction::Json(json) = function
             && json.takes_variant()
         {
@@ -308,7 +365,12 @@ pub(super) fn over_columns(
             let (field, pretty, diagnostic) = references.bind(expr)?;
             return Ok((TableOperand::Column(field), pretty, diagnostic));
         }
-        if matches!(expr, Expr::Case { .. }) {
+        if matches!(expr, Expr::Case { .. })
+            || matches!(
+                function,
+                ColumnFunction::Runtime(RuntimeFunction::ArrayRemove)
+            ) && matches!(expr, Expr::BinaryOp { .. } | Expr::Function(_))
+        {
             let nested = super::table::bind_operand(program, expr, references, tokens)?;
             if let Some(original) = nested.before_evaluation {
                 original_args.push((index, original.into()));

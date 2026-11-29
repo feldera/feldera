@@ -362,6 +362,19 @@ public class ArrayFunctionsTests extends SqlIoTest {
     }
 
     @Test
+    public void testRemoveFromArrayOfNulls() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(k INTEGER, i INTEGER NOT NULL);
+                CREATE VIEW v AS SELECT k, ARRAY_REMOVE(ARRAY[NULL, NULL], k) AS a,
+                    ARRAY_REMOVE(ARRAY[NULL], i) AS b FROM t;""");
+        String heading = "k | a | b | weight\n--+---+---+-------\n";
+        ccs.step("INSERT INTO t VALUES (1,1), (NULL,2), (1,1);",
+                heading + "1 | {NULL,NULL} | {NULL} | 2\nNULL | {} | {NULL} | 1");
+        ccs.step("REMOVE FROM t VALUES (1,1), (NULL,2);",
+                heading + "1 | {NULL,NULL} | {NULL} | -1\nNULL | {} | {NULL} | -1");
+    }
+
+    @Test
     public void testArrayRemove() {
         this.qst("""
                 SELECT array_remove(ARRAY [2, 2, 6, 6, 8, 2], 2);

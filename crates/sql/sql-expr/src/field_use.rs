@@ -150,11 +150,14 @@ impl RowProjection<'_> {
         };
         let op = match kind {
             Expr::VariablePath => {
-                let parameter = bindings
-                    .get(&id)
-                    .and_then(|declaration| self.parameters.get(declaration))
-                    .ok_or(FieldUseError::NoParameterValue)?;
-                Op::Parameter(*parameter)
+                let declaration = bindings.get(&id).ok_or(FieldUseError::NoParameterValue)?;
+                if let Some(parameter) = self.parameters.get(declaration) {
+                    Op::Parameter(*parameter)
+                } else if self.known.contains_key(declaration) {
+                    Op::Forward(*declaration)
+                } else {
+                    return Err(FieldUseError::NoParameterValue);
+                }
             }
             Expr::Borrow => Op::Borrow(node.edge("expression")?),
             Expr::Deref => Op::Deref(node.edge("expression")?),
@@ -411,12 +414,22 @@ impl RowProjection<'_> {
                 .node(id)
                 .ok_or_else(|| Error::new("missing field-use operand"))?;
             if node.class() == "DBSPLetStatement" {
+                let init = node.field("initializer").and_then(Field::node_id);
                 if finish {
-                    return Err(FieldUseError::LetStatement);
-                }
-                pending.push((id, true));
-                if let Some(init) = node.field("initializer").and_then(Field::node_id) {
-                    pending.push((init, false));
+                    let init = init
+                        .filter(|_| node.data("mutable").and_then(|v| v.as_bool()) == Some(false))
+                        .ok_or(FieldUseError::LetStatement)?;
+                    let value = self
+                        .known
+                        .get(&init)
+                        .ok_or(FieldUseError::MissingValue(init))?;
+                    self.known.insert(id, value.clone());
+                    statements.push(init);
+                } else {
+                    pending.push((id, true));
+                    if let Some(init) = init {
+                        pending.push((init, false));
+                    }
                 }
                 continue;
             }
@@ -777,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn live_analysis_leaves_unused_statements_to_the_reference_visitor() -> Result<(), Error> {
+    fn live_analysis_keeps_reads_in_unused_local_initializers() -> Result<(), Error> {
         let circuit = Circuit::from_json(json!({
             "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[]
         }))?;
@@ -793,7 +806,10 @@ mod tests {
         let unused = edit.let_statement("unused", first)?;
         for (statements, expected) in [
             (vec![], Some(vec![BTreeSet::from([vec![1]])])),
-            (vec![Field::Reference(unused)], None),
+            (
+                vec![Field::Reference(unused)],
+                Some(vec![BTreeSet::from([vec![0], vec![1]])]),
+            ),
         ] {
             let block = edit.make_expr(
                 site,

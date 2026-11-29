@@ -1,11 +1,11 @@
 //! ARRAYS_OVERLAP uses the first array's element type to align its operands.
 use super::Computed;
 use crate::{
+    Error,
     closure::RowParameter,
     projection::{array::ArrayArgument, interval_count::cast},
     source_table::{ColumnLayout, Ids},
     view::reference,
-    Error,
 };
 use feldera_sql_rel_model::{
     column_type::ColumnType,
@@ -18,7 +18,7 @@ use feldera_sql_rel_model::{
 };
 use serde_json::Value;
 
-pub(in crate::projection) fn warn_float_overlap(
+pub(in crate::projection) fn warn_array_float_equality(
     program: &Program,
     expr: &ExpressionObject,
     context: &Value,
@@ -33,9 +33,12 @@ pub(in crate::projection) fn warn_float_overlap(
     };
     let graph = &program.expressions;
     let object = graph.operators[operator.0 as usize].object;
-    if !RuntimeFunction::ArraysOverlap.matches(&graph.operator_objects[object.0 as usize]) {
+    let Some(function) = [RuntimeFunction::ArrayRemove, RuntimeFunction::ArraysOverlap]
+        .into_iter()
+        .find(|function| function.matches(&graph.operator_objects[object.0 as usize]))
+    else {
         return;
-    }
+    };
     let Some(first) = arguments.first() else {
         return;
     };
@@ -47,7 +50,7 @@ pub(in crate::projection) fn warn_float_overlap(
     if let Some(name) = floating_type(types, element) {
         messages.push(serde_json::json!({
             "type": "Floating point equality",
-            "message": floating_equality_message("ARRAYS_OVERLAP", &floating_subject(name)),
+            "message": floating_equality_message(function.name(), &floating_subject(name)),
             "warning": true, "continuation": false, "context": context,
             "range": crate::source_table::expression_range(&expr.position)
         }));
