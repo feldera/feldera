@@ -619,6 +619,82 @@ fn constant_folding_respects_the_sql_optimization_level() {
     );
 }
 
+#[test]
+fn except_all_chain_preserves_multiplicity_and_shared_inputs() {
+    let a = "SELECT a FROM (VALUES (1,2), (1,3)) AS t(a,b)";
+    let b = "SELECT b FROM (VALUES (1,2), (1,3)) AS t(a,b)";
+    let sql = format!("CREATE VIEW v AS {a} EXCEPT ALL {b} EXCEPT ALL {a};");
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bound: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rels = bound["producers"]["relations"].as_array().unwrap();
+        let difference = rels.iter().find(|r| r["form"] == "LogicalMinus").unwrap();
+        let inputs = difference["inputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+        let union_index = inputs[1].as_u64().unwrap() as usize;
+        let union = &rels[union_index];
+        assert_eq!(union["form"], "LogicalUnion");
+        assert_eq!(
+            bound["properties"]["relations"][union_index]["fields"]["all"],
+            true
+        );
+        assert_eq!(union["inputs"][1], inputs[0]);
+        let left = &rels[inputs[0].as_u64().unwrap() as usize];
+        let right = &rels[union["inputs"][0].as_u64().unwrap() as usize];
+        if level == "2" {
+            assert_eq!(left["form"], "LogicalValues");
+        } else {
+            assert_eq!(left["form"], "LogicalProject");
+            assert_eq!(left["inputs"], right["inputs"]);
+        }
+        let lowered = invoke_with_args(&["--lower-s1", "test", "abi", "-"], &bound.to_string());
+        assert!(
+            lowered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lowered.stderr)
+        );
+    }
+}
+
+#[test]
+fn positional_union_warns_once_for_permuted_columns() {
+    let sql = "CREATE TABLE t(a INT NOT NULL, b BIGINT); \
+               CREATE TABLE u(b INT NOT NULL, a BIGINT); \
+               CREATE TABLE w(b INT NOT NULL, a BIGINT); \
+               CREATE VIEW v AS SELECT * FROM t UNION ALL SELECT * FROM u UNION ALL SELECT * FROM w;";
+    let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let warnings: Vec<_> = checkpoint["diagnostics"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["type"] == "Fields reordered")
+        .collect();
+    assert_eq!(warnings.len(), 3);
+    assert!(warnings.iter().all(|w| w["warning"] == true));
+    assert_eq!(warnings[0]["continuation"], false);
+    assert_eq!(warnings[1]["continuation"], true);
+    assert_eq!(warnings[2]["continuation"], true);
+    assert_eq!(
+        warnings[1]["message"],
+        "First type: (a INTEGER NOT NULL, b BIGINT)"
+    );
+    assert_eq!(
+        warnings[2]["message"],
+        "Mismatched type: (b INTEGER NOT NULL, a BIGINT)"
+    );
+}
+
 fn calls_named<'a>(
     s1: &'a serde_json::Value,
     name: &'a str,

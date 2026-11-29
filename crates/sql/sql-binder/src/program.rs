@@ -343,9 +343,13 @@ fn bind_query(
     let (with, body) = crate::query_parts(query)?;
     if program.context.options.language.optimization_level < 2
         && (with.is_some()
-            || !body
+            || !(body
                 .as_select()
-                .is_some_and(table::supports_unoptimized_select))
+                .is_some_and(table::supports_unoptimized_select)
+                || matches!(
+                    body,
+                    crate::SetExpr::Values(_) | crate::SetExpr::SetOperation { .. }
+                )))
     {
         return Err(unsupported(
             "unimplemented relational rewrites at SQL optimization levels 0 and 1",

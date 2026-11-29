@@ -78,6 +78,12 @@ pub(super) fn prepare(
         return Err(unsupported("VALUES table with positional alias"));
     }
     let (qualifier, spelling) = names.derived_alias(alias.as_ref());
+    // A table alias alone exposes a one-column VALUES field under that
+    // name, but the unreduced relation keeps its original physical name.
+    let physical_name = match (&*input, alias) {
+        ([(name, _)], Some(alias)) if alias.columns.is_empty() => Some(name.clone()),
+        _ => None,
+    };
     let aliases = column_aliases(alias.as_ref(), &qualifier, &mut input)?;
     let columns = input
         .iter()
@@ -99,8 +105,37 @@ pub(super) fn prepare(
         };
         selected.push((column.field as usize, field.name.clone()));
     }
-    let (bound, fields) =
-        values::prepare(program, constructor, tokens, &cells, input, Some(&selected))?;
+    let alias_hint = || -> Result<_, Failure> {
+        Ok(feldera_sql_rel_model::relation_metadata::Hint {
+            name: "alias".into(),
+            position: tokens.relation_position(&select.from[0].relation)?,
+            inherit_path: Vec::new(),
+            list: vec![qualifier.name.clone()],
+            options: Vec::new(),
+        })
+    };
+    let reduce = program.context.options.language.optimization_level >= 2;
+    let (mut bound, fields) = if !reduce {
+        // The validator renames the VALUES columns before conversion. At
+        // levels 0 and 1 a nonidentity projection remains above this input.
+        let fields = selected
+            .iter()
+            .map(|(i, name)| (name.clone(), input[*i].1))
+            .collect::<Vec<_>>();
+        if let Some(name) = physical_name {
+            input[0].0 = name;
+        }
+        let (rows, _) = values::prepare(program, constructor, tokens, &cells, input, None)?;
+        let mut rows = rows.into_literals()?;
+        rows.alias = Some(alias_hint()?);
+        rows.project(
+            crate::program::projected_row(program, &fields),
+            selected.iter().map(|(i, _)| *i).collect(),
+        );
+        (values::PreparedRows::Literals(Box::new(rows)), fields)
+    } else {
+        values::prepare(program, constructor, tokens, &cells, input, Some(&selected))?
+    };
     if let values::PreparedRows::Relation(root) = bound {
         if alias.is_some()
             || !matches!(
@@ -117,16 +152,7 @@ pub(super) fn prepare(
             relation.fields,
             feldera_sql_rel_model::relation_properties::Properties::Set { .. }
         ) {
-            relation
-                .metadata
-                .hints
-                .push(feldera_sql_rel_model::relation_metadata::Hint {
-                    name: "alias".into(),
-                    position: tokens.relation_position(&select.from[0].relation)?,
-                    inherit_path: Vec::new(),
-                    list: vec![qualifier.name.clone()],
-                    options: Vec::new(),
-                });
+            relation.metadata.hints.push(alias_hint()?);
         }
     }
     let render = |quoted| {
@@ -146,11 +172,27 @@ pub(super) fn prepare(
         }
         text
     };
+    let text = QueryText {
+        pretty: render(true),
+        diagnostic: render(false),
+    };
+    if reduce
+        && !super::identity_projection(columns.len(), &projection)
+        && let values::PreparedRows::Literals(result) = &mut bound
+    {
+        result.folded_projection = Some(values::FoldedProjection {
+            qualifier: qualifier.name,
+            fields: columns.into_iter().map(|c| (c.name, c.ty)).collect(),
+            cells: rows
+                .into_iter()
+                .flatten()
+                .map(|c| (c.kind, c.value))
+                .collect(),
+            columns: selected.into_iter().map(|(i, _)| i).collect(),
+        });
+    }
     Ok(ValuesQuery {
-        text: QueryText {
-            pretty: render(true),
-            diagnostic: render(false),
-        },
+        text,
         fields,
         rows: bound,
     })

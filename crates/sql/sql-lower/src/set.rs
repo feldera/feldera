@@ -1,6 +1,7 @@
 //! Lower positional set operations from typed FRel to collection operators.
 
 mod coercion;
+mod permutation;
 use coercion::SetCoercions;
 
 use super::{
@@ -12,13 +13,10 @@ use feldera_sql_ir::{Circuit, NodeId, OperatorKind as Op, OutputPort};
 use feldera_sql_opt::{stream_multiplicities, Multiplicities};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, input_producers::SetKind, program::Program,
-    relation_properties::Properties, statements::StatementSource, types::TypeKind,
+    relation_properties::Properties, statements::StatementSource,
 };
 use serde_json::{json, Value};
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::{collections::HashMap, rc::Rc};
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -96,30 +94,20 @@ impl SetQuery<'_> {
             ));
         }
         let mut inputs = Vec::with_capacity(producer.inputs.len());
-        let mut first_names = Vec::new();
         let mut schemas = Vec::new();
         for &input in &producer.inputs {
-            let row = program.producers.relations[input as usize].row;
-            let TypeKind::Row { fields, .. } = &program.table.type_table.types[row.0 as usize].kind
-            else {
-                return Err(Error("set input requires a row type".into()));
-            };
             // Input rows retain their own names. The SQL result inherits its
             // names from the left operand, and the view can rename them again.
             let child = super::projection::input_schema(program, input, schema)?;
-            let names: Vec<_> = fields.iter().map(|f| f.name.name.as_str()).collect();
-            if inputs.is_empty() {
-                first_names = names;
-            } else if names != first_names
-                && names.iter().collect::<HashSet<_>>() == first_names.iter().collect()
-            {
-                return Err(Error(
-                    "set operands require a reordered-fields warning".into(),
-                ));
-            }
             inputs.push(self.stream(checkpoint, ids, &child, input)?);
             schemas.push(child);
         }
+        permutation::warn(
+            &mut checkpoint["diagnostics"],
+            &program.table.type_table,
+            kind,
+            &schemas,
+        )?;
         let id = ids.relation(relation);
         let origin = set_origin(kind, &inputs, all, id, ids.plan(relation)?)?;
         let distinct_inputs = !all && kind != SetKind::Union;

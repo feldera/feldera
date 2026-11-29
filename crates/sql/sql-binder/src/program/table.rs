@@ -425,7 +425,11 @@ fn declared_columns(
 pub(super) fn supports_unoptimized_select(select: &crate::Select) -> bool {
     match select.from.as_slice() {
         [] => true,
-        [input] => input.joins.is_empty() && matches!(input.relation, TableFactor::Table { .. }),
+        [input] => {
+            input.joins.is_empty()
+                && (matches!(input.relation, TableFactor::Table { .. })
+                    || derived::has_derived_input(select) && !subquery::has_query_input(select))
+        }
         _ => false,
     }
 }

@@ -469,6 +469,12 @@ fn table_input(
     row: TypeId,
     inputs: &[u32],
 ) -> (InputEnvironmentId, EnvironmentId) {
+    if let Some(index) = program.table.environments.iter().position(|env|
+        matches!(&env.owner, InputOwner::Relations { inputs: existing } if existing == inputs)
+    ) {
+        let input = InputEnvironmentId(index as u32);
+        return (input, add_environment(program, input));
+    }
     let input = InputEnvironmentId(program.table.environments.len() as u32);
     program.table.environments.push(InputEnvironment {
         owner: InputOwner::Relations {

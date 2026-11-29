@@ -12,6 +12,7 @@ use feldera_sql_rel_model::{
     catalog::Name,
     literals::{DecimalRounding, LiteralValue},
     program::Program,
+    relation_metadata::Hint,
     source::Origin,
     types::{SqlType, TypeKind},
 };
@@ -62,7 +63,7 @@ pub(super) fn query(
 }
 
 pub(super) enum PreparedRows {
-    Literals(LiteralRows),
+    Literals(Box<LiteralRows>),
     Relation(u32),
 }
 
@@ -76,7 +77,7 @@ impl PreparedRows {
 
     pub(super) fn into_literals(self) -> Result<LiteralRows, Failure> {
         match self {
-            Self::Literals(rows) => Ok(rows),
+            Self::Literals(rows) => Ok(*rows),
             Self::Relation(_) => Err(unsupported("set operation with projected VALUES rows")),
         }
     }
@@ -95,6 +96,9 @@ pub(super) fn prepare(
         .flatten()
         .any(|cell| matches!(cell.text, CellText::NumericInterval(_)))
     {
+        if program.context.options.language.optimization_level < 2 {
+            return Err(unsupported("unreduced interval multiplication in VALUES"));
+        }
         let [(name, ty)] = input.as_slice() else {
             return Err(unsupported(
                 "expected one interval in each projected VALUES row",
@@ -109,7 +113,7 @@ pub(super) fn prepare(
         return Ok((PreparedRows::Relation(relation), vec![(output, *ty)]));
     }
     let (rows, fields) = bind_rows(program, cells, input, projection)?;
-    Ok((PreparedRows::Literals(rows), fields))
+    Ok((PreparedRows::Literals(Box::new(rows)), fields))
 }
 
 pub(super) fn parse_rows(values: &Values) -> Result<Vec<Vec<Cell>>, Failure> {
@@ -182,11 +186,61 @@ pub(super) struct LiteralRows {
     width: usize,
     literals: Vec<(TypeId, LiteralValue)>,
     cells: Vec<usize>,
+    pub alias: Option<Hint>,
+    projection: Option<ColumnProjection>,
+    pub folded_projection: Option<FoldedProjection>,
+}
+
+struct ColumnProjection {
+    row: TypeId,
+    columns: Vec<usize>,
+}
+
+/// Calcite interns identical projects before folding them into VALUES.
+/// SELECT aliases do not participate in that comparison.
+#[derive(PartialEq)]
+pub(super) struct FoldedProjection {
+    pub qualifier: String,
+    pub fields: Vec<(Name, TypeId)>,
+    pub cells: Vec<(TypeKind, LiteralValue)>,
+    pub columns: Vec<usize>,
 }
 
 impl LiteralRows {
-    pub fn same_rows(&self, other: &Self) -> bool {
+    pub fn project(&mut self, row: TypeId, columns: Vec<usize>) {
+        if columns.len() != self.width || columns.iter().copied().ne(0..self.width) {
+            self.projection = Some(ColumnProjection { row, columns });
+        }
+    }
+
+    pub fn output_row(&self) -> TypeId {
+        self.projection.as_ref().map_or(self.row, |p| p.row)
+    }
+
+    pub fn same_set_operand(&self, other: &Self, intern_projects: bool) -> bool {
+        if let Some(left) = &self.folded_projection
+            && Some(left) == other.folded_projection.as_ref()
+        {
+            return true;
+        }
+        let same_projection = match (&self.projection, &other.projection) {
+            (None, None) => true,
+            (Some(left), Some(right)) => intern_projects && left.columns == right.columns,
+            _ => false,
+        };
+        same_projection && self.same_input(other)
+    }
+
+    pub fn shares_values_with(&self, other: &Self, merged: bool) -> bool {
+        // In a binary set, two unreduced projects have independent VALUES.
+        // Merging a chain interns the common VALUES below both projects.
+        (merged || self.projection.is_none() || other.projection.is_none())
+            && self.same_input(other)
+    }
+
+    fn same_input(&self, other: &Self) -> bool {
         self.row == other.row
+            && self.alias.as_ref().map(|h| &h.list) == other.alias.as_ref().map(|h| &h.list)
             && self
                 .cells
                 .iter()
@@ -194,22 +248,112 @@ impl LiteralRows {
                 .eq(other.cells.iter().map(|&i| &other.literals[i]))
     }
 
+    /// Subtracting the left operand from itself preserves its physical
+    /// output type, even if that operand was a projection.
+    pub fn clear(&mut self) {
+        if let Some(project) = self.projection.take() {
+            self.width = project.columns.len();
+            self.row = project.row;
+        }
+        self.alias = None;
+        self.cells.clear();
+        self.literals.clear();
+    }
+
+    /// RelBuilder folds the simplified DISTINCT union of literal relations.
+    /// Retain the first tuple for each typed value, in input order.
+    pub fn append_distinct_union(
+        program: &mut Program,
+        row: TypeId,
+        inputs: &[Self],
+    ) -> Result<u32, Failure> {
+        let mut seen = HashSet::new();
+        let mut roots = Vec::new();
+        for input in inputs {
+            for tuple in input.cells.chunks_exact(input.width) {
+                let values = tuple
+                    .iter()
+                    .map(|&i| &input.literals[i])
+                    .collect::<Vec<_>>();
+                if seen.insert(values) {
+                    roots.extend(tuple.iter().map(|&i| {
+                        let (ty, value) = &input.literals[i];
+                        append_literal(program, *ty, value.clone())
+                    }));
+                }
+            }
+        }
+        append_values(program, row, seen.len() as u32, roots)
+    }
+
     pub fn unique(&self) -> bool {
         let mut seen = HashSet::new();
-        self.cells
-            .chunks_exact(self.width)
-            .all(|row| seen.insert(row.iter().map(|&i| &self.literals[i].1).collect::<Vec<_>>()))
+        self.cells.chunks_exact(self.width).all(|row| {
+            let fields: Vec<_> = match &self.projection {
+                Some(p) => p
+                    .columns
+                    .iter()
+                    .map(|&col| &self.literals[row[col]].1)
+                    .collect(),
+                None => row.iter().map(|&i| &self.literals[i].1).collect(),
+            };
+            seen.insert(fields)
+        })
     }
 
     pub fn append(self, program: &mut Program) -> Result<u32, Failure> {
-        let tuples = (self.cells.len() / self.width) as u32;
-        let ids = self
-            .literals
-            .into_iter()
-            .map(|(ty, value)| append_literal(program, ty, value))
+        self.append_with_input(program, None).map(|(_, root)| root)
+    }
+
+    /// Return the VALUES relation and the root above it. Two set operands
+    /// can project different columns of a single shared VALUES relation.
+    pub fn append_with_input(
+        self,
+        program: &mut Program,
+        shared: Option<u32>,
+    ) -> Result<(u32, u32), Failure> {
+        use super::graph::{ProjectInput, ProjectValue, append_project_on};
+        let input = if let Some(id) = shared {
+            id
+        } else {
+            let tuples = (self.cells.len() / self.width) as u32;
+            let ids = self
+                .literals
+                .into_iter()
+                .map(|(ty, value)| append_literal(program, ty, value))
+                .collect::<Vec<_>>();
+            let roots = self.cells.into_iter().map(|i| ids[i]).collect();
+            let id = append_values(program, self.row, tuples, roots)?;
+            if let Some(alias) = self.alias {
+                program.properties.relations[id as usize]
+                    .metadata
+                    .hints
+                    .push(alias);
+            }
+            id
+        };
+        let Some(projection) = self.projection else {
+            return Ok((input, input));
+        };
+        let TypeKind::Row { fields, .. } =
+            &program.table.type_table.types[self.row.0 as usize].kind
+        else {
+            unreachable!("VALUES rows have a row type")
+        };
+        let values = projection
+            .columns
+            .iter()
+            .map(|&col| {
+                ProjectValue::Column(ProjectInput {
+                    field: col as u32,
+                    ty: fields[col].ty,
+                })
+            })
             .collect::<Vec<_>>();
-        let roots = self.cells.into_iter().map(|i| ids[i]).collect();
-        append_values(program, self.row, tuples, roots)
+        Ok((
+            input,
+            append_project_on(program, input, self.row, projection.row, &values),
+        ))
     }
 }
 
@@ -265,6 +409,9 @@ pub(super) fn bind_rows(
             width: fields.len(),
             literals,
             cells: roots,
+            alias: None,
+            projection: None,
+            folded_projection: None,
         },
         fields,
     ))

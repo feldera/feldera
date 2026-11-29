@@ -73,7 +73,7 @@ pub(super) fn lower(
     let width = schema.columns.len();
     if width.checked_mul(tuples as usize) != Some(roots.len())
         || !rel.metadata.traits.is_empty()
-        || !rel.metadata.hints.is_empty()
+        || !rel.metadata.only_alias_hints()
     {
         return Err(Error("unsupported VALUES metadata".into()));
     }

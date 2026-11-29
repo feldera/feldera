@@ -174,7 +174,15 @@ pub(super) fn over_input(
         fields: &fields,
     };
     let id = ids.relation(root);
-    let mut select = stream.select.clone();
+    let mut select = match (
+        &stream.select,
+        &program.properties.relations[input as usize].fields,
+    ) {
+        (None, Properties::Values { tuples }) if *tuples > 0 => Some(
+            super::select_sql::SelectSql::scan(&stream.origin, &input_schema, false)?,
+        ),
+        (select, _) => select.clone(),
+    };
     let origin = match &mut select {
         Some(select) => {
             select.project(&projection)?;

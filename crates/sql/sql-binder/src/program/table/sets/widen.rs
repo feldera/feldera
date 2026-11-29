@@ -2,7 +2,7 @@
 //! time. The relational optimizer collapses successive widening casts into one.
 use super::super::{Projection, column_ordinal, projection_item, resolve_table};
 use crate::program::{
-    graph::{ProjectValue, TableOperand, insert_type},
+    graph::{ProjectValue, insert_type},
     source::DeclarationTokens,
 };
 use crate::{Failure, Select, SelectItem, SetExpr, Spanned, frel::CALCITE, unsupported};
@@ -100,9 +100,9 @@ pub(in crate::program::table) fn apply(
         return Err(unsupported("set projection width differs from its input"));
     }
     for (field, cast) in fields.iter_mut().zip(casts) {
-        let Some(&width) = cast.widths.last() else {
+        if cast.widths.is_empty() {
             continue;
-        };
+        }
         let ProjectValue::Column(input) = field.value else {
             return Err(unsupported("set widening requires an input column"));
         };
@@ -110,18 +110,29 @@ pub(in crate::program::table) fn apply(
             return Err(unsupported("set projection type differs from its input"));
         }
         let types = &mut program.table.type_table;
-        let mut target = types.types[input.ty.0 as usize].clone();
-        target.kind = TypeKind::Integer {
-            width,
-            signed: true,
+        let source = types.types[input.ty.0 as usize].clone();
+        let position = ObjectPosition::user(tokens.coordinates(cast.span)?);
+        let widths = if program.context.options.language.optimization_level < 2 {
+            &cast.widths[..]
+        } else {
+            &cast.widths[cast.widths.len() - 1..]
         };
-        field.value = ProjectValue::Call {
-            registry: CALCITE,
-            key: "SqlStdOperatorTable.CAST",
-            ty: insert_type(types, target),
-            position: ObjectPosition::user(tokens.coordinates(cast.span)?),
-            arguments: vec![TableOperand::Column(input)],
-        };
+        let mut value = ProjectValue::Column(input);
+        for &width in widths {
+            let mut target = source.clone();
+            target.kind = TypeKind::Integer {
+                width,
+                signed: true,
+            };
+            value = ProjectValue::Call {
+                registry: CALCITE,
+                key: "SqlStdOperatorTable.CAST",
+                ty: insert_type(types, target),
+                position: position.clone(),
+                arguments: vec![value.into()],
+            };
+        }
+        field.value = value;
         for width in &cast.widths {
             let sql = width.signed_sql_name();
             field.pretty = format!("CAST({} AS {sql})", field.pretty);
