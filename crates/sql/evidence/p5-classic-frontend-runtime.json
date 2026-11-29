@@ -2013,5 +2013,49 @@
       "java": "d10c454f3cc3ec41b64369f8d722019bce5a87eee0391b01485ed3859c3c1776",
       "rust": "22939bdc1f268c17819ca4ef0417d3bbe9adeef54f29e5470c6736c7ba56231c"
     }
+  },
+  "array_membership": {
+    "scope": "ARRAY_POSITION, ARRAY_CONTAINS and table-dependent ARRAY constructors, using original classic submission boundaries and effective options.",
+    "availability": {
+      "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "worker_sha256": "669f5deca9488f766f1241a92c16799cb7c9f473afae9269ea27716fb3f81ff8",
+      "supported_sha256": "2c990a586e8346fce3323f0e24769385a4bb61c0467b2b208916907fb87b2408",
+      "lowered": 4493,
+      "refused": 4078
+    },
+    "gen2_availability": {
+      "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+      "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "compiler_sha256": "669f5deca9488f766f1241a92c16799cb7c9f473afae9269ea27716fb3f81ff8",
+      "cases": 8571,
+      "bound": 4463,
+      "lowered": 4463,
+      "binder_refusals_by_category": {
+        "outside_scope": 3998,
+        "unsupported_column_type": 98,
+        "unresolved_column": 12
+      }
+    },
+    "previous_classic_checkpoints_byte_identical": 4451,
+    "new_classic_checkpoints_compared_and_imported": 42,
+    "directed_checkpoints_compared_and_imported": {
+      "scalar_search": 212,
+      "table_search": 144,
+      "table_constructors": 120,
+      "prior_removal_cases": 48
+    },
+    "located_rejections_compared": 18,
+    "runtime": {
+      "executed": 4445,
+      "compile_only": 48,
+      "input_commands": 4828,
+      "expected_runtime_errors": 114,
+      "optimizer_library_sha256": "845568d3f3b80980a5fe23c8d21e542f6bc9b25ed26df993947f6f69e0d66dd8",
+      "batch_receipts_sha256": "9d7615493c6d19ab0e1e77a7c7ac683f60c2428f0bafaeaa6590015df60314ad"
+    },
+    "incremental_runtime_receipts": {
+      "java": "79525a16017604def1752d099930c8e23aea1a277cf437fbd2d68bdf70c1e837",
+      "rust": "d5a92982109cfb539b5afb29d41f6d98207c0a5da41b2360220a205bf5d56e65"
+    }
   }
 }

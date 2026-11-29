@@ -20,7 +20,7 @@ pub(super) fn is_scalar_keyword(expr: &Expr) -> bool {
 }
 
 /// Keep identifiers in the table scope, including unknown names that need a located diagnostic.
-pub(super) fn is_closed(expr: &Expr) -> bool {
+pub(in crate::program) fn is_closed(expr: &Expr) -> bool {
     visit_expressions(expr, |part| match part {
         part if is_scalar_keyword(part) => ControlFlow::Continue(()),
         Expr::Identifier(_)

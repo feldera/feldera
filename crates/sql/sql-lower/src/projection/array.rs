@@ -6,18 +6,18 @@ pub(super) use argument::ArrayArgument;
 
 use super::{computed::Operand, interval_count::cast, literal::ProjectedLiteral};
 use crate::{
-    Error,
     closure::RowParameter,
-    source_table::{ColumnLayout, Ids, expression_range},
+    source_table::{expression_range, ColumnLayout, Ids},
     view::reference,
+    Error,
 };
 use feldera_sql_rel_model::{
-    TypeId, TypeTable,
     expression_objects::ObjectKind,
     expressions::ExprId,
     operators::OperatorObject,
     program::Program,
     types::{Cardinality, TypeKind},
+    TypeId, TypeTable,
 };
 use serde_json::Value;
 
@@ -59,7 +59,6 @@ pub(crate) struct ArrayConstructor {
     elements: Vec<(Operand, bool)>,
     position: Value,
     pub(super) digest: String,
-    pub(super) sql: String,
 }
 
 impl ArrayConstructor {
@@ -110,7 +109,7 @@ impl ArrayConstructor {
         let element_type = &types.types[element.0 as usize];
         let mut elements = Vec::with_capacity(args.len());
         let mut digests = Vec::with_capacity(args.len());
-        let mut texts = Vec::with_capacity(args.len());
+
         for id in args {
             let expr = &program.expressions.expressions[id.0 as usize];
             let ty = &types.types[expr.ty.0 as usize];
@@ -130,14 +129,6 @@ impl ArrayConstructor {
                 Operand::resolve(program, *id, budget, child_depth)?
             };
             digests.push(cell.digest());
-            let sql = match &cell {
-                Operand::Literal(lit) if lit.has_wrapper() => lit.sql(),
-                _ => cell.sql(
-                    &|_, _| Err(Error("array constructor requires an input column".into())),
-                    0,
-                )?,
-            };
-            texts.push(sql);
             elements.push((
                 cell,
                 ty.kind != element_type.kind || ty.nullable != element_type.nullable,
@@ -151,8 +142,22 @@ impl ArrayConstructor {
             elements,
             position: expression_range(&expr.position),
             digest: format!("ARRAY({})", digests.join(", ")),
-            sql: format!("ARRAY[{}]", texts.join(", ")),
         })
+    }
+
+    pub(super) fn sql(
+        &self,
+        column: &dyn Fn(usize, u8) -> Result<String, Error>,
+    ) -> Result<String, Error> {
+        let values = self
+            .elements
+            .iter()
+            .map(|(cell, _)| match cell {
+                Operand::Literal(lit) if lit.has_wrapper() => Ok(lit.sql()),
+                _ => cell.sql(&column, 0),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(format!("ARRAY[{}]", values.join(", ")))
     }
 
     pub(super) fn empty(&self, ids: &mut Ids) -> Value {
@@ -238,7 +243,7 @@ pub(crate) struct EmptyArrayCast {
 
 impl EmptyArrayCast {
     pub(super) fn resolve(program: &Program, id: ExprId) -> Result<Option<Self>, Error> {
-        use crate::values::type_name::{Spelling, format_type};
+        use crate::values::type_name::{format_type, Spelling};
         let graph = &program.expressions;
         let expr = &graph.expressions[id.0 as usize];
         let ObjectKind::Call {

@@ -148,10 +148,10 @@ impl ArrayCall {
 
     pub(crate) fn sql(
         &self,
-        column: impl FnOnce(usize) -> Result<String, Error>,
+        column: impl Fn(usize) -> Result<String, Error>,
     ) -> Result<String, Error> {
         let argument = match &self.input {
-            Input::Constructor(array) => array.sql.clone(),
+            Input::Constructor(array) => array.sql(&|i,_| column(i))?,
             Input::Column(index) => column(*index)?,
         };
         Ok(format!("{}({argument})", self.operation.name()))

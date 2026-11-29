@@ -539,6 +539,8 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
                 [program.expressions.operators[operator.0 as usize].object.0 as usize];
             if RuntimeFunction::ArraySlice.matches(object)
                 || RuntimeFunction::ArrayRemove.matches(object)
+                || RuntimeFunction::ArrayPosition.matches(object)
+                || RuntimeFunction::ArrayContains.matches(object)
                 || RuntimeFunction::ArrayFlatten.matches(object)
                 || matches!(object, OperatorObject::Builtin { key, .. }
                 if key == "SqlStdOperatorTable.CAST"

@@ -33,10 +33,14 @@ pub(in crate::projection) fn warn_array_float_equality(
     };
     let graph = &program.expressions;
     let object = graph.operators[operator.0 as usize].object;
-    let Some(function) = [RuntimeFunction::ArrayRemove, RuntimeFunction::ArraysOverlap]
-        .into_iter()
-        .find(|function| function.matches(&graph.operator_objects[object.0 as usize]))
-    else {
+    let Some(function) = [
+        RuntimeFunction::ArrayRemove,
+        RuntimeFunction::ArrayPosition,
+        RuntimeFunction::ArrayContains,
+        RuntimeFunction::ArraysOverlap,
+    ]
+    .into_iter()
+    .find(|function| function.matches(&graph.operator_objects[object.0 as usize])) else {
         return;
     };
     let Some(first) = arguments.first() else {

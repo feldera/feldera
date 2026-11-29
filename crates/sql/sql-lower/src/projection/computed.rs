@@ -4,6 +4,7 @@ mod array_flatten;
 mod array_item;
 mod array_reduction;
 mod array_remove;
+mod array_search;
 mod array_sort;
 mod arrays_overlap;
 mod binary_text;
@@ -239,7 +240,7 @@ impl Operand {
             Self::Column(index) => field(*index, min_precedence),
             Self::Integer(integer) => Ok(integer.value.to_string()),
             Self::Literal(value) => Ok(value.value.sql.clone()),
-            Self::Array(array) => Ok(array.sql.clone()),
+            Self::Array(array) => array.sql(field),
             Self::EmptyArray(array) => Ok(array.sql.clone()),
             Self::Call(call) => {
                 let sql = call.sql(field)?;
@@ -334,6 +335,7 @@ enum Call {
     RuntimeConstructor(Box<RuntimeConstructor>),
     FloatTest(Box<FloatTest>),
     ArrayRemove(Box<array_remove::ArrayRemove>),
+    ArraySearch(Box<array_search::ArraySearch>),
     ArrayFlatten(Box<array_flatten::Flatten>),
     ArrayItem(Box<array_item::ArrayItem>),
     ArrayReduction(Box<array_reduction::Reduction>),
@@ -554,6 +556,14 @@ impl Computed {
                 budget,
                 child_depth,
             )?)),
+            ("feldera-s1-builtins", key, &[array, search])
+                if let Some(op) = [RuntimeFunction::ArrayContains, RuntimeFunction::ArrayPosition]
+                    .into_iter().find(|op| op.key() == key) =>
+            {
+                Call::ArraySearch(Box::new(array_search::ArraySearch::resolve(
+                    program, op, [array, search], result, budget, child_depth,
+                )?))
+            }
             (
                 "feldera-s1-builtins",
                 feldera_sql_rel_model::operators::ARRAY_REMOVE_KEY,
@@ -1498,6 +1508,7 @@ impl Computed {
             Call::ArraySort(ref call) => call.digest(),
             Call::BinaryText(ref call) => call.digest(),
             Call::ArrayRemove(ref call) => call.digest(),
+            Call::ArraySearch(ref call) => call.digest(),
             Call::ArrayFlatten(ref call) => call.digest(),
             Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
@@ -1658,6 +1669,7 @@ impl Computed {
             Call::ArraySort(ref call) => call.sql(column)?,
             Call::BinaryText(ref call) => call.sql(column)?,
             Call::ArrayRemove(ref call) => call.sql(column)?,
+            Call::ArraySearch(ref call) => call.sql(column)?,
             Call::ArrayFlatten(ref call) => call.sql(column)?,
             Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
@@ -1965,6 +1977,7 @@ impl Computed {
             Call::ArraySort(ref call) => call.lower(ids, self, parameter)?,
             Call::BinaryText(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayRemove(ref call) => call.lower(ids, self, parameter)?,
+            Call::ArraySearch(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayFlatten(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,

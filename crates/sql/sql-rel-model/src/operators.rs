@@ -179,6 +179,8 @@ pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRU
 pub const SEQUENCE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$SequenceFunction#sequence";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
 
+pub const ARRAY_POSITION_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArrayPositionFunction#array_position";
+pub const ARRAY_CONTAINS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArrayContainsFunction#array_contains";
 pub const ARRAY_REMOVE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArrayRemoveFunction#array_remove";
 pub const ARRAY_FLATTEN_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ArrayFlattenFunction#array_flatten";
 pub const ARRAYS_OVERLAP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraysOverlapFunction#arrays_overlap";
@@ -187,6 +189,36 @@ pub const BLACKBOX_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCo
 pub const MAKE_DATE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeDateFunction#make_date";
 pub const MAKE_TIME_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeTimeFunction#make_time";
 pub const MAKE_TIMESTAMP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeTimestampFunction#make_timestamp";
+
+/// When nested arrays differ only in element nullability, comparison uses
+/// the nullable component while retaining the outer array's own nullability.
+pub fn common_array_component(
+    types: &TypeTable,
+    left: &crate::types::TypeKind,
+    right: &crate::types::TypeKind,
+) -> Option<TypeId> {
+    use crate::types::TypeKind;
+    let (
+        TypeKind::Array {
+            element: l,
+            cardinality: a,
+        },
+        TypeKind::Array {
+            element: r,
+            cardinality: b,
+        },
+    ) = (left, right)
+    else {
+        return None;
+    };
+    let lhs = types.types.get(l.0 as usize)?;
+    let rhs = types.types.get(r.0 as usize)?;
+    (a == b && lhs.kind == rhs.kind).then_some(if rhs.nullable && !lhs.nullable {
+        *r
+    } else {
+        *l
+    })
+}
 
 /// Feldera scalar calls that keep their validated argument types until runtime lowering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,6 +229,8 @@ pub enum RuntimeFunction {
     Json(JsonFunction),
     BinaryText(BinaryText),
     ArrayFlatten,
+    ArrayPosition,
+    ArrayContains,
     ArrayRemove,
     ArraysOverlap,
     ArraySlice,
@@ -215,6 +249,8 @@ impl RuntimeFunction {
             "ABS" => Some(Self::Abs),
             "DIV_NULL" => Some(Self::DivNull),
             "FINITE_OR_NULL" => Some(Self::FiniteOrNull),
+            "ARRAY_POSITION" => Some(Self::ArrayPosition),
+            "ARRAY_CONTAINS" => Some(Self::ArrayContains),
             "ARRAY_REMOVE" => Some(Self::ArrayRemove),
             "ARRAY_FLATTEN" => Some(Self::ArrayFlatten),
             "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
@@ -236,6 +272,8 @@ impl RuntimeFunction {
             Self::DivNull => "DIV_NULL",
             Self::FiniteOrNull => "FINITE_OR_NULL",
             Self::ArrayFlatten => "ARRAY_FLATTEN",
+            Self::ArrayPosition => "ARRAY_POSITION",
+            Self::ArrayContains => "ARRAY_CONTAINS",
             Self::ArrayRemove => "ARRAY_REMOVE",
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
@@ -255,6 +293,8 @@ impl RuntimeFunction {
             Self::DivNull => DIV_NULL_KEY,
             Self::FiniteOrNull => FINITE_OR_NULL_KEY,
             Self::ArrayFlatten => ARRAY_FLATTEN_KEY,
+            Self::ArrayPosition => ARRAY_POSITION_KEY,
+            Self::ArrayContains => ARRAY_CONTAINS_KEY,
             Self::ArrayRemove => ARRAY_REMOVE_KEY,
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
@@ -286,11 +326,21 @@ impl RuntimeFunction {
             if registry == self.registry() && registry_version == "1" && key == self.key())
     }
 
+    /// These functions validate a search value against an array element.
+    pub fn searches_array(self) -> bool {
+        matches!(
+            self,
+            Self::ArrayRemove | Self::ArrayContains | Self::ArrayPosition
+        )
+    }
+
     pub fn arity(self) -> usize {
         match self {
             Self::Json(JsonFunction::VariantNull) => 0,
             Self::Json(JsonFunction::Merge)
             | Self::ArrayRemove
+            | Self::ArrayPosition
+            | Self::ArrayContains
             | Self::ArraysOverlap
             | Self::Sequence
             | Self::DivNull => 2,
@@ -340,7 +390,7 @@ impl RuntimeFunction {
                     nullable: outer.nullable || inner.nullable,
                 });
             }
-            Self::ArrayRemove => {
+            Self::ArrayRemove | Self::ArrayContains | Self::ArrayPosition => {
                 let array = types.types.get(arguments[0].0 as usize)?;
                 let TypeKind::Array { element, .. } = array.kind else {
                     return None;
@@ -351,6 +401,8 @@ impl RuntimeFunction {
                     kind.decimal_dimensions().is_some() || matches!(kind, TypeKind::Float { .. })
                 };
                 if key.kind != element.kind
+                    && !(self != Self::ArrayRemove
+                        && common_array_component(types, &element.kind, &key.kind).is_some())
                     && !matches!(key.kind, TypeKind::Null {})
                     && !matches!(element.kind, TypeKind::Null {})
                     && !(numeric(&key.kind) && numeric(&element.kind))
@@ -362,9 +414,21 @@ impl RuntimeFunction {
                 {
                     return None;
                 }
-                return Some(FunctionResult::Array {
-                    element: element.clone(),
-                    nullable: array.nullable,
+                let nullable = array.nullable || key.nullable;
+                return Some(match self {
+                    Self::ArrayPosition => FunctionResult::Known(SqlType::signed_integer(
+                        crate::types::IntegerWidth::I64,
+                        nullable,
+                    )),
+                    Self::ArrayContains => FunctionResult::Known(SqlType {
+                        kind: TypeKind::Boolean {},
+                        nullable,
+                        origin: Origin::Absent {},
+                    }),
+                    _ => FunctionResult::Array {
+                        element: element.clone(),
+                        nullable: array.nullable,
+                    },
                 });
             }
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),

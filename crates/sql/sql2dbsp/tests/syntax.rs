@@ -1988,6 +1988,42 @@ fn only_reachable_case_arms_can_defer_sibling_constant_folding() {
 }
 
 #[test]
+fn array_membership_preserves_comparison_width_and_nullable_keys() {
+    let sql = "CREATE TABLE t(i INT NOT NULL, k SMALLINT); CREATE VIEW v AS
+        SELECT ARRAY_POSITION(ARRAY[i,NULL], k) AS p, ARRAY_CONTAINS(ARRAY[i,k], i) AS b FROM t;";
+    for level in ["0", "2"] {
+        let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let fields = doc["circuit"]["allOperators"].as_array().unwrap().iter()
+            .filter_map(|op| op["function"]["body"]["fields"].as_array())
+            .find(|fields| fields.len() == 2 && fields[0]["class"] == "DBSPCastExpression")
+            .unwrap();
+        let position = &fields[0]["source"];
+        assert_eq!(fields[0]["type"]["mayBeNull"], true);
+        assert_eq!(position["type"]["mayBeNull"], false);
+        assert_eq!(position["function"]["path"]["components"][0]["identifier"], "array_position_");
+        assert_eq!(position["arguments"][1]["class"], "DBSPCastExpression");
+        assert_eq!(fields[1]["function"]["path"]["components"][0]["identifier"], "array_contains_");
+        assert_eq!(fields[1]["arguments"][1]["class"], "DBSPSomeExpression");
+    }
+}
+
+#[test]
+fn array_search_widens_decimals_to_a_fresh_double_type() {
+    let sql = "CREATE VIEW v AS SELECT ARRAY_CONTAINS(ARRAY[1.0,2.0],1e0) AS found;";
+    let result = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let args = doc["circuit"]["allOperators"].as_array().unwrap().iter()
+        .find_map(|op| op["function"]["body"]["fields"][0]["arguments"].as_array()).unwrap();
+    let common = &args[0]["type"]["typeArgs"][0];
+    assert_eq!(common["class"], "DBSPTypeDouble");
+    assert!(common.get("singleton").is_none());
+    assert_eq!(args[1]["type"]["singleton"], true);
+}
+
+#[test]
 fn array_remove_uses_the_arrays_element_type_and_key_nullability() {
     let sql = "CREATE VIEW v AS SELECT ARRAY_REMOVE(ARRAY[1,2,2], CAST(2 AS SMALLINT)) AS a,
         ARRAY_REMOVE(ARRAY[1,NULL], NULL) AS b, ARRAY_REMOVE(ARRAY[NULL,NULL], 2) AS c,

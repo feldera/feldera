@@ -155,7 +155,7 @@ impl Field {
             Self::Column(i) => quote(column_name(schema, *i)?),
             Self::Computed(call) => call.sql(&|index, _| column_name(schema, index).map(quote))?,
             Self::ArrayTransform(call) => call.sql(|i| column_name(schema, i).map(quote))?,
-            Self::Array(array) => array.sql.clone(),
+            Self::Array(array) => array.sql(&|i,_| column_name(schema,i).map(quote))?,
             Self::ArraySlice(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Split(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Literal(value) => value.sql(),

@@ -31,12 +31,14 @@ fn check_arity(
     tokens: &DeclarationTokens,
     position: &Coordinates,
 ) -> Result<(), Failure> {
-    if function == RuntimeFunction::ArrayRemove {
+    if function.searches_array() {
         if args.len() != function.arity() {
             return Err(tokens.compilation_error(
                 position.clone(),
-                "Invalid number of arguments to function 'array_remove'. Was expecting 2 arguments"
-                    .into(),
+                format!(
+                    "Invalid number of arguments to function '{}'. Was expecting 2 arguments",
+                    function.name().to_ascii_lowercase()
+                ),
             ));
         }
         if super::literal::is_null_literal(args[0]) {
@@ -90,7 +92,7 @@ fn result_type(
         }
     }
     let result = function.result(types, &args);
-    if function == RuntimeFunction::ArrayRemove && result.is_none() {
+    if function.searches_array() && result.is_none() {
         use feldera_sql_rel_model::type_name::{Spelling, format_type};
         let name = |ty, spelling| format_type(types, ty, spelling).map_err(unsupported);
         let message = if let TypeKind::Array { element, .. } = types.types[args[0].0 as usize].kind
@@ -115,7 +117,10 @@ fn result_type(
             if !(numeric(element_ty) && incompatible(key_ty)
                 || numeric(key_ty) && incompatible(element_ty))
             {
-                return Err(unsupported("unsupported ARRAY_REMOVE coercion"));
+                return Err(unsupported(format!(
+                    "unsupported {} coercion",
+                    function.name()
+                )));
             }
             format!(
                 "{} is not comparable to {}",
@@ -123,8 +128,9 @@ fn result_type(
                 name(args[1], Spelling::Compact)?
             )
         } else {
+            let op = function.name().to_ascii_lowercase();
             format!(
-                "Cannot apply 'array_remove' to arguments of type 'array_remove(<{}>, <{}>)'. Supported form(s): <ARRAY> array_remove <ARRAY>",
+                "Cannot apply '{op}' to arguments of type '{op}(<{}>, <{}>)'. Supported form(s): <ARRAY> {op} <ARRAY>",
                 name(args[0], Spelling::Signature)?,
                 name(args[1], Spelling::Signature)?
             )
@@ -359,8 +365,8 @@ pub(super) fn over_columns(
         matches!(function, ColumnFunction::Runtime(runtime) if uses_original_sql(runtime, args));
     let mut original_args = Vec::new();
     let mut evaluation_failed = false;
-    let operand = |(index, expr): (usize, &Expr)| {
-        let (expr, enclosing) = without_parentheses(expr);
+    let operand = |(index, argument): (usize, &Expr)| {
+        let (expr, enclosing) = without_parentheses(argument);
         if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             let (field, pretty, diagnostic) = references.bind(expr)?;
             return Ok((TableOperand::Column(field), pretty, diagnostic));
@@ -368,10 +374,13 @@ pub(super) fn over_columns(
         if matches!(expr, Expr::Case { .. })
             || matches!(
                 function,
-                ColumnFunction::Runtime(RuntimeFunction::ArrayRemove)
-            ) && matches!(expr, Expr::BinaryOp { .. } | Expr::Function(_))
+                ColumnFunction::Runtime(op) if op.searches_array()
+            ) && (matches!(expr, Expr::BinaryOp { .. } | Expr::Function(_))
+                || matches!(expr, Expr::Array(_) | Expr::Cast { .. })
+                    && !super::table::closed::is_closed(expr)
+                || matches!(expr, Expr::Cast { .. }) && Cell::parse(expr).is_err())
         {
-            let nested = super::table::bind_operand(program, expr, references, tokens)?;
+            let nested = super::table::bind_operand(program, argument, references, tokens)?;
             if let Some(original) = nested.before_evaluation {
                 original_args.push((index, original.into()));
             }

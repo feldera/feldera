@@ -82,7 +82,7 @@ impl ArrayArgument {
             Self::Computed(call) => call.sql(&|i, _| column(i)),
             Self::Column(i) => column(*i),
             Self::Literal(lit) => Ok(lit.value.sql.clone()),
-            Self::Constructor(a) => Ok(a.sql.clone()),
+            Self::Constructor(a) => a.sql(&|i,_| column(i)),
             Self::EmptyCast(a) => Ok(a.sql.clone()),
             Self::Transform(a) => a.sql(column),
         }

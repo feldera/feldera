@@ -3,6 +3,7 @@
 mod aggregate;
 mod arithmetic;
 mod array_item;
+mod array_constructor;
 pub(super) use arithmetic::{Remainder, constant_infix};
 mod attributes;
 pub(super) mod closed;
@@ -1047,7 +1048,7 @@ fn bind_table_field(
     tokens: &DeclarationTokens<'_>,
     ordinal: usize,
 ) -> Result<Projection, Failure> {
-    let inner = super::without_parentheses(expression).0;
+    let (inner, enclosing) = super::without_parentheses(expression);
     if closed::is_scalar_keyword(inner) {
         return closed::projection(
             program,
@@ -1060,6 +1061,11 @@ fn bind_table_field(
         });
     }
     let field = match inner {
+        Expr::Array(array) if !closed::is_closed(inner) => {
+            let position = tokens.scalar_array_position(inner, enclosing)?;
+            array_constructor::bind(program, position, array, references, tokens)?
+                .into_field(ordinal, alias)
+        }
         Expr::CompoundFieldAccess { .. }
         | Expr::Case { .. }
         | Expr::Cast { .. }
