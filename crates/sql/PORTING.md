@@ -378,6 +378,16 @@ recursive object merge, array replacement, malformed JSON, a SQL NULL and a
 JSON null. The checked SQL is the `merge_json_documents` fixture in
 [the binder comparison](scripts/validate_bound_programs.py).
 
+On `e8c374006`, the JSON merge fixture compiled and linked a classic release
+executable in 6.830 s median and 7.152 s empirical p95 with direct Java.
+The supervised Rust front end, Rust JNI optimizer passes and remaining Java
+passes and printer took 6.669 s median and 6.908 s p95. The Apple M5 Pro ran
+two warmup pairs and 20 measured pairs in alternating order. The median
+within-pair difference was −0.202 s (95% paired bootstrap interval −0.384
+to −0.102 s). SQL compilation alone took 0.701 s and 0.469 s median,
+respectively. Each build recompiled all seven generated crates with warm
+dependencies. Both final executables matched all seven runtime snapshots.
+
 Nexmark Q4 groups bids by auction, then averages the winning bids by
 category. Q4 and four additional frozen grouped queries matched Java binding,
 independent S2 lowering and S3 replay on classic and Gen-2. All 3,386
