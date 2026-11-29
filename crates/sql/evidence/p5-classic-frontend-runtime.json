@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "ab33d17491874f47d66f32c32b46dc3af92e3d7b15235c10835248c639ef9b61",
-    "supported_sha256": "2e1bcf8399a494bedb656f8c63fa12a0aba546e80d506a369949f37e8eb3534d",
-    "lowered": 3330,
-    "refused": 5241
+    "worker_sha256": "1c6a25af3bc9fc37a68a98a20af0682d8c158abe08f1334fe733ef84c5124a1f",
+    "supported_sha256": "b2183d27b5eb393de1e4578f4e346aa4891dc88e38d9c2de89367b47da06a259",
+    "lowered": 3385,
+    "refused": 5186
   },
-  "refusals_sha256": "97c2c6efe7f1a40b11e53bb162dc011a7adced62955efc347b936ce13bc6efd5",
+  "refusals_sha256": "b0efc375cefa4c49b9c9157018d93c436c49bcd199ae653a13755657c58f2d79",
   "runtime": {
-    "population_sha256": "2e1bcf8399a494bedb656f8c63fa12a0aba546e80d506a369949f37e8eb3534d",
-    "worker_sha256": "ab33d17491874f47d66f32c32b46dc3af92e3d7b15235c10835248c639ef9b61",
+    "population_sha256": "b2183d27b5eb393de1e4578f4e346aa4891dc88e38d9c2de89367b47da06a259",
+    "worker_sha256": "1c6a25af3bc9fc37a68a98a20af0682d8c158abe08f1334fe733ef84c5124a1f",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 3289,
+    "executed": 3344,
     "compile_only": 41,
-    "batches": 76,
-    "total_frozen_cases": 3330,
-    "input_commands": 3624,
+    "batches": 77,
+    "total_frozen_cases": 3385,
+    "input_commands": 3679,
     "expected_runtime_errors": 64,
     "catalog_cases": 0,
-    "handle_cases": 3289,
-    "batch_receipts_sha256": "c8ea564f4a9bb5f9c25020b40d2ec6c5d5044fc2f967414af125c60f4019289b",
+    "handle_cases": 3344,
+    "batch_receipts_sha256": "cda188b16b89d15f2de74858aee7efee731f7e167e744af5719418dd20f56bbf",
     "environment": {
       "classpath_sha256": [
         "c9d6596881a1d86fee1bffa8602a5a6145590cf42a3bf5aa769bc24935cff7a6",
@@ -206,7 +206,7 @@
   "default_gen2": {
     "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
     "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "compiler_sha256": "ab33d17491874f47d66f32c32b46dc3af92e3d7b15235c10835248c639ef9b61",
+    "compiler_sha256": "1c6a25af3bc9fc37a68a98a20af0682d8c158abe08f1334fe733ef84c5124a1f",
     "cases": 8571,
     "bound": 3540,
     "lowered": 3540,
@@ -214,6 +214,44 @@
       "outside_scope": 4940,
       "unsupported_column_type": 71,
       "unresolved_column": 20
+    }
+  },
+  "integer_ranges_and_patterns": {
+    "compiler_source": "ddecbb652",
+    "previous_runtime_source": "b40f6226c",
+    "newly_supported": 55,
+    "previously_supported_changed": 0,
+    "frozen_delta": {
+      "inputs_sha256": "4dbe7ca1ff2dfc0c0da4dbabdf4632a5c877589913e2dda9223fd279e9abea93",
+      "matched": 55,
+      "refused": 0
+    },
+    "directed": {
+      "integer-two-bound-nov29": {
+        "inputs_sha256": "bc43a187ea872ed8ec65c9cef212c85647aa22ec2506f663deb89f9a21c826b1",
+        "matched": 208,
+        "refused": 44
+      },
+      "integer-bound-edge-nov29": {
+        "inputs_sha256": "35583d5eda12cd606ca472f084417804f960d273046d349a4039fe5f4fbf12c0",
+        "matched": 144,
+        "refused": 36
+      },
+      "integer-bound-postfix-nov29": {
+        "inputs_sha256": "e1ad445977b66b3c4f9371c5d6fda6a20b7705e348802f518c10099d87923e50",
+        "matched": 70,
+        "refused": 2
+      },
+      "pattern-retained-directed-nov29": {
+        "inputs_sha256": "b610f033c4d46e93bf247b1b6b7030a659f3864bd455f6c1b631c9d09ead72d4",
+        "matched": 126,
+        "refused": 18
+      },
+      "pattern-unicode-null-nov29": {
+        "inputs_sha256": "eb44241de696cbc3b25873dc108bf1a847c66a751898e2acc36401664f7c47d2",
+        "matched": 56,
+        "refused": 16
+      }
     }
   }
 }

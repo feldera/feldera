@@ -86,6 +86,15 @@ and all 3,226 previously supported programs retained identical S2 bytes.
 Boolean projections added 24 frozen programs and changed four earlier
 checkpoints. All 28 matched independent Java lowering. Across 858 directed
 SQL cases, 834 matched Java and 24 were refused during binding.
+
+At `ddecbb652`, Rust lowered 3,385 classic programs and refused 5,186.
+All 3,344 executable cases passed across 3,679 input commands in 77 batches,
+including 64 expected runtime errors. The other 41 cases were compile-only.
+The 55 newly supported pattern queries matched the independent Java S2
+circuit and checkpoint envelope. Earlier supported checkpoints remained
+byte-identical. Directed tests matched all 422 accepted two-bound integer
+cases and all 182 accepted literal-pattern cases. The two suites had 82
+and 34 refusals respectively. The default Gen-2 profile still lowered 3,540.
 [Rust front-end runtime results](evidence/p5-classic-frontend-runtime.json)
 
 To reproduce the measurement, supply the frozen JSONL population, the classic
