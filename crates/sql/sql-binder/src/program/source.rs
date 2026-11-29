@@ -339,7 +339,7 @@ impl<'a> DeclarationTokens<'a> {
         self.parenthesized_span(span, enclosing)
     }
 
-    fn parenthesized_span(&self, span: Span, enclosing: usize) -> Result<Span, Failure> {
+    pub(super) fn parenthesized_span(&self, span: Span, enclosing: usize) -> Result<Span, Failure> {
         if enclosing == 0 {
             return Ok(span);
         }
@@ -432,6 +432,23 @@ impl<'a> DeclarationTokens<'a> {
         operand: &Expr,
         enclosing: usize,
     ) -> Result<Coordinates, Failure> {
+        let span = self.postfix_cast_span(operand)?;
+        let span = self.parenthesized_span(span, enclosing)?;
+        self.coordinates(if enclosing == 0 {
+            self.include_preceding(span)
+        } else {
+            span
+        })
+    }
+
+    pub(super) fn include_preceding(&self, span: Span) -> Span {
+        let first = self.tokens.partition_point(|t| t.span.start < span.start);
+        first
+            .checked_sub(1)
+            .map_or(span, |i| self.tokens[i].span.union(&span))
+    }
+
+    pub(super) fn postfix_cast_span(&self, operand: &Expr) -> Result<Span, Failure> {
         let source = self.literal_span(operand)?;
         let colon = self.tokens.partition_point(|t| t.span.start < source.end);
         let target = self
@@ -450,19 +467,60 @@ impl<'a> DeclarationTokens<'a> {
             }
             _ => (name, rest),
         };
+        let (last, rest) = match rest {
+            [open, _, close, rest @ ..]
+                if open.token == Token::LParen && close.token == Token::RParen =>
+            {
+                (close, rest)
+            }
+            _ => (last, rest),
+        };
         let last = match rest {
-            [open, _, close, ..] if open.token == Token::LParen && close.token == Token::RParen => {
-                close
+            [without, time, zone, ..]
+                if matches!(&without.token, Token::Word(w) if w.keyword == Keyword::WITHOUT)
+                    && matches!(&time.token, Token::Word(w) if w.keyword == Keyword::TIME)
+                    && matches!(&zone.token, Token::Word(w) if w.keyword == Keyword::ZONE) =>
+            {
+                zone
             }
             _ => last,
         };
-        let span = source.union(&last.span);
-        if enclosing > 0 {
-            return self.coordinates(self.parenthesized_span(span, enclosing)?);
-        }
-        let first = self.tokens.partition_point(|t| t.span.start < source.start);
-        let preceding = first.checked_sub(1).and_then(|i| self.tokens.get(i));
-        self.coordinates(preceding.map_or(span, |token| token.span.union(&span)))
+        Ok(source.union(&last.span))
+    }
+
+    /// The interval AST covers its magnitude. Include the keyword and both
+    /// qualified units, including any parenthesized precision.
+    pub(super) fn interval_span(
+        &self,
+        interval: &sqlparser_064::ast::Interval,
+    ) -> Result<Span, Failure> {
+        use sqlparser_064::ast::Spanned;
+        let value = interval.value.span();
+        let keyword = self.prefix_keyword(value, &[Keyword::INTERVAL])?;
+        let after = self.tokens.partition_point(|t| t.span.start < value.end);
+        let mut units = self.tokens[after..]
+            .iter()
+            .filter(|t| matches!(t.token, Token::Word(_)));
+        let first = units
+            .next()
+            .ok_or_else(|| unsupported("missing interval unit"))?;
+        let last = if interval.last_field.is_some() {
+            units
+                .next()
+                .filter(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::TO))
+                .and_then(|_| units.next())
+                .ok_or_else(|| unsupported("missing trailing interval unit"))?
+        } else {
+            first
+        };
+        let has_precision = interval.fractional_seconds_precision.is_some()
+            || interval.leading_precision.is_some() && interval.last_field.is_none();
+        let end = if has_precision {
+            self.call_span(last.span, 0)?
+        } else {
+            last.span
+        };
+        Ok(keyword.union(&end))
     }
 
     /// Some AST operators record only their operand span. Find the keyword
@@ -520,7 +578,7 @@ impl<'a> DeclarationTokens<'a> {
         self.coordinates(self.call_span(name, enclosing)?)
     }
 
-    fn call_span(&self, name: Span, enclosing: usize) -> Result<Span, Failure> {
+    pub(super) fn call_span(&self, name: Span, enclosing: usize) -> Result<Span, Failure> {
         let name_index = self.tokens.partition_point(|t| t.span.start < name.start);
         let first = name_index
             .checked_sub(enclosing)

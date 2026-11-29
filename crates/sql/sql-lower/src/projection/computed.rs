@@ -36,7 +36,7 @@ pub(crate) struct Computed {
 enum Operand {
     Column(usize),
     Integer(SignedInteger),
-    Null(Box<super::literal::ProjectedLiteral>),
+    Literal(Box<super::literal::ProjectedLiteral>),
     Call(Box<Computed>),
 }
 
@@ -55,11 +55,13 @@ impl Operand {
                 if matches!(
                     literal.value,
                     feldera_sql_rel_model::literals::LiteralValue::Null {}
+                        | feldera_sql_rel_model::literals::LiteralValue::Time { .. }
+                        | feldera_sql_rel_model::literals::LiteralValue::Interval { .. }
                 ) =>
             {
                 super::literal::ProjectedLiteral::resolve(program, id)
                     .map(Box::new)
-                    .map(Self::Null)
+                    .map(Self::Literal)
             }
             ObjectKind::Literal { .. } => SignedInteger::resolve(program, id).map(Self::Integer),
             ObjectKind::Call { .. } => Computed::from_expr(program, id, budget, depth)
@@ -75,7 +77,7 @@ impl Operand {
         match self {
             Self::Column(index) => format!("${index}"),
             Self::Integer(integer) => integer.digest(),
-            Self::Null(value) => value.digest.clone(),
+            Self::Literal(value) => value.digest.clone(),
             Self::Call(call) => call.digest(),
         }
     }
@@ -99,7 +101,7 @@ impl Operand {
         match self {
             Self::Column(index) => field(*index, min_precedence),
             Self::Integer(integer) => Ok(integer.value.to_string()),
-            Self::Null(_) => Ok("NULL".into()),
+            Self::Literal(value) => Ok(value.value.sql.clone()),
             Self::Call(call) => {
                 let sql = call.sql(field)?;
                 if call.precedence() < min_precedence {
@@ -115,7 +117,7 @@ impl Operand {
         match self {
             Self::Column(index) => parameter.read(ids, *index),
             Self::Integer(integer) => Ok(integer.lower(ids)),
-            Self::Null(value) => value.lower(ids),
+            Self::Literal(value) => value.lower(ids),
             Self::Call(call) => call.lower(ids, parameter),
         }
     }
@@ -150,6 +152,11 @@ enum Call {
         widening: Option<WidenOperand>,
     },
     DateDiff(Box<DateDiff>),
+    TimeInterval {
+        time: Operand,
+        interval: Operand,
+        opcode: BinaryOp,
+    },
     Temporal(Box<TemporalCall>),
     Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
@@ -445,6 +452,36 @@ impl Computed {
                     nullable: result.nullable,
                 }
             }
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlStdOperatorTable.DATETIME_PLUS" | "SqlStdOperatorTable.MINUS_DATE"),
+                &[time, interval],
+            ) if matches!(result.kind, TypeKind::Time { .. }) => {
+                let ty = |id: ExprId| {
+                    &program.table.type_table.types
+                        [program.expressions.expressions[id.0 as usize].ty.0 as usize]
+                };
+                if ty(time)
+                    .kind
+                    .time_interval_result(&ty(interval).kind)
+                    .as_ref()
+                    != Some(&result.kind)
+                    || result.nullable != (ty(time).nullable || ty(interval).nullable)
+                {
+                    return Err(Error(
+                        "expected compatible TIME and INTERVAL operands".into(),
+                    ));
+                }
+                Call::TimeInterval {
+                    time: Operand::resolve(program, time, budget, child_depth)?,
+                    interval: Operand::resolve(program, interval, budget, child_depth)?,
+                    opcode: if key == "SqlStdOperatorTable.DATETIME_PLUS" {
+                        BinaryOp::Add
+                    } else {
+                        BinaryOp::Sub
+                    },
+                }
+            }
             ("calcite-s1-fixture", op, &[left, right]) => {
                 let name = match result.kind {
                     TypeKind::Integer { .. } => op.strip_prefix("SqlStdOperatorTable.CHECKED_"),
@@ -648,6 +685,14 @@ impl Computed {
             Call::Not(ref arg) => format!("NOT({})", arg.digest()),
             Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
             Call::Temporal(ref call) => call.digest(),
+            Call::TimeInterval {
+                ref time,
+                ref interval,
+                opcode,
+            } => {
+                let symbol = if opcode == BinaryOp::Add { '+' } else { '-' };
+                format!("{symbol}({}, {})", time.digest(), interval.digest())
+            }
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
             Call::TextFunction(ref call) => call.render(false),
@@ -730,6 +775,18 @@ impl Computed {
             Call::Not(ref arg) => format!("NOT {}", arg.sql(column, self.precedence())?),
             Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
             Call::Temporal(ref call) => call.sql(column)?,
+            Call::TimeInterval {
+                ref time,
+                ref interval,
+                opcode,
+            } => {
+                let symbol = if opcode == BinaryOp::Add { '+' } else { '-' };
+                format!(
+                    "({} {symbol} {})",
+                    time.sql(column, 0)?,
+                    interval.sql(column, 0)?
+                )
+            }
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
             Call::TextFunction(ref call) => call.render(true),
@@ -860,6 +917,18 @@ impl Computed {
                 self.apply(ids, argument.function(), vec![value])
             }
             Call::Temporal(ref call) => call.lower(ids, self, parameter)?,
+            Call::TimeInterval {
+                ref time,
+                ref interval,
+                opcode,
+            } => {
+                let mut expr = ids.node("DBSPTimeAddSub", &self.position);
+                expr["type"] = self.result.node(ids);
+                expr["left"] = time.lower(ids, parameter)?;
+                expr["right"] = interval.lower(ids, parameter)?;
+                expr["opcode"] = opcode.wire_name().into();
+                expr
+            }
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,

@@ -451,7 +451,7 @@ fn constant_operand(
     if fold && let Some(operand) = string_cast::projection(program, expr, tokens)? {
         return Ok(operand);
     }
-    if let Some(operand) = interval::bind(program, expr, fold)? {
+    if let Some(operand) = interval::bind(program, expr, tokens, fold)? {
         return Ok(operand);
     }
     if let Some(operand) = constant_call(program, tokens, aliases, expr, fold)? {

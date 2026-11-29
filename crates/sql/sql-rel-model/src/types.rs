@@ -519,6 +519,33 @@ impl CharacterMetadata {
 }
 
 impl TypeKind {
+    /// TIME arithmetic preserves the clock precision or widens it to the
+    /// explicitly declared fractional-second precision of the interval.
+    pub fn time_interval_result(&self, interval: &Self) -> Option<Self> {
+        let Self::Time {
+            precision: Precision::Specified(clock),
+            zone: TimeZone::None,
+        } = *self
+        else {
+            return None;
+        };
+        let Self::Interval {
+            fractional_precision,
+            ..
+        } = *interval
+        else {
+            return None;
+        };
+        let precision = match fractional_precision {
+            Precision::Specified(fraction) => clock.max(fraction),
+            Precision::Unspecified => clock,
+        };
+        (precision <= 9).then_some(Self::Time {
+            precision: Precision::Specified(precision),
+            zone: TimeZone::None,
+        })
+    }
+
     /// Encoding of character values for comparisons and casts to binary.
     pub fn charset(&self) -> Option<&str> {
         match self {

@@ -1,5 +1,6 @@
-//! Fold DATE and TIMESTAMP literal arithmetic at the precision of the Rex result.
+//! Bind SQL interval literals and datetime arithmetic at the precision of the Rex result.
 
+mod clock;
 mod numeric;
 mod qualifier;
 
@@ -20,35 +21,19 @@ const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
 pub(super) fn bind(
     program: &mut Program,
     expr: &Expr,
+    tokens: &super::DeclarationTokens<'_>,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
     if let Expr::Interval(interval) = without_parentheses(expr).0 {
-        let numeric = quoted_value(interval).is_none();
-        if numeric && !fold {
-            return Err(unsupported("unreduced numeric interval constructor"));
-        }
-        let (cell, mut display) = catalog_literal(interval)?;
-        if numeric {
-            display.pretty = format!("({})", display.pretty);
-            display.diagnostic = format!("({})", display.diagnostic);
-        }
-        let ty = graph::insert_type(
-            &mut program.table.type_table,
-            SqlType {
-                kind: cell.kind,
-                nullable: false,
-                origin: Origin::Absent {},
-            },
-        );
-        return Ok(Some(ConstantOperand {
-            root: graph::append_literal(program, ty, cell.value),
-            ty,
-            folded: true,
-            reduction_changed: numeric,
-            display,
-        }));
+        return literal_operand(program, interval, fold).map(Some);
     }
-    if !fold || parts(expr).is_none() {
+    if parts(expr).is_none() {
+        return Ok(None);
+    }
+    if let Some(time) = clock::bind(program, tokens, expr, fold)? {
+        return Ok(Some(time));
+    }
+    if !fold {
         return Ok(None);
     }
     let (kind, value, display) = evaluate(expr)?;
@@ -67,6 +52,25 @@ pub(super) fn bind(
         reduction_changed: true,
         display,
     }))
+}
+
+fn literal_operand(
+    program: &mut Program,
+    interval: &Interval,
+    fold: bool,
+) -> Result<ConstantOperand, Failure> {
+    let numeric = quoted_value(interval).is_none();
+    if numeric && !fold {
+        return Err(unsupported("unreduced numeric interval constructor"));
+    }
+    let (cell, mut display) = catalog_literal(interval)?;
+    if numeric {
+        display.pretty = format!("({})", display.pretty);
+        display.diagnostic = format!("({})", display.diagnostic);
+    }
+    Ok(super::string_cast::folded(
+        program, cell.kind, cell.value, display, numeric,
+    ))
 }
 
 /// An interval can carry a sign both inside and outside the quoted magnitude.
@@ -195,6 +199,7 @@ pub(super) fn validate_output(
 struct Operation<'a> {
     temporal: &'a Expr,
     interval: &'a Interval,
+    interval_parentheses: usize,
     op: &'a BinaryOperator,
     interval_first: bool,
 }
@@ -203,22 +208,20 @@ fn parts(expr: &Expr) -> Option<Operation<'_>> {
     let Expr::BinaryOp { left, op, right } = without_parentheses(expr).0 else {
         return None;
     };
-    match (
-        without_parentheses(left).0,
-        op,
-        without_parentheses(right).0,
-    ) {
-        (temporal, BinaryOperator::Plus | BinaryOperator::Minus, Expr::Interval(interval)) => {
+    match (without_parentheses(left), op, without_parentheses(right)) {
+        (_, BinaryOperator::Plus | BinaryOperator::Minus, (Expr::Interval(interval), parens)) => {
             Some(Operation {
-                temporal,
+                temporal: left,
                 interval,
+                interval_parentheses: parens,
                 op,
                 interval_first: false,
             })
         }
-        (Expr::Interval(interval), BinaryOperator::Plus, temporal) => Some(Operation {
-            temporal,
+        ((Expr::Interval(interval), parens), BinaryOperator::Plus, _) => Some(Operation {
+            temporal: right,
             interval,
+            interval_parentheses: parens,
             op,
             interval_first: true,
         }),
@@ -232,6 +235,7 @@ fn evaluate(expr: &Expr) -> Result<(TypeKind, LiteralValue, SqlDisplay), Failure
         interval,
         op,
         interval_first,
+        ..
     }) = parts(expr)
     else {
         let cell = Cell::parse(expr)?;
