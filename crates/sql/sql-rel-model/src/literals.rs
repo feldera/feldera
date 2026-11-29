@@ -61,6 +61,27 @@ pub fn date_from_text(text: &str) -> Option<i32> {
     chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32).map(|date| date.to_epoch_days())
 }
 
+/// Render a local SQL TIME with its declared fractional precision.
+pub fn time_to_text(nanos: u64, precision: u32) -> Option<String> {
+    if precision > 9 || nanos >= 86_400_000_000_000 {
+        return None;
+    }
+    let seconds = nanos / 1_000_000_000;
+    let mut sql = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    if precision == 0 {
+        return Some(sql);
+    }
+    let fraction = format!("{:09}", nanos % 1_000_000_000);
+    sql.push('.');
+    sql.push_str(&fraction[..precision as usize]);
+    Some(sql)
+}
+
 pub fn date_to_text(days: i32) -> Option<String> {
     use chrono::Datelike;
     let date = chrono::NaiveDate::from_epoch_days(days)?;

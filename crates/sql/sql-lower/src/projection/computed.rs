@@ -407,17 +407,14 @@ impl Computed {
                         || (matches!(input.kind, TypeKind::Character { .. })
                             && matches!(
                                 result.kind,
-                                TypeKind::Character { .. }
-                                    | TypeKind::Integer { signed: true, .. }
+                                TypeKind::Integer { signed: true, .. }
                                     | TypeKind::Date {}
                                     | TypeKind::Time { .. }
                                     | TypeKind::Timestamp { .. }
                             ))
+                        || matches!(result.kind, TypeKind::Character { .. })
                         || (matches!(input.kind, TypeKind::Decimal { .. })
-                            && matches!(
-                                result.kind,
-                                TypeKind::Character { .. } | TypeKind::Integer { signed: true, .. }
-                            ))
+                            && matches!(result.kind, TypeKind::Integer { signed: true, .. }))
                         || matches!(
                             (&input.kind, &result.kind),
                             (TypeKind::Binary { .. }, TypeKind::Binary { .. })

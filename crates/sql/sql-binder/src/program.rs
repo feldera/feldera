@@ -839,6 +839,7 @@ fn constant_call(
             &arguments,
             position()?,
             tokens,
+            fold,
             |program, arg| {
                 if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
                     return Ok(cast);

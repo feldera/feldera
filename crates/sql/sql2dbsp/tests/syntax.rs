@@ -1056,6 +1056,55 @@ fn typeof_null_returns_a_required_string_and_unknown_is_a_nullable_boolean_defau
 }
 
 #[test]
+fn json_argument_casts_preserve_time_precision_and_project_wide_folding() {
+    let select = "CREATE TABLE t(k INT); CREATE VIEW v AS SELECT
+        TRY_PARSE_JSON(DATE '2020-02-29'), TRY_PARSE_JSON(TIME '01:02:03.000'),
+        TRY_PARSE_JSON(TIME '01:02:03.120'), k FROM t;";
+    let nested = "CREATE TABLE t(k INT); CREATE VIEW v AS SELECT
+        VARIANT_MERGE(TRY_PARSE_JSON(4), TRY_PARSE_JSON(TRUE)), ELEMENT(ARRAY[1,2]), k FROM t;";
+    let project = |sql, level| {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|op| op["function"]["body"]["fields"].as_array())
+            .find(|fields| fields.len() >= 3)
+            .unwrap()
+            .clone()
+    };
+    for level in ["0", "2"] {
+        let fields = project(select, level);
+        let date = &fields[0]["arguments"][0];
+        if level == "0" {
+            assert_eq!(date["class"], "DBSPCastExpression");
+            assert_eq!(date["position"]["start_column"], 24);
+        } else {
+            assert_eq!(date["value"], "2020-02-29");
+        }
+        assert_eq!(fields[1]["arguments"][0]["value"], "01:02:03.000");
+        let fractional = &fields[2]["arguments"][0];
+        assert_eq!(fractional["class"], "DBSPCastExpression");
+        assert_eq!(fractional["source"]["value"], "01:02:03.12");
+
+        let fields = project(nested, level);
+        for parse in fields[0]["arguments"].as_array().unwrap() {
+            assert_eq!(parse["arguments"][0]["class"], "DBSPCastExpression");
+        }
+        assert_eq!(
+            fields[1]["function"]["path"]["components"][0]["identifier"],
+            "element__"
+        );
+    }
+}
+
+#[test]
 fn typeof_null_in_defaults_and_values_uses_the_validated_string() {
     let sql = "CREATE TABLE t(s VARCHAR NOT NULL DEFAULT TYPEOF((NULL)));
                CREATE VIEW w AS SELECT s FROM t;

@@ -1,5 +1,7 @@
 //! Bind calls that Feldera retains for evaluation by the SQL runtime.
 
+mod json_text;
+
 use crate::{
     Expr, Failure,
     frel::{CALCITE, FELDERA},
@@ -15,12 +17,12 @@ use crate::{
 };
 use feldera_sql_rel_model::{
     TypeId, TypeTable,
-    expression_objects::{ObjectKind, ObjectPosition},
+    expression_objects::ObjectPosition,
     literals::LiteralValue,
     operators::{JsonFunction, OperatorObject, RuntimeFunction, TextFunction},
     program::Program,
     relation_metadata::Coordinates,
-    types::{SqlType, TypeKind},
+    types::TypeKind,
 };
 
 fn check_arity(
@@ -80,78 +82,6 @@ fn display<'a>(name: &str, args: impl Iterator<Item = &'a str>) -> String {
     format!("{}({})", name, args.collect::<Vec<_>>().join(", "))
 }
 
-fn takes_json_text(function: RuntimeFunction) -> bool {
-    matches!(
-        function,
-        RuntimeFunction::Json(JsonFunction::Parse | JsonFunction::TryParse)
-    )
-}
-
-/// Coercion happens before the strict runtime function. Calcite keeps the
-/// implicit CAST in the SQL text even when Rex has folded its argument.
-fn json_text_type(types: &mut TypeTable, input: TypeId) -> Option<TypeId> {
-    let ty = &types.types[input.0 as usize];
-    if !matches!(
-        ty.kind,
-        TypeKind::Integer { .. } | TypeKind::Boolean {} | TypeKind::Decimal { .. }
-    ) {
-        return None;
-    }
-    let result = SqlType::varchar(ty.nullable);
-    Some(graph::insert_type(types, result))
-}
-
-fn json_text_literal(literal: &LiteralValue) -> Option<LiteralValue> {
-    let value = match literal {
-        LiteralValue::Integer { value } => value.clone(),
-        LiteralValue::Boolean { value } => if *value { "TRUE" } else { "FALSE" }.into(),
-        LiteralValue::Null {} => return Some(LiteralValue::Null {}),
-        _ => return None,
-    };
-    Some(LiteralValue::Character { value })
-}
-
-fn show_json_cast(pretty: &mut String, diagnostic: &mut String) {
-    *pretty = format!("CAST({pretty} AS VARCHAR CHARACTER SET `UTF-8`)");
-    *diagnostic = format!("CAST({diagnostic} AS VARCHAR)");
-}
-
-fn coerce_json_constant(
-    program: &mut Program,
-    value: &mut ConstantOperand,
-    tokens: &DeclarationTokens,
-    expr: &Expr,
-) -> Result<(), Failure> {
-    let Some(ty) = json_text_type(&mut program.table.type_table, value.ty) else {
-        return Ok(());
-    };
-    let argument = &mut program.expressions.expressions[value.root.0 as usize];
-    if program.context.options.language.optimization_level >= 2
-        && let ObjectKind::Literal { literal } = &mut argument.kind
-        && let Some(text) = json_text_literal(&literal.value)
-    {
-        literal.value = text;
-        literal.ty = ty;
-        argument.ty = ty;
-        value.reduction_changed = true;
-    } else {
-        value.root = graph::append_constant_call(
-            program,
-            OperatorObject::Builtin {
-                registry: CALCITE.into(),
-                registry_version: "1".into(),
-                key: "SqlStdOperatorTable.CAST".into(),
-            },
-            vec![value.root],
-            ty,
-            tokens.implicit_cast_position(expr)?,
-        );
-    }
-    value.ty = ty;
-    show_json_cast(&mut value.display.pretty, &mut value.display.diagnostic);
-    Ok(())
-}
-
 /// The SQL-to-rel convertlet for TYPEOF resolves an untyped NULL before
 /// optimization. A typed VARIANT, including SQL NULL, goes through sqllib.
 fn untyped_null_name(
@@ -173,6 +103,7 @@ pub(super) fn bind(
     args: &[&Expr],
     position: Coordinates,
     tokens: &DeclarationTokens,
+    reduce: bool,
     mut operand: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
     check_arity(function, args, tokens, &position)?;
@@ -189,8 +120,8 @@ pub(super) fn bind(
         .iter()
         .map(|arg| {
             let mut value = operand(program, arg)?;
-            if takes_json_text(function) {
-                coerce_json_constant(program, &mut value, tokens, arg)?;
+            if json_text::accepts(function) {
+                json_text::coerce_constant(program, &mut value, tokens, arg, reduce)?;
             }
             Ok::<_, Failure>(value)
         })
@@ -290,7 +221,9 @@ pub(super) fn over_columns(
         && args
             .iter()
             .any(|arg| super::literal::has_supplementary_string(*arg));
-    let operand = |expr: &Expr| {
+    let mut original_args = Vec::new();
+    let mut evaluation_failed = false;
+    let operand = |(index, expr): (usize, &Expr)| {
         let (expr, enclosing) = without_parentheses(expr);
         if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             let (field, pretty, diagnostic) = column(expr)?;
@@ -307,15 +240,19 @@ pub(super) fn over_columns(
                 RuntimeFunction::named(&name.to_ascii_uppercase())
             {
                 use sqlparser_064::ast::Spanned;
-                let (value, pretty, diagnostic) = over_columns(
+                let nested = over_columns(
                     ColumnFunction::Runtime(nested),
                     program,
                     &args,
                     column,
                     tokens.call_position(call.name.span(), enclosing)?,
                     tokens,
-                )?
-                .expression;
+                )?;
+                if let Some(original) = nested.before_evaluation {
+                    original_args.push((index, original.into()));
+                }
+                evaluation_failed |= nested.evaluation_failed;
+                let (value, pretty, diagnostic) = nested.expression;
                 return Ok((value.into(), pretty, diagnostic));
             }
         }
@@ -365,42 +302,24 @@ pub(super) fn over_columns(
     let mut values = args
         .iter()
         .copied()
+        .enumerate()
         .map(operand)
         .collect::<Result<Vec<_>, _>>()?;
     let types = &mut program.table.type_table;
-    if let ColumnFunction::Runtime(runtime) = function
-        && takes_json_text(runtime)
-        && let [(arg, pretty, diagnostic)] = values.as_mut_slice()
-        && let Some(ty) = json_text_type(types, arg.ty())
+    let optimize = program.context.options.language.optimization_level >= 2;
+    let reduction = if let ColumnFunction::Runtime(runtime) = function
+        && json_text::accepts(runtime)
+        && let [arg] = values.as_mut_slice()
     {
-        let folded = match &*arg {
-            TableOperand::Null(_) => Some(LiteralValue::Null {}),
-            TableOperand::Computed(value) => match value.as_ref() {
-                ProjectValue::Literal { value, .. } => json_text_literal(value),
-                _ => None,
-            },
-            _ => None,
-        };
-        *arg = match folded {
-            Some(value) => ProjectValue::Literal { ty, value }.into(),
-            None => ProjectValue::Call {
-                registry: CALCITE,
-                key: "SqlStdOperatorTable.CAST",
-                arguments: vec![std::mem::replace(arg, TableOperand::Null(ty))],
-                ty,
-                position: tokens.implicit_cast_position(args[0])?,
-            }
-            .into(),
-        };
-        show_json_cast(pretty, diagnostic);
-    }
-    let reduction = if let ColumnFunction::Format(format) = function
+        json_text::coerce_table(types, arg, tokens, args[0], optimize)?
+    } else if let ColumnFunction::Format(format) = function
         && let Some((target, name)) = format.format_input()
         && let [(_, pattern, pattern_diagnostic), (arg, pretty, diagnostic)] = values.as_mut_slice()
         && matches!(
             types.types[arg.ty().0 as usize].kind,
             TypeKind::Character { .. }
-        ) {
+        )
+    {
         if !wrapped {
             *pretty = format!("CAST({pretty} AS {name})");
             *diagnostic = format!("CAST({diagnostic} AS {name})");
@@ -414,10 +333,10 @@ pub(super) fn over_columns(
             arg,
             target,
             tokens.implicit_cast_position(args[1])?,
-            program.context.options.language.optimization_level >= 2,
+            optimize,
         )
     } else {
-        DateReduction::Unchanged
+        ArgumentReduction::Unchanged
     };
     let argument_types = values.iter().map(|(arg, _, _)| arg.ty());
     let (name, registry, key, ty) = match function {
@@ -456,24 +375,29 @@ pub(super) fn over_columns(
         ty,
         position: position.clone(),
     };
+    match reduction {
+        ArgumentReduction::Folded(index, arg) => original_args.push((index, arg)),
+        ArgumentReduction::Failed => evaluation_failed = true,
+        ArgumentReduction::Unchanged => {}
+    }
+    let mut before_evaluation = None;
+    if !original_args.is_empty() {
+        let mut original = call.clone();
+        let ProjectValue::Call { arguments, .. } = &mut original else {
+            unreachable!("runtime function call")
+        };
+        for (index, arg) in original_args {
+            arguments[index] = arg;
+        }
+        before_evaluation = Some(original);
+    }
     if matches!(
         program.table.type_table.types[ty.0 as usize].kind,
         TypeKind::Decimal { .. }
     ) {
-        call = call.annotate_decimal(position);
+        call = call.annotate_decimal(position.clone());
+        before_evaluation = before_evaluation.map(|value| value.annotate_decimal(position));
     }
-    let evaluation_failed = matches!(reduction, DateReduction::Failed);
-    let before_evaluation = match reduction {
-        DateReduction::Folded(unreduced) => {
-            let mut original = call.clone();
-            let ProjectValue::Call { arguments, .. } = &mut original else {
-                unreachable!("format function call")
-            };
-            arguments[1] = unreduced;
-            Some(original)
-        }
-        _ => None,
-    };
     Ok(ProjectionExpression {
         expression: (call, pretty, diagnostic),
         reduced: before_evaluation.is_some(),
@@ -482,11 +406,10 @@ pub(super) fn over_columns(
     })
 }
 
-/// DATE participates in project-wide constant evaluation. A reducer that folds
-/// one DATE cast retains the original in case another projected expression fails.
-enum DateReduction {
+/// Retain the original argument when a sibling can cancel project-wide folding.
+enum ArgumentReduction {
     Unchanged,
-    Folded(TableOperand),
+    Folded(usize, TableOperand),
     Failed,
 }
 
@@ -496,19 +419,19 @@ fn coerce_format_input(
     target: TypeKind,
     position: ObjectPosition,
     optimize: bool,
-) -> DateReduction {
+) -> ArgumentReduction {
     let mut converted = types.types[argument.ty().0 as usize].clone();
     let in_batch = matches!(target, TypeKind::Date {});
     converted.kind = target;
     let ty = graph::insert_type(types, converted);
     let input = std::mem::replace(argument, TableOperand::Null(ty));
     let literal = match &input {
-        TableOperand::Null(_) => return DateReduction::Unchanged,
+        TableOperand::Null(_) => return ArgumentReduction::Unchanged,
         TableOperand::Computed(value) => match &**value {
             ProjectValue::Literal {
                 value: LiteralValue::Null {},
                 ..
-            } => return DateReduction::Unchanged,
+            } => return ArgumentReduction::Unchanged,
             ProjectValue::Literal {
                 value: LiteralValue::Character { value },
                 ..
@@ -534,13 +457,13 @@ fn coerce_format_input(
     if let Some(value) = folded {
         *argument = ProjectValue::Literal { ty, value }.into();
         if in_batch {
-            return DateReduction::Folded(cast());
+            return ArgumentReduction::Folded(1, cast());
         }
     } else {
         *argument = cast();
         if failed {
-            return DateReduction::Failed;
+            return ArgumentReduction::Failed;
         }
     }
-    DateReduction::Unchanged
+    ArgumentReduction::Unchanged
 }

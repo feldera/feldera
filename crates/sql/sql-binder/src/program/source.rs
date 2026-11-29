@@ -349,8 +349,22 @@ impl<'a> DeclarationTokens<'a> {
 
     /// Calcite attributes an implicit cast to its operand.
     pub(super) fn implicit_cast_position(&self, expr: &Expr) -> Result<ObjectPosition, Failure> {
+        let (inner, enclosing) = super::without_parentheses(expr);
+        let span = if let Expr::TypedString(literal) = inner
+            && !literal.uses_odbc_syntax
+            && matches!(
+                literal.data_type,
+                crate::DataType::Date | crate::DataType::Time(..) | crate::DataType::Timestamp(..)
+            ) {
+            let value = literal.value.span;
+            let keyword =
+                self.prefix_keyword(value, &[Keyword::DATE, Keyword::TIME, Keyword::TIMESTAMP])?;
+            self.parenthesized_span(keyword.union(&value), enclosing)?
+        } else {
+            self.literal_span(expr)?
+        };
         Ok(ObjectPosition::Present {
-            position: self.coordinates(self.literal_span(expr)?)?,
+            position: self.coordinates(span)?,
             internal: None,
         })
     }

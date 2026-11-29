@@ -337,33 +337,19 @@ pub(super) fn projection(
                 evaluation_failed = bound.evaluation_failed;
                 bound.expression
             } else if let Some(operation) = ArrayReduction::named(&name) {
-                use crate::program::array::reduction;
-                let range = tokens.call_position(function.name.span(), enclosing)?;
                 references.check_argument_names(&arguments, tokens)?;
-                let arg = reduction::argument(operation, &arguments, tokens, &range)?;
-                let (input, pretty, diagnostic) = column(arg)?;
-                let result = reduction::result_type(operation, types, input.ty, tokens, &range)?;
-                let decimal = matches!(result.kind, TypeKind::Decimal { .. });
-                let ty = insert_type(types, result);
-                let position = ObjectPosition::user(range);
-                let call = ProjectValue::Call {
-                    registry: CALCITE,
-                    key: operation.key(),
-                    arguments: vec![TableOperand::Column(input)],
-                    ty,
-                    position: position.clone(),
-                };
-                let display =
-                    crate::program::array::reduction_display(operation, &pretty, &diagnostic);
-                (
-                    if decimal {
-                        call.annotate_decimal(position)
-                    } else {
-                        call
-                    },
-                    display.pretty,
-                    display.diagnostic,
-                )
+                let bound = crate::program::array::reduction::over_table(
+                    program,
+                    operation,
+                    &arguments,
+                    tokens,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                    column,
+                )?;
+                reduced = bound.reduced;
+                before_evaluation = bound.before_evaluation;
+                evaluation_failed = bound.evaluation_failed;
+                bound.expression
             } else if name == "SORT_ARRAY" {
                 references.check_argument_names(&arguments, tokens)?;
                 let bound = crate::program::array::sort::over_table(

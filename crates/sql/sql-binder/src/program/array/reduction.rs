@@ -3,13 +3,16 @@ use crate::{
     Expr, Failure,
     program::{
         ConstantFolding, ConstantOperand, graph,
+        graph::{ProjectInput, ProjectValue, TableOperand},
         source::{DeclarationTokens, SqlDisplay},
+        table::ProjectionExpression,
+        without_parentheses,
     },
     unsupported,
 };
 use feldera_sql_rel_model::{
     TypeId, TypeTable,
-    expression_objects::ExpressionObjects,
+    expression_objects::{ExpressionObjects, ObjectPosition},
     expressions::ExprId,
     literals::LiteralValue,
     operators::{ArrayReduction, ArrayTransform, OperatorObject},
@@ -18,13 +21,9 @@ use feldera_sql_rel_model::{
     type_name::{Spelling, format_type},
     types::{SqlType, TypeKind},
 };
-use std::cmp::Ordering;
+use std::{cell::Cell, cmp::Ordering};
 
-pub(in crate::program) fn display(
-    op: ArrayReduction,
-    pretty: &str,
-    diagnostic: &str,
-) -> SqlDisplay {
+fn display(op: ArrayReduction, pretty: &str, diagnostic: &str) -> SqlDisplay {
     let name = op.name();
     let mut display = SqlDisplay::atom(format!("{name}({pretty})"));
     let call = format!("{name}({diagnostic})");
@@ -66,7 +65,7 @@ fn evaluate(
     op: ArrayReduction,
     array: ExprId,
     element: &TypeKind,
-    failed: &std::cell::Cell<bool>,
+    failed: &Cell<bool>,
 ) -> Result<Option<LiteralValue>, Failure> {
     if let Some(literal) = graph.literal(array) {
         let null = matches!(literal.value, LiteralValue::Null {}) && can_fold_null(element);
@@ -86,22 +85,35 @@ fn evaluate(
     if function != &OperatorObject::array_constructor() || !super::can_fold_elements(element) {
         return Ok(None);
     }
-    if op == ArrayReduction::Element && args.len() > 1 {
-        if args.iter().all(|id| graph.literal(*id).is_some()) {
+    evaluate_elements(
+        op,
+        args.iter()
+            .map(|id| graph.literal(*id).map(|lit| &lit.value)),
+        failed,
+    )
+}
+
+fn evaluate_elements<'a>(
+    op: ArrayReduction,
+    mut elements: impl ExactSizeIterator<Item = Option<&'a LiteralValue>>,
+    failed: &Cell<bool>,
+) -> Result<Option<LiteralValue>, Failure> {
+    if op == ArrayReduction::Element && elements.len() > 1 {
+        if elements.all(|value| value.is_some()) {
             failed.set(true);
         }
         return Ok(None);
     }
     let mut selected: Option<&LiteralValue> = None;
-    for id in args {
-        let Some(literal) = graph.literal(*id) else {
+    for literal in elements {
+        let Some(literal) = literal else {
             return Ok(None);
         };
-        if matches!(literal.value, LiteralValue::Null {}) {
+        if matches!(literal, LiteralValue::Null {}) {
             continue;
         }
         if let Some(previous) = selected {
-            let ordering = super::compare_elements(&literal.value, previous)
+            let ordering = super::compare_elements(literal, previous)
                 .ok_or_else(|| unsupported("array element ordering requires runtime evaluation"))?;
             if (op == ArrayReduction::Minimum && ordering != Ordering::Less)
                 || (op == ArrayReduction::Maximum && ordering != Ordering::Greater)
@@ -109,7 +121,7 @@ fn evaluate(
                 continue;
             }
         }
-        selected = Some(&literal.value);
+        selected = Some(literal);
     }
     Ok(Some(selected.cloned().unwrap_or(LiteralValue::Null {})))
 }
@@ -193,5 +205,86 @@ pub(in crate::program) fn bind(
         folded,
         reduction_changed: changed,
         display: display(op, &array.display.pretty, &array.display.diagnostic),
+    })
+}
+
+/// A table projection can still contain a constant array. Keep the executable
+/// call when another element of the same projection cancels constant folding.
+pub(in crate::program) fn over_table(
+    program: &mut Program,
+    op: ArrayReduction,
+    args: &[&Expr],
+    tokens: &DeclarationTokens,
+    range: Coordinates,
+    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+) -> Result<ProjectionExpression, Failure> {
+    let arg = argument(op, args, tokens, &range)?;
+    let (expr, enclosing) = without_parentheses(arg);
+    let types = &mut program.table.type_table;
+    let failed = Cell::new(false);
+    let mut folded = None;
+    let (input, pretty, diagnostic) = if let Expr::Array(array) = expr {
+        let array = super::LiteralArray::parse(array)?;
+        let (ty, elements) = array.typed_elements(types)?;
+        if program.context.options.language.optimization_level >= 2
+            && super::can_fold_elements(&array.element.kind)
+        {
+            folded = evaluate_elements(op, elements.iter().map(|(_, value)| Some(value)), &failed)?;
+        }
+        let pos = ObjectPosition::user(tokens.scalar_array_position(expr, enclosing)?);
+        (
+            super::LiteralArray::project_elements(ty, elements, pos).into(),
+            array.render(true, true)?,
+            array.render(false, true)?,
+        )
+    } else {
+        let (field, pretty, diagnostic) = column(arg)?;
+        (TableOperand::Column(field), pretty, diagnostic)
+    };
+    let result = result_type(op, types, input.ty(), tokens, &range)?;
+    let ty = graph::insert_type(types, result.clone());
+    let position = ObjectPosition::user(range);
+    let mut call = ProjectValue::Call {
+        registry: crate::frel::CALCITE,
+        key: op.key(),
+        arguments: vec![input],
+        ty,
+        position: position.clone(),
+    };
+    if matches!(result.kind, TypeKind::Decimal { .. }) {
+        call = call.annotate_decimal(position);
+    }
+    let value = folded.map(|value| {
+        if matches!(value, LiteralValue::Null {}) {
+            return ProjectValue::Null(ty);
+        }
+        let required = graph::insert_type(
+            types,
+            SqlType {
+                nullable: false,
+                ..result
+            },
+        );
+        ProjectValue::Call {
+            registry: crate::frel::CALCITE,
+            key: "SqlStdOperatorTable.CAST",
+            arguments: vec![
+                ProjectValue::Literal {
+                    ty: required,
+                    value,
+                }
+                .into(),
+            ],
+            ty,
+            position: ObjectPosition::Absent {},
+        }
+    });
+    let display = display(op, &pretty, &diagnostic);
+    let before_evaluation = value.map(|v| std::mem::replace(&mut call, v));
+    Ok(ProjectionExpression {
+        reduced: before_evaluation.is_some(),
+        before_evaluation,
+        evaluation_failed: failed.get(),
+        expression: (call, display.pretty, display.diagnostic),
     })
 }

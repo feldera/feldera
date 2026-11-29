@@ -252,22 +252,11 @@ fn lower_row(
 /// The plan's SQL uses the declared precision. The relational digest and
 /// the DBSP time literal drop trailing fractional zeros.
 fn clock_text(nanos: u64, precision: u32) -> Result<(String, String), Error> {
-    if precision > 9 || nanos >= 86_400_000_000_000 {
-        return Err(Error("invalid SQL time value or precision".into()));
-    }
-    let seconds = nanos / 1_000_000_000;
-    let mut sql = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    );
+    let sql = feldera_sql_rel_model::literals::time_to_text(nanos, precision)
+        .ok_or_else(|| Error("invalid SQL time value or precision".into()))?;
     if precision == 0 {
         return Ok((sql.clone(), sql));
     }
-    let fraction = format!("{:09}", nanos % 1_000_000_000);
-    sql.push('.');
-    sql.push_str(&fraction[..precision as usize]);
     let digest = sql.trim_end_matches('0').trim_end_matches('.').to_owned();
     Ok((sql, digest))
 }

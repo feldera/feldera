@@ -5,7 +5,7 @@ mod item;
 pub(super) mod reduction;
 pub(super) mod sort;
 pub(super) use item::{bind as item, fold_index, prevents_fold as item_prevents_fold, subscript};
-pub(super) use reduction::{bind as reduction, can_fold_null, display as reduction_display};
+pub(super) use reduction::{bind as reduction, can_fold_null};
 mod transform;
 pub(super) use transform::{bind as transform, result_type as transform_result_type};
 
