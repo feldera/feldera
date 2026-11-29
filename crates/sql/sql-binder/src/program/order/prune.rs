@@ -24,6 +24,26 @@ fn retain<T>(arena: &mut Vec<T>, mut keep: impl FnMut(usize, &T) -> bool) -> Vec
     ids
 }
 
+pub(super) fn scans(program: &mut Program, visited: &[bool]) {
+    let catalog = &mut program.catalog;
+    let mut removed = HashSet::new();
+    catalog.scans.retain(|scan| {
+        let live = visited[scan.relation as usize];
+        if !live {
+            removed.insert(scan.table);
+        }
+        live
+    });
+    for scan in &catalog.scans {
+        removed.remove(&scan.table);
+    }
+    let ids = retain(&mut catalog.tables, |i, _| !removed.contains(&(i as u32)));
+    for scan in &mut catalog.scans {
+        scan.table = ids[scan.table as usize].expect("table of a retained scan");
+    }
+    program.table_scan_order.retain(|id| visited[*id as usize]);
+}
+
 pub(super) fn evaluation_graph(program: &mut Program) -> Result<(), Failure> {
     let graph = &mut program.expressions;
     let table = &mut program.table;
@@ -85,7 +105,11 @@ pub(super) fn evaluation_graph(program: &mut Program) -> Result<(), Failure> {
         env.input.0 = inputs[env.input.0 as usize].expect("retained input owner");
     }
     let objects = retain(&mut table.objects, |i, _| objects[i]);
-    table.uses.retain(|usage| live_uses.contains(usage));
+    table.uses.retain(|usage| live_uses.remove(usage));
+    // A redirected branch can introduce a use under a new input owner.
+    let mut new_uses: Vec<_> = live_uses.into_iter().collect();
+    new_uses.sort_unstable_by_key(|usage| (usage.environment.0, usage.object.0));
+    table.uses.extend(new_uses);
     for usage in &mut table.uses {
         usage.object.0 = objects[usage.object.0 as usize].expect("live input object");
         usage.environment.0 = inputs[usage.environment.0 as usize].expect("live input owner");

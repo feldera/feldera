@@ -10,7 +10,7 @@ mod prune;
 
 pub(super) fn number_relations(
     program: &mut Program,
-    pruned_projects: bool,
+    context: &super::table::QueryContext,
 ) -> Result<(), Failure> {
     let relations = &program.producers.relations;
     let mut order = Vec::with_capacity(relations.len());
@@ -33,12 +33,22 @@ pub(super) fn number_relations(
         }
         queue.extend(&relations[i].inputs);
     }
-    if pruned_projects {
-        // Only projection fusion can orphan a producer. Its child must survive.
-        if relations.iter().zip(&visited).any(|(r, live)| {
-            !live && r.form != feldera_sql_rel_model::input_producers::RelationForm::LogicalProject
-        }) {
-            return Err(unsupported("projection rewrite lost a relational input"));
+    if context.pruned_projects || !context.set_branches.is_empty() {
+        use feldera_sql_rel_model::input_producers::RelationForm;
+        for (id, relation) in relations.iter().enumerate() {
+            let removed = match relation.form {
+                RelationForm::LogicalProject if context.pruned_projects => true,
+                RelationForm::LogicalTableScan
+                | RelationForm::LogicalFilter
+                | RelationForm::LogicalProject => context.set_branches.contains(&(id as u32)),
+                _ => false,
+            };
+            if !visited[id] && !removed {
+                return Err(unsupported("relational rewrite lost an input"));
+            }
+        }
+        if !context.set_branches.is_empty() {
+            prune::scans(program, &visited);
         }
         program
             .expressions

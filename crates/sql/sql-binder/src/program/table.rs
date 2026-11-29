@@ -61,6 +61,8 @@ pub(super) struct QueryContext {
     pub(super) types: Aliases,
     next_anonymous: usize,
     pub(super) pruned_projects: bool,
+    /// Branch nodes that set simplification can make unreachable.
+    pub(super) set_branches: HashSet<u32>,
 }
 
 impl QueryContext {

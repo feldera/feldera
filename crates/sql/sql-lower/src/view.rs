@@ -488,12 +488,17 @@ pub(super) fn lower_stream(
             super::grouping::lower(checkpoint, program, ids, schema, root, source)
         }
         Properties::Filter { .. } if super::filter::over_relation(program, root) => {
-            let (child, predicate) = super::filter::Predicate::resolve(program, root)?;
-            let input = super::projection::input_schema(program, child, schema)?;
-            let stream = lower_stream(checkpoint, program, ids, &input, child, source)?;
-            predicate
-                .expect("resolved filter")
-                .over_relation(checkpoint, program, ids, &input, root, stream)
+            super::filter::lower_over_input(
+                checkpoint,
+                program,
+                ids,
+                schema,
+                root,
+                |checkpoint, ids, input_schema, child| {
+                    lower_stream(checkpoint, program, ids, input_schema, child, source)
+                        .map(std::rc::Rc::new)
+                },
+            )
         }
         Properties::Join { .. } => {
             super::join::lower(checkpoint, program, ids, schema, root, source)

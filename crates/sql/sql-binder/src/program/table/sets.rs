@@ -1,6 +1,7 @@
 //! Bind positional set operations. The SQL result takes its field names from
 //! the left operand, even when an identity projection disappears from the plan.
 
+mod scans;
 pub(super) mod widen;
 
 use super::{BoundQuery, DeclarationTokens, Failure, bind_select, derived, unsupported};
@@ -231,19 +232,17 @@ fn bind_set(
         result.text.diagnostic.push_str(&right.text.diagnostic);
     }
     let mut sources = HashSet::new();
-    if program.catalog.tables[first_scan..]
+    let repeated_source = program.catalog.tables[first_scan..]
         .iter()
-        .any(|table| !sources.insert(table.schema))
-        && !independent_projections(program, operation, &inputs)
-    {
-        return Err(unsupported(
-            "set operation over a repeated source requires relational simplification",
-        ));
-    }
+        .any(|table| !sources.insert(table.schema));
 
     result.projection_history = Default::default();
     result.kind = keyword;
-    result.relation = operation.append(program, inputs, &result.fields)?;
+    result.relation = if repeated_source && !independent_projections(program, operation, &inputs) {
+        scans::append(program, operation, inputs, &result.fields, names)?
+    } else {
+        operation.append(program, inputs, &result.fields)?
+    };
     Ok(result)
 }
 

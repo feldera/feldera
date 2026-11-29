@@ -1844,6 +1844,49 @@ fn binary_all_set_retains_both_projected_scans_of_a_table() {
 }
 
 #[test]
+fn repeated_set_inputs_preserve_bag_multiplicity_and_column_names() {
+    let sql = "CREATE TABLE t(a INT, b INT);
+        CREATE LOCAL VIEW empty_result AS SELECT a AS x,b FROM t EXCEPT SELECT a AS y,b FROM t;
+        CREATE VIEW v AS SELECT a+1 FROM t EXCEPT ALL SELECT a+1 FROM t EXCEPT ALL SELECT a+1 FROM t;";
+    for level in ["0", "1", "2"] {
+        let result = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bound: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let statements = bound["statements"].as_array().unwrap();
+        let relations = bound["producers"]["relations"].as_array().unwrap();
+        let node = |id: &serde_json::Value| &relations[id.as_u64().unwrap() as usize];
+        let empty = node(&statements[statements.len() - 2]["root"]["relation"]);
+        assert_eq!(empty["form"], "LogicalValues");
+        let row = &bound["table"]["type_table"]["types"][empty["row"].as_u64().unwrap() as usize];
+        assert_eq!(row["kind"]["fields"][0]["name"]["name"], "x");
+        let minus = node(&statements.last().unwrap()["root"]["relation"]);
+        assert_eq!(minus["form"], "LogicalMinus");
+        let left = &minus["inputs"][0];
+        let union = node(&minus["inputs"][1]);
+        assert_eq!(union["form"], "LogicalUnion");
+        assert_eq!(union["inputs"], serde_json::json!([left, left]));
+        let lowered = invoke_with_args(&["--lower-s1", "test", "abi", "-"], &bound.to_string());
+        assert!(
+            lowered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lowered.stderr)
+        );
+        let s2: serde_json::Value = serde_json::from_slice(&lowered.stdout).unwrap();
+        let ops = s2["circuit"]["allOperators"].as_array().unwrap();
+        let negate = ops
+            .iter()
+            .find(|op| op["class"] == "DBSPNegateOperator")
+            .unwrap();
+        let text = negate["provenance"]["relation"]["sql"].as_str().unwrap();
+        assert_eq!(text.matches("AS `EXPR$0`").count(), 2, "{text}");
+    }
+}
+
+#[test]
 fn except_all_chain_preserves_multiplicity_and_shared_inputs() {
     let a = "SELECT a FROM (VALUES (1,2), (1,3)) AS t(a,b)";
     let b = "SELECT b FROM (VALUES (1,2), (1,3)) AS t(a,b)";

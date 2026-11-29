@@ -29,7 +29,9 @@ pub(super) fn lower(
     let mut query = SetQuery {
         program,
         source,
+        root: relation,
         streams: HashMap::new(),
+        nested_sql: HashMap::new(),
     };
     query.build(checkpoint, ids, schema, relation)
 }
@@ -37,7 +39,10 @@ pub(super) fn lower(
 struct SetQuery<'a> {
     program: &'a Program,
     source: &'a StatementSource,
+    root: u32,
     streams: HashMap<u32, Rc<Stream>>,
+    /// SQL for a set used in FROM, where computed columns need their generated names.
+    nested_sql: HashMap<u32, String>,
 }
 
 impl SetQuery<'_> {
@@ -65,10 +70,18 @@ impl SetQuery<'_> {
     ) -> Result<Stream, Error> {
         let program = self.program;
         let properties = &program.properties.relations[relation as usize];
-        if matches!(properties.fields, Properties::Project { .. })
-            && super::projection::has_relational_input(program, relation)
-        {
+        if matches!(properties.fields, Properties::Project { .. }) {
             return super::projection::over_input(
+                checkpoint,
+                program,
+                ids,
+                schema,
+                relation,
+                |checkpoint, ids, schema, input| self.stream(checkpoint, ids, schema, input),
+            );
+        }
+        if matches!(properties.fields, Properties::Filter { .. }) {
+            return super::filter::lower_over_input(
                 checkpoint,
                 program,
                 ids,
@@ -109,7 +122,43 @@ impl SetQuery<'_> {
             &schemas,
         )?;
         let id = ids.relation(relation);
-        let origin = set_origin(kind, &inputs, all, id, ids.plan(relation)?)?;
+        let operation = format!("{}{}", kind.keyword(), if all { " ALL" } else { "" });
+        let separator = format!("\n{operation}\n");
+        let mut sql = Vec::with_capacity(inputs.len());
+        let mut named_sql = Vec::new();
+        for ((child, stream), schema) in producer.inputs.iter().zip(&inputs).zip(&schemas) {
+            let operand = match self.nested_sql.get(child) {
+                Some(nested) => format!("SELECT *\nFROM ({nested})"),
+                None => stream.origin["sql"]
+                    .as_str()
+                    .ok_or_else(|| Error("missing input SQL".into()))?
+                    .to_owned(),
+            };
+            if relation != self.root {
+                let named = match (
+                    &program.properties.relations[*child as usize].fields,
+                    &stream.select,
+                ) {
+                    (Properties::Project { .. }, Some(select)) => {
+                        select.derived_projection(schema)?
+                    }
+                    _ => operand.clone(),
+                };
+                named_sql.push(named);
+            }
+            sql.push(operand);
+        }
+        if relation != self.root {
+            self.nested_sql.insert(relation, named_sql.join(&separator));
+        }
+        let origin = set_origin(
+            kind,
+            &inputs,
+            all,
+            id,
+            ids.plan(relation)?,
+            sql.join(&separator),
+        )?;
         let distinct_inputs = !all && kind != SetKind::Union;
         let needs_cast = schemas.iter().any(|input| {
             input
@@ -330,11 +379,11 @@ fn set_origin(
     all: bool,
     id: usize,
     plan: u64,
+    sql: String,
 ) -> Result<Value, Error> {
     let form = kind.form();
     let mut digest = Vec::new();
     let mut text = format!("{form:?}(all=[{all}])");
-    let mut sql = Vec::new();
     for (ordinal, stream) in inputs.iter().enumerate() {
         let child = &stream.origin;
         let child_text = child["text"]
@@ -349,19 +398,9 @@ fn set_origin(
         digest.push(format!("input#{ordinal}={kind}#{child_id}"));
         text.push_str("\n  ");
         text.push_str(&child_text.replace('\n', "\n  "));
-        let query = child["sql"]
-            .as_str()
-            .ok_or_else(|| Error("missing input SQL".into()))?;
-        sql.push(match kind {
-            "LogicalUnion" | "LogicalMinus" | "LogicalIntersect" => {
-                format!("SELECT *\nFROM ({query})")
-            }
-            _ => query.into(),
-        });
     }
     digest.push(format!("all={all}"));
     let operation = format!("{}{}", kind.keyword(), if all { " ALL" } else { "" });
-    let sql = sql.join(&format!("\n{operation}\n"));
     let stateful = match kind {
         SetKind::Union => (!all).then(|| "a UNION".to_owned()),
         SetKind::Intersect | SetKind::Except => Some(format!("an {operation}")),

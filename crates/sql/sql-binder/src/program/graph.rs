@@ -481,6 +481,16 @@ fn combined_input_row(program: &mut Program, inputs: &[u32]) -> Result<TypeId, F
     ))
 }
 
+/// A shared set branch evaluates the same expression against its first
+/// equivalent child. Expression reachability reconstructs its input uses.
+pub(super) fn replace_unary_input(program: &mut Program, relation: u32, child: u32) {
+    let i = relation as usize;
+    let row = program.producers.relations[child as usize].row;
+    let (_, environment) = table_input(program, row, &[child]);
+    program.producers.relations[i].inputs[0] = child;
+    program.expressions.relation_uses[i].environment = environment;
+}
+
 fn table_input(
     program: &mut Program,
     row: TypeId,

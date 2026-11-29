@@ -39,6 +39,27 @@ fn field_name(schema: &CatalogSchema, index: usize) -> Result<String, Error> {
     Ok(quote(&field.name.name))
 }
 
+pub(super) fn lower_over_input(
+    checkpoint: &mut Value,
+    program: &Program,
+    ids: &mut Ids,
+    output: &CatalogSchema,
+    root: u32,
+    lower_input: impl FnOnce(
+        &mut Value,
+        &mut Ids,
+        &CatalogSchema,
+        u32,
+    ) -> Result<std::rc::Rc<Stream>, Error>,
+) -> Result<Stream, Error> {
+    let (child, predicate) = Predicate::resolve(program, root)?;
+    let input = super::projection::input_schema(program, child, output)?;
+    let stream = lower_input(checkpoint, ids, &input, child)?;
+    predicate
+        .expect("resolved filter")
+        .over_relation(checkpoint, program, ids, &input, root, &stream)
+}
+
 pub(super) struct Predicate {
     condition: Condition,
     position: Value,
@@ -219,25 +240,26 @@ impl Predicate {
             "sql":sql,"statefulSqlName":null,"origin":input["origin"]}))
     }
 
-    pub(super) fn over_relation(
+    fn over_relation(
         &self,
         checkpoint: &mut Value,
         program: &Program,
         ids: &mut Ids,
         schema: &CatalogSchema,
         root: u32,
-        mut stream: Stream,
+        stream: &Stream,
     ) -> Result<Stream, Error> {
         let input = program.producers.relations[root as usize].inputs[0];
         let fields = &program.properties.relations[input as usize].fields;
         let join_input = matches!(fields, Properties::Join { .. });
-        if matches!(fields, Properties::Values { .. }) {
-            stream.select = Some(SelectSql::filtered_values(&stream.origin, schema)?);
-        }
-        let select = stream
-            .select
-            .as_mut()
-            .ok_or_else(|| Error("missing SELECT for filter input".into()))?;
+        let mut select = if matches!(fields, Properties::Values { .. }) {
+            SelectSql::filtered_values(&stream.origin, schema)?
+        } else {
+            stream
+                .select
+                .clone()
+                .ok_or_else(|| Error("missing SELECT for filter input".into()))?
+        };
         if matches!(fields, Properties::Project { .. }) {
             select.wrap(schema)?;
         }
@@ -262,10 +284,13 @@ impl Predicate {
             closure,
         );
         checkpoint["next_generated_name"] = (generated + 1).into();
-        stream.operator = op.into();
-        stream.origin = origin;
-        stream.relation = json!({"ref":id});
-        Ok(stream)
+        Ok(Stream {
+            select: Some(select),
+            operator: op.into(),
+            output_type: stream.output_type.clone(),
+            origin,
+            relation: json!({"ref":id}),
+        })
     }
 
     pub(super) fn append_operator(
