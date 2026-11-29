@@ -1147,6 +1147,104 @@ fn typeof_null_in_defaults_and_values_uses_the_validated_string() {
 }
 
 #[test]
+fn standalone_unnest_expands_array_elements_and_map_entries() {
+    let map = r#"JSON_EACH_BIGINT(PARSE_JSON('{"a":2}'))"#;
+    for level in ["0", "2"] {
+        for (collection, alias, fields) in [
+            ("CAST(NULL AS INT ARRAY)", " AS t(x)", vec![("INT32", true)]),
+            ("SEQUENCE(1,3)", "", vec![("INT32", false)]),
+            (
+                map,
+                r#" AS "Table"("Key", v)"#,
+                vec![("STRING", false), ("INT64", true)],
+            ),
+        ] {
+            let sql = format!("CREATE VIEW v AS SELECT * FROM UNNEST({collection}){alias};");
+            let output = invoke_with_args(&["-O", level, "--emit-s2", "build", "abi", "-"], &sql);
+            assert!(
+                output.status.success(),
+                "{sql}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let flatmap = doc["circuit"]["allOperators"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op["class"] == "DBSPFlatMapOperator")
+                .unwrap();
+            let components = flatmap["outputType"]["elementType"]["tupFields"]
+                .as_array()
+                .unwrap();
+            assert_eq!(components.len(), fields.len());
+            assert_eq!(flatmap["function"]["shuffle"]["inputLength"], fields.len());
+            for (component, (code, nullable)) in components.iter().zip(fields) {
+                assert_eq!(component["code"], code, "{sql}");
+                assert_eq!(component["mayBeNull"], nullable, "{sql}");
+            }
+        }
+    }
+    for input in [
+        "UNNEST(ARRAY[1], ARRAY[2])",
+        "UNNEST(ARRAY[1]) WITH ORDINALITY",
+        "UNNEST(ARRAY[1]) AS t(a,b)",
+        "UNNEST(1)",
+        "UNNEST(JSON_EACH_BIGINT(NULL)) AS t(x,x)",
+    ] {
+        let output = invoke_with_args(
+            &["--emit-s2", "build", "abi", "-"],
+            &format!("CREATE VIEW v AS SELECT * FROM {input};"),
+        );
+        assert!(!output.status.success(), "{input}");
+    }
+}
+
+#[test]
+fn unnest_preserves_array_delimiters_and_coerces_null_at_the_selected_level() {
+    let sql = r#"CREATE VIEW v AS SELECT * FROM UNNEST(ARRAY[ARRAY[1,NULL]]) AS t("El");"#;
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let source = &doc["statements"].as_array().unwrap().last().unwrap()["source"];
+        assert_eq!(
+            source["diagnostic_text"],
+            "CREATE VIEW v AS\nSELECT t.El\nFROM UNNEST((ARRAY[(ARRAY[CAST(1 AS INTEGER), CAST(NULL AS INTEGER)])])) AS t (\"El\")"
+        );
+        let expressions = doc["expressions"]["expressions"].as_array().unwrap();
+        let null = expressions
+            .iter()
+            .find(|e| e["kind"]["literal"]["value"]["kind"] == "null")
+            .unwrap();
+        let null_type = &doc["table"]["type_table"]["types"][null["ty"].as_u64().unwrap() as usize];
+        assert_eq!(
+            null_type["kind"]["kind"],
+            if level == "0" { "null" } else { "integer" }
+        );
+        let mut spans = Vec::new();
+        for call in expressions.iter().filter(|e| e["kind"]["kind"] == "call") {
+            let pos = &call["position"];
+            if level == "2" {
+                assert_eq!(pos["kind"], "absent");
+            } else {
+                spans.push((
+                    pos["position"]["column"].as_u64().unwrap(),
+                    pos["position"]["end_column"].as_u64().unwrap(),
+                ));
+            }
+        }
+        if level == "0" {
+            spans.sort_unstable();
+            assert_eq!(spans, [(39, 58), (45, 57)]);
+        }
+    }
+}
+
+#[test]
 fn json_object_functions_preserve_collection_types_and_variant_overloads() {
     for (mode, variant) in [("on", "FV"), ("off", "V")] {
         let sql = format!(

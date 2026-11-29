@@ -3341,10 +3341,11 @@ impl<'a> Parser<'a> {
     /// Parses an array expression `[ex1, ex2, ..]`
     /// if `named` is `true`, came from an expression like  `ARRAY[ex1, ex2]`
     pub fn parse_array_expr(&mut self, named: bool) -> Result<Expr, ParserError> {
+        let open = self.get_current_token().clone();
         let exprs = self.parse_comma_separated0(Parser::parse_expr, Token::RBracket)?;
         let close = self.expect_token(&Token::RBracket)?;
         Ok(Expr::Array(Array {
-            empty_closing_bracket: exprs.is_empty().then(|| Box::new(close.into())),
+            brackets: Some(Box::new(ArrayBrackets { open: open.into(), close: close.into() })),
             elem: exprs,
             named,
             quoted_spans: None,

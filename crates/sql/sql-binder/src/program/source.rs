@@ -577,46 +577,18 @@ impl<'a> DeclarationTokens<'a> {
         array: &sqlparser_064::ast::Array,
         enclosing: usize,
     ) -> Result<Span, Failure> {
-        use sqlparser_064::ast::Spanned;
-        if let Some(close) = &array.empty_closing_bracket {
-            let index = self
-                .tokens
-                .partition_point(|token| token.span.start < close.0.span.start);
-            let open = index
-                .checked_sub(if array.named { 2 } else { 1 })
-                .and_then(|i| self.tokens.get(i))
-                .ok_or_else(|| unsupported("missing opening ARRAY bracket"))?;
-            return self.parenthesized_span(open.span.union(&close.0.span), enclosing);
-        }
-        let elements = array.span();
-        let first = self
-            .tokens
-            .partition_point(|t| t.span.start < elements.start);
-        let last = self.tokens.partition_point(|t| t.span.start < elements.end);
-        let open = self.tokens[..first].iter().rposition(|t| t.token == Token::LBracket)
-            .and_then(|i| i.checked_sub(1))
-            .filter(|&i| matches!(&self.tokens[i].token, Token::Word(w) if w.keyword == sqlparser_064::keywords::Keyword::ARRAY))
-            .ok_or_else(|| unsupported("missing ARRAY constructor"))?;
-        let close = self.tokens[last..]
-            .iter()
-            .position(|t| t.token == Token::RBracket)
-            .ok_or_else(|| unsupported("missing closing ARRAY bracket"))?;
-        let close = last + close;
-        let start = open
-            .checked_sub(enclosing)
-            .ok_or_else(|| unsupported("missing parentheses around ARRAY"))?;
-        let end = close + 1 + enclosing;
-        if self.tokens[start..open]
-            .iter()
-            .any(|t| t.token != Token::LParen)
-            || self
-                .tokens
-                .get(close + 1..end)
-                .is_none_or(|suffix| suffix.iter().any(|t| t.token != Token::RParen))
-        {
-            return Err(unsupported("missing parentheses around ARRAY"));
-        }
-        Ok(self.tokens[start].span.union(&self.tokens[end - 1].span))
+        let brackets = array
+            .brackets
+            .as_deref()
+            .ok_or_else(|| unsupported("missing ARRAY source brackets"))?;
+        let brackets = brackets.open.0.span.union(&brackets.close.0.span);
+        let span = if array.named {
+            self.prefix_keyword(brackets, &[Keyword::ARRAY])?
+                .union(&brackets)
+        } else {
+            brackets
+        };
+        self.parenthesized_span(span, enclosing)
     }
 
     fn token_range(&self, tokens: &[TokenWithSpan]) -> Result<Coordinates, Failure> {

@@ -235,6 +235,11 @@ impl RowParameter {
         Ok(field)
     }
 
+    /// Move the parameter tuple definition to an enclosing node that owns it.
+    pub(super) fn take_tuple(&mut self) -> Value {
+        std::mem::replace(&mut self.ty["type"], self.tuple.clone())
+    }
+
     /// A closure returning a field writes the type definition in resultType,
     /// which the checkpoint reader visits before the parameter tuple.
     pub(super) fn take_result_type(&mut self, index: usize) -> Result<Value, Error> {

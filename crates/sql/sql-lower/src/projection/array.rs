@@ -6,10 +6,10 @@ pub(super) use argument::ArrayArgument;
 
 use super::{computed::Operand, interval_count::cast, literal::ProjectedLiteral};
 use crate::{
-    closure::RowParameter,
-    source_table::{expression_range, ColumnLayout, Ids},
-    view::reference,
     Error,
+    closure::RowParameter,
+    source_table::{ColumnLayout, Ids, expression_range},
+    view::reference,
 };
 use feldera_sql_rel_model::{
     expression_objects::ObjectKind,
@@ -23,7 +23,6 @@ use serde_json::Value;
 pub(crate) struct ArrayConstructor {
     layout: ColumnLayout,
     elements: Vec<(Operand, bool)>,
-    element_nullable: bool,
     position: Value,
     pub(super) digest: String,
     pub(super) sql: String,
@@ -81,7 +80,10 @@ impl ArrayConstructor {
         for id in args {
             let expr = &program.expressions.expressions[id.0 as usize];
             let ty = &types.types[expr.ty.0 as usize];
-            if ty.kind != element_type.kind || (ty.nullable && !element_type.nullable) {
+            let bare_null = matches!(ty.kind, TypeKind::Null {}) && element_type.nullable;
+            if (ty.kind != element_type.kind && !bare_null)
+                || (ty.nullable && !element_type.nullable)
+            {
                 return Err(Error(
                     "ARRAY element differs from the inferred common type".into(),
                 ));
@@ -100,7 +102,10 @@ impl ArrayConstructor {
                 )?,
             };
             texts.push(sql);
-            elements.push((cell, ty.nullable));
+            elements.push((
+                cell,
+                ty.kind != element_type.kind || ty.nullable != element_type.nullable,
+            ));
         }
         let layout = types
             .column_type(result)
@@ -108,7 +113,6 @@ impl ArrayConstructor {
         Ok(Self {
             layout: ColumnLayout::lower(&layout)?,
             elements,
-            element_nullable: element_type.nullable,
             position: expression_range(&expr.position),
             digest: format!("ARRAY({})", digests.join(", ")),
             sql: format!("ARRAY[{}]", texts.join(", ")),
@@ -126,9 +130,9 @@ impl ArrayConstructor {
         let ty = self.layout.node(ids);
         let element = reference(&ty["typeArgs"][0])?;
         let mut data = Vec::with_capacity(self.elements.len());
-        for (cell, nullable) in &self.elements {
+        for (cell, needs_cast) in &self.elements {
             let literal = cell.lower(ids, row)?;
-            data.push(if self.element_nullable && !nullable {
+            data.push(if *needs_cast {
                 cast(ids, &self.position, literal, element.clone())
             } else {
                 literal
@@ -197,7 +201,7 @@ pub(super) struct EmptyArrayCast {
 
 impl EmptyArrayCast {
     pub(super) fn resolve(program: &Program, id: ExprId) -> Result<Option<Self>, Error> {
-        use crate::values::type_name::{format_type, Spelling};
+        use crate::values::type_name::{Spelling, format_type};
         let graph = &program.expressions;
         let expr = &graph.expressions[id.0 as usize];
         let ObjectKind::Call {

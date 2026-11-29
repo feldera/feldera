@@ -17,6 +17,7 @@ mod set;
 mod settings;
 mod source_table;
 mod system;
+mod uncollect;
 mod values;
 mod view;
 

@@ -337,6 +337,33 @@ pub(super) fn append_project_on<'a>(
     relation
 }
 
+pub(super) fn append_uncollect(program: &mut Program, input: u32, row: TypeId) -> u32 {
+    let relation = program.table.relations;
+    let input_row = program.producers.relations[input as usize].row;
+    let (_, environment) = table_input(program, input_row, &[input]);
+    append_relation(
+        program,
+        InputProducer {
+            form: RelationForm::Uncollect,
+            row,
+            inputs: vec![input],
+            constants: Vec::new(),
+        },
+        Properties::Uncollect {
+            ordinality: false,
+            outer: false,
+            expand_struct_fields: true,
+            aliases: Vec::new(),
+            passthrough: Vec::new(),
+            collections: vec![0],
+        },
+        environment,
+        Vec::new(),
+        Vec::new(),
+    );
+    relation
+}
+
 pub(super) fn append_table_filter(
     program: &mut Program,
     row: TypeId,

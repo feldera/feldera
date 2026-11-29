@@ -93,6 +93,11 @@ fn describe(program: &Program, id: u32) -> Result<Value, Error> {
                 .into();
         }
         Properties::Filter { variables } if variables.is_empty() => {}
+        Properties::Uncollect {
+            ordinality: false,
+            outer: false,
+            ..
+        } => {}
         Properties::Join {
             join_kind,
             variables,

@@ -468,6 +468,9 @@ pub(super) fn lower_stream(
     source: &StatementSource,
 ) -> Result<Stream, Error> {
     match program.properties.relations[root as usize].fields {
+        Properties::Uncollect { .. } => {
+            super::uncollect::lower(checkpoint, program, ids, schema, root, source)
+        }
         Properties::Values { .. } => {
             super::values::lower(checkpoint, program, ids, schema, root, source)
         }

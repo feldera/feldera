@@ -206,7 +206,7 @@ fn array(parser: &mut Parser, remaining_depth: usize) -> Result<(Array, Span), P
         Array {
             elem: elements,
             named: true,
-            empty_closing_bracket: None,
+            brackets: None,
             quoted_spans: None,
         },
         operands,

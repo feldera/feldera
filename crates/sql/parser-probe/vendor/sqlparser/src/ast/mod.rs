@@ -545,12 +545,23 @@ pub struct Array {
     /// `true` for  `ARRAY[..]`, `false` for `[..]`
     pub named: bool,
 
-    /// Closing bracket of an empty constructor, which has no element span.
+    /// Opening and closing brackets of an ordinary array constructor.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
-    pub empty_closing_bracket: Option<Box<AttachedToken>>,
+    pub brackets: Option<Box<ArrayBrackets>>,
 
     /// Source positions when the elements came from a quoted array literal.
     pub quoted_spans: Option<Box<QuotedArraySpans>>,
+}
+
+/// The two delimiters of a bracketed array expression.
+#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
+pub struct ArrayBrackets {
+    /// Opening bracket.
+    pub open: AttachedToken,
+    /// Closing bracket.
+    pub close: AttachedToken,
 }
 
 /// A quoted array is parsed from a second input stream.

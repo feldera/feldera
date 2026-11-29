@@ -1,11 +1,8 @@
 //! Fold unary transformations after coercion to the array's common element type.
 use super::{LiteralArray, can_fold_elements, element_value};
 use crate::program::{
-    ConstantOperand, composite_null_cast, graph,
-    literal::is_null_literal,
-    source::{DeclarationTokens, SqlDisplay},
-    table::Aliases,
-    without_parentheses,
+    ConstantOperand, ConstantScope, composite_null_cast, graph, literal::is_null_literal,
+    source::SqlDisplay, without_parentheses,
 };
 use crate::{Expr, Failure, unsupported};
 use feldera_sql_rel_model::{
@@ -23,18 +20,18 @@ use std::collections::HashSet;
 pub(in crate::program) fn bind(
     operation: ArrayTransform,
     program: &mut Program,
-    aliases: &Aliases,
+    scope: &ConstantScope,
     args: &[&Expr],
-    tokens: &DeclarationTokens<'_>,
     position: Coordinates,
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
+    let tokens = scope.tokens;
     let &[arg] = args else {
         return Err(unsupported("expected one array argument"));
     };
     let (arg, enclosing) = without_parentheses(arg);
     if let Expr::Array(constructor) = arg {
-        let mut array = LiteralArray::parse(constructor)?;
+        let mut array = LiteralArray::parse_in(constructor, scope.array_context, fold)?;
         let display = display(
             operation,
             &array.render(true, true)?,
@@ -85,7 +82,7 @@ pub(in crate::program) fn bind(
         );
         (ty, SqlDisplay::atom("NULL".into()))
     } else {
-        composite_null_cast(program, aliases, arg)?
+        composite_null_cast(program, scope.aliases, arg)?
             .ok_or_else(|| unsupported("expected an ARRAY constructor or NULL"))?
     };
     let ty = result_type(operation, &mut program.table.type_table, ty)?;

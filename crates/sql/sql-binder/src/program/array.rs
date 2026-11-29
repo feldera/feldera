@@ -29,13 +29,37 @@ use feldera_sql_rel_model::{
 };
 use sqlparser_064::ast::Array;
 
+/// SELECT infers bare NULL operands from the constructor. UNNEST validates
+/// the collection before a row type is available for that inference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Context {
+    Projection,
+    NestedProjection,
+    Unnest,
+}
+
+impl Context {
+    pub(super) fn nested(self) -> Self {
+        match self {
+            Self::Projection | Self::NestedProjection => Self::NestedProjection,
+            Self::Unnest => Self::Unnest,
+        }
+    }
+}
+
 pub(super) struct LiteralArray {
+    context: Context,
+    reduce_nulls: bool,
     cells: Vec<Cell>,
     element: SqlType,
 }
 
 impl LiteralArray {
     pub(super) fn parse(array: &Array) -> Result<Self, Failure> {
+        Self::parse_in(array, Context::Projection, false)
+    }
+
+    pub(super) fn parse_in(array: &Array, context: Context, fold: bool) -> Result<Self, Failure> {
         if array.elem.is_empty() {
             return Err(unsupported("empty ARRAY requires an inferred element type"));
         }
@@ -58,7 +82,13 @@ impl LiteralArray {
             widen(&mut element.kind, &cell.kind)?;
             element.nullable |= matches!(cell.value, LiteralValue::Null {});
         }
-        Ok(Self { cells, element })
+        let reduce_nulls = fold && can_fold_elements(&element.kind);
+        Ok(Self {
+            cells,
+            element,
+            context,
+            reduce_nulls,
+        })
     }
 
     // An INSERT prints the unvalidated VALUES text. Its assignment path currently
@@ -84,11 +114,12 @@ impl LiteralArray {
             };
             // Calcite infers an untyped NULL operand from the first operand
             // before converting the array to its least restrictive element type.
-            let source = if matches!(cell.kind, TypeKind::Null {}) {
-                &self.cells[0].kind
-            } else {
-                &cell.kind
-            };
+            let source =
+                if self.context == Context::Projection && matches!(cell.kind, TypeKind::Null {}) {
+                    &self.cells[0].kind
+                } else {
+                    &cell.kind
+                };
             let cast = validated
                 && (source != &self.element.kind
                     || self.element.nullable != matches!(cell.value, LiteralValue::Null {}));
@@ -130,7 +161,15 @@ impl LiteralArray {
                 types,
                 SqlType {
                     nullable,
-                    ..self.element.clone()
+                    kind: if self.context == Context::Unnest
+                        && !self.reduce_nulls
+                        && matches!(cell.kind, TypeKind::Null {})
+                    {
+                        TypeKind::Null {}
+                    } else {
+                        self.element.kind.clone()
+                    },
+                    origin: Origin::Absent {},
                 },
             );
             let value = element_value(&self.element.kind, &cell.value)?;
@@ -210,13 +249,20 @@ impl LiteralArray {
             folded: false,
             // The validator casts non-null UUIDs to the nullable element type.
             // Reducing this cast changes the ARRAY Rex digest.
-            reduction_changed: fold
-                && self.element.nullable
-                && matches!(self.element.kind, TypeKind::Uuid {})
+            reduction_changed: (self.context == Context::Unnest
+                && self.reduce_nulls
+                && !matches!(self.element.kind, TypeKind::Null {})
                 && self
                     .cells
                     .iter()
-                    .any(|c| matches!(c.value, LiteralValue::Uuid { .. })),
+                    .any(|c| matches!(c.kind, TypeKind::Null {})))
+                || fold
+                    && self.element.nullable
+                    && matches!(self.element.kind, TypeKind::Uuid {})
+                    && self
+                        .cells
+                        .iter()
+                        .any(|c| matches!(c.value, LiteralValue::Uuid { .. })),
             display,
         })
     }
@@ -440,7 +486,6 @@ pub(super) fn can_fold_elements(kind: &TypeKind) -> bool {
 /// The rule compares the whole batch of Rex digests. When any value changes,
 /// all reducible ARRAY roots receive the executor's synthesized source position.
 pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId]) {
-    let types = &program.table.type_table.types;
     // The reducer also visits array constructors inside retained runtime calls.
     let mut candidates = roots.to_vec();
     for root in roots {
@@ -461,27 +506,38 @@ pub(super) fn replace_folded_constructors(program: &mut Program, roots: &[ExprId
             }
         }
     }
+    let mut constructors = Vec::new();
     for root in candidates {
-        let expr = &program.expressions.expressions[root.0 as usize];
-        if let TypeKind::Array { element, .. } = types[expr.ty.0 as usize].kind
-            && can_fold_elements(&types[element.0 as usize].kind)
-            && let ObjectKind::Call {
-                operator,
-                arguments,
-            } = &expr.kind
-            && arguments.iter().all(|id| {
-                matches!(
-                    program.expressions.expressions[id.0 as usize].kind,
-                    ObjectKind::Literal { .. }
-                )
-            })
-            && program.expressions.operator_objects
-                [program.expressions.operators[operator.0 as usize].object.0 as usize]
-                == OperatorObject::array_constructor()
-        {
-            program.expressions.expressions[root.0 as usize].position = ObjectPosition::Absent {};
+        constructors.clear();
+        if collect_constant_array(program, root, &mut constructors) {
+            for id in &constructors {
+                program.expressions.expressions[id.0 as usize].position = ObjectPosition::Absent {};
+            }
         }
     }
+}
+
+fn collect_constant_array(program: &Program, id: ExprId, constructors: &mut Vec<ExprId>) -> bool {
+    let graph = &program.expressions;
+    let expr = &graph.expressions[id.0 as usize];
+    if matches!(expr.kind, ObjectKind::Literal { .. }) {
+        return true;
+    }
+    let types = &program.table.type_table.types;
+    let TypeKind::Array { element, .. } = types[expr.ty.0 as usize].kind else {
+        return false;
+    };
+    let Some((operator, args)) = graph.scalar_call(id) else {
+        return false;
+    };
+    if operator != &OperatorObject::array_constructor()
+        || !can_fold_elements(&types[element.0 as usize].kind)
+    {
+        return false;
+    }
+    constructors.push(id);
+    args.iter()
+        .all(|child| collect_constant_array(program, *child, constructors))
 }
 
 pub(super) fn length(
@@ -490,6 +546,7 @@ pub(super) fn length(
     name: &str,
     args: &[&Expr],
     position: Coordinates,
+    context: Context,
     fold: bool,
 ) -> Result<ConstantOperand, Failure> {
     let &[arg] = args else {
@@ -497,7 +554,7 @@ pub(super) fn length(
     };
     let (arg, enclosing) = super::without_parentheses(arg);
     let array = match arg {
-        Expr::Array(array) => Some(LiteralArray::parse(array)?),
+        Expr::Array(array) => Some(LiteralArray::parse_in(array, context, fold)?),
         Expr::Value(v) if v.value == crate::Value::Null => None,
         _ => return Err(unsupported("expected a literal ARRAY or NULL")),
     };
