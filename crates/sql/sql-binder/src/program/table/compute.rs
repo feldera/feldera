@@ -10,7 +10,7 @@ use crate::{
 use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
-    operators::{ABS_KEY, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation},
+    operators::{ABS_KEY, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -124,6 +124,60 @@ pub(super) fn projection(
                 pretty,
                 diagnostic,
             )
+        }
+        Expr::IsTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsNotFalse(expr) => {
+            use sqlparser_064::keywords::Keyword::{FALSE, IS, NOT, TRUE};
+            let (test, suffix, negate): (_, &[_], _) = match inner {
+                Expr::IsTrue(_) => (TruthTest::IS_TRUE, &[IS, TRUE], false),
+                Expr::IsFalse(_) => (TruthTest::IS_FALSE, &[IS, FALSE], true),
+                Expr::IsNotTrue(_) => (TruthTest::IS_NOT_TRUE, &[IS, NOT, TRUE], true),
+                _ => (TruthTest::IS_NOT_FALSE, &[IS, NOT, FALSE], false),
+            };
+            let (input, pretty, diagnostic) = column(crate::program::without_parentheses(expr).0)?;
+            let ty = &types.types[input.ty.0 as usize];
+            if !matches!(ty.kind, TypeKind::Boolean {}) {
+                return Err(unsupported("truth tests require a BOOLEAN operand"));
+            }
+            let simplified = fold && !ty.nullable;
+            let value = if simplified && !negate {
+                ProjectValue::Column(input)
+            } else {
+                let (key, position) = if simplified {
+                    ("SqlStdOperatorTable.NOT", ObjectPosition::Absent {})
+                } else {
+                    (
+                        test.key,
+                        ObjectPosition::user(tokens.postfix_predicate(expr, suffix, enclosing)?),
+                    )
+                };
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key,
+                    arguments: vec![TableOperand::Column(input)],
+                    ty: insert_type(types, super::filter::boolean(false)),
+                    position,
+                }
+            };
+            (
+                value,
+                format!("{pretty} {}", test.sql),
+                format!("({diagnostic} {})", test.sql),
+            )
+        }
+        Expr::BinaryOp {
+            op: sqlparser_064::ast::BinaryOperator::And | sqlparser_064::ast::BinaryOperator::Or,
+            ..
+        } => {
+            let (value, text) = super::logic::Logic {
+                references,
+                tokens,
+                reduce: fold,
+            }
+            .bind(types, expression)?;
+            (value, text.pretty, text.diagnostic)
         }
         Expr::BinaryOp { left, op, right } => {
             arithmetic.infix(types, [left, right], op, column, enclosing)?

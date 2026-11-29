@@ -218,6 +218,10 @@ impl InputCast {
             .map(|(i, id)| {
                 Ok(ParameterField {
                     ty: inner(id)?,
+                    position: node(id)?
+                        .field("position")
+                        .map(|p| p.source_range().map(|r| json!(r)))
+                        .transpose()?,
                     nullable: layout.column_layout(i).nullable(),
                     needs_clone: layout.column_layout(i).needs_clone(),
                 })

@@ -93,17 +93,15 @@ impl Field {
             ObjectKind::Call {
                 operator,
                 arguments,
-            } if ty.nullable && matches!(expr.position, ObjectPosition::Absent {}) => {
-                let resolved = &program.expressions.operators[operator.0 as usize];
-                let builtin = &program.expressions.operator_objects[resolved.object.0 as usize];
+            } if ty.nullable
+                && matches!(expr.position, ObjectPosition::Absent {})
+                && matches!(&program.expressions.operator_objects[program.expressions.operators[operator.0 as usize].object.0 as usize],
+                    OperatorObject::Builtin { registry, registry_version, key }
+                    if registry == "calcite-s1-fixture" && registry_version == "1" && key == "SqlStdOperatorTable.CAST") =>
+            {
                 let [input] = arguments.as_slice() else {
-                    return Err(Error("unsupported projection call".into()));
+                    return Err(Error("expected one projection CAST operand".into()));
                 };
-                if !matches!(builtin, OperatorObject::Builtin { registry, registry_version, key }
-                    if registry == "calcite-s1-fixture" && registry_version == "1" && key == "SqlStdOperatorTable.CAST")
-                {
-                    return Err(Error("unsupported projection call".into()));
-                }
                 if matches!(
                     program.expressions.expressions[input.0 as usize].kind,
                     ObjectKind::InputRef { .. }

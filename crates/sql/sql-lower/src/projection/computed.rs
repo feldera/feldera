@@ -6,6 +6,7 @@ mod datetime_constructor;
 mod float_math;
 mod float_predicate;
 mod json;
+mod logic;
 mod remainder;
 mod rounding;
 mod search;
@@ -37,7 +38,10 @@ use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
-    operators::{JsonFunction, OperatorObject, RuntimeFunction, Truncation, ABS_KEY, SIGN_KEY},
+    operators::{
+        BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction, Truncation, TruthTest,
+        ABS_KEY, SIGN_KEY,
+    },
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
     ValidationLimits,
@@ -239,7 +243,11 @@ enum Call {
         widen: Option<Box<(usize, ColumnLayout)>>,
         same_kind: bool,
     },
-    IsTrue(Operand),
+    TruthTest {
+        test: TruthTest,
+        argument: Operand,
+        nullable: bool,
+    },
     Not(Operand),
     Blackbox(Operand),
     Json(Box<JsonCall>),
@@ -285,6 +293,7 @@ enum Call {
     FloatMath(Box<MathCall>),
     StringSlice(Box<string_slice::SliceCall>),
     SearchedCase(Box<case::SearchedCase>),
+    Logic(Box<logic::Logic>),
     DatetimeCast(Box<Datetime>),
     Cast {
         argument: Operand,
@@ -383,7 +392,11 @@ impl Computed {
             _ => false,
         };
         if position.is_none()
-            && key != "SqlStdOperatorTable.IS_TRUE"
+            && TruthTest::from_key(key).is_none()
+            && !matches!(
+                key.as_str(),
+                "SqlStdOperatorTable.NOT" | "SqlStdOperatorTable.AND" | "SqlStdOperatorTable.OR"
+            )
             && !decimal_cast
             && !scalar_cast
         {
@@ -423,6 +436,18 @@ impl Computed {
             {
                 Call::FloatMath(Box::new(MathCall::resolve(
                     function,
+                    program,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
+            ("calcite-s1-fixture", key, args)
+                if let Some(op) = BooleanConnective::from_key(key) =>
+            {
+                Call::Logic(Box::new(logic::Logic::resolve(
+                    op,
                     program,
                     args,
                     result,
@@ -797,15 +822,23 @@ impl Computed {
                     operand_nullable: program.table.type_table.types[source.ty.0 as usize].nullable,
                 }
             }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.IS_TRUE", &[arg])
-                if matches!(result.kind, TypeKind::Boolean {}) && !result.nullable =>
-            {
+            ("calcite-s1-fixture", key, &[arg]) if let Some(test) = TruthTest::from_key(key) => {
                 let source = &program.table.type_table.types
                     [program.expressions.expressions[arg.0 as usize].ty.0 as usize];
-                if !matches!(source.kind, TypeKind::Boolean {}) || !source.nullable {
-                    return Err(Error("expected a nullable Boolean in IS TRUE".into()));
+                if !matches!(source.kind, TypeKind::Boolean {})
+                    || !matches!(result.kind, TypeKind::Boolean {})
+                    || result.nullable
+                {
+                    return Err(Error(format!(
+                        "{} requires a Boolean operand and a nonnullable Boolean result",
+                        test.sql
+                    )));
                 }
-                Call::IsTrue(Operand::resolve(program, arg, budget, child_depth)?)
+                Call::TruthTest {
+                    test,
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    nullable: source.nullable,
+                }
             }
             ("calcite-s1-fixture", op, &[left, right])
                 if matches!(result.kind, TypeKind::Boolean {}) =>
@@ -823,6 +856,7 @@ impl Computed {
                     && matches!(
                         lhs.kind,
                         TypeKind::Integer { signed: true, .. }
+                            | TypeKind::Boolean {}
                             | TypeKind::Date {}
                             | TypeKind::Time { .. }
                             | TypeKind::Timestamp { .. }
@@ -1129,7 +1163,11 @@ impl Computed {
                 argument.digest()
             ),
             Call::Not(ref arg) => format!("NOT({})", arg.digest()),
-            Call::IsTrue(ref arg) => format!("IS TRUE({})", arg.digest()),
+            Call::TruthTest {
+                ref test,
+                ref argument,
+                ..
+            } => format!("{}({})", test.sql, argument.digest()),
             Call::Temporal(ref call) => call.digest(),
             Call::TimeInterval {
                 ref time,
@@ -1183,6 +1221,7 @@ impl Computed {
             }
             Call::FloatMath(ref call) => call.digest(),
             Call::SearchedCase(ref call) => call.digest(),
+            Call::Logic(ref call) => call.digest(),
             Call::StringSlice(ref call) => call.digest(),
         }
     }
@@ -1195,8 +1234,8 @@ impl Computed {
             } => 3,
             Call::Arithmetic { .. } => 4,
             Call::Comparison { .. } | Call::TextPoints(_) => 2,
-            Call::IsTrue(_) | Call::NullTest { .. } => 1,
-            Call::Not(_) | Call::Search(_) => 0,
+            Call::TruthTest { .. } | Call::NullTest { .. } => 1,
+            Call::Not(_) | Call::Search(_) | Call::Logic(_) => 0,
             _ => u8::MAX,
         }
     }
@@ -1240,8 +1279,19 @@ impl Computed {
                 argument.sql(column, self.precedence())?,
                 if negated { "IS NOT NULL" } else { "IS NULL" }
             ),
-            Call::Not(ref arg) => format!("NOT {}", arg.sql(column, self.precedence())?),
-            Call::IsTrue(ref arg) => format!("{} IS TRUE", arg.sql(column, self.precedence())?),
+            Call::Not(ref arg) => {
+                let sql = arg.sql(column, self.precedence())?;
+                if matches!(arg, Operand::Call(call) if matches!(call.call, Call::Logic(_))) {
+                    format!("NOT ({sql})")
+                } else {
+                    format!("NOT {sql}")
+                }
+            }
+            Call::TruthTest {
+                ref test,
+                ref argument,
+                ..
+            } => format!("{} {}", argument.sql(column, self.precedence())?, test.sql),
             Call::Temporal(ref call) => call.sql(column)?,
             Call::TimeInterval {
                 ref time,
@@ -1300,6 +1350,7 @@ impl Computed {
             } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
             Call::FloatMath(ref call) => call.sql(column)?,
             Call::SearchedCase(ref call) => call.sql(column)?,
+            Call::Logic(ref call) => call.sql(column)?,
             Call::StringSlice(ref call) => call.sql(column)?,
         })
     }
@@ -1399,19 +1450,21 @@ impl Computed {
                 .into();
                 expr
             }
-            Call::IsTrue(ref argument) => {
-                let mut expr = ids.node("DBSPUnaryExpression", &self.position);
-                let mut ty = if matches!(argument, Operand::Column(_)) {
-                    ids.node("DBSPTypeBool", &range(0, 0, 0, 0))
-                } else {
-                    ids.generated("DBSPTypeBool")
+            Call::TruthTest {
+                ref test,
+                ref argument,
+                nullable,
+            } => {
+                let mut value = argument.lower(ids, parameter)?;
+                let nullable = match argument {
+                    Operand::Column(index) => parameter.field_nullable(*index)?,
+                    _ => nullable,
                 };
-                ty["mayBeNull"] = false.into();
-                ty["code"] = "BOOL".into();
-                expr["type"] = ty;
-                expr["opcode"] = "IS_TRUE".into();
-                expr["source"] = argument.lower(ids, parameter)?;
-                expr
+                let mut node = ids.node("DBSPUnaryExpression", &self.position);
+                node["type"] = required_boolean_type(ids, &mut value, nullable, parameter)?;
+                node["opcode"] = test.opcode.into();
+                node["source"] = value;
+                node
             }
             Call::Arithmetic {
                 null_result: Some(ref ty),
@@ -1561,6 +1614,7 @@ impl Computed {
             }
             Call::FloatMath(ref call) => call.lower(ids, parameter, self)?,
             Call::SearchedCase(ref call) => call.lower(ids, parameter, self)?,
+            Call::Logic(ref call) => call.lower(ids, parameter, self)?,
             Call::StringSlice(ref call) => call.lower(ids, parameter, self)?,
         };
         Ok(if let Some(output) = &self.nullable_output {
@@ -1637,6 +1691,28 @@ fn scalar_cast_name(input: &SqlType, result: &SqlType) -> Option<&'static str> {
         ) if input.nullable == result.nullable => Some("TIMESTAMP(6)"),
         _ => None,
     }
+}
+
+/// A truth test on a required operand shares its type node. Removing
+/// nullability preserves the source of the operand's type.
+fn required_boolean_type(
+    ids: &mut Ids,
+    value: &mut Value,
+    nullable: bool,
+    row: &RowParameter,
+) -> Result<Value, Error> {
+    if !nullable {
+        let ty = crate::view::reference(&value["type"])?;
+        return Ok(std::mem::replace(&mut value["type"], ty));
+    }
+    let mut ty = if let Some(origin) = row.type_position(&value["type"]) {
+        ids.node("DBSPTypeBool", origin)
+    } else {
+        ids.generated("DBSPTypeBool")
+    };
+    ty["code"] = "BOOL".into();
+    ty["mayBeNull"] = false.into();
+    Ok(ty)
 }
 
 /// IS NULL inherits its operand's position. The NOT wrapper carries the

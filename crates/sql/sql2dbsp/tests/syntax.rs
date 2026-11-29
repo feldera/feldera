@@ -749,6 +749,42 @@ fn substr_converts_negative_indices_and_nullable_bounds_to_searched_case() {
 }
 
 #[test]
+fn boolean_projections_preserve_nullable_types_and_reduce_repeated_terms() {
+    let sql = "CREATE TABLE t(a BOOLEAN, b BOOLEAN NOT NULL, c BOOLEAN, d BOOLEAN);
+               CREATE VIEW v AS SELECT a AND c AND d AND a AS balanced,
+                   b OR a AS nullable, b IS FALSE AS required, a AND (a OR b) AS absorbed FROM t;";
+    for level in ["0", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let map = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let fields = &map["function"]["body"]["fields"];
+        assert_eq!(fields[0]["left"]["opcode"], "AND");
+        assert_eq!(fields[1]["type"]["mayBeNull"], true);
+        assert_eq!(fields[1]["type"]["position"]["start_column"], 0);
+        assert_eq!(fields[2]["type"], fields[2]["source"]["type"]);
+        if level == "0" {
+            assert_eq!(fields[0]["right"]["opcode"], "AND");
+            assert_eq!(fields[2]["opcode"], "IS_FALSE");
+            assert_eq!(fields[3]["right"]["opcode"], "OR");
+        } else {
+            assert_eq!(fields[0]["right"]["fieldNo"], 3);
+            assert_eq!(fields[2]["opcode"], "NOT");
+            assert_eq!(fields[3]["fieldNo"], 0);
+        }
+    }
+}
+
+#[test]
 fn binary_slice_uses_nullable_column_indices_and_preserves_cast_origin() {
     let sql = "CREATE TABLE t(b VARBINARY NOT NULL, i SMALLINT, j BIGINT NOT NULL); CREATE VIEW v AS SELECT SUBSTRING(b FROM i FOR j) AS s FROM t;";
     for level in ["0", "2"] {

@@ -2,10 +2,7 @@
 
 use super::{Computed, Operand};
 use crate::{
-    closure::RowParameter,
-    projection::interval_count::cast,
-    source_table::{range, Ids},
-    view::reference,
+    closure::RowParameter, projection::interval_count::cast, source_table::Ids, view::reference,
     Error,
 };
 use feldera_sql_rel_model::{
@@ -144,15 +141,7 @@ impl SearchedCase {
                 } else {
                     ids.generated("DBSPUnaryExpression")
                 };
-                let mut ty = if matches!(branch.condition, Operand::Column(_)) {
-                    ids.node("DBSPTypeBool", &range(0, 0, 0, 0))
-                } else if let Some(origin) = condition["type"].get("position") {
-                    ids.node("DBSPTypeBool", origin)
-                } else {
-                    ids.generated("DBSPTypeBool")
-                };
-                ty["code"] = "BOOL".into();
-                ty["mayBeNull"] = false.into();
+                let ty = super::required_boolean_type(ids, &mut condition, true, row)?;
                 wrap["opcode"] = "WRAP_BOOL".into();
                 wrap["source"] = condition;
                 wrap["type"] = ty;

@@ -14,6 +14,7 @@ mod json;
 mod string_slice;
 mod text_function;
 mod truncation;
+mod truth_test;
 pub use array_transform::ArrayTransform;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
@@ -23,6 +24,7 @@ pub use json::JsonFunction;
 pub use string_slice::StringSlice;
 pub use text_function::TextFunction;
 pub use truncation::Truncation;
+pub use truth_test::{BooleanConnective, TruthTest};
 
 use crate::{
     TypeId, TypeTable, ValidationError,

@@ -39,6 +39,7 @@ pub(super) struct RowParameter {
 #[derive(Clone)]
 pub(super) struct ParameterField {
     pub(super) ty: Value,
+    pub(super) position: Option<Value>,
     pub(super) needs_clone: bool,
     pub(super) nullable: bool,
 }
@@ -55,6 +56,7 @@ impl RowParameter {
             .map(|(index, field)| {
                 Ok(ParameterField {
                     ty: reference(field)?,
+                    position: field.get("position").cloned(),
                     nullable: layout.column_layout(index).nullable(),
                     needs_clone: layout.column_layout(index).needs_clone(),
                 })
@@ -116,6 +118,11 @@ impl RowParameter {
                 let ty = edit.type_id(id)?;
                 Ok(ParameterField {
                     ty: reference(id),
+                    position: edit
+                        .node(id)?
+                        .field("position")
+                        .map(|p| p.source_range().map(|r| json!(r)))
+                        .transpose()?,
                     nullable: edit.nullable(ty)?,
                     needs_clone: edit.requires_clone(ty)?,
                 })
@@ -148,6 +155,19 @@ impl RowParameter {
             .get(self.local_column(index)?)
             .map(|f| f.nullable)
             .ok_or_else(|| Error("field outside input row".into()))
+    }
+
+    /// A column expression references the type already defined in the input tuple.
+    pub(super) fn type_position<'a>(&'a self, ty: &'a Value) -> Option<&'a Value> {
+        if let Some(id) = ty.get("node") {
+            self.fields
+                .iter()
+                .find(|field| field.ty.get("node") == Some(id))?
+                .position
+                .as_ref()
+        } else {
+            ty.get("position")
+        }
     }
 
     pub(super) fn field_type(&self, index: usize) -> Result<&Value, Error> {

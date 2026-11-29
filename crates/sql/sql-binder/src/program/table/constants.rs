@@ -141,7 +141,7 @@ impl KnownValue {
     }
 }
 
-fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue {
+pub(super) fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue {
     let value = match operand {
         TableOperand::Integer { ty, value } => ProjectValue::Integer {
             ty: *ty,

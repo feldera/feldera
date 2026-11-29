@@ -11,6 +11,7 @@ pub(super) mod derived;
 mod filter;
 mod grouping;
 mod join;
+mod logic;
 pub(super) mod properties;
 mod scope;
 use constants::apply_filtered_projection;
@@ -758,6 +759,10 @@ fn bind_field(
     let field = match inner {
         Expr::Cast { .. }
         | Expr::Extract { .. }
+        | Expr::IsTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsNotFalse(_)
         | Expr::Substring { .. }
         | Expr::BinaryOp { .. }
         | Expr::Function(_)
