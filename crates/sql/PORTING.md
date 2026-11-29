@@ -62,13 +62,17 @@ logs against the frozen sources and generated test names.
 [Classic runtime results](evidence/p2-classic-runtime.json)
 
 The P5 classic runtime replay starts from the original SQL submissions and
-uses each test's effective options. Rust produced S2 for 2,569 of the 8,571
-programs and refused 6,002. Of the 2,569, 40 have no runtime assertion.
-All 2,529 executable cases passed their captured assertions across 2,812
-input commands, including 42 expected runtime errors. Each of the 60 batch
+uses each test's effective options. At `3b7499a1c`, Rust produced S2 for 2,833
+of the 8,571 programs and refused 5,738. Forty had no runtime assertion.
+All 2,793 executable cases passed across 3,128 input commands, including
+58 expected runtime errors. Each of the 65 batch
 logs identifies the Rust S2 imports and the generated tests that ran.
 Using the captured SQL optimization level added 727 constant queries. All
 727 matched the Java S2 circuit and checkpoint envelope.
+A separate set-operation comparison at levels 0, 1 and 2 covered two to
+five operands, field permutations, repeated rows, widening and nullability.
+All 516 accepted cases matched Java's S2 circuit and envelope. Rust refused
+36 cases that needed repeated base-table scans to be simplified.
 [Rust front-end runtime results](evidence/p5-classic-frontend-runtime.json)
 
 To reproduce the measurement, supply the frozen JSONL population, the classic
