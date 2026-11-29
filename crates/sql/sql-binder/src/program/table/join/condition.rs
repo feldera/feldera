@@ -18,8 +18,7 @@ use crate::{
     },
 };
 use feldera_sql_rel_model::{
-    diagnostics::FrontendWarning, expression_objects::ObjectPosition, literals::LiteralValue,
-    program::Program, types::TypeKind,
+    expression_objects::ObjectPosition, literals::LiteralValue, program::Program, types::TypeKind,
 };
 use sqlparser_064::ast::BinaryOperator;
 use std::collections::{BTreeMap, HashSet};
@@ -27,7 +26,6 @@ use std::collections::{BTreeMap, HashSet};
 pub(super) struct Condition {
     pub(super) value: ProjectValue,
     pub(super) sql: Option<QueryText>,
-    pub(super) warnings: Vec<FrontendWarning>,
     pub(super) filters: Vec<JoinFilter>,
     pub(super) has_residual: bool,
 }
@@ -47,7 +45,6 @@ impl Condition {
 struct Term {
     value: ProjectValue,
     columns: Option<[u32; 2]>,
-    warning: Option<FrontendWarning>,
 }
 
 pub(super) fn bind(
@@ -70,7 +67,6 @@ pub(super) fn bind(
                 pretty: "TRUE".into(),
                 diagnostic: "TRUE".into(),
             }),
-            warnings: vec![],
             filters: vec![],
             has_residual: false,
         });
@@ -104,7 +100,6 @@ pub(super) fn bind(
                 terms.push(Term {
                     value,
                     columns: None,
-                    warning: None,
                 });
             }
         } else if filter.empty() {
@@ -156,10 +151,6 @@ pub(super) fn bind(
         intersect_bounds(&mut terms)?;
     }
     let has_residual = terms.iter().any(|term| term.columns.is_none());
-    let warnings = terms
-        .iter_mut()
-        .filter_map(|term| term.warning.take())
-        .collect();
     let values = terms.into_iter().map(|term| term.value).collect();
     let value = if optimize {
         conjunction::compose_for_match(&mut program.table.type_table, values)
@@ -169,7 +160,6 @@ pub(super) fn bind(
     let mut condition = Condition {
         value,
         sql: Some(text),
-        warnings,
         filters,
         has_residual,
     };
@@ -318,23 +308,10 @@ fn equality(
                 "null-safe comparison of ROW join keys requires field expansion",
             ));
         }
-        let message = "ROW values cannot be compared using '='; consider using 'IS NOT DISTINCT FROM' (or its shorthand '<=>') instead.\nSee https://docs.feldera.com/sql/comparisons#comparing-row-values";
-        let mut failure = tokens.located_error(position, "Unsupported comparison", message.into());
-        failure.related_diagnostics.push(
-            crate::CompilerDiagnostic::at(
-                Default::default(),
-                &[],
-                false,
-                "Compilation error",
-                "Stopping compilation due to errors",
-            )
-            .map_err(unsupported)?,
-        );
-        return Err(failure);
+        return Err(crate::program::equality::row_comparison_error(
+            tokens, position, spelling, true,
+        ));
     }
-    let warning = crate::program::equality::key(types, lhs.column.ty, spelling, tokens, || {
-        Ok(position.clone())
-    })?;
     let ty = insert_type(types, boolean(!null_safe && (a.nullable || b.nullable)));
     let (position, internal) = if spelling == "<=>" {
         // Calcite rewrites the shorthand with an operator at ZERO and the
@@ -366,7 +343,6 @@ fn equality(
                 ty,
                 position: ObjectPosition::Present { position, internal },
             },
-            warning,
         },
         QueryText {
             pretty: format!("{l} {spelling} {r}"),

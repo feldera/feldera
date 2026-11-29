@@ -75,12 +75,14 @@ fn batch_failed(
             let mut column = cells.iter().skip(i).step_by(width);
             let first = KnownValue::from_root(program, *column.next()?)?;
             column
-                .all(|&id| KnownValue::from_root(program, id) == Some(first))
+                .all(|&id| KnownValue::from_root(program, id).as_ref() == Some(&first))
                 .then_some(first)
         })
         .collect();
-    constants::reduce_projection(&mut program.table.type_table, fields, |i| known[i as usize])
-        .failed
+    constants::reduce_projection(&mut program.table.type_table, fields, |i| {
+        known[i as usize].clone()
+    })
+    .failed
 }
 
 fn checked_arithmetic(value: &ProjectValue) -> bool {
@@ -131,7 +133,7 @@ pub(in crate::program::table) fn project<'a>(
                 constants::reduce(
                     &mut program.table.type_table,
                     [&mut value],
-                    |j| known[j as usize],
+                    |j| known[j as usize].clone(),
                     true,
                 );
                 // ValuesReduceRule can replace the Project only when every

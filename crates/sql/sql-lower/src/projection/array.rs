@@ -54,6 +54,62 @@ pub(super) fn can_cast_array(types: &TypeTable, mut source: TypeId, mut target: 
     false
 }
 
+/// A collection cast can widen nullability inside a nested record without
+/// changing its field names, collection bounds or scalar representations.
+pub(super) fn widens_collection_nullability(
+    types: &TypeTable,
+    source: TypeId,
+    target: TypeId,
+) -> bool {
+    let mut pending = vec![(source, target)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((a, b)) = pending.pop() {
+        if a == b || !seen.insert((a, b)) {
+            continue;
+        }
+        let from = &types.types[a.0 as usize];
+        let to = &types.types[b.0 as usize];
+        if from.nullable && !to.nullable {
+            return false;
+        }
+        match (&from.kind, &to.kind) {
+            (
+                TypeKind::Array {
+                    element: a,
+                    cardinality: ca,
+                },
+                TypeKind::Array {
+                    element: b,
+                    cardinality: cb,
+                },
+            ) if ca == cb => pending.push((*a, *b)),
+            (TypeKind::Map { key: a, value: x }, TypeKind::Map { key: b, value: y }) => {
+                pending.extend([(*a, *b), (*x, *y)])
+            }
+            (
+                TypeKind::Row {
+                    struct_kind: a,
+                    fields: left,
+                },
+                TypeKind::Row {
+                    struct_kind: b,
+                    fields: right,
+                },
+            ) if a == b && left.len() == right.len() => {
+                for (left, right) in left.iter().zip(right) {
+                    if left.name != right.name {
+                        return false;
+                    }
+                    pending.push((left.ty, right.ty));
+                }
+            }
+            (a, b) if a == b => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub(crate) struct ArrayConstructor {
     layout: ColumnLayout,
     elements: Vec<(Operand, bool)>,

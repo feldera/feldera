@@ -118,6 +118,8 @@ impl Field {
                         ty.kind,
                         TypeKind::Boolean {}
                             | TypeKind::Date {}
+                            | TypeKind::Time { .. }
+                            | TypeKind::Timestamp { .. }
                             | TypeKind::Uuid {}
                             | TypeKind::Float { .. }
                             | TypeKind::Decimal { .. }

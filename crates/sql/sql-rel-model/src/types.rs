@@ -810,6 +810,26 @@ impl TypeKind {
         }
     }
 
+    /// Whether equal-typed operands use the ordinary DBSP comparison operators.
+    pub fn supports_direct_comparison(&self) -> bool {
+        matches!(
+            self,
+            Self::Integer { .. }
+                | Self::Boolean {}
+                | Self::Float { .. }
+                | Self::Decimal { .. }
+                | Self::Time { .. }
+                | Self::Date {}
+                | Self::Timestamp { .. }
+                | Self::Character { .. }
+                | Self::Binary { .. }
+                | Self::Uuid {}
+                | Self::Interval { .. }
+                | Self::Array { .. }
+                | Self::Map { .. }
+        )
+    }
+
     /// Select the common kind for native-width arithmetic on equal numeric types
     /// or signed integers of different widths. Rex retains the original operands.
     pub fn common_numeric_operand<'a>(&'a self, other: &'a Self) -> Option<&'a Self> {

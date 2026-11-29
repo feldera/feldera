@@ -592,7 +592,8 @@ fn constant_operand(
     if let Some(operand) = safe_cast::literal(program, tokens, expr, fold)? {
         return Ok(operand);
     }
-    if let Some((ty, display)) = composite_null_cast(program, aliases, expr)? {
+    if let Some((ty, display)) = composite_null_cast(&mut program.table.type_table, aliases, expr)?
+    {
         return Ok(ConstantOperand {
             root: graph::append_literal(
                 program,
@@ -670,7 +671,7 @@ fn constant_operand(
 
 /// Resolve a NULL cast that needs the program's collection types or type aliases.
 fn composite_null_cast(
-    program: &mut Program,
+    types: &mut feldera_sql_rel_model::TypeTable,
     aliases: &table::Aliases,
     expr: &super::Expr,
 ) -> Result<Option<(feldera_sql_rel_model::TypeId, source::SqlDisplay)>, Failure> {
@@ -693,8 +694,7 @@ fn composite_null_cast(
                 | super::DataType::Custom(..)
         )
     {
-        let (ty, spelling) =
-            table::bind_null_cast(&mut program.table.type_table, aliases, data_type)?;
+        let (ty, spelling) = table::bind_null_cast(types, aliases, data_type)?;
         let text = literal::CellText::cast_null(
             spelling,
             *kind == sqlparser_064::ast::CastKind::DoubleColon,

@@ -2,8 +2,8 @@
 
 mod aggregate;
 mod arithmetic;
-mod array_item;
 mod array_constructor;
+mod array_item;
 pub(super) use arithmetic::{Remainder, constant_infix};
 mod attributes;
 pub(super) mod closed;
@@ -604,15 +604,21 @@ fn bind_select(
         qualifier: &input.qualifier,
         written_only: copied_select,
     };
-    let report_expression_error =
-        |failure: Failure| failure.with_compiler_diagnostic(tokens.sql, None);
+    let comparisons = |types: &feldera_sql_rel_model::TypeTable| {
+        super::equality::comparisons(select, types, tokens, |expr| references.column_type(expr))
+    };
+    let report_expression_error = |failure: Failure, types: &feldera_sql_rel_model::TypeTable| {
+        super::equality::validated_error(failure.with_compiler_diagnostic(tokens.sql, None), || {
+            comparisons(types)
+        })
+    };
     let (aggregate, mut projection) =
         table_projection(program, select, groups, references, None, tokens)
-            .map_err(report_expression_error)?;
+            .map_err(|e| report_expression_error(e, &program.table.type_table))?;
     if let Some(casts) = casts {
         sets::widen::apply(program, &mut projection, casts, tokens, groups.is_empty())?;
     }
-    let mut warnings = Vec::new();
+    let mut subquery_warnings = Vec::new();
     let selection = select
         .selection
         .as_ref()
@@ -627,7 +633,7 @@ fn bind_select(
                     parens,
                     references,
                     tokens,
-                    &mut warnings,
+                    &mut subquery_warnings,
                 );
             }
             filter::bind_columns(program, expression, references.spelling(), tokens, |expr| {
@@ -636,7 +642,7 @@ fn bind_select(
             .map(exists::Selection::Scalar)
         })
         .transpose()
-        .map_err(report_expression_error)?;
+        .map_err(|e| report_expression_error(e, &program.table.type_table))?;
     let predicate = selection.as_ref().and_then(exists::Selection::scalar);
     let distinct = matches!(
         select.distinct,
@@ -662,7 +668,9 @@ fn bind_select(
         let fixed = constants::fixed_column(types, predicate);
         if fixed.is_some() || projection.iter().any(|p| p.evaluation_failed) {
             constants::reduce_projection(types, &mut projection, |i| {
-                fixed.and_then(|(field, value)| (i == field).then_some(value))
+                fixed
+                    .as_ref()
+                    .and_then(|(field, value)| (i == *field).then(|| value.clone()))
             })
         } else {
             Default::default()
@@ -680,6 +688,7 @@ fn bind_select(
         .iter()
         .map(|field| (field.name.clone(), field.value.ty()))
         .collect();
+    let mut warnings = Vec::new();
     warnings.extend(super::equality::distinct(
         &program.table.type_table,
         select,
@@ -746,6 +755,8 @@ fn bind_select(
         aggregate.render_grouping(&mut view_source);
         warnings.extend(aggregate.warnings);
     }
+    warnings.extend(comparisons(&program.table.type_table)?);
+    warnings.extend(subquery_warnings);
     Ok(BoundQuery {
         projection_history: subquery::ProjectionHistory::for_table(
             program, root, projection, reductions,
@@ -885,6 +896,11 @@ impl<'a> ColumnReferences<'a> {
             }
         }
         Ok(())
+    }
+
+    fn column_type(self, expr: &Expr) -> Option<TypeId> {
+        let index = column_ordinal(expr, self.columns, self.qualifier).ok()?;
+        Some(self.columns[index].ty)
     }
 
     /// A local qualifier hides an outer table of the same name, including

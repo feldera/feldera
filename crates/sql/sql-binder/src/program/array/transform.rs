@@ -82,7 +82,7 @@ pub(in crate::program) fn bind(
         );
         (ty, SqlDisplay::atom("NULL".into()))
     } else {
-        composite_null_cast(program, scope.aliases, arg)?
+        composite_null_cast(&mut program.table.type_table, scope.aliases, arg)?
             .ok_or_else(|| unsupported("expected an ARRAY constructor or NULL"))?
     };
     let ty = result_type(operation, &mut program.table.type_table, ty)?;

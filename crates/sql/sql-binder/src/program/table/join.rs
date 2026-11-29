@@ -258,7 +258,17 @@ pub(super) fn bind(
     } else {
         (on, selection::Clause::On(physical_kind))
     };
-    let mut condition = condition::bind(program, join_expr, inputs, clause, &fields, tokens)?;
+    let comparisons = |types: &feldera_sql_rel_model::TypeTable| {
+        crate::program::equality::comparisons(select, types, tokens, |expr| {
+            resolve(&fields, expr, tokens)
+                .ok()
+                .map(|field| field.column.ty)
+        })
+    };
+    let mut condition = condition::bind(program, join_expr, inputs, clause, &fields, tokens)
+        .map_err(|e| {
+            crate::program::equality::validated_error(e, || comparisons(&program.table.type_table))
+        })?;
     let selection = if cartesian {
         selection::Selection {
             filters: std::mem::take(&mut condition.filters),
@@ -546,10 +556,12 @@ pub(super) fn bind(
         pretty: sql(true),
         diagnostic: sql(false),
     };
+    let mut warnings = Vec::new();
     if let Some(aggregate) = aggregate {
         aggregate.render_grouping(&mut text);
-        condition.warnings.extend(aggregate.warnings);
+        warnings.extend(aggregate.warnings);
     }
+    warnings.extend(comparisons(&program.table.type_table)?);
     Ok(BoundQuery {
         projection_history: super::subquery::ProjectionHistory::after_rewrite(
             program,
@@ -558,7 +570,7 @@ pub(super) fn bind(
         ),
         kind: "SELECT",
         fields: output,
-        warnings: condition.warnings,
+        warnings,
         relation,
         text,
     })

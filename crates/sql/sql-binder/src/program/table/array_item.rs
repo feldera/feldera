@@ -33,7 +33,9 @@ fn array_operand(
             tokens.scalar_array_position(inner, enclosing)?,
         );
     }
-    if let Some((ty, sql)) = composite_null_cast(program, &Default::default(), inner)? {
+    if let Some((ty, sql)) =
+        composite_null_cast(&mut program.table.type_table, &Default::default(), inner)?
+    {
         return Ok((TableOperand::Null(ty), sql.pretty, sql.diagnostic));
     }
     let (field, pretty, diagnostic) = references.bind(expr)?;

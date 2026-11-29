@@ -142,7 +142,7 @@ fn compose_fields(
         changes = constants::reduce(
             &mut program.table.type_table,
             calls,
-            |i| known[i as usize],
+            |i| known[i as usize].clone(),
             evaluate_batch,
         );
         for &i in &changes.reduced {

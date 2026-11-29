@@ -183,6 +183,13 @@ pub(super) fn project(
             tokens,
         )?,
     };
+    let scope = super::ColumnReferences::validated(&columns, qualifier);
+    let mut outer_warnings =
+        crate::program::equality::comparisons(select, &program.table.type_table, tokens, |expr| {
+            scope.column_type(expr)
+        })?;
+    outer_warnings.append(&mut query.warnings);
+    query.warnings = outer_warnings;
     let identity = identity_projection(columns.len(), &fields);
     let keyword = crate::program::select_keyword(select);
     let projection = render_select_items(select, &fields, &columns, qualifier, copied_select)?;

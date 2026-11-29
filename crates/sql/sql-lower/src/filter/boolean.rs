@@ -54,7 +54,7 @@ impl BooleanField {
             ty["mayBeNull"] = false.into();
             ty
         } else {
-            parameter.take_result_type(self.index)?
+            parameter.field_type(self.index)?.clone()
         };
         let (mut unary, opcode) = if self.is_true {
             (ids.node("DBSPUnaryExpression", position), "IS_TRUE")

@@ -377,20 +377,7 @@ impl<'a> DeclarationTokens<'a> {
 
     /// Calcite attributes an implicit cast to its operand.
     pub(super) fn implicit_cast_position(&self, expr: &Expr) -> Result<ObjectPosition, Failure> {
-        let (inner, enclosing) = super::without_parentheses(expr);
-        let span = if let Expr::TypedString(literal) = inner
-            && !literal.uses_odbc_syntax
-            && matches!(
-                literal.data_type,
-                crate::DataType::Date | crate::DataType::Time(..) | crate::DataType::Timestamp(..)
-            ) {
-            let value = literal.value.span;
-            let keyword =
-                self.prefix_keyword(value, &[Keyword::DATE, Keyword::TIME, Keyword::TIMESTAMP])?;
-            self.parenthesized_span(keyword.union(&value), enclosing)?
-        } else {
-            self.literal_span(expr)?
-        };
+        let span = self.literal_span(expr)?;
         Ok(ObjectPosition::Present {
             position: self.coordinates(span)?,
             internal: None,
@@ -400,6 +387,28 @@ impl<'a> DeclarationTokens<'a> {
     pub(super) fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {
         use sqlparser_064::ast::Spanned;
         let (inner, enclosing) = super::without_parentheses(expr);
+        if let Expr::TypedString(literal) = inner
+            && !literal.uses_odbc_syntax
+            && matches!(
+                literal.data_type,
+                crate::DataType::Date
+                    | crate::DataType::Time(..)
+                    | crate::DataType::Timestamp(..)
+                    | crate::DataType::Uuid
+            )
+        {
+            let value = literal.value.span;
+            let keyword = self.prefix_keyword(
+                value,
+                &[
+                    Keyword::DATE,
+                    Keyword::TIME,
+                    Keyword::TIMESTAMP,
+                    Keyword::UUID,
+                ],
+            )?;
+            return self.parenthesized_span(keyword.union(&value), enclosing);
+        }
         if let Expr::Array(array) = inner {
             return match &array.quoted_spans {
                 Some(spans) => self.parenthesized_span(spans.source, enclosing),

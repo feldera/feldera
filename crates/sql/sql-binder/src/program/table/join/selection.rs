@@ -297,7 +297,7 @@ impl JoinFilter {
             projection.iter_mut().map(|p| &mut p.value),
             |index| {
                 (index as usize == offset + (column as usize - self.predicate_offset))
-                    .then_some(value)
+                    .then(|| value.clone())
             },
         )
     }

@@ -2057,5 +2057,46 @@
       "java": "79525a16017604def1752d099930c8e23aea1a277cf437fbd2d68bdf70c1e837",
       "rust": "d5a92982109cfb539b5afb29d41f6d98207c0a5da41b2360220a205bf5d56e65"
     }
+  },
+  "typed_comparisons": {
+    "scope": "Typed scalar and collection comparisons with captured classic options and original SQL submissions.",
+    "availability": {
+      "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "worker_sha256": "b002e8a86288f08aa04fa96e71ffd954c6092fd91da632dd15222881257b049a",
+      "supported_sha256": "fa014df01074371d7ab2d09e7753985654ca6a0458b5a564982437acbb490688",
+      "lowered": 4532,
+      "refused": 4039
+    },
+    "gen2_availability": {
+      "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
+      "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
+      "compiler_sha256": "b002e8a86288f08aa04fa96e71ffd954c6092fd91da632dd15222881257b049a",
+      "cases": 8571,
+      "bound": 4500,
+      "lowered": 4500,
+      "binder_refusals_by_category": {
+        "outside_scope": 3961,
+        "unsupported_column_type": 98,
+        "unresolved_column": 12
+      }
+    },
+    "previous_classic_checkpoints_byte_identical": 4493,
+    "new_classic_checkpoints_compared_and_imported": 39,
+    "directed_checkpoints_compared_and_imported": {
+      "column_comparisons": 256,
+      "boolean": 414,
+      "column_coercions": 244,
+      "varchar": 144,
+      "literals": 152,
+      "composites": 88
+    },
+    "runtime": {
+      "executed": 4482,
+      "compile_only": 50,
+      "input_commands": 4865,
+      "expected_runtime_errors": 114,
+      "optimizer_library_sha256": "008152ab2608b1095ad142248c6aa2d683d052827ccd4f25e6b15e9a5062dd63",
+      "batch_receipts_sha256": "51ed92dd902c21c5e743c448b7ac08fb9b90e1bead6b91c22551570dc1d4f14b"
+    }
   }
 }

@@ -14,10 +14,17 @@ use feldera_sql_rel_model::{
     types::{SqlType, TypeKind},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum KnownValue {
     Null(TypeId),
-    Integer { ty: TypeId, value: i64 },
+    Integer {
+        ty: TypeId,
+        value: i64,
+    },
+    Literal {
+        ty: TypeId,
+        value: std::rc::Rc<LiteralValue>,
+    },
 }
 
 pub(super) fn fixed_column(
@@ -39,6 +46,19 @@ pub(super) fn fixed_column(
     }
     if *key != "SqlStdOperatorTable.EQUALS" {
         return None;
+    }
+    if let [TableOperand::Column(column), TableOperand::Computed(value)]
+    | [TableOperand::Computed(value), TableOperand::Column(column)] = arguments.as_slice()
+        && let ProjectValue::Literal { ty, value } = value.as_ref()
+        && types.types[ty.0 as usize].kind == types.types[column.ty.0 as usize].kind
+    {
+        return Some((
+            column.field,
+            KnownValue::Literal {
+                ty: *ty,
+                value: std::rc::Rc::new(value.clone()),
+            },
+        ));
     }
     let (left, ty, value) = match arguments.as_slice() {
         [column, TableOperand::Integer { ty, value }]
@@ -114,7 +134,12 @@ pub(super) fn filtered_reductions<'a>(
     let Some((field, literal)) = fixed_column(types, predicate) else {
         return Changes::default();
     };
-    reduce(types, projection, |i| (i == field).then_some(literal), true)
+    reduce(
+        types,
+        projection,
+        |i| (i == field).then(|| literal.clone()),
+        true,
+    )
 }
 
 /// Rex evaluates the project expressions in a single batch. Substituting
@@ -258,6 +283,11 @@ impl KnownValue {
         match self {
             Self::Null(ty) => TableOperand::Null(ty),
             Self::Integer { ty, value } => TableOperand::Integer { ty, value },
+            Self::Literal { ty, value } => ProjectValue::Literal {
+                ty,
+                value: std::rc::Rc::unwrap_or_clone(value),
+            }
+            .into(),
         }
     }
 }

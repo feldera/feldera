@@ -56,8 +56,9 @@ pub(super) fn substitute(
         return None;
     };
     let source = known(column.field)?;
-    *operand = source.operand();
+    *operand = source.clone().operand();
     Some(match source {
+        KnownValue::Literal { .. } => Reduction::Unavailable,
         KnownValue::Null(_) => Reduction::Simple(ProjectValue::Null(output)),
         KnownValue::Integer { value, .. } => reduce_integer(types, value, output, safe),
     })

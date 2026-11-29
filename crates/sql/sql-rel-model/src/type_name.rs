@@ -13,6 +13,10 @@ pub enum Spelling {
     Signature,
     LiteralDigest,
     CastSql,
+    /// SQL type inserted into the validated statement by implicit coercion.
+    ValidatedSql {
+        quoted: bool,
+    },
 }
 
 /// Render a resolved type, rejecting unknown references, unsupported kinds and
@@ -67,7 +71,9 @@ fn write_type(
         )?;
         match (spelling, types.types[id.0 as usize].nullable) {
             (Spelling::LiteralDigest, false) => text.push_str(" NOT NULL"),
-            (Spelling::CastSql, true) if show_sql_null => text.push_str(" NULL"),
+            (Spelling::CastSql | Spelling::ValidatedSql { .. }, true) if show_sql_null => {
+                text.push_str(" NULL")
+            }
             _ => {}
         }
         Ok::<(), &'static str>(())
@@ -78,7 +84,7 @@ fn write_type(
             end,
             leading_precision,
             fractional_precision,
-        } if spelling != Spelling::CastSql => {
+        } if !matches!(spelling, Spelling::CastSql | Spelling::ValidatedSql { .. }) => {
             text.push_str("INTERVAL ");
             text.push_str(&start.qualifier_sql(*end, *leading_precision, *fractional_precision));
         }
@@ -87,7 +93,10 @@ fn write_type(
             struct_kind,
         } => {
             text.push_str(
-                if matches!(spelling, Spelling::CastSql | Spelling::Signature) {
+                if matches!(
+                    spelling,
+                    Spelling::CastSql | Spelling::Signature | Spelling::ValidatedSql { .. }
+                ) {
                     "ROW("
                 } else {
                     match struct_kind {
@@ -102,8 +111,13 @@ fn write_type(
                 if i != 0 {
                     text.push_str(", ");
                 }
-                if spelling == Spelling::CastSql {
-                    write!(text, "`{}`", field.name.name.replace('`', "``")).expect("string write");
+                if matches!(spelling, Spelling::CastSql | Spelling::ValidatedSql { .. }) {
+                    if spelling == (Spelling::ValidatedSql { quoted: false }) {
+                        text.push_str(&field.name.name);
+                    } else {
+                        write!(text, "`{}`", field.name.name.replace('`', "``"))
+                            .expect("string write");
+                    }
                     text.push(' ');
                     child(field.ty, true, text, budget)?;
                 } else {
@@ -123,7 +137,7 @@ fn write_type(
         }
         TypeKind::Map { key, value } => {
             let (open, close) = match spelling {
-                Spelling::CastSql => ("MAP< ", " >"),
+                Spelling::CastSql | Spelling::ValidatedSql { .. } => ("MAP< ", " >"),
                 Spelling::Signature => ("MAP<", ">"),
                 _ => ("(", ") MAP"),
             };
@@ -169,11 +183,13 @@ fn write_type(
             }
             if let Some(charset) = ty.kind.charset() {
                 match spelling {
-                    Spelling::Compact | Spelling::Signature => {}
+                    Spelling::Compact
+                    | Spelling::Signature
+                    | Spelling::ValidatedSql { quoted: false } => {}
                     Spelling::LiteralDigest => {
                         write!(text, " CHARACTER SET \"{charset}\"").expect("string write")
                     }
-                    Spelling::CastSql => {
+                    Spelling::CastSql | Spelling::ValidatedSql { quoted: true } => {
                         write!(text, " CHARACTER SET `{charset}`").expect("string write")
                     }
                 }

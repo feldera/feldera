@@ -163,6 +163,13 @@ impl Operand {
         }
     }
 
+    // Composite NULLs lower to array and map constructors, which the Java
+    // expression compiler passes through to the binary operator.
+    fn comparison_null(&self) -> bool {
+        !matches!(self, Self::Literal(value) if matches!(value.ty.kind, TypeKind::Array { .. } | TypeKind::Map { .. }))
+            && self.is_null_literal()
+    }
+
     fn is_null_literal(&self) -> bool {
         match self {
             Self::Literal(value) => {
@@ -180,7 +187,7 @@ impl Operand {
                     ..
                 } => argument.is_null_literal(),
                 Call::Comparison { left, right, .. } => {
-                    left.is_null_literal() || right.is_null_literal()
+                    left.comparison_null() || right.comparison_null()
                 }
                 Call::DivNull(call) => call.is_null_literal(),
                 Call::Remainder(call) => call.returns_null_literal(),
@@ -224,7 +231,9 @@ impl Operand {
         if same_type && other_identifies_type {
             match self {
                 Self::Integer(integer) => return integer.value.to_string(),
-                Self::Literal(literal) => return literal.value.digest.clone(),
+                Self::Literal(literal) if !literal.has_wrapper() => {
+                    return literal.value.digest.clone();
+                }
                 _ => {}
             }
         }
@@ -239,6 +248,7 @@ impl Operand {
         match self {
             Self::Column(index) => field(*index, min_precedence),
             Self::Integer(integer) => Ok(integer.value.to_string()),
+            Self::Literal(value) if min_precedence > 0 && value.has_wrapper() => Ok(value.sql()),
             Self::Literal(value) => Ok(value.value.sql.clone()),
             Self::Array(array) => array.sql(field),
             Self::EmptyArray(array) => Ok(array.sql.clone()),
@@ -478,18 +488,25 @@ impl Computed {
                             (&input.kind, &result.kind),
                             (TypeKind::Binary { .. }, TypeKind::Binary { .. })
                         ));
-                let array_cast = matches!(
-                    (&input.kind, &result.kind),
-                    (TypeKind::Array { .. }, TypeKind::Array { .. })
-                ) && super::array::can_cast_array(
-                    &program.table.type_table,
-                    source.ty,
-                    expr.ty,
-                );
+                let collection_cast =
+                    matches!(result.kind, TypeKind::Array { .. } | TypeKind::Map { .. })
+                        && super::array::widens_collection_nullability(
+                            &program.table.type_table,
+                            source.ty,
+                            expr.ty,
+                        )
+                        || matches!(
+                            (&input.kind, &result.kind),
+                            (TypeKind::Array { .. }, TypeKind::Array { .. })
+                        ) && super::array::can_cast_array(
+                            &program.table.type_table,
+                            source.ty,
+                            expr.ty,
+                        );
                 (source.ty == expr.ty
                     || widens_nullability
                     || widens_integer
-                    || array_cast
+                    || collection_cast
                     || matches!(source.kind, ObjectKind::InputRef { .. })
                     || input.kind.is_scalar_variant_cast_to(&result.kind)
                     || castable_literal
@@ -514,7 +531,7 @@ impl Computed {
                         || widens_integer)
                     && (!safe || result.nullable)
                     && (!input.nullable || result.nullable)
-                    && (array_cast || input.kind.supports_column_cast_to(&result.kind))
+                    && (collection_cast || input.kind.supports_column_cast_to(&result.kind))
             }
             _ => false,
         };
@@ -1092,15 +1109,15 @@ impl Computed {
                 let lhs = ty(left);
                 let rhs = ty(right);
                 operation_nullable = lhs.nullable || rhs.nullable;
-                let widen = if lhs.kind == rhs.kind
+                let text_ordering = !matches!(opcode, "EQ" | "NEQ")
                     && matches!(
-                        lhs.kind,
-                        TypeKind::Integer { signed: true, .. }
-                            | TypeKind::Boolean {}
-                            | TypeKind::Date {}
-                            | TypeKind::Time { .. }
-                            | TypeKind::Timestamp { .. }
-                    ) {
+                        (&lhs.kind, &rhs.kind),
+                        (TypeKind::Character { .. }, TypeKind::Character { .. })
+                    )
+                    && !lhs.kind.has_different_charset(&rhs.kind);
+                let widen = if lhs.kind == rhs.kind && lhs.kind.supports_direct_comparison()
+                    || text_ordering
+                {
                     None
                 } else if let (
                     TypeKind::Integer {
@@ -1744,7 +1761,7 @@ impl Computed {
                 ref left,
                 ref right,
                 ..
-            } if left.is_null_literal() || right.is_null_literal() => {
+            } if left.comparison_null() || right.comparison_null() => {
                 let mut value = ids.generated("DBSPBoolLiteral");
                 value["type"] = self.result.type_node_with_origin(ids, true);
                 value

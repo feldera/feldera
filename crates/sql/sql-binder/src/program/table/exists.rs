@@ -91,6 +91,12 @@ pub(super) fn bind(
                 &columns,
                 tokens,
             )?);
+            warnings.extend(equality::comparisons(
+                select,
+                &program.table.type_table,
+                tokens,
+                |expr| outer.column_type(expr),
+            )?);
             let items = render_select_items(
                 select,
                 &fields,
@@ -223,8 +229,16 @@ fn table_cardinality(
         &fields,
         predicate.as_ref().map(Predicate::render),
     )?;
-    let rows = if let Some(aggregate) = aggregate {
-        warnings.extend(aggregate.warnings);
+    if let Some(aggregate) = &aggregate {
+        warnings.extend_from_slice(&aggregate.warnings);
+    }
+    warnings.extend(equality::comparisons(
+        select,
+        &program.table.type_table,
+        tokens,
+        |expr| local.column_type(expr).or_else(|| outer.column_type(expr)),
+    )?);
+    let rows = if aggregate.is_some() {
         Cardinality::Known { nonempty: true }
     } else if matches!(predicate, Some(Predicate::Constant { value: false, .. }))
         || predicate

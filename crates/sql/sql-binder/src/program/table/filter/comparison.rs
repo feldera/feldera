@@ -1,4 +1,6 @@
-//! Signed integer comparisons retain validated SQL spelling even when a cast folds.
+//! Bind table comparisons and retain the validated SQL spelling when a cast folds.
+mod collection;
+
 use super::{Predicate, ProjectInput, ProjectValue, QuerySpelling, TableOperand, boolean};
 use crate::{
     BinaryOperator, CastKind, Expr, Failure,
@@ -10,15 +12,12 @@ use feldera_sql_rel_model::{
     TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    source::Origin,
-    types::{IntegerWidth, SqlType, TypeKind},
+    types::{IntegerWidth, Precision, TypeKind},
 };
 use sqlparser_064::ast::{Spanned, UnaryOperator};
 
 struct Operand {
     value: TableOperand,
-    width: IntegerWidth,
-    nullable: bool,
     pretty: String,
     diagnostic: String,
 }
@@ -35,108 +34,100 @@ fn signed_width(kind: &TypeKind) -> Result<IntegerWidth, Failure> {
     }
 }
 
-fn integer_type(
-    types: &mut TypeTable,
-    width: IntegerWidth,
-    nullable: bool,
-) -> feldera_sql_rel_model::TypeId {
-    insert_type(
-        types,
-        SqlType {
-            origin: Origin::Absent {},
-            kind: TypeKind::Integer {
-                width,
-                signed: true,
-            },
-            nullable,
-        },
-    )
-}
-
 impl Operand {
-    fn column(
-        types: &TypeTable,
-        (column, pretty, diagnostic): (ProjectInput, String, String),
+    fn literal(
+        types: &mut TypeTable,
+        expr: &Expr,
+        tokens: &DeclarationTokens<'_>,
     ) -> Result<Self, Failure> {
-        let ty = &types.types[column.ty.0 as usize];
-        Ok(Self {
-            value: TableOperand::Column(column),
-            width: signed_width(&ty.kind)?,
-            nullable: ty.nullable,
-            pretty,
-            diagnostic,
-        })
-    }
-
-    fn literal(types: &mut TypeTable, expr: &Expr) -> Result<Self, Failure> {
         if let Expr::Nested(inner) = expr {
-            return Self::literal(types, inner);
+            return Self::literal(types, inner, tokens);
         }
-        let (number, width, pretty, diagnostic) = match expr {
-            Expr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr,
-            } if matches!(
+        if let Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } = expr
+            && matches!(
                 crate::program::without_parentheses(expr).0,
                 Expr::Cast {
                     kind: CastKind::DoubleColon,
                     ..
                 }
-            ) =>
-            {
-                let mut inner = Self::literal(types, expr)?;
-                let TableOperand::Integer { ref mut value, .. } = inner.value else {
-                    unreachable!()
-                };
-                *value = value
-                    .checked_neg()
-                    .filter(|n| inner.width.contains_signed(*n))
-                    .ok_or_else(|| unsupported("integer negation outside its type"))?;
-                inner.pretty = format!("- {}", inner.pretty);
-                inner.diagnostic = format!("(- {})", inner.diagnostic);
-                return Ok(inner);
-            }
-            _ => {
-                let cell = Cell::numeric_operand(expr)?;
-                let LiteralValue::Integer { value } = cell.value else {
-                    return Err(unsupported("expected signed integer comparison literal"));
-                };
-                (
-                    value.parse().expect("checked i64 literal"),
-                    signed_width(&cell.kind)?,
-                    cell.text.render(true).into_owned(),
-                    cell.text.render(false).into_owned(),
-                )
-            }
-        };
+            )
+        {
+            let mut inner = Self::literal(types, expr, tokens)?;
+            let TableOperand::Integer { ty, ref mut value } = inner.value else {
+                return Err(unsupported("expected integer negation in comparison"));
+            };
+            let width = signed_width(&types.types[ty.0 as usize].kind)?;
+            *value = value
+                .checked_neg()
+                .filter(|n| width.contains_signed(*n))
+                .ok_or_else(|| unsupported("integer negation outside its type"))?;
+            inner.pretty = format!("- {}", inner.pretty);
+            inner.diagnostic = format!("(- {})", inner.diagnostic);
+            return Ok(inner);
+        }
+        if let Some((ty, sql)) =
+            crate::program::composite_null_cast(types, &Default::default(), expr)?
+        {
+            return Ok(Self {
+                value: TableOperand::Null(ty),
+                pretty: sql.pretty,
+                diagnostic: sql.diagnostic,
+            });
+        }
+        let (value, pretty, diagnostic) =
+            Cell::numeric_operand(expr)?.into_projection(types, tokens, expr)?;
         Ok(Self {
-            value: TableOperand::Integer {
-                ty: integer_type(types, width, false),
-                value: number,
-            },
+            value: value.into(),
             pretty,
             diagnostic,
-            width,
-            nullable: false,
         })
     }
 
     fn widen(
         &mut self,
         types: &mut TypeTable,
-        width: IntegerWidth,
+        target: &TypeKind,
+        comparison_position: Option<&ObjectPosition>,
         expr: &Expr,
         tokens: &DeclarationTokens<'_>,
         spelling: QuerySpelling,
     ) -> Result<(), Failure> {
-        if spelling == QuerySpelling::Validated {
-            let name = width.signed_sql_name();
-            self.pretty = format!("CAST({} AS {name})", self.pretty);
-            self.diagnostic = format!("CAST({} AS {name})", self.diagnostic);
+        let source = &types.types[self.value.ty().0 as usize];
+        if source.kind == *target {
+            return Ok(());
         }
-        let ty = integer_type(types, width, self.nullable);
+        // Calcite inserts the unbounded VARCHAR conversion in Rex, after it
+        // has rendered the validated SQL. Its cast covers the comparison.
+        let rex_cast = !matches!(source.kind, TypeKind::Null {}) && comparison_position.is_some();
+        let is_null = matches!(source.kind, TypeKind::Null {});
+        let ty = insert_type(
+            types,
+            feldera_sql_rel_model::types::SqlType {
+                kind: target.clone(),
+                ..source.clone()
+            },
+        );
+        if spelling == QuerySpelling::Validated && !rex_cast && !is_null {
+            use feldera_sql_rel_model::type_name::{Spelling, format_type};
+            let name = |quoted| {
+                format_type(types, ty, Spelling::ValidatedSql { quoted }).map_err(unsupported)
+            };
+            self.pretty = format!("CAST({} AS {})", self.pretty, name(true)?);
+            self.diagnostic = format!("CAST({} AS {})", self.diagnostic, name(false)?);
+        }
+        if let TableOperand::Computed(value) = &mut self.value
+            && let ProjectValue::Literal { ty: literal_ty, .. } = value.as_mut()
+        {
+            *literal_ty = ty;
+            return Ok(());
+        }
         match &mut self.value {
-            TableOperand::Integer { ty: literal_ty, .. } => *literal_ty = ty,
+            TableOperand::Integer { ty: literal_ty, .. } | TableOperand::Null(literal_ty) => {
+                *literal_ty = ty
+            }
             column => {
                 self.value = TableOperand::Computed(Box::new(ProjectValue::Call {
                     registry: CALCITE,
@@ -144,6 +135,7 @@ impl Operand {
                     arguments: vec![column.clone()],
                     ty,
                     position: match crate::program::without_parentheses(expr) {
+                        _ if let Some(position) = comparison_position => position.clone(),
                         (Expr::Cast { .. }, _)
                             if let TableOperand::Computed(value) = column
                                 && let ProjectValue::Call { position, .. } = value.as_ref() =>
@@ -164,7 +156,6 @@ impl Operand {
                 }));
             }
         }
-        self.width = width;
         Ok(())
     }
 }
@@ -172,6 +163,7 @@ impl Operand {
 /// A WHERE or WHEN clause tests for TRUE. A SELECT item must preserve UNKNOWN.
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::program::table) enum Context {
+    Filter,
     Match,
     Scalar,
 }
@@ -244,17 +236,20 @@ impl<'a> Comparison<'a> {
                         .expression
                 }
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-                    return Operand::column(types, column(inner)?);
+                    let (input, pretty, diagnostic) = column(inner)?;
+                    return Ok(Operand {
+                        value: TableOperand::Column(input),
+                        pretty,
+                        diagnostic,
+                    });
                 }
                 Expr::Cast { .. } if !arithmetic.reduce_constants => {
                     let Some((value, pretty, diagnostic)) =
                         arithmetic.text_cast(types, inner, enclosing, preceding)?
                     else {
-                        return Operand::literal(types, inner);
+                        return Operand::literal(types, inner, tokens);
                     };
                     return Ok(Operand {
-                        width: signed_width(&types.types[value.ty().0 as usize].kind)?,
-                        nullable: false,
                         value,
                         pretty,
                         diagnostic,
@@ -269,12 +264,9 @@ impl<'a> Comparison<'a> {
                 {
                     return Err(unsupported("unreduced negated cast in comparison"));
                 }
-                _ => return Operand::literal(types, inner),
+                _ => return Operand::literal(types, inner, tokens),
             };
-            let result = &types.types[value.ty().0 as usize];
             Ok(Operand {
-                width: signed_width(&result.kind)?,
-                nullable: result.nullable,
                 value: value.into(),
                 pretty,
                 diagnostic,
@@ -282,14 +274,135 @@ impl<'a> Comparison<'a> {
         };
         let mut lhs = operand(left, None)?;
         let mut rhs = operand(right, Some(left))?;
-        if lhs.width.bits() < rhs.width.bits() {
-            lhs.widen(types, rhs.width, left, tokens, spelling)?;
-        } else if rhs.width.bits() < lhs.width.bits() {
-            rhs.widen(types, lhs.width, right, tokens, spelling)?;
+        let left_type = &types.types[lhs.value.ty().0 as usize];
+        let right_type = &types.types[rhs.value.ty().0 as usize];
+        let left_nullable = left_type.nullable;
+        let right_nullable = right_type.nullable;
+        let comparison_range = tokens.arithmetic_position(left, right, enclosing)?;
+        let position = ObjectPosition::user(comparison_range.clone());
+        let has_column = matches!(lhs.value, TableOperand::Column(_))
+            || matches!(rhs.value, TableOperand::Column(_));
+        let common = match (&left_type.kind, &right_type.kind) {
+            (TypeKind::Row { .. }, TypeKind::Row { .. }) if left_type.kind == right_type.kind => {
+                return Err(crate::program::equality::row_comparison_error(
+                    tokens,
+                    comparison_range,
+                    token,
+                    true,
+                ));
+            }
+            (left, right)
+                if let Some(common) = left.common_numeric_operand(right)
+                    && (has_column || matches!(common, TypeKind::Integer { signed: true, .. })) =>
+            {
+                common.clone()
+            }
+            (left, right) if has_column && left == right && left.supports_direct_comparison() => {
+                left.clone()
+            }
+            (TypeKind::Null {}, other) | (other, TypeKind::Null {})
+                if has_column && other.supports_direct_comparison() =>
+            {
+                other.clone()
+            }
+            (left @ TypeKind::Character { .. }, right @ TypeKind::Character { .. })
+            | (left @ TypeKind::Binary { .. }, right @ TypeKind::Binary { .. })
+            | (left @ TypeKind::Time { .. }, right @ TypeKind::Time { .. })
+            | (left @ TypeKind::Timestamp { .. }, right @ TypeKind::Timestamp { .. })
+                if has_column =>
+            {
+                let mut kind = left.clone();
+                crate::program::literal_type::widen(&mut kind, right)?;
+                kind
+            }
+            _ => {
+                return Err(unsupported(
+                    "comparison requires compatible scalar operands",
+                ));
+            }
+        };
+        let same_type = lhs.value.ty() == rhs.value.ty();
+        let text_conversion = matches!(
+            common,
+            TypeKind::Character {
+                fixed: false,
+                length: Precision::Unspecified,
+                ..
+            }
+        ) && matches!(left_type.kind, TypeKind::Character { .. })
+            && matches!(right_type.kind, TypeKind::Character { .. });
+        let equality = matches!(token, "=" | "<>");
+        let collection = matches!(common, TypeKind::Map { .. } | TypeKind::Array { .. });
+        let common = if collection {
+            let ty = if matches!(left_type.kind, TypeKind::Null {}) {
+                rhs.value.ty()
+            } else {
+                lhs.value.ty()
+            };
+            let (normalized, has_row) = collection::comparison_type(types, ty)?;
+            if has_row && !equality {
+                return Err(crate::program::equality::row_comparison_error(
+                    tokens,
+                    comparison_range,
+                    token,
+                    false,
+                ));
+            }
+            normalized
+        } else {
+            common
+        };
+        if !text_conversion || equality {
+            let rex_position = (text_conversion || collection && same_type).then_some(&position);
+            lhs.widen(types, &common, rex_position, left, tokens, spelling)?;
+            rhs.widen(types, &common, rex_position, right, tokens, spelling)?;
         }
         let pretty = format!("{} {token} {}", lhs.pretty, rhs.pretty);
         let diagnostic = format!("({} {token} {})", lhs.diagnostic, rhs.diagnostic);
-        let position = ObjectPosition::user(tokens.arithmetic_position(left, right, enclosing)?);
+        if matches!(lhs.value, TableOperand::Null(_)) || matches!(rhs.value, TableOperand::Null(_))
+        {
+            if context == Context::Filter {
+                return Ok(if arithmetic.reduce_constants {
+                    Predicate::Constant {
+                        value: false,
+                        pretty,
+                        diagnostic,
+                    }
+                } else {
+                    Predicate::Expression {
+                        value: super::conjunction::literal(types, false),
+                        pretty,
+                        diagnostic,
+                    }
+                });
+            }
+            if arithmetic.reduce_constants {
+                return Ok(Predicate::Expression {
+                    value: ProjectValue::Null(insert_type(types, boolean(true))),
+                    pretty,
+                    diagnostic,
+                });
+            }
+        }
+        if arithmetic.reduce_constants
+            && let Some(value) = simplify_boolean(key, &lhs.value, &rhs.value, types)
+        {
+            return Ok(match value {
+                ProjectValue::Literal {
+                    value: LiteralValue::Boolean { value },
+                    ..
+                } => Predicate::Constant {
+                    value,
+                    pretty,
+                    diagnostic,
+                },
+                value => Predicate::Expression {
+                    value,
+                    pretty,
+                    diagnostic,
+                },
+            });
+        }
         let (key, arguments, nullable) = match (&lhs.value, &rhs.value) {
             (TableOperand::Integer { value: a, .. }, TableOperand::Integer { value: b, .. })
                 if arithmetic.reduce_constants =>
@@ -302,7 +415,7 @@ impl<'a> Comparison<'a> {
             }
             (a, b) if arithmetic.reduce_constants && super::conjunction::same_operand(a, b) => {
                 let equal = compare(key, std::cmp::Ordering::Equal).expect("bound comparison");
-                if lhs.nullable && context == Context::Scalar {
+                if left_nullable && context == Context::Scalar {
                     let ty = insert_type(types, boolean(true));
                     let test = ProjectValue::Call {
                         registry: CALCITE,
@@ -331,7 +444,7 @@ impl<'a> Comparison<'a> {
                         diagnostic,
                     });
                 }
-                if !equal || !lhs.nullable {
+                if !equal || !left_nullable {
                     return Ok(Predicate::Constant {
                         value: equal,
                         pretty,
@@ -343,7 +456,7 @@ impl<'a> Comparison<'a> {
             _ => (
                 key,
                 vec![lhs.value, rhs.value],
-                lhs.nullable || rhs.nullable,
+                left_nullable || right_nullable,
             ),
         };
         Ok(Predicate::Expression {
@@ -401,6 +514,47 @@ pub(in crate::program) fn constant(
     }))
 }
 
+/// Evaluating at both Boolean endpoints gives either the original input,
+/// its negation, or a constant. The last rewrite requires a non-null input.
+fn simplify_boolean(
+    key: &str,
+    lhs: &TableOperand,
+    rhs: &TableOperand,
+    types: &TypeTable,
+) -> Option<ProjectValue> {
+    let (column, literal, reverse) = match (lhs, rhs) {
+        (TableOperand::Column(c), TableOperand::Computed(literal)) => (c, literal, false),
+        (TableOperand::Computed(literal), TableOperand::Column(c)) => (c, literal, true),
+        _ => return None,
+    };
+    let ProjectValue::Literal {
+        value: LiteralValue::Boolean { value },
+        ..
+    } = literal.as_ref()
+    else {
+        return None;
+    };
+    let evaluate = |input: bool| {
+        let order = input.cmp(value);
+        compare(key, if reverse { order.reverse() } else { order })
+    };
+    match (evaluate(false)?, evaluate(true)?) {
+        (false, true) => Some(ProjectValue::Column(*column)),
+        (true, false) => Some(ProjectValue::Call {
+            registry: CALCITE,
+            key: "SqlStdOperatorTable.NOT",
+            arguments: vec![TableOperand::Column(*column)],
+            ty: column.ty,
+            position: ObjectPosition::Absent {},
+        }),
+        (value, _) if !types.types[column.ty.0 as usize].nullable => Some(ProjectValue::Literal {
+            ty: column.ty,
+            value: LiteralValue::Boolean { value },
+        }),
+        _ => None,
+    }
+}
+
 fn compare(key: &str, ordering: std::cmp::Ordering) -> Option<bool> {
     Some(match key {
         "SqlStdOperatorTable.EQUALS" => ordering.is_eq(),
@@ -449,7 +603,7 @@ pub(in crate::program::table) fn evaluate_known(
         _ => None,
     };
     let (left_number, right_number) = (number(left), number(right));
-    let result = match (left_number, right_number) {
+    let result = match (&left_number, &right_number) {
         (Some(KnownValue::Null(_)), _) | (_, Some(KnownValue::Null(_))) => {
             if !truth_test {
                 return Some(ProjectValue::Null(*ty));
@@ -459,7 +613,7 @@ pub(in crate::program::table) fn evaluate_known(
         (
             Some(KnownValue::Integer { value: a, .. }),
             Some(KnownValue::Integer { value: b, .. }),
-        ) => compare(key, a.cmp(&b))?,
+        ) => compare(key, a.cmp(b))?,
         _ if truth_test => {
             let argument = |operand: &TableOperand, number: Option<KnownValue>| {
                 number.map_or_else(|| operand.clone(), KnownValue::operand)

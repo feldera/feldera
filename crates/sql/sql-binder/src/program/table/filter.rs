@@ -195,7 +195,7 @@ pub(super) fn bind_integer_bounds(
             arithmetic,
             parens,
             spelling,
-            comparison::Context::Match,
+            comparison::Context::Filter,
         )? {
             Predicate::Expression {
                 value,
@@ -493,7 +493,7 @@ fn bind_predicate(
                         &arithmetic,
                         depth,
                         spelling,
-                        comparison::Context::Match,
+                        comparison::Context::Filter,
                     )
             };
             return comparison(left)?.intersect(comparison(right)?, range::Context::Filter);
@@ -505,7 +505,7 @@ fn bind_predicate(
                 &arithmetic,
                 enclosing,
                 spelling,
-                comparison::Context::Match,
+                comparison::Context::Filter,
             );
         }
         _ => return Err(unsupported("predicate outside the table filter slice")),

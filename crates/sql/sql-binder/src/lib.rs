@@ -52,7 +52,7 @@ enum DiagnosticSpan {
     Expression,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct CompilerDiagnostic {
     warning: bool,
     error_type: String,

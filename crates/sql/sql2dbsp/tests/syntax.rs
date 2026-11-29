@@ -4220,3 +4220,114 @@ fn warning_promotion_preserves_validation_order() {
         "DECIMAL precision and scale unspecified"
     );
 }
+
+#[test]
+fn comparison_warnings_follow_the_view_and_survive_constant_reduction() {
+    let sql = "CREATE TABLE t(a DOUBLE, b DOUBLE NOT NULL);
+CREATE VIEW v AS SELECT b <> b AS p FROM t;
+CREATE VIEW w AS SELECT DISTINCT a, a=b AS q FROM t;";
+    for level in ["0", "2"] {
+        let out = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let s1: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let warnings = s1["diagnostics"]["before"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b["messages"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 3);
+        for (warning, (prefix, line)) in
+            warnings
+                .iter()
+                .zip([("'<>'", 2), ("'DISTINCT'", 3), ("'='", 3)])
+        {
+            assert!(warning["message"].as_str().unwrap().starts_with(prefix));
+            assert_eq!(warning["range"]["start"]["line"], line);
+            assert_eq!(warning["context"]["start"]["line"], line);
+        }
+    }
+}
+
+#[test]
+fn comparison_coercions_preserve_ordered_strings_and_temporal_source_ranges() {
+    let sql = "CREATE TABLE t(s VARCHAR, dt TIME(3)); CREATE VIEW v AS SELECT
+'abc' < s AS ordered, 'abc' = s AS equal, TIME '01:02:03.123' < dt AS earlier FROM t;";
+    let out = invoke_with_args(&["-O", "0", "--emit-s1", "-"], sql);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s1: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let graph = &s1["expressions"];
+    let projections = graph["relation_uses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|r| r["roots"].as_array().filter(|v| v.len() == 3))
+        .unwrap();
+    let expression = |id: &serde_json::Value| &graph["expressions"][id.as_u64().unwrap() as usize];
+    for (root, fixed) in projections.iter().zip([true, false]) {
+        let arg = expression(&expression(root)["kind"]["arguments"][0]);
+        assert_eq!(
+            s1["table"]["type_table"]["types"][arg["ty"].as_u64().unwrap() as usize]["kind"]["fixed"],
+            fixed
+        );
+    }
+    let temporal = expression(&projections[2]);
+    assert_eq!(
+        temporal["position"]["position"]["column"],
+        sql.lines().nth(1).unwrap().find("TIME").unwrap() + 1
+    );
+}
+
+#[test]
+fn ordering_arrays_of_records_reports_the_source_comparison() {
+    let sql = "CREATE TABLE t(a ROW(x INT) ARRAY, b ROW(x INT) ARRAY);\nCREATE VIEW v AS SELECT a < b AS p FROM t;";
+    let preview = invoke("--preview", sql);
+    let result: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let first = &result["messages"][0];
+    assert_eq!(first["error_type"], "Unsupported comparison");
+    assert_eq!(first["start_line_number"], 2);
+    assert_eq!(first["start_column"], 25);
+    assert_eq!(first["end_column"], 29);
+    assert!(
+        first["message"]
+            .as_str()
+            .unwrap()
+            .contains("contain ROW values")
+    );
+}
+
+#[test]
+fn invalid_row_comparisons_keep_all_warnings_before_plan_errors() {
+    let sql = "CREATE TABLE t(a ROW(x DOUBLE), b ROW(x DOUBLE));\nCREATE VIEW v AS SELECT a=b AS p, a<>b AS q FROM t;";
+    let preview = invoke("--preview", sql);
+    let result: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let actual: Vec<_> = result["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["error_type"].as_str().unwrap(),
+                m["start_column"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("Floating point equality", 25),
+            ("Floating point equality", 35),
+            ("Unsupported comparison", 25),
+            ("Unsupported comparison", 35),
+            ("Compilation error", 0)
+        ]
+    );
+}

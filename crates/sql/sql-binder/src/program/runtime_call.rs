@@ -448,7 +448,9 @@ pub(super) fn over_columns(
                     _ => None,
                 })
                 .collect();
-            if let Some((ty, sql)) = super::composite_null_cast(program, &aliases, expr)? {
+            if let Some((ty, sql)) =
+                super::composite_null_cast(&mut program.table.type_table, &aliases, expr)?
+            {
                 return Ok((TableOperand::Null(ty), sql.pretty, sql.diagnostic));
             }
         }

@@ -248,23 +248,24 @@ impl RowParameter {
         std::mem::replace(&mut self.ty["type"], self.tuple.clone())
     }
 
-    /// A closure returning a field writes the type definition in resultType,
-    /// which the checkpoint reader visits before the parameter tuple.
-    pub(super) fn take_result_type(&mut self, index: usize) -> Result<Value, Error> {
-        let field = self.ty["type"]["tupFields"]
-            .get_mut(index)
-            .ok_or_else(|| Error("result field outside input row".into()))?;
-        let field_ref = reference(field)?;
-        Ok(std::mem::replace(field, field_ref))
-    }
-
     pub(super) fn close(
-        self,
+        mut self,
         ids: &mut Ids,
-        result: Value,
+        mut result: Value,
         body: Value,
         position: Option<&Value>,
     ) -> Result<Value, Error> {
+        // Type-preserving operators such as NOT can return the type of a row
+        // field. Java decodes resultType before the parameter tuple.
+        if let Some(id) = result.get("node") {
+            let definition = self.ty.get_mut("type")
+                .and_then(|ty| ty.get_mut("tupFields"))
+                .and_then(Value::as_array_mut)
+                .and_then(|fields| fields.iter_mut().find(|field| field.get("id") == Some(id)));
+            if let Some(definition) = definition {
+                std::mem::swap(definition, &mut result);
+            }
+        }
         let mut param = ids.generated("DBSPParameter");
         param["type"] = reference(&self.ty)?;
         param["name"] = self.name.into();
