@@ -118,7 +118,8 @@ fn coerce_json_constant(
         return Ok(());
     };
     let argument = &mut program.expressions.expressions[value.root.0 as usize];
-    if let ObjectKind::Literal { literal } = &mut argument.kind
+    if program.context.options.language.optimization_level >= 2
+        && let ObjectKind::Literal { literal } = &mut argument.kind
         && let Some(text) = json_text_literal(&literal.value)
     {
         literal.value = text;

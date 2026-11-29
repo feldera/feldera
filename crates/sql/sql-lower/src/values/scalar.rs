@@ -25,6 +25,10 @@ enum Payload {
 }
 
 impl ScalarLiteral {
+    pub(crate) fn is_null(&self) -> bool {
+        matches!(self.payload, Payload::Null)
+    }
+
     pub(crate) fn resolve(ty: &SqlType, value: &LiteralValue) -> Result<Self, Error> {
         let payload = |class: &str, value: Value, generated: bool| Payload::Value {
             class: class.into(),

@@ -86,6 +86,8 @@ pub enum Engine {
 pub struct CompilationMode<'a> {
     pub engine: Engine,
     pub profile: SqlProfile,
+    /// Calcite's SQL relational optimization level (0, 1 or 2).
+    pub optimization_level: i32,
     pub workspace: Option<WorkspaceOutput<'a>>,
 }
 
@@ -119,6 +121,7 @@ impl Engine {
         CompilationMode {
             engine: self,
             profile: SqlProfile::Batch,
+            optimization_level: 2,
             workspace: None,
         }
         .bind_sql(id, source)
@@ -132,6 +135,7 @@ impl Engine {
         CompilationMode {
             engine: self,
             profile: SqlProfile::Batch,
+            optimization_level: 2,
             workspace: None,
         }
         .bind_submissions(id, submissions)
@@ -161,6 +165,7 @@ impl CompilationMode<'_> {
         let mut prelude = system_program()?;
         let options = &mut prelude.context.options;
         options.io.gen2 = self.engine == Engine::Gen2;
+        options.language.optimization_level = self.optimization_level;
         options.language.incrementalize = self.profile != SqlProfile::Batch;
         if self.profile == SqlProfile::Pipeline {
             options.language.generate_input_for_every_table = true;
@@ -240,6 +245,9 @@ fn bind_statements(
     sql: &str,
     many: bool,
 ) -> Result<Program, Failure> {
+    if !(0..=2).contains(&prelude.context.options.language.optimization_level) {
+        return Err(unsupported("expected SQL optimization level 0, 1 or 2"));
+    }
     match statements {
         [ParsedStatement::Upstream(statement)]
             if matches!(statement.as_ref(), Upstream::CreateView(_)) =>
@@ -333,6 +341,14 @@ fn bind_query(
         return Err(unsupported("subquery exceeds the validation depth"));
     }
     let (with, body) = crate::query_parts(query)?;
+    if program.context.options.language.optimization_level < 2
+        && (with.is_some()
+            || !matches!(body, crate::SetExpr::Select(select) if select.from.is_empty()))
+    {
+        return Err(unsupported(
+            "relational optimizer levels 0 and 1 currently support constant SELECT queries",
+        ));
+    }
     if let Some(with) = with {
         return table::cte::bind(program, with, body, tokens, names, depth + 1);
     }
@@ -378,15 +394,16 @@ fn constant_select(
         .collect::<Result<Vec<_>, _>>()?;
     // The reference executor evaluates a project's reducible expressions in one
     // batch. A checked arithmetic failure leaves every candidate unreduced.
-    let fold = projections.len() == 1
-        || !projections.iter().any(|(expr, _)| {
-            let (inner, _) = without_parentheses(expr);
-            truncation::fold_overflows(inner)
-                || float_predicate::fold_fails(inner)
-                || matches!(inner, super::Expr::BinaryOp { .. })
-                    && super::bind(expr, &scope, 0)
-                        .is_ok_and(|bound| super::constant::runtime_error(&bound))
-        });
+    let fold = program.context.options.language.optimization_level >= 2
+        && (projections.len() == 1
+            || !projections.iter().any(|(expr, _)| {
+                let (inner, _) = without_parentheses(expr);
+                truncation::fold_overflows(inner)
+                    || float_predicate::fold_fails(inner)
+                    || matches!(inner, super::Expr::BinaryOp { .. })
+                        && super::bind(expr, &scope, 0)
+                            .is_ok_and(|bound| super::constant::runtime_error(&bound))
+            }));
     let mut reduced = false;
     for (index, (expr, alias)) in projections.into_iter().enumerate() {
         let ConstantOperand {

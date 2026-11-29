@@ -29,7 +29,6 @@ use sqlparser_064::{
     tokenizer::Span,
 };
 
-// A NULL clock absorbs an interval before either literal enters the Rex graph.
 enum ClockValue {
     Literal(LiteralValue),
     Call(ExprId),
@@ -61,7 +60,7 @@ pub(super) fn bind(
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
     Ok(
-        operand(program, tokens, expr, fold)?.map(|clock| ConstantOperand {
+        operand(program, tokens, expr, fold, None)?.map(|clock| ConstantOperand {
             folded: matches!(clock.value, ClockValue::Literal(_)),
             root: clock.value.emit(program, clock.ty),
             ty: clock.ty,
@@ -76,19 +75,23 @@ fn operand(
     tokens: &DeclarationTokens<'_>,
     expr: &Expr,
     fold: bool,
+    postfix_prefix: Option<Span>,
 ) -> Result<Option<Clock>, Failure> {
     let (inner, enclosing) = without_parentheses(expr);
     let Some(operation) = parts(inner) else {
-        return clock_literal(program, tokens, inner, enclosing);
+        return clock_literal(program, tokens, inner, enclosing, postfix_prefix);
     };
-    let Some(clock) = operand(program, tokens, operation.temporal, fold)? else {
-        return Ok(None);
-    };
-    let (interval, interval_sql, numeric) = projection_literal(operation.interval, fold)?;
     let interval_span = tokens.parenthesized_span(
         tokens.interval_span(operation.interval)?,
         operation.interval_parentheses,
     )?;
+    // Calcite starts a bare postfix cast on the right at the token preceding
+    // the whole infix expression. Parentheses around the cast delimit it.
+    let prefix = operation.interval_first.then_some(interval_span);
+    let Some(clock) = operand(program, tokens, operation.temporal, fold, prefix)? else {
+        return Ok(None);
+    };
+    let (interval, interval_sql, numeric) = projection_literal(operation.interval, fold)?;
     let span = tokens.parenthesized_span(clock.span.union(&interval_span), enclosing)?;
     let bare_postfix = enclosing == 0 && clock.bare_postfix;
     let position = tokens.coordinates(if bare_postfix {
@@ -113,7 +116,11 @@ fn operand(
         "SqlStdOperatorTable.DATETIME_PLUS"
     };
     let value = match time.value {
-        ClockValue::Literal(LiteralValue::Null {}) => ClockValue::Literal(LiteralValue::Null {}),
+        ClockValue::Literal(LiteralValue::Null {})
+            if program.context.options.language.optimization_level >= 2 =>
+        {
+            ClockValue::Literal(LiteralValue::Null {})
+        }
         source => {
             let left = source.emit(program, time.ty);
             let interval_ty =
@@ -144,6 +151,7 @@ fn clock_literal(
     tokens: &DeclarationTokens<'_>,
     expr: &Expr,
     enclosing: usize,
+    postfix_prefix: Option<Span>,
 ) -> Result<Option<Clock>, Failure> {
     match expr {
         Expr::TypedString(typed) if matches!(typed.data_type, DataType::Time(..)) => {
@@ -162,19 +170,7 @@ fn clock_literal(
                 reduction_changed: false,
             }))
         }
-        Expr::Cast {
-            kind: syntax @ (CastKind::Cast | CastKind::DoubleColon),
-            expr: child,
-            data_type: ty @ DataType::Time(..),
-            format: None,
-        } => text_cast(
-            program,
-            tokens,
-            child,
-            ty,
-            *syntax == CastKind::DoubleColon,
-            enclosing,
-        ),
+        Expr::Cast { .. } => text_cast(program, tokens, expr, enclosing, postfix_prefix),
         _ => Ok(None),
     }
 }
@@ -202,11 +198,20 @@ fn call(
 fn text_cast(
     program: &mut Program,
     tokens: &DeclarationTokens<'_>,
-    child: &Expr,
-    data_type: &DataType,
-    postfix: bool,
+    expr: &Expr,
     enclosing: usize,
+    postfix_prefix: Option<Span>,
 ) -> Result<Option<Clock>, Failure> {
+    let Expr::Cast {
+        kind: syntax @ (CastKind::Cast | CastKind::DoubleColon),
+        expr: child,
+        data_type: data_type @ DataType::Time(..),
+        format: None,
+    } = expr
+    else {
+        return Ok(None);
+    };
+    let postfix = *syntax == CastKind::DoubleColon;
     let Ok(input) = Cell::parse(child) else {
         return Ok(None);
     };
@@ -223,12 +228,20 @@ fn text_cast(
     };
     let value = match &input.value {
         LiteralValue::Null {} => Some(LiteralValue::Null {}),
-        // Rex retains the cast if the source has more written fractional digits.
-        LiteralValue::Character { value } => temporal::coerce_text(&kind, value).filter(|_| {
-            value
-                .split_once('.')
-                .is_none_or(|(_, digits)| digits.len() <= precision as usize)
-        }),
+        LiteralValue::Character { value } => {
+            // Rex converts fractional text during binding when its written
+            // precision fits. Whole seconds require the relational reducer.
+            let trimmed = value.trim_matches(|c| c <= ' ');
+            match trimmed.split_once('.') {
+                Some((_, digits)) if digits.len() <= precision as usize => {
+                    temporal::coerce_text(&kind, trimmed)
+                }
+                None if program.context.options.language.optimization_level >= 2 => {
+                    temporal::coerce_text(&kind, value)
+                }
+                _ => None,
+            }
+        }
         _ => return Ok(None),
     };
     let span = if postfix {
@@ -251,7 +264,7 @@ fn text_cast(
     } else {
         let (source, _) = input.emit(program, tokens, child)?;
         let position = tokens.coordinates(if bare_postfix {
-            tokens.include_preceding(span)
+            tokens.include_preceding(postfix_prefix.map_or(span, |prefix| prefix.union(&span)))
         } else {
             span
         })?;

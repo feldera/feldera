@@ -71,10 +71,14 @@ pub fn lower_program(
     system::check_catalog(program, &checkpoint["circuit"])?;
     let options =
         serde_json::to_value(&program.context.options).map_err(|e| Error(e.to_string()))?;
+    if !(0..=2).contains(&program.context.options.language.optimization_level) {
+        return Err(Error("expected SQL optimization level 0, 1 or 2".into()));
+    }
     // Copy options the binder and lowerer handle, and those consumed after S2.
     // The remaining effective options must match the supported system profile.
     for key in [
         "incrementalize",
+        "optimizationLevel",
         "generateInputForEveryTable",
         "ignoreOrderBy",
         "streaming",

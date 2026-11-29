@@ -1264,16 +1264,27 @@ impl Computed {
             }
             Call::Temporal(ref call) => call.lower(ids, self, parameter)?,
             Call::TimeInterval {
+                interval: Operand::Literal(ref value),
+                ..
+            } if value.value.is_null() => datetime_constructor::null_time(ids),
+            Call::TimeInterval {
                 ref time,
                 ref interval,
                 opcode,
             } => {
-                let mut expr = ids.node("DBSPTimeAddSub", &self.position);
-                expr["type"] = self.result.node(ids);
-                expr["left"] = time.lower(ids, parameter)?;
-                expr["right"] = interval.lower(ids, parameter)?;
-                expr["opcode"] = opcode.wire_name().into();
-                expr
+                // makeBinaryExpression applies strict NULL propagation after
+                // lowering its operands, even when relational folding is off.
+                let left = time.lower(ids, parameter)?;
+                if left["class"] == "DBSPTimeLiteral" && left.get("value").is_none() {
+                    left
+                } else {
+                    let mut expr = ids.node("DBSPTimeAddSub", &self.position);
+                    expr["type"] = self.result.node(ids);
+                    expr["left"] = left;
+                    expr["right"] = interval.lower(ids, parameter)?;
+                    expr["opcode"] = opcode.wire_name().into();
+                    expr
+                }
             }
             Call::DatetimeConstructor(ref call) => call.lower(ids, self, parameter)?,
             Call::Json(ref call) => call.lower(ids, self, parameter)?,

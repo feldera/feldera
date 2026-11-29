@@ -84,7 +84,10 @@ impl<'a> FloatCast<'a> {
         if value.is_none() && !matches!(self.literal.value, LiteralValue::Character { .. }) {
             return Err(unsupported("unsupported literal cast to REAL or DOUBLE"));
         }
-        let reduced = (fold || nullable) && value.is_some();
+        // Rex represents a cast of an approximate numeric literal at the
+        // requested precision before the relational constant-folding pass.
+        let approximate = matches!(self.literal.kind, TypeKind::Float { .. });
+        let reduced = (fold || nullable || approximate) && value.is_some();
         let root = match value.filter(|_| reduced) {
             Some(value) => graph::append_literal(program, ty, value),
             None => {

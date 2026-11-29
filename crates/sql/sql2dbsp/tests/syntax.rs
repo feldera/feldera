@@ -586,6 +586,91 @@ fn binding_submissions_preserves_the_api_source_and_batch_boundary() {
 }
 
 #[test]
+fn constant_folding_respects_the_sql_optimization_level() {
+    let sql = "CREATE VIEW v AS SELECT 1 + 2 AS x;";
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let s1: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let options = &s1["context"]["options"]["languageOptions"];
+        assert_eq!(options["optimizationLevel"], level.parse::<i32>().unwrap());
+        let relations = s1["properties"]["relations"].as_array().unwrap();
+        let project = relations.iter().any(|r| r["fields"]["kind"] == "project");
+        let operators = s1["expressions"]["operator_objects"].as_array().unwrap();
+        let plus = operators
+            .iter()
+            .any(|op| op["key"] == "SqlStdOperatorTable.CHECKED_PLUS");
+        assert_eq!(project, level != "2");
+        assert_eq!(plus, level != "2");
+        let direct = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        let replay = invoke_with_args(&["--lower-s1", "test", "abi", "-"], &s1.to_string());
+        assert!(direct.status.success() && replay.status.success());
+        assert_eq!(direct.stdout, replay.stdout);
+    }
+    assert_eq!(
+        invoke_with_args(&["-O", "3", "--emit-s1", "-"], sql)
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn time_casts_and_null_arithmetic_with_relational_folding_disabled() {
+    let sql = "CREATE VIEW v AS SELECT INTERVAL '1' HOUR + '12:34:56'::TIME AS a, \
+               CAST(' 12:34:56.10 ' AS TIME(2)) AS b, \
+               CAST(NULL AS TIME) - INTERVAL '1' MINUTE AS c;";
+    let bound = invoke_with_args(&["-O", "1", "--emit-s1", "-"], sql);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let s1: serde_json::Value = serde_json::from_slice(&bound.stdout).unwrap();
+    let expressions = s1["expressions"]["expressions"].as_array().unwrap();
+    let operators = s1["expressions"]["operator_objects"].as_array().unwrap();
+    let call = |key: &str| {
+        expressions
+            .iter()
+            .find(|e| {
+                e["kind"]["operator"]
+                    .as_u64()
+                    .is_some_and(|id| operators[id as usize]["key"] == key)
+            })
+            .unwrap()
+    };
+    let cast = call("SqlStdOperatorTable.CAST");
+    assert_eq!(
+        cast["position"]["position"]["column"],
+        sql.find("SELECT").unwrap() + 1
+    );
+    assert!(expressions.iter().any(|e| e["kind"]["literal"]["value"]
+        ["nanoseconds_since_midnight"]
+        == 45_296_100_000_000_u64));
+    call("SqlStdOperatorTable.MINUS_DATE");
+    let lowered = invoke_with_args(&["--lower-s1", "test", "abi", "-"], &s1.to_string());
+    assert!(
+        lowered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+    let s2: serde_json::Value = serde_json::from_slice(&lowered.stdout).unwrap();
+    let fields = &s2["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap()["function"]["body"]["fields"];
+    assert_eq!(fields[0]["class"], "DBSPTimeAddSub");
+    assert_eq!(fields[2]["class"], "DBSPTimeLiteral");
+    assert!(fields[2].get("value").is_none());
+}
+
+#[test]
 fn lower_submissions_preserves_runtime_options_and_streaming_sources() {
     use serde_json::{Value, json};
 

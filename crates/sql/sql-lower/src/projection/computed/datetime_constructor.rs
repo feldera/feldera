@@ -136,12 +136,7 @@ impl DatetimeConstructor {
         row: &mut RowParameter,
     ) -> Result<Value, Error> {
         match &self.emission {
-            Emission::NullTime => Ok(null_literal(
-                ids,
-                CircuitType::Time,
-                "TIME",
-                "DBSPTimeLiteral",
-            )),
+            Emission::NullTime => Ok(null_time(ids)),
             Emission::NullTimestamp => Ok(null_literal(
                 ids,
                 CircuitType::Timestamp,
@@ -211,6 +206,10 @@ fn argument_cast(
         (TypeKind::Decimal { .. }, true) => Ok((None, "SqlDecimal")),
         _ => Ok((runtime_i32_cast(ty)?, "i32")),
     }
+}
+
+pub(super) fn null_time(ids: &mut Ids) -> Value {
+    null_literal(ids, CircuitType::Time, "TIME", "DBSPTimeLiteral")
 }
 
 fn null_literal(ids: &mut Ids, kind: CircuitType, code: &str, class: &str) -> Value {

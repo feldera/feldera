@@ -18,8 +18,8 @@ use std::{
 
 const USAGE: &str =
     "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --preview | --schema | --emit-plan) FILE
-       sql2dbsp [--engine classic|gen2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions) FILE
-       sql2dbsp [--engine classic|gen2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
+       sql2dbsp [--engine classic|gen2] [-O 0|1|2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions) FILE
+       sql2dbsp [--engine classic|gen2] [-O 0|1|2] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --lower-submissions PRODUCER RUNTIME_ABI REQUEST.json
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
@@ -88,6 +88,7 @@ impl<'a> Command<'a> {
     fn parse(args: &'a [OsString]) -> Option<(Self, &'a OsStr)> {
         let mut remaining = args;
         let mut engine = None;
+        let mut optimization_level = None;
         let mut profile = None;
         let mut workspace = None;
         loop {
@@ -102,6 +103,14 @@ impl<'a> Command<'a> {
                 }
                 [flag, rest @ ..] if flag == "-i" && profile.is_none() => {
                     profile = Some(SqlProfile::Incremental);
+                    remaining = rest;
+                }
+                [flag, value, rest @ ..] if flag == "-O" && optimization_level.is_none() => {
+                    let level = value.to_str()?.parse().ok()?;
+                    if !(0..=2).contains(&level) {
+                        return None;
+                    }
+                    optimization_level = Some(level);
                     remaining = rest;
                 }
                 [flag, rest @ ..] if flag == "--pipeline-profile" && profile.is_none() => {
@@ -132,6 +141,7 @@ impl<'a> Command<'a> {
         let compilation = CompilationMode {
             engine: engine.unwrap_or(Engine::Gen2),
             profile: profile.unwrap_or(SqlProfile::Batch),
+            optimization_level: optimization_level.unwrap_or(2),
             workspace,
         };
         match remaining {
