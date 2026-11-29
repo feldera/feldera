@@ -1,4 +1,4 @@
-//! ARRAY_SLICE is a Feldera runtime function. Even constant arguments can raise a runtime error.
+//! Bind calls that Feldera retains for evaluation by the SQL runtime.
 
 use crate::{
     Expr, Failure,
@@ -13,55 +13,63 @@ use crate::{
     unsupported,
 };
 use feldera_sql_rel_model::{
-    TypeId, TypeTable,
-    expression_objects::ObjectPosition,
-    operators::{ARRAY_SLICE_KEY, OperatorObject, array_slice_result},
-    program::Program,
-    relation_metadata::Coordinates,
+    TypeId, TypeTable, expression_objects::ObjectPosition, operators::RuntimeFunction,
+    program::Program, relation_metadata::Coordinates,
 };
 
-fn arguments<'a>(args: &[&'a Expr]) -> Result<[&'a Expr; 3], Failure> {
+fn arguments<'a>(function: RuntimeFunction, args: &[&'a Expr]) -> Result<[&'a Expr; 3], Failure> {
     args.try_into()
-        .map_err(|_| unsupported("ARRAY_SLICE requires an array, start and length"))
+        .map_err(|_| unsupported(format!("{} expects three arguments", function.name())))
 }
 
-fn result_type(types: &mut TypeTable, args: [TypeId; 3]) -> Result<TypeId, Failure> {
-    let ty = array_slice_result(types, args)
-        .ok_or_else(|| unsupported("ARRAY_SLICE expects an ARRAY and two integers"))?;
+fn result_type(
+    function: RuntimeFunction,
+    types: &mut TypeTable,
+    args: [TypeId; 3],
+) -> Result<TypeId, Failure> {
+    let ty = function
+        .result(types, args)
+        .ok_or_else(|| unsupported(format!("invalid argument types for {}", function.name())))?;
     Ok(graph::insert_type(types, ty))
 }
 
-fn display([array, start, len]: [&str; 3]) -> String {
-    format!("ARRAY_SLICE({array}, {start}, {len})")
+fn display(function: RuntimeFunction, [first, second, third]: [&str; 3]) -> String {
+    format!("{}({first}, {second}, {third})", function.name())
 }
 
-pub(in crate::program) fn bind(
+pub(super) fn bind(
+    function: RuntimeFunction,
     program: &mut Program,
     args: &[&Expr],
     position: Coordinates,
     mut operand: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
-    let [array, start, length] = arguments(args)?;
+    let [first, second, third] = arguments(function, args)?;
     let values = [
-        operand(program, array)?,
-        operand(program, start)?,
-        operand(program, length)?,
+        operand(program, first)?,
+        operand(program, second)?,
+        operand(program, third)?,
     ];
     let ty = result_type(
+        function,
         &mut program.table.type_table,
         values.each_ref().map(|v| v.ty),
     )?;
     let root = graph::append_constant_call(
         program,
-        OperatorObject::array_slice(),
+        function.operator(),
         values.iter().map(|v| v.root).collect(),
         ty,
         ObjectPosition::user(position),
     );
     let mut sql = SqlDisplay::atom(display(
+        function,
         values.each_ref().map(|v| v.display.pretty.as_str()),
     ));
-    sql.diagnostic = display(values.each_ref().map(|v| v.display.diagnostic.as_str()));
+    sql.diagnostic = display(
+        function,
+        values.each_ref().map(|v| v.display.diagnostic.as_str()),
+    );
     Ok(ConstantOperand {
         root,
         ty,
@@ -71,17 +79,16 @@ pub(in crate::program) fn bind(
     })
 }
 
-pub(in crate::program) fn over_columns(
+pub(super) fn over_columns(
+    function: RuntimeFunction,
     types: &mut TypeTable,
     args: &[&Expr],
     column: impl Fn(&Expr) -> Result<ProjectInput, Failure>,
     render: impl Fn(ProjectInput) -> (String, String),
     position: Coordinates,
 ) -> Result<(ProjectValue, String, String), Failure> {
-    let [array, start, length] = arguments(args)?;
-    let input = column(array)?;
-    let (array_sql, array_diagnostic) = render(input);
-    let mut index = |expr: &Expr| {
+    let [first, second, third] = arguments(function, args)?;
+    let mut operand = |expr: &Expr| {
         let (expr, _) = without_parentheses(expr);
         if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             let field = column(expr)?;
@@ -100,18 +107,19 @@ pub(in crate::program) fn over_columns(
             sql.diagnostic,
         ))
     };
-    let (start, start_sql, start_diagnostic) = index(start)?;
-    let (len, len_sql, len_diagnostic) = index(length)?;
-    let ty = result_type(types, [input.ty, start.ty(), len.ty()])?;
+    let values = [operand(first)?, operand(second)?, operand(third)?];
+    let ty = result_type(function, types, values.each_ref().map(|(v, _, _)| v.ty()))?;
+    let pretty = display(function, values.each_ref().map(|(_, sql, _)| sql.as_str()));
+    let diagnostic = display(function, values.each_ref().map(|(_, _, sql)| sql.as_str()));
     Ok((
         ProjectValue::Call {
             registry: FELDERA,
-            key: ARRAY_SLICE_KEY,
-            arguments: vec![TableOperand::Column(input), start, len],
+            key: function.key(),
+            arguments: values.into_iter().map(|(value, _, _)| value).collect(),
             ty,
             position: ObjectPosition::user(position),
         },
-        display([&array_sql, &start_sql, &len_sql]),
-        display([&array_diagnostic, &start_diagnostic, &len_diagnostic]),
+        pretty,
+        diagnostic,
     ))
 }

@@ -6,6 +6,7 @@ mod equality;
 mod extract;
 mod graph;
 mod insert;
+mod integer_cast;
 mod interval;
 mod literal;
 mod literal_type;
@@ -14,6 +15,7 @@ mod names;
 mod order;
 mod pattern;
 mod rounding;
+mod runtime_call;
 mod settings;
 mod source;
 mod split;
@@ -452,6 +454,9 @@ fn constant_operand(
         });
     }
 
+    if let Some(operand) = integer_cast::unsigned_literal(program, tokens, expr)? {
+        return Ok(operand);
+    }
     if fold && let Some(operand) = string_cast::projection(program, expr, tokens)? {
         return Ok(operand);
     }
@@ -638,13 +643,19 @@ fn constant_call(
     if name == "SPLIT" {
         return split::bind(program, &arguments, tokens, position()?, fold).map(Some);
     }
-    if name == "ARRAY_SLICE" {
-        return array::slice::bind(program, &arguments, position()?, |program, arg| {
-            if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
-                return Ok(cast);
-            }
-            constant_operand(program, scope, tokens, aliases, arg, fold)
-        })
+    if let Some(function) = feldera_sql_rel_model::operators::RuntimeFunction::named(&name) {
+        return runtime_call::bind(
+            function,
+            program,
+            &arguments,
+            position()?,
+            |program, arg| {
+                if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
+                    return Ok(cast);
+                }
+                constant_operand(program, scope, tokens, aliases, arg, fold)
+            },
+        )
         .map(Some);
     }
     if let Some(function) = feldera_sql_rel_model::operators::Truncation::named(&name) {

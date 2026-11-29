@@ -119,8 +119,11 @@ pub(super) fn projection(
                     tokens,
                     tokens.call_position(function.name.span(), 0)?,
                 )?
-            } else if name == "ARRAY_SLICE" {
-                crate::program::array::slice::over_columns(
+            } else if let Some(runtime) =
+                feldera_sql_rel_model::operators::RuntimeFunction::named(&name)
+            {
+                crate::program::runtime_call::over_columns(
+                    runtime,
                     types,
                     &arguments,
                     argument,

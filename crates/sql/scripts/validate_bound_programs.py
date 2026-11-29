@@ -429,6 +429,21 @@ EXTRACT_CASES = {
     "extract_unreduced": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM DATE '2000-01-01'), 3/0;",
 }
 
+MAKE_DATE_CASES = {
+    "make_date_literals": "CREATE VIEW v AS SELECT MAKE_DATE(2000, 2, 29), MAKE_DATE(1900, 2, 29),"
+                          " MAKE_DATE(0, 2, 30), MAKE_DATE(-2, 2, 29);",
+    "make_date_nullable_columns": "CREATE TABLE t(y INT, m TINYINT NOT NULL, d BIGINT);"
+                                  " CREATE VIEW v AS SELECT MAKE_DATE(y,m,d) AS dt FROM t;",
+    "make_date_mixed_columns": "CREATE TABLE t(y INT NOT NULL, m INT UNSIGNED);"
+                               " CREATE VIEW v AS SELECT MAKE_DATE(y,1,1), MAKE_DATE(y,m,1) FROM t;",
+    "make_date_unsigned_year": "CREATE VIEW v AS SELECT MAKE_DATE(CAST(2020 AS UNSIGNED),1,1),"
+                               " MAKE_DATE(3::SMALLINT UNSIGNED,10,10);",
+    "unsigned_literal_casts": "CREATE VIEW v AS SELECT (CAST((2020) AS INTEGER UNSIGNED)),"
+                              " CAST(1 AS BIGINT UNSIGNED), CAST(123 AS TINYINT UNSIGNED);",
+    "make_date_nulls": "CREATE VIEW v AS SELECT MAKE_DATE(CAST(1 AS SMALLINT), CAST(1 AS BIGINT), NULL),"
+                       " MAKE_DATE(2020,1,CAST(NULL AS INTEGER));",
+}
+
 TIMESTAMP_DIFF_CASES = {
     **{f"datediff_{unit.lower()}": f"CREATE VIEW v AS SELECT DATEDIFF({unit}, DATE '2020-02-29', DATE '2019-03-01') AS d;"
        for unit in ("YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR",
@@ -740,6 +755,7 @@ CASES = {
     **ROUNDING_CASES,
     **TEMPORAL_TEXT_CASES,
     **LITERAL_ARRAY_CASES,
+    **MAKE_DATE_CASES,
     **TIMESTAMP_DIFF_CASES,
     **EXTRACT_CASES,
     **TEMPORAL_TRUNCATION_CASES,

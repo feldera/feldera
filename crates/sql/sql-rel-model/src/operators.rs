@@ -150,6 +150,74 @@ pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
 
+pub const MAKE_DATE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$MakeDateFunction#make_date";
+
+/// Feldera scalar calls that keep their validated argument types until runtime lowering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeFunction {
+    ArraySlice,
+    MakeDate,
+}
+
+impl RuntimeFunction {
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "ARRAY_SLICE" => Some(Self::ArraySlice),
+            "MAKE_DATE" => Some(Self::MakeDate),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ArraySlice => "ARRAY_SLICE",
+            Self::MakeDate => "MAKE_DATE",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ArraySlice => ARRAY_SLICE_KEY,
+            Self::MakeDate => MAKE_DATE_KEY,
+        }
+    }
+
+    pub fn operator(self) -> OperatorObject {
+        OperatorObject::Builtin {
+            registry: "feldera-s1-builtins".into(),
+            registry_version: "1".into(),
+            key: self.key().into(),
+        }
+    }
+
+    pub fn result(
+        self,
+        types: &TypeTable,
+        arguments: [TypeId; 3],
+    ) -> Option<crate::types::SqlType> {
+        use crate::types::{SqlType, TypeKind};
+        match self {
+            Self::ArraySlice => array_slice_result(types, arguments),
+            Self::MakeDate => {
+                for id in arguments {
+                    if !matches!(
+                        types.types.get(id.0 as usize)?.kind,
+                        TypeKind::Integer { .. } | TypeKind::Null {}
+                    ) {
+                        return None;
+                    }
+                }
+                // An invalid calendar date returns NULL even with three required inputs.
+                Some(SqlType {
+                    kind: TypeKind::Date {},
+                    nullable: true,
+                    origin: Origin::Absent {},
+                })
+            }
+        }
+    }
+}
+
 /// Feldera's three-argument ARRAY_SLICE retains the input element type.
 pub fn array_slice_result(
     types: &TypeTable,
@@ -176,11 +244,7 @@ pub fn array_slice_result(
 
 impl OperatorObject {
     pub fn array_slice() -> Self {
-        Self::Builtin {
-            registry: "feldera-s1-builtins".into(),
-            registry_version: "1".into(),
-            key: ARRAY_SLICE_KEY.into(),
-        }
+        RuntimeFunction::ArraySlice.operator()
     }
 
     pub fn empty_array() -> Self {

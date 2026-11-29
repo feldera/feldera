@@ -1,5 +1,8 @@
 //! Scalar calls over fields of a projected row.
 
+mod make_date;
+use make_date::MakeDate;
+
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
     date_diff::DateDiff,
@@ -19,7 +22,7 @@ use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
-    operators::{OperatorObject, Truncation, ABS_KEY, SIGN_KEY},
+    operators::{OperatorObject, Truncation, ABS_KEY, MAKE_DATE_KEY, SIGN_KEY},
     program::Program,
     types::{FloatFlavor, Precision, TimeZone, TypeKind},
     ValidationLimits,
@@ -152,6 +155,7 @@ enum Call {
         widening: Option<WidenOperand>,
     },
     DateDiff(Box<DateDiff>),
+    MakeDate(Box<MakeDate>),
     TimeInterval {
         time: Operand,
         interval: Operand,
@@ -293,12 +297,35 @@ impl Computed {
                     child_depth,
                 )?))
             }
+            ("feldera-s1-builtins", MAKE_DATE_KEY, &[year, month, day]) => {
+                Call::MakeDate(Box::new(MakeDate::resolve(
+                    program,
+                    [year, month, day],
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
             ("calcite-s1-fixture", "SqlLibraryOperators.DATEDIFF", &[unit, start, end]) => {
                 Call::DateDiff(Box::new(DateDiff::resolve(
                     program,
                     [unit, start, end],
                     result,
                 )?))
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
+                if matches!(result.kind, TypeKind::Integer { signed: false, .. })
+                    && !result.nullable
+                    && matches!(
+                        program.expressions.expressions[arg.0 as usize].kind,
+                        ObjectKind::Literal { .. }
+                    ) =>
+            {
+                Call::Cast {
+                    argument: Operand::Integer(SignedInteger::resolve(program, arg)?),
+                    sql_type: crate::values::type_name::render(&program.table.type_table, expr.ty)?,
+                    required: true,
+                }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
                 if let ObjectKind::InputRef { object } =
@@ -720,6 +747,7 @@ impl Computed {
                 let symbol = if opcode == BinaryOp::Add { '+' } else { '-' };
                 format!("{symbol}({}, {})", time.digest(), interval.digest())
             }
+            Call::MakeDate(ref call) => call.digest(),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
             Call::TextFunction(ref call) => call.render(false),
@@ -811,6 +839,7 @@ impl Computed {
                     interval.sql(column, 0)?
                 )
             }
+            Call::MakeDate(ref call) => call.sql(column)?,
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
             Call::TextFunction(ref call) => call.render(true),
@@ -953,6 +982,7 @@ impl Computed {
                 expr["opcode"] = opcode.wire_name().into();
                 expr
             }
+            Call::MakeDate(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,

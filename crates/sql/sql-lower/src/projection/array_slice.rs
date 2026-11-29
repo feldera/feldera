@@ -15,7 +15,6 @@ use feldera_sql_rel_model::{
     expressions::ExprId,
     operators::array_slice_result,
     program::Program,
-    types::{IntegerWidth, TypeKind},
 };
 use serde_json::Value;
 
@@ -108,20 +107,7 @@ impl ArraySlice {
         }
         let index = |id| {
             let input = &types.types[source_type(id).0 as usize];
-            let integer = TypeKind::Integer {
-                width: IntegerWidth::I32,
-                signed: true,
-            };
-            let target = if input.kind == integer {
-                None
-            } else {
-                Some(ColumnLayout::scalar(
-                    &feldera_sql_rel_model::types::SqlType {
-                        kind: integer,
-                        ..input.clone()
-                    },
-                )?)
-            };
+            let target = crate::integer::runtime_i32_cast(input)?;
             Ok::<_, Error>((Argument::resolve(program, id)?, target))
         };
         let result = types

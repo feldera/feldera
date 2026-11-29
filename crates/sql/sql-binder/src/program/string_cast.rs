@@ -64,7 +64,7 @@ fn cast(expr: &Expr, tokens: &DeclarationTokens) -> Result<Option<FoldedString>,
         let position = if matches!(kind, CastKind::Cast) {
             tokens.cast_position(expr.span(), enclosing)?
         } else {
-            tokens.postfix_character_cast_position(expr, enclosing)?
+            tokens.postfix_cast_position(expr, enclosing)?
         };
         return Err(tokens.compilation_error(position, message));
     }

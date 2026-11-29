@@ -460,7 +460,7 @@ impl<'a> DeclarationTokens<'a> {
 
     /// The postfix CAST span omits its target in sqlparser. Calcite starts a bare
     /// postfix cast at the preceding token. Wrapping parentheses supply their own range.
-    pub(super) fn postfix_character_cast_position(
+    pub(super) fn postfix_cast_position(
         &self,
         operand: &Expr,
         enclosing: usize,
@@ -495,8 +495,8 @@ impl<'a> DeclarationTokens<'a> {
             return Err(unsupported("missing postfix cast target"));
         }
         let (last, rest) = match rest {
-            [varying, rest @ ..] if matches!(&varying.token, Token::Word(w) if w.keyword == Keyword::VARYING) => {
-                (varying, rest)
+            [modifier, rest @ ..] if matches!(&modifier.token, Token::Word(w) if matches!(w.keyword, Keyword::VARYING | Keyword::UNSIGNED)) => {
+                (modifier, rest)
             }
             _ => (name, rest),
         };

@@ -1,14 +1,33 @@
 //! Signed Rex literals carry their coerced width into DBSP and plan digests.
 
-use super::{source_table::Ids, Error};
+use super::{
+    source_table::{ColumnLayout, Ids},
+    Error,
+};
 use feldera_sql_rel_model::{
     expression_objects::ObjectKind,
     expressions::ExprId,
     literals::LiteralValue,
     program::Program,
-    types::{IntegerWidth, TypeKind},
+    types::{IntegerWidth, SqlType, TypeKind},
 };
 use serde_json::Value;
+
+/// Runtime functions take signed 32-bit integers. A cast preserves the source nullability.
+pub(super) fn runtime_i32_cast(input: &SqlType) -> Result<Option<ColumnLayout>, Error> {
+    let target = TypeKind::Integer {
+        width: IntegerWidth::I32,
+        signed: true,
+    };
+    if input.kind == target {
+        return Ok(None);
+    }
+    ColumnLayout::scalar(&SqlType {
+        kind: target,
+        ..input.clone()
+    })
+    .map(Some)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SignedInteger {
