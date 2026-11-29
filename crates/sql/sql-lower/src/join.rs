@@ -117,6 +117,7 @@ pub(super) fn lower(
     let kind = match join_kind {
         JoinKind::Inner => "inner",
         JoinKind::Left => "left",
+        JoinKind::Full => "full",
         _ => return Err(Error("unsupported join kind".into())),
     };
     if !variables.is_empty()
@@ -168,8 +169,8 @@ pub(super) fn lower(
             quote(&left_key.name.name),
             quote(&right_key.name.name)
         )
-    } else if *join_kind == JoinKind::Left {
-        format!("FROM {left_sql} AS `t`\nLEFT JOIN {right_sql} AS `t0` ON TRUE")
+    } else if *join_kind != JoinKind::Inner {
+        format!("FROM {left_sql} AS `t`\n{keyword} JOIN {right_sql} AS `t0` ON TRUE")
     } else {
         format!("FROM {left_sql} AS `t`,\n{right_sql} AS `t0`")
     };
@@ -187,7 +188,7 @@ pub(super) fn lower(
         "sql":format!("SELECT *\n{from}"),"statefulSqlName":"a JOIN","origin":left.origin["origin"]});
     let nullable = predicate.equality.filter(|k| k.nullable);
     let mut cast_types = Vec::new();
-    if nullable.is_some() || *join_kind == JoinKind::Left {
+    if nullable.is_some() || *join_kind != JoinKind::Inner {
         let output = input_schema(program, root, schema)?;
         let layout = RowLayout::new(&output, &program.table.type_table)?;
         cast_types.push(layout.tuple(ids, &range(0, 0, 0, 0), true));

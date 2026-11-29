@@ -1,9 +1,10 @@
 //! Index each input by its equality key, then rebuild the joined row from the
 //! shared key and both payloads. All three closures borrow their arguments.
+mod full;
 mod index;
 mod left;
 
-use index::{index, Index, IndexMode, Input};
+use index::{index, Index, IndexMode, Input, KeyFilter};
 
 use super::Predicate;
 use crate::{
@@ -100,7 +101,7 @@ fn join_rows(
     Ok((join, edit.expression_type(tuple)?, output))
 }
 
-fn inner_join(
+fn matched_rows(
     edit: &mut CircuitEditor,
     inputs: [&Index; 2],
     result_row: Option<TypeId>,
@@ -124,23 +125,17 @@ fn inner_join(
     if left.key_column.is_none() {
         CircuitEditor::next_variable_name(next)?;
     }
-    let (last, output) = if let Some(row) = result_row {
-        let (map, stream) = restore_result(edit, join, input_row, row, position, next)?;
-        operators.push(map);
-        (map, stream)
-    } else {
-        (join, output)
+    let (last, output) = match result_row {
+        Some(row) if !edit.same_type(input_row, row)? => {
+            let (map, stream) = restore_result(edit, join, input_row, row, position, next)?;
+            operators.push(map);
+            (map, stream)
+        }
+        _ => (join, output),
     };
     // visitJoin also allocates a row variable for the outer-join branches.
     CircuitEditor::next_variable_name(next)?;
-    let sum = edit.append_operator(
-        edit.circuit().root_id(),
-        last,
-        OperatorKind::Sum,
-        &[port(last)],
-        [("outputType", edge(output))],
-    )?;
-    Ok((sum, output))
+    Ok((last, output))
 }
 
 pub(super) fn lower(
@@ -171,9 +166,9 @@ pub(super) fn lower(
     let mut operators = Vec::new();
     let mut left = Input::read(&edit, inputs[0], predicate.equality.map(|key| key.left))?;
     let mut right = Input::read(&edit, inputs[1], predicate.equality.map(|key| key.right))?;
-    let preserved = left;
+    let original = [left, right];
     for input in [&mut left, &mut right] {
-        operators.extend(input.filter_nulls(&mut edit, position, &mut next)?);
+        operators.extend(input.filter_keys(&mut edit, KeyFilter::NonNull, position, &mut next)?);
     }
     let left = index(
         &mut edit,
@@ -194,21 +189,41 @@ pub(super) fn lower(
     let (last, output) = if kind == JoinKind::Left {
         left::lower(
             &mut edit,
-            [preserved, filtered_right],
+            [original[0], filtered_right],
             result_row.expect("left join has a declared result"),
             position,
             &mut next,
             &mut operators,
         )?
     } else {
-        inner_join(
+        let indexes = [&left, &right];
+        let (matched, ty) = matched_rows(
             &mut edit,
-            [&left, &right],
+            indexes,
             result_row,
             position,
             &mut next,
             &mut operators,
-        )?
+        )?;
+        let mut summands = vec![port(matched)];
+        if kind == JoinKind::Full {
+            let mut unmatched = full::Unmatched {
+                edit: &mut edit,
+                result: result_row.expect("full join has a declared result"),
+                position,
+                next: &mut next,
+                operators: &mut operators,
+            };
+            summands.extend(unmatched.rows(original, indexes)?);
+        }
+        let sum = edit.append_operator(
+            graph.root_id(),
+            matched,
+            OperatorKind::Sum,
+            &summands,
+            [("outputType", edge(ty))],
+        )?;
+        (sum, ty)
     };
     let intermediate = ids.next_origin();
     let positions = if position["start_line_number"] == 0 {

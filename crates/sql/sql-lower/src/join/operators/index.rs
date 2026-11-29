@@ -25,6 +25,11 @@ pub(super) struct Input {
     pub(super) key_column: Option<usize>,
 }
 
+pub(super) enum KeyFilter {
+    Null,
+    NonNull,
+}
+
 impl Input {
     pub(super) fn read(
         edit: &CircuitEditor,
@@ -48,9 +53,10 @@ impl Input {
 
     /// SQL equality never matches a NULL key. Keep the original tuple type
     /// until indexing, so other reads on this branch still see its SQL types.
-    pub(super) fn filter_nulls(
+    pub(super) fn filter_keys(
         &mut self,
         edit: &mut CircuitEditor,
+        filter: KeyFilter,
         position: &Value,
         next: &mut u64,
     ) -> Result<Option<NodeId>, Error> {
@@ -65,15 +71,19 @@ impl Input {
         let row = edit.dereference(path)?;
         let field = edit.tuple_field(row, column)?;
         let null = edit.null_test(field)?;
-        let keep = edit.make_expr(
-            null.into(),
-            ExpressionKind::Unary,
-            edit.expression_type(null)?,
-            [
-                ("source", edge(null)),
-                ("opcode", Field::Data("NOT".into())),
-            ],
-        )?;
+        let keep = if matches!(filter, KeyFilter::Null) {
+            null
+        } else {
+            edit.make_expr(
+                null.into(),
+                ExpressionKind::Unary,
+                edit.expression_type(null)?,
+                [
+                    ("source", edge(null)),
+                    ("opcode", Field::Data("NOT".into())),
+                ],
+            )?
+        };
         let function = edit.closure_from_variables(keep, &[path])?;
         let output = edit.node(self.operator)?.edge("outputType")?;
         self.operator = edit.append_operator(
@@ -93,6 +103,11 @@ pub(super) enum IndexMode {
         key: Option<TypeId>,
         optional_payload: bool,
     },
+    NullRemainder {
+        result: TypeId,
+        offset: usize,
+        left: bool,
+    },
 }
 
 pub(super) fn index(
@@ -108,7 +123,12 @@ pub(super) fn index(
         key_column,
     } = *input;
     let width = edit.node(row.into())?.edges("tupFields")?.len();
-    let path = variable(edit, row, next, position)?;
+    let path = if matches!(mode, IndexMode::NullRemainder { left: false, .. }) {
+        let reference = edit.reference_type(row)?;
+        edit.variable(reference, next)?
+    } else {
+        variable(edit, row, next, position)?
+    };
     let mut keys = Vec::new();
     if let Some(i) = key_column {
         let tuple = edit.dereference(path)?;
@@ -122,6 +142,7 @@ pub(super) fn index(
         let ty = match mode {
             IndexMode::Equality(ty) => ty,
             IndexMode::LeftJoin { key, .. } => key,
+            IndexMode::NullRemainder { .. } => None,
         };
         keys.push(if let Some(ty) = ty {
             edit.cast(field.into(), field, ty)?
@@ -140,7 +161,14 @@ pub(super) fn index(
     for i in 0..width {
         if Some(i) != key_column {
             let field = edit.tuple_field(tuple, i)?;
-            fields.push(edit.clone_if_needed(field)?);
+            let field = edit.clone_if_needed(field)?;
+            let field = if let IndexMode::NullRemainder { result, offset, .. } = mode {
+                let ty = edit.tuple_field_type(result, offset + i)?;
+                edit.cast(field.into(), field, ty)?
+            } else {
+                field
+            };
+            fields.push(field);
         }
     }
     let data = edit.tuple_expr(path.into(), false, &fields)?;
@@ -177,6 +205,20 @@ pub(super) fn index(
 }
 
 impl Index {
+    /// Reconstruct the original column order from the key and payload tuples.
+    pub(super) fn columns(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut next_payload = 0;
+        (0..self.width).map(move |column| {
+            if Some(column) == self.key_column {
+                (0, 0)
+            } else {
+                let ordinal = next_payload;
+                next_payload += 1;
+                (1, ordinal)
+            }
+        })
+    }
+
     pub(super) fn append_fields(
         &self,
         edit: &mut CircuitEditor,
@@ -185,15 +227,8 @@ impl Index {
         fields: &mut Vec<ExpressionId>,
     ) -> Result<(), Error> {
         let nullable = edit.nullable(self.payload)?;
-        let mut payload_column = 0;
-        for column in 0..self.width {
-            let (variable, index) = if Some(column) == self.key_column {
-                (key, 0)
-            } else {
-                let index = payload_column;
-                payload_column += 1;
-                (data, index)
-            };
+        for (component, index) in self.columns() {
+            let variable = [key, data][component];
             let row = edit.dereference(variable)?;
             let field = edit.tuple_field(row, index)?;
             let field = edit.clone_if_needed(field)?;
