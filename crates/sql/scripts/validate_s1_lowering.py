@@ -95,6 +95,7 @@ CASES = {
         "qualified_wildcard", "overlapping_wildcards", "duplicate_constant_names",
         "empty_duplicate_names", "duplicate_set_names", "quoted_wildcard_names",
         "cast_null_scalars", "cast_null_temporal", "cast_null_aliases", "cast_null_insert",
+        "postfix_null", "postfix_null_values", "postfix_null_insert", "postfix_null_slice",
         "cast_null_precision", "unknown_insert", "cast_null_numeric_widths",
         "unicode_origins", "unicode_identifiers", "unicode_record", "unicode_alias", "unicode_insert",
         "unicode_assignment", "unicode_null", "unicode_tab",

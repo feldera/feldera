@@ -1,0 +1,20 @@
+{
+  "parser_revision": "6872f4cf5",
+  "calcite_commit": "4bf922bbbc1cbd570a2f201339a46a2d8f7a763b",
+  "scope": "Original and Rust-formatted submissions compared with the corrected pinned Java parser. Java supplies binding on both sides. The typed S1 comparison separates source coordinates and text under the pinned schema.",
+  "pairs_sha256": "9af8dff5386357ee15a0304d029043ac0011fb977ab7f700efca9f2e33120fa4",
+  "programs": 8571,
+  "refused": 0,
+  "java_ast_differences": 0,
+  "java_binding_and_diagnostic_differences": 0,
+  "s1_semantic_differences": 0,
+  "strict_java_decode": true,
+  "strict_rust_transport": true,
+  "s1_shards": 29,
+  "s1_schema_sha256": "b3e1eb6d4bedb8263c4a25c0e439fe84167e8053eb3a28770cebfb4ce6e28746",
+  "verified_report_sha256": {
+    "ast": "e4108da2f83b8ae4f02f3637900763413189c5af2b94c52e06ae36204db2b46c",
+    "semantic": "9197a509f6e14251a04589aed102765f5795f11a5e444802fd41fbdf2ebea45a",
+    "s1": "484c6f64d9c9832788673e829e88d373327393429db428e523b955ce2e43e08b"
+  }
+}

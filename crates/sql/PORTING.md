@@ -438,6 +438,12 @@ and their 34,015 formatted submissions are byte-identical to the previous run.
 Another 135 directed cases matched on verdict, with 114 matching rejection
 diagnostics and 21 matching formatter ASTs.
 
+With the corrected pinned Java parser, all 8,571 original and formatted
+programs matched on parsed ASTs, bound schemas and diagnostics. Strict typed
+S1 comparison also matched all 8,571 programs across 29 shards, including
+operator identities and order. Java decoded each side in a separate JVM and
+the Rust decoder preserved both streams. [Typed S1 evidence](evidence/p5-formatter-typed-s1.json)
+
 To check observable runtime behavior, pass `--format-sql /path/to/sql2dbsp`
 to `run_p2_runtime.py` in the classic replay below. Use a separate output
 directory for the original run. Both runs compile every submission with its
