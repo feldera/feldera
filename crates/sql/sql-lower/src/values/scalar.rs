@@ -128,7 +128,7 @@ impl ScalarLiteral {
             ) => {
                 let value = f32::from_bits(*bits);
                 let printed = feldera_sql_ir::numeric_text::floating_text(value);
-                let (digest, sql) = float_spelling(f64::from(value), &printed, "REAL");
+                let (digest, sql) = float_spelling(f64::from(value), &printed);
                 (
                     payload("DBSPRealLiteral", (*bits as i32).into(), true),
                     digest,
@@ -143,7 +143,7 @@ impl ScalarLiteral {
             ) => {
                 let value = f64::from_bits(*bits);
                 let printed = feldera_sql_ir::numeric_text::floating_text(value);
-                let (digest, sql) = float_spelling(value, &printed, "DOUBLE");
+                let (digest, sql) = float_spelling(value, &printed);
                 (
                     payload("DBSPDoubleLiteral", (*bits as i64).into(), true),
                     digest,

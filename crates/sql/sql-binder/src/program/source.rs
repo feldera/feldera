@@ -322,7 +322,7 @@ impl<'a> DeclarationTokens<'a> {
         self.coordinates(self.parenthesized_span(inner.span(), enclosing)?)
     }
 
-    fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {
+    pub(super) fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {
         use sqlparser_064::ast::Spanned;
         let (inner, enclosing) = super::without_parentheses(expr);
         if let Expr::Cast {

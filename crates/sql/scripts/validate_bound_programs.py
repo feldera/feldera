@@ -429,6 +429,23 @@ EXTRACT_CASES = {
     "extract_unreduced": "CREATE VIEW v AS SELECT EXTRACT(YEAR FROM DATE '2000-01-01'), 3/0;",
 }
 
+FLOAT_PREDICATE_CASES = {
+    "float_predicate_literals": "CREATE VIEW v AS SELECT IS_INF(NULL), IS_NAN(2.00), IS_INF(CAST(2 AS BIGINT)),"
+                                " IS_NAN(1e0), IS_INF(CAST(NULL AS REAL));",
+    "float_predicate_columns": "CREATE TABLE t(a REAL, b DOUBLE NOT NULL, c BIGINT, d DECIMAL(12,3));"
+                               " CREATE VIEW v AS SELECT IS_INF(a), IS_NAN(b), IS_INF(c), IS_NAN(d) FROM t;",
+    "float_predicate_filter": "CREATE TABLE t(i BIGINT, d DOUBLE);"
+                              " CREATE VIEW v AS SELECT IS_INF(i) AS f FROM t WHERE i=1;"
+                              " CREATE VIEW w AS SELECT IS_NAN(i) AS f FROM t WHERE i IS NULL;"
+                              " CREATE VIEW x AS SELECT IS_INF(d) AS f FROM t WHERE d IS NULL;",
+    "float_predicate_casts": "CREATE VIEW v AS SELECT IS_INF('-Infinity'::DOUBLE), IS_NAN(CAST('NaN' AS REAL)),"
+                             " IS_INF(-1.7976931348623157e308::REAL);",
+    "float_predicate_failed_cast": "CREATE VIEW v AS SELECT IS_NAN('nan'::DOUBLE), IS_INF('-Infinity'::DOUBLE),"
+                                   " IS_INF(3);",
+    "float_predicate_arithmetic": "CREATE VIEW v AS SELECT IS_INF(1e0/0e0), IS_NAN(0e0/0e0),"
+                                  " IS_NAN(-0e0/0e0), IS_NAN(0e0/-0e0), IS_NAN(1e0+2e0);",
+}
+
 MAKE_DATE_CASES = {
     "make_date_literals": "CREATE VIEW v AS SELECT MAKE_DATE(2000, 2, 29), MAKE_DATE(1900, 2, 29),"
                           " MAKE_DATE(0, 2, 30), MAKE_DATE(-2, 2, 29);",
@@ -755,6 +772,7 @@ CASES = {
     **ROUNDING_CASES,
     **TEMPORAL_TEXT_CASES,
     **LITERAL_ARRAY_CASES,
+    **FLOAT_PREDICATE_CASES,
     **MAKE_DATE_CASES,
     **TIMESTAMP_DIFF_CASES,
     **EXTRACT_CASES,

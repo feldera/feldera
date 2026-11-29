@@ -1,6 +1,8 @@
 //! Scalar calls over fields of a projected row.
 
+mod float_predicate;
 mod make_date;
+use float_predicate::FloatTest;
 use make_date::MakeDate;
 
 use super::{
@@ -58,6 +60,9 @@ impl Operand {
                 if matches!(
                     literal.value,
                     feldera_sql_rel_model::literals::LiteralValue::Null {}
+                        | feldera_sql_rel_model::literals::LiteralValue::Float32 { .. }
+                        | feldera_sql_rel_model::literals::LiteralValue::Float64 { .. }
+                        | feldera_sql_rel_model::literals::LiteralValue::Decimal { .. }
                         | feldera_sql_rel_model::literals::LiteralValue::Time { .. }
                         | feldera_sql_rel_model::literals::LiteralValue::Interval { .. }
                 ) =>
@@ -88,12 +93,21 @@ impl Operand {
     // RexCall omits a literal's type when its other operand identifies the
     // same SQL type. Nullability alone does not distinguish the types.
     fn arithmetic_digest(&self, other: &Self, same_type: bool) -> String {
-        match self {
-            Self::Integer(integer) if same_type && !matches!(other, Self::Integer(_)) => {
-                integer.value.to_string()
+        let other_identifies_type = match other {
+            Self::Column(_) | Self::Call(_) => true,
+            Self::Integer(integer) => {
+                integer.width == feldera_sql_rel_model::types::IntegerWidth::I32
             }
-            _ => self.digest(),
+            Self::Literal(literal) => literal.digest == literal.value.digest,
+        };
+        if same_type && other_identifies_type {
+            match self {
+                Self::Integer(integer) => return integer.value.to_string(),
+                Self::Literal(literal) => return literal.value.digest.clone(),
+                _ => {}
+            }
         }
+        self.digest()
     }
 
     fn sql(
@@ -156,6 +170,8 @@ enum Call {
     },
     DateDiff(Box<DateDiff>),
     MakeDate(Box<MakeDate>),
+    FloatTest(Box<FloatTest>),
+    NegateFloat(Operand),
     TimeInterval {
         time: Operand,
         interval: Operand,
@@ -297,6 +313,20 @@ impl Computed {
                     child_depth,
                 )?))
             }
+            ("calcite-s1-fixture", key, &[id])
+                if let Some(predicate) = key
+                    .strip_prefix("SqlLibraryOperators.")
+                    .and_then(feldera_sql_rel_model::operators::FloatPredicate::named) =>
+            {
+                Call::FloatTest(Box::new(FloatTest::resolve(
+                    program,
+                    predicate,
+                    id,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
             ("feldera-s1-builtins", MAKE_DATE_KEY, &[year, month, day]) => {
                 Call::MakeDate(Box::new(MakeDate::resolve(
                     program,
@@ -312,6 +342,45 @@ impl Computed {
                     [unit, start, end],
                     result,
                 )?))
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.UNARY_MINUS", &[arg])
+                if matches!(
+                    result.kind,
+                    TypeKind::Float {
+                        flavor: FloatFlavor::Real | FloatFlavor::Double
+                    }
+                ) && expr.ty == program.expressions.expressions[arg.0 as usize].ty =>
+            {
+                Call::NegateFloat(Operand::resolve(program, arg, budget, child_depth)?)
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
+                if matches!(
+                    result.kind,
+                    TypeKind::Float {
+                        flavor: FloatFlavor::Real | FloatFlavor::Double
+                    }
+                ) && matches!(
+                    program.expressions.expressions[arg.0 as usize].kind,
+                    ObjectKind::Literal { .. }
+                ) =>
+            {
+                let value = super::literal::ProjectedLiteral::resolve(program, arg)?;
+                if value.ty.nullable != result.nullable
+                    || !matches!(
+                        value.ty.kind,
+                        TypeKind::Character { .. }
+                            | TypeKind::Integer { .. }
+                            | TypeKind::Float { .. }
+                            | TypeKind::Decimal { .. }
+                    )
+                {
+                    return Err(Error("unexpected floating-point cast operand".into()));
+                }
+                Call::Cast {
+                    argument: Operand::Literal(Box::new(value)),
+                    sql_type: crate::values::type_name::render(&program.table.type_table, expr.ty)?,
+                    required: !result.nullable,
+                }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
                 if matches!(result.kind, TypeKind::Integer { signed: false, .. })
@@ -748,6 +817,8 @@ impl Computed {
                 format!("{symbol}({}, {})", time.digest(), interval.digest())
             }
             Call::MakeDate(ref call) => call.digest(),
+            Call::FloatTest(ref call) => call.digest(),
+            Call::NegateFloat(ref value) => format!("-({})", value.digest()),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
             Call::TextFunction(ref call) => call.render(false),
@@ -840,6 +911,8 @@ impl Computed {
                 )
             }
             Call::MakeDate(ref call) => call.sql(column)?,
+            Call::FloatTest(ref call) => call.sql(column)?,
+            Call::NegateFloat(ref value) => format!("- {}", value.sql(column, self.precedence())?),
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
             Call::TextFunction(ref call) => call.render(true),
@@ -900,13 +973,18 @@ impl Computed {
             Call::NullTest { field, negated } => {
                 crate::filter::null_test(ids, parameter, field, negated, &self.position)?
             }
-            Call::Not(ref argument) => {
+            Call::Not(ref argument) | Call::NegateFloat(ref argument) => {
                 let mut source = argument.lower(ids, parameter)?;
                 let ty = crate::view::reference(&source["type"])?;
                 let mut expr = ids.node("DBSPUnaryExpression", &self.position);
                 expr["type"] = std::mem::replace(&mut source["type"], ty);
                 expr["source"] = source;
-                expr["opcode"] = "NOT".into();
+                expr["opcode"] = if matches!(self.call, Call::Not(_)) {
+                    "NOT"
+                } else {
+                    "NEG"
+                }
+                .into();
                 expr
             }
             Call::IsTrue(ref argument) => {
@@ -983,6 +1061,7 @@ impl Computed {
                 expr
             }
             Call::MakeDate(ref call) => call.lower(ids, self, parameter)?,
+            Call::FloatTest(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self)?,

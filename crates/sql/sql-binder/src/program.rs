@@ -4,6 +4,7 @@ mod array;
 mod date_diff;
 mod equality;
 mod extract;
+mod float_predicate;
 mod graph;
 mod insert;
 mod integer_cast;
@@ -346,6 +347,7 @@ fn constant_select(
         || !projections.iter().any(|(expr, _)| {
             let (inner, _) = without_parentheses(expr);
             truncation::fold_overflows(inner)
+                || float_predicate::fold_fails(inner)
                 || matches!(inner, super::Expr::BinaryOp { .. })
                     && super::bind(expr, &scope, 0)
                         .is_ok_and(|bound| super::constant::runtime_error(&bound))
@@ -640,6 +642,17 @@ fn constant_call(
         return string_slice::bind(program, &name, &arguments, fold).map(Some);
     }
     let position = || tokens.call_position(function.name.span(), enclosing);
+    if let Some(predicate) = feldera_sql_rel_model::operators::FloatPredicate::named(&name) {
+        let &[arg] = arguments.as_slice() else {
+            return Err(unsupported(format!("{name} expects one argument")));
+        };
+        let input =
+            match float_predicate::argument(program, tokens, arg, function.name.span(), fold)? {
+                Some(input) => input,
+                None => constant_operand(program, scope, tokens, aliases, arg, fold)?,
+            };
+        return float_predicate::bind(program, predicate, input, position()?, fold).map(Some);
+    }
     if name == "SPLIT" {
         return split::bind(program, &arguments, tokens, position()?, fold).map(Some);
     }

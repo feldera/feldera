@@ -103,7 +103,8 @@ impl Field {
                     && !value.ty.nullable
                     && matches!(
                         ty.kind,
-                        TypeKind::Character { .. }
+                        TypeKind::Boolean {}
+                            | TypeKind::Character { .. }
                             | TypeKind::Binary { .. }
                             | TypeKind::Integer { signed: true, .. }
                     )

@@ -15,7 +15,8 @@ use feldera_sql_rel_model::{
     expression_objects::ObjectPosition,
     literals::LiteralValue,
     operators::{
-        ABS_KEY, ArrayTransform, INTERNAL_REGISTRY, NON_BMP_LITERAL_KEY, SIGN_KEY, Truncation,
+        ABS_KEY, ArrayTransform, FloatPredicate, INTERNAL_REGISTRY, NON_BMP_LITERAL_KEY, SIGN_KEY,
+        Truncation,
     },
     program::Program,
     source::Origin,
@@ -155,6 +156,29 @@ pub(super) fn projection(
                     },
                     format!("{name}({pretty})"),
                     format!("({name}({diagnostic}))"),
+                )
+            } else if let Some(predicate) = FloatPredicate::named(&name) {
+                let &[arg] = arguments.as_slice() else {
+                    return Err(unsupported(format!("{name} expects one argument")));
+                };
+                let input = argument(arg)?;
+                let result =
+                    FloatPredicate::result(&types.types[input.ty.0 as usize]).ok_or_else(|| {
+                        unsupported("expected a numeric floating-point predicate operand")
+                    })?;
+                let (pretty, diagnostic) = render(input);
+                (
+                    ProjectValue::Call {
+                        registry: CALCITE,
+                        key: predicate.key(),
+                        arguments: vec![TableOperand::Column(input)],
+                        ty: insert_type(types, result),
+                        position: ObjectPosition::user(
+                            tokens.call_position(function.name.span(), 0)?,
+                        ),
+                    },
+                    format!("{name}({pretty})"),
+                    format!("{name}({diagnostic})"),
                 )
             } else if let Some(truncation) = Truncation::named(&name) {
                 let &[value, unit] = arguments.as_slice() else {

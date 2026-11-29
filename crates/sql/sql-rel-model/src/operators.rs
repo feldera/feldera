@@ -7,11 +7,13 @@
 mod array_transform;
 mod date_diff;
 mod extract;
+mod float_predicate;
 mod text_function;
 mod truncation;
 pub use array_transform::ArrayTransform;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
+pub use float_predicate::FloatPredicate;
 pub use text_function::TextFunction;
 pub use truncation::Truncation;
 

@@ -218,6 +218,44 @@ pub(super) fn substitute<'a>(
                     }
                 }
                 if replaced_column
+                    && matches!(
+                        *key,
+                        "SqlLibraryOperators.IS_INF" | "SqlLibraryOperators.IS_NAN"
+                    )
+                {
+                    let replacement = match arguments.as_slice() {
+                        [TableOperand::Integer { .. }] => {
+                            let literal_type = insert_type(
+                                types,
+                                SqlType {
+                                    nullable: false,
+                                    ..types.types[ty.0 as usize].clone()
+                                },
+                            );
+                            let literal = ProjectValue::Literal {
+                                ty: literal_type,
+                                value: feldera_sql_rel_model::literals::LiteralValue::Boolean {
+                                    value: false,
+                                },
+                            };
+                            Some(as_output(&TableOperand::Computed(Box::new(literal)), *ty))
+                        }
+                        [TableOperand::Null(id)]
+                            if !matches!(
+                                types.types[id.0 as usize].kind,
+                                TypeKind::Float { .. }
+                            ) =>
+                        {
+                            Some(ProjectValue::Null(*ty))
+                        }
+                        _ => None,
+                    };
+                    if let Some(replacement) = replacement {
+                        folded.push((value, replacement));
+                        continue;
+                    }
+                }
+                if replaced_column
                     && *key == "SqlStdOperatorTable.CAST"
                     && let [TableOperand::Integer { value: number, .. }] = arguments.as_slice()
                     && let TypeKind::Integer {

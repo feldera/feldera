@@ -274,7 +274,7 @@ fn clock_text(nanos: u64, precision: u32) -> Result<(String, String), Error> {
 
 // The digest uses Java Double.toString and adds an exponent for plain numbers.
 // SQL uses Calcite's decimal formatter on the original floating-point width.
-fn float_spelling(wide: f64, printed: &str, sql_type: &str) -> (String, String) {
+fn float_spelling(wide: f64, printed: &str) -> (String, String) {
     let mut digest = feldera_sql_ir::numeric_text::floating_text(wide);
     let sql = if wide.is_finite() {
         if !digest.contains('E') {
@@ -283,7 +283,8 @@ fn float_spelling(wide: f64, printed: &str, sql_type: &str) -> (String, String) 
         feldera_sql_rel_model::literals::scientific_notation(printed)
             .expect("a finite Java floating-point spelling is decimal")
     } else {
-        format!("CAST('{digest}' AS {sql_type})")
+        // Calcite spells non-finite SQL literals as DOUBLE at both widths.
+        format!("CAST('{digest}' AS DOUBLE)")
     };
     (digest, sql)
 }
