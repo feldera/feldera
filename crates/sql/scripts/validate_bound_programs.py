@@ -642,6 +642,15 @@ TIMESTAMP_DIFF_CASES = {
 }
 
 TEMPORAL_TEXT_CASES = {
+    "format_columns": "CREATE TABLE t(d DATE, t TIME, z TIMESTAMP NOT NULL, f VARCHAR);"
+                      " CREATE VIEW v AS SELECT FORMAT_TIMESTAMP('%Y', z), FORMAT_DATE(f, d),"
+                      " FORMAT_TIME(f,t), FORMAT_TIMESTAMP(f,z) FROM t;",
+    "format_known_null": "CREATE TABLE t(z TIMESTAMP, f VARCHAR); CREATE VIEW v AS SELECT"
+                         " FORMAT_TIMESTAMP('%Y',z), FORMAT_TIMESTAMP(f,z) FROM t WHERE z IS NULL;",
+    "format_column_warning": "CREATE TABLE t(d DATE, f VARCHAR); CREATE VIEW v AS SELECT"
+                             " FORMAT_DATE('year',d), FORMAT_DATE(f, DATE '2025-01-02') FROM t;",
+    "format_unicode_column": "CREATE TABLE t(z TIMESTAMP NOT NULL); CREATE VIEW v AS SELECT"
+                             " FORMAT_TIMESTAMP('🍋%Y',z), FORMAT_TIMESTAMP('%M', z) FROM t;",
     "format_datetime": "CREATE VIEW v AS SELECT FORMAT_DATE('%F', DATE '2024-02-29'),"
                        " FORMAT_TIME('%T', TIME '13:05:09.123456'),"
                        " FORMAT_TIMESTAMP('%c', TIMESTAMP '2024-02-29 01:02:03');",

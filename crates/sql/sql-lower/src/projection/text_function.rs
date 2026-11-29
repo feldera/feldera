@@ -1,8 +1,9 @@
-//! Lower Feldera text functions over literal operands.
+//! Lower Feldera text functions over scalar operands.
 
 use super::literal::ProjectedLiteral;
 use crate::{
     Error,
+    closure::RowParameter,
     source_table::{ColumnLayout, Ids, expression_range},
     values::scalar::ScalarLiteral,
 };
@@ -17,9 +18,23 @@ use feldera_sql_rel_model::{
 };
 use serde_json::Value;
 
+enum Argument {
+    Column { index: usize, ty: SqlType },
+    Literal(Box<ProjectedLiteral>),
+}
+
+impl Argument {
+    fn ty(&self) -> &SqlType {
+        match self {
+            Self::Literal(literal) => &literal.ty,
+            Self::Column { ty, .. } => ty,
+        }
+    }
+}
+
 pub(super) struct TextCall {
     function: &'static TextFunction,
-    arguments: Vec<ProjectedLiteral>,
+    arguments: Vec<Argument>,
     result: SqlType,
 }
 
@@ -42,45 +57,67 @@ impl TextCall {
         {
             return Err(Error(format!("invalid {} signature", function.sql_name)));
         }
-        let literal = |id| match ProjectedLiteral::wrapped(program, id)? {
-            Some(value) => Ok(value),
-            None => ProjectedLiteral::resolve(program, id),
+        let argument = |id: ExprId| -> Result<Argument, Error> {
+            let expr = &program.expressions.expressions[id.0 as usize];
+            if let ObjectKind::InputRef { object } = expr.kind {
+                return Ok(Argument::Column {
+                    index: program.table.objects[object.0 as usize].field as usize,
+                    ty: ty(id).clone(),
+                });
+            }
+            let literal = match ProjectedLiteral::wrapped(program, id)? {
+                Some(value) => value,
+                None => ProjectedLiteral::resolve(program, id)?,
+            };
+            Ok(Argument::Literal(Box::new(literal)))
         };
         Ok(Self {
             function,
             arguments: args
                 .iter()
                 .copied()
-                .map(literal)
+                .map(argument)
                 .collect::<Result<_, _>>()?,
             result: result.clone(),
         })
     }
 
-    pub(super) fn render(&self, sql: bool) -> String {
+    pub(super) fn digest(&self) -> String {
         let args = self
             .arguments
             .iter()
-            .map(|arg| {
-                if sql {
-                    arg.value.sql.as_str()
-                } else {
-                    arg.digest.as_str()
-                }
+            .map(|arg| match arg {
+                Argument::Column { index, .. } => format!("${index}"),
+                Argument::Literal(literal) => literal.digest.clone(),
             })
             .collect::<Vec<_>>();
-        let name = self.function.sql_name;
-        if sql {
-            format!("{name}({})", args.join(", "))
-        } else {
-            format!("{}({})", name.to_ascii_lowercase(), args.join(", "))
-        }
+        format!(
+            "{}({})",
+            self.function.sql_name.to_ascii_lowercase(),
+            args.join(", ")
+        )
+    }
+
+    pub(super) fn sql(
+        &self,
+        column: &impl Fn(usize, u8) -> Result<String, Error>,
+    ) -> Result<String, Error> {
+        let args = self
+            .arguments
+            .iter()
+            .map(|arg| match arg {
+                Argument::Column { index, .. } => column(*index, 0),
+                Argument::Literal(literal) => Ok(literal.value.sql.clone()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(format!("{}({})", self.function.sql_name, args.join(", ")))
     }
 
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
         expression: &super::computed::Computed,
+        parameter: &mut RowParameter,
     ) -> Result<Value, Error> {
         let parse = self.function.parses_text();
         let regex = self.function.uses_regex();
@@ -90,8 +127,7 @@ impl TextCall {
         if (parse || self.function.is_regexp_replace())
             && self.arguments.iter().enumerate().any(|(index, arg)| {
                 (!regex || index != 1)
-                    && arg.ty.nullable
-                    && !matches!(arg.ty.kind, TypeKind::Null {})
+                    && matches!(arg, Argument::Literal(literal) if literal.ty.nullable && !matches!(literal.ty.kind, TypeKind::Null {}))
             })
         {
             let literal = ScalarLiteral::resolve(&self.result, &LiteralValue::Null {})?;
@@ -103,10 +139,13 @@ impl TextCall {
             name.push_str(&self.arguments.len().to_string());
         }
         let mut args = Vec::with_capacity(self.arguments.len());
-        for (index, literal) in self.arguments.iter().enumerate() {
-            name.push(if literal.ty.nullable { 'N' } else { '_' });
-            let mut value = literal.lower(ids)?;
-            if matches!(literal.ty.kind, TypeKind::Null {}) {
+        for (index, argument) in self.arguments.iter().enumerate() {
+            name.push(if argument.ty().nullable { 'N' } else { '_' });
+            let mut value = match argument {
+                Argument::Column { index, .. } => parameter.read_owned(ids, *index)?,
+                Argument::Literal(literal) => literal.lower(ids)?,
+            };
+            if matches!(argument.ty().kind, TypeKind::Null {}) {
                 if self.function.is_split_part() && index == 2 {
                     value = expression.cast_null_index(ids, value);
                 } else if parse || regex || self.function.is_split_part() {
@@ -120,7 +159,7 @@ impl TextCall {
             args.push(value);
         }
         if regex {
-            let nullable = self.arguments[1].ty.nullable;
+            let nullable = self.arguments[1].ty().nullable;
             let mut ty = ids.generated("DBSPTypeUser");
             ty["name"] = "ParsedRegex".into();
             ty["code"] = "USER".into();

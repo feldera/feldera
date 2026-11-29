@@ -6,8 +6,14 @@ use crate::{
     types::{CharacterMetadata, IntegerWidth, Precision, SqlType, TimeZone, TypeKind},
 };
 
-const CLASS_PREFIX: &str =
-    "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$";
+macro_rules! function_key {
+    ($suffix:literal) => {
+        concat!(
+            "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$",
+            $suffix
+        )
+    };
+}
 
 #[derive(Clone, Copy)]
 enum TemporalKind {
@@ -65,7 +71,7 @@ enum Operation {
 /// One SQL signature and its matching identity in the S1 operator registry.
 pub struct TextFunction {
     pub sql_name: &'static str,
-    registry_suffix: &'static str,
+    pub key: &'static str,
     operation: Operation,
 }
 
@@ -75,50 +81,58 @@ use TemporalKind::{Date, Time, Timestamp};
 const FUNCTIONS: &[TextFunction] = &[
     TextFunction::new(
         "REGEXP_REPLACE",
-        "RegexpReplaceFunction#regexp_replace",
+        function_key!("RegexpReplaceFunction#regexp_replace"),
         Operation::RegexpReplace,
     ),
     TextFunction::RLIKE,
     TextFunction::new(
         "SPLIT_PART",
-        "SplitPartFunction#split_part",
+        function_key!("SplitPartFunction#split_part"),
         Operation::SplitPart,
     ),
     TextFunction::new(
         "FORMAT_DATE",
-        "FormatDateFunction#format_date",
+        function_key!("FormatDateFunction#format_date"),
         Format(Date),
     ),
     TextFunction::new(
         "FORMAT_TIME",
-        "FormatTimeFunction#format_time",
+        function_key!("FormatTimeFunction#format_time"),
         Format(Time),
     ),
     TextFunction::new(
         "FORMAT_TIMESTAMP",
-        "FormatTimestampFunction#format_timestamp",
+        function_key!("FormatTimestampFunction#format_timestamp"),
         Format(Timestamp),
     ),
-    TextFunction::new("PARSE_DATE", "ParseDateFunction#parse_date", Parse(Date)),
-    TextFunction::new("PARSE_TIME", "ParseTimeFunction#parse_time", Parse(Time)),
+    TextFunction::new(
+        "PARSE_DATE",
+        function_key!("ParseDateFunction#parse_date"),
+        Parse(Date),
+    ),
+    TextFunction::new(
+        "PARSE_TIME",
+        function_key!("ParseTimeFunction#parse_time"),
+        Parse(Time),
+    ),
     TextFunction::new(
         "PARSE_TIMESTAMP",
-        "ParseTimestampFunction#parse_timestamp",
+        function_key!("ParseTimestampFunction#parse_timestamp"),
         Parse(Timestamp),
     ),
 ];
 
 impl TextFunction {
-    pub const RLIKE: Self = Self::new("RLIKE", "RlikeFunction#rlike", Operation::Rlike);
+    pub const RLIKE: Self = Self::new(
+        "RLIKE",
+        function_key!("RlikeFunction#rlike"),
+        Operation::Rlike,
+    );
 
-    const fn new(
-        sql_name: &'static str,
-        registry_suffix: &'static str,
-        operation: Operation,
-    ) -> Self {
+    const fn new(sql_name: &'static str, key: &'static str, operation: Operation) -> Self {
         Self {
             sql_name,
-            registry_suffix,
+            key,
             operation,
         }
     }
@@ -130,15 +144,14 @@ impl TextFunction {
     }
 
     pub fn from_key(key: &str) -> Option<&'static Self> {
-        let suffix = key.strip_prefix(CLASS_PREFIX)?;
-        FUNCTIONS.iter().find(|f| f.registry_suffix == suffix)
+        FUNCTIONS.iter().find(|f| f.key == key)
     }
 
     pub fn operator(&self) -> OperatorObject {
         OperatorObject::Builtin {
             registry: "feldera-s1-builtins".into(),
             registry_version: "1".into(),
-            key: format!("{CLASS_PREFIX}{}", self.registry_suffix),
+            key: self.key.into(),
         }
     }
 

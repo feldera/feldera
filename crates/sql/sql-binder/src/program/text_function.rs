@@ -11,6 +11,20 @@ use feldera_sql_rel_model::{
     operators::TextFunction, program::Program, relation_metadata::Coordinates, types::TypeKind,
 };
 
+/// Calcite keeps the unresolved function spelling when it wraps a Unicode literal.
+pub(super) fn display_name(name: &str, wrapped: bool, quoted: bool) -> std::borrow::Cow<'_, str> {
+    if wrapped {
+        let name = name.to_ascii_lowercase();
+        if quoted {
+            format!("`{name}`").into()
+        } else {
+            name.into()
+        }
+    } else {
+        name.into()
+    }
+}
+
 pub(super) enum Syntax<'a> {
     Function(&'a TextFunction),
     RlikePredicate { negated: bool },
@@ -119,12 +133,7 @@ pub(super) fn bind(
                 cells[1].text.render(quoted)
             );
         }
-        let name = if wrapped {
-            let name = function.sql_name.to_ascii_lowercase();
-            if quoted { format!("`{name}`") } else { name }
-        } else {
-            function.sql_name.to_owned()
-        };
+        let name = display_name(function.sql_name, wrapped, quoted);
         let operands = cells
             .iter()
             .enumerate()

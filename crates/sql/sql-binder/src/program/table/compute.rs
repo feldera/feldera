@@ -13,11 +13,7 @@ use crate::{
 use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
-    literals::LiteralValue,
-    operators::{
-        ABS_KEY, ArrayTransform, FloatPredicate, INTERNAL_REGISTRY, NON_BMP_LITERAL_KEY, SIGN_KEY,
-        Truncation,
-    },
+    operators::{ABS_KEY, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation},
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -53,40 +49,7 @@ pub(super) fn projection(
     let (value, pretty, diagnostic) = match inner {
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
-            let source = SqlType {
-                nullable: matches!(cell.value, LiteralValue::Null {}),
-                kind: cell.kind,
-                origin: Origin::Absent {},
-            };
-            let wrapped = cell.value.non_bmp_result_type(&source);
-            let ty = insert_type(types, source);
-            let mut value = match cell.value {
-                LiteralValue::Integer { value } => ProjectValue::Integer {
-                    ty,
-                    value: value
-                        .parse()
-                        .map_err(|_| unsupported("integer projection exceeds BIGINT"))?,
-                },
-                LiteralValue::Null {} => ProjectValue::Null(ty),
-                value => ProjectValue::Literal { ty, value },
-            };
-            if let Some(result) = wrapped {
-                value = ProjectValue::Call {
-                    registry: INTERNAL_REGISTRY,
-                    key: NON_BMP_LITERAL_KEY,
-                    arguments: vec![TableOperand::Computed(Box::new(value))],
-                    ty: insert_type(types, result),
-                    position: ObjectPosition::Present {
-                        position: tokens.literal_position(expression)?,
-                        internal: None,
-                    },
-                };
-            }
-            (
-                value,
-                cell.text.render(true).into_owned(),
-                cell.text.render(false).into_owned(),
-            )
+            cell.into_projection(types, tokens, expression)?
         }
         Expr::Cast {
             kind: kind @ (CastKind::Cast | CastKind::DoubleColon | CastKind::SafeCast),
@@ -202,8 +165,7 @@ pub(super) fn projection(
                     tokens,
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
-            } else if let Some(runtime) =
-                feldera_sql_rel_model::operators::RuntimeFunction::named(&name)
+            } else if let Some(runtime) = crate::program::runtime_call::ColumnFunction::named(&name)
             {
                 crate::program::runtime_call::over_columns(
                     runtime,

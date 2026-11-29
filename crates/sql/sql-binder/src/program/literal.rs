@@ -4,14 +4,17 @@ pub(super) mod temporal;
 mod utf16;
 pub(super) use utf16::check_string_literals;
 
-use super::{graph, source::DeclarationTokens};
+use super::{
+    graph::{self, ProjectValue, TableOperand, insert_type},
+    source::DeclarationTokens,
+};
 use crate::{Expr, Failure, Value, unsupported};
 use feldera_sql_rel_model::{
-    TypeId,
+    TypeId, TypeTable,
     expression_objects::ObjectPosition,
     expressions::ExprId,
     literals::{ExactDecimal, LiteralValue, scientific_notation},
-    operators::OperatorObject,
+    operators::{INTERNAL_REGISTRY, NON_BMP_LITERAL_KEY, OperatorObject},
     program::Program,
     source::Origin,
     types::{CharacterMetadata, FloatFlavor, IntegerWidth, Precision, SqlType, TypeKind},
@@ -161,6 +164,44 @@ impl Cell {
             kind: self.kind.clone(),
             origin: Origin::Absent {},
         }
+    }
+
+    pub(super) fn into_projection(
+        self,
+        types: &mut TypeTable,
+        tokens: &DeclarationTokens<'_>,
+        expression: &Expr,
+    ) -> Result<(ProjectValue, String, String), Failure> {
+        let source = self.sql_type();
+        let wrapped = self.value.non_bmp_result_type(&source);
+        let ty = insert_type(types, source);
+        let mut value = match self.value {
+            LiteralValue::Integer { value } => ProjectValue::Integer {
+                ty,
+                value: value
+                    .parse()
+                    .map_err(|_| unsupported("integer projection exceeds BIGINT"))?,
+            },
+            LiteralValue::Null {} => ProjectValue::Null(ty),
+            value => ProjectValue::Literal { ty, value },
+        };
+        if let Some(result) = wrapped {
+            value = ProjectValue::Call {
+                registry: INTERNAL_REGISTRY,
+                key: NON_BMP_LITERAL_KEY,
+                arguments: vec![TableOperand::Computed(Box::new(value))],
+                ty: insert_type(types, result),
+                position: ObjectPosition::Present {
+                    position: tokens.literal_position(expression)?,
+                    internal: None,
+                },
+            };
+        }
+        Ok((
+            value,
+            self.text.render(true).into_owned(),
+            self.text.render(false).into_owned(),
+        ))
     }
 
     pub(super) fn emit(

@@ -930,7 +930,7 @@ impl Computed {
             Call::Remainder(ref call) => call.digest(),
             Call::DateDiff(ref call) => call.render(false),
             Call::Rounding(ref call) => call.render(false),
-            Call::TextFunction(ref call) => call.render(false),
+            Call::TextFunction(ref call) => call.digest(),
             Call::IntervalCast {
                 ref literal,
                 ref digest_type,
@@ -1036,7 +1036,7 @@ impl Computed {
             Call::Remainder(ref call) => call.sql(column)?,
             Call::DateDiff(ref call) => call.render(true),
             Call::Rounding(ref call) => call.render(true),
-            Call::TextFunction(ref call) => call.render(true),
+            Call::TextFunction(ref call) => call.sql(column)?,
             Call::IntervalCast {
                 ref literal,
                 ref sql_type,
@@ -1213,7 +1213,7 @@ impl Computed {
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,
             Call::DateDiff(ref call) => call.lower(ids, self)?,
             Call::Rounding(ref call) => call.lower(ids, self)?,
-            Call::TextFunction(ref call) => call.lower(ids, self)?,
+            Call::TextFunction(ref call) => call.lower(ids, self, parameter)?,
             Call::DatetimeCast(ref value) => value.lower(ids),
             Call::IntervalCast { ref literal, .. } => {
                 let ty = self.result.node(ids);
