@@ -390,7 +390,9 @@ fn remap_inputs(value: &mut ProjectValue, keys: &HashMap<u32, u32>) -> Result<()
                 .iter_mut()
                 .try_for_each(|argument| match argument {
                     TableOperand::Column(input) => remap(input),
-                    TableOperand::Null(_) | TableOperand::Integer { .. } => Ok(()),
+                    TableOperand::Null(_)
+                    | TableOperand::Integer { .. }
+                    | TableOperand::SearchRange { .. } => Ok(()),
                     TableOperand::Computed(value) => remap_inputs(value, keys),
                 })
         }

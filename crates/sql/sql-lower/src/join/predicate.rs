@@ -103,7 +103,12 @@ impl Predicate {
                     Test::read(program, term, left_width, &column)?;
                 tests.add(scope, test);
                 digests.push(digest);
-                sql.push(condition);
+                // The range expands to AND. As a right operand it retains its grouping.
+                if !sql.is_empty() && call(program, term)?.0 == "SqlStdOperatorTable.SEARCH" {
+                    sql.push(format!("({condition})"));
+                } else {
+                    sql.push(condition);
+                }
                 continue;
             };
             if !left.insert(key.left) || !right.insert(key.right) {

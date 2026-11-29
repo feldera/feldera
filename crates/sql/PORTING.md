@@ -403,6 +403,11 @@ The 3,288 previously supported programs retained byte-identical bound output. Di
 the Rust front end both linked a classic full join and produced the expected
 six multiset snapshots with duplicate matches, NULLs and retractions.
 
+Rust intersects integer bounds in WHERE and ON, including implicit widening
+casts. The resulting filter preserves SQL NULL behavior and the source positions
+of retained comparisons. All 44 integer-width cases matched direct Java,
+independent S2 lowering and S3 replay on both engines.
+
 Rust binds and lowers `MAKE_TIME` and `MAKE_TIMESTAMP` with integer,
 floating-point, decimal and NULL arguments. All 31 frozen programs that call
 these functions matched Java through S1 replay and S2 lowering in both engines.

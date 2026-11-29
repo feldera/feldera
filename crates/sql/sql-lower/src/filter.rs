@@ -135,7 +135,9 @@ impl Predicate {
         }
         if !matches!(
             key.as_str(),
-            "SqlStdOperatorTable.IS_NULL" | "SqlStdOperatorTable.IS_NOT_NULL"
+            "SqlStdOperatorTable.IS_NULL"
+                | "SqlStdOperatorTable.IS_NOT_NULL"
+                | "SqlStdOperatorTable.SEARCH"
         ) && super::integer::comparison(key).is_none()
         {
             return Err(Error("unsupported comparison operator".into()));

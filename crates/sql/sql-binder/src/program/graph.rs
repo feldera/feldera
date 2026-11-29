@@ -187,7 +187,14 @@ pub(super) enum ProjectValue {
 pub(super) enum TableOperand {
     Null(TypeId),
     Column(ProjectInput),
-    Integer { ty: TypeId, value: i64 },
+    Integer {
+        ty: TypeId,
+        value: i64,
+    },
+    SearchRange {
+        ty: TypeId,
+        range: Box<feldera_sql_rel_model::search::SearchRange>,
+    },
     Computed(Box<ProjectValue>),
 }
 
@@ -212,7 +219,7 @@ impl TableOperand {
         match self {
             Self::Null(ty) => *ty,
             Self::Column(input) => input.ty,
-            Self::Integer { ty, .. } => *ty,
+            Self::Integer { ty, .. } | Self::SearchRange { ty, .. } => *ty,
             Self::Computed(expression) => expression.ty(),
         }
     }
@@ -494,6 +501,18 @@ fn append_table_expression(
                     TableOperand::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
                     TableOperand::Column(column) => append_input_ref(program, input, *column),
                     TableOperand::Integer { ty, value } => append_integer(program, *ty, *value),
+                    TableOperand::SearchRange { ty, range } => {
+                        let id = ExprId(program.expressions.expressions.len() as u32);
+                        program.expressions.expressions.push(ExpressionObject {
+                            ty: *ty,
+                            position: ObjectPosition::Absent {},
+                            kind: ObjectKind::SearchArgument {
+                                null_as: feldera_sql_rel_model::search::UnknownAs::Unknown,
+                                ranges: vec![(**range).clone()],
+                            },
+                        });
+                        id
+                    }
                     TableOperand::Computed(expression) => {
                         append_table_expression(program, input, expression)
                     }

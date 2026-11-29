@@ -54,6 +54,9 @@ JOIN_CASES = {
         "CREATE TABLE b(k BIGINT NOT NULL, t BIGINT NOT NULL LATENESS 0); "
         "CREATE VIEW v AS SELECT a.k, a.t, b.t AS bt FROM a JOIN b "
         "ON a.k=b.k AND b.t >= a.t AND b.t <= a.t + 100;",
+    "outer_join_integer_range": JOIN_TABLES + "SELECT * FROM a FULL JOIN b "
+                                            "ON a.v<9 AND a.k=b.k AND a.v>=-2;",
+    "join_pushed_point": JOIN_TABLES + "SELECT * FROM a JOIN b ON a.k=b.k AND a.v>=2 AND a.v<=2;",
     "join_on_and_where": JOIN_TABLES + "SELECT a.v, b.v AS price FROM a JOIN b "
                                        "ON a.k=b.k AND b.v=5 WHERE a.v=6;",
     "join_on_and_unmatched": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b "
@@ -177,6 +180,8 @@ INTEGER_PROJECTION_CASES = {
 INTEGER_COMPARISONS = {
     name: f"CREATE TABLE t(a {left}, b {right}); CREATE VIEW v AS SELECT a FROM t AS i WHERE {predicate};"
     for name, left, right, predicate in (
+        ("table_integer_range", "BIGINT", "INT", "1<a AND a<=8"),
+        ("table_empty_range", "INT", "INT", "a>4 AND a<=4"),
         ("narrow_filter", "TINYINT", "BIGINT", "a > 1"),
         ("wide_filter", "BIGINT", "SMALLINT", "a > 1"),
         ("narrow_filter_equality", "TINYINT NOT NULL", "INT", "a = -2"),

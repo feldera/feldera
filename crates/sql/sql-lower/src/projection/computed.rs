@@ -4,6 +4,7 @@ mod arrays_overlap;
 mod datetime_constructor;
 mod float_predicate;
 mod remainder;
+mod search;
 pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
 use datetime_constructor::DatetimeConstructor;
@@ -166,6 +167,7 @@ enum OperandCast {
 }
 
 enum Call {
+    Search(search::IntegerRange),
     Comparison {
         left: Operand,
         right: Operand,
@@ -315,6 +317,11 @@ impl Computed {
         }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
+            ("calcite-s1-fixture", "SqlStdOperatorTable.SEARCH", &[column, bounds]) => {
+                Call::Search(search::IntegerRange::resolve(
+                    program, column, bounds, result, budget, child_depth,
+                )?)
+            }
             (
                 "calcite-s1-fixture",
                 key @ ("SqlStdOperatorTable.ROUND"
@@ -883,6 +890,7 @@ impl Computed {
 
     pub(crate) fn digest(&self) -> String {
         match self.call {
+            Call::Search(ref range) => range.digest(),
             Call::Arithmetic {
                 ref left,
                 ref right,
@@ -980,7 +988,7 @@ impl Computed {
             Call::Arithmetic { .. } => 4,
             Call::Comparison { .. } => 2,
             Call::IsTrue(_) | Call::NullTest { .. } => 1,
-            Call::Not(_) => 0,
+            Call::Not(_) | Call::Search(_) => 0,
             _ => u8::MAX,
         }
     }
@@ -990,6 +998,7 @@ impl Computed {
         column: &impl Fn(usize, u8) -> Result<String, Error>,
     ) -> Result<String, Error> {
         Ok(match self.call {
+            Call::Search(ref range) => range.sql(column)?,
             Call::Arithmetic {
                 ref left,
                 ref right,
@@ -1084,6 +1093,7 @@ impl Computed {
         parameter: &mut RowParameter,
     ) -> Result<Value, Error> {
         let expr = match self.call {
+            Call::Search(ref range) => range.lower(ids, parameter, &self.position)?,
             Call::Comparison {
                 ref left,
                 ref right,

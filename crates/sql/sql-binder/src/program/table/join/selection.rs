@@ -33,6 +33,7 @@ pub(super) struct JoinFilter {
     pub(super) kind: JoinKind,
     placement: Placement,
     predicate_offset: usize,
+    derived_from_bounds: bool,
 }
 
 impl JoinFilter {
@@ -124,11 +125,23 @@ impl JoinFilter {
             kind: reduced,
             placement,
             predicate_offset: if above { input_offset } else { 0 },
+            derived_from_bounds: false,
         })
     }
 
     pub(super) fn in_join_condition(&self) -> bool {
         self.placement == Placement::Condition
+    }
+
+    pub(super) fn combine_bounds(mut self, other: Self) -> Result<Self, Failure> {
+        self.predicate = self
+            .predicate
+            .intersect(other.predicate, filter::range::Context::Join)?;
+        if self.empty() {
+            return Err(unsupported("empty join range requires an empty input"));
+        }
+        self.derived_from_bounds = true;
+        Ok(self)
     }
 
     pub(super) fn empty(&self) -> bool {
@@ -170,6 +183,10 @@ impl JoinFilter {
         projection: &mut [Projection],
         offset: usize,
     ) -> bool {
+        // Projection substitution precedes intersection of the ON bounds.
+        if self.derived_from_bounds {
+            return false;
+        }
         let types = &mut program.table.type_table;
         let Some((column, value)) = constants::fixed_column(types, Some(&self.predicate)) else {
             return false;

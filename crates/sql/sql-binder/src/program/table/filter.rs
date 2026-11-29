@@ -1,6 +1,7 @@
 //! Bind a predicate on a single plain table.
 
 mod comparison;
+pub(super) mod range;
 
 use super::{ProjectInput, ProjectValue, TableColumn, TableOperand, column_ordinal, render_column};
 use crate::{
@@ -30,6 +31,38 @@ pub(super) enum Predicate {
 }
 
 impl Predicate {
+    pub(super) fn intersect(self, other: Self, context: range::Context) -> Result<Self, Failure> {
+        let (
+            Self::Expression {
+                value: left,
+                pretty,
+                diagnostic,
+            },
+            Self::Expression {
+                value: right,
+                pretty: rhs,
+                diagnostic: rhs_diagnostic,
+            },
+        ) = (self, other)
+        else {
+            return Err(unsupported("expected two column predicates in AND"));
+        };
+        let pretty = format!("{pretty} AND {rhs}");
+        let diagnostic = format!("({diagnostic} AND {rhs_diagnostic})");
+        Ok(match range::intersect(&left, &right, context)? {
+            Some(value) => Self::Expression {
+                value,
+                pretty,
+                diagnostic,
+            },
+            None => Self::Constant {
+                value: false,
+                pretty,
+                diagnostic,
+            },
+        })
+    }
+
     pub(super) fn render(&self) -> (&str, &str) {
         match self {
             Self::Constant {
@@ -157,6 +190,20 @@ pub(super) fn bind_columns(
                 format!("{pretty} IS TRUE"),
                 format!("({diagnostic} IS TRUE)"),
             )
+        }
+        Expr::BinaryOp {
+            left,
+            op: sqlparser_064::ast::BinaryOperator::And,
+            right,
+        } => {
+            let mut comparison = |expr: &Expr| {
+                let (expr, depth) = crate::program::without_parentheses(expr);
+                let Expr::BinaryOp { left, op, right } = expr else {
+                    return Err(unsupported("expected an integer comparison in AND"));
+                };
+                comparison::bind(types, left, op, right, &column, tokens, depth)
+            };
+            return comparison(left)?.intersect(comparison(right)?, range::Context::Filter);
         }
         Expr::BinaryOp { left, op, right } => {
             return comparison::bind(types, left, op, right, &column, tokens, enclosing);

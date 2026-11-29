@@ -12,7 +12,7 @@ use crate::{
     frel::CALCITE,
     program::{
         graph::{TableOperand, insert_type},
-        table::filter::{Predicate, boolean},
+        table::filter::{Predicate, boolean, range},
     },
 };
 use feldera_sql_rel_model::relation_properties::JoinKind;
@@ -21,7 +21,7 @@ use feldera_sql_rel_model::{
     literals::LiteralValue, program::Program, relation_metadata::Coordinates, types::TypeKind,
 };
 use sqlparser_064::ast::BinaryOperator;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub(super) struct Condition {
     pub(super) value: ProjectValue,
@@ -96,12 +96,12 @@ pub(super) fn bind(
                 });
             }
         } else if filter.filters_input() {
-            if filters.iter().any(|prior| prior.side == filter.side) {
-                return Err(unsupported(
-                    "multiple join predicates on one input require a combined filter",
-                ));
+            if let Some(index) = filters.iter().position(|prior| prior.side == filter.side) {
+                let prior = filters.remove(index);
+                filters.insert(index, prior.combine_bounds(filter)?);
+            } else {
+                filters.push(filter);
             }
-            filters.push(filter);
         }
         Ok(sql)
     })?;
@@ -139,20 +139,7 @@ pub(super) fn bind(
     terms.retain(|term| !redundant_null_test(&term.value, 0));
     filters.retain(|filter| !matches!(&filter.predicate, Predicate::Expression {value,..} if redundant_null_test(value,if filter.side==0 {0} else {inputs[0].columns.len() as u32})));
     let has_residual = terms.iter().any(|term| term.columns.is_none());
-    // Calcite intersects repeated bounds on the same column into SEARCH.
-    // Preserve the refusal until we can emit that range in S1.
-    let mut constrained = HashSet::new();
-    for term in &terms {
-        if let ProjectValue::Call { arguments, .. } = &term.value
-            && let [TableOperand::Column(c), TableOperand::Integer { .. }]
-            | [TableOperand::Integer { .. }, TableOperand::Column(c)] = arguments.as_slice()
-            && !constrained.insert(c.field)
-        {
-            return Err(unsupported(
-                "combined bounds on one join column require range simplification",
-            ));
-        }
-    }
+    intersect_bounds(&mut terms)?;
     let warnings = terms
         .iter_mut()
         .filter_map(|term| term.warning.take())
@@ -194,6 +181,55 @@ pub(super) fn bind(
         filters,
         has_residual,
     })
+}
+
+fn intersect_bounds(terms: &mut Vec<Term>) -> Result<(), Failure> {
+    let mut groups = BTreeMap::<u32, Vec<usize>>::new();
+    for (index, term) in terms.iter().enumerate() {
+        if let Some(column) = range::constrained_column(&term.value) {
+            groups.entry(column).or_default().push(index);
+        }
+    }
+    let mut removed = HashSet::new();
+    for indices in groups.values().filter(|group| group.len() > 1) {
+        let &[first, second] = indices.as_slice() else {
+            return Err(unsupported("more than two constraints on a join column"));
+        };
+        let value = range::intersect(
+            &terms[first].value,
+            &terms[second].value,
+            range::Context::Join,
+        )?
+        .ok_or_else(|| unsupported("empty join range requires empty or unmatched inputs"))?;
+        if terms.len() == 2 {
+            return Err(unsupported(
+                "single-input outer join condition requires a projected predicate",
+            ));
+        }
+        let ProjectValue::Call {
+            position: ObjectPosition::Present { position, .. },
+            ..
+        } = &value
+        else {
+            return Err(unsupported("expected a positioned range predicate"));
+        };
+        let mut span = position.clone();
+        // Deduplication retains the source range of the enclosing AND.
+        if range::duplicates(&terms[first].value, &terms[second].value) {
+            span.cover(&terms[second].position);
+        }
+        terms[first].position = span;
+        terms[first].value = value;
+        removed.insert(second);
+    }
+    if !removed.is_empty() {
+        *terms = terms
+            .drain(..)
+            .enumerate()
+            .filter_map(|(i, term)| (!removed.contains(&i)).then_some(term))
+            .collect();
+    }
+    Ok(())
 }
 
 fn render_conjunction(
