@@ -294,7 +294,11 @@ pub(super) fn parse_with_starts(
         matches!(&token.token, Token::Word(word) if word.keyword == Keyword::END_EXEC)
             .then_some(token.span)
     });
-    let mut parser = Parser::new(&super::FelderaDialect).with_tokens_with_locations(tokens);
+    // A derived SELECT uses several parser frames per SQL nesting level.
+    // Keep a finite grammar limit while sqlparser grows the native stack.
+    let mut parser = Parser::new(&super::FelderaDialect)
+        .with_recursion_limit(512)
+        .with_tokens_with_locations(tokens);
     let mut statements = Vec::new();
     loop {
         while parser.consume_token(&Token::SemiColon) {}

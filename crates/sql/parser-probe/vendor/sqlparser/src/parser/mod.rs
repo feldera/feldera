@@ -204,6 +204,19 @@ impl core::error::Error for ParserError {}
 // By default, allow expressions up to this deep before erroring
 const DEFAULT_REMAINING_DEPTH: usize = 50;
 
+// A dialect can traverse a SELECT, its projection and joins between two
+// recursive calls. In debug builds these frames can exceed 128 KiB together.
+#[inline]
+fn on_parser_stack<T>(parse: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "recursive-protection")]
+    {
+        let reserve = if cfg!(debug_assertions) { 1024 * 1024 } else { 128 * 1024 };
+        stacker::maybe_grow(reserve, 2 * 1024 * 1024, parse)
+    }
+    #[cfg(not(feature = "recursive-protection"))]
+    parse()
+}
+
 // A constant EOF token that can be referenced.
 const EOF_TOKEN: TokenWithSpan = TokenWithSpan {
     token: Token::EOF,
@@ -1475,8 +1488,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse tokens until the precedence changes.
-    #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
     pub fn parse_subexpr(&mut self, precedence: u8) -> Result<Expr, ParserError> {
+        on_parser_stack(|| self.parse_subexpr_inner(precedence))
+    }
+
+    fn parse_subexpr_inner(&mut self, precedence: u8) -> Result<Expr, ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
         debug!("parsing expr");
         let mut expr = self.parse_prefix()?;
@@ -15686,8 +15702,15 @@ impl<'a> Parser<'a> {
         self.parse_query_with_suffix(false, true)
     }
 
-    #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
     fn parse_query_with_suffix(
+        &mut self,
+        include_suffix: bool,
+        scalar_allowed: bool,
+    ) -> Result<Box<Query>, ParserError> {
+        on_parser_stack(|| self.parse_query_with_suffix_inner(include_suffix, scalar_allowed))
+    }
+
+    fn parse_query_with_suffix_inner(
         &mut self,
         include_suffix: bool,
         scalar_allowed: bool,
@@ -17720,8 +17743,11 @@ impl<'a> Parser<'a> {
     }
 
     /// A table name or a parenthesized subquery, followed by optional `[AS] alias`
-    #[cfg_attr(feature = "recursive-protection", recursive::recursive)]
     pub fn parse_table_factor(&mut self) -> Result<TableFactor, ParserError> {
+        on_parser_stack(|| self.parse_table_factor_inner())
+    }
+
+    fn parse_table_factor_inner(&mut self) -> Result<TableFactor, ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
         self.dialect.validate_table_factor_start(self)?;
         if self.parse_keyword(Keyword::LATERAL) {

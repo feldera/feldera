@@ -969,6 +969,14 @@ mod tests {
     use sqlparser_064::ast::{DataType, Statement};
 
     #[test]
+    fn nested_derived_selects_fit_the_parser_stack() {
+        let query = (0..32).fold("SELECT x FROM t".to_owned(), |input, i| {
+            format!("SELECT x FROM ({input}) AS t{i}")
+        });
+        assert!(parse(&query).is_ok());
+    }
+
+    #[test]
     fn top_is_an_ordinary_name_in_a_select_list() {
         for sql in [
             "SELECT top FROM t",

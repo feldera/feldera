@@ -10,4 +10,4 @@ publish = false
 
 [dependencies]
 feldera-sql-source = { path = "../sql-source" }
-sqlparser_064 = { package = "sqlparser", path = "../parser-probe/vendor/sqlparser", default-features = false, features = ["std", "visitor"] }
+sqlparser_064 = { package = "sqlparser", path = "../parser-probe/vendor/sqlparser", features = ["visitor"] }
