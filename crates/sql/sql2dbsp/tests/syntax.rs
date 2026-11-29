@@ -1725,6 +1725,45 @@ fn null_casts_warn_at_the_token_that_omits_decimal_precision() {
 }
 
 #[test]
+fn binary_all_set_retains_both_projected_scans_of_a_table() {
+    for (sql_operator, relation_form) in [
+        ("UNION ALL", "LogicalUnion"),
+        ("INTERSECT ALL", "LogicalIntersect"),
+        ("EXCEPT ALL", "LogicalMinus"),
+    ] {
+        let sql = format!(
+            "CREATE TABLE t(a INT, b INT); CREATE LOCAL VIEW v AS SELECT a FROM t {sql_operator} SELECT a FROM t;"
+        );
+        let result = invoke("--emit-s1", &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let relations = doc["producers"]["relations"].as_array().unwrap();
+        let set = relations
+            .iter()
+            .find(|r| r["form"] == relation_form)
+            .unwrap();
+        let inputs = set["inputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+        let scans = inputs
+            .iter()
+            .map(|input| {
+                let project = &relations[input.as_u64().unwrap() as usize];
+                assert_eq!(project["form"], "LogicalProject");
+                project["inputs"][0].as_u64().unwrap() as usize
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(scans[0], scans[1]);
+        for scan in scans {
+            assert_eq!(relations[scan]["form"], "LogicalTableScan");
+        }
+    }
+}
+
+#[test]
 fn except_all_chain_preserves_multiplicity_and_shared_inputs() {
     let a = "SELECT a FROM (VALUES (1,2), (1,3)) AS t(a,b)";
     let b = "SELECT b FROM (VALUES (1,2), (1,3)) AS t(a,b)";

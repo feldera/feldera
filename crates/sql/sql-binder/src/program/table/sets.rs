@@ -234,6 +234,7 @@ fn bind_set(
     if program.catalog.tables[first_scan..]
         .iter()
         .any(|table| !sources.insert(table.schema))
+        && !independent_projections(program, operation, &inputs)
     {
         return Err(unsupported(
             "set operation over a repeated source requires relational simplification",
@@ -244,6 +245,33 @@ fn bind_set(
     result.kind = keyword;
     result.relation = operation.append(program, inputs, &result.fields)?;
     Ok(result)
+}
+
+/// A binary ALL operation retains both projected branches, even when
+/// their column lists are identical. Scan roots and merged chains can
+/// instead share producers, which changes their S1 and S2 identity.
+fn independent_projections(program: &Program, operation: SetOperation, inputs: &[u32]) -> bool {
+    use feldera_sql_rel_model::input_producers::RelationForm;
+    operation.all
+        && inputs.len() == 2
+        && inputs.iter().all(|&id| {
+            let relations = &program.producers.relations;
+            let project = &relations[id as usize];
+            if project.form != RelationForm::LogicalProject {
+                return false;
+            }
+            let [input] = project.inputs.as_slice() else {
+                return false;
+            };
+            let input = &relations[*input as usize];
+            match (input.form, input.inputs.as_slice()) {
+                (RelationForm::LogicalTableScan, []) => true,
+                (RelationForm::LogicalFilter, [child]) => {
+                    relations[*child as usize].form == RelationForm::LogicalTableScan
+                }
+                _ => false,
+            }
+        })
 }
 
 /// Equal literal inputs share one relation. A DISTINCT operation on that
