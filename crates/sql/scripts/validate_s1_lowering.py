@@ -120,6 +120,7 @@ CASES = {
     **SUBQUERY_CASES,
     **COLUMN_VALUE_CASES,
     **{name: BINDING_CASES[name] for name in (
+        "hidden_group_key", "reordered_aggregate_outputs",
         "runtime_integer_divide", "daily_bid_statistics", "filtered_average_key", "aliased_aggregate_key",
     )},
     **COLUMN_CAST_CASES,

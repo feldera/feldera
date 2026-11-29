@@ -52,8 +52,14 @@ impl Grouping {
             let mut assigned = HashSet::new();
             let mut preferred = Vec::new();
             for expr in groups {
-                let (mut key, selected) =
-                    group_expression(program, expr, projection, columns, qualifier, tokens)?;
+                let (mut key, selected) = group_expression(
+                    program,
+                    expr,
+                    projection.iter().enumerate(),
+                    columns,
+                    qualifier,
+                    tokens,
+                )?;
                 warnings.extend(crate::program::equality::key(
                     &program.table.type_table,
                     key.value.ty(),
@@ -329,10 +335,10 @@ impl DistinctOutputs {
     }
 }
 
-pub(super) fn group_expression(
+pub(super) fn group_expression<'a>(
     program: &mut Program,
     expr: &Expr,
-    projection: &[Projection],
+    mut projection: impl Iterator<Item = (usize, &'a Projection)>,
     columns: &[TableColumn],
     qualifier: &str,
     tokens: &DeclarationTokens<'_>,
@@ -344,7 +350,8 @@ pub(super) fn group_expression(
             .parse::<usize>()
             .ok()
             .and_then(|i| i.checked_sub(1))
-            .and_then(|i| projection.get(i).map(|p| (p.clone(), Some(i))))
+            .and_then(|i| projection.find(|(index, _)| *index == i))
+            .map(|(i, p)| (p.clone(), Some(i)))
             .ok_or_else(|| unsupported("GROUP BY ordinal outside the SELECT list"));
     }
     if let Expr::Identifier(id) = expr
@@ -354,10 +361,7 @@ pub(super) fn group_expression(
             .any(|col| col.name.name.eq_ignore_ascii_case(&id.value))
     {
         let alias = id.value.to_lowercase();
-        let mut matching = projection
-            .iter()
-            .enumerate()
-            .filter(|(_, col)| col.name.name == alias);
+        let mut matching = projection.filter(|(_, col)| col.name.name == alias);
         if let Some((index, item)) = matching.next()
             && matching.next().is_none()
         {
@@ -372,7 +376,10 @@ pub(super) fn group_expression(
 
 /// Resolve SELECT expressions against the *grouped* row. Each column read
 /// must have a value fixed by a grouping key.
-fn remap_inputs(value: &mut ProjectValue, keys: &HashMap<u32, u32>) -> Result<(), Failure> {
+pub(super) fn remap_inputs(
+    value: &mut ProjectValue,
+    keys: &HashMap<u32, u32>,
+) -> Result<(), Failure> {
     use crate::program::graph::TableOperand;
     let remap = |input: &mut ProjectInput| {
         input.field = *keys

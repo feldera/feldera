@@ -1300,6 +1300,15 @@ CASES = {
     "repeated_column": "CREATE TABLE sensors(id INT NOT NULL, y BIGINT);\n"
                        "CREATE VIEW visible AS SELECT id, id AS another FROM sensors;",
     "sum": METERS + "SELECT SUM(reading) AS total FROM meters;",
+    "hidden_group_key": (
+        "CREATE TABLE t(k INT, category INT, price BIGINT); "
+        "CREATE VIEW v AS SELECT MAX(price) AS final, category FROM t GROUP BY k, category;"
+    ),
+    "reordered_aggregate_outputs": (
+        "CREATE TABLE t(x INT, ts TIMESTAMP); "
+        "CREATE VIEW v AS SELECT AVG(x) AS a, CAST(ts AS DATE) AS d, AVG(x) AS b "
+        "FROM t GROUP BY 2, x;"
+    ),
     "daily_bid_statistics": (
         "CREATE TABLE bid(auction BIGINT, ts TIMESTAMP, price BIGINT); "
         "CREATE VIEW v AS SELECT auction, CAST(ts AS DATE) AS 'day', COUNT(*) AS n, "

@@ -513,8 +513,19 @@ fn bind_select(
         options: Vec::new(),
     };
     let root = if let Some(aggregate) = &aggregate {
-        let (root, scan_required) =
-            aggregate.append(program, scan_row, view_row, columns, predicate.as_ref())?;
+        if distinct && !aggregate.projects_all_keys(&projection) {
+            return Err(unsupported(
+                "DISTINCT over a subset of grouping keys requires another aggregate",
+            ));
+        }
+        let (root, scan_required) = aggregate.append(
+            program,
+            scan_row,
+            view_row,
+            columns,
+            &projection,
+            predicate.as_ref(),
+        )?;
         if scan_required {
             if let Some(filter::Predicate::Expression { value, .. }) = &predicate {
                 append_table_filter(program, scan_row, value);
