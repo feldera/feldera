@@ -86,6 +86,64 @@ impl Program {
         (&result == types.get(expr.ty.0 as usize)?).then_some((child, literal))
     }
 
+    /// Validate a program built from SQL in this process. Its owned declarations
+    /// and expressions have already been allocated. A decoded checkpoint uses
+    /// the caller's independent transport limits instead.
+    pub fn validate_compiler_output(&self) -> Result<()> {
+        let graph = &self.expressions;
+        let entries = graph.expressions.len()
+            + graph.operators.len()
+            + graph.operator_objects.len()
+            + graph.environments.len()
+            + graph.relation_uses.len()
+            + graph.value_uses.len();
+        let mut objects = ObjectLimits::default();
+        objects.graph.entries = objects.graph.entries.max(entries);
+
+        // Validated SQL is repeated in catalog diagnostics, including the
+        // diagnostics for each output column. Count the bytes actually owned.
+        let mut types = ValidationLimits::default();
+        let mut bytes = 0;
+        for schema in &self.catalog.schemas {
+            for (name, diagnostic) in std::iter::once((&schema.name, &schema.diagnostic))
+                .chain(schema.columns.iter().map(|c| (&c.name, &c.diagnostic)))
+            {
+                bytes += name.name.len() + diagnostic.text.len() + diagnostic.internal_text.len();
+            }
+            for property in schema.properties.iter().flatten() {
+                bytes += property.name.len() + property.value.len();
+            }
+        }
+        bytes += self
+            .catalog
+            .tables
+            .iter()
+            .flat_map(|t| &t.name)
+            .map(String::len)
+            .sum::<usize>();
+        let sources = self
+            .table
+            .type_table
+            .sources
+            .iter()
+            .map(|s| s.text.len() + s.name.len())
+            .sum::<usize>();
+        let statement_text = self
+            .statements
+            .iter()
+            .map(|s| {
+                let s = s.source();
+                s.statement_text.len() + s.diagnostic_text.len()
+            })
+            .sum::<usize>();
+        types.source_bytes = types
+            .source_bytes
+            .max(bytes)
+            .max(sources)
+            .max(statement_text);
+        self.validate(types, LiteralLimits::default(), objects)
+    }
+
     pub fn validate(
         &self,
         types: ValidationLimits,

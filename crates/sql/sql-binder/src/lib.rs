@@ -1374,6 +1374,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn having_reads_the_grouped_boolean_and_the_projection_reads_the_grouped_minimum() {
+        use feldera_sql_rel_model::{
+            operators::OperatorObject,
+            relation_properties::{OptionalName, Properties},
+        };
+        let sql = "CREATE FUNCTION keep_value(i BIGINT) RETURNS BIGINT AS i;
+            CREATE TABLE t(k INT, n BIGINT, active BOOLEAN);
+            CREATE VIEW v AS SELECT k, keep_value(NULLIF(MIN(n), 9)) AS x
+                FROM t GROUP BY k HAVING NOT BOOL_OR(active);";
+        let p = bind_sql("grouped".into(), sql).unwrap();
+        let root = *p.producers.roots.last().unwrap() as usize;
+        assert!(matches!(
+            p.properties.relations[root].fields,
+            Properties::Project { .. }
+        ));
+        let filter = p.producers.relations[root].inputs[0] as usize;
+        assert!(matches!(
+            p.properties.relations[filter].fields,
+            Properties::Filter { .. }
+        ));
+        let group = p.producers.relations[filter].inputs[0] as usize;
+        let Properties::Aggregate { calls, .. } = &p.properties.relations[group].fields else {
+            panic!("expected grouped input")
+        };
+        assert_eq!(calls.len(), 2);
+        for (call, key) in calls
+            .iter()
+            .zip(["SqlStdOperatorTable.MIN", "SqlLibraryOperators.BOOL_OR"])
+        {
+            assert!(matches!(call.name, OptionalName::Absent {}));
+            assert!(
+                matches!(&p.expressions.operator_objects[call.operator.0 as usize], OperatorObject::Builtin { key: actual, .. } if actual == key)
+            );
+        }
+    }
+
+    #[test]
     fn joins_a_ranked_input_to_a_grouped_query() {
         use feldera_sql_rel_model::{
             relation_metadata::{Direction, NullOrder},

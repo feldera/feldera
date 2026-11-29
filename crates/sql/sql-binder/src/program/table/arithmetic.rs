@@ -27,6 +27,8 @@ use sqlparser_064::{
     tokenizer::Span,
 };
 
+type ResolveColumn<'a> = dyn Fn(&Expr) -> Result<(ProjectInput, String, String), Failure> + 'a;
+
 pub(super) struct Arithmetic<'a, 'sql> {
     pub(super) tokens: &'a DeclarationTokens<'sql>,
     pub(super) reduce_constants: bool,
@@ -367,7 +369,7 @@ impl Arithmetic<'_, '_> {
         &self,
         types: &mut TypeTable,
         expr: &Expr,
-        column: &dyn Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+        column: &ResolveColumn<'_>,
         preceding: Option<&Expr>,
     ) -> Result<(TableOperand, String, String), Failure> {
         let (inner, enclosing) = crate::program::without_parentheses(expr);

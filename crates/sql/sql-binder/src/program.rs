@@ -1437,7 +1437,7 @@ fn append_boundary(program: &mut Program, statement: &StatementText) {
 fn finish(mut program: Program, context: &table::QueryContext) -> Result<Program, Failure> {
     order::number_relations(&mut program, context)?;
     program
-        .validate(Default::default(), Default::default(), Default::default())
+        .validate_compiler_output()
         .map_err(|error| unsupported(error.to_string()))?;
     Ok(program)
 }

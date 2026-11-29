@@ -175,6 +175,7 @@ pub(super) fn project(
                 columns: &columns,
                 qualifier,
                 written_only: copied_select,
+                output_sql: None,
             },
             tokens,
         )?,

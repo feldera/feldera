@@ -65,9 +65,10 @@ pub fn lower_program(
     if producer.trim().is_empty() || runtime.trim().is_empty() {
         return Err(Error("S2 requires compiler and runtime identities".into()));
     }
-    program
-        .validate(Default::default(), Default::default(), Default::default())
-        .map_err(|e| Error(e.to_string()))?;
+    match input {
+        Input::Sql(_) => program.validate_compiler_output(),
+        Input::Checkpoint => program.validate(Default::default(), Default::default(), Default::default()),
+    }.map_err(|e| Error(e.to_string()))?;
     let mut checkpoint: Value = serde_json::from_str(include_str!("system.s2.json"))
         .map_err(|e| Error(format!("invalid compiler system circuit: {e}")))?;
     system::check_catalog(program, &checkpoint["circuit"])?;

@@ -596,6 +596,9 @@ fn bind_select(
     tokens: &DeclarationTokens<'_>,
     casts: Option<&[sets::widen::ColumnCast]>,
 ) -> Result<BoundQuery, Failure> {
+    if aggregate::expressions::needed(select) {
+        return aggregate::expressions::bind(program, select, tokens);
+    }
     crate::check_select_clauses(select, true)?;
     let GroupByExpr::Expressions(groups, _) = &select.group_by else {
         return Err(unsupported("expected ordinary grouping expressions"));
@@ -610,6 +613,7 @@ fn bind_select(
         columns,
         qualifier: &input.qualifier,
         written_only: copied_select,
+        output_sql: None,
     };
     let comparisons = |types: &feldera_sql_rel_model::TypeTable| {
         super::equality::comparisons(select, types, tokens, |expr| references.column_type(expr))
@@ -863,6 +867,8 @@ pub(in crate::program) struct ColumnReferences<'a> {
     columns: &'a [TableColumn],
     qualifier: &'a str,
     written_only: bool,
+    // Validated SQL of grouped keys and aggregate calls used as scalar inputs.
+    output_sql: Option<&'a [QueryText]>,
 }
 
 impl<'a> ColumnReferences<'a> {
@@ -879,6 +885,7 @@ impl<'a> ColumnReferences<'a> {
             columns,
             qualifier,
             written_only: false,
+            output_sql: None,
         }
     }
 
@@ -932,7 +939,10 @@ impl<'a> ColumnReferences<'a> {
         } else {
             self.qualifier
         };
-        let (pretty, diagnostic) = reference.render(qualifier, &column.name.name);
+        let (pretty, diagnostic) = match self.output_sql.and_then(|fields| fields.get(field)) {
+            Some(sql) => (sql.pretty.clone(), sql.diagnostic.clone()),
+            None => reference.render(qualifier, &column.name.name),
+        };
         Ok((
             ProjectInput {
                 field: field as u32,

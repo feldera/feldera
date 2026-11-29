@@ -171,6 +171,7 @@ fn table_cardinality(
         columns: &columns,
         qualifier: &input.qualifier,
         written_only: outer.written_only,
+        output_sql: None,
     };
     // DISTINCT retains its projected fields as grouping keys. Ordinary
     // projections are validated here and then discarded by EXISTS.

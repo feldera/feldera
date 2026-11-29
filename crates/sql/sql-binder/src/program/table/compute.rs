@@ -71,6 +71,31 @@ pub(super) fn projection(
             before_evaluation = bound.before_evaluation;
             bound.expression
         }
+        Expr::UnaryOp {
+            op: sqlparser_064::ast::UnaryOperator::Not,
+            expr,
+        } => {
+            let (input, pretty, diagnostic) =
+                super::bind_operand(program, expr, references, tokens)?.expression;
+            let ty = input.ty();
+            if !matches!(
+                program.table.type_table.types[ty.0 as usize].kind,
+                TypeKind::Boolean {}
+            ) {
+                return Err(unsupported("NOT requires a Boolean operand"));
+            }
+            (
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.NOT",
+                    arguments: vec![input.into()],
+                    ty,
+                    position: ObjectPosition::user(tokens.literal_position(expression)?),
+                },
+                format!("NOT {pretty}"),
+                format!("(NOT {diagnostic})"),
+            )
+        }
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
             cell.into_projection(types, tokens, expression)?
@@ -313,7 +338,7 @@ pub(super) fn projection(
                 tokens,
                 reduce: fold,
             }
-            .bind(types, expression)?;
+            .bind(program, expression)?;
             (value, text.pretty, text.diagnostic)
         }
         expr if let Some(comparison) = super::filter::comparison::Comparison::parse(expr) => {
@@ -343,7 +368,15 @@ pub(super) fn projection(
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();
-            if name == "COALESCE" {
+            if name == "NULLIF" {
+                super::coalesce::null_if(
+                    program,
+                    &arguments,
+                    references,
+                    tokens,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
+            } else if name == "COALESCE" {
                 super::coalesce::bind(
                     program,
                     &arguments,

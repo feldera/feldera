@@ -57,3 +57,39 @@ pub(super) fn bind(
         format!("(COALESCE({}))", diagnostic.join(", ")),
     ))
 }
+
+pub(super) fn null_if(
+    program: &mut Program,
+    args: &[&Expr],
+    scope: ColumnReferences,
+    tokens: &DeclarationTokens,
+    position: Coordinates,
+) -> Result<(ProjectValue, String, String), Failure> {
+    let [left, right] = args else {
+        return Err(unsupported("NULLIF requires two arguments"));
+    };
+    let (left, pretty_left, diagnostic_left) =
+        bind_operand(program, left, scope, tokens)?.expression;
+    let (right, pretty_right, diagnostic_right) =
+        bind_operand(program, right, scope, tokens)?.expression;
+    let types = &mut program.table.type_table;
+    common_type(types, left.ty(), right.ty())?;
+    let ty = insert_type(
+        types,
+        feldera_sql_rel_model::types::SqlType {
+            nullable: true,
+            ..types.types[left.ty().0 as usize].clone()
+        },
+    );
+    Ok((
+        ProjectValue::Call {
+            registry: CALCITE,
+            key: "SqlStdOperatorTable.NULLIF",
+            arguments: vec![left.into(), right.into()],
+            ty,
+            position: ObjectPosition::user(position),
+        },
+        format!("NULLIF({pretty_left}, {pretty_right})"),
+        format!("(NULLIF({diagnostic_left}, {diagnostic_right}))"),
+    ))
+}

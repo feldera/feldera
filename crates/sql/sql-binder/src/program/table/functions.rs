@@ -227,6 +227,7 @@ fn bind_body(
             columns,
             qualifier: "feldera_synthesized_table",
             written_only: true,
+            output_sql: None,
         },
         &tokens,
         0,

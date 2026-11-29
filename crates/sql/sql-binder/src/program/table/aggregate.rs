@@ -1,6 +1,7 @@
 //! Bind aggregates over the validated columns of a SELECT input.
 
 mod derived;
+pub(super) mod expressions;
 mod keys;
 
 use super::{Failure, Projection, QueryText, filter, projection_item, scope::Scope};
@@ -72,6 +73,7 @@ pub(super) struct BoundAggregate {
 }
 
 struct Call {
+    anonymous: bool,
     key: &'static str,
     ty: TypeId,
     name: String,
@@ -102,12 +104,16 @@ impl Input {
 
 impl Call {
     fn from_item(item: &SelectItem) -> Option<&Function> {
-        let (Expr::Function(call), _) = projection_item(item).ok()? else {
+        Self::from_expression(projection_item(item).ok()?.0)
+    }
+
+    fn from_expression(expr: &Expr) -> Option<&Function> {
+        let Expr::Function(call) = expr else {
             return None;
         };
         matches!(
             call.name.to_string().to_ascii_uppercase().as_str(),
-            "SUM" | "AVG" | "COUNT" | "MIN" | "MAX"
+            "SUM" | "AVG" | "COUNT" | "MIN" | "MAX" | "BOOL_OR" | "BOOL_AND"
         )
         .then_some(call)
     }
@@ -121,8 +127,12 @@ impl Call {
         Aggregate {
             operator: insert_operator(program, object),
             ty: self.ty,
-            name: OptionalName::Present {
-                name: self.name.clone(),
+            name: if self.anonymous {
+                OptionalName::Absent {}
+            } else {
+                OptionalName::Present {
+                    name: self.name.clone(),
+                }
             },
             distinct: false,
             approximate: false,
@@ -221,9 +231,9 @@ impl BoundAggregate {
             // resolution, even when a later COUNT rewrite drops the input.
             let (input, pretty, diagnostic) = match list.args.as_slice() {
                 [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] => {
-                    if matches!(
+                    if !matches!(
                         crate::program::without_parentheses(argument).0,
-                        Expr::BinaryOp { .. }
+                        Expr::Identifier(_) | Expr::CompoundIdentifier(_)
                     ) {
                         let projection = scope.project(program, argument, None, tokens, index)?;
                         let ty = projection.value.ty();
@@ -272,6 +282,8 @@ impl BoundAggregate {
                 "COUNT" => "SqlStdOperatorTable.COUNT",
                 "MIN" => "SqlStdOperatorTable.MIN",
                 "MAX" => "SqlStdOperatorTable.MAX",
+                "BOOL_OR" => "SqlLibraryOperators.BOOL_OR",
+                "BOOL_AND" => "SqlLibraryOperators.BOOL_AND",
                 _ => return Err(unsupported("aggregate is outside the table slice")),
             };
             let ty = result_type(
@@ -371,6 +383,7 @@ impl BoundAggregate {
             output.apply_alias(alias);
             validated_calls.push((output.pretty.clone(), output.name.name.clone()));
             plan.calls.push(Call {
+                anonymous: false,
                 key,
                 ty,
                 name: output.name.name.clone(),
@@ -712,7 +725,9 @@ fn result_type(
         };
         let mut result = program.table.type_table.types[input.0 as usize].clone();
         match (&mut result.kind, name) {
-            (TypeKind::Integer { .. }, _) | (TypeKind::Decimal { .. }, "AVG") => {}
+            (TypeKind::Boolean {}, "BOOL_OR" | "BOOL_AND") => {}
+            (TypeKind::Integer { .. }, "SUM" | "MIN" | "MAX" | "AVG")
+            | (TypeKind::Decimal { .. }, "AVG") => {}
             (
                 TypeKind::Decimal {
                     precision,

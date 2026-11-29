@@ -33,7 +33,7 @@ struct BoundTerm {
 impl Logic<'_, '_> {
     pub(super) fn bind(
         &self,
-        types: &mut TypeTable,
+        program: &mut feldera_sql_rel_model::program::Program,
         expr: &Expr,
     ) -> Result<(ProjectValue, QueryText), Failure> {
         let mut changed = false;
@@ -41,7 +41,8 @@ impl Logic<'_, '_> {
             mut value,
             text,
             validated_nullable,
-        } = self.terms(types, expr, 0, &mut changed)?;
+        } = self.terms(program, expr, 0, &mut changed)?;
+        let types = &mut program.table.type_table;
         let output = insert_type(types, filter::boolean(validated_nullable));
         if value.ty() != output {
             value = as_output(&value.into(), output);
@@ -54,7 +55,7 @@ impl Logic<'_, '_> {
 
     fn terms(
         &self,
-        types: &mut TypeTable,
+        program: &mut feldera_sql_rel_model::program::Program,
         expr: &Expr,
         depth: usize,
         changed: &mut bool,
@@ -77,7 +78,7 @@ impl Logic<'_, '_> {
             let mut terms = Vec::new();
             let mut validated_nullable = false;
             let text = filter::render_terms(inner, op, depth, &mut |operand| {
-                let child = self.terms(types, operand, depth + 1, changed)?;
+                let child = self.terms(program, operand, depth + 1, changed)?;
                 validated_nullable |= child.validated_nullable;
                 match child.value {
                     ProjectValue::Call { key, arguments, .. } if key == connective.key() => {
@@ -90,6 +91,7 @@ impl Logic<'_, '_> {
                 }
                 Ok(child.text)
             })?;
+            let types = &mut program.table.type_table;
             if self.reduce {
                 if let Some(value) = fold_literals(types, connective, &terms) {
                     return Ok(BoundTerm {
@@ -132,8 +134,13 @@ impl Logic<'_, '_> {
                 let (column, pretty, diagnostic) = self.references.bind(inner)?;
                 (ProjectValue::Column(column), pretty, diagnostic)
             } else {
-                Cell::parse(inner)?.into_projection(types, self.tokens, expr)?
+                if let Ok(cell) = Cell::parse(inner) {
+                    cell.into_projection(&mut program.table.type_table, self.tokens, expr)?
+                } else {
+                    super::bind_operand(program, expr, self.references, self.tokens)?.expression
+                }
             };
+        let types = &program.table.type_table;
         if !matches!(
             types.types[value.ty().0 as usize].kind,
             TypeKind::Boolean {}
