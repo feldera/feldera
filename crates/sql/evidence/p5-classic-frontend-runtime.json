@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "97dc4d30e08bfb4471fb990217872d8bed7a9036c6f2bb9c385e791b09f0c801",
-    "supported_sha256": "e78293d83a7871fe27a728e479f25af3f85b0fa533c7a09644a147b3857a2dcf",
-    "lowered": 2833,
-    "refused": 5738
+    "worker_sha256": "16529c815646fded52298a217ae8e4829c412bef2c49b25af62d7e1d76673cf6",
+    "supported_sha256": "6b1b09074507c6d362e05ee40b872734843f967ef3a3822fa4b46a603dcb8d65",
+    "lowered": 2994,
+    "refused": 5577
   },
-  "refusals_sha256": "bf568aa9de292066f8ff29139738f6400fdeded44acd055e3477d3ccc7ce9daa",
+  "refusals_sha256": "101a4dcdf6b3e79202d4870681786fe7ae50c864809d3266c055ccba5f58029a",
   "runtime": {
-    "population_sha256": "e78293d83a7871fe27a728e479f25af3f85b0fa533c7a09644a147b3857a2dcf",
-    "worker_sha256": "97dc4d30e08bfb4471fb990217872d8bed7a9036c6f2bb9c385e791b09f0c801",
+    "population_sha256": "6b1b09074507c6d362e05ee40b872734843f967ef3a3822fa4b46a603dcb8d65",
+    "worker_sha256": "16529c815646fded52298a217ae8e4829c412bef2c49b25af62d7e1d76673cf6",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 2793,
+    "executed": 2954,
     "compile_only": 40,
-    "batches": 65,
-    "total_frozen_cases": 2833,
-    "input_commands": 3128,
+    "batches": 68,
+    "total_frozen_cases": 2994,
+    "input_commands": 3289,
     "expected_runtime_errors": 58,
     "catalog_cases": 0,
-    "handle_cases": 2793,
-    "batch_receipts_sha256": "406a08ce1dd6f15a0ba8b35e6e04e7f4d2e6e1882caf7084fb25958739761661",
+    "handle_cases": 2954,
+    "batch_receipts_sha256": "abb5e7d2b0d9e23f5b3b668d5856d22be90df5f6875ea94cc7d91370d7dc9005",
     "environment": {
       "classpath_sha256": [
         "c9d6596881a1d86fee1bffa8602a5a6145590cf42a3bf5aa769bc24935cff7a6",
@@ -78,5 +78,33 @@
     "mismatches": 0,
     "refused": 36,
     "refusal_reason": "Repeated base-table scans requiring relational simplification."
+  },
+  "numeric_rounding": {
+    "compiler_source": "bd165f7bf",
+    "scope": "Java exported each SQL input to S1 at its effective optimization level and replayed it to S2. The comparison covers the canonical circuit and every checkpoint field.",
+    "frozen_previously_refused": {
+      "inputs_sha256": "6d8c185cfc94b02106af313847ced48f3d1f2309aae4c2d179d6f7e499217701",
+      "matched": 161,
+      "refused": 31,
+      "mismatches": 0
+    },
+    "directed": {
+      "inputs_sha256": "edc21d03276997efa8f325b834a213f9ebbad897636d8ca290f4ae8041ead692",
+      "matched": 504,
+      "refused": 0,
+      "mismatches": 0
+    },
+    "cast_sources": {
+      "inputs_sha256": "5bc21598d872481426381d19ce077f7aae7ac3d666a6ce3a2d4225f83dee2d3c",
+      "matched": 126,
+      "refused": 18,
+      "mismatches": 0
+    },
+    "previously_supported_changed": {
+      "inputs_sha256": "bd002d7fce0d5c7eadd09a76011c3196aa814c7be313fc54573703cc41eb94d7",
+      "matched": 58,
+      "refused": 0,
+      "mismatches": 0
+    }
   }
 }
