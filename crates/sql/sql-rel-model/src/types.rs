@@ -611,7 +611,9 @@ impl TypeKind {
                     || timestamp(ty)
                     || matches!(ty, Self::Boolean {} | Self::Date {})
             }
-            (Self::Boolean {}, Self::Boolean {}) => true,
+            (Self::Boolean {}, Self::Boolean {}) | (Self::Binary { .. }, Self::Binary { .. }) => {
+                true
+            }
             (Self::Date {}, ty) | (ty, Self::Date {}) => {
                 matches!(ty, Self::Date {}) || timestamp(ty)
             }

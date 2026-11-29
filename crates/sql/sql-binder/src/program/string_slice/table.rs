@@ -102,7 +102,7 @@ pub(in crate::program) fn evaluate_known(
         return Some(Err(unsupported("slice has no constant executor overload")));
     }
     Some(
-        evaluate(function.name(), value, start, length)
+        evaluate(function.name(), value, start, length, false)
             .map(|value| value.unwrap_or(LiteralValue::Null {})),
     )
 }

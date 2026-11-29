@@ -1,5 +1,6 @@
 //! Bind character and binary slices and fold their literal operands.
 
+mod substr;
 mod table;
 pub(super) use table::evaluate_known;
 
@@ -110,6 +111,16 @@ pub(super) fn bind(
     let wrapped = cells.first().is_some_and(Cell::needs_non_bmp_wrapper);
     let failed = fold_fails_for_operands(name, &cells);
     if !fold || wrapped || failed {
+        if name == "SUBSTR" {
+            return substr::expand(
+                program,
+                args,
+                &cells,
+                tokens,
+                syntax.position(tokens, enclosing)?,
+                fold && !failed,
+            );
+        }
         return retained(
             program,
             name,
@@ -139,16 +150,19 @@ pub(super) fn bind(
     if name == "SUBSTR" && matches!(start.kind, TypeKind::Null {}) {
         return Err(unsupported("SUBSTR requires a typed start index"));
     }
-    let start = if name == "SUBSTR" {
-        start.as_nullable_integer()?.map(i64::from)
-    } else {
-        index_value(start)?
-    };
+    let wide_start = matches!(
+        start.kind,
+        TypeKind::Integer {
+            width: IntegerWidth::I64,
+            ..
+        }
+    );
+    let start = index_value(start)?;
     let length = Length::from_operand(length)?;
     let nullable = start.is_none()
         || matches!(length, Length::Null)
         || matches!(input.value, LiteralValue::Null {});
-    let value = evaluate(name, &input.value, start, length)?;
+    let value = evaluate(name, &input.value, start, length, wide_start)?;
     let folded = !nullable || value.is_none();
     let result = SqlType {
         kind,
@@ -197,9 +211,10 @@ fn evaluate(
     input: &LiteralValue,
     start: Option<i64>,
     length: Length,
+    wide_start: bool,
 ) -> Result<Option<LiteralValue>, Failure> {
     let slice = |size| match start {
-        Some(start) => bounds(name, size, start, length),
+        Some(start) => bounds(name, size, start, length, wide_start),
         None => Ok(None),
     };
     let length_error = || unsupported("negative SUBSTRING length requires a runtime call");
@@ -218,7 +233,7 @@ fn evaluate(
 }
 
 fn display(name: &str, cells: &[Cell]) -> SqlDisplay {
-    let wrapped = matches!(name, "LEFT" | "RIGHT") && cells[0].needs_non_bmp_wrapper();
+    let wrapped = name != "SUBSTRING" && cells[0].needs_non_bmp_wrapper();
     let render = |quoted| {
         let name = super::text_function::display_name(name, wrapped, quoted);
         let operands = cells
@@ -229,7 +244,7 @@ fn display(name: &str, cells: &[Cell]) -> SqlDisplay {
         format!("{name}({operands})")
     };
     let mut display = SqlDisplay::atom(render(true));
-    display.diagnostic = if name == "SUBSTR" {
+    display.diagnostic = if name == "SUBSTR" && !wrapped {
         format!("({})", render(false))
     } else {
         render(false)
@@ -303,8 +318,19 @@ fn fold_fails_for_operands(name: &str, cells: &[Cell]) -> bool {
     };
     // NON_BMP_LITERAL is a runtime call, so this slice never reaches the
     // constant executor and cannot prevent its siblings from folding.
-    if input.needs_non_bmp_wrapper() || name == "SUBSTR" {
+    if input.needs_non_bmp_wrapper() {
         return false;
+    }
+    if name == "SUBSTR" {
+        return match (indices, &input.value) {
+            ([start, _], LiteralValue::Character { value }) => {
+                substr::start_overflows(value.chars().count(), start)
+            }
+            ([start, _], LiteralValue::Binary { value }) => {
+                substr::start_overflows(value.len(), start)
+            }
+            _ => false,
+        };
     }
     if !has_overload(name, &input.kind, indices.iter().map(|i| &i.kind)) {
         return true;
@@ -355,8 +381,7 @@ fn retained(
     tokens: &DeclarationTokens<'_>,
     position: Coordinates,
 ) -> Result<ConstantOperand, Failure> {
-    let function = StringSlice::named(name)
-        .ok_or_else(|| unsupported("SUBSTR requires its CASE conversion"))?;
+    let function = StringSlice::named(name).ok_or_else(|| unsupported("unknown slice function"))?;
     let bound = cells
         .iter()
         .zip(arguments)
@@ -396,6 +421,7 @@ fn bounds(
     size: usize,
     start: i64,
     length: Length,
+    wide_start: bool,
 ) -> Result<Option<SliceBounds>, Failure> {
     let mut start = start;
     let mut length = length;
@@ -406,22 +432,20 @@ fn bounds(
         "SUBSTR" => {
             // The BigQuery convertlet's three-argument CASE returns the input
             // when start + (length(input) + 1) is less than one, even for a NULL length.
-            let after = i32::try_from(size)
-                .ok()
-                .and_then(|s| s.checked_add(1))
-                .ok_or_else(|| unsupported("SUBSTR length exceeds INTEGER"))?;
             if start < 0 || !matches!(length, Length::Omitted) {
-                let adjusted = i32::try_from(start)
-                    .ok()
-                    .and_then(|n| n.checked_add(after))
-                    .ok_or_else(|| {
-                        unsupported("SUBSTR index arithmetic requires a runtime call")
-                    })?;
+                let width = if wide_start {
+                    IntegerWidth::I64
+                } else {
+                    IntegerWidth::I32
+                };
+                let adjusted = substr::adjusted_index(size, start, width).ok_or_else(|| {
+                    unsupported("SUBSTR index arithmetic requires a runtime call")
+                })?;
                 if adjusted < 1 && !matches!(length, Length::Omitted) {
                     return Ok(Some(SliceBounds::Left(size as i128)));
                 }
                 if start < 0 {
-                    start = i64::from(adjusted);
+                    start = adjusted;
                 }
             }
             start = start.max(1);

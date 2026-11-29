@@ -1,6 +1,7 @@
 //! Scalar calls over fields of a projected row.
 
 mod arrays_overlap;
+mod case;
 mod datetime_constructor;
 mod float_math;
 mod float_predicate;
@@ -132,6 +133,14 @@ impl Operand {
                     ..
                 } => true,
                 Call::FloatMath(call) => call.always_null,
+                Call::NumericUnary {
+                    digest_name: "OCTET_LENGTH",
+                    argument,
+                    ..
+                } => argument.is_null_literal(),
+                Call::Comparison { left, right, .. } => {
+                    left.is_null_literal() || right.is_null_literal()
+                }
                 Call::Rounding(call) => call.returns_null_literal(),
                 Call::TypedCast {
                     argument,
@@ -227,6 +236,8 @@ enum Call {
         symbol: &'static str,
         opcode: &'static str,
         operand_nullability: [bool; 2],
+        widen: Option<Box<(usize, ColumnLayout)>>,
+        same_kind: bool,
     },
     IsTrue(Operand),
     Not(Operand),
@@ -273,6 +284,7 @@ enum Call {
     },
     FloatMath(Box<MathCall>),
     StringSlice(Box<string_slice::SliceCall>),
+    SearchedCase(Box<case::SearchedCase>),
     DatetimeCast(Box<Datetime>),
     Cast {
         argument: Operand,
@@ -417,6 +429,48 @@ impl Computed {
                     budget,
                     child_depth,
                 )?))
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CASE", args) => {
+                Call::SearchedCase(Box::new(case::SearchedCase::resolve(
+                    program,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlStdOperatorTable.CHAR_LENGTH" | "SqlStdOperatorTable.OCTET_LENGTH"),
+                &[arg],
+            ) => {
+                let input = &program.table.type_table.types
+                    [program.expressions.expressions[arg.0 as usize].ty.0 as usize];
+                let (digest_name, runtime) = match (key, &input.kind) {
+                    ("SqlStdOperatorTable.CHAR_LENGTH", TypeKind::Character { .. }) => {
+                        ("CHAR_LENGTH", "char_length")
+                    }
+                    ("SqlStdOperatorTable.OCTET_LENGTH", TypeKind::Binary { .. }) => {
+                        ("OCTET_LENGTH", "octet_length")
+                    }
+                    _ => return Err(Error("incompatible length function operand".into())),
+                };
+                if !matches!(
+                    result.kind,
+                    TypeKind::Integer {
+                        signed: true,
+                        width: feldera_sql_rel_model::types::IntegerWidth::I32
+                    }
+                ) || input.nullable && !result.nullable
+                {
+                    return Err(Error("expected an INTEGER length result".into()));
+                }
+                operation_nullable = input.nullable;
+                Call::NumericUnary {
+                    digest_name,
+                    argument: Operand::resolve(program, arg, budget, child_depth)?,
+                    function: format!("{runtime}{}", if input.nullable { "N" } else { "_" }),
+                }
             }
             ("calcite-s1-fixture", key, args)
                 if let Some(function) =
@@ -765,18 +819,48 @@ impl Computed {
                 let lhs = ty(left);
                 let rhs = ty(right);
                 operation_nullable = lhs.nullable || rhs.nullable;
-                if !matches!(
-                    lhs.kind,
-                    TypeKind::Integer { signed: true, .. }
-                        | TypeKind::Date {}
-                        | TypeKind::Time { .. }
-                        | TypeKind::Timestamp { .. }
-                ) || lhs.kind != rhs.kind
-                    || (!result.nullable && operation_nullable)
+                let widen = if lhs.kind == rhs.kind
+                    && matches!(
+                        lhs.kind,
+                        TypeKind::Integer { signed: true, .. }
+                            | TypeKind::Date {}
+                            | TypeKind::Time { .. }
+                            | TypeKind::Timestamp { .. }
+                    ) {
+                    None
+                } else if let (
+                    TypeKind::Integer {
+                        signed: true,
+                        width: a,
+                    },
+                    TypeKind::Integer {
+                        signed: true,
+                        width: b,
+                    },
+                ) = (&lhs.kind, &rhs.kind)
                 {
+                    let (index, narrow, wide) = if a.bits() < b.bits() {
+                        (0, lhs, rhs)
+                    } else {
+                        (1, rhs, lhs)
+                    };
+                    Some(Box::new((
+                        index,
+                        ColumnLayout::scalar(&SqlType {
+                            kind: wide.kind.clone(),
+                            ..narrow.clone()
+                        })?,
+                    )))
+                } else if matches!(lhs.kind, TypeKind::Null {})
+                    || matches!(rhs.kind, TypeKind::Null {})
+                {
+                    None
+                } else {
+                    return Err(Error("incompatible comparison operands".into()));
+                };
+                if !result.nullable && operation_nullable {
                     return Err(Error(
-                        "projected comparison requires matching integer or temporal operands"
-                            .into(),
+                        "nullable comparison requires a nullable result".into(),
                     ));
                 }
                 Call::Comparison {
@@ -785,6 +869,8 @@ impl Computed {
                     symbol,
                     opcode,
                     operand_nullability: [lhs.nullable, rhs.nullable],
+                    same_kind: lhs.kind == rhs.kind,
+                    widen,
                 }
             }
             (
@@ -1026,11 +1112,12 @@ impl Computed {
                 ref left,
                 ref right,
                 symbol,
+                same_kind,
                 ..
             } => format!(
                 "{symbol}({}, {})",
-                left.arithmetic_digest(right, true),
-                right.arithmetic_digest(left, true)
+                left.arithmetic_digest(right, same_kind),
+                right.arithmetic_digest(left, same_kind)
             ),
             Call::NullTest {
                 ref argument,
@@ -1095,6 +1182,7 @@ impl Computed {
                 format!("CAST({}):{sql_type}{suffix}", argument.digest())
             }
             Call::FloatMath(ref call) => call.digest(),
+            Call::SearchedCase(ref call) => call.digest(),
             Call::StringSlice(ref call) => call.digest(),
         }
     }
@@ -1211,6 +1299,7 @@ impl Computed {
                 ..
             } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
             Call::FloatMath(ref call) => call.sql(column)?,
+            Call::SearchedCase(ref call) => call.sql(column)?,
             Call::StringSlice(ref call) => call.sql(column)?,
         })
     }
@@ -1226,8 +1315,27 @@ impl Computed {
             Call::Comparison {
                 ref left,
                 ref right,
+                ..
+            } if left.is_null_literal() || right.is_null_literal() => {
+                let mut value = ids.generated("DBSPBoolLiteral");
+                value["type"] = self.result.type_node_with_origin(ids, true);
+                value
+            }
+            Call::NumericUnary {
+                digest_name: "OCTET_LENGTH",
+                ref argument,
+                ..
+            } if argument.is_null_literal() => {
+                let mut value = ids.generated("DBSPI32Literal");
+                value["type"] = self.result.type_node_with_origin(ids, true);
+                value
+            }
+            Call::Comparison {
+                ref left,
+                ref right,
                 opcode,
                 operand_nullability,
+                ref widen,
                 ..
             } => {
                 // An equality index can make a nullable key required before
@@ -1240,8 +1348,19 @@ impl Computed {
                     || nullable(right, operand_nullability[1])?;
                 let mut expr = ids.node("DBSPBinaryExpression", &self.position);
                 expr["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
-                expr["left"] = left.lower(ids, parameter)?;
-                expr["right"] = right.lower(ids, parameter)?;
+                let mut operands = [left.lower(ids, parameter)?, right.lower(ids, parameter)?];
+                if let Some(widen) = widen {
+                    // TypeCompiler.reduceType takes the common integer type's origin from the left input.
+                    let generated = !matches!(left, Operand::Column(_))
+                        && operands[0]["type"].get("position").is_none();
+                    let (index, layout) = widen.as_ref();
+                    let ty = layout.type_node_with_origin(ids, generated);
+                    let source = operands[*index].take();
+                    operands[*index] = cast(ids, &self.position, source, ty);
+                }
+                let [lhs, rhs] = operands;
+                expr["left"] = lhs;
+                expr["right"] = rhs;
                 expr["opcode"] = opcode.into();
                 if !nullable && self.result.nullable() {
                     let declared = self.result.node(ids);
@@ -1441,6 +1560,7 @@ impl Computed {
                 cast(ids, &self.position, source, ty)
             }
             Call::FloatMath(ref call) => call.lower(ids, parameter, self)?,
+            Call::SearchedCase(ref call) => call.lower(ids, parameter, self)?,
             Call::StringSlice(ref call) => call.lower(ids, parameter, self)?,
         };
         Ok(if let Some(output) = &self.nullable_output {

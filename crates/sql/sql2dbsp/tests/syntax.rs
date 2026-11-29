@@ -705,6 +705,50 @@ fn slice_folding_preserves_sibling_reductions_and_index_widths() {
 }
 
 #[test]
+fn substr_converts_negative_indices_and_nullable_bounds_to_searched_case() {
+    let fields = |level: &str, query: &str| {
+        let sql = format!("CREATE VIEW v AS SELECT {query};");
+        let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let map = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        map["function"]["body"]["fields"].clone()
+    };
+
+    let binary = fields("0", "SUBSTR(X'0123', NULL::SMALLINT, 2::BIGINT) AS s");
+    assert_eq!(binary[0]["condition"]["opcode"], "WRAP_BOOL");
+    assert_eq!(
+        binary[0]["negative"]["function"]["path"]["components"][0]["identifier"],
+        "binary_substring3_N_"
+    );
+
+    let negative = fields("0", "SUBSTR('abc', -1) AS s");
+    assert_eq!(negative[0]["arguments"][1]["negative"]["condition"]["opcode"], "LT");
+    assert_eq!(negative[0]["arguments"][1]["negative"]["positive"]["opcode"], "ADD");
+
+    let wrapped = fields("2", "SUBSTR('😀abc', 1::BIGINT) AS s");
+    assert_eq!(
+        wrapped[0]["function"]["path"]["components"][0]["identifier"],
+        "substring2__"
+    );
+
+    // Checking the three-argument bound overflows INTEGER. The executor
+    // preserves the call and also leaves the sibling addition for runtime.
+    let overflow = fields("2", "SUBSTR('abc', 2147483647, 2) AS s, 1+2 AS n");
+    assert_eq!(overflow[0]["condition"]["opcode"], "LT");
+    assert_eq!(overflow[1]["opcode"], "ADD");
+}
+
+#[test]
 fn binary_slice_uses_nullable_column_indices_and_preserves_cast_origin() {
     let sql = "CREATE TABLE t(b VARBINARY NOT NULL, i SMALLINT, j BIGINT NOT NULL); CREATE VIEW v AS SELECT SUBSTRING(b FROM i FOR j) AS s FROM t;";
     for level in ["0", "2"] {
