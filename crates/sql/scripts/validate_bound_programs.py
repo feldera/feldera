@@ -1309,6 +1309,18 @@ CASES = {
         "CREATE VIEW v AS SELECT AVG(x) AS a, CAST(ts AS DATE) AS d, AVG(x) AS b "
         "FROM t GROUP BY 2, x;"
     ),
+    "aggregate_alias_matches_group_key": (
+        "CREATE TABLE t(k INT, k_0 INT); "
+        "CREATE VIEW v AS SELECT COUNT(*) AS k, MAX(k_0) AS k_0 FROM t GROUP BY k, k_0;"
+    ),
+    "distinct_aggregate_with_hidden_key": (
+        "CREATE TABLE t(k INT, category INT); "
+        "CREATE VIEW v AS SELECT DISTINCT COUNT(*) AS n, k, COUNT(*) AS copy "
+        "FROM t WHERE k = 5 GROUP BY k, category;"
+    ),
+    "literal_group_key": (
+        "CREATE TABLE t(k INT); CREATE VIEW v AS SELECT COUNT(*), 'abc' FROM t GROUP BY 'abc';"
+    ),
     "daily_bid_statistics": (
         "CREATE TABLE bid(auction BIGINT, ts TIMESTAMP, price BIGINT); "
         "CREATE VIEW v AS SELECT auction, CAST(ts AS DATE) AS 'day', COUNT(*) AS n, "

@@ -121,6 +121,7 @@ CASES = {
     **COLUMN_VALUE_CASES,
     **{name: BINDING_CASES[name] for name in (
         "hidden_group_key", "reordered_aggregate_outputs",
+        "aggregate_alias_matches_group_key", "distinct_aggregate_with_hidden_key", "literal_group_key",
         "runtime_integer_divide", "daily_bid_statistics", "filtered_average_key", "aliased_aggregate_key",
     )},
     **COLUMN_CAST_CASES,

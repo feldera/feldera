@@ -9,7 +9,7 @@ use crate::program::table::{
 };
 use feldera_sql_rel_model::{diagnostics::FrontendWarning, program::Program};
 use sqlparser_064::ast::{Spanned, visit_expressions};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 pub(super) struct GroupKeys {
@@ -30,16 +30,18 @@ impl GroupKeys {
         tokens: &DeclarationTokens<'_>,
     ) -> Result<Self, Failure> {
         let mut selected = Vec::with_capacity(items.len());
-        let mut aggregate_aliases = HashSet::new();
+        let mut names = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             let (expr, alias) = projection_item(item)?;
-            if Call::is_aggregate(item) {
-                if let Some(alias) = alias {
-                    aggregate_aliases.insert(super::super::identifier(alias).0.name);
-                }
+            if Call::from_item(item).is_some() {
+                names.push(alias.map_or_else(
+                    || format!("EXPR${index}"),
+                    |id| super::super::identifier(id).0.name,
+                ));
                 selected.push(None);
             } else {
                 let field = bind_field(program, expr, alias, columns, qualifier, tokens, index)?;
+                names.push(field.name.name.clone());
                 selected.push(Some(field));
             }
         }
@@ -52,20 +54,24 @@ impl GroupKeys {
             let (key, selected_index) = grouping::group_expression(
                 program,
                 group,
-                selected
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, p)| p.as_ref().map(|field| (i, field))),
+                names.iter().map(String::as_str),
+                |index| {
+                    if let Some(key) = &selected[index] {
+                        return Ok(key.clone());
+                    }
+                    let (expr, _) = projection_item(&items[index])?;
+                    let Expr::Function(call) = expr else {
+                        return Err(unsupported("expected aggregate call"));
+                    };
+                    Err(tokens.compilation_error(
+                        tokens.call_position(call.name.span(), 0)?,
+                        "Aggregate expression is illegal in GROUP BY clause".into(),
+                    ))
+                },
                 columns,
                 qualifier,
                 tokens,
             )?;
-            if selected_index.is_some()
-                && let Expr::Identifier(alias) = group
-                && aggregate_aliases.contains(&alias.value.to_lowercase())
-            {
-                return Err(unsupported("GROUP BY alias also names an aggregate"));
-            }
             let original = match selected_index {
                 Some(i) => projection_item(&items[i])?.0,
                 None => group,
@@ -121,15 +127,30 @@ impl GroupKeys {
                 // column is still an illegal reference, even if its Rex is NULL.
                 let (expr, _) = projection_item(item)?;
                 let ungrouped = visit_expressions(expr, |part| {
-                    if let Ok(column) = column_ordinal(part, columns, qualifier)
+                    let inner = crate::program::without_parentheses(part).0;
+                    if let Ok(column) = column_ordinal(inner, columns, qualifier)
                         && !grouped_columns.contains_key(&(column as u32))
                     {
-                        return ControlFlow::Break(());
+                        return ControlFlow::Break((
+                            tokens.literal_position(part),
+                            inner.to_string().to_lowercase(),
+                        ));
                     }
                     ControlFlow::Continue(())
                 });
-                if ungrouped.is_break() {
-                    return Err(unsupported("SELECT reads an ungrouped column"));
+                if let ControlFlow::Break((position, name)) = ungrouped {
+                    // A subexpression of a computed grouping key can legally read
+                    // a column that isn't individually grouped.
+                    let scalar = crate::program::without_parentheses(expr).0;
+                    if grouped_columns.len() != inputs.len()
+                        && column_ordinal(scalar, columns, qualifier).is_err()
+                    {
+                        return Err(unsupported("SELECT reads an ungrouped column"));
+                    }
+                    return Err(tokens.compilation_error(
+                        position?,
+                        format!("Expression '{name}' is not being grouped"),
+                    ));
                 }
                 grouping::remap_inputs(&mut output.value, &grouped_columns)?;
             }

@@ -16,7 +16,9 @@ use super::{
 };
 use feldera_sql_ir::{Circuit, CircuitEditor, Field as IrField, NodeId, OperatorKind, OutputPort};
 use feldera_sql_rel_model::{
-    catalog::CatalogSchema, program::Program, relation_properties::Properties,
+    catalog::CatalogSchema,
+    program::Program,
+    relation_properties::{OptionalName, Properties},
     statements::StatementSource,
 };
 use serde_json::{json, Value};
@@ -103,9 +105,15 @@ pub(super) fn lower(
         .join(", ");
     let mut digest = format!("LogicalAggregate.(input={form:?}#{input_id},group={{{keys}}}");
     let mut description = format!("LogicalAggregate(group=[{{{keys}}}]");
-    for (i, aggregate) in aggregates.iter().enumerate() {
+    for (i, (aggregate, original)) in aggregates.iter().zip(calls).enumerate() {
+        use std::borrow::Cow;
         use std::fmt::Write;
-        let name = &schema.columns[group.len() + i].name.name;
+        // The plan describes the call's alias even if the output row had to
+        // disambiguate it from a grouping key or another call.
+        let name = match &original.name {
+            OptionalName::Present { name } => Cow::Borrowed(name.as_str()),
+            OptionalName::Absent {} => Cow::Owned(format!("agg#{i}")),
+        };
         let call = aggregate.digest();
         write!(digest, ",{name}={call}").expect("string write");
         write!(description, ", {name}=[{call}]").expect("string write");

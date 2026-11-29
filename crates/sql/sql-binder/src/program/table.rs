@@ -437,15 +437,9 @@ fn bind_select(
     let columns = columns.as_slice();
     let report_expression_error =
         |failure: Failure| failure.with_compiler_diagnostic(tokens.sql, None);
-    let mut aggregate = aggregate::BoundAggregate::bind(
-        program,
-        &select.projection,
-        groups,
-        columns,
-        &input.qualifier,
-        tokens,
-    )
-    .map_err(report_expression_error)?;
+    let mut aggregate =
+        aggregate::BoundAggregate::bind(program, select, groups, columns, &input.qualifier, tokens)
+            .map_err(report_expression_error)?;
     let mut projection = if let Some(aggregate) = &mut aggregate {
         std::mem::take(&mut aggregate.projection)
     } else {
@@ -513,11 +507,6 @@ fn bind_select(
         options: Vec::new(),
     };
     let root = if let Some(aggregate) = &aggregate {
-        if distinct && !aggregate.projects_all_keys(&projection) {
-            return Err(unsupported(
-                "DISTINCT over a subset of grouping keys requires another aggregate",
-            ));
-        }
         let (root, scan_required) = aggregate.append(
             program,
             scan_row,

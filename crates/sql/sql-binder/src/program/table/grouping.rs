@@ -55,7 +55,8 @@ impl Grouping {
                 let (mut key, selected) = group_expression(
                     program,
                     expr,
-                    projection.iter().enumerate(),
+                    projection.iter().map(|field| field.name.name.as_str()),
+                    |index| Ok(projection[index].clone()),
                     columns,
                     qualifier,
                     tokens,
@@ -208,12 +209,6 @@ impl Grouping {
         let mut values = self.outputs.clone();
         let known = |i: u32| KnownValue::from_project(&self.keys[i as usize].value);
         substitute(&mut program.table.type_table, &mut values, known);
-        let projected_row = if let Some(distinct) = &self.distinct_outputs {
-            distinct.append(program, view_row, &values);
-            distinct.row
-        } else {
-            view_row
-        };
         let renamed_constant = explicit
             && identity_keys
             && key_row != view_row
@@ -221,17 +216,10 @@ impl Grouping {
                 .keys
                 .iter()
                 .any(|key| KnownValue::from_project(&key.value).is_some());
-        if !output_identity || renamed_constant {
-            if let Some(distinct) = &self.distinct_outputs {
-                append_table_project(
-                    program,
-                    projected_row,
-                    key_row,
-                    distinct.unique.iter().map(|&i| &values[i]),
-                );
-            } else {
-                append_table_project(program, view_row, key_row, &values);
-            }
+        if let Some(distinct) = &self.distinct_outputs {
+            distinct.append_over_project(program, view_row, key_row, &values);
+        } else if !output_identity || renamed_constant {
+            append_table_project(program, view_row, key_row, &values);
         }
         let group = (0..self.keys.len() as u32).collect();
         append_aggregate(program, key_row, aggregate_input, group, vec![]);
@@ -280,14 +268,14 @@ fn unique_outputs(projection: &[Projection]) -> Vec<(usize, String)> {
 
 /// The SELECT list drops grouping keys, so DISTINCT needs a second
 /// aggregate. Restore repeated SELECT expressions above that aggregate.
-struct DistinctOutputs {
+pub(super) struct DistinctOutputs {
     unique: Vec<usize>,
     row: TypeId,
     outputs: Vec<ProjectValue>,
 }
 
 impl DistinctOutputs {
-    fn new(program: &mut Program, projection: &[Projection]) -> Self {
+    pub(super) fn new(program: &mut Program, projection: &[Projection]) -> Self {
         let unique = unique_outputs(projection);
         let row = crate::program::graph::insert_row_fields(
             program,
@@ -317,7 +305,13 @@ impl DistinctOutputs {
         }
     }
 
-    fn append(&self, program: &mut Program, view_row: TypeId, values: &[ProjectValue]) {
+    pub(super) fn append_over_project(
+        &self,
+        program: &mut Program,
+        view_row: TypeId,
+        input_row: TypeId,
+        values: &[ProjectValue],
+    ) {
         if self.unique.len() != self.outputs.len() {
             let mut outputs = self.outputs.clone();
             substitute(&mut program.table.type_table, &mut outputs, |i| {
@@ -332,13 +326,20 @@ impl DistinctOutputs {
             (0..self.unique.len() as u32).collect(),
             vec![],
         );
+        append_table_project(
+            program,
+            self.row,
+            input_row,
+            self.unique.iter().map(|&i| &values[i]),
+        );
     }
 }
 
 pub(super) fn group_expression<'a>(
     program: &mut Program,
     expr: &Expr,
-    mut projection: impl Iterator<Item = (usize, &'a Projection)>,
+    names: impl ExactSizeIterator<Item = &'a str>,
+    selected: impl FnOnce(usize) -> Result<Projection, Failure>,
     columns: &[TableColumn],
     qualifier: &str,
     tokens: &DeclarationTokens<'_>,
@@ -346,13 +347,17 @@ pub(super) fn group_expression<'a>(
     if let Expr::Value(value) = expr
         && let Value::Number(number, _) = &value.value
     {
-        return number
-            .parse::<usize>()
-            .ok()
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| projection.find(|(index, _)| *index == i))
-            .map(|(i, p)| (p.clone(), Some(i)))
-            .ok_or_else(|| unsupported("GROUP BY ordinal outside the SELECT list"));
+        if !number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(unsupported("noninteger number in GROUP BY"));
+        }
+        let index = number.parse::<usize>().ok().and_then(|i| i.checked_sub(1));
+        let Some(index) = index.filter(|&i| i < names.len()) else {
+            return Err(tokens.compilation_error(
+                tokens.literal_position(expr)?,
+                "Ordinal out of range".into(),
+            ));
+        };
+        return Ok((selected(index)?, Some(index)));
     }
     if let Expr::Identifier(id) = expr
         && id.quote_style.is_none()
@@ -361,11 +366,15 @@ pub(super) fn group_expression<'a>(
             .any(|col| col.name.name.eq_ignore_ascii_case(&id.value))
     {
         let alias = id.value.to_lowercase();
-        let mut matching = projection.filter(|(_, col)| col.name.name == alias);
-        if let Some((index, item)) = matching.next()
-            && matching.next().is_none()
-        {
-            return Ok((item.clone(), Some(index)));
+        let mut matching = names.enumerate().filter(|(_, name)| *name == alias);
+        if let Some((index, _)) = matching.next() {
+            if matching.next().is_some() {
+                return Err(tokens.compilation_error(
+                    tokens.literal_position(expr)?,
+                    format!("Column '{alias}' is ambiguous"),
+                ));
+            }
+            return Ok((selected(index)?, Some(index)));
         }
     }
     let (expr, _) = crate::program::without_parentheses(expr);

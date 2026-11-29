@@ -16,12 +16,21 @@ impl OutputNames {
 
     /// Reserve the name and return its replacement if it was already used.
     pub(super) fn disambiguate(&mut self, name: &str) -> Option<String> {
+        self.disambiguate_with_separator(name, "")
+    }
+
+    /// LogicalAggregate separates its numeric suffix from the name with an underscore.
+    pub(super) fn disambiguate_with_separator(
+        &mut self,
+        name: &str,
+        separator: &str,
+    ) -> Option<String> {
         let Some(mut suffix) = self.next_suffix.get(name).copied() else {
             self.record(name);
             return None;
         };
         loop {
-            let candidate = format!("{name}{suffix}");
+            let candidate = format!("{name}{separator}{suffix}");
             suffix += 1;
             if !self.next_suffix.contains_key(&candidate) {
                 self.next_suffix.insert(name.to_owned(), suffix);

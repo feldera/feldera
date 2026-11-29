@@ -25,7 +25,9 @@ use feldera_sql_rel_model::{
     source::Origin,
     types::{IntegerWidth, SqlType, TypeKind},
 };
-use sqlparser_064::ast::{DuplicateTreatment, FunctionArg, FunctionArgExpr, FunctionArguments};
+use sqlparser_064::ast::{
+    DuplicateTreatment, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+};
 
 pub(super) struct BoundAggregate {
     calls: Vec<Call>,
@@ -33,7 +35,8 @@ pub(super) struct BoundAggregate {
     inputs: Vec<Input>,
     group_clause: Vec<QueryText>,
     group_count: usize,
-    distinct: bool,
+    distinct_argument: bool,
+    distinct_select: bool,
     direct_input: bool,
     pub projection: Vec<Projection>,
 }
@@ -68,14 +71,15 @@ impl Input {
 }
 
 impl Call {
-    fn is_aggregate(item: &SelectItem) -> bool {
-        projection_item(item)
-            .ok()
-            .and_then(|(expr, _)| match expr {
-                Expr::Function(call) => Some(call.name.to_string().to_ascii_uppercase()),
-                _ => None,
-            })
-            .is_some_and(|name| matches!(name.as_str(), "SUM" | "AVG" | "COUNT" | "MIN" | "MAX"))
+    fn from_item(item: &SelectItem) -> Option<&Function> {
+        let (Expr::Function(call), _) = projection_item(item).ok()? else {
+            return None;
+        };
+        matches!(
+            call.name.to_string().to_ascii_uppercase().as_str(),
+            "SUM" | "AVG" | "COUNT" | "MIN" | "MAX"
+        )
+        .then_some(call)
     }
 
     fn transport(&self, program: &mut Program) -> Aggregate {
@@ -106,14 +110,31 @@ impl Call {
 impl BoundAggregate {
     pub(super) fn bind(
         program: &mut Program,
-        items: &[SelectItem],
+        select: &crate::Select,
         groups: &[Expr],
         columns: &[TableColumn],
         qualifier: &str,
         tokens: &DeclarationTokens<'_>,
     ) -> Result<Option<Self>, Failure> {
-        if !items.iter().any(Call::is_aggregate) {
+        let items = &select.projection;
+        let mut calls = items.iter().filter_map(Call::from_item).peekable();
+        if calls.peek().is_none() {
             return Ok(None);
+        }
+        // A window aggregate retains its input rows. Applying ordinary GROUP BY
+        // validation to its SELECT list would reject valid window queries.
+        for call in calls {
+            if !matches!(call.parameters, FunctionArguments::None)
+                || call.null_treatment.is_some()
+                || call.over.is_some()
+                || !call.within_group.is_empty()
+                || !call.within_distinct.is_empty()
+                || call.uses_odbc_syntax
+            {
+                return Err(unsupported(
+                    "aggregate modifiers are outside the table slice",
+                ));
+            }
         }
         let keys = keys::GroupKeys::bind(program, items, groups, columns, qualifier, tokens)?;
         let mut plan = Self {
@@ -122,7 +143,11 @@ impl BoundAggregate {
             group_count: keys.inputs.len(),
             inputs: keys.inputs,
             group_clause: keys.clause,
-            distinct: false,
+            distinct_argument: false,
+            distinct_select: matches!(
+                select.distinct,
+                Some(sqlparser_064::ast::Distinct::Distinct)
+            ),
             direct_input: false,
             projection: Vec::with_capacity(items.len()),
         };
@@ -140,17 +165,6 @@ impl BoundAggregate {
                     "expected aggregate calls after grouping columns",
                 ));
             };
-            if !matches!(call.parameters, FunctionArguments::None)
-                || call.null_treatment.is_some()
-                || call.over.is_some()
-                || !call.within_group.is_empty()
-                || !call.within_distinct.is_empty()
-                || call.uses_odbc_syntax
-            {
-                return Err(unsupported(
-                    "aggregate modifiers are outside the table slice",
-                ));
-            }
             let name = local_name(&call.name)?.value.to_ascii_uppercase();
             let FunctionArguments::List(list) = &call.args else {
                 return Err(unsupported("expected an aggregate argument list"));
@@ -170,7 +184,7 @@ impl BoundAggregate {
             {
                 return Err(unsupported("expected COUNT(DISTINCT column) on its own"));
             }
-            plan.distinct |= distinct;
+            plan.distinct_argument |= distinct;
             let column = match list.args.as_slice() {
                 [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] => {
                     Some(column_ordinal(argument, columns, qualifier)?)
@@ -425,6 +439,7 @@ impl BoundAggregate {
         view_row: TypeId,
         projection: &[Projection],
         group_keys: &[ProjectValue],
+        distinct_outputs: Option<super::grouping::DistinctOutputs>,
     ) -> Result<(Vec<&Call>, TypeId), Failure> {
         let mut unique: Vec<&Call> = Vec::new();
         let mut fields: Vec<_> = self.inputs[..self.group_count]
@@ -450,11 +465,18 @@ impl BoundAggregate {
                 (self.group_count + index) as u32,
             );
         }
-        let mut names = std::collections::HashSet::new();
-        if !fields.iter().all(|(name, _)| names.insert(*name)) {
-            return Err(unsupported("aggregate result names require disambiguation"));
-        }
-        let row = insert_row_fields(program, fields.iter().copied());
+        let mut names = crate::program::OutputNames::default();
+        let row = insert_row_fields(
+            program,
+            fields.iter().map(|&(name, ty)| {
+                (
+                    names
+                        .disambiguate_with_separator(name, "_")
+                        .unwrap_or_else(|| name.to_owned()),
+                    ty,
+                )
+            }),
+        );
         let mut outputs = projection
             .iter()
             .map(|p| p.value.clone())
@@ -472,12 +494,24 @@ impl BoundAggregate {
                     .get(i as usize)
                     .and_then(super::constants::KnownValue::from_project)
             });
-            append_table_project(program, view_row, row, &outputs);
+            for output in &mut outputs {
+                if let ProjectValue::Column(column) = output
+                    && let Some(literal @ ProjectValue::Literal { .. }) =
+                        group_keys.get(column.field as usize)
+                {
+                    output.clone_from(literal);
+                }
+            }
+            if let Some(distinct) = distinct_outputs {
+                distinct.append_over_project(program, view_row, row, &outputs);
+            } else {
+                append_table_project(program, view_row, row, &outputs);
+            }
         }
         Ok((unique, row))
     }
 
-    pub(super) fn projects_all_keys(&self, projection: &[Projection]) -> bool {
+    fn projects_all_keys(&self, projection: &[Projection]) -> bool {
         (0..self.group_count).all(|i| {
             projection
                 .iter()
@@ -505,8 +539,16 @@ impl BoundAggregate {
             .map(|input| input.value.clone())
             .collect();
         super::apply_filtered_projection(&mut program.table.type_table, &mut inputs, predicate);
-        let (unique, aggregate_row) =
-            self.project_unique_calls(program, view_row, projection, &inputs[..self.group_count])?;
+        let distinct_outputs =
+            (self.distinct_select && !empty && !self.projects_all_keys(projection))
+                .then(|| super::grouping::DistinctOutputs::new(program, projection));
+        let (unique, aggregate_row) = self.project_unique_calls(
+            program,
+            view_row,
+            projection,
+            &inputs[..self.group_count],
+            distinct_outputs,
+        )?;
         if empty && self.group_clause.is_empty() && (self.inputs.is_empty() || self.direct_input) {
             let values = unique
                 .iter()
@@ -544,7 +586,7 @@ impl BoundAggregate {
             .collect();
         let group = (0..self.group_count as u32).collect();
         append_aggregate(program, aggregate_row, input_row, group, calls);
-        if self.distinct && !empty {
+        if self.distinct_argument && !empty {
             append_aggregate(program, input_row, input_row, vec![0], Vec::new());
         }
         if empty {

@@ -660,6 +660,60 @@ fn character_set_mismatches_have_located_validation_errors() {
 }
 
 #[test]
+fn group_by_errors_point_to_the_invalid_key_or_select_expression() {
+    for (query, start, end, message) in [
+        (
+            "SUM(x) AS v, k AS v FROM t GROUP BY v",
+            61,
+            61,
+            "Column 'v' is ambiguous",
+        ),
+        (
+            "SUM(x) FROM t GROUP BY 1",
+            25,
+            30,
+            "Aggregate expression is illegal in GROUP BY clause",
+        ),
+        (
+            "k,COUNT(*) FROM t GROUP BY 3",
+            52,
+            52,
+            "Ordinal out of range",
+        ),
+        (
+            "(t.k),COUNT(*) FROM t GROUP BY x",
+            25,
+            29,
+            "Expression 't.k' is not being grouped",
+        ),
+        (
+            "k + CAST(NULL AS INT), COUNT(*) FROM t GROUP BY x",
+            25,
+            25,
+            "Expression 'k' is not being grouped",
+        ),
+    ] {
+        let sql = format!("CREATE TABLE t(k INT,x INT);\nCREATE VIEW v AS SELECT {query};");
+        let result: serde_json::Value =
+            serde_json::from_slice(&invoke("--preview", &sql).stdout).unwrap();
+        assert_eq!(result["status"], "error", "{sql}");
+        let diagnostics = result["messages"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{sql}");
+        let error = &diagnostics[0];
+        assert_eq!(error["error_type"], "Compilation error");
+        assert_eq!(error["message"], message);
+        assert_eq!(error["start_line_number"], 2);
+        assert_eq!(error["end_line_number"], 2);
+        assert_eq!(error["start_column"], start);
+        assert_eq!(error["end_column"], end);
+    }
+    let sql = "CREATE TABLE t(k INT,x INT); CREATE VIEW v AS SELECT k, SUM(x) OVER (PARTITION BY k) FROM t;";
+    let window: serde_json::Value =
+        serde_json::from_slice(&invoke("--preview", sql).stdout).unwrap();
+    assert_ne!(window["status"], "error", "{window}");
+}
+
+#[test]
 fn malformed_unicode_identifiers_have_a_located_syntax_error() {
     for sql in [
         r#"CREATE VIEW v AS SELECT 1 AS U&"\D800";"#,
