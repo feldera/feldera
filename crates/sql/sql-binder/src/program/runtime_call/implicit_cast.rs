@@ -22,6 +22,7 @@ use feldera_sql_rel_model::{
 pub(super) enum ImplicitCast {
     JsonText,
     SequenceBound,
+    DivisionOperand,
 }
 
 impl ImplicitCast {
@@ -31,18 +32,19 @@ impl ImplicitCast {
                 Some(Self::JsonText)
             }
             RuntimeFunction::Sequence => Some(Self::SequenceBound),
+            RuntimeFunction::DivNull => Some(Self::DivisionOperand),
             _ => None,
         }
     }
 
-    /// When one character bound triggers coercion, Calcite's validated SQL
-    /// also spells out the BIGINT cast on a bare NULL sibling. Rex keeps NULL.
+    /// When a character argument triggers numeric coercion, validated SQL
+    /// also displays a cast on a bare NULL sibling. Rex keeps that NULL untyped.
     pub(super) fn casts_null_siblings(
         self,
         types: &TypeTable,
         mut args: impl Iterator<Item = TypeId>,
     ) -> bool {
-        matches!(self, Self::SequenceBound)
+        matches!(self, Self::SequenceBound | Self::DivisionOperand)
             && args.any(|id| matches!(types.types[id.0 as usize].kind, TypeKind::Character { .. }))
     }
 
@@ -63,7 +65,11 @@ impl ImplicitCast {
             Self::SequenceBound if matches!(source.kind, TypeKind::Character { .. }) => {
                 SqlType::signed_integer(IntegerWidth::I64, source.nullable)
             }
-            Self::SequenceBound => return None,
+            Self::DivisionOperand if matches!(source.kind, TypeKind::Character { .. }) => SqlType {
+                kind: TypeKind::DEFAULT_NUMERIC,
+                ..source.clone()
+            },
+            Self::SequenceBound | Self::DivisionOperand => return None,
         };
         Some(graph::insert_type(types, target))
     }
@@ -72,6 +78,7 @@ impl ImplicitCast {
         let (sql, diag) = match self {
             Self::JsonText => ("VARCHAR CHARACTER SET `UTF-8`", "VARCHAR"),
             Self::SequenceBound => ("BIGINT", "BIGINT"),
+            Self::DivisionOperand => ("DECIMAL(38, 19)", "DECIMAL(38, 19)"),
         };
         *pretty = format!("CAST({pretty} AS {sql})");
         *diagnostic = format!("CAST({diagnostic} AS {diag})");
@@ -180,13 +187,23 @@ impl ImplicitCast {
             literal.ty = ty;
             argument.ty = ty;
         } else {
+            let position = tokens.implicit_cast_position(expr)?;
             value.root = graph::append_calcite_call(
                 program,
                 "SqlStdOperatorTable.CAST",
                 vec![value.root],
                 ty,
-                tokens.implicit_cast_position(expr)?,
+                position.clone(),
             );
+            if matches!(self, Self::DivisionOperand) {
+                value.root = graph::append_calcite_call(
+                    program,
+                    "SqlStdOperatorTable.CAST",
+                    vec![value.root],
+                    ty,
+                    position,
+                );
+            }
         }
         value.ty = ty;
         if render_cast {
@@ -232,7 +249,12 @@ impl ImplicitCast {
             key: "SqlStdOperatorTable.CAST",
             arguments: vec![input],
             ty,
-            position,
+            position: position.clone(),
+        };
+        let cast = if matches!(self, Self::DivisionOperand) {
+            cast.annotate_decimal(position)
+        } else {
+            cast
         }
         .into();
         Ok(if let Some((value, in_batch)) = folded {

@@ -261,11 +261,7 @@ impl Arithmetic<'_, '_> {
                 let ty = insert_type(
                     types,
                     SqlType {
-                        kind: TypeKind::Decimal {
-                            precision: 38,
-                            scale: 19,
-                            explicit_scale: true,
-                        },
+                        kind: TypeKind::DEFAULT_NUMERIC,
                         nullable: true,
                         origin: Origin::Absent {},
                     },

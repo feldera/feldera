@@ -54,10 +54,25 @@ fn result_type(
     function: RuntimeFunction,
     types: &mut TypeTable,
     args: impl Iterator<Item = TypeId>,
+    casts_nulls: bool,
     tokens: &DeclarationTokens,
     position: &Coordinates,
 ) -> Result<TypeId, Failure> {
-    let args: Vec<_> = args.collect();
+    let mut args: Vec<_> = args.collect();
+    // Validation types the bare NULL alongside its character sibling. The Rex
+    // conversion retains an untyped NULL literal in the executable operands.
+    if casts_nulls
+        && function == RuntimeFunction::DivNull
+        && let Some(&numeric) = args
+            .iter()
+            .find(|id| types.types[id.0 as usize].kind == TypeKind::DEFAULT_NUMERIC)
+    {
+        for id in &mut args {
+            if matches!(types.types[id.0 as usize].kind, TypeKind::Null {}) {
+                *id = numeric;
+            }
+        }
+    }
     let result = function.result(types, &args).ok_or_else(|| {
         if let RuntimeFunction::Json(json) = function
             && json.takes_variant()
@@ -72,6 +87,27 @@ fn result_type(
             tokens.compilation_error(
                 position.clone(),
                 "FINITE_OR_NULL expects a REAL or DOUBLE argument".into(),
+            )
+        } else if function == RuntimeFunction::DivNull
+            && (matches!(
+                types.types[args[1].0 as usize].kind,
+                TypeKind::Interval { .. }
+            ) || args.iter().any(|id| {
+                matches!(
+                    types.types[id.0 as usize].kind,
+                    TypeKind::Boolean {}
+                        | TypeKind::Binary { .. }
+                        | TypeKind::Array { .. }
+                        | TypeKind::Variant {}
+                        | TypeKind::Date {}
+                        | TypeKind::Time { .. }
+                        | TypeKind::Timestamp { .. }
+                )
+            }))
+        {
+            tokens.compilation_error(
+                position.clone(),
+                "DIV_NULL expects a numeric or interval dividend and a numeric divisor".into(),
             )
         } else if function == RuntimeFunction::Sequence {
             tokens.compilation_error(
@@ -152,11 +188,12 @@ pub(super) fn bind(
         .iter()
         .map(|arg| operand(program, arg))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut casts_nulls = false;
     if let Some(cast) = ImplicitCast::for_function(function) {
-        let cast_nulls =
+        casts_nulls =
             cast.casts_null_siblings(&program.table.type_table, values.iter().map(|v| v.ty));
         for (value, expr) in values.iter_mut().zip(args) {
-            if !wrapped && cast_nulls && super::literal::is_null_literal(expr) {
+            if !wrapped && casts_nulls && super::literal::is_null_literal(expr) {
                 cast.display(&mut value.display.pretty, &mut value.display.diagnostic);
             } else {
                 cast.coerce_constant(program, value, tokens, expr, batch, !wrapped)?;
@@ -167,6 +204,7 @@ pub(super) fn bind(
         function,
         &mut program.table.type_table,
         values.iter().map(|v| v.ty),
+        casts_nulls,
         tokens,
         &position,
     )?;
@@ -374,12 +412,13 @@ pub(super) fn over_columns(
         ArgumentReduction::Failed => evaluation_failed = true,
         ArgumentReduction::Unchanged => {}
     };
+    let mut casts_nulls = false;
     if let ColumnFunction::Runtime(runtime) = function
         && let Some(cast) = ImplicitCast::for_function(runtime)
     {
-        let cast_nulls = cast.casts_null_siblings(types, values.iter().map(|(arg, ..)| arg.ty()));
+        casts_nulls = cast.casts_null_siblings(types, values.iter().map(|(arg, ..)| arg.ty()));
         for (index, (value, expr)) in values.iter_mut().zip(args).enumerate() {
-            if !wrapped && cast_nulls && super::literal::is_null_literal(expr) {
+            if !wrapped && casts_nulls && super::literal::is_null_literal(expr) {
                 cast.display(&mut value.1, &mut value.2);
                 continue;
             }
@@ -418,7 +457,14 @@ pub(super) fn over_columns(
     let argument_types = values.iter().map(|(arg, _, _)| arg.ty());
     let (name, registry, key, ty) = match function {
         ColumnFunction::Runtime(runtime) => {
-            let ty = result_type(runtime, types, argument_types, tokens, &position)?;
+            let ty = result_type(
+                runtime,
+                types,
+                argument_types,
+                casts_nulls,
+                tokens,
+                &position,
+            )?;
             (runtime.name(), runtime.registry(), runtime.key(), ty)
         }
         ColumnFunction::Format(format) => {

@@ -1243,6 +1243,38 @@ fn safe_numeric_calls_keep_nullable_results_with_required_inputs() {
 }
 
 #[test]
+fn div_null_coerces_text_before_inferring_decimal_precision() {
+    let sql = "CREATE VIEW v AS SELECT DIV_NULL('4', NULL) AS n;";
+    let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let view = checkpoint["circuit"]["metadata"]["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"] == "v")
+        .expect("schema for view v");
+    let field = &view["fields"][0]["columntype"];
+    assert_eq!(field["type"], "DECIMAL");
+    assert_eq!(field["precision"], 38);
+    assert_eq!(field["scale"], 6);
+    assert_eq!(field["nullable"], true);
+
+    let output = invoke(
+        "--preview",
+        "CREATE VIEW v AS SELECT DIV_NULL(TRUE, 1) AS n;",
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["messages"][0]["error_type"], "Compilation error");
+    assert_eq!(result["messages"][0]["start_column"], 25);
+}
+
+#[test]
 fn map_folding_keeps_the_first_key_order_and_last_value() {
     let sql = "CREATE VIEW v AS SELECT MAP[2,ARRAY[1],1,ARRAY[2],2,ARRAY[3]] AS x;";
     for level in ["0", "2"] {

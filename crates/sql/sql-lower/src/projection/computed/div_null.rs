@@ -52,7 +52,16 @@ impl Division {
             &program.table.type_table.types
                 [program.expressions.expressions[id.0 as usize].ty.0 as usize]
         });
-        if !result.nullable || left.kind.quotient(&right.kind).as_ref() != Some(&result.kind) {
+        let inferred = left.kind.quotient(&right.kind);
+        // A NUMERIC overload can coerce a character and an untyped NULL to
+        // DECIMAL during validation. Rex removes the cast of the NULL literal.
+        let coerced_null = matches!((&left.kind, &right.kind),
+            (TypeKind::Null {}, other) | (other, TypeKind::Null {}) if *other == TypeKind::DEFAULT_NUMERIC)
+            && TypeKind::DEFAULT_NUMERIC
+                .quotient(&TypeKind::DEFAULT_NUMERIC)
+                .as_ref()
+                == Some(&result.kind);
+        if !result.nullable || (inferred.as_ref() != Some(&result.kind) && !coerced_null) {
             return Err(Error("invalid DIV_NULL quotient type".into()));
         }
         let operands = [

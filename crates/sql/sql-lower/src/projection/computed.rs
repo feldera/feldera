@@ -418,6 +418,7 @@ impl Computed {
                             && matches!(
                                 result.kind,
                                 TypeKind::Integer { signed: true, .. }
+                                    | TypeKind::Decimal { .. }
                                     | TypeKind::Date {}
                                     | TypeKind::Time { .. }
                                     | TypeKind::Timestamp { .. }

@@ -740,6 +740,13 @@ impl TypeKind {
         })
     }
 
+    /// Implicit DECIMAL target for a NUMERIC overload with character arguments.
+    pub const DEFAULT_NUMERIC: Self = Self::Decimal {
+        precision: 38,
+        scale: 19,
+        explicit_scale: true,
+    };
+
     /// Calcite's quotient type before DBSP chooses runtime operand types.
     pub fn quotient(&self, divisor: &Self) -> Option<Self> {
         use FloatFlavor::{Double, Real};
