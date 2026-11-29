@@ -348,6 +348,19 @@ lowers it to a balanced tree of nullable comparisons. The frozen Q3 program
 matched direct Java and independent S2 lowering and resumed through S3 on
 both classic and Gen-2.
 
+On `fb69bbcde`, the shipped Q3 SQL compiled and linked a classic release
+executable in 9.150 s median and 9.325 s empirical p95 with direct Java.
+Rust binding, lowering and JNI optimizer passes with the remaining Java
+passes and classic printer took 8.872 s median and 9.079 s p95. The median
+within-pair difference was −0.240 s (95% paired bootstrap interval −0.345
+to −0.177 s). SQL compilation alone took 0.792 s and 0.490 s median,
+respectively. The Apple M5 Pro ran two warmup pairs and 20 measured pairs
+in alternating order, with compiler tests and corpus scans idle. Every pair
+matched on compiler artifacts and the Cargo lockfile. Each build recompiled
+all 11 generated crates using warm dependencies. The two linked executables
+each matched six expected multiset snapshots covering duplicate people and
+auctions, NULLs, state and category filters, and retractions.
+
 The supervised benchmark compiled the shipped Q20 SQL through linking a
 classic release executable on an Apple M5 Pro. It used the Q20 filter change
 on `9924d64ed`, two warmup pairs and 20 measured pairs in alternating order.
@@ -685,12 +698,14 @@ matched the full Java diagnostic, including the snippet and end position.
 The formatter preserved Java's AST on all 16 directed programs and all
 8,571 frozen programs. In the 2,136-case grammar suite it preserved all
 1,074 shared acceptances. All 1,061 shared rejections still matched the
-structured diagnostic policy. One verdict differs for a quoted identifier
-with a lone surrogate. Java writes its name as `?` in the public schema.
+structured diagnostic policy. At that point the Java reference still accepted a
+quoted identifier containing a lone surrogate and wrote its name as `?` in the public schema.
 
 The approved Java baseline rejects escaped identifiers containing an unpaired
 UTF-16 surrogate during parsing. Both compilers report the first unpaired
-code unit and underline the identifier. Both locate invalid UESCAPE characters
+code unit and underline the identifier. In `CREATE VIEW v AS SELECT 1 AS U&"\D800"`
+the diagnostic spans columns 30–38. Both compilers accept the paired form
+`U&"\D800\DC00"`. Both locate invalid UESCAPE characters
 at the quoted argument. This covers table names, column aliases, compound
 names, hints, custom escapes, and multibyte characters. With the corrected
 pinned parser, all 2,136 adversarial verdicts match. The 1,062 rejections
