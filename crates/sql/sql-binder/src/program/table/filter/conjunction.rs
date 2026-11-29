@@ -17,7 +17,18 @@ pub(super) fn same_operand(lhs: &TableOperand, rhs: &TableOperand) -> bool {
             Column(b) | RepeatedColumn { column: b, .. },
         ) => a.field == b.field,
         (Integer { value: a, .. }, Integer { value: b, .. }) => a == b,
-        (SearchRanges { ranges: a, .. }, SearchRanges { ranges: b, .. }) => a == b,
+        (
+            SearchRanges {
+                ranges: a,
+                null_as: x,
+                ..
+            },
+            SearchRanges {
+                ranges: b,
+                null_as: y,
+                ..
+            },
+        ) => a == b && x == y,
         (Null(_), Null(_)) => true,
         (Computed(a), Computed(b)) => same_value(a, b),
         _ => false,

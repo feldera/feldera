@@ -177,11 +177,12 @@ impl Predicate {
         {
             return Err(Error("unsupported comparison operator".into()));
         }
+        let expression = Box::new(Computed::resolve(program, root)?);
         Ok(Self {
             position,
             condition: Condition::Scalar {
-                expression: Box::new(Computed::resolve(program, root)?),
-                nullable: type_of(root).nullable,
+                nullable: expression.output_nullable(),
+                expression,
             },
         })
     }

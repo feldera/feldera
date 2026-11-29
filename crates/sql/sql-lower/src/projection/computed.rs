@@ -360,6 +360,13 @@ enum Call {
 }
 
 impl Computed {
+    pub(crate) fn output_nullable(&self) -> bool {
+        self.nullable_output
+            .as_ref()
+            .unwrap_or(&self.result)
+            .nullable()
+    }
+
     pub(crate) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
         let mut limits = ValidationLimits::default();
         Self::from_expr(program, id, &mut limits.references, limits.depth)
@@ -1292,6 +1299,16 @@ impl Computed {
             }
             _ => return Err(Error("unsupported projection call".into())),
         };
+        // SEARCH expansion can introduce nullable comparisons inside a
+        // non-null Rex predicate. The filter wraps the expanded result.
+        let output_nullable = match &call {
+            Call::Search(range) => range.expanded_nullable(),
+            Call::Logic(logic) => result.nullable || logic.expanded_nullable(),
+            _ => result.nullable,
+        };
+        if output_nullable != result.nullable {
+            operation_nullable = output_nullable;
+        }
         Ok(Self {
             call,
             cast_source: match (key.as_str(), arguments.as_slice()) {
@@ -1320,7 +1337,7 @@ impl Computed {
                     })
                     .ok_or_else(|| Error("unsupported projected result type".into()))?,
             )?,
-            nullable_output: (result.nullable != operation_nullable)
+            nullable_output: (output_nullable != operation_nullable)
                 .then(|| ColumnLayout::scalar(result))
                 .transpose()?,
             position: position.map_or_else(

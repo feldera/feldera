@@ -56,6 +56,7 @@ impl Endpoint {
 pub(super) struct IntegerRange {
     operand: Operand,
     nullable: bool,
+    reject_null: bool,
     first: Endpoint,
     second: Endpoint,
     connective: BooleanConnective,
@@ -72,12 +73,8 @@ impl IntegerRange {
     ) -> Result<Self, Error> {
         let expression = &program.expressions.expressions[input.0 as usize];
         let argument = &program.expressions.expressions[bounds.0 as usize];
-        let ObjectKind::SearchArgument {
-            null_as: UnknownAs::Unknown,
-            ranges,
-        } = &argument.kind
-        else {
-            return Err(Error("expected a NULL-preserving SEARCH argument".into()));
+        let ObjectKind::SearchArgument { null_as, ranges } = &argument.kind else {
+            return Err(Error("expected a SEARCH argument".into()));
         };
         let ty = &program.table.type_table.types[expression.ty.0 as usize];
         let TypeKind::Integer {
@@ -87,9 +84,13 @@ impl IntegerRange {
         else {
             return Err(Error("expected signed integer SEARCH operands".into()));
         };
+        let reject_null = *null_as == UnknownAs::False;
+        if *null_as == UnknownAs::True {
+            return Err(Error("unsupported NULL AS TRUE integer SEARCH".into()));
+        }
         if program.table.type_table.types[argument.ty.0 as usize].kind != ty.kind
             || !matches!(result.kind, TypeKind::Boolean {})
-            || ty.nullable != result.nullable
+            || (ty.nullable && !reject_null) != result.nullable
         {
             return Err(Error("inconsistent SEARCH range or result type".into()));
         }
@@ -108,6 +109,11 @@ impl IntegerRange {
                 ));
             }
         };
+        if reject_null && connective != BooleanConnective::And {
+            return Err(Error(
+                "expected a bounded interval for NULL AS FALSE".into(),
+            ));
+        }
         let first = Endpoint::read(first, width)?;
         let second = Endpoint::read(second, width)?;
         if first.value.value >= second.value.value {
@@ -128,6 +134,7 @@ impl IntegerRange {
         Ok(Self {
             operand,
             nullable: ty.nullable,
+            reject_null,
             first,
             second,
             connective,
@@ -165,8 +172,13 @@ impl IntegerRange {
         } else {
             format!(":{}", self.first.value.sql_type())
         };
+        let null_policy = if self.reject_null {
+            "; NULL AS FALSE"
+        } else {
+            ""
+        };
         format!(
-            "SEARCH({}, Sarg[{intervals}]{suffix})",
+            "SEARCH({}, Sarg[{intervals}{null_policy}]{suffix})",
             self.operand.digest()
         )
     }
@@ -232,12 +244,34 @@ impl IntegerRange {
         Ok(([first?, second?], nullable))
     }
 
+    /// RexUtil expands NULL AS FALSE into IS NOT NULL AND the interval.
+    /// Its comparisons still have nullable Boolean type before the filter
+    /// converts UNKNOWN to false.
+    pub(super) fn expanded_nullable(&self) -> bool {
+        self.nullable
+    }
+
+    pub(super) fn null_guard(
+        &self,
+        ids: &mut Ids,
+        row: &mut RowParameter,
+        position: &Value,
+    ) -> Result<Option<Value>, Error> {
+        if !self.reject_null || !self.nullable {
+            return Ok(None);
+        }
+        let value = self.operand.lower(ids, row)?;
+        let is_null = super::null_test(ids, value);
+        Ok(Some(super::negate_null_test(ids, is_null, position)))
+    }
+
     pub(super) fn lower(
         &self,
         ids: &mut Ids,
         row: &mut RowParameter,
         position: &Value,
     ) -> Result<Value, Error> {
+        let guard = self.null_guard(ids, row, position)?;
         let ([mut left, right], _) = self.bounds(ids, row, position)?;
         let reference = crate::view::reference(&left["type"])?;
         let mut both = ids.node("DBSPBinaryExpression", position);
@@ -245,6 +279,17 @@ impl IntegerRange {
         both["left"] = left;
         both["right"] = right;
         both["opcode"] = self.connective.sql().into();
-        Ok(both)
+        let Some(guard) = guard else {
+            return Ok(both);
+        };
+        let mut ty = ids.node("DBSPTypeBool", &super::range(0, 0, 0, 0));
+        ty["code"] = "BOOL".into();
+        ty["mayBeNull"] = true.into();
+        let mut guarded = ids.node("DBSPBinaryExpression", position);
+        guarded["type"] = ty;
+        guarded["opcode"] = "AND".into();
+        guarded["left"] = guard;
+        guarded["right"] = both;
+        Ok(guarded)
     }
 }

@@ -2436,6 +2436,39 @@ fn correlated_exists_groups_by_every_outer_key() {
 }
 
 #[test]
+fn correlated_exists_intersects_bounds_and_rejects_null_keys() {
+    for (sql_type, null_policy, equality) in [
+        ("INTEGER", "; NULL AS FALSE", "IS NOT DISTINCT FROM"),
+        ("SMALLINT", "", "="),
+    ] {
+        let sql = format!(
+            "CREATE TABLE t(k {sql_type}); CREATE TABLE s(b {sql_type}); \
+             CREATE VIEW v AS SELECT k FROM t WHERE EXISTS \
+             (SELECT 1 FROM s WHERE b=k AND b>0 AND b<10 AND b>2);"
+        );
+        let output = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let operators = checkpoint["circuit"]["allOperators"].as_array().unwrap();
+        let digests: Vec<_> = operators
+            .iter()
+            .filter_map(|op| op["provenance"]["relation"]["digest"].as_str())
+            .collect();
+        let range = format!("Sarg[(2..10){null_policy}]");
+        assert!(digests.iter().any(|d| d.contains(&range)), "{digests:?}");
+        let condition = format!("condition={equality}($0, $1)");
+        assert!(
+            digests.iter().any(|d| d.contains(&condition)),
+            "{digests:?}"
+        );
+    }
+}
+
+#[test]
 fn correlated_exists_pushes_the_outer_expression_and_keeps_the_join_key() {
     let sql = "CREATE TABLE t(a INT, k INT, unused INT); CREATE TABLE s(b INT);
                CREATE VIEW v AS SELECT a+1 FROM t WHERE EXISTS (SELECT t.k FROM s WHERE b=t.k);";

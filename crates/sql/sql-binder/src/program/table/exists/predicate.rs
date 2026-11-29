@@ -10,7 +10,7 @@ use crate::{
     },
     unsupported,
 };
-use feldera_sql_rel_model::{TypeTable, expression_objects::ObjectPosition};
+use feldera_sql_rel_model::{TypeTable, expression_objects::ObjectPosition, search::UnknownAs};
 use std::collections::{HashMap, HashSet};
 
 fn null_test(term: &ProjectValue, operator: &str) -> Option<ProjectInput> {
@@ -24,7 +24,7 @@ fn null_test(term: &ProjectValue, operator: &str) -> Option<ProjectInput> {
     }
 }
 
-fn required_columns(terms: &[ProjectValue]) -> HashSet<u32> {
+fn required_columns<'a>(terms: impl IntoIterator<Item = &'a ProjectValue>) -> HashSet<u32> {
     let mut columns = HashSet::new();
     for term in terms {
         if let ProjectValue::Call { key, arguments, .. } = term
@@ -40,7 +40,7 @@ fn required_columns(terms: &[ProjectValue]) -> HashSet<u32> {
             )
         {
             for argument in arguments {
-                if let TableOperand::Column(c) = argument {
+                if let Some(c) = range::input_column(argument) {
                     columns.insert(c.field);
                 }
             }
@@ -64,14 +64,28 @@ fn bounded_column(term: &ProjectValue) -> Option<u32> {
 }
 
 /// Combine literal bounds and remove null checks implied by other comparisons.
-fn simplify_bounds(predicates: &[ProjectValue]) -> Result<Vec<ProjectValue>, Failure> {
+fn simplify_bounds(
+    types: &mut TypeTable,
+    predicates: &[ProjectValue],
+    negated: bool,
+) -> Result<Vec<ProjectValue>, Failure> {
     let required = required_columns(predicates);
-    let mut bounds = HashMap::<u32, usize>::new();
-    let mut terms = Vec::new();
-    for term in predicates {
-        if null_test(term, "SqlStdOperatorTable.IS_NOT_NULL")
-            .is_some_and(|c| required.contains(&c.field))
+    let mut bounds = HashMap::<u32, Vec<(usize, &ProjectValue)>>::new();
+    let mut terms: Vec<(usize, ProjectValue)> = Vec::new();
+    // A preceding null check supplies the first position and ordinal for
+    // the interval that supersedes it. A later one only sets the NULL policy.
+    let mut guards = HashMap::new();
+    for (ordinal, term) in predicates.iter().enumerate() {
+        let explicit = null_test(term, "SqlStdOperatorTable.IS_NOT_NULL");
+        let implicit = equality_columns(term)
+            .filter(|(a, b)| !negated && a.field == b.field)
+            .map(|(a, _)| a);
+        if let Some(c) = explicit.or(implicit)
+            && types.types[c.ty.0 as usize].nullable
         {
+            guards.entry(c.field).or_insert((ordinal, position(term)));
+        }
+        if explicit.is_some_and(|c| required.contains(&c.field)) {
             continue;
         }
         if null_test(term, "SqlStdOperatorTable.IS_NULL")
@@ -82,17 +96,58 @@ fn simplify_bounds(predicates: &[ProjectValue]) -> Result<Vec<ProjectValue>, Fai
             ));
         }
         if let Some(column) = range::constrained_column(term) {
-            if let Some(&i) = bounds.get(&column) {
-                terms[i] = range::intersect(&terms[i], term, range::Context::Filter)?.ok_or_else(
-                    || unsupported("empty EXISTS range requires an empty correlation domain"),
-                )?;
-                continue;
-            }
-            bounds.insert(column, terms.len());
+            bounds.entry(column).or_default().push((ordinal, term));
+        } else {
+            terms.push((ordinal, term.clone()));
         }
-        terms.push(term.clone());
     }
-    Ok(terms)
+    for constraints in bounds.values() {
+        terms.push(range::intersect_conjuncts(constraints)?.ok_or_else(|| {
+            unsupported("empty EXISTS range requires an empty correlation domain")
+        })?);
+    }
+    for (ordinal, term) in &mut terms {
+        let Some(column) = bounded_column(term) else {
+            continue;
+        };
+        let Some((first, guard)) = guards.get(&column) else {
+            continue;
+        };
+        let ProjectValue::Call {
+            key,
+            position,
+            arguments,
+            ty,
+            ..
+        } = term
+        else {
+            continue;
+        };
+        if *key == "SqlStdOperatorTable.SEARCH"
+            && let [_, TableOperand::SearchRanges { null_as, .. }] = arguments.as_mut_slice()
+        {
+            *null_as = UnknownAs::False;
+            *ty = insert_type(types, filter::boolean(false));
+        }
+        if first < ordinal {
+            if let (
+                ObjectPosition::Present {
+                    position: source, ..
+                },
+                ObjectPosition::Present {
+                    position: target,
+                    internal,
+                },
+            ) = (guard, position)
+            {
+                target.cover(source);
+                *internal = None;
+            }
+            *ordinal = *first;
+        }
+    }
+    terms.sort_by_key(|(ordinal, _)| *ordinal);
+    Ok(terms.into_iter().map(|(_, term)| term).collect())
 }
 
 fn position(term: &ProjectValue) -> ObjectPosition {
@@ -102,18 +157,63 @@ fn position(term: &ProjectValue) -> ObjectPosition {
     }
 }
 
+pub(super) struct InnerFilter {
+    pub condition: Option<ProjectValue>,
+    pub null_safe_keys: HashSet<u32>,
+}
+
 pub(super) fn filter(
     types: &mut TypeTable,
     predicates: &[ProjectValue],
+    original_position: &ObjectPosition,
     optimize: bool,
     negated: bool,
-) -> Result<Option<ProjectValue>, Failure> {
+) -> Result<InnerFilter, Failure> {
+    let unchanged_filter = |types: &mut TypeTable, terms, keep_position| {
+        let mut condition = conjunction::compose(types, terms);
+        if keep_position
+            && let ProjectValue::Call {
+                key: "SqlStdOperatorTable.AND",
+                position,
+                ..
+            } = &mut condition
+        {
+            *position = original_position.clone();
+        }
+        InnerFilter {
+            condition: Some(condition),
+            null_safe_keys: HashSet::new(),
+        }
+    };
     if !optimize {
-        return Ok(Some(conjunction::compose(types, predicates.to_vec())));
+        return Ok(unchanged_filter(types, predicates.to_vec(), true));
     }
-    let predicates = simplify_bounds(predicates)?;
+    let original_count = predicates.len();
+    let mut predicates = simplify_bounds(types, predicates, negated)?;
+    let is_null_check =
+        |term: &ProjectValue| null_test(term, "SqlStdOperatorTable.IS_NOT_NULL").is_some();
+    let unchanged = predicates.len() == original_count
+        && (original_count <= 2
+            || predicates
+                .iter()
+                .skip_while(|term| !is_null_check(term))
+                .all(is_null_check));
+    if !unchanged {
+        // RexSimplify appends surviving explicit null tests after comparisons.
+        // Binary AND also recognizes the original pair in the opposite order.
+        predicates.sort_by_key(is_null_check);
+        for term in predicates
+            .iter_mut()
+            .rev()
+            .take_while(|term| is_null_check(term))
+        {
+            if let ProjectValue::Call { position, .. } = term {
+                *position = ObjectPosition::Absent {};
+            }
+        }
+    }
     if negated {
-        return Ok(Some(conjunction::compose(types, predicates)));
+        return Ok(unchanged_filter(types, predicates, unchanged));
     }
 
     // x=x rejects exactly the NULL keys. Calcite appends the resulting null
@@ -136,37 +236,6 @@ pub(super) fn filter(
         }
     }
 
-    // A SEARCH over a nullable correlation key can acquire NULL AS FALSE.
-    // That changes both its Rex type and the join's null-matching policy.
-    if terms.iter().any(|term| {
-        matches!(
-            term,
-            ProjectValue::Call {
-                key: "SqlStdOperatorTable.SEARCH",
-                ..
-            }
-        ) && bounded_column(term)
-            .is_some_and(|column| null_tests.iter().any(|(key, _)| key.field == column))
-    }) {
-        return Err(unsupported(
-            "correlated SEARCH requires NULL AS FALSE lowering",
-        ));
-    }
-    // When RexSimplify strengthens an earlier null check to a literal bound,
-    // the surviving range covers both source operands.
-    if let [term] = terms.as_mut_slice()
-        && let Some(column) = bounded_column(term)
-        && null_tests.iter().all(|(key, _)| key.field == column)
-        && !null_tests.is_empty()
-        && predicates
-            .first()
-            .is_some_and(|first| bounded_column(first).is_none())
-        && let ProjectValue::Call {
-            position: result, ..
-        } = term
-    {
-        *result = position(&conjunction::compose(types, predicates));
-    }
     let required = required_columns(&terms);
     null_tests.retain(|(c, _)| !required.contains(&c.field));
     let multiple = terms.len() + null_tests.len() > 1;
@@ -183,5 +252,37 @@ pub(super) fn filter(
             },
         });
     }
-    Ok((!terms.is_empty()).then(|| conjunction::compose(types, terms)))
+    // The domain preserves NULL equality for an explicit NULL AS FALSE
+    // range, unless another comparison already proves the key is non-null.
+    let mut null_safe_keys: HashSet<_> = terms.iter().filter_map(guarded_range_key).collect();
+    let strict = required_columns(
+        terms
+            .iter()
+            .filter(|term| guarded_range_key(term).is_none()),
+    );
+    null_safe_keys.retain(|field| !strict.contains(field));
+    Ok(InnerFilter {
+        condition: (!terms.is_empty()).then(|| conjunction::compose(types, terms)),
+        null_safe_keys,
+    })
+}
+
+fn guarded_range_key(term: &ProjectValue) -> Option<u32> {
+    if let ProjectValue::Call {
+        key: "SqlStdOperatorTable.SEARCH",
+        arguments,
+        ..
+    } = term
+        && let [
+            TableOperand::Column(c),
+            TableOperand::SearchRanges {
+                null_as: UnknownAs::False,
+                ..
+            },
+        ] = arguments.as_slice()
+    {
+        Some(c.field)
+    } else {
+        None
+    }
 }

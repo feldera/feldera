@@ -35,13 +35,11 @@ pub(super) struct Correlation {
     keys: Vec<Key>,
     /// The original conjuncts, with each outer reference replaced by its representative.
     predicates: Vec<ProjectValue>,
+    position: ObjectPosition,
     inner_width: usize,
 }
 
-fn conjuncts(predicate: Option<&Predicate>) -> Result<Vec<&ProjectValue>, Failure> {
-    let Some(Predicate::Expression { value, .. }) = predicate else {
-        return Err(unsupported("EXISTS requires a correlated equality"));
-    };
+fn conjuncts(value: &ProjectValue) -> Result<Vec<&ProjectValue>, Failure> {
     if let ProjectValue::Call {
         key: "SqlStdOperatorTable.AND",
         arguments,
@@ -82,7 +80,14 @@ impl Correlation {
         predicate: Option<&Predicate>,
         columns: &[TableColumn],
     ) -> Result<Self, Failure> {
-        let terms = conjuncts(predicate)?;
+        let Some(Predicate::Expression { value, .. }) = predicate else {
+            return Err(unsupported("EXISTS requires a correlated equality"));
+        };
+        let terms = conjuncts(value)?;
+        let position = match value {
+            ProjectValue::Call { position, .. } => position.clone(),
+            _ => ObjectPosition::Absent {},
+        };
         let width = columns.len() as u32;
         let mut keys = BTreeMap::new();
         for term in &terms {
@@ -150,6 +155,7 @@ impl Correlation {
         Ok(Self {
             keys,
             predicates,
+            position,
             inner_width: columns.len(),
         })
     }
@@ -168,13 +174,15 @@ impl Correlation {
         negated: bool,
     ) -> Result<JoinInput, Failure> {
         let optimize = program.context.options.language.optimization_level >= 2;
-        if let Some(predicate) = super::predicate::filter(
+        let filter = super::predicate::filter(
             &mut program.table.type_table,
             &self.predicates,
+            &self.position,
             optimize,
             negated,
-        )? {
-            relation = append_filter_on(program, relation, row, &predicate);
+        )?;
+        if let Some(condition) = filter.condition {
+            relation = append_filter_on(program, relation, row, &condition);
         }
         let mut fields: Vec<_> = self
             .keys
@@ -240,18 +248,31 @@ impl Correlation {
             .iter()
             .zip(outer_keys)
             .enumerate()
-            .map(|(i, (k, outer))| ProjectValue::Call {
-                registry: CALCITE,
-                key: "SqlStdOperatorTable.EQUALS",
-                ty: k.result,
-                position: ObjectPosition::Absent {},
-                arguments: vec![
-                    TableOperand::Column(*outer),
-                    TableOperand::Column(ProjectInput {
-                        field: (outer_width + i) as u32,
-                        ty: k.inner.ty,
-                    }),
-                ],
+            .map(|(i, (k, outer))| {
+                let (key, ty) = if filter.null_safe_keys.contains(&k.inner.field) {
+                    (
+                        "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM",
+                        crate::program::graph::insert_type(
+                            &mut program.table.type_table,
+                            filter::boolean(false),
+                        ),
+                    )
+                } else {
+                    ("SqlStdOperatorTable.EQUALS", k.result)
+                };
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key,
+                    ty,
+                    position: ObjectPosition::Absent {},
+                    arguments: vec![
+                        TableOperand::Column(*outer),
+                        TableOperand::Column(ProjectInput {
+                            field: (outer_width + i) as u32,
+                            ty: k.inner.ty,
+                        }),
+                    ],
+                }
             })
             .collect();
         Ok(JoinInput {

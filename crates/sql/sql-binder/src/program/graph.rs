@@ -254,6 +254,7 @@ pub(super) enum TableOperand {
     },
     SearchRanges {
         ty: TypeId,
+        null_as: feldera_sql_rel_model::search::UnknownAs,
         ranges: Vec<feldera_sql_rel_model::search::SearchRange>,
     },
     Computed(Box<ProjectValue>),
@@ -676,13 +677,17 @@ fn write_table_expression(
                         .or_insert_with(|| resolve(program, *column)),
                     TableOperand::Column(column) => resolve(program, *column),
                     TableOperand::Integer { ty, value } => append_integer(program, *ty, *value),
-                    TableOperand::SearchRanges { ty, ranges } => {
+                    TableOperand::SearchRanges {
+                        ty,
+                        null_as,
+                        ranges,
+                    } => {
                         let id = ExprId(program.expressions.expressions.len() as u32);
                         program.expressions.expressions.push(ExpressionObject {
                             ty: *ty,
                             position: ObjectPosition::Absent {},
                             kind: ObjectKind::SearchArgument {
-                                null_as: feldera_sql_rel_model::search::UnknownAs::Unknown,
+                                null_as: *null_as,
                                 ranges: ranges.clone(),
                             },
                         });

@@ -48,13 +48,22 @@ impl Logic {
             if !matches!(ty.kind, TypeKind::Boolean {}) || ty.nullable && !result.nullable {
                 return Err(Error(format!("incompatible {opcode} operand")));
             }
-            operands.push((Operand::resolve(program, arg, budget, depth)?, ty.nullable));
+            let operand = Operand::resolve(program, arg, budget, depth)?;
+            let nullable = match &operand {
+                Operand::Call(call) => call.output_nullable(),
+                _ => ty.nullable,
+            };
+            operands.push((operand, nullable));
         }
         Ok(Self {
             connective,
             operands,
             depth,
         })
+    }
+
+    pub(super) fn expanded_nullable(&self) -> bool {
+        self.operands.iter().any(|(_, nullable)| *nullable)
     }
 
     pub(super) fn digest(&self) -> String {
@@ -110,6 +119,13 @@ impl Logic {
         let mut terms = Vec::with_capacity(self.operands.len());
         for (operand, nullable) in &self.operands {
             if let Some((range, position)) = IntegerRange::in_connective(operand, self.connective) {
+                if let Some(guard) = range.null_guard(ids, row, position)? {
+                    terms.push(Term {
+                        type_position: row.type_position(&guard["type"]).cloned(),
+                        expression: guard,
+                        nullable: false,
+                    });
+                }
                 let (bounds, nullable) = range.bounds(ids, row, position)?;
                 terms.extend(bounds.map(|expression| Term {
                     type_position: row.type_position(&expression["type"]).cloned(),

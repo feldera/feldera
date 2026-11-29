@@ -131,6 +131,7 @@ pub(super) fn bind(
             arguments: vec![
                 TableOperand::Column(field),
                 TableOperand::SearchRanges {
+                    null_as: feldera_sql_rel_model::search::UnknownAs::Unknown,
                     ty: literal_ty,
                     ranges,
                 },
