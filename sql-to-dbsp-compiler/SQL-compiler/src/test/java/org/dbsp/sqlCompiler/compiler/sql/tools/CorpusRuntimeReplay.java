@@ -21,6 +21,7 @@ import org.dbsp.util.IndentStream;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
+import javax.annotation.Nullable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -76,6 +77,10 @@ public final class CorpusRuntimeReplay {
     }
 
     static TestCase load(Path path) throws IOException {
+        return load(path, null);
+    }
+
+    private static TestCase load(Path path, @Nullable Path formatter) throws IOException {
         JsonNode record = MAPPER.readTree(path.toFile());
         if (Utilities.getIntProperty(record, "schema_version") != 1
                 || !Utilities.getStringProperty(record, "status").equals("exported"))
@@ -91,13 +96,15 @@ public final class CorpusRuntimeReplay {
         DBSPCircuit circuit;
         String worker = System.getProperty("feldera.runtime.s3Worker");
         if (worker == null) {
+            if (formatter != null)
+                throw new IllegalArgumentException("Formatter replay requires fresh compilation from SQL");
             compiler = DBSPCompiler.forCircuitReplay(options);
             circuit = new JsonDecoder(compiler.metadata)
                     .decodeOuter(record.required("circuit"), DBSPCircuit.class);
         } else {
             Path scratch = Files.createTempDirectory("p2-runtime-");
             try {
-                var restored = P2Artifacts.classicRuntime(record, scratch, worker);
+                var restored = P2Artifacts.classicRuntime(record, scratch, worker, formatter);
                 compiler = restored.compiler();
                 circuit = restored.circuit();
             } finally {
@@ -185,14 +192,22 @@ public final class CorpusRuntimeReplay {
 
     public static void main(String[] args) throws IOException {
         if (args.length < 2)
-            throw new IllegalArgumentException("Usage: CorpusRuntimeReplay <lib.rs | --gen2 | --decode-only> CASE.json...");
+            throw new IllegalArgumentException("Usage: CorpusRuntimeReplay <lib.rs | --gen2 | --decode-only> [--format-sql SQL2DBSP] CASE.json...");
         boolean classic = !args[0].equals("--decode-only") && !args[0].equals("--gen2");
+        Path formatter = null;
+        int firstCase = 1;
+        if (args[1].equals("--format-sql")) {
+            if (!classic || args.length < 4)
+                throw new IllegalArgumentException("--format-sql requires a classic output file, formatter and cases");
+            formatter = Path.of(args[2]);
+            firstCase = 3;
+        }
         var cases = new ArrayList<TestCase>();
         int failures = 0;
-        for (int index = 1; index < args.length; index++) {
+        for (int index = firstCase; index < args.length; index++) {
             Path path = Path.of(args[index]);
             try {
-                var test = load(path);
+                var test = load(path, formatter);
                 switch (args[0]) {
                     case "--decode-only" -> System.out.println("decoded\t" + test.javaTestName);
                     case "--gen2" -> {
@@ -210,7 +225,7 @@ public final class CorpusRuntimeReplay {
             }
         }
         if (failures > 0)
-            throw new IllegalStateException(failures + " of " + (args.length - 1) + " replays failed");
+            throw new IllegalStateException(failures + " of " + (args.length - firstCase) + " replays failed");
         if (classic)
             writeClassic(Path.of(args[0]), cases);
     }

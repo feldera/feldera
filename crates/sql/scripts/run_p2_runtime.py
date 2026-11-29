@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 import hashlib
 import json
 import os
@@ -44,7 +45,7 @@ def runtime_environment(classpath):
         return subprocess.check_output(command, text=True, stderr=subprocess.STDOUT).strip()
     return {"classpath_sha256": [classpath_hash(Path(entry)) for entry in classpath.split(os.pathsep)],
             "test_manifest_sha256": file_hash(TEMPLATE / "Cargo.toml"),
-            "test_lock_sha256": file_hash(TEMPLATE / "Cargo.lock"),
+            "test_lock_sha256": hashlib.sha256(runtime_lockfile().encode()).hexdigest(),
             "rustc": version(["rustc", "-Vv"]), "cargo": version(["cargo", "-V"]),
             "java": version(["java", "-version"])}
 
@@ -63,10 +64,29 @@ def rename_test_package(text, package):
     return text.replace(original, f'name = "{package}"')
 
 
+@cache
+def runtime_lockfile():
+    """Resolve the standalone test crate once when Maven has only copied the workspace lock."""
+    lock = TEMPLATE / "Cargo.lock"
+    if lock.is_file():
+        text = lock.read_text()
+        if 'name = "temp"' in text.splitlines():
+            return text
+    with tempfile.TemporaryDirectory() as scratch:
+        project = Path(scratch)
+        (project / "src").mkdir()
+        (project / "src/lib.rs").touch()
+        (project / "Cargo.toml").write_text(standalone_manifest("temp"))
+        (project / "Cargo.lock").write_bytes((TEMPLATE.parents[1] / "Cargo.lock").read_bytes())
+        subprocess.run(["cargo", "tree", "--offline", "--manifest-path", project / "Cargo.toml",
+                        "--depth", "0", "--features", "catalog"], check=True, stdout=subprocess.DEVNULL)
+        return (project / "Cargo.lock").read_text()
+
+
 def create_test_project(project, package="temp"):
     (project / "src").mkdir()
     (project / "Cargo.toml").write_text(standalone_manifest(package))
-    (project / "Cargo.lock").write_text(rename_test_package((TEMPLATE / "Cargo.lock").read_text(), package))
+    (project / "Cargo.lock").write_text(rename_test_package(runtime_lockfile(), package))
 
 
 def inventory(population, corpus):
@@ -111,9 +131,10 @@ def run_batch(cases, catalog, args, project, log, lane):
     if args.rust_optimizer_passes:
         jvm += ["-Dfeldera.runtime.rustOptimizerPasses=true", "-Xss8m",
                 f"-Djava.library.path={args.worker.parent}"]
+    formatter = ["--format-sql", args.format_sql] if args.format_sql else []
     with log.open("xb") as output:
         subprocess.run([*jvm, "-Dfeldera.runtime.caseNames=true", f"-Dfeldera.runtime.s3Worker={args.worker}",
-                        "-cp", args.classpath, RUNNER, source, *(p for _, p in cases)],
+                        "-cp", args.classpath, RUNNER, source, *formatter, *(p for _, p in cases)],
                        check=True, stdout=output, stderr=subprocess.STDOUT)
         feature = ["--features", "catalog"] if catalog else []
         command = ["cargo", "test", "--locked", "--offline", "--manifest-path",
@@ -139,6 +160,8 @@ def main():
     parser.add_argument("--classpath", required=True)
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="run the installed native optimizer passes before the S3 worker")
+    parser.add_argument("--format-sql", type=Path, metavar="SQL2DBSP",
+                        help="run each original runtime assertion on SQL emitted by this formatter")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--target-pool", type=Path, help="use one numbered Cargo target directory per job")
@@ -157,6 +180,9 @@ def main():
     manifest = {"population_sha256": hashlib.sha256(args.population.read_bytes()).hexdigest(),
                 "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(),
                 "batch_size": args.batch_size, "rust_min_stack": 8388608, "case_named_tests": True}
+    if args.format_sql:
+        args.format_sql = args.format_sql.resolve(strict=True)
+        manifest["formatter_sha256"] = file_hash(args.format_sql)
     if args.rust_optimizer_passes:
         extension = "dylib" if sys.platform == "darwin" else "so"
         manifest["optimizer_library_sha256"] = file_hash(args.worker.with_name(f"libfeldera_sql_opt_jni.{extension}"))
@@ -192,7 +218,10 @@ def main():
                 return
             # Cargo identifies path packages with the same name and version by a common
             # artifact filename. Give each frozen batch a different package and executable.
-            package = "p2_c7_" + digest.hexdigest()
+            build_key = digest.copy()
+            if args.format_sql:
+                build_key.update(bytes.fromhex(manifest["formatter_sha256"]))
+            package = "p2_c7_" + build_key.hexdigest()
             project = Path(scratch) / package
             project.mkdir()
             create_test_project(project, package)

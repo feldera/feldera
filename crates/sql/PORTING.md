@@ -436,6 +436,14 @@ A further 114 directed cases matched on verdict, including 11 matched diagnostic
 ranges and 103 formatter round trips. These cases cover ordinary and escaped
 names at the 128-unit limit, hints, SELECT aliases and function calls.
 
+To check observable runtime behavior, pass `--format-sql /path/to/sql2dbsp`
+to `run_p2_runtime.py` in the classic replay below. Use a separate output
+directory for the original run. Both runs compile every submission with its
+captured options and execute the same input steps and expected Z-sets.
+In a 31-program sample, all 28 executable programs passed with original and
+formatted SQL, including 88 input commands and one expected runtime error.
+The other three programs contain compilation assertions only.
+
 For this comparison use the Calcite commit in `calcite_version.env`. A local
 Maven artifact with the same 1.43.0 coordinates contains a later grammar that
 accepts `WITH RECURSIVE ... SEARCH DEPTH FIRST`. The pinned grammar rejects

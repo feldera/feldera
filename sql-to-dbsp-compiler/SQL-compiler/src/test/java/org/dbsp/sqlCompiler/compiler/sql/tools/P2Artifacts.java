@@ -10,6 +10,7 @@ import org.dbsp.sqlCompiler.compiler.backend.CircuitReplay;
 import org.dbsp.sqlCompiler.compiler.backend.ToJsonOuterVisitor;
 import org.dbsp.util.Utilities;
 
+import javax.annotation.Nullable;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -24,13 +25,16 @@ final class P2Artifacts {
             .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
 
     private static void run(String... args) throws IOException {
-        Process process = new ProcessBuilder(args)
-                .redirectError(ProcessBuilder.Redirect.INHERIT)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        run(new ProcessBuilder(args).redirectOutput(ProcessBuilder.Redirect.DISCARD));
+    }
+
+    private static void run(ProcessBuilder command) throws IOException {
+        Process process = command.redirectError(ProcessBuilder.Redirect.INHERIT).start();
         try {
             if (process.waitFor() != 0)
-                throw new IOException(args[0] + " failed for " + args[args.length - 1]);
+                throw new IOException("Command failed: " + command.command());
         } catch (InterruptedException e) {
+            process.destroyForcibly();
             Thread.currentThread().interrupt();
             throw new IOException(e);
         }
@@ -49,10 +53,26 @@ final class P2Artifacts {
         }
     }
 
+    private static String formatSubmission(String sql, Path formatter, Path directory) throws IOException {
+        Path source = directory.resolve("submission.sql");
+        Path result = directory.resolve("formatted.sql");
+        Files.writeString(source, sql);
+        run(new ProcessBuilder(formatter.toString(), "--format", source.toString())
+                .redirectOutput(result.toFile()));
+        String statements = Files.readString(result);
+        if (statements.isEmpty())
+            return statements;
+        if (!statements.endsWith(";\n"))
+            throw new IOException("Incomplete formatted SQL in " + result);
+        // The single-statement Java API takes the statement without its final delimiter.
+        return statements.substring(0, statements.length() - 2);
+    }
+
     record RuntimeCircuit(DBSPCompiler compiler, DBSPCircuit circuit) {}
 
     /** The classic printer needs the catalog and sources restored alongside the worker's circuit. */
-    static RuntimeCircuit classicRuntime(JsonNode record, Path directory, String worker) throws IOException {
+    static RuntimeCircuit classicRuntime(JsonNode record, Path directory, String worker, @Nullable Path formatter)
+            throws IOException {
         var effective = record.has("compilation_options") ? record.get("compilation_options") : record.required("options");
         CompilerOptions options = Utilities.deterministicObjectMapper().treeToValue(effective, CompilerOptions.class);
         if (options.ioOptions.gen2)
@@ -67,6 +87,8 @@ final class P2Artifacts {
             if (submission.required("batch").asInt() != 0)
                 throw new IOException("Multiple compilation batches require state replay");
             var sql = submission.required("sql").asText();
+            if (formatter != null)
+                sql = formatSubmission(sql, formatter, directory);
             if (submission.required("many").asBoolean())
                 compiler.submitStatementsForCompilation(sql);
             else
