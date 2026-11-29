@@ -33,6 +33,17 @@ pub struct SqlType {
 }
 
 impl SqlType {
+    pub fn signed_integer(width: IntegerWidth, nullable: bool) -> Self {
+        Self {
+            kind: TypeKind::Integer {
+                width,
+                signed: true,
+            },
+            nullable,
+            origin: Origin::Absent {},
+        }
+    }
+
     /// VARCHAR with the database's implicit character set and collation.
     pub fn varchar(nullable: bool) -> Self {
         Self {

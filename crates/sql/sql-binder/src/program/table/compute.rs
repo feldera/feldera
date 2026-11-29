@@ -324,6 +324,9 @@ pub(super) fn projection(
                 )?
             } else if let Some(runtime) = crate::program::runtime_call::ColumnFunction::named(&name)
             {
+                if name == "SEQUENCE" {
+                    references.check_argument_names(&arguments, tokens)?;
+                }
                 let bound = crate::program::runtime_call::over_columns(
                     runtime,
                     program,

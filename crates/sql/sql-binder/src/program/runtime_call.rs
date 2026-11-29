@@ -1,12 +1,13 @@
 //! Bind calls that Feldera retains for evaluation by the SQL runtime.
 
-mod json_text;
+mod implicit_cast;
+use implicit_cast::ImplicitCast;
 
 use crate::{
     Expr, Failure,
     frel::{CALCITE, FELDERA},
     program::{
-        ConstantOperand, graph,
+        ConstantFolding, ConstantOperand, graph,
         graph::{ProjectInput, ProjectValue, TableOperand},
         literal::Cell,
         source::{DeclarationTokens, SqlDisplay},
@@ -22,7 +23,7 @@ use feldera_sql_rel_model::{
     operators::{JsonFunction, OperatorObject, RuntimeFunction, TextFunction},
     program::Program,
     relation_metadata::Coordinates,
-    types::TypeKind,
+    types::{IntegerWidth, SqlType, TypeKind},
 };
 
 fn check_arity(
@@ -41,7 +42,8 @@ fn check_arity(
         if function.arity() == 1 { "" } else { "s" }
     );
     Err(match function {
-        RuntimeFunction::Json(JsonFunction::TypeOf | JsonFunction::VariantNull) => {
+        RuntimeFunction::Sequence
+        | RuntimeFunction::Json(JsonFunction::TypeOf | JsonFunction::VariantNull) => {
             tokens.compilation_error(position.clone(), message)
         }
         _ => unsupported(message),
@@ -56,9 +58,17 @@ fn result_type(
     position: &Coordinates,
 ) -> Result<TypeId, Failure> {
     let args: Vec<_> = args.collect();
+    if function == RuntimeFunction::Sequence {
+        graph::insert_type(types, SqlType::signed_integer(IntegerWidth::I32, false));
+    }
     let ty = function.result(types, &args).ok_or_else(|| {
         if function == RuntimeFunction::Json(JsonFunction::TypeOf) {
             tokens.compilation_error(position.clone(), "TYPEOF expects a VARIANT argument".into())
+        } else if function == RuntimeFunction::Sequence {
+            tokens.compilation_error(
+                position.clone(),
+                "SEQUENCE expects two signed integer bounds".into(),
+            )
         } else if function == RuntimeFunction::ArraysOverlap
             && args.iter().all(|id| {
                 matches!(
@@ -97,13 +107,24 @@ fn untyped_null_name(
     Some((ty, cell.value))
 }
 
+fn uses_original_sql(function: RuntimeFunction, args: &[&Expr]) -> bool {
+    function.registry() == FELDERA
+        && matches!(
+            function,
+            RuntimeFunction::Json(_) | RuntimeFunction::Sequence
+        )
+        && args
+            .iter()
+            .any(|arg| super::literal::has_supplementary_string(*arg))
+}
+
 pub(super) fn bind(
     function: RuntimeFunction,
     program: &mut Program,
     args: &[&Expr],
     position: Coordinates,
     tokens: &DeclarationTokens,
-    reduce: bool,
+    batch: ConstantFolding<'_>,
     mut operand: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
     check_arity(function, args, tokens, &position)?;
@@ -116,16 +137,22 @@ pub(super) fn bind(
             display: SqlDisplay::atom("TYPEOF(NULL)".into()),
         });
     }
-    let values = args
+    let wrapped = uses_original_sql(function, args);
+    let mut values = args
         .iter()
-        .map(|arg| {
-            let mut value = operand(program, arg)?;
-            if json_text::accepts(function) {
-                json_text::coerce_constant(program, &mut value, tokens, arg, reduce)?;
-            }
-            Ok::<_, Failure>(value)
-        })
+        .map(|arg| operand(program, arg))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(cast) = ImplicitCast::for_function(function) {
+        let cast_nulls =
+            cast.casts_null_siblings(&program.table.type_table, values.iter().map(|v| v.ty));
+        for (value, expr) in values.iter_mut().zip(args) {
+            if !wrapped && cast_nulls && super::literal::is_null_literal(expr) {
+                cast.display(&mut value.display.pretty, &mut value.display.diagnostic);
+            } else {
+                cast.coerce_constant(program, value, tokens, expr, batch, !wrapped)?;
+            }
+        }
+    }
     let ty = result_type(
         function,
         &mut program.table.type_table,
@@ -157,11 +184,6 @@ pub(super) fn bind(
             position,
         );
     }
-    let wrapped = function.registry() == FELDERA
-        && matches!(function, RuntimeFunction::Json(_))
-        && args
-            .iter()
-            .any(|arg| super::literal::has_supplementary_string(*arg));
     let mut sql = SqlDisplay::atom(display(
         &super::text_function::display_name(function.name(), wrapped, true),
         values.iter().map(|v| v.display.pretty.as_str()),
@@ -217,10 +239,8 @@ pub(super) fn over_columns(
             });
         }
     }
-    let mut wrapped = matches!(function, ColumnFunction::Runtime(runtime @ RuntimeFunction::Json(_)) if runtime.registry() == FELDERA)
-        && args
-            .iter()
-            .any(|arg| super::literal::has_supplementary_string(*arg));
+    let mut wrapped =
+        matches!(function, ColumnFunction::Runtime(runtime) if uses_original_sql(runtime, args));
     let mut original_args = Vec::new();
     let mut evaluation_failed = false;
     let operand = |(index, expr): (usize, &Expr)| {
@@ -277,10 +297,26 @@ pub(super) fn over_columns(
                 return Ok((TableOperand::Null(ty), sql.pretty, sql.diagnostic));
             }
         }
+        if matches!(function, ColumnFunction::Runtime(RuntimeFunction::Sequence))
+            && let Expr::Cast {
+                data_type,
+                expr: child,
+                ..
+            } = expr
+            && let Ok((TypeKind::Integer { signed: false, .. }, _)) =
+                super::table::null_cast_type(data_type)
+            && Cell::parse(child).is_ok()
+        {
+            return Err(tokens.compilation_error(
+                position.clone(),
+                "SEQUENCE expects two signed integer bounds".into(),
+            ));
+        }
         let cell = Cell::parse(expr)?;
         if matches!(
             function,
-            ColumnFunction::Format(_) | ColumnFunction::Runtime(RuntimeFunction::Json(_))
+            ColumnFunction::Format(_)
+                | ColumnFunction::Runtime(RuntimeFunction::Json(_) | RuntimeFunction::Sequence)
         ) && cell.needs_non_bmp_wrapper()
         {
             wrapped = true;
@@ -307,11 +343,25 @@ pub(super) fn over_columns(
         .collect::<Result<Vec<_>, _>>()?;
     let types = &mut program.table.type_table;
     let optimize = program.context.options.language.optimization_level >= 2;
-    let reduction = if let ColumnFunction::Runtime(runtime) = function
-        && json_text::accepts(runtime)
-        && let [arg] = values.as_mut_slice()
+    let mut record_reduction = |index, reduction| match reduction {
+        ArgumentReduction::Folded(arg) => original_args.push((index, arg)),
+        ArgumentReduction::Failed => evaluation_failed = true,
+        ArgumentReduction::Unchanged => {}
+    };
+    if let ColumnFunction::Runtime(runtime) = function
+        && let Some(cast) = ImplicitCast::for_function(runtime)
     {
-        json_text::coerce_table(types, arg, tokens, args[0], optimize)?
+        let cast_nulls = cast.casts_null_siblings(types, values.iter().map(|(arg, ..)| arg.ty()));
+        for (index, (value, expr)) in values.iter_mut().zip(args).enumerate() {
+            if !wrapped && cast_nulls && super::literal::is_null_literal(expr) {
+                cast.display(&mut value.1, &mut value.2);
+                continue;
+            }
+            record_reduction(
+                index,
+                cast.coerce_table(types, value, tokens, expr, optimize, !wrapped)?,
+            );
+        }
     } else if let ColumnFunction::Format(format) = function
         && let Some((target, name)) = format.format_input()
         && let [(_, pattern, pattern_diagnostic), (arg, pretty, diagnostic)] = values.as_mut_slice()
@@ -328,16 +378,17 @@ pub(super) fn over_columns(
                 *pattern_diagnostic = "CAST(NULL AS VARCHAR)".into();
             }
         }
-        coerce_format_input(
-            types,
-            arg,
-            target,
-            tokens.implicit_cast_position(args[1])?,
-            optimize,
-        )
-    } else {
-        ArgumentReduction::Unchanged
-    };
+        record_reduction(
+            1,
+            coerce_format_input(
+                types,
+                arg,
+                target,
+                tokens.implicit_cast_position(args[1])?,
+                optimize,
+            ),
+        );
+    }
     let argument_types = values.iter().map(|(arg, _, _)| arg.ty());
     let (name, registry, key, ty) = match function {
         ColumnFunction::Runtime(runtime) => {
@@ -375,11 +426,6 @@ pub(super) fn over_columns(
         ty,
         position: position.clone(),
     };
-    match reduction {
-        ArgumentReduction::Folded(index, arg) => original_args.push((index, arg)),
-        ArgumentReduction::Failed => evaluation_failed = true,
-        ArgumentReduction::Unchanged => {}
-    }
     let mut before_evaluation = None;
     if !original_args.is_empty() {
         let mut original = call.clone();
@@ -409,7 +455,7 @@ pub(super) fn over_columns(
 /// Retain the original argument when a sibling can cancel project-wide folding.
 enum ArgumentReduction {
     Unchanged,
-    Folded(usize, TableOperand),
+    Folded(TableOperand),
     Failed,
 }
 
@@ -457,7 +503,7 @@ fn coerce_format_input(
     if let Some(value) = folded {
         *argument = ProjectValue::Literal { ty, value }.into();
         if in_batch {
-            return ArgumentReduction::Folded(1, cast());
+            return ArgumentReduction::Folded(cast());
         }
     } else {
         *argument = cast();

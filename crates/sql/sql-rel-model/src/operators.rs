@@ -164,6 +164,7 @@ pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
 pub const SORT_ARRAY_KEY: &str = "SqlLibraryOperators.SORT_ARRAY";
 pub const ITEM_KEY: &str = "SqlStdOperatorTable.ITEM";
 pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR";
+pub const SEQUENCE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$SequenceFunction#sequence";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
 
 pub const ARRAYS_OVERLAP_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraysOverlapFunction#arrays_overlap";
@@ -180,6 +181,7 @@ pub enum RuntimeFunction {
     Json(JsonFunction),
     ArraysOverlap,
     ArraySlice,
+    Sequence,
     Blackbox,
     MakeDate,
     MakeTime,
@@ -192,6 +194,7 @@ impl RuntimeFunction {
             "ABS" => Some(Self::Abs),
             "ARRAYS_OVERLAP" => Some(Self::ArraysOverlap),
             "ARRAY_SLICE" => Some(Self::ArraySlice),
+            "SEQUENCE" => Some(Self::Sequence),
             "BLACKBOX" => Some(Self::Blackbox),
             "MAKE_DATE" => Some(Self::MakeDate),
             "MAKE_TIME" => Some(Self::MakeTime),
@@ -206,6 +209,7 @@ impl RuntimeFunction {
             Self::Abs => "ABS",
             Self::ArraysOverlap => "ARRAYS_OVERLAP",
             Self::ArraySlice => "ARRAY_SLICE",
+            Self::Sequence => "SEQUENCE",
             Self::Blackbox => "BLACKBOX",
             Self::MakeDate => "MAKE_DATE",
             Self::MakeTime => "MAKE_TIME",
@@ -219,6 +223,7 @@ impl RuntimeFunction {
             Self::Abs => ABS_KEY,
             Self::ArraysOverlap => ARRAYS_OVERLAP_KEY,
             Self::ArraySlice => ARRAY_SLICE_KEY,
+            Self::Sequence => SEQUENCE_KEY,
             Self::Blackbox => BLACKBOX_KEY,
             Self::MakeDate => MAKE_DATE_KEY,
             Self::MakeTime => MAKE_TIME_KEY,
@@ -249,7 +254,7 @@ impl RuntimeFunction {
     pub fn arity(self) -> usize {
         match self {
             Self::Json(JsonFunction::VariantNull) => 0,
-            Self::Json(JsonFunction::Merge) | Self::ArraysOverlap => 2,
+            Self::Json(JsonFunction::Merge) | Self::ArraysOverlap | Self::Sequence => 2,
             Self::Abs | Self::Blackbox | Self::Json(_) => 1,
             Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,
             Self::MakeTimestamp => 6,
@@ -270,6 +275,15 @@ impl RuntimeFunction {
             Self::Json(function) => function.result(types, arguments),
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),
+            Self::Sequence => {
+                let integer = SqlType::signed_integer(crate::types::IntegerWidth::I32, false);
+                let element = types.types.iter().position(|ty| ty == &integer)?;
+                sequence_result(
+                    types,
+                    arguments.try_into().ok()?,
+                    TypeId(element.try_into().ok()?),
+                )
+            }
             Self::Abs => {
                 let operand = types.types.get(arguments[0].0 as usize)?;
                 matches!(
@@ -315,6 +329,38 @@ impl RuntimeFunction {
             }
         }
     }
+}
+
+/// The result contains required INTEGER elements regardless of either bound's
+/// width. The caller supplies the S1 type ID so replay preserves type identity.
+pub fn sequence_result(
+    types: &TypeTable,
+    bounds: [TypeId; 2],
+    element: TypeId,
+) -> Option<crate::types::SqlType> {
+    use crate::types::{Cardinality, IntegerWidth, SqlType, TypeKind};
+    if types.types.get(element.0 as usize)? != &SqlType::signed_integer(IntegerWidth::I32, false) {
+        return None;
+    }
+    let mut nullable = false;
+    for id in bounds {
+        let input = types.types.get(id.0 as usize)?;
+        if !matches!(
+            input.kind,
+            TypeKind::Integer { signed: true, .. } | TypeKind::Null {}
+        ) {
+            return None;
+        }
+        nullable |= input.nullable;
+    }
+    Some(SqlType {
+        kind: TypeKind::Array {
+            element,
+            cardinality: Cardinality::Unbounded,
+        },
+        nullable,
+        origin: Origin::Absent {},
+    })
 }
 
 /// An array read can return NULL for a missing index or element.

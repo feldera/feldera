@@ -674,14 +674,7 @@ pub(super) fn append_project(
 pub(super) fn integer_type(program: &mut Program) -> TypeId {
     insert_type(
         &mut program.table.type_table,
-        SqlType {
-            nullable: false,
-            origin: Origin::Absent {},
-            kind: TypeKind::Integer {
-                width: IntegerWidth::I32,
-                signed: true,
-            },
-        },
+        SqlType::signed_integer(IntegerWidth::I32, false),
     )
 }
 

@@ -1,4 +1,4 @@
-//! Lower MAKE_DATE, MAKE_TIME and MAKE_TIMESTAMP to the sqllib constructors.
+//! Lower sqllib constructors that convert integer arguments before the call.
 use super::{Computed, Operand};
 use crate::{
     closure::RowParameter,
@@ -31,13 +31,13 @@ enum Emission {
     NullTimestamp,
 }
 
-pub(super) struct DatetimeConstructor {
+pub(super) struct RuntimeConstructor {
     function: RuntimeFunction,
     arguments: Vec<Argument>,
     emission: Emission,
 }
 
-impl DatetimeConstructor {
+impl RuntimeConstructor {
     pub(super) fn resolve(
         program: &Program,
         function: RuntimeFunction,
@@ -49,13 +49,24 @@ impl DatetimeConstructor {
         let types = &program.table.type_table;
         let expressions = &program.expressions.expressions;
         let argument_types: Vec<_> = ids.iter().map(|id| expressions[id.0 as usize].ty).collect();
-        if function.result(types, &argument_types).as_ref() != Some(result) {
+        let expected = match (function, &result.kind, argument_types.as_slice()) {
+            (RuntimeFunction::Sequence, TypeKind::Array { element, .. }, &[lo, hi]) => {
+                feldera_sql_rel_model::operators::sequence_result(types, [lo, hi], *element)
+            }
+            (RuntimeFunction::Sequence, _, _) => None,
+            _ => function.result(types, &argument_types),
+        };
+        if expected.as_ref() != Some(result) {
             return Err(Error(format!(
                 "invalid argument or result types for {}",
                 function.name()
             )));
         }
-        let mut date = String::from("make_date");
+        let mut integer_call = String::from(if function == RuntimeFunction::Sequence {
+            "sequence"
+        } else {
+            "make_date"
+        });
         let mut time = String::from("make_time");
         let mut has_null_literal = false;
         let mut null_seconds = false;
@@ -69,7 +80,10 @@ impl DatetimeConstructor {
             } else {
                 Operand::resolve(program, id, budget, depth)?
             };
-            let seconds = function != RuntimeFunction::MakeDate && i + 1 == ids.len();
+            let seconds = matches!(
+                function,
+                RuntimeFunction::MakeTime | RuntimeFunction::MakeTimestamp
+            ) && i + 1 == ids.len();
             let (cast, suffix) = argument_cast(ty, seconds)?;
             // REAL and DOUBLE source types are singleton nodes even for column references.
             arguments.push(Argument {
@@ -78,7 +92,7 @@ impl DatetimeConstructor {
                 generated_type: literal || matches!(ty.kind, TypeKind::Float { .. }),
             });
             if function != RuntimeFunction::MakeTime && i < 3 {
-                date.push(if ty.nullable { 'N' } else { '_' });
+                integer_call.push(if ty.nullable { 'N' } else { '_' });
             } else {
                 time.push('_');
                 time.push_str(suffix);
@@ -90,12 +104,15 @@ impl DatetimeConstructor {
             null_seconds |= seconds && matches!(ty.kind, TypeKind::Null {});
         }
         let emission = match function {
-            RuntimeFunction::MakeDate => Emission::Single(date),
+            RuntimeFunction::Sequence | RuntimeFunction::MakeDate => Emission::Single(integer_call),
             RuntimeFunction::MakeTime if has_null_literal => Emission::NullTime,
             RuntimeFunction::MakeTime => Emission::Single(time),
             RuntimeFunction::MakeTimestamp if null_seconds => Emission::NullTimestamp,
-            RuntimeFunction::MakeTimestamp => Emission::Timestamp { date, time },
-            _ => return Err(Error("expected a datetime constructor".into())),
+            RuntimeFunction::MakeTimestamp => Emission::Timestamp {
+                date: integer_call,
+                time,
+            },
+            _ => return Err(Error("expected a runtime constructor".into())),
         };
         Ok(Self {
             function,

@@ -5,7 +5,6 @@ mod array_reduction;
 mod array_sort;
 mod arrays_overlap;
 mod case;
-mod datetime_constructor;
 mod float_math;
 mod float_predicate;
 mod interval_product;
@@ -14,17 +13,18 @@ mod logic;
 mod pattern;
 mod remainder;
 mod rounding;
+mod runtime_constructor;
 mod search;
 mod string_slice;
 mod text_points;
 use self::json::JsonCall;
 pub(super) use arrays_overlap::warn_float_overlap;
 use arrays_overlap::ArraysOverlap;
-use datetime_constructor::DatetimeConstructor;
 use float_math::MathCall;
 use float_predicate::FloatTest;
 pub(super) use rounding::warn_rounding;
 use rounding::RoundingCall;
+use runtime_constructor::RuntimeConstructor;
 
 use super::{
     array::{ArrayConstructor, ArrayLengthArgument},
@@ -296,7 +296,7 @@ enum Call {
     },
     DateDiff(Box<DateDiff>),
     Remainder(Box<remainder::Remainder>),
-    DatetimeConstructor(Box<DatetimeConstructor>),
+    RuntimeConstructor(Box<RuntimeConstructor>),
     FloatTest(Box<FloatTest>),
     ArrayItem(Box<array_item::ArrayItem>),
     ArrayReduction(Box<array_reduction::Reduction>),
@@ -425,7 +425,10 @@ impl Computed {
                     || ((safe
                         || matches!(
                             result.kind,
-                            TypeKind::Date {} | TypeKind::Time { .. } | TypeKind::Timestamp { .. }
+                            TypeKind::Integer { signed: true, .. }
+                                | TypeKind::Date {}
+                                | TypeKind::Time { .. }
+                                | TypeKind::Timestamp { .. }
                         ))
                         && program.non_bmp_literal_input(*arg).is_some()))
                     && (position.is_some()
@@ -700,6 +703,7 @@ impl Computed {
             )?)),
             ("feldera-s1-builtins", key, args)
                 if let Some(function) = [
+                    RuntimeFunction::Sequence,
                     RuntimeFunction::MakeDate,
                     RuntimeFunction::MakeTime,
                     RuntimeFunction::MakeTimestamp,
@@ -707,7 +711,7 @@ impl Computed {
                 .into_iter()
                 .find(|function| function.key() == key) =>
             {
-                Call::DatetimeConstructor(Box::new(DatetimeConstructor::resolve(
+                Call::RuntimeConstructor(Box::new(RuntimeConstructor::resolve(
                     program,
                     function,
                     args,
@@ -1288,7 +1292,7 @@ impl Computed {
                 let symbol = if opcode == BinaryOp::Add { '+' } else { '-' };
                 format!("{symbol}({}, {})", time.digest(), interval.digest())
             }
-            Call::DatetimeConstructor(ref call) => call.digest(),
+            Call::RuntimeConstructor(ref call) => call.digest(),
             Call::Blackbox(ref arg) => format!("blackbox({})", arg.digest()),
             Call::Json(ref call) => call.digest(),
             Call::FloatTest(ref call) => call.digest(),
@@ -1433,7 +1437,7 @@ impl Computed {
                     interval.sql(column, 0)?
                 )
             }
-            Call::DatetimeConstructor(ref call) => call.sql(column)?,
+            Call::RuntimeConstructor(ref call) => call.sql(column)?,
             Call::Blackbox(ref arg) => format!("BLACKBOX({})", arg.sql(column, 0)?),
             Call::Json(ref call) => call.sql(column)?,
             Call::FloatTest(ref call) => call.sql(column)?,
@@ -1689,7 +1693,7 @@ impl Computed {
             Call::TimeInterval {
                 interval: Operand::Literal(ref value),
                 ..
-            } if value.value.is_null() => datetime_constructor::null_time(ids),
+            } if value.value.is_null() => runtime_constructor::null_time(ids),
             Call::TimeInterval {
                 ref time,
                 ref interval,
@@ -1709,7 +1713,7 @@ impl Computed {
                     expr
                 }
             }
-            Call::DatetimeConstructor(ref call) => call.lower(ids, self, parameter)?,
+            Call::RuntimeConstructor(ref call) => call.lower(ids, self, parameter)?,
             Call::Json(ref call) => call.lower(ids, self, parameter)?,
             Call::Blackbox(ref arg) => {
                 let mut value = arg.lower(ids, parameter)?;

@@ -839,8 +839,13 @@ fn constant_call(
             &arguments,
             position()?,
             tokens,
-            fold,
+            batch,
             |program, arg| {
+                if function == feldera_sql_rel_model::operators::RuntimeFunction::Sequence
+                    && let Some(cast) = numeric_cast::literal_cast(program, arg, tokens, fold)?
+                {
+                    return Ok(cast);
+                }
                 if let Some(cast) = array::empty_cast::bind(program, aliases, arg, tokens)? {
                     return Ok(cast);
                 }

@@ -1309,6 +1309,44 @@ fn array_reductions_preserve_nullable_results_and_element_cardinality_errors() {
 }
 
 #[test]
+fn sequence_coerces_bounds_and_derives_its_array_nullability() {
+    let sql = "CREATE TABLE t(lo SMALLINT, hi BIGINT NOT NULL);
+               CREATE VIEW v AS SELECT SEQUENCE(lo, hi), SEQUENCE('4', NULL),
+                   SEQUENCE(-2, 1) FROM t;";
+    let result = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let fields = checkpoint["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| {
+            op["function"]["body"]["fields"]
+                .as_array()
+                .filter(|f| f.len() == 3)
+        })
+        .unwrap();
+    for (call, expected) in fields
+        .iter()
+        .zip(["sequenceN_", "sequence_N", "sequence__"])
+    {
+        assert_eq!(
+            call["function"]["path"]["components"][0]["identifier"],
+            expected
+        );
+        assert_eq!(call["type"]["mayBeNull"], expected.contains('N'));
+    }
+    for bound in fields[0]["arguments"].as_array().unwrap() {
+        assert_eq!(bound["class"], "DBSPCastExpression");
+        assert_eq!(bound["type"]["width"], 32);
+    }
+}
+
+#[test]
 fn sort_array_preserves_shared_literals_and_null_ordering() {
     let sql = "CREATE VIEW v AS SELECT SORT_ARRAY(ARRAY[2,NULL,-1]),
                SORT_ARRAY(ARRAY[2,NULL,-1],FALSE), ARRAY[2,NULL,-1];";

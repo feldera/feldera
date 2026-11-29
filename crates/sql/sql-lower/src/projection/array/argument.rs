@@ -6,7 +6,7 @@ use crate::{
 use feldera_sql_rel_model::{
     expression_objects::ObjectKind,
     expressions::ExprId,
-    operators::{OperatorObject, SORT_ARRAY_KEY},
+    operators::{OperatorObject, SEQUENCE_KEY, SORT_ARRAY_KEY},
     program::Program,
 };
 use serde_json::Value;
@@ -48,7 +48,7 @@ impl ArrayArgument {
             {
                 Self::Transform(Box::new(call))
             }
-            ObjectKind::Call { .. } if matches!(program.expressions.scalar_call(id), Some((OperatorObject::Builtin { key, .. }, _)) if key == SORT_ARRAY_KEY) => {
+            ObjectKind::Call { .. } if matches!(program.expressions.scalar_call(id), Some((OperatorObject::Builtin { key, .. }, _)) if matches!(key.as_str(), SORT_ARRAY_KEY | SEQUENCE_KEY)) => {
                 Self::Computed(Box::new(Computed::from_expr(program, id, budget, depth)?))
             }
             _ => Self::Constructor(Box::new(ArrayConstructor::resolve_child(
