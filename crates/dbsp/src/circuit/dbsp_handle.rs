@@ -6,7 +6,6 @@ use crate::circuit::metrics::{DBSP_STEP, DBSP_STEP_LATENCY_MICROSECONDS};
 use crate::circuit::operator_traits::OperatorCheckpoint;
 use crate::circuit::schedule::CommitProgress;
 use crate::circuit::{bootstrap::ConcurrentRestoreOutcome, circuit_builder::CircuitHandle};
-use crate::monitor::visual_graph::Graph;
 use crate::operator::communication::ExchangeTls;
 use crate::operator::dynamic::balance::{BalancerHint, PartitioningPolicy};
 use crate::storage::backend::StorageError;
@@ -23,6 +22,7 @@ use feldera_ir::LirCircuit;
 use feldera_storage::metrics::WRITE_BLOCKS_BYTES;
 use feldera_storage::{StorageBackend, StoragePath};
 use feldera_types::checkpoint::CheckpointMetadata;
+use feldera_types::circuit_profile::Graph;
 use feldera_types::config::DevTweaks;
 use feldera_types::config::dev_tweaks::{
     BufferCacheAllocationStrategy, BufferCacheStrategy, MAX_MERGE_THRESHOLD_BATCHES,

@@ -1,8 +1,6 @@
 //! The engine that runs statically compiled DBSP circuits.
 
 use std::collections::HashSet;
-use std::io;
-use std::mem::take;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,7 +13,7 @@ use dbsp::circuit::metrics::{
 };
 use dbsp::circuit::{CircuitConfig, Mode};
 use dbsp::operator::communication::ExchangeTls;
-use dbsp::profile::{DbspProfile, ProfileJsonWriter, WorkerProfile};
+use dbsp::profile::DbspProfile;
 use dbsp::{DBSPHandle, Runtime, WeakRuntime};
 use feldera_adapterlib::bootstrap::{BootstrapInfo, ConcurrentRestoreOutcome};
 use feldera_adapterlib::catalog::CircuitCatalog;
@@ -23,6 +21,7 @@ use feldera_ir::LirCircuit;
 use feldera_storage::StorageBackend;
 use feldera_storage::error::StorageError;
 use feldera_types::checkpoint::CheckpointMetadata;
+use feldera_types::circuit_profile::ProfileChunks;
 use feldera_types::config::PipelineConfig;
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::transaction::CommitProgressSummary;
@@ -340,7 +339,16 @@ impl CircuitDriver for StaticCircuitDriver {
             .handle
             .retrieve_profile()
             .map_err(ControllerError::dbsp_error)?;
-        Ok(Box::new(JsonProfileWriterChunks::new(profile)))
+        let DbspProfile {
+            metrics,
+            worker_profiles,
+            graph,
+        } = profile;
+        Ok(Box::new(ProfileChunks::new(
+            metrics,
+            worker_profiles,
+            graph,
+        )))
     }
 
     fn enable_cpu_profiler(&mut self) -> Result<(), ControllerError> {
@@ -490,90 +498,13 @@ impl EngineRuntime for StaticRuntime {
     }
 }
 
-/// The JSON form of dbsp's profile, one worker at a time.
-///
-/// The first chunk holds the start of the document and the first worker, each further chunk
-/// one more worker, and the last chunk the end of the document with the graph. With no
-/// workers, the one chunk holds the whole document. An error ends the chunks.
-struct JsonProfileWriterChunks {
-    state: JsonProfileState,
-}
-
-#[derive(Default)]
-enum JsonProfileState {
-    /// The document has not started.
-    Start(DbspProfile),
-
-    /// The document has started, and `workers` are still to come.
-    Workers {
-        writer: ProfileJsonWriter<Vec<u8>>,
-        workers: std::vec::IntoIter<WorkerProfile>,
-        graph: Option<dbsp::monitor::visual_graph::Graph>,
-    },
-
-    /// The document has ended, or failed.
-    #[default]
-    Done,
-}
-
-impl JsonProfileWriterChunks {
-    fn new(profile: DbspProfile) -> Self {
-        Self {
-            state: JsonProfileState::Start(profile),
-        }
-    }
-}
-
-impl Iterator for JsonProfileWriterChunks {
-    type Item = io::Result<Vec<u8>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match take(&mut self.state) {
-            JsonProfileState::Start(profile) => {
-                let DbspProfile {
-                    metrics,
-                    worker_profiles,
-                    graph,
-                } = profile;
-                match ProfileJsonWriter::begin(Vec::new(), Some(metrics)) {
-                    Ok(writer) => {
-                        self.state = JsonProfileState::Workers {
-                            writer,
-                            workers: worker_profiles.into_iter(),
-                            graph,
-                        };
-                        self.next()
-                    }
-                    Err(error) => Some(Err(error)),
-                }
-            }
-            JsonProfileState::Workers {
-                mut writer,
-                mut workers,
-                graph,
-            } => match workers.next() {
-                Some(worker) => Some(writer.worker(&worker).map(|()| {
-                    let chunk = take(writer.writer_mut());
-                    self.state = JsonProfileState::Workers {
-                        writer,
-                        workers,
-                        graph,
-                    };
-                    chunk
-                })),
-                None => Some(writer.finish(&graph)),
-            },
-            JsonProfileState::Done => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod test {
     use dbsp::profile::{DbspProfile, WorkerProfile};
     use dbsp_connectors::engine::Engine;
 
-    use super::{JsonProfileWriterChunks, StaticEngine, StaticEngineArgs};
+    use super::{StaticEngine, StaticEngineArgs};
+    use feldera_types::circuit_profile::ProfileChunks;
 
     /// The circuit is compiled into the binary, so the engine has no program loader, and
     /// its server refuses `--enable-program-load`.
@@ -596,7 +527,12 @@ mod test {
         for workers in [0, 1, 3] {
             let profile = DbspProfile::new(vec![WorkerProfile::default(); workers], None);
             let expected = profile.as_json();
-            let chunks: Vec<Vec<u8>> = JsonProfileWriterChunks::new(profile)
+            let DbspProfile {
+                metrics,
+                worker_profiles,
+                graph,
+            } = profile;
+            let chunks: Vec<Vec<u8>> = ProfileChunks::new(metrics, worker_profiles, graph)
                 .collect::<Result<_, _>>()
                 .unwrap();
             let expected_chunks = if workers == 0 { 1 } else { workers + 1 };

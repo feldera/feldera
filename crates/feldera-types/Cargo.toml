@@ -23,6 +23,8 @@ ryu = { workspace = true }
 anyhow = { workspace = true, features = ["backtrace"] }
 libc = { workspace = true }
 log = { workspace = true }
+num-format = { workspace = true }
+size-of = { workspace = true }
 tracing = { workspace = true }
 utoipa = { workspace = true }
 proptest = { workspace = true, optional = true }
