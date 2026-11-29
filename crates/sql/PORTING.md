@@ -344,6 +344,18 @@ replay passed all 4,261 executable cases across 4,632 commands, including
 101 expected runtime errors. The other 46 cases were compile-only.
 [Java comparisons and runtime receipts](evidence/p5-classic-frontend-runtime.json)
 
+At `5e6f56e64`, DIV_NULL and FINITE_OR_NULL added 35 classic programs. All
+35 matched the corrected Java baseline at S2. The Java fixes cover decimal
+division on required columns and the signedness of mixed integer quotients.
+At `7871c2c69`, Java imported and optimized all 80 Rust checkpoints for
+character operands. Both front ends passed the three generated-runtime cases,
+and all 14 invalid calls matched the Java diagnostic class, severity, range,
+and snippet. The 4,342 classic checkpoints remained byte-identical. All 4,296
+executable programs passed their 4,668 input commands, including 101 expected
+runtime errors. The other 46 programs were compile-only. Rust lowered 4,315
+programs with default Gen-2 options.
+[Numeric comparisons and runtime receipts](evidence/p5-classic-frontend-runtime.json)
+
 To reproduce the measurement, supply the frozen JSONL population, the classic
 runtime capture directory and a classpath containing the current Java test
 classes. The first command records each refusal and writes the supported
