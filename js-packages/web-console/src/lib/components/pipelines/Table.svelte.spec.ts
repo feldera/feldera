@@ -376,10 +376,13 @@ describe('Table — status filter', () => {
     localStorage.clear()
   })
 
+  // Each option's name ends with its count, e.g. "Running 2".
+  const statusOption = (status: string) => ({ name: new RegExp(`^${status} \\d+$`) })
+
   // Real pointer clicks, which fail if the option is covered or closes under the pointer.
   const pickStatus = async (status: string) => {
     await userEvent.click(page.getByTestId('select-pipeline-status'))
-    await userEvent.click(page.getByRole('option', { name: status }))
+    await userEvent.click(page.getByRole('option', statusOption(status)))
   }
 
   it('shows the total and the number of rows matching the filters', async () => {
@@ -428,7 +431,7 @@ describe('Table — status filter', () => {
         'Unavailable 0'
       ])
 
-    await userEvent.click(menu.getByRole('option', { name: 'All Pipelines' }))
+    await userEvent.click(menu.getByRole('option', statusOption('All Pipelines')))
     await expect.poll(rowOrder).toEqual(['alpha', 'charlie', 'delta', 'echo'])
   })
 

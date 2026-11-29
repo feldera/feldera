@@ -102,7 +102,8 @@ test.describe('Pipeline search', () => {
     const statusSelect = page.getByTestId('select-pipeline-status')
     const selectStatus = async (status: string) => {
       await statusSelect.click()
-      await page.getByRole('option', { name: status }).click()
+      // Each option's name ends with its count, e.g. "Ready To Start 3".
+      await page.getByRole('option', { name: new RegExp(`^${status} \\d+$`) }).click()
     }
     await selectStatus('Ready To Start')
 
