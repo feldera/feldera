@@ -98,17 +98,9 @@ fn cast(expr: &Expr, tokens: &DeclarationTokens) -> Result<Option<FoldedString>,
             let bytes = match source {
                 LiteralValue::Character { value } => {
                     changed = true;
-                    match cell.kind.charset() {
-                        Some("UTF-8") => value.into_bytes(),
-                        Some("UTF-16LE") => {
-                            value.encode_utf16().flat_map(u16::to_le_bytes).collect()
-                        }
-                        _ => {
-                            return Err(unsupported(
-                                "unsupported character encoding for binary CAST",
-                            ));
-                        }
-                    }
+                    encoded_bytes(&cell.kind, &value).ok_or_else(|| {
+                        unsupported("unsupported character encoding for binary CAST")
+                    })?
                 }
                 LiteralValue::Binary { value } => value,
                 _ => return Err(unsupported("expected character or binary CAST operand")),
@@ -137,6 +129,14 @@ fn cast(expr: &Expr, tokens: &DeclarationTokens) -> Result<Option<FoldedString>,
             },
         },
     }))
+}
+
+pub(super) fn encoded_bytes(kind: &TypeKind, value: &str) -> Option<Vec<u8>> {
+    match kind.charset()? {
+        "UTF-8" => Some(value.as_bytes().to_vec()),
+        "UTF-16LE" => Some(value.encode_utf16().flat_map(u16::to_le_bytes).collect()),
+        _ => None,
+    }
 }
 
 fn character_digest(kind: &TypeKind, value: &LiteralValue) -> String {
@@ -206,56 +206,75 @@ pub(super) fn projection(
     tokens: &DeclarationTokens,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
-    if !fold {
-        // Even without relational optimization, RexBuilder converts a
-        // literal to the target width when its value is already representable.
-        let (inner, enclosing) = without_parentheses(expr);
-        let Expr::Cast {
-            kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
-            expr: operand,
-            data_type,
-            format: None,
-        } = inner
-        else {
-            return Ok(None);
-        };
-        let (Ok(input), Ok((target, _))) = (Cell::parse(operand), null_cast_type(data_type)) else {
-            return Ok(None);
-        };
-        if !matches!(
+    let (inner, enclosing) = without_parentheses(expr);
+    if let Expr::Cast {
+        kind: kind @ (CastKind::Cast | CastKind::DoubleColon),
+        expr: operand,
+        data_type,
+        format: None,
+    } = inner
+        && let (Ok(input), Ok((target, spelling))) =
+            (Cell::parse(operand), null_cast_type(data_type))
+    {
+        let encodes_text = matches!(
             (&input.kind, &target),
-            (TypeKind::Character { .. }, TypeKind::Character { .. })
-                | (TypeKind::Binary { .. }, TypeKind::Binary { .. })
-        ) {
-            return Ok(None);
-        }
-        let Some(FoldedString { cell, changed }) = cast(expr, tokens)? else {
-            return Ok(None);
-        };
-        let display = SqlDisplay::literal(&cell.text);
-        if !changed {
-            return Ok(Some(folded(program, target, cell.value, display, false)));
-        }
-        let ty = graph::insert_type(&mut program.table.type_table, cell.sql_type());
-        let (arg, _) = input.emit(program, tokens, operand)?;
-        let position = if *kind == CastKind::DoubleColon {
-            tokens.postfix_cast_position(operand, enclosing)?
-        } else {
-            tokens.cast_position(tokens.literal_span(operand)?, enclosing)?
-        };
-        return Ok(Some(ConstantOperand {
-            root: graph::append_calcite_call(
-                program,
-                "SqlStdOperatorTable.CAST",
-                vec![arg],
+            (TypeKind::Character { .. }, TypeKind::Binary { .. })
+        );
+        if !fold || (encodes_text && input.needs_non_bmp_wrapper()) {
+            let display = if encodes_text {
+                let postfix = *kind == CastKind::DoubleColon;
+                let mut display = SqlDisplay::literal(&input.text);
+                display.pretty = spelling.cast(&display.pretty, true, postfix);
+                display.diagnostic = spelling.cast(&display.diagnostic, false, postfix);
+                display
+            } else {
+                if !matches!(
+                    (&input.kind, &target),
+                    (TypeKind::Character { .. }, TypeKind::Character { .. })
+                        | (TypeKind::Binary { .. }, TypeKind::Binary { .. })
+                ) {
+                    return Ok(None);
+                }
+                // RexBuilder can widen literals without running the optimizer.
+                let Some(FoldedString { cell, changed }) = cast(expr, tokens)? else {
+                    return Ok(None);
+                };
+                let display = SqlDisplay::literal(&cell.text);
+                if !changed {
+                    return Ok(Some(folded(program, target, cell.value, display, false)));
+                }
+                display
+            };
+            let ty = graph::insert_type(
+                &mut program.table.type_table,
+                SqlType {
+                    kind: target,
+                    ..input.sql_type()
+                },
+            );
+            let (arg, _) = input.emit(program, tokens, operand)?;
+            let position = if *kind == CastKind::DoubleColon {
+                tokens.postfix_cast_position(operand, enclosing)?
+            } else {
+                tokens.cast_position(tokens.literal_span(operand)?, enclosing)?
+            };
+            return Ok(Some(ConstantOperand {
+                root: graph::append_calcite_call(
+                    program,
+                    "SqlStdOperatorTable.CAST",
+                    vec![arg],
+                    ty,
+                    feldera_sql_rel_model::expression_objects::ObjectPosition::user(position),
+                ),
                 ty,
-                feldera_sql_rel_model::expression_objects::ObjectPosition::user(position),
-            ),
-            ty,
-            folded: false,
-            reduction_changed: false,
-            display,
-        }));
+                folded: false,
+                reduction_changed: false,
+                display,
+            }));
+        }
+    }
+    if !fold {
+        return Ok(None);
     }
     Ok(cast(expr, tokens)?.map(|FoldedString { cell, changed }| {
         let display = SqlDisplay::literal(&cell.text);

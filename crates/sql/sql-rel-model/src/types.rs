@@ -652,6 +652,7 @@ impl TypeKind {
         };
         match (self, target) {
             (Self::Character { .. }, Self::Character { .. }) => !self.has_different_charset(target),
+            (Self::Character { .. }, Self::Binary { .. }) => true,
             (Self::Character { .. }, ty) | (ty, Self::Character { .. }) => {
                 numeric(ty)
                     || time(ty)

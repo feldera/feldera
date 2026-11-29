@@ -1938,6 +1938,47 @@ fn sequence_coerces_bounds_and_derives_its_array_nullability() {
 }
 
 #[test]
+fn binary_decoders_preserve_utf8_nullability_and_gunzip_input_width() {
+    let sql = "CREATE TABLE t(bytes BINARY(8) NOT NULL, label VARCHAR);
+               CREATE VIEW v AS SELECT BIN2UTF8(bytes) AS decoded,
+                   GUNZIP(bytes) AS inflated, BIN2UTF8(label) AS encoded FROM t;";
+    let output = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let circuit: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = circuit["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| {
+            op["function"]["body"]["fields"]
+                .as_array()
+                .filter(|f| f.len() == 3)
+        })
+        .unwrap();
+    for (call, (name, nullable)) in
+        fields
+            .iter()
+            .zip([("bin2utf8_", true), ("gunzip_", false), ("bin2utf8N", true)])
+    {
+        assert_eq!(
+            call["function"]["path"]["components"][0]["identifier"],
+            name
+        );
+        assert_eq!(call["type"]["mayBeNull"], nullable);
+    }
+    for call in &fields[1..] {
+        let arg = &call["arguments"][0];
+        assert_eq!(arg["class"], "DBSPCastExpression");
+        assert_eq!(arg["type"]["fixed"], false);
+        assert_eq!(arg["type"]["precision"], -1);
+    }
+}
+
+#[test]
 fn sort_array_preserves_shared_literals_and_null_ordering() {
     let sql = "CREATE VIEW v AS SELECT SORT_ARRAY(ARRAY[2,NULL,-1]),
                SORT_ARRAY(ARRAY[2,NULL,-1],FALSE), ARRAY[2,NULL,-1];";

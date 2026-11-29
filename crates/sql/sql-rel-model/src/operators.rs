@@ -7,6 +7,7 @@
 mod array_reduction;
 mod array_transform;
 mod arrays_overlap;
+mod binary_text;
 mod collection_length;
 mod date_diff;
 mod extract;
@@ -21,6 +22,7 @@ mod truncation;
 mod truth_test;
 pub use array_reduction::ArrayReduction;
 pub use array_transform::ArrayTransform;
+pub use binary_text::BinaryText;
 pub use collection_length::CollectionLength;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
@@ -191,6 +193,7 @@ pub enum RuntimeFunction {
     DivNull,
     FiniteOrNull,
     Json(JsonFunction),
+    BinaryText(BinaryText),
     ArraysOverlap,
     ArraySlice,
     Sequence,
@@ -203,6 +206,8 @@ pub enum RuntimeFunction {
 impl RuntimeFunction {
     pub fn named(name: &str) -> Option<Self> {
         match name {
+            "BIN2UTF8" => Some(Self::BinaryText(BinaryText::Utf8)),
+            "GUNZIP" => Some(Self::BinaryText(BinaryText::Gunzip)),
             "ABS" => Some(Self::Abs),
             "DIV_NULL" => Some(Self::DivNull),
             "FINITE_OR_NULL" => Some(Self::FiniteOrNull),
@@ -219,6 +224,7 @@ impl RuntimeFunction {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::BinaryText(function) => function.name(),
             Self::Json(function) => function.name(),
             Self::Abs => "ABS",
             Self::DivNull => "DIV_NULL",
@@ -235,6 +241,7 @@ impl RuntimeFunction {
 
     pub fn key(self) -> &'static str {
         match self {
+            Self::BinaryText(function) => function.key(),
             Self::Json(function) => function.key(),
             Self::Abs => ABS_KEY,
             Self::DivNull => DIV_NULL_KEY,
@@ -276,7 +283,11 @@ impl RuntimeFunction {
             | Self::ArraysOverlap
             | Self::Sequence
             | Self::DivNull => 2,
-            Self::Abs | Self::Blackbox | Self::Json(_) | Self::FiniteOrNull => 1,
+            Self::Abs
+            | Self::Blackbox
+            | Self::Json(_)
+            | Self::BinaryText(_)
+            | Self::FiniteOrNull => 1,
             Self::ArraySlice | Self::MakeDate | Self::MakeTime => 3,
             Self::MakeTimestamp => 6,
         }
@@ -293,6 +304,9 @@ impl RuntimeFunction {
             return None;
         }
         let known = match self {
+            Self::BinaryText(function) => {
+                function.result(types.types.get(arguments[0].0 as usize)?)
+            }
             Self::Json(function) => return function.result(types, arguments),
             Self::ArraysOverlap => arrays_overlap::result(types, arguments.try_into().ok()?),
             Self::ArraySlice => array_slice_result(types, arguments.try_into().ok()?),

@@ -4,6 +4,7 @@ mod array_item;
 mod array_reduction;
 mod array_sort;
 mod arrays_overlap;
+mod binary_text;
 mod case;
 mod div_null;
 mod float_math;
@@ -307,6 +308,7 @@ enum Call {
     FloatTest(Box<FloatTest>),
     ArrayItem(Box<array_item::ArrayItem>),
     ArrayReduction(Box<array_reduction::Reduction>),
+    BinaryText(Box<binary_text::Decode>),
     ArraySort(Box<array_sort::ArraySort>),
     Map(map::MapConstructor),
     MapLookup(Box<map_lookup::LookupCall>),
@@ -440,6 +442,8 @@ impl Computed {
                 (matches!(source.kind, ObjectKind::InputRef { .. })
                     || input.kind.is_scalar_variant_cast_to(&result.kind)
                     || castable_literal
+                    || (matches!(input.kind, TypeKind::Character { .. })
+                        && matches!(result.kind, TypeKind::Binary { .. }))
                     || ((safe
                         || matches!(
                             result.kind,
@@ -502,6 +506,18 @@ impl Computed {
                 budget,
                 child_depth,
             )?)),
+            ("feldera-s1-builtins", key, &[input])
+                if let Some(op) = feldera_sql_rel_model::operators::BinaryText::from_key(key) =>
+            {
+                Call::BinaryText(Box::new(binary_text::Decode::resolve(
+                    program,
+                    op,
+                    input,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
             ("calcite-s1-fixture", feldera_sql_rel_model::operators::SORT_ARRAY_KEY, args) => {
                 Call::ArraySort(Box::new(array_sort::ArraySort::resolve(
                     program,
@@ -1410,6 +1426,7 @@ impl Computed {
             Call::Map(ref map) => map.digest(),
             Call::MapLookup(ref lookup) => lookup.digest(),
             Call::ArraySort(ref call) => call.digest(),
+            Call::BinaryText(ref call) => call.digest(),
             Call::ArrayReduction(ref call) => call.digest(),
             Call::ArraysOverlap(ref call) => call.digest(),
             Call::NegateNumber(ref value) => format!("-({})", value.digest()),
@@ -1567,6 +1584,7 @@ impl Computed {
             Call::Map(ref map) => map.sql(column)?,
             Call::MapLookup(ref lookup) => lookup.sql(column)?,
             Call::ArraySort(ref call) => call.sql(column)?,
+            Call::BinaryText(ref call) => call.sql(column)?,
             Call::ArrayReduction(ref call) => call.sql(column)?,
             Call::ArraysOverlap(ref call) => call.sql(|index| column(index, 0))?,
             Call::NegateNumber(ref value) => format!("- {}", value.sql(column, self.precedence())?),
@@ -1865,6 +1883,7 @@ impl Computed {
             Call::Map(ref map) => map.lower(ids, self, parameter)?,
             Call::MapLookup(ref lookup) => lookup.lower(ids, self, parameter)?,
             Call::ArraySort(ref call) => call.lower(ids, self, parameter)?,
+            Call::BinaryText(ref call) => call.lower(ids, self, parameter)?,
             Call::ArrayReduction(ref call) => call.lower(ids, self, parameter)?,
             Call::ArraysOverlap(ref call) => call.lower(ids, self, parameter)?,
             Call::Remainder(ref call) => call.lower(ids, self, parameter)?,

@@ -44,6 +44,7 @@ fn check_arity(
     Err(match function {
         RuntimeFunction::Sequence
         | RuntimeFunction::Json(_)
+        | RuntimeFunction::BinaryText(_)
         | RuntimeFunction::FiniteOrNull
         | RuntimeFunction::DivNull => tokens.compilation_error(position.clone(), message),
         _ => unsupported(message),
@@ -83,6 +84,11 @@ fn result_type(
                 format!("{} expects two VARIANT arguments", function.name())
             };
             tokens.compilation_error(position.clone(), message)
+        } else if let RuntimeFunction::BinaryText(op) = function {
+            tokens.compilation_error(
+                position.clone(),
+                format!("{} expects a binary argument", op.name()),
+            )
         } else if function == RuntimeFunction::FiniteOrNull {
             tokens.compilation_error(
                 position.clone(),
@@ -157,7 +163,7 @@ fn uses_original_sql(function: RuntimeFunction, args: &[&Expr]) -> bool {
     function.registry() == FELDERA
         && matches!(
             function,
-            RuntimeFunction::Json(_) | RuntimeFunction::Sequence
+            RuntimeFunction::Json(_) | RuntimeFunction::Sequence | RuntimeFunction::BinaryText(_)
         )
         && args
             .iter()
@@ -380,7 +386,11 @@ pub(super) fn over_columns(
         if matches!(
             function,
             ColumnFunction::Format(_)
-                | ColumnFunction::Runtime(RuntimeFunction::Json(_) | RuntimeFunction::Sequence)
+                | ColumnFunction::Runtime(
+                    RuntimeFunction::Json(_)
+                        | RuntimeFunction::Sequence
+                        | RuntimeFunction::BinaryText(_)
+                )
         ) && cell.needs_non_bmp_wrapper()
         {
             wrapped = true;

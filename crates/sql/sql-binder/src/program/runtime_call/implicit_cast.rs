@@ -21,6 +21,7 @@ use feldera_sql_rel_model::{
 #[derive(Clone, Copy)]
 pub(super) enum ImplicitCast {
     JsonText,
+    BinaryInput,
     SequenceBound,
     DivisionOperand,
 }
@@ -31,6 +32,7 @@ impl ImplicitCast {
             RuntimeFunction::Json(JsonFunction::Parse | JsonFunction::TryParse) => {
                 Some(Self::JsonText)
             }
+            RuntimeFunction::BinaryText(_) => Some(Self::BinaryInput),
             RuntimeFunction::Sequence => Some(Self::SequenceBound),
             RuntimeFunction::DivNull => Some(Self::DivisionOperand),
             _ => None,
@@ -62,6 +64,13 @@ impl ImplicitCast {
                 }
                 result
             }
+            Self::BinaryInput if matches!(source.kind, TypeKind::Character { .. }) => SqlType {
+                kind: TypeKind::Binary {
+                    fixed: false,
+                    length: Precision::Unspecified,
+                },
+                ..source.clone()
+            },
             Self::SequenceBound if matches!(source.kind, TypeKind::Character { .. }) => {
                 SqlType::signed_integer(IntegerWidth::I64, source.nullable)
             }
@@ -69,13 +78,14 @@ impl ImplicitCast {
                 kind: TypeKind::DEFAULT_NUMERIC,
                 ..source.clone()
             },
-            Self::SequenceBound | Self::DivisionOperand => return None,
+            Self::BinaryInput | Self::SequenceBound | Self::DivisionOperand => return None,
         };
         Some(graph::insert_type(types, target))
     }
 
     pub(super) fn display(self, pretty: &mut String, diagnostic: &mut String) {
         let (sql, diag) = match self {
+            Self::BinaryInput => ("VARBINARY", "VARBINARY"),
             Self::JsonText => ("VARCHAR CHARACTER SET `UTF-8`", "VARCHAR"),
             Self::SequenceBound => ("BIGINT", "BIGINT"),
             Self::DivisionOperand => ("DECIMAL(38, 19)", "DECIMAL(38, 19)"),
@@ -110,6 +120,12 @@ impl ImplicitCast {
                     }
                 }
             }
+            (Self::BinaryInput, LiteralValue::Character { value }) if optimize => Some((
+                LiteralValue::Binary {
+                    value: crate::program::string_cast::encoded_bytes(kind, value)?,
+                },
+                true,
+            )),
             (Self::JsonText, _) => json_text_literal(kind, literal, optimize),
             _ => None,
         }
