@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "254ecbc057a8c0cbae80cfe8528a90dab28b6c6bec2e34548e5c52e43368e8c9",
-    "supported_sha256": "7f11c9ac31517d31611f7ae1a149ad59fafc12406d4b148d9d799d3fb53ec86a",
-    "lowered": 1842,
-    "refused": 6729
+    "worker_sha256": "f84f6ff3db71989754a557df904d57dfbc70cf7e1b1045fdabe8d65f9414c9b1",
+    "supported_sha256": "d7af817826eddf08c3d411ed1cb535c3c5a9179e8fb133a6048c64041b63b8fd",
+    "lowered": 2569,
+    "refused": 6002
   },
-  "refusals_sha256": "f6429d384377b9c0c359faa0992b008b4231adcf9ba027d7f58889b8de771db4",
+  "refusals_sha256": "7d27999f172e2ef5ec0e1f290a1ec529b6e31022dfd4939dc41eeba2337eea55",
   "runtime": {
-    "population_sha256": "7f11c9ac31517d31611f7ae1a149ad59fafc12406d4b148d9d799d3fb53ec86a",
-    "worker_sha256": "254ecbc057a8c0cbae80cfe8528a90dab28b6c6bec2e34548e5c52e43368e8c9",
+    "population_sha256": "d7af817826eddf08c3d411ed1cb535c3c5a9179e8fb133a6048c64041b63b8fd",
+    "worker_sha256": "f84f6ff3db71989754a557df904d57dfbc70cf7e1b1045fdabe8d65f9414c9b1",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 1802,
+    "executed": 2529,
     "compile_only": 40,
-    "batches": 43,
-    "total_frozen_cases": 1842,
-    "input_commands": 2077,
-    "expected_runtime_errors": 32,
+    "batches": 60,
+    "total_frozen_cases": 2569,
+    "input_commands": 2812,
+    "expected_runtime_errors": 42,
     "catalog_cases": 0,
-    "handle_cases": 1802,
-    "batch_receipts_sha256": "2956a8f4a7c604910acb570ca3e5038ffc62b021ec5757274d7dadba4a3f574b",
+    "handle_cases": 2529,
+    "batch_receipts_sha256": "b3f53a5ffaaf2509661069a6110ffd7803f15e6061893616b3a41247bd18a6a3",
     "environment": {
       "classpath_sha256": [
         "c9d6596881a1d86fee1bffa8602a5a6145590cf42a3bf5aa769bc24935cff7a6",
@@ -59,5 +59,15 @@
       "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
       "java": "openjdk version \"27.0.1.1\" 2026-11-17\nOpenJDK Runtime Environment Homebrew (build 27.0.1.1)\nOpenJDK 64-Bit Server VM Homebrew (build 27.0.1.1, mixed mode, sharing)"
     }
+  },
+  "relational_optimization_levels": {
+    "levels": [
+      0,
+      1
+    ],
+    "scope": "Newly supported frozen constant SELECT queries using their captured classic compilation options. The Java front end exported S1, then a fresh Java compiler lowered each S1 to S2. The comparator checked every circuit and its checkpoint envelope.",
+    "frozen_programs_compared": 727,
+    "s2_mismatches": 0,
+    "population_sha256": "b9a5ce1b86e14a2de22d41d0f044bff8b2bef45a81a23d9d86ac12db740b04bf"
   }
 }
