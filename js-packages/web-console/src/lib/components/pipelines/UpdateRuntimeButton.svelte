@@ -15,10 +15,7 @@
     onUpdate
   }: {
     pipelineName: string
-    /**
-     * Size classes for the button. The component sets the colors. Put a margin on a wrapper,
-     * because a margin on the button moves the spinner off center.
-     */
+    /** Size and spacing classes for the button. The component sets the colors. */
     class?: string
     /** Called after the runtime update is requested. */
     onUpdate?: () => void
@@ -49,26 +46,22 @@
 
 <ClickFeedback active={isCompiling}>
   {#snippet children({ active, clickFeedback })}
-    <div class="flex items-center gap-2">
-      <!-- `disabled` would fade the outlined button, so `pointer-events-none` blocks the clicks. -->
-      <button
-        class="btn {_class} {active
-          ? 'pointer-events-none preset-outlined-primary-500'
-          : 'border-0 preset-filled-primary-500'}"
-        aria-disabled={active}
-        onclick={() => {
-          if (active) {
-            return
-          }
-          clickFeedback()
-          updateRuntime()
-        }}
-      >
-        Update
-      </button>
+    <!-- `disabled` would fade the button, so `pointer-events-none` blocks the clicks. -->
+    <button
+      class="btn border-0 preset-filled-primary-500 {_class} {active ? 'pointer-events-none' : ''}"
+      aria-disabled={active}
+      onclick={() => {
+        if (active) {
+          return
+        }
+        clickFeedback()
+        updateRuntime()
+      }}
+    >
       {#if active}
-        <IconLoader class="h-4 flex-none animate-spin fill-surface-950-50"></IconLoader>
+        <IconLoader class="h-4 flex-none animate-spin fill-current"></IconLoader>
       {/if}
-    </div>
+      Update
+    </button>
   {/snippet}
 </ClickFeedback>

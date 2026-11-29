@@ -64,7 +64,7 @@ describe('PipelineVersionTooltip.svelte', () => {
     // A queued pipeline keeps the Update button busy, so the spinner shows without a click.
     pipeline.status = { Queued: { cause: 'compile' } }
     const { button } = await openPopover()
-    const spinner = button.element().parentElement!.querySelector('svg')!
+    const spinner = button.element().querySelector('svg')!
     const centerY = (rect: DOMRect) => rect.top + rect.height / 2
     expect(
       Math.abs(

@@ -35,9 +35,7 @@
   <Popover placement="bottom-start" strategy="fixed" bind:isOpen>
     <div>A new runtime version {normalizeRuntimeVersion(baseRuntimeVersion)} is available.</div>
     <RBAC require="exec:runtime_upgrade">
-      <div class="mt-2">
-        <UpdateRuntimeButton {pipelineName} class="h-6" onUpdate={closeAfterUpdate} />
-      </div>
+      <UpdateRuntimeButton {pipelineName} class="mt-2 h-6" onUpdate={closeAfterUpdate} />
     </RBAC>
   </Popover>
 {:else if status === 'custom'}

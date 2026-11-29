@@ -28,7 +28,8 @@ const renderButton = (onUpdate = vi.fn()) => {
   return { button: page.getByRole('button', { name: 'Update' }), onUpdate }
 }
 
-const spinner = () => document.querySelector('svg.animate-spin')
+/** The spinner inside the Update button. */
+const spinner = () => document.querySelector('button svg.animate-spin')
 
 afterEach(() => {
   mocks.status = 'Stopped'
@@ -39,6 +40,7 @@ describe('UpdateRuntimeButton.svelte', () => {
   it('shows a filled button without a spinner while idle', async () => {
     const { button } = renderButton()
     await expect.element(button).toHaveClass('preset-filled-primary-500')
+    await expect.element(button).toHaveAttribute('aria-disabled', 'false')
     expect(spinner()).toBeNull()
   })
 
@@ -54,8 +56,8 @@ describe('UpdateRuntimeButton.svelte', () => {
       updater({ name: 'p1', status: 'Stopped', platformVersion: '1.0.0' } as PipelineThumb)
     ).toMatchObject({ platformVersion: '1.2.3', status: { Queued: { cause: 'compile' } } })
 
-    await expect.element(button).toHaveClass('preset-outlined-primary-500')
     await expect.element(button).toHaveAttribute('aria-disabled', 'true')
+    await expect.element(button).toHaveClass('preset-filled-primary-500')
     expect(spinner()).not.toBeNull()
   })
 
@@ -70,7 +72,7 @@ describe('UpdateRuntimeButton.svelte', () => {
   it('stays busy without a click while the pipeline compiles', async () => {
     mocks.status = { CompilingRust: { cause: 'compile' } }
     const { button } = renderButton()
-    await expect.element(button).toHaveClass('preset-outlined-primary-500')
+    await expect.element(button).toHaveAttribute('aria-disabled', 'true')
     expect(spinner()).not.toBeNull()
   })
 })
