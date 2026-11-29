@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "16529c815646fded52298a217ae8e4829c412bef2c49b25af62d7e1d76673cf6",
-    "supported_sha256": "6b1b09074507c6d362e05ee40b872734843f967ef3a3822fa4b46a603dcb8d65",
-    "lowered": 2994,
-    "refused": 5577
+    "worker_sha256": "35078cbe43e0da04a4b5f52525195e84c994c4de8cfabacff9ad10300d902b83",
+    "supported_sha256": "2179185fa7143e9f4b5acc3b8b8ef4d7297bbaa3cd1756add1a53e900f5afcf7",
+    "lowered": 3083,
+    "refused": 5488
   },
-  "refusals_sha256": "101a4dcdf6b3e79202d4870681786fe7ae50c864809d3266c055ccba5f58029a",
+  "refusals_sha256": "0f8db127d33e4bfe1c18eeed4cde4d3be49cfdcb7adaf54abcc6c564f372b300",
   "runtime": {
-    "population_sha256": "6b1b09074507c6d362e05ee40b872734843f967ef3a3822fa4b46a603dcb8d65",
-    "worker_sha256": "16529c815646fded52298a217ae8e4829c412bef2c49b25af62d7e1d76673cf6",
+    "population_sha256": "2179185fa7143e9f4b5acc3b8b8ef4d7297bbaa3cd1756add1a53e900f5afcf7",
+    "worker_sha256": "35078cbe43e0da04a4b5f52525195e84c994c4de8cfabacff9ad10300d902b83",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 2954,
+    "executed": 3043,
     "compile_only": 40,
-    "batches": 68,
-    "total_frozen_cases": 2994,
-    "input_commands": 3289,
-    "expected_runtime_errors": 58,
+    "batches": 70,
+    "total_frozen_cases": 3083,
+    "input_commands": 3378,
+    "expected_runtime_errors": 64,
     "catalog_cases": 0,
-    "handle_cases": 2954,
-    "batch_receipts_sha256": "abb5e7d2b0d9e23f5b3b668d5856d22be90df5f6875ea94cc7d91370d7dc9005",
+    "handle_cases": 3043,
+    "batch_receipts_sha256": "85f214429fddfad4886a6ad8b74b9f28f34fe64d4869f7e89a32385de5207901",
     "environment": {
       "classpath_sha256": [
         "c9d6596881a1d86fee1bffa8602a5a6145590cf42a3bf5aa769bc24935cff7a6",
@@ -106,5 +106,13 @@
       "refused": 0,
       "mismatches": 0
     }
+  },
+  "float_math": {
+    "compiler_source": "74fa0a83d",
+    "scope": "Frozen classic programs compared to the preceding rounding worker. Java exported the original submissions at their captured optimization level and replayed them to S2. All newly supported cases and all previously supported cases with different S2 bytes matched the canonical circuit and checkpoint envelope.",
+    "added": 89,
+    "previously_supported_changed": 57,
+    "inputs_sha256": "1c6a9c7c0b7e73d73b25a7d5090c1febcfadcbc4d89697583b0ce001f8c8eed9",
+    "mismatches": 0
   }
 }
