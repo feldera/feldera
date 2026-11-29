@@ -367,6 +367,14 @@ impl Circuit {
         (!previous.matches_json(&wire)).then_some(wire)
     }
 
+    /// Highest allocated inner-node ID, including types and closure parameters.
+    pub fn last_inner_id(&self) -> Option<u64> {
+        match self.nodes.last_key_value()?.0 {
+            NodeId::Inner(id) => Some(*id),
+            NodeId::Outer(_) => None,
+        }
+    }
+
     pub fn root_id(&self) -> NodeId {
         self.root
     }

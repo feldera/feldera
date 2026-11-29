@@ -1,4 +1,4 @@
-//! Lower binary inner joins between scans. Equality uses an indexed key on each
+//! Lower binary joins between scans. Equality uses an indexed key on each
 //! input. A Cartesian product uses the same circuit with an empty key.
 mod operators;
 
@@ -105,12 +105,28 @@ pub(super) fn lower(
     source: &StatementSource,
 ) -> Result<Stream, Error> {
     let prop = &program.properties.relations[root as usize];
-    if !matches!(&prop.fields, Properties::Join { join_kind: JoinKind::Inner, variables,
-        semi_join_done: false, system_fields } if variables.is_empty() && system_fields.is_empty())
+    let Properties::Join {
+        join_kind,
+        variables,
+        semi_join_done: false,
+        system_fields,
+    } = &prop.fields
+    else {
+        return Err(Error("expected a binary join".into()));
+    };
+    let kind = match join_kind {
+        JoinKind::Inner => "inner",
+        JoinKind::Left => "left",
+        _ => return Err(Error("unsupported join kind".into())),
+    };
+    if !variables.is_empty()
+        || !system_fields.is_empty()
         || !prop.metadata.traits.is_empty()
         || !prop.metadata.only_alias_hints()
     {
-        return Err(Error("unsupported join kind, correlation or hint".into()));
+        return Err(Error(
+            "unsupported join correlation, system columns or hint".into(),
+        ));
     }
     let [left, right] = program.producers.relations[root as usize].inputs.as_slice() else {
         return Err(Error("join requires two relational inputs".into()));
@@ -137,6 +153,7 @@ pub(super) fn lower(
     };
     let left_sql = from(&left)?;
     let right_sql = from(&right)?;
+    let keyword = kind.to_ascii_uppercase();
     let from = if let Some(key) = predicate.equality {
         let left_key = lhs
             .columns
@@ -147,10 +164,12 @@ pub(super) fn lower(
             .get(key.right)
             .ok_or_else(|| Error("right join key outside input".into()))?;
         format!(
-            "FROM {left_sql} AS `t`\nINNER JOIN {right_sql} AS `t0` ON `t`.{} = `t0`.{}",
+            "FROM {left_sql} AS `t`\n{keyword} JOIN {right_sql} AS `t0` ON `t`.{} = `t0`.{}",
             quote(&left_key.name.name),
             quote(&right_key.name.name)
         )
+    } else if *join_kind == JoinKind::Left {
+        format!("FROM {left_sql} AS `t`\nLEFT JOIN {right_sql} AS `t0` ON TRUE")
     } else {
         format!("FROM {left_sql} AS `t`,\n{right_sql} AS `t0`")
     };
@@ -163,25 +182,32 @@ pub(super) fn lower(
             .replace('\n', "\n  ")
     };
     let origin = json!({"id":id,"relId":id,"planId":ids.plan(root)?,"tableScan":false,
-        "digest":format!("LogicalJoin.(left=LogicalTableScan#{},right=LogicalTableScan#{},condition={digest},joinType=inner)",left.origin["relId"],right.origin["relId"]),
-        "text":format!("LogicalJoin(condition=[{digest}], joinType=[inner])\n  {}\n  {}",scan_text(&left),scan_text(&right)),
+        "digest":format!("LogicalJoin.(left=LogicalTableScan#{},right=LogicalTableScan#{},condition={digest},joinType={kind})",left.origin["relId"],right.origin["relId"]),
+        "text":format!("LogicalJoin(condition=[{digest}], joinType=[{kind}])\n  {}\n  {}",scan_text(&left),scan_text(&right)),
         "sql":format!("SELECT *\n{from}"),"statefulSqlName":"a JOIN","origin":left.origin["origin"]});
-    let cast_types = if let Some(key) = predicate.equality.filter(|key| key.nullable) {
+    let nullable = predicate.equality.filter(|k| k.nullable);
+    let mut cast_types = Vec::new();
+    if nullable.is_some() || *join_kind == JoinKind::Left {
         let output = input_schema(program, root, schema)?;
         let layout = RowLayout::new(&output, &program.table.type_table)?;
-        // Calcite converts the join result and the equality operand separately.
-        // A collection key owns its nested type even if the result has the same field.
-        Some([
-            layout.tuple(ids, &range(0, 0, 0, 0), true),
-            layout.column_type(ids, key.left),
-        ])
-    } else {
-        None
-    };
+        cast_types.push(layout.tuple(ids, &range(0, 0, 0, 0), true));
+        if let Some(key) = nullable {
+            // The condition operand and the join result own separate type objects.
+            let (column, input) =
+                if program.table.type_table.types[lhs.columns[key.left].ty.0 as usize].nullable {
+                    (key.left, &lhs)
+                } else {
+                    (key.right, &rhs)
+                };
+            cast_types
+                .push(RowLayout::new(input, &program.table.type_table)?.column_type(ids, column));
+        }
+    }
     let (operator, output_type) = operators::lower(
         checkpoint,
         ids,
         [&left, &right],
+        *join_kind,
         &predicate,
         &origin,
         cast_types,

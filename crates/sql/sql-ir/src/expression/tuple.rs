@@ -290,21 +290,30 @@ impl CircuitEditor {
             | Ty::Void => self.primitive_singleton(ty.0, type_kind, &code, true)?,
             _ => ty,
         };
-        let extra = match kind {
-            Expr::StringLiteral => {
-                let literal = self.empty_origin_node(
-                    ty.into(),
-                    InnerKind::Expression(kind),
-                    [
-                        ("charset", Field::Data("UTF-8".into())),
-                        ("type", Field::Reference(ty.into())),
-                    ],
-                )?;
-                return self.expression(literal);
-            }
-            Expr::Variant => Some(("isSqlNull", Field::Data(false.into()))),
-            _ => None,
+        let literal = match kind {
+            Expr::StringLiteral => self.empty_origin_node(
+                ty.into(),
+                InnerKind::Expression(kind),
+                [
+                    ("charset", Field::Data("UTF-8".into())),
+                    ("type", Field::Reference(ty.into())),
+                ],
+            )?,
+            Expr::Array | Expr::Map => self.empty_origin_node(
+                ty.0,
+                InnerKind::Expression(kind),
+                [("type", Field::Reference(ty.0))],
+            )?,
+            Expr::Variant => self.empty_origin_node(
+                ty.0,
+                InnerKind::Expression(kind),
+                [
+                    ("type", Field::Reference(ty.0)),
+                    ("isSqlNull", Field::Data(false.into())),
+                ],
+            )?,
+            _ => return self.make_expr(ty.0, kind, ty, []),
         };
-        self.make_expr(ty.0, kind, ty, extra)
+        self.expression(literal)
     }
 }

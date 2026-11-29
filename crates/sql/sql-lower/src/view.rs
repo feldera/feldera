@@ -228,13 +228,23 @@ pub(super) fn scan_stream(
     let mut input_origin = scan.relation(schema, &position, scan_plan_id);
     let mut relation = if input["class"] == "DBSPSourceMultisetOperator" {
         let position = input["sourceNamePosition"].clone();
-        input["provenance"]["children"]
+        let children = input["provenance"]["children"]
             .as_array_mut()
-            .expect("source origins")
-            .push(json!({
+            .expect("source origins");
+        // RelAnd writes table reads in Calcite allocation order. A right join
+        // can visit the second alias of the same table before the first.
+        let index = children.partition_point(|child| {
+            child["relation"]["relId"]
+                .as_u64()
+                .is_some_and(|id| id < scan.physical_id as u64)
+        });
+        children.insert(
+            index,
+            json!({
                 "id":ids.next_origin(), "kind":"LastRel", "position":position,
                 "positions":[position], "relation":input_origin
-            }));
+            }),
+        );
         json!({"ref": scan.physical_id})
     } else {
         // Reading a previously declared view reuses its operator. Its first

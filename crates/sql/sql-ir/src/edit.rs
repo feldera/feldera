@@ -20,9 +20,9 @@ pub struct CircuitEditor {
 
 impl CircuitEditor {
     pub fn new(circuit: Circuit) -> Self {
-        let next = match circuit.nodes.last_key_value() {
-            Some((NodeId::Inner(id), _)) => id.checked_add(1),
-            _ => Some(0),
+        let next = match circuit.last_inner_id() {
+            Some(id) => id.checked_add(1),
+            None => Some(0),
         };
         let singletons = circuit
             .nodes
