@@ -2,29 +2,29 @@
   "scope": "Original classic submissions and effective test options. Rust binds and lowers to S2, Java resumes the optimizer with Rust JNI passes, and the classic printer emits the runtime tests.",
   "availability": {
     "population_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "worker_sha256": "ab6bfaa77a0f749dc46c23747d8aa95ae99d1f28fba0f2a8db805934e86d670f",
-    "supported_sha256": "5ac77220eeebee499c9a63705a41bc717c494337ece06e5018e49cf9b9288e5c",
-    "lowered": 3553,
-    "refused": 5018
+    "worker_sha256": "8c6ff45d0fc224a3c9c249c08ace82dd66411e46d453a775c2f39114e7623ae8",
+    "supported_sha256": "a1fa7b94136369934c8c9303b95d68a352e62879cbed638f3df7ef5c353a67f7",
+    "lowered": 3579,
+    "refused": 4992
   },
-  "refusals_sha256": "1d52ef9fdd1b6e40941515d3a3eb473b9783bf2cf6bfbe559aa25ceeb86683fa",
+  "refusals_sha256": "ad436aa24c4354fb26439cf6f283fba82d43734b68bbcdf9fb670f9ed3a10dde",
   "runtime": {
-    "population_sha256": "5ac77220eeebee499c9a63705a41bc717c494337ece06e5018e49cf9b9288e5c",
-    "worker_sha256": "ab6bfaa77a0f749dc46c23747d8aa95ae99d1f28fba0f2a8db805934e86d670f",
+    "population_sha256": "a1fa7b94136369934c8c9303b95d68a352e62879cbed638f3df7ef5c353a67f7",
+    "worker_sha256": "8c6ff45d0fc224a3c9c249c08ace82dd66411e46d453a775c2f39114e7623ae8",
     "batch_size": 48,
     "rust_min_stack": 8388608,
     "case_named_tests": true,
     "frontend": "rust",
     "optimizer_library_sha256": "24f0e9078f8c5d66351d2e3a565182de1965de1be9d13c2b48e01e4916962fc2",
-    "executed": 3511,
+    "executed": 3537,
     "compile_only": 42,
-    "batches": 80,
-    "total_frozen_cases": 3553,
-    "input_commands": 3862,
+    "batches": 81,
+    "total_frozen_cases": 3579,
+    "input_commands": 3888,
     "expected_runtime_errors": 64,
     "catalog_cases": 0,
-    "handle_cases": 3511,
-    "batch_receipts_sha256": "a07b6c76ccbe1a689670d69c7e72477f8e340e656bf32cc359ff45b3c3eb1d7a",
+    "handle_cases": 3537,
+    "batch_receipts_sha256": "54051d47578069e95c1d69ca6e5e3d5439f18a87ef124618a3b09048920b811f",
     "environment": {
       "classpath_sha256": [
         "8baba9249019fabe69fe1896ee013dc4600e5907a23fa06373d1fe573409dbf8",
@@ -207,12 +207,12 @@
   "default_gen2": {
     "scope": "Default gen2 options, original submission boundaries; availability before Java comparison",
     "corpus_sha256": "3eb606cd10c903a20a5dd2b21db5a2a7874c873bbf59f55fdfedb8539a72a638",
-    "compiler_sha256": "ab6bfaa77a0f749dc46c23747d8aa95ae99d1f28fba0f2a8db805934e86d670f",
+    "compiler_sha256": "8c6ff45d0fc224a3c9c249c08ace82dd66411e46d453a775c2f39114e7623ae8",
     "cases": 8571,
-    "bound": 3567,
-    "lowered": 3567,
+    "bound": 3593,
+    "lowered": 3593,
     "binder_refusals_by_category": {
-      "outside_scope": 4913,
+      "outside_scope": 4887,
       "unsupported_column_type": 71,
       "unresolved_column": 20
     }
@@ -603,6 +603,56 @@
       "inputs_sha256": "134c30cc0f6537c738aec9a7a101d2dc45bb240bda910cbc224dbaac6864dcff",
       "matched": 60,
       "mismatches": 0
+    }
+  },
+  "null_predicates_and_values": {
+    "compiler_source": "83f43c985",
+    "previous_runtime_source": "9d13afa91",
+    "scope": "Original SQL to S2 compared with Java S1 export and replay, including the canonical circuit and checkpoint envelope. Directed cases exercise optimization levels 0, 1 and 2.",
+    "newly_supported": 26,
+    "previously_supported_byte_identical": 3553,
+    "frozen_delta": {
+      "inputs_sha256": "045e9f096fa8b55e230d282d36925df30306ff350f2a189aa00f407a7017661f",
+      "matched": 26,
+      "mismatches": 0
+    },
+    "directed": {
+      "null-test-projections-nov29": {
+        "inputs_sha256": "4f8ffb63169a353ab82c6715c6607dcbd1017a2c3f09fd2889709ff984251e05",
+        "matched": 132,
+        "refused": 0,
+        "mismatches": 0
+      },
+      "null-test-mixed-nov29": {
+        "inputs_sha256": "d85bcbb111dff97cebd9411be2d3097f3e1095933e31684b81309ab93cf27e2a",
+        "matched": 480,
+        "refused": 0,
+        "mismatches": 0
+      },
+      "null-test-input-rewrites-nov29": {
+        "inputs_sha256": "365d3cb7cf60b2d8246fd991299b80d41d63128e0e35c2fdba9cd758c173533b",
+        "matched": 234,
+        "refused": 0,
+        "mismatches": 0
+      },
+      "mixed-values-projection-nov29": {
+        "inputs_sha256": "544651a421e833db3d944e5135aafb4c9f23367848b2b98940ec82febdbb63ec",
+        "matched": 240,
+        "refused": 0,
+        "mismatches": 0
+      },
+      "direct-values-projection-nov29": {
+        "inputs_sha256": "567b62886bd0220c62ef22fe3bbc191369b62802aa903ecfc77b48c3e25facbb",
+        "matched": 120,
+        "refused": 0,
+        "mismatches": 0
+      },
+      "values-divisors-nov29": {
+        "inputs_sha256": "773cbb71adc72cf8287b9e41a22b5d9cf260264a94e54ca182f79c8764938980",
+        "matched": 180,
+        "refused": 0,
+        "mismatches": 0
+      }
     }
   }
 }
