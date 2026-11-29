@@ -10,7 +10,10 @@ use crate::{
 use feldera_sql_rel_model::{
     catalog::Name,
     expression_objects::ObjectPosition,
-    operators::{ArrayReduction, ArrayTransform, FloatPredicate, SIGN_KEY, Truncation, TruthTest},
+    operators::{
+        ArrayReduction, ArrayTransform, CollectionLength, FloatPredicate, SIGN_KEY, Truncation,
+        TruthTest,
+    },
     program::Program,
     source::Origin,
     types::{FloatFlavor, SqlType, TypeKind},
@@ -339,6 +342,31 @@ pub(super) fn projection(
                 before_evaluation = bound.before_evaluation;
                 evaluation_failed = bound.evaluation_failed;
                 bound.expression
+            } else if let Some(length) = CollectionLength::named(&name) {
+                let position = tokens.call_position(function.name.span(), enclosing)?;
+                let arg =
+                    crate::program::array::unary_argument(&name, &arguments, tokens, &position)?;
+                references.check_argument_names(&arguments, tokens)?;
+                let (input, pretty, diagnostic) = column(arg)?;
+                let result = crate::program::collection_length::result_type(
+                    length, types, input.ty, tokens, &position,
+                )?;
+                let display = crate::program::source::SqlDisplay::collection_length(
+                    length,
+                    &pretty,
+                    &diagnostic,
+                );
+                (
+                    ProjectValue::Call {
+                        registry: CALCITE,
+                        key: length.key,
+                        arguments: vec![TableOperand::Column(input)],
+                        ty: insert_type(types, result),
+                        position: ObjectPosition::user(position),
+                    },
+                    display.pretty,
+                    display.diagnostic,
+                )
             } else if let Some(operation) = ArrayReduction::named(&name) {
                 references.check_argument_names(&arguments, tokens)?;
                 let bound = crate::program::array::reduction::over_table(

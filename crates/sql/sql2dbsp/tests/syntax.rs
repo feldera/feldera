@@ -1230,6 +1230,72 @@ fn duplicate_interval_key_warning_preserves_fraction() {
 }
 
 #[test]
+fn cardinality_counts_distinct_map_keys_and_preserves_sql_null() {
+    let sql = "CREATE VIEW v AS SELECT CARDINALITY(MAP[1,10,1,20,2,NULL]) AS n,
+               CARDINALITY(CAST(NULL AS MAP<INT, INT>)) AS missing;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["data"][0]["fields"].as_array())
+        .unwrap();
+    assert_eq!(fields[0]["value"], "2");
+    assert_eq!(fields[1]["class"], "DBSPI32Literal");
+    assert!(fields[1].get("value").is_none());
+}
+
+#[test]
+fn collection_length_errors_identify_the_call_and_operand_type() {
+    for (call, message) in [
+        (
+            "CARDINALITY()",
+            "Invalid number of arguments to function 'CARDINALITY'. Was expecting 1 arguments",
+        ),
+        (
+            "ARRAY_SIZE(MAP[1,ARRAY[2]])",
+            "Cannot apply 'ARRAY_SIZE' to arguments of type 'ARRAY_SIZE(<MAP<INTEGER, INTEGER ARRAY>>)'. Supported form(s): 'ARRAY_SIZE(<ARRAY>)'",
+        ),
+    ] {
+        let sql = format!("CREATE VIEW v AS SELECT {call} AS n;");
+        let output = invoke("--preview", &sql);
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["status"], "error");
+        let error = &doc["messages"][0];
+        assert_eq!(error["error_type"], "Compilation error");
+        assert_eq!(error["message"], message);
+        assert_eq!(error["start_column"], sql.find(call).unwrap() + 1);
+        assert_eq!(error["end_column"], sql.find(call).unwrap() + call.len());
+    }
+}
+
+#[test]
+fn a_failing_map_value_preserves_sibling_arithmetic() {
+    let sql = "CREATE VIEW v AS SELECT CARDINALITY(MAP[1,1/0]) AS n, 1+2 AS s;";
+    let output = invoke_with_args(&["-O", "2", "--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fields = doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["function"]["body"]["fields"].as_array())
+        .unwrap();
+    assert_eq!(fields[0]["class"], "DBSPApplyExpression");
+    assert_eq!(fields[1]["class"], "DBSPBinaryExpression");
+}
+
+#[test]
 fn map_validation_reports_the_constructor_and_invalid_key_types() {
     for (expr, expected, located) in [
         ("MAP[]", "Map requires at least 2 arguments", true),

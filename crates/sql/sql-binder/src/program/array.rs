@@ -25,7 +25,7 @@ use feldera_sql_rel_model::{
     program::Program,
     relation_metadata::Coordinates,
     source::Origin,
-    types::{Cardinality, IntegerWidth, Precision, SqlType, TypeKind},
+    types::{Cardinality, Precision, SqlType, TypeKind},
 };
 use sqlparser_064::ast::Array;
 
@@ -559,92 +559,17 @@ fn visit_constant_collection(
         .all(|child| visit_constant_collection(program, *child, visit))
 }
 
-pub(super) fn length(
-    program: &mut Program,
-    tokens: &DeclarationTokens<'_>,
+pub(super) fn unary_argument<'a>(
     name: &str,
-    args: &[&Expr],
-    position: Coordinates,
-    context: Context,
-    fold: bool,
-) -> Result<ConstantOperand, Failure> {
-    let &[arg] = args else {
-        return Err(unsupported("array length requires one argument"));
-    };
-    let (arg, enclosing) = super::without_parentheses(arg);
-    let array = match arg {
-        Expr::Array(array) => Some(LiteralArray::parse_in(array, context, fold)?),
-        Expr::Value(v) if v.value == crate::Value::Null => None,
-        _ => return Err(unsupported("expected a literal ARRAY or NULL")),
-    };
-    let ty = graph::insert_type(
-        &mut program.table.type_table,
-        SqlType {
-            kind: TypeKind::Integer {
-                width: IntegerWidth::I32,
-                signed: true,
-            },
-            nullable: array.is_none(),
-            origin: Origin::Absent {},
-        },
-    );
-    let mut display = if let Some(array) = &array {
-        let mut display = SqlDisplay::atom(array.render(true, true)?);
-        display.diagnostic = array.render(false, true)?;
-        display
-    } else {
-        SqlDisplay::atom("NULL".into())
-    };
-    display.pretty = format!("{name}({})", display.pretty);
-    let call = format!("{name}({})", display.diagnostic);
-    display.diagnostic = if name == "CARDINALITY" {
-        call
-    } else {
-        format!("({call})")
-    };
-    let folded = fold
-        && array
-            .as_ref()
-            .is_none_or(|a| can_fold_elements(&a.element.kind));
-    let root = if folded {
-        let value = array.map_or(LiteralValue::Null {}, |a| LiteralValue::Integer {
-            value: a.cells.len().to_string(),
-        });
-        graph::append_literal(program, ty, value)
-    } else {
-        let input = match array {
-            Some(array) => {
-                array
-                    .emit(
-                        program,
-                        ObjectPosition::user(tokens.scalar_array_position(arg, enclosing)?),
-                    )?
-                    .0
-            }
-            None => Cell::parse(arg)?.emit(program, tokens, arg)?.0,
-        };
-        let table = if name == "CARDINALITY" {
-            "SqlStdOperatorTable"
-        } else {
-            "SqlLibraryOperators"
-        };
-        graph::append_constant_call(
-            program,
-            OperatorObject::Builtin {
-                registry: crate::frel::CALCITE.into(),
-                registry_version: "1".into(),
-                key: format!("{table}.{name}"),
-            },
-            vec![input],
-            ty,
-            ObjectPosition::user(position),
-        )
-    };
-    Ok(ConstantOperand {
-        root,
-        ty,
-        folded,
-        reduction_changed: folded,
-        display,
-    })
+    args: &[&'a Expr],
+    tokens: &DeclarationTokens,
+    position: &Coordinates,
+) -> Result<&'a Expr, Failure> {
+    match args {
+        [arg] => Ok(arg),
+        _ => Err(tokens.compilation_error(
+            position.clone(),
+            format!("Invalid number of arguments to function '{name}'. Was expecting 1 arguments"),
+        )),
+    }
 }

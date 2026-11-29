@@ -126,24 +126,6 @@ fn evaluate_elements<'a>(
     Ok(Some(selected.cloned().unwrap_or(LiteralValue::Null {})))
 }
 
-pub(in crate::program) fn argument<'a>(
-    op: ArrayReduction,
-    args: &[&'a Expr],
-    tokens: &DeclarationTokens,
-    position: &Coordinates,
-) -> Result<&'a Expr, Failure> {
-    match args {
-        [arg] => Ok(arg),
-        _ => Err(tokens.compilation_error(
-            position.clone(),
-            format!(
-                "Invalid number of arguments to function '{}'. Was expecting 1 arguments",
-                op.name()
-            ),
-        )),
-    }
-}
-
 pub(in crate::program) fn result_type(
     op: ArrayReduction,
     types: &TypeTable,
@@ -179,7 +161,7 @@ pub(in crate::program) fn bind(
     batch: ConstantFolding<'_>,
     operand: impl FnOnce(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
 ) -> Result<ConstantOperand, Failure> {
-    let array = argument(op, args, tokens, &position)?;
+    let array = super::unary_argument(op.name(), args, tokens, &position)?;
     let checkpoint = graph::ExpressionCheckpoint::new(program);
     let array = operand(program, array)?;
     let types = &mut program.table.type_table;
@@ -218,7 +200,7 @@ pub(in crate::program) fn over_table(
     range: Coordinates,
     column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
 ) -> Result<ProjectionExpression, Failure> {
-    let arg = argument(op, args, tokens, &range)?;
+    let arg = super::unary_argument(op.name(), args, tokens, &range)?;
     let (expr, enclosing) = without_parentheses(arg);
     let types = &mut program.table.type_table;
     let failed = Cell::new(false);

@@ -4,9 +4,7 @@ use crate::{
     closure::RowParameter, projection::literal::ProjectedLiteral, source_table::Ids, Error,
 };
 use feldera_sql_rel_model::{
-    expression_objects::ObjectKind,
-    expressions::ExprId,
-    operators::{OperatorObject, SEQUENCE_KEY, SORT_ARRAY_KEY},
+    expression_objects::ObjectKind, expressions::ExprId, operators::OperatorObject,
     program::Program,
 };
 use serde_json::Value;
@@ -48,12 +46,20 @@ impl ArrayArgument {
             {
                 Self::Transform(Box::new(call))
             }
-            ObjectKind::Call { .. } if matches!(program.expressions.scalar_call(id), Some((OperatorObject::Builtin { key, .. }, _)) if matches!(key.as_str(), SORT_ARRAY_KEY | SEQUENCE_KEY)) => {
+            ObjectKind::Call { .. }
+                if program
+                    .expressions
+                    .scalar_call(id)
+                    .is_some_and(|(op, _)| *op == OperatorObject::array_constructor()) =>
+            {
+                Self::Constructor(Box::new(ArrayConstructor::resolve_child(
+                    program, id, budget, depth,
+                )?))
+            }
+            ObjectKind::Call { .. } => {
                 Self::Computed(Box::new(Computed::from_expr(program, id, budget, depth)?))
             }
-            _ => Self::Constructor(Box::new(ArrayConstructor::resolve_child(
-                program, id, budget, depth,
-            )?)),
+            _ => return Err(Error("expected an ARRAY operand".into())),
         })
     }
 

@@ -10,7 +10,7 @@ use feldera_sql_rel_model::{
     TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::{ArrayReduction, StringSlice},
+    operators::{ArrayReduction, CollectionLength, StringSlice},
     types::{SqlType, TypeKind},
 };
 
@@ -478,6 +478,14 @@ pub(super) fn reduce<'a>(
                         changes.reduced.push(index);
                         *value = test.literal(*ty, is_null);
                     }
+                    continue;
+                }
+                if replaced_column
+                    && CollectionLength::from_key(key).is_some()
+                    && matches!(arguments.as_slice(), [TableOperand::Null(_)])
+                {
+                    let replacement = ProjectValue::Null(*ty);
+                    folded.push((index, value, replacement));
                     continue;
                 }
                 if replaced_column

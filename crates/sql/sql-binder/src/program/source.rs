@@ -1,7 +1,9 @@
 //! Render the supported constant statements and recover their source positions.
 
 use super::super::{BinaryOperator, CastKind, Expr, Failure, Value, parse_failure, unsupported};
-use feldera_sql_rel_model::{expression_objects::ObjectPosition, relation_metadata::Coordinates};
+use feldera_sql_rel_model::{
+    expression_objects::ObjectPosition, operators::CollectionLength, relation_metadata::Coordinates,
+};
 use sqlparser_064::{
     keywords::Keyword,
     tokenizer::{Span, Token, TokenWithSpan},
@@ -30,6 +32,24 @@ pub(super) struct SqlDisplay {
 }
 
 impl SqlDisplay {
+    pub(super) fn collection_length(
+        function: CollectionLength,
+        pretty: &str,
+        diagnostic: &str,
+    ) -> Self {
+        let name = function.name;
+        let call = format!("{name}({diagnostic})");
+        Self {
+            pretty: format!("{name}({pretty})"),
+            diagnostic: if function == CollectionLength::CARDINALITY {
+                call
+            } else {
+                format!("({call})")
+            },
+            precedence: u8::MAX,
+        }
+    }
+
     pub(super) fn binary(left: Self, op: &BinaryOperator, right: Self) -> Result<Self, Failure> {
         let precedence = match op {
             BinaryOperator::Plus | BinaryOperator::Minus => 1,

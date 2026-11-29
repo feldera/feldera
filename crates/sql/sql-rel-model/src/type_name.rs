@@ -9,6 +9,8 @@ use std::fmt::Write;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Spelling {
     Compact,
+    /// The operand type in a validator overload diagnostic.
+    Signature,
     LiteralDigest,
     CastSql,
 }
@@ -74,16 +76,18 @@ fn write_type(
             fields,
             struct_kind,
         } => {
-            text.push_str(if spelling == Spelling::CastSql {
-                "ROW("
-            } else {
-                match struct_kind {
-                    StructKind::FullyQualified => "RecordType(",
-                    StructKind::PeekFields => "RecordType:peek(",
-                    StructKind::PeekFieldsDefault => "RecordType:peek_default(",
-                    StructKind::PeekFieldsNoExpand => "RecordType:peek_no_expand(",
-                }
-            });
+            text.push_str(
+                if matches!(spelling, Spelling::CastSql | Spelling::Signature) {
+                    "ROW("
+                } else {
+                    match struct_kind {
+                        StructKind::FullyQualified => "RecordType(",
+                        StructKind::PeekFields => "RecordType:peek(",
+                        StructKind::PeekFieldsDefault => "RecordType:peek_default(",
+                        StructKind::PeekFieldsNoExpand => "RecordType:peek_no_expand(",
+                    }
+                },
+            );
             for (i, field) in fields.iter().enumerate() {
                 if i != 0 {
                     text.push_str(", ");
@@ -108,12 +112,16 @@ fn write_type(
             text.push_str(" ARRAY");
         }
         TypeKind::Map { key, value } => {
-            let sql = spelling == Spelling::CastSql;
-            text.push_str(if sql { "MAP< " } else { "(" });
+            let (open, close) = match spelling {
+                Spelling::CastSql => ("MAP< ", " >"),
+                Spelling::Signature => ("MAP<", ">"),
+                _ => ("(", ") MAP"),
+            };
+            text.push_str(open);
             child(*key, true, text, budget)?;
             text.push_str(", ");
             child(*value, true, text, budget)?;
-            text.push_str(if sql { " >" } else { ") MAP" });
+            text.push_str(close);
         }
         _ => {
             let descriptor = ty.scalar_column_type().ok_or("unsupported SQL type name")?;
@@ -151,7 +159,7 @@ fn write_type(
             }
             if let Some(charset) = ty.kind.charset() {
                 match spelling {
-                    Spelling::Compact => {}
+                    Spelling::Compact | Spelling::Signature => {}
                     Spelling::LiteralDigest => {
                         write!(text, " CHARACTER SET \"{charset}\"").expect("string write")
                     }

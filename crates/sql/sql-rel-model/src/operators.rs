@@ -7,6 +7,7 @@
 mod array_reduction;
 mod array_transform;
 mod arrays_overlap;
+mod collection_length;
 mod date_diff;
 mod extract;
 mod float_math;
@@ -19,6 +20,7 @@ mod truncation;
 mod truth_test;
 pub use array_reduction::ArrayReduction;
 pub use array_transform::ArrayTransform;
+pub use collection_length::CollectionLength;
 pub use date_diff::DateDiffUnit;
 pub use extract::extract_operand;
 pub use float_math::FloatMath;

@@ -29,7 +29,7 @@ pub(super) use rounding::warn_rounding;
 use runtime_constructor::RuntimeConstructor;
 
 use super::{
-    array::{ArrayConstructor, ArrayLengthArgument},
+    array::{ArrayConstructor, CollectionLengthArgument},
     date_diff::DateDiff,
     interval_count::{Datetime, IntervalCount, cast},
     temporal::{Operation, TemporalCall},
@@ -322,9 +322,10 @@ enum Call {
         sql_type: String,
     },
     TextFunction(Box<TextCall>),
-    ArrayLength {
+    CollectionLength {
         name: &'static str,
-        argument: ArrayLengthArgument,
+        argument: CollectionLengthArgument,
+        runtime: &'static str,
     },
     FloatMath(Box<MathCall>),
     StringSlice(Box<string_slice::SliceCall>),
@@ -1139,38 +1140,43 @@ impl Computed {
                         && left_type.nullable == operation_nullable,
                 }
             }
-            (
-                "calcite-s1-fixture",
-                key @ ("SqlStdOperatorTable.CARDINALITY"
-                | "SqlLibraryOperators.ARRAY_LENGTH"
-                | "SqlLibraryOperators.ARRAY_SIZE"),
-                &[arg],
-            ) => {
-                let name = match key {
-                    "SqlStdOperatorTable.CARDINALITY" => "CARDINALITY",
-                    "SqlLibraryOperators.ARRAY_LENGTH" => "ARRAY_LENGTH",
-                    _ => "ARRAY_SIZE",
-                };
+            ("calcite-s1-fixture", key, &[arg])
+                if let Some(length) =
+                    feldera_sql_rel_model::operators::CollectionLength::from_key(key) =>
+            {
                 let node = &program.expressions.expressions[arg.0 as usize];
                 let ty = &program.table.type_table.types[node.ty.0 as usize];
-                let argument = match (&ty.kind, &node.kind) {
-                    (TypeKind::Null {}, ObjectKind::Literal { .. }) => ArrayLengthArgument::Null,
-                    (TypeKind::Array { .. }, _) => ArrayLengthArgument::Constructor(Box::new(
-                        ArrayConstructor::resolve_child(program, arg, budget, child_depth)?,
-                    )),
-                    _ => return Err(Error("expected an ARRAY length operand".into())),
-                };
-                if !matches!(
-                    result.kind,
-                    TypeKind::Integer {
-                        width: feldera_sql_rel_model::types::IntegerWidth::I32,
-                        signed: true
-                    }
-                ) || result.nullable != ty.nullable
-                {
-                    return Err(Error("unexpected ARRAY length result type".into()));
+                let (expected, runtime) = length
+                    .signature(ty)
+                    .ok_or_else(|| Error(format!("unsupported {} operand type", length.name)))?;
+                if result.kind != expected.kind || result.nullable != expected.nullable {
+                    return Err(Error(format!("unexpected {} result type", length.name)));
                 }
-                Call::ArrayLength { name, argument }
+                let argument = match ty.kind {
+                    TypeKind::Array { .. } => {
+                        CollectionLengthArgument::Array(super::array::ArrayArgument::resolve_child(
+                            program,
+                            arg,
+                            budget,
+                            child_depth,
+                        )?)
+                    }
+                    TypeKind::Map { .. } => CollectionLengthArgument::Map(Operand::resolve(
+                        program,
+                        arg,
+                        budget,
+                        child_depth,
+                    )?),
+                    TypeKind::Null {} if matches!(node.kind, ObjectKind::Literal { .. }) => {
+                        CollectionLengthArgument::UntypedNull
+                    }
+                    _ => return Err(Error(format!("unsupported {} operand", length.name))),
+                };
+                Call::CollectionLength {
+                    name: length.name,
+                    runtime,
+                    argument,
+                }
             }
             ("feldera-s1-builtins", ABS_KEY, &[arg]) | ("calcite-s1-fixture", SIGN_KEY, &[arg]) => {
                 let digest_name = if key == ABS_KEY { "abs" } else { "SIGN" };
@@ -1331,7 +1337,9 @@ impl Computed {
             ),
             Call::IntervalCount(ref count) => count.digest(),
             Call::DatetimeCast(ref value) => value.digest(),
-            Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.digest()),
+            Call::CollectionLength {
+                name, ref argument, ..
+            } => format!("{name}({})", argument.digest()),
             Call::NumericUnary {
                 digest_name,
                 ref argument,
@@ -1477,7 +1485,9 @@ impl Computed {
             ),
             Call::IntervalCount(ref count) => count.sql(),
             Call::DatetimeCast(ref value) => value.sql(),
-            Call::ArrayLength { name, ref argument } => format!("{name}({})", argument.sql()),
+            Call::CollectionLength {
+                name, ref argument, ..
+            } => format!("{name}({})", argument.sql(column)?),
             Call::NumericUnary {
                 digest_name,
                 ref argument,
@@ -1700,9 +1710,13 @@ impl Computed {
                 }
                 expr
             }
-            Call::ArrayLength { ref argument, .. } => {
+            Call::CollectionLength {
+                runtime,
+                ref argument,
+                ..
+            } => {
                 let value = argument.lower(ids, parameter)?;
-                self.apply(ids, argument.function(), vec![value])
+                self.apply(ids, runtime, vec![value])
             }
             Call::Temporal(ref call) => call.lower(ids, self, parameter)?,
             Call::TimeInterval {

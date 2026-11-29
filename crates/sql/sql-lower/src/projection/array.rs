@@ -145,36 +145,37 @@ impl ArrayConstructor {
     }
 }
 
-pub(super) enum ArrayLengthArgument {
-    Constructor(Box<ArrayConstructor>),
-    Null,
+pub(super) enum CollectionLengthArgument {
+    Map(Operand),
+    Array(ArrayArgument),
+    UntypedNull,
 }
 
-impl ArrayLengthArgument {
-    pub(super) fn function(&self) -> &'static str {
+impl CollectionLengthArgument {
+    pub(super) fn digest(&self) -> String {
         match self {
-            Self::Null => "cardinalityVecN",
-            Self::Constructor(_) => "cardinalityVec",
+            Self::UntypedNull => "null:NULL".into(),
+            Self::Map(operand) => operand.digest(),
+            Self::Array(array) => array.digest(),
         }
     }
 
-    pub(super) fn digest(&self) -> &str {
+    pub(super) fn sql(
+        &self,
+        column: &impl Fn(usize, u8) -> Result<String, Error>,
+    ) -> Result<String, Error> {
         match self {
-            Self::Null => "null:NULL",
-            Self::Constructor(array) => &array.digest,
-        }
-    }
-
-    pub(super) fn sql(&self) -> &str {
-        match self {
-            Self::Null => "NULL",
-            Self::Constructor(array) => &array.sql,
+            Self::UntypedNull => Ok("NULL".into()),
+            Self::Map(operand) => operand.sql(column, 0),
+            Self::Array(array) => array.sql(&|index| column(index, 0)),
         }
     }
 
     pub(super) fn lower(&self, ids: &mut Ids, row: &mut RowParameter) -> Result<Value, Error> {
-        if let Self::Constructor(array) = self {
-            return array.lower(ids, row);
+        match self {
+            Self::Map(operand) => return operand.lower(ids, row),
+            Self::Array(array) => return array.lower(ids, row, true),
+            Self::UntypedNull => {}
         }
         // nullLiteralToNullArray supplies the runtime overload with a nullable NULL ARRAY.
         let element = ids.singleton(feldera_sql_ir::TypeKind::Null, "NULL", true);

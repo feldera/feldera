@@ -1,6 +1,7 @@
 //! Assemble bounded S1 programs over the fixed compiler system prelude.
 
 mod array;
+mod collection_length;
 mod date_diff;
 mod diagnostics;
 mod equality;
@@ -372,7 +373,7 @@ fn bind_query(
 /// Calcite evaluates reducible operands in a single project as a batch.
 fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
     use crate::Expr;
-    use feldera_sql_rel_model::operators::ArrayReduction;
+    use feldera_sql_rel_model::operators::{ArrayReduction, CollectionLength};
     let inner = without_parentheses(expr).0;
     if let Some((_, arg)) = null_test::NullTest::parse(inner) {
         return batch_fold_fails(arg, scope);
@@ -385,14 +386,23 @@ fn batch_fold_fails(expr: &crate::Expr, scope: &crate::ColumnScope) -> bool {
     if let Expr::Array(array) = inner {
         return array.elem.iter().any(|arg| batch_fold_fails(arg, scope));
     }
+    if let Expr::Map(map) = inner {
+        return map.entries.iter().any(|entry| {
+            batch_fold_fails(&entry.key, scope) || batch_fold_fails(&entry.value, scope)
+        });
+    }
     if let Some(arg) = variant_cast::operand_of_cast(inner) {
         return batch_fold_fails(arg, scope);
     }
     if let Expr::Function(call) = inner
         && let Ok((name, args)) = super::scalar_args(call)
         && let [arg] = args.as_slice()
-        && (name.eq_ignore_ascii_case("ABS")
-            || ArrayReduction::named(&name.to_ascii_uppercase()).is_some())
+        && {
+            let name = name.to_ascii_uppercase();
+            name == "ABS"
+                || ArrayReduction::named(&name).is_some()
+                || CollectionLength::named(&name).is_some()
+        }
     {
         return batch_fold_fails(arg, scope);
     }
@@ -943,17 +953,9 @@ fn constant_call(
         )
         .map(Some);
     }
-    if matches!(name.as_str(), "ARRAY_LENGTH" | "ARRAY_SIZE" | "CARDINALITY") {
-        return array::length(
-            program,
-            tokens,
-            &name,
-            &arguments,
-            position()?,
-            scope.array_context,
-            fold,
-        )
-        .map(Some);
+    if let Some(function) = feldera_sql_rel_model::operators::CollectionLength::named(&name) {
+        return collection_length::bind(program, scope, function, &arguments, position()?, batch)
+            .map(Some);
     }
     if let Some(operation) = feldera_sql_rel_model::operators::ArrayTransform::named(&name) {
         return array::transform(operation, program, scope, &arguments, position()?, fold)
