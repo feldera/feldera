@@ -30,6 +30,14 @@ JOIN_CASES = {
     "filtered_left_join": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b ON a.k = b.k WHERE a.v IS NULL;",
     "filtered_right_join": JOIN_TABLES + "SELECT * FROM b RIGHT JOIN a ON a.k = b.k WHERE a.k = 5;",
     "filtered_cross_join": JOIN_TABLES + "SELECT b.v, a.k FROM a CROSS JOIN b WHERE b.v > 5;",
+    "left_join_required_value": JOIN_TABLES + "SELECT b.v FROM a LEFT JOIN b ON a.k=b.k WHERE b.v > 3;",
+    "full_join_filtered_right": JOIN_TABLES + "SELECT b.v, a.k FROM a FULL JOIN b ON a.k=b.k WHERE b.k = 5;",
+    "right_join_unmatched": JOIN_TABLES + "SELECT a.v AS payload FROM a RIGHT JOIN b ON a.k=b.k WHERE a.k IS NULL;",
+    "empty_outer_join": JOIN_TABLES + "SELECT * FROM a FULL JOIN b ON a.k=b.k WHERE FALSE;",
+    **{f"outer_join_boolean_{label}":
+       "CREATE TABLE a(k INT); CREATE TABLE b(k INT, flag BOOLEAN NOT NULL); "
+       f"CREATE VIEW v AS SELECT * FROM a LEFT JOIN b ON a.k=b.k WHERE {predicate};"
+       for label, predicate in (("field", "b.flag"), ("test", "b.flag IS TRUE"))},
     "floating_join": "CREATE TABLE a(k REAL); CREATE TABLE b(k REAL); "
                      "CREATE VIEW v AS SELECT a.k FROM a JOIN b ON a.k = b.k;",
 }

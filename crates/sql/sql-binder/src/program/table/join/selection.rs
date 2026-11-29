@@ -1,5 +1,5 @@
-//! A WHERE predicate can move below an inner join when all its columns
-//! belong to one input. A left join also permits this on its preserved input.
+//! Bind single-input WHERE predicates against the SQL join output, then place
+//! them on a scan or on the joined rows using Calcite's outer-join rules.
 
 use super::{Field, Input, render_column, resolve};
 use crate::{
@@ -14,12 +14,15 @@ use crate::{
 use feldera_sql_rel_model::{program::Program, relation_properties::JoinKind};
 use std::cell::Cell;
 
-pub(super) struct PushedFilter {
+pub(super) struct JoinFilter {
     pub(super) side: usize,
     pub(super) predicate: filter::Predicate,
+    pub(super) kind: JoinKind,
+    above: bool,
+    predicate_offset: usize,
 }
 
-impl PushedFilter {
+impl JoinFilter {
     pub(super) fn bind(
         program: &mut Program,
         expression: &Expr,
@@ -41,47 +44,75 @@ impl PushedFilter {
             {
                 return Err(unsupported("join filter reads both inputs"));
             }
-            if kind != JoinKind::Inner && !(kind == JoinKind::Left && input == 0) {
-                return Err(unsupported("filter on a null-extended join input"));
-            }
-            let index = if input == 0 {
-                field.index
-            } else {
-                field.index - left_width
-            };
             let (pretty, diagnostic) = render_column(field.qualifier, &field.column.name.name);
             Ok((
                 ProjectInput {
-                    field: index as u32,
-                    ty: field.column.ty,
+                    field: field.index as u32,
+                    ty: field.output,
                 },
                 pretty,
                 diagnostic,
             ))
         };
-        let predicate =
+        // Bind against the validated output. Pushing the predicate changes
+        // field reference types but preserves the result types of its calls.
+        let mut predicate =
             filter::bind_columns(&mut program.table.type_table, expression, tokens, column)?;
         let side = side.get().unwrap_or(0);
-        Ok(Self { side, predicate })
+        let null_extended = kind == JoinKind::Full || kind == JoinKind::Left && side == 1;
+        // Calcite keeps IS NULL and IS TRUE above null-extended inputs. A
+        // bare Boolean field, like an ordinary comparison, can reduce the join.
+        let above = null_extended
+            && matches!(
+                crate::program::without_parentheses(expression).0,
+                Expr::IsNull(_) | Expr::IsTrue(_)
+            );
+        let input_offset = if side == 0 { 0 } else { left_width };
+        let mut reduced = kind;
+        if !above && matches!(predicate, filter::Predicate::Expression { .. }) {
+            reduced = match (kind, side) {
+                (JoinKind::Left, 1) => JoinKind::Inner,
+                (JoinKind::Full, 0) => JoinKind::Left,
+                (JoinKind::Full, 1) => JoinKind::Right,
+                _ => kind,
+            };
+            predicate = at_input(program, predicate, &inputs[side].columns, input_offset);
+        }
+        Ok(Self {
+            side,
+            predicate,
+            kind: reduced,
+            above,
+            predicate_offset: if above { input_offset } else { 0 },
+        })
     }
 
-    pub(super) fn attach(
-        &self,
-        program: &mut Program,
-        inputs: &mut [u32; 2],
-    ) -> Result<(), Failure> {
-        let scan = inputs[self.side];
-        match &self.predicate {
-            filter::Predicate::Expression { value, .. } => {
-                let row = program.producers.relations[scan as usize].row;
-                inputs[self.side] = append_filter_on(program, scan, row, value);
-            }
-            filter::Predicate::Constant { value: true, .. } => {}
-            filter::Predicate::Constant { value: false, .. } => {
-                return Err(unsupported("empty join input"));
-            }
+    pub(super) fn empty(&self) -> bool {
+        matches!(
+            self.predicate,
+            filter::Predicate::Constant { value: false, .. }
+        )
+    }
+
+    pub(super) fn attach(&self, program: &mut Program, inputs: &mut [u32; 2]) {
+        if !self.above
+            && let filter::Predicate::Expression { value, .. } = &self.predicate
+        {
+            let scan = inputs[self.side];
+            let row = program.producers.relations[scan as usize].row;
+            inputs[self.side] = append_filter_on(program, scan, row, value);
         }
-        Ok(())
+    }
+
+    pub(super) fn after_join(&self, program: &mut Program, join: u32) -> u32 {
+        if self.above
+            && let filter::Predicate::Expression { value, .. } = &self.predicate
+        {
+            let row = program.producers.relations[join as usize].row;
+            append_filter_on(program, join, row, value)
+        } else {
+            join
+        }
     }
 
     pub(super) fn substitute(
@@ -97,7 +128,68 @@ impl PushedFilter {
         constants::substitute(
             types,
             projection.iter_mut().map(|p| &mut p.value),
-            |index| (index as usize == offset + column as usize).then_some(value),
+            |index| {
+                (index as usize == offset + (column as usize - self.predicate_offset))
+                    .then_some(value)
+            },
         )
+    }
+}
+
+fn at_input(
+    program: &Program,
+    predicate: filter::Predicate,
+    columns: &[super::TableColumn],
+    offset: usize,
+) -> filter::Predicate {
+    use super::{ProjectValue, TableOperand};
+
+    fn visit(value: &mut ProjectValue, rebase: &impl Fn(&mut ProjectInput)) {
+        match value {
+            ProjectValue::Column(c) => rebase(c),
+            ProjectValue::Call { arguments, .. } => {
+                for argument in arguments {
+                    match argument {
+                        TableOperand::Column(c) => rebase(c),
+                        TableOperand::Computed(v) => visit(v, rebase),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let filter::Predicate::Expression {
+        mut value,
+        pretty,
+        diagnostic,
+    } = predicate
+    else {
+        return predicate;
+    };
+    visit(&mut value, &|c| {
+        c.field -= offset as u32;
+        c.ty = columns[c.field as usize].ty;
+    });
+    if let ProjectValue::Call {
+        key: "SqlStdOperatorTable.IS_NOT_NULL",
+        arguments,
+        ..
+    } = &value
+        && let [TableOperand::Column(c)] = arguments.as_slice()
+        && !program.table.type_table.types[c.ty.0 as usize].nullable
+    {
+        filter::Predicate::Constant {
+            value: true,
+            pretty,
+            diagnostic,
+        }
+    } else {
+        filter::Predicate::Expression {
+            value,
+            pretty,
+            diagnostic,
+        }
     }
 }

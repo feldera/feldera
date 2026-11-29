@@ -14,7 +14,8 @@ use crate::{
     program::{
         OutputNames,
         graph::{
-            ProjectInput, ProjectValue, TableOperand, append_join, append_project_on, insert_type,
+            ProjectInput, ProjectValue, TableOperand, append_join, append_project_on,
+            append_values, insert_type,
         },
         projected_row, without_parentheses,
     },
@@ -32,7 +33,9 @@ use sqlparser_064::ast::{
 struct Input {
     table: TableInput,
     columns: Vec<TableColumn>,
-    scan: u32,
+    schema: u32,
+    row: TypeId,
+    hint: Hint,
 }
 
 impl Input {
@@ -54,12 +57,23 @@ impl Input {
             list: vec![table.qualifier.clone()],
             options: vec![],
         };
-        let scan = append_table_scan(program, schema, row, table.name.clone(), hint)?;
         Ok(Self {
             table,
             columns,
-            scan,
+            schema,
+            row,
+            hint,
         })
+    }
+
+    fn scan(&self, program: &mut Program) -> Result<u32, Failure> {
+        append_table_scan(
+            program,
+            self.schema,
+            self.row,
+            self.table.name.clone(),
+            self.hint.clone(),
+        )
     }
 
     fn sql(&self, quoted: bool) -> String {
@@ -73,6 +87,7 @@ impl Input {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Field<'a> {
     column: &'a TableColumn,
     qualifier: &'a str,
@@ -385,48 +400,17 @@ pub(super) fn bind(
         .selection
         .as_ref()
         .map(|expr| {
-            selection::PushedFilter::bind(program, expr, inputs, &fields, physical_kind, tokens)
+            selection::JoinFilter::bind(program, expr, inputs, &fields, physical_kind, tokens)
         })
         .transpose()?;
-    let mut relations = [inputs[0].scan, inputs[1].scan];
-    if let Some(filter) = &selection {
-        filter.attach(program, &mut relations)?;
-    }
-    let columns = fields
-        .iter()
-        .map(|f| (f.column.name.clone(), f.output))
-        .collect::<Vec<_>>();
-    let mut join_row = projected_row(program, &columns);
-    let mut relation = append_join(
-        program,
-        relations,
-        join_row,
-        physical_kind,
-        &condition.value,
-    )?;
+    let mut sql_fields = fields.clone();
     if swapped {
-        fields.rotate_left(inputs[0].columns.len());
-        let columns = fields
-            .iter()
-            .map(|f| (f.column.name.clone(), f.output))
-            .collect::<Vec<_>>();
-        let row = projected_row(program, &columns);
-        let reordered = fields
-            .iter()
-            .map(|f| {
-                ProjectValue::Column(ProjectInput {
-                    field: f.index as u32,
-                    ty: f.output,
-                })
-            })
-            .collect::<Vec<_>>();
-        relation = append_project_on(program, relation, join_row, row, reordered.iter());
-        join_row = row;
-        for (index, field) in fields.iter_mut().enumerate() {
-            field.index = index;
-        }
+        sql_fields.rotate_left(inputs[0].columns.len());
     }
-    let mut projection = projection(select, &fields, tokens)?;
+    for (index, field) in sql_fields.iter_mut().enumerate() {
+        field.index = index;
+    }
+    let mut projection = projection(select, &sql_fields, tokens)?;
     let rewritten_project = selection.as_ref().is_some_and(|filter| {
         let offset = if (filter.side == 1) != swapped {
             left.columns.len()
@@ -439,16 +423,65 @@ pub(super) fn bind(
         .iter()
         .map(|p| (p.name.clone(), p.value.ty()))
         .collect::<Vec<_>>();
-    if !identity_projection(fields.len(), &projection) {
-        let row = projected_row(program, &output);
-        relation = append_project_on(
+    let relation = if selection.as_ref().is_some_and(selection::JoinFilter::empty) {
+        let output_row = projected_row(program, &output);
+        append_values(program, output_row, 0, vec![])?
+    } else {
+        // Keep scan allocation in SQL order, even when the join swaps operands.
+        let mut relations = [left.scan(program)?, right.scan(program)?];
+        if swapped {
+            relations.swap(0, 1);
+        }
+        let mut reduced = physical_kind;
+        if let Some(filter) = &selection {
+            filter.attach(program, &mut relations);
+            reduced = filter.kind;
+        }
+        let (relation, row) = build_join(
             program,
-            relation,
-            join_row,
-            row,
-            projection.iter().map(|p| &p.value),
-        );
-    }
+            relations,
+            physical_kind,
+            reduced,
+            &fields,
+            inputs[0].columns.len(),
+            &condition.value,
+        )?;
+        let relation = selection
+            .as_ref()
+            .map_or(relation, |filter| filter.after_join(program, relation));
+        let (relation, row) = if swapped {
+            let row_type = row_type(program, &sql_fields);
+            let (first, second) = fields.split_at(inputs[0].columns.len());
+            let reorder = second
+                .iter()
+                .chain(first)
+                .map(|f| {
+                    ProjectValue::Column(ProjectInput {
+                        field: f.index as u32,
+                        ty: f.output,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (
+                append_project_on(program, relation, row, row_type, reorder.iter()),
+                row_type,
+            )
+        } else {
+            (relation, row)
+        };
+        if identity_projection(fields.len(), &projection) {
+            relation
+        } else {
+            let output_row = projected_row(program, &output);
+            append_project_on(
+                program,
+                relation,
+                row,
+                output_row,
+                projection.iter().map(|p| &p.value),
+            )
+        }
+    };
     let sql = |quoted| {
         let columns = render_projection(&projection, quoted);
         let left = left.sql(quoted);
@@ -480,4 +513,73 @@ pub(super) fn bind(
             diagnostic: sql(false),
         },
     })
+}
+
+fn row_type(program: &mut Program, fields: &[Field<'_>]) -> TypeId {
+    projected_row(
+        program,
+        &fields
+            .iter()
+            .map(|f| (f.column.name.clone(), f.output))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Simplifying an outer join can strengthen its output types. SQL consumers
+/// still see the validated row, so restore its nullable fields at the boundary.
+fn build_join(
+    program: &mut Program,
+    inputs: [u32; 2],
+    declared: JoinKind,
+    reduced: JoinKind,
+    fields: &[Field<'_>],
+    left_width: usize,
+    condition: &ProjectValue,
+) -> Result<(u32, TypeId), Failure> {
+    let declared_row = row_type(program, fields);
+    if reduced == declared {
+        return Ok((
+            append_join(program, inputs, declared_row, declared, condition)?,
+            declared_row,
+        ));
+    }
+    let columns: Vec<_> = fields
+        .iter()
+        .map(|f| {
+            let nullable_side = reduced == JoinKind::Left && f.index >= left_width
+                || reduced == JoinKind::Right && f.index < left_width;
+            let ty = if nullable_side { f.output } else { f.column.ty };
+            (f.column.name.clone(), ty)
+        })
+        .collect();
+    let row = projected_row(program, &columns);
+    let join = append_join(program, inputs, row, reduced, condition)?;
+    if declared_row == row {
+        return Ok((join, row));
+    }
+    let restore = fields
+        .iter()
+        .zip(columns)
+        .map(|(field, (_, ty))| {
+            let value = ProjectValue::Column(ProjectInput {
+                field: field.index as u32,
+                ty,
+            });
+            if ty == field.output {
+                value
+            } else {
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.CAST",
+                    ty: field.output,
+                    arguments: vec![value.into()],
+                    position: ObjectPosition::Absent {},
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok((
+        append_project_on(program, join, row, declared_row, restore.iter()),
+        declared_row,
+    ))
 }

@@ -206,15 +206,15 @@ pub(super) fn lower(
             &mut operators,
         )?;
         let mut summands = vec![port(matched)];
-        if kind == JoinKind::Full {
+        if matches!(kind, JoinKind::Full | JoinKind::Right) {
             let mut unmatched = full::Unmatched {
                 edit: &mut edit,
-                result: result_row.expect("full join has a declared result"),
+                result: result_row.expect("outer join has a declared result"),
                 position,
                 next: &mut next,
                 operators: &mut operators,
             };
-            summands.extend(unmatched.rows(original, indexes)?);
+            summands.extend(unmatched.rows(kind, original, indexes)?);
         }
         let sum = edit.append_operator(
             graph.root_id(),

@@ -76,6 +76,47 @@ impl SelectSql {
         }
     }
 
+    pub(super) fn column_sql(&self, index: usize, precedence: u8) -> Result<String, Error> {
+        let expr = self
+            .expressions
+            .get(index)
+            .ok_or_else(|| Error("column outside SELECT list".into()))?;
+        Ok(if expr.precedence < precedence {
+            format!("({})", expr.text)
+        } else {
+            expr.text.clone()
+        })
+    }
+
+    pub(super) fn filter_join(
+        &mut self,
+        schema: &CatalogSchema,
+        predicate: &str,
+    ) -> Result<String, Error> {
+        self.from.push_str("\nWHERE ");
+        self.from.push_str(predicate);
+        self.aliases += 1;
+        if schema.columns.len() != self.expressions.len() {
+            return Err(Error("join width differs from filter schema".into()));
+        }
+        let renamed = self
+            .expressions
+            .iter()
+            .zip(&schema.columns)
+            .any(|(e, c)| e.qualified_column.as_ref() != Some(&c.name.name));
+        let columns = if renamed {
+            self.expressions
+                .iter()
+                .zip(&schema.columns)
+                .map(|(e, c)| format!("{} AS {}", e.text, projection::quote(&c.name.name)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            "*".into()
+        };
+        Ok(format!("SELECT {columns}\n{}", self.from))
+    }
+
     fn alias(&self) -> String {
         // The hinted scan is itself a SELECT. Calcite assigns it the first
         // derived-table alias, t, before visiting the filter and projection.

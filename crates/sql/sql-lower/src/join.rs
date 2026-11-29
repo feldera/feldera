@@ -119,6 +119,7 @@ pub(super) fn lower(
         JoinKind::Inner => "inner",
         JoinKind::Left => "left",
         JoinKind::Full => "full",
+        JoinKind::Right => "right",
         _ => return Err(Error("unsupported join kind".into())),
     };
     if !variables.is_empty()

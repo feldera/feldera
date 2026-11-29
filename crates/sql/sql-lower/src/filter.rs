@@ -5,8 +5,10 @@ mod boolean;
 use super::{
     closure::RowParameter,
     projection::{quote, Computed},
+    select_sql::SelectSql,
     source_table::{range, Ids, RowLayout},
     view::reference,
+    view::Stream,
     Error,
 };
 use boolean::BooleanField;
@@ -20,6 +22,14 @@ use feldera_sql_rel_model::{
     types::TypeKind,
 };
 use serde_json::{json, Value};
+
+pub(super) fn over_join(program: &Program, id: u32) -> bool {
+    matches!(
+        program.properties.relations[id as usize].fields,
+        Properties::Filter { .. }
+    ) && matches!(program.producers.relations[id as usize].inputs.as_slice(), &[child]
+            if matches!(program.properties.relations[child as usize].fields, Properties::Join { .. }))
+}
 
 fn field_name(schema: &CatalogSchema, index: usize) -> Result<String, Error> {
     let field = schema
@@ -146,19 +156,103 @@ impl Predicate {
         id: usize,
         plan: u64,
     ) -> Result<Value, Error> {
-        let (condition, predicate_sql) = match &self.condition {
-            Condition::Scalar { expression, .. } => (
-                expression.digest(),
-                expression.sql(&|i, _| field_name(input, i))?,
-            ),
-            Condition::Field(field) => field.render(input)?,
-        };
-        let child = scan["text"].as_str().expect("scan text");
+        let (condition, predicate) = self.render(&|i, _| field_name(input, i))?;
         let sql = scan["sql"].as_str().expect("scan SQL");
+        Self::origin(
+            scan,
+            id,
+            plan,
+            &condition,
+            format!("{sql}\nWHERE {predicate}"),
+        )
+    }
+
+    fn render(
+        &self,
+        column: &impl Fn(usize, u8) -> Result<String, Error>,
+    ) -> Result<(String, String), Error> {
+        match &self.condition {
+            Condition::Scalar { expression, .. } => {
+                Ok((expression.digest(), expression.sql(column)?))
+            }
+            Condition::Field(field) => field.render(column),
+        }
+    }
+
+    fn origin(
+        input: &Value,
+        id: usize,
+        plan: u64,
+        condition: &str,
+        sql: String,
+    ) -> Result<Value, Error> {
+        let child = input["text"]
+            .as_str()
+            .ok_or_else(|| Error("missing filter input description".into()))?;
+        let (form, _) = child
+            .split_once('(')
+            .ok_or_else(|| Error("missing filter input form".into()))?;
+        let child = child.replace('\n', "\n  ");
         Ok(json!({"id":id,"relId":id,"planId":plan,"tableScan":false,
-            "digest":format!("LogicalFilter.(input=LogicalTableScan#{},condition={condition})",scan["relId"]),
+            "digest":format!("LogicalFilter.(input={form}#{},condition={condition})",input["relId"]),
             "text":format!("LogicalFilter(condition=[{condition}])\n  {child}"),
-            "sql":format!("{sql}\nWHERE {predicate_sql}"),"statefulSqlName":null,"origin":scan["origin"]}))
+            "sql":sql,"statefulSqlName":null,"origin":input["origin"]}))
+    }
+
+    pub(super) fn over_join(
+        &self,
+        checkpoint: &mut Value,
+        program: &Program,
+        ids: &mut Ids,
+        schema: &CatalogSchema,
+        root: u32,
+        mut stream: Stream,
+    ) -> Result<Stream, Error> {
+        let select: &mut SelectSql = stream
+            .select
+            .as_mut()
+            .ok_or_else(|| Error("missing SELECT for filtered join".into()))?;
+        let (condition, predicate) =
+            self.render(&|i, precedence| select.column_sql(i, precedence))?;
+        let sql = select.filter_join(schema, &predicate)?;
+        let id = ids.relation(root);
+        let origin = Self::origin(&stream.origin, id, ids.plan(root)?, &condition, sql)?;
+        let generated = checkpoint["next_generated_name"]
+            .as_u64()
+            .ok_or_else(|| Error("missing generated name counter".into()))?;
+        let layout = RowLayout::new(schema, &program.table.type_table)?;
+        let closure = self.closure(ids, &layout, generated)?;
+        let op = Self::append_operator(
+            checkpoint["circuit"]["allOperators"]
+                .as_array_mut()
+                .expect("system operators"),
+            ids,
+            &stream.operator,
+            &stream.output_type,
+            &origin,
+            closure,
+        );
+        checkpoint["next_generated_name"] = (generated + 1).into();
+        stream.operator = op.into();
+        stream.origin = origin;
+        stream.relation = json!({"ref":id});
+        Ok(stream)
+    }
+
+    pub(super) fn append_operator(
+        operators: &mut Vec<Value>,
+        ids: &mut Ids,
+        source: &Value,
+        output: &Value,
+        origin: &Value,
+        closure: Value,
+    ) -> u64 {
+        let op = ids.next_operator();
+        let unknown = range(0, 0, 0, 0);
+        operators.push(json!({"class":"DBSPFilterOperator","id":op,"annotations":[],
+            "provenance":{"id":ids.next_origin(),"kind":"LastRel","position":unknown,"positions":[],"relation":origin},
+            "inputs":[{"outputNumber":0,"operator":{"node":source}}],"outputType":output,"function":closure}));
+        op
     }
 
     pub(super) fn closure(
@@ -176,7 +270,10 @@ impl Predicate {
             } => {
                 let mut body = expression.lower(ids, &mut parameter)?;
                 let result = if *nullable {
-                    let mut boolean = ids.generated("DBSPTypeBool");
+                    let mut boolean = match body["type"].get("position") {
+                        Some(position) => ids.node("DBSPTypeBool", position),
+                        None => ids.generated("DBSPTypeBool"),
+                    };
                     boolean["code"] = "BOOL".into();
                     boolean["mayBeNull"] = false.into();
                     let mut wrap = ids.node("DBSPUnaryExpression", &self.position);

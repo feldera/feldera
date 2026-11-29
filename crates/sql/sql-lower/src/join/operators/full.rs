@@ -1,4 +1,4 @@
-//! A full join adds the unmatched rows from each input to the matched pairs.
+//! Add unmatched rows from each preserved input to the matched pairs.
 //! Rows with a NULL key bypass the indexes used by the two antijoins.
 use super::{index, port, Index, IndexMode, Input, KeyFilter};
 use crate::{
@@ -8,6 +8,7 @@ use crate::{
 use feldera_sql_ir::{
     CircuitEditor, ExpressionId, NodeId, OperatorKind, OutputPort, TypeId, TypeKind,
 };
+use feldera_sql_rel_model::relation_properties::JoinKind;
 use serde_json::Value;
 
 pub(super) struct Unmatched<'a> {
@@ -21,11 +22,18 @@ pub(super) struct Unmatched<'a> {
 impl Unmatched<'_> {
     pub(super) fn rows(
         &mut self,
+        kind: JoinKind,
         inputs: [Input; 2],
         indexes: [&Index; 2],
     ) -> Result<Vec<OutputPort>, Error> {
         let mut summands = Vec::new();
-        for (i, &current) in indexes.iter().enumerate() {
+        let preserved = match kind {
+            JoinKind::Right => 1..2,
+            JoinKind::Full => 0..2,
+            _ => unreachable!("antijoin branches for right and full joins"),
+        };
+        for i in preserved {
+            let current = indexes[i];
             let other = indexes[1 - i];
             let mut input = inputs[i];
             let missing = inputs[1 - i].row;

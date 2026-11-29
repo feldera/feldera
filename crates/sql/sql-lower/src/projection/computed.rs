@@ -633,9 +633,10 @@ impl Computed {
                 };
                 let lhs = ty(left);
                 let rhs = ty(right);
+                operation_nullable = lhs.nullable || rhs.nullable;
                 if !matches!(lhs.kind, TypeKind::Integer { signed: true, .. })
                     || lhs.kind != rhs.kind
-                    || result.nullable != (lhs.nullable || rhs.nullable)
+                    || (!result.nullable && operation_nullable)
                 {
                     return Err(Error(
                         "projected comparison requires matching signed integers".into(),
@@ -646,7 +647,7 @@ impl Computed {
                     right: Operand::resolve(program, right, budget, child_depth)?,
                     symbol,
                     opcode,
-                    nullable: result.nullable,
+                    nullable: operation_nullable,
                 }
             }
             (

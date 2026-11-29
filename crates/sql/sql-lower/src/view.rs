@@ -261,11 +261,14 @@ pub(super) fn scan_stream(
             predicate.relation(scan.input, &input_origin, relation_id, ids.plan(*filter)?)?;
         let closure = predicate.closure(ids, &layout, generated)?;
         generated += 1;
-        let filter_id = ids.next_operator();
-        let unknown = super::source_table::range(0, 0, 0, 0);
-        operators.push(json!({"class":"DBSPFilterOperator","id":filter_id,"annotations":[],
-            "provenance":{"id":ids.next_origin(),"kind":"LastRel","position":unknown,"positions":[],"relation":input_origin},
-            "inputs":[{"outputNumber":0,"operator":{"node":source_id}}],"outputType":output_type,"function":closure}));
+        let filter_id = super::filter::Predicate::append_operator(
+            operators,
+            ids,
+            &source_id,
+            &output_type,
+            &input_origin,
+            closure,
+        );
         source_id = filter_id.into();
     }
     let mut select =
@@ -482,6 +485,14 @@ pub(super) fn lower_stream(
         }
         Properties::Aggregate { .. } => {
             super::grouping::lower(checkpoint, program, ids, schema, root, source)
+        }
+        Properties::Filter { .. } if super::filter::over_join(program, root) => {
+            let (join, predicate) = super::filter::Predicate::resolve(program, root)?;
+            let input = super::projection::input_schema(program, join, schema)?;
+            let stream = super::join::lower(checkpoint, program, ids, &input, join, source)?;
+            predicate
+                .expect("resolved filter")
+                .over_join(checkpoint, program, ids, &input, root, stream)
         }
         Properties::Join { .. } => {
             super::join::lower(checkpoint, program, ids, schema, root, source)

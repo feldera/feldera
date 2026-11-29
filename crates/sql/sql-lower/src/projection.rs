@@ -148,7 +148,7 @@ pub(super) fn projected_fields(
 pub(super) fn has_relational_input(program: &Program, root: u32) -> bool {
     matches!(program.producers.relations[root as usize].inputs.as_slice(), &[input]
         if matches!(program.properties.relations[input as usize].fields,
-            Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Join { .. } | Properties::Project { .. }))
+            Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Join { .. } | Properties::Project { .. }) || super::filter::over_join(program, input))
 }
 
 pub(super) fn over_input(
