@@ -660,6 +660,108 @@ fn unreduced_rounding_preserves_decimal_type_nullability_and_source_ranges() {
 }
 
 #[test]
+fn slice_folding_preserves_sibling_reductions_and_index_widths() {
+    for (input, sibling) in [
+        ("'abc'", "DBSPBinaryExpression"),
+        ("'😀abc'", "DBSPI32Literal"),
+    ] {
+        let sql = format!("CREATE VIEW v AS SELECT SUBSTRING({input} FROM 1 FOR -2), 1+2;");
+        let result = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], &sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let map = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let fields = &map["function"]["body"]["fields"];
+        assert_eq!(
+            fields[0]["function"]["path"]["components"][0]["identifier"],
+            "substring3___"
+        );
+        assert_eq!(fields[1]["class"], sibling);
+    }
+    let sql =
+        "CREATE VIEW v AS SELECT SUBSTRING('abc', 9223372036854775807), LEFT('abc', 2::SMALLINT);";
+    let result = invoke_with_args(&["-O", "2", "--emit-s1", "-"], sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bound: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let strings: Vec<_> = bound["expressions"]["expressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"]["literal"]["value"]["value"].as_str())
+        .collect();
+    assert_eq!(strings, ["", "ab"]);
+}
+
+#[test]
+fn binary_slice_uses_nullable_column_indices_and_preserves_cast_origin() {
+    let sql = "CREATE TABLE t(b VARBINARY NOT NULL, i SMALLINT, j BIGINT NOT NULL); CREATE VIEW v AS SELECT SUBSTRING(b FROM i FOR j) AS s FROM t;";
+    for level in ["0", "2"] {
+        let result = invoke_with_args(&["-O", level, "--emit-s2", "test", "abi", "-"], sql);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let map = checkpoint["circuit"]["allOperators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["class"] == "DBSPMapOperator")
+            .unwrap();
+        let slice = &map["function"]["body"]["fields"][0];
+        assert_eq!(
+            slice["function"]["path"]["components"][0]["identifier"],
+            "binary_substring3_N_"
+        );
+        for (index, nullable) in [(1, true), (2, false)] {
+            let cast = &slice["arguments"][index];
+            assert_eq!(cast["class"], "DBSPCastExpression");
+            assert_eq!(cast["position"], slice["position"]);
+            assert_eq!(cast["type"]["width"], 32);
+            assert_eq!(cast["type"]["mayBeNull"], nullable);
+            assert_eq!(cast["type"]["sourceEmpty"], false);
+        }
+    }
+}
+
+#[test]
+fn slice_index_fixed_by_filter_folds_and_keeps_the_output_nullable() {
+    let sql =
+        "CREATE TABLE t(i SMALLINT); CREATE VIEW v AS SELECT LEFT('ab',i) AS s FROM t WHERE i = 1;";
+    let result = invoke_with_args(&["-O", "2", "--emit-s2", "test", "abi", "-"], sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let map = checkpoint["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let cast = &map["function"]["body"]["fields"][0]["expression"];
+    assert_eq!(cast["class"], "DBSPCastExpression");
+    assert_eq!(cast["type"]["mayBeNull"], true);
+    assert_eq!(cast["source"]["type"]["mayBeNull"], false);
+    assert_eq!(cast["source"]["value"], "a");
+}
+
+#[test]
 fn retained_math_calls_keep_pi_names_overloads_and_strict_nulls() {
     let sql = "CREATE VIEW v AS SELECT pi, LOG(2, PI) AS l, SINH('1'::DOUBLE) AS s, LN(ROUND(NULL, NULL)) AS n;";
     let result = invoke_with_args(&["-O", "1", "--emit-s2", "test", "abi", "-"], sql);

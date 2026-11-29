@@ -128,6 +128,11 @@ pub(super) fn projection(
         Expr::BinaryOp { left, op, right } => {
             arithmetic.infix(types, [left, right], op, column, enclosing)?
         }
+        expression
+            if let Some(slice) = crate::program::string_slice::SliceSyntax::parse(expression) =>
+        {
+            slice.over_table(types, column, tokens, enclosing, fold)?
+        }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();

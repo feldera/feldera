@@ -11,6 +11,7 @@ mod extract;
 mod float_math;
 mod float_predicate;
 mod json;
+mod string_slice;
 mod text_function;
 mod truncation;
 pub use array_transform::ArrayTransform;
@@ -19,6 +20,7 @@ pub use extract::extract_operand;
 pub use float_math::FloatMath;
 pub use float_predicate::FloatPredicate;
 pub use json::JsonFunction;
+pub use string_slice::StringSlice;
 pub use text_function::TextFunction;
 pub use truncation::Truncation;
 

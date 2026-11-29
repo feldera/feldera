@@ -405,6 +405,7 @@ fn constant_select(
             || !projections.iter().any(|(expr, _)| {
                 let (inner, _) = without_parentheses(expr);
                 truncation::fold_overflows(inner)
+                    || string_slice::fold_fails(inner)
                     || float_predicate::fold_fails(inner)
                     || matches!(inner, super::Expr::BinaryOp { .. })
                         && super::bind(expr, &scope, 0)
@@ -602,6 +603,7 @@ fn constant_call(
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
     use super::{Expr, Spanned};
+    use sqlparser_064::keywords::Keyword;
     let (expr, enclosing) = without_parentheses(expr);
     if let Some(comparison) = string_comparison::bind(program, expr, tokens, enclosing, fold)? {
         return Ok(Some(comparison));
@@ -630,7 +632,6 @@ fn constant_call(
             )
         )
     {
-        use sqlparser_064::keywords::Keyword;
         let name = if matches!(expr, Expr::Floor { .. }) {
             "FLOOR"
         } else {
@@ -668,23 +669,8 @@ fn constant_call(
             .projection(program, tokens, expr, enclosing, fold)
             .map(Some);
     }
-    if let Expr::Substring {
-        expr,
-        substring_from: Some(start),
-        substring_for,
-        shorthand,
-        ..
-    } = expr
-    {
-        let mut args = vec![expr.as_ref(), start.as_ref()];
-        args.extend(substring_for.as_deref());
-        return string_slice::bind(
-            program,
-            if *shorthand { "SUBSTR" } else { "SUBSTRING" },
-            &args,
-            fold,
-        )
-        .map(Some);
+    if let Some(slice) = string_slice::SliceSyntax::parse(expr) {
+        return string_slice::bind(program, slice, tokens, enclosing, fold).map(Some);
     }
     use feldera_sql_rel_model::{expression_objects::ObjectPosition, operators::FloatMath};
     let math_call = |program: &mut Program, function, args: &[&Expr], position| {
@@ -724,9 +710,6 @@ fn constant_call(
     }
     if let Some(function) = string_scalar::Function::named(&name) {
         return function.bind(program, &name, &arguments, fold).map(Some);
-    }
-    if matches!(name.as_str(), "LEFT" | "RIGHT" | "SUBSTR" | "SUBSTRING") {
-        return string_slice::bind(program, &name, &arguments, fold).map(Some);
     }
     let position = || tokens.call_position(function.name.span(), enclosing);
     if let Some(predicate) = feldera_sql_rel_model::operators::FloatPredicate::named(&name) {

@@ -8,6 +8,7 @@ mod json;
 mod remainder;
 mod rounding;
 mod search;
+mod string_slice;
 mod text_points;
 use self::json::JsonCall;
 pub(super) use arrays_overlap::warn_float_overlap;
@@ -271,6 +272,7 @@ enum Call {
         argument: ArrayLengthArgument,
     },
     FloatMath(Box<MathCall>),
+    StringSlice(Box<string_slice::SliceCall>),
     DatetimeCast(Box<Datetime>),
     Cast {
         argument: Operand,
@@ -415,6 +417,21 @@ impl Computed {
                     budget,
                     child_depth,
                 )?))
+            }
+            ("calcite-s1-fixture", key, args)
+                if let Some(function) =
+                    feldera_sql_rel_model::operators::StringSlice::from_key(key) =>
+            {
+                let call = string_slice::SliceCall::resolve(
+                    program,
+                    function,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?;
+                operation_nullable = call.nullable;
+                Call::StringSlice(Box::new(call))
             }
             ("calcite-s1-fixture", key, args) if let Some(name) = rounding::name(key) => {
                 Call::Rounding(Box::new(RoundingCall::resolve(
@@ -1078,6 +1095,7 @@ impl Computed {
                 format!("CAST({}):{sql_type}{suffix}", argument.digest())
             }
             Call::FloatMath(ref call) => call.digest(),
+            Call::StringSlice(ref call) => call.digest(),
         }
     }
 
@@ -1193,6 +1211,7 @@ impl Computed {
                 ..
             } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
             Call::FloatMath(ref call) => call.sql(column)?,
+            Call::StringSlice(ref call) => call.sql(column)?,
         })
     }
 
@@ -1422,6 +1441,7 @@ impl Computed {
                 cast(ids, &self.position, source, ty)
             }
             Call::FloatMath(ref call) => call.lower(ids, parameter, self)?,
+            Call::StringSlice(ref call) => call.lower(ids, parameter, self)?,
         };
         Ok(if let Some(output) = &self.nullable_output {
             let ty = output.node(ids);

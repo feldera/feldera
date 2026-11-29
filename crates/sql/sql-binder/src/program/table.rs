@@ -480,7 +480,14 @@ fn bind_select(
         .selection
         .as_ref()
         .map(|expression| {
-            filter::bind_columns(program, expression, tokens, |expr| references.bind(expr))
+            let spelling = if copied_select {
+                filter::QuerySpelling::Parsed
+            } else {
+                filter::QuerySpelling::Validated
+            };
+            filter::bind_columns(program, expression, spelling, tokens, |expr| {
+                references.bind(expr)
+            })
         })
         .transpose()
         .map_err(report_expression_error)?;
@@ -751,6 +758,7 @@ fn bind_field(
     let field = match inner {
         Expr::Cast { .. }
         | Expr::Extract { .. }
+        | Expr::Substring { .. }
         | Expr::BinaryOp { .. }
         | Expr::Function(_)
         | Expr::TypedString(_)

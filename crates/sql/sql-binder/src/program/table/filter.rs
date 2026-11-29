@@ -124,9 +124,17 @@ pub(super) fn render_terms(
     })
 }
 
+/// Calcite keeps the parsed query for supplementary character literals.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum QuerySpelling {
+    Parsed,
+    Validated,
+}
+
 pub(super) fn bind_columns(
     program: &mut feldera_sql_rel_model::program::Program,
     expression: &Expr,
+    spelling: QuerySpelling,
     tokens: &DeclarationTokens<'_>,
     column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
 ) -> Result<Predicate, Failure> {
@@ -255,12 +263,28 @@ pub(super) fn bind_columns(
                 let Expr::BinaryOp { left, op, right } = expr else {
                     return Err(unsupported("expected an integer comparison in AND"));
                 };
-                comparison::bind(types, left, op, right, &column, &arithmetic, depth)
+                comparison::bind(
+                    types,
+                    [left, right],
+                    op,
+                    &column,
+                    &arithmetic,
+                    depth,
+                    spelling,
+                )
             };
             return comparison(left)?.intersect(comparison(right)?, range::Context::Filter);
         }
         Expr::BinaryOp { left, op, right } => {
-            return comparison::bind(types, left, op, right, &column, &arithmetic, enclosing);
+            return comparison::bind(
+                types,
+                [left, right],
+                op,
+                &column,
+                &arithmetic,
+                enclosing,
+                spelling,
+            );
         }
         _ => return Err(unsupported("predicate outside the table filter slice")),
     };

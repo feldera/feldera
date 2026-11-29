@@ -1,5 +1,5 @@
 //! Signed integer comparisons retain validated SQL spelling even when a cast folds.
-use super::{Predicate, ProjectInput, ProjectValue, TableOperand, boolean};
+use super::{Predicate, ProjectInput, ProjectValue, QuerySpelling, TableOperand, boolean};
 use crate::{
     BinaryOperator, CastKind, Expr, Failure,
     frel::CALCITE,
@@ -127,10 +127,13 @@ impl Operand {
         width: IntegerWidth,
         expr: &Expr,
         tokens: &DeclarationTokens<'_>,
+        spelling: QuerySpelling,
     ) -> Result<(), Failure> {
-        let name = width.signed_sql_name();
-        self.pretty = format!("CAST({} AS {name})", self.pretty);
-        self.diagnostic = format!("CAST({} AS {name})", self.diagnostic);
+        if spelling == QuerySpelling::Validated {
+            let name = width.signed_sql_name();
+            self.pretty = format!("CAST({} AS {name})", self.pretty);
+            self.diagnostic = format!("CAST({} AS {name})", self.diagnostic);
+        }
         let ty = integer_type(types, width, self.nullable);
         match &mut self.value {
             TableOperand::Integer { ty: literal_ty, .. } => *literal_ty = ty,
@@ -213,12 +216,12 @@ fn same_integer_expression(left: &TableOperand, right: &TableOperand) -> bool {
 
 pub(super) fn bind(
     types: &mut TypeTable,
-    left: &Expr,
+    [left, right]: [&Expr; 2],
     op: &BinaryOperator,
-    right: &Expr,
     column: &impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
     arithmetic: &super::super::arithmetic::Arithmetic<'_, '_>,
     enclosing: usize,
+    spelling: QuerySpelling,
 ) -> Result<Predicate, Failure> {
     let (key, token) = match op {
         BinaryOperator::Eq => ("SqlStdOperatorTable.EQUALS", "="),
@@ -288,9 +291,9 @@ pub(super) fn bind(
     let mut lhs = operand(left, None)?;
     let mut rhs = operand(right, Some(left))?;
     if lhs.width.bits() < rhs.width.bits() {
-        lhs.widen(types, rhs.width, left, tokens)?;
+        lhs.widen(types, rhs.width, left, tokens, spelling)?;
     } else if rhs.width.bits() < lhs.width.bits() {
-        rhs.widen(types, lhs.width, right, tokens)?;
+        rhs.widen(types, lhs.width, right, tokens, spelling)?;
     }
     let pretty = format!("{} {token} {}", lhs.pretty, rhs.pretty);
     let diagnostic = format!("({} {token} {})", lhs.diagnostic, rhs.diagnostic);

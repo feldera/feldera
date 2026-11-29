@@ -9,6 +9,8 @@ use crate::program::graph::insert_type;
 use feldera_sql_rel_model::{
     TypeTable,
     expression_objects::ObjectPosition,
+    literals::LiteralValue,
+    operators::StringSlice,
     types::{SqlType, TypeKind},
 };
 
@@ -243,6 +245,35 @@ pub(super) fn substitute<'a>(
                         }
                         _ => {}
                     }
+                }
+                if replaced_column
+                    && let Some(function) = StringSlice::from_key(key)
+                    && let Some(result) =
+                        crate::program::string_slice::evaluate_known(function, arguments, types)
+                {
+                    match result {
+                        Ok(LiteralValue::Null {}) => {
+                            let replacement = ProjectValue::Null(*ty);
+                            folded.push((value, replacement));
+                        }
+                        Ok(literal) => {
+                            let required = insert_type(
+                                types,
+                                SqlType {
+                                    nullable: false,
+                                    ..types.types[ty.0 as usize].clone()
+                                },
+                            );
+                            let literal = ProjectValue::Literal {
+                                ty: required,
+                                value: literal,
+                            };
+                            let replacement = as_output(&literal.into(), *ty);
+                            folded.push((value, replacement));
+                        }
+                        Err(_) => evaluation_failed = true,
+                    }
+                    continue;
                 }
                 if replaced_column
                     && matches!(
