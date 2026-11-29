@@ -352,6 +352,12 @@ INTERVAL_ARITHMETIC_CASES = {
                             " + INTERVAL 1 DAY AS t, INTERVAL '-2' MINUTES + '12:00:00'::TIME AS u;",
     "interval_clock_positions": "CREATE VIEW v AS SELECT\n (INTERVAL '1' DAY + (TIME '00:00:00' -"
                                 " (INTERVAL '01:02:03.4' HOUR(2) TO SECOND(1)))) AS t;",
+    "interval_clock_casts": "CREATE VIEW v AS SELECT '01:02:03.120'::TIME(3) AS t,"
+                            " CAST('01:02:03.1200' AS TIME(3)) AS u, E'23:59:59'::TIME AS w;",
+    "interval_clock_runtime_cast": "CREATE VIEW v AS SELECT '😄'::TIME AS t,"
+                                   " INTERVAL '1' HOUR + CAST('25:00:00' AS TIME) AS u;",
+    "interval_clock_null": "CREATE VIEW v AS SELECT NULL::TIME(2) AS t,"
+                           " (CAST(NULL AS TIME(2)) + INTERVAL '3' SECOND(2,4)) - INTERVAL 1 DAY AS u;",
     "interval_numeric_calendar": "CREATE VIEW v AS SELECT TIMESTAMP '2024-01-31 10:23:45' + INTERVAL -10 MONTHS,"
                                  " INTERVAL 1.5 QUARTER + DATE '2023-10-31' AS d;",
     "interval_numeric_units": "CREATE VIEW v AS SELECT INTERVAL 1.5 WEEK + DATE '2000-01-01',"

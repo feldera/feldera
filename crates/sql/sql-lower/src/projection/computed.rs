@@ -175,9 +175,9 @@ enum Call {
         argument: Box<TrigonometricArgument>,
     },
     DatetimeCast(Box<Datetime>),
-    ColumnCast {
-        field: usize,
-        sql_type: &'static str,
+    Cast {
+        argument: Operand,
+        sql_type: String,
         required: bool,
     },
     DecimalTypeAnnotation {
@@ -330,10 +330,37 @@ impl Computed {
                     ) if input.nullable == result.nullable => "TIMESTAMP(6)",
                     _ => return Err(Error("unsupported column cast".into())),
                 };
-                Call::ColumnCast {
-                    field: program.table.objects[object.0 as usize].field as usize,
-                    sql_type,
+                Call::Cast {
+                    argument: Operand::Column(
+                        program.table.objects[object.0 as usize].field as usize,
+                    ),
+                    sql_type: sql_type.into(),
                     required: !result.nullable,
+                }
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
+                if let TypeKind::Time {
+                    precision: Precision::Specified(p),
+                    zone: TimeZone::None,
+                } = result.kind =>
+            {
+                let value = match super::literal::ProjectedLiteral::wrapped(program, arg)? {
+                    Some(value) => value,
+                    None => super::literal::ProjectedLiteral::resolve(program, arg)?,
+                };
+                if !matches!(value.ty.kind, TypeKind::Character { .. })
+                    || value.ty.nullable
+                    || result.nullable
+                    || p > 9
+                {
+                    return Err(Error(
+                        "expected a required character literal cast to local TIME".into(),
+                    ));
+                }
+                Call::Cast {
+                    argument: Operand::Literal(Box::new(value)),
+                    sql_type: format!("TIME({p})"),
+                    required: true,
                 }
             }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
@@ -713,17 +740,14 @@ impl Computed {
                 ref argument,
                 ref sql_type,
                 required,
-            } => {
-                let suffix = if required { " NOT NULL" } else { "" };
-                format!("CAST({}):{sql_type}{suffix}", argument.digest())
             }
-            Call::ColumnCast {
-                field,
-                sql_type,
+            | Call::Cast {
+                ref argument,
+                ref sql_type,
                 required,
             } => {
                 let suffix = if required { " NOT NULL" } else { "" };
-                format!("CAST(${field}):{sql_type}{suffix}")
+                format!("CAST({}):{sql_type}{suffix}", argument.digest())
             }
             Call::Trigonometric {
                 ref name,
@@ -811,12 +835,12 @@ impl Computed {
                 ref argument,
                 ref sql_type,
                 ..
-            } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
-            Call::ColumnCast {
-                field, sql_type, ..
-            } => {
-                format!("CAST({} AS {sql_type})", column(field, 0)?)
             }
+            | Call::Cast {
+                ref argument,
+                ref sql_type,
+                ..
+            } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
             Call::Trigonometric {
                 ref name,
                 ref argument,
@@ -951,8 +975,8 @@ impl Computed {
                 let argument = argument.lower(ids, parameter)?;
                 self.apply(ids, function, vec![argument])
             }
-            Call::ColumnCast { field, .. } => {
-                let source = parameter.read(ids, field)?;
+            Call::Cast { ref argument, .. } => {
+                let source = argument.lower(ids, parameter)?;
                 let ty = self.result.node(ids);
                 cast(ids, &self.position, source, ty)
             }

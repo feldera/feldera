@@ -1,7 +1,7 @@
 //! Calcite retains TIME arithmetic as a call and puts the clock first in Rex,
 //! including when the interval appeared first in SQL.
 
-use super::{literal_operand, parts};
+use super::{parts, projection_literal};
 use crate::{
     DataType, Expr, Failure,
     program::{
@@ -13,11 +13,15 @@ use crate::{
     unsupported,
 };
 use feldera_sql_rel_model::{
+    TypeId,
     expression_objects::ObjectPosition,
+    expressions::ExprId,
     literals::LiteralValue,
     operators::OperatorObject,
     program::Program,
-    types::{Precision, TypeKind},
+    relation_metadata::Coordinates,
+    source::Origin,
+    types::{Precision, SqlType, TypeKind},
 };
 use sqlparser_064::{
     ast::{BinaryOperator, CastKind, Spanned},
@@ -25,8 +29,26 @@ use sqlparser_064::{
     tokenizer::Span,
 };
 
+// A NULL clock absorbs an interval before either literal enters the Rex graph.
+enum ClockValue {
+    Literal(LiteralValue),
+    Call(ExprId),
+}
+
+impl ClockValue {
+    fn emit(self, program: &mut Program, ty: TypeId) -> ExprId {
+        match self {
+            Self::Literal(value) => graph::append_literal(program, ty, value),
+            Self::Call(id) => id,
+        }
+    }
+}
+
 struct Clock {
-    operand: ConstantOperand,
+    value: ClockValue,
+    ty: TypeId,
+    display: SqlDisplay,
+    reduction_changed: bool,
     span: Span,
     // Calcite starts an unparenthesized expression containing :: at the preceding token.
     bare_postfix: bool,
@@ -38,7 +60,15 @@ pub(super) fn bind(
     expr: &Expr,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
-    Ok(operand(program, tokens, expr, fold)?.map(|clock| clock.operand))
+    Ok(
+        operand(program, tokens, expr, fold)?.map(|clock| ConstantOperand {
+            folded: matches!(clock.value, ClockValue::Literal(_)),
+            root: clock.value.emit(program, clock.ty),
+            ty: clock.ty,
+            display: clock.display,
+            reduction_changed: clock.reduction_changed,
+        }),
+    )
 }
 
 fn operand(
@@ -54,7 +84,7 @@ fn operand(
     let Some(clock) = operand(program, tokens, operation.temporal, fold)? else {
         return Ok(None);
     };
-    let interval = literal_operand(program, operation.interval, fold)?;
+    let (interval, interval_sql, numeric) = projection_literal(operation.interval, fold)?;
     let interval_span = tokens.parenthesized_span(
         tokens.interval_span(operation.interval)?,
         operation.interval_parentheses,
@@ -66,13 +96,13 @@ fn operand(
     } else {
         span
     })?;
-    let time = clock.operand;
+    let time = clock;
     let types = &program.table.type_table.types;
     let kind = types[time.ty.0 as usize]
         .kind
-        .time_interval_result(&types[interval.ty.0 as usize].kind)
+        .time_interval_result(&interval.kind)
         .ok_or_else(|| unsupported("expected local TIME and INTERVAL operands"))?;
-    let result = feldera_sql_rel_model::types::SqlType {
+    let result = SqlType {
         kind,
         ..types[time.ty.0 as usize].clone()
     };
@@ -82,32 +112,30 @@ fn operand(
     } else {
         "SqlStdOperatorTable.DATETIME_PLUS"
     };
-    let root = graph::append_constant_call(
-        program,
-        OperatorObject::Builtin {
-            registry: crate::frel::CALCITE.into(),
-            registry_version: "1".into(),
-            key: key.into(),
-        },
-        vec![time.root, interval.root],
-        ty,
-        ObjectPosition::user(position),
-    );
+    let value = match time.value {
+        ClockValue::Literal(LiteralValue::Null {}) => ClockValue::Literal(LiteralValue::Null {}),
+        source => {
+            let left = source.emit(program, time.ty);
+            let interval_ty =
+                graph::insert_type(&mut program.table.type_table, interval.sql_type());
+            let right = graph::append_literal(program, interval_ty, interval.value);
+            ClockValue::Call(call(program, key, vec![left, right], ty, position))
+        }
+    };
     let display = if operation.interval_first {
-        SqlDisplay::binary(interval.display, operation.op, time.display)?
+        SqlDisplay::binary(interval_sql, operation.op, time.display)?
     } else {
-        SqlDisplay::binary(time.display, operation.op, interval.display)?
+        SqlDisplay::binary(time.display, operation.op, interval_sql)?
     };
     Ok(Some(Clock {
         span,
         bare_postfix,
-        operand: ConstantOperand {
-            root,
-            ty,
-            folded: false,
-            reduction_changed: interval.reduction_changed || time.reduction_changed,
-            display,
-        },
+        reduction_changed: time.reduction_changed
+            || numeric
+            || matches!(value, ClockValue::Literal(_)),
+        value,
+        ty,
+        display,
     }))
 }
 
@@ -117,71 +145,135 @@ fn clock_literal(
     expr: &Expr,
     enclosing: usize,
 ) -> Result<Option<Clock>, Failure> {
-    let (cell, span, postfix) = match expr {
+    match expr {
         Expr::TypedString(typed) if matches!(typed.data_type, DataType::Time(..)) => {
             let value = typed.value.span();
             let keyword = tokens.prefix_keyword(value, &[Keyword::TIME])?;
-            (Cell::parse(expr)?, keyword.union(&value), false)
+            let span = tokens.parenthesized_span(keyword.union(&value), enclosing)?;
+            let cell = Cell::parse(expr)?;
+            let display = SqlDisplay::literal(&cell.text);
+            let ty = graph::insert_type(&mut program.table.type_table, cell.sql_type());
+            Ok(Some(Clock {
+                span,
+                bare_postfix: false,
+                value: ClockValue::Literal(cell.value),
+                ty,
+                display,
+                reduction_changed: false,
+            }))
         }
         Expr::Cast {
             kind: syntax @ (CastKind::Cast | CastKind::DoubleColon),
             expr: child,
             data_type: ty @ DataType::Time(..),
             format: None,
-        } => {
-            let (kind, target) = table::null_cast_type(ty)?;
-            let input = Cell::parse(child)?;
-            let LiteralValue::Character { value: text } = &input.value else {
-                return Err(unsupported("expected a character literal cast to TIME"));
-            };
-            let TypeKind::Time {
-                precision: Precision::Specified(precision),
-                ..
-            } = kind
-            else {
-                return Err(unsupported("expected a local TIME cast"));
-            };
-            // Rex retains the cast when the input has more written fractional digits.
-            let value = temporal::coerce_text(&kind, text)
-                .filter(|_| {
-                    text.split_once('.')
-                        .is_none_or(|(_, digits)| digits.len() <= precision as usize)
-                })
-                .ok_or_else(|| unsupported("TIME operand requires a runtime cast"))?;
-            let postfix = *syntax == CastKind::DoubleColon;
-            let span = if postfix {
-                tokens.postfix_cast_span(child)?
-            } else {
-                tokens.call_span(tokens.prefix_keyword(child.span(), &[Keyword::CAST])?, 0)?
-            };
-            (
-                Cell {
-                    kind,
-                    value,
-                    text: CellText::Cast {
-                        operand: Box::new(input.text),
-                        target,
-                        postfix,
-                    },
-                },
-                span,
-                postfix,
-            )
-        }
+        } => text_cast(
+            program,
+            tokens,
+            child,
+            ty,
+            *syntax == CastKind::DoubleColon,
+            enclosing,
+        ),
+        _ => Ok(None),
+    }
+}
+
+fn call(
+    program: &mut Program,
+    key: &str,
+    operands: Vec<ExprId>,
+    ty: TypeId,
+    position: Coordinates,
+) -> ExprId {
+    graph::append_constant_call(
+        program,
+        OperatorObject::Builtin {
+            registry: crate::frel::CALCITE.into(),
+            registry_version: "1".into(),
+            key: key.into(),
+        },
+        operands,
+        ty,
+        ObjectPosition::user(position),
+    )
+}
+
+fn text_cast(
+    program: &mut Program,
+    tokens: &DeclarationTokens<'_>,
+    child: &Expr,
+    data_type: &DataType,
+    postfix: bool,
+    enclosing: usize,
+) -> Result<Option<Clock>, Failure> {
+    let Ok(input) = Cell::parse(child) else {
+        return Ok(None);
+    };
+    if !matches!(input.kind, TypeKind::Character { .. } | TypeKind::Null {}) {
+        return Ok(None);
+    }
+    let (kind, target) = table::null_cast_type(data_type)?;
+    let TypeKind::Time {
+        precision: Precision::Specified(precision),
+        ..
+    } = kind
+    else {
+        return Err(unsupported("expected a local TIME cast"));
+    };
+    let value = match &input.value {
+        LiteralValue::Null {} => Some(LiteralValue::Null {}),
+        // Rex retains the cast if the source has more written fractional digits.
+        LiteralValue::Character { value } => temporal::coerce_text(&kind, value).filter(|_| {
+            value
+                .split_once('.')
+                .is_none_or(|(_, digits)| digits.len() <= precision as usize)
+        }),
         _ => return Ok(None),
     };
+    let span = if postfix {
+        tokens.postfix_cast_span(child)?
+    } else {
+        tokens.call_span(tokens.prefix_keyword(child.span(), &[Keyword::CAST])?, 0)?
+    };
     let span = tokens.parenthesized_span(span, enclosing)?;
-    let display = SqlDisplay::literal(&cell.text);
-    let (root, ty) = cell.emit(program, tokens, expr)?;
+    let bare_postfix = postfix && enclosing == 0;
+    let ty = graph::insert_type(
+        &mut program.table.type_table,
+        SqlType {
+            kind,
+            nullable: matches!(input.value, LiteralValue::Null {}),
+            origin: Origin::Absent {},
+        },
+    );
+    let value = if let Some(value) = value {
+        ClockValue::Literal(value)
+    } else {
+        let (source, _) = input.emit(program, tokens, child)?;
+        let position = tokens.coordinates(if bare_postfix {
+            tokens.include_preceding(span)
+        } else {
+            span
+        })?;
+        ClockValue::Call(call(
+            program,
+            "SqlStdOperatorTable.CAST",
+            vec![source],
+            ty,
+            position,
+        ))
+    };
+    let display = SqlDisplay::literal(&CellText::Cast {
+        operand: Box::new(input.text),
+        target,
+        postfix,
+    });
     Ok(Some(Clock {
         span,
-        bare_postfix: postfix && enclosing == 0,
-        operand: ConstantOperand {
-            root,
-            ty,
-            folded: true,
-            reduction_changed: false,
-            display,
-        },
+        bare_postfix,
+        value,
+        ty,
+        display,
+        reduction_changed: false,
     }))
 }

@@ -898,6 +898,14 @@ compilation and detached S2 lowering in classic and Gen-2. The previous 2,599
 bindings stayed byte-identical. Three directed programs also checked qualified
 intervals, reversed operands, nested calls and multiline source positions.
 
+Standalone casts from character literals to TIME and casts used in interval
+arithmetic matched direct Java on 174 directed Gen-2 programs. These include
+typed NULLs, invalid clock text, and fractional seconds with more written
+digits than the target precision. Six binding and detached lowering
+regressions passed on the selected profiles, with S2 checked on both engines.
+All 2,697 frozen bindings and all 8,571 availability outcomes stayed
+byte-identical to the preceding run.
+
 Signed integer filters widen the narrower operand for comparison. Validated SQL
 retains implicit casts even when the bound literal folds. Twelve directed
 programs matched independent Java binding and lowering through Gen-2 emission,

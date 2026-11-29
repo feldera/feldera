@@ -25,9 +25,21 @@ pub(super) fn bind(
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
     if let Expr::Interval(interval) = without_parentheses(expr).0 {
-        return literal_operand(program, interval, fold).map(Some);
+        let (cell, display, numeric) = projection_literal(interval, fold)?;
+        return Ok(Some(super::string_cast::folded(
+            program, cell.kind, cell.value, display, numeric,
+        )));
     }
     if parts(expr).is_none() {
+        if matches!(
+            without_parentheses(expr).0,
+            Expr::Cast {
+                data_type: crate::DataType::Time(..),
+                ..
+            }
+        ) {
+            return clock::bind(program, tokens, expr, fold);
+        }
         return Ok(None);
     }
     if let Some(time) = clock::bind(program, tokens, expr, fold)? {
@@ -54,11 +66,10 @@ pub(super) fn bind(
     }))
 }
 
-fn literal_operand(
-    program: &mut Program,
+fn projection_literal(
     interval: &Interval,
     fold: bool,
-) -> Result<ConstantOperand, Failure> {
+) -> Result<(Cell, SqlDisplay, bool), Failure> {
     let numeric = quoted_value(interval).is_none();
     if numeric && !fold {
         return Err(unsupported("unreduced numeric interval constructor"));
@@ -68,9 +79,7 @@ fn literal_operand(
         display.pretty = format!("({})", display.pretty);
         display.diagnostic = format!("({})", display.diagnostic);
     }
-    Ok(super::string_cast::folded(
-        program, cell.kind, cell.value, display, numeric,
-    ))
+    Ok((cell, display, numeric))
 }
 
 /// An interval can carry a sign both inside and outside the quoted magnitude.
