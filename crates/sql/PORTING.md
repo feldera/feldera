@@ -36,6 +36,16 @@ constructed from the SQL. [Bootstrap provenance](evidence/a-binder-constant-prog
 | P4 | Rust S1-to-S2 lowering for keyed and unkeyed tables, view chains, table scans, literal rows, column projections and selected integer comparisons. Java resumes Rust checkpoints. | Query operators and scalar expressions through S2, then corpus parity. |
 | P5 | JVM-free syntax checking and formatting, schema preview, and advisory diagnostics. Rust binds and lowers 3,386 of 8,571 frozen programs in the default Gen-2 profile. The pipeline-profile benchmark builds and links supported classic pipelines, including Nexmark Q1, Q2, Q3, Q10, Q17 and Q20. | Catalog and binder coverage, relational rules and decorrelation, per-pipeline compiler selection and P5d acceptance gates. |
 
+For G5, run `cargo run --locked -p feldera-sql-functions -- --check` from
+the repository root to verify the SQL function index. Use `--write` to
+regenerate it. The Rust and Java generators produced identical bytes for
+293 index entries from 315 registry records. The Rust checks read the 196
+referenced Python test files and resolve ten documentation links cited in
+compiler diagnostics. Java tests compare both registries with their live
+Java sources. A Rust parser test compares its reserved keywords with the
+published grammar. G5 also requires IR-structure tests, a Rust test
+authoring format, and conversion of the corpus.
+
 The P2 checkpoint test compiled the same grouped COUNT through Java and the hybrid driver,
 then built each generated Rust file as a separate executable. Each executable restored the
 other's checkpoint on a non-materialized input. Deleting one of two input rows produced

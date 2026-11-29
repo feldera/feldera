@@ -12,6 +12,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 
@@ -35,6 +37,13 @@ public class DocumentationTests {
     public void citedLinksResolve() throws IOException {
         for (Documentation.Link link : CITED)
             Documentation.checkResolves(link);
+    }
+
+    @Test
+    public void rustChecksCompilerCitations() throws IOException {
+        var file = Path.of("../../crates/sql/sql-functions/diagnostic-links.txt");
+        Assert.assertEquals(CITED.stream().map(Documentation.Link::url).distinct().sorted().toList(),
+                Files.readAllLines(file));
     }
 
     @Test

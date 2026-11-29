@@ -27,6 +27,7 @@ members = [
   "crates/sql/sql-binder",
   "crates/sql/sql-catalog",
   "crates/sql/sql-difftest",
+  "crates/sql/sql-functions",
   "crates/sql/sql-ir",
   "crates/sql/sql-lower",
   "crates/sql/sql-expr",

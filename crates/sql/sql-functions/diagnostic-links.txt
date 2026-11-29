@@ -1,0 +1,10 @@
+https://docs.feldera.com/sql/comparisons#comparing-floating-point-values
+https://docs.feldera.com/sql/comparisons#comparing-row-values
+https://docs.feldera.com/sql/datetime#now
+https://docs.feldera.com/sql/recursion
+https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+https://docs.feldera.com/sql/udf
+https://docs.feldera.com/sql/unsupported-operations#distinct-in-window-aggregates
+https://docs.feldera.com/sql/unsupported-operations#range-frames-with-offsets-over-nullable-columns
+https://docs.feldera.com/sql/unsupported-operations#select-distinct-on
+https://docs.feldera.com/sql/unsupported-operations#within-distinct-not-supported

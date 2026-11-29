@@ -1,0 +1,19 @@
+[package]
+name = "feldera-sql-functions"
+description = "Feldera SQL function registry and documentation checks"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "sql-function-index"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
