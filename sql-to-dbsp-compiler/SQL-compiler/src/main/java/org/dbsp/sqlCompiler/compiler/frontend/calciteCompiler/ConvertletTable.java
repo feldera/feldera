@@ -159,6 +159,14 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         registerOp(SqlLibraryOperators.SAFE_CAST, this::convertCast);
         registerOp(SqlLibraryOperators.TRY_CAST, this::convertCast);
         registerOp(SqlLibraryOperators.INFIX_CAST, this::convertCast);
+
+        registerOp(SqlStdOperatorTable.TYPEOF, (cx, call) -> {
+            if (SqlUtil.isNullLiteral(call.operand(0), false)) {
+                RelDataType resultType = cx.getValidator().getValidatedNodeType(call);
+                return cx.getRexBuilder().makeLiteral("NULL", resultType, true);
+            }
+            return this.convertFunction(cx, SqlStdOperatorTable.TYPEOF, call);
+        });
         /*
         The following two are deliberately removed.
         registerOp(SqlStdOperatorTable.IS_DISTINCT_FROM,

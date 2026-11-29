@@ -132,28 +132,24 @@ impl Tests {
         .push(test);
     }
 
-    pub(super) fn extra_keys(&self, side: usize, left_width: usize) -> Vec<usize> {
-        let local = |tests: &[Test], offset: usize| {
+    pub(super) fn extra_keys(
+        &self,
+        input_tests: &[Test],
+        fields: std::ops::Range<usize>,
+    ) -> Vec<usize> {
+        let local = |tests: &[Test]| {
             tests
                 .iter()
                 .flat_map(|test| test.columns.iter().copied())
-                .map(|i| i - offset)
+                .filter(|i| fields.contains(i))
+                .map(|i| i - fields.start)
                 .collect::<BTreeSet<_>>()
         };
-        let mut keys: Vec<_> = self
-            .pair
-            .iter()
-            .flat_map(|test| test.columns.iter().copied())
-            .filter(|&i| usize::from(i >= left_width) == side)
-            .map(|i| if side == 0 { i } else { i - left_width })
-            .collect::<BTreeSet<_>>()
+        // The matched-row index lists pair-predicate fields before input-filter fields.
+        local(&self.pair)
             .into_iter()
-            .collect();
-        // The reference compiler appends each input filter's local field-use
-        // map, in input order, after the fields read by the pair predicate.
-        keys.extend(local(&self.left, 0));
-        keys.extend(local(&self.right, left_width));
-        keys
+            .chain(local(input_tests))
+            .collect()
     }
 }
 

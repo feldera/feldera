@@ -22,6 +22,10 @@ final class S1ExpressionSources {
             java.util.Objects.requireNonNull(name);
             java.util.Objects.requireNonNull(text);
         }
+
+        String[] lines() {
+            return this.text.split("\r\n|[\r\n]", -1);
+        }
     }
 
     private static final class Arena {
@@ -62,7 +66,10 @@ final class S1ExpressionSources {
         this.arena.sourceBytes += source.name().getBytes(StandardCharsets.UTF_8).length
                 + source.text().getBytes(StandardCharsets.UTF_8).length;
         check(this.arena.sourceBytes <= 16 * 1024 * 1024, "Source bytes exceed limit");
-        int id = this.arena.sources.size(); this.arena.sources.add(source); this.arena.lines.add(source.text().split("\n", -1)); return id;
+        int id = this.arena.sources.size();
+        this.arena.sources.add(source);
+        this.arena.lines.add(source.lines());
+        return id;
     }
 
     void updateUserSource(Source source) throws IOException {
@@ -73,7 +80,7 @@ final class S1ExpressionSources {
                 + source.text().getBytes(StandardCharsets.UTF_8).length;
         check(bytes <= 16 * 1024 * 1024, "Source bytes exceed limit");
         this.arena.sources.set(0, source);
-        this.arena.lines.set(0, source.text().split("\n", -1));
+        this.arena.lines.set(0, source.lines());
         this.arena.sourceBytes = bytes;
     }
 

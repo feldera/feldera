@@ -94,8 +94,6 @@ pub(super) fn bind(
         if !literal.value.fits_scalar_column(target)
             || literal.needs_non_bmp_wrapper()
             || matches!(expr_kind, Expr::Cast { .. } | Expr::Identifier(_))
-            // The Java catalog cannot export a BOOLEAN UNKNOWN default.
-            || matches!(expr_kind, Expr::Value(v) if v.value == sqlparser_064::ast::Value::Unknown)
         {
             return Err(unsupported(format!(
                 "unsupported DEFAULT for column {}",

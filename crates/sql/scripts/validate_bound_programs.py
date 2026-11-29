@@ -46,6 +46,11 @@ JOIN_CASES = {
     "right_join_on_input": JOIN_TABLES + "SELECT * FROM a RIGHT JOIN b ON a.k=b.k AND a.v=0;",
     "left_join_preserved_condition": JOIN_TABLES + "SELECT * FROM a LEFT JOIN b ON a.k=b.k AND a.v=5;",
     "full_join_pair_condition": JOIN_TABLES + "SELECT * FROM a FULL JOIN b ON a.v=b.v AND a.k < b.k;",
+    **{f"full_join_input_filters_{first}":
+       "CREATE TABLE l(k INT, x INT); CREATE TABLE r(k INT, tag INT, y INT); "
+       f"CREATE VIEW v AS SELECT * FROM {first} FULL JOIN {second} "
+       "ON l.k=r.k AND l.x>0 AND r.y>0;"
+       for first, second in [("l", "r"), ("r", "l")]},
     "join_key_in_pair_condition": JOIN_TABLES + "SELECT * FROM a JOIN b ON a.k=b.k AND b.k < a.v;",
     "join_arithmetic_conditions": JOIN_TABLES + "SELECT * FROM a JOIN b ON a.k=b.k "
                                                "AND b.v >= a.v AND b.v <= a.v + 100;",
@@ -815,6 +820,8 @@ LITERAL_ARRAY_CASES = {
     "array_slice_empty": "CREATE VIEW v AS SELECT ARRAY_SLICE(CAST(ARRAY() AS INT ARRAY), 1, 2);",
     "array_slice_indices": "CREATE TABLE t(a INTEGER ARRAY, s BIGINT NOT NULL, l SMALLINT);"
                            " CREATE VIEW v AS SELECT ARRAY_SLICE(a,s,l) AS r FROM t;",
+    "array_reverse_shared_literal": "CREATE VIEW v AS SELECT ARRAY_SLICE(ARRAY[1,2],1,1) AS a,"
+                                    " ARRAY_REVERSE(ARRAY[1,2]) AS b;",
     "array_slice_folded_sibling": "CREATE VIEW v AS SELECT ARRAY_SLICE(ARRAY[1,2],1,1) AS a,"
                                   " ARRAY_REVERSE(ARRAY[3,4]) AS b;",
     "array_reverse_values": "CREATE VIEW v AS SELECT ARRAY_REVERSE(ARRAY[3, NULL, -1, 3]),"

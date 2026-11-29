@@ -424,6 +424,24 @@ impl<'a> DeclarationTokens<'a> {
         ))
     }
 
+    /// LIKE starts a new expression list for its pattern and escape. Only
+    /// a bare postfix cast in the text operand can reach before the predicate.
+    pub(super) fn pattern_position(
+        &self,
+        text: &Expr,
+        last: &Expr,
+        enclosing: usize,
+    ) -> Result<Coordinates, Failure> {
+        let (start, postfix) = self.infix_operand(text, 0)?;
+        let (end, _) = self.infix_operand(last, 0)?;
+        let span = self.parenthesized_span(start.union(&end), enclosing)?;
+        self.coordinates(if enclosing == 0 && postfix {
+            self.include_preceding(span)
+        } else {
+            span
+        })
+    }
+
     /// Calcite parses an unparenthesized chain in one expression list. A
     /// postfix cast in a later comparison inherits the start of that list.
     pub(super) fn infix_chain_position(

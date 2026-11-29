@@ -12,6 +12,24 @@ pub use decimal::{ascii_decimal_characters, java_decimal_digit};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
+/// Source lines used by the SQL parser. Keep an empty final line for EOF anchors.
+pub fn source_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest.take()?;
+        let Some(end) = text.find(['\r', '\n']) else {
+            return Some(text);
+        };
+        let separator = if text[end..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        rest = Some(&text[end + separator..]);
+        Some(&text[..end])
+    })
+}
+
 /// Matches Character.isWhitespace on the Java compiler's UTF-16 input.
 pub fn java_whitespace(c: char) -> bool {
     matches!(c, '\t'..='\r' | '\u{1c}'..='\u{20}' | '\u{1680}' |

@@ -333,6 +333,32 @@ pub(super) fn bind_columns(
                 format!("({diagnostic} IS TRUE)"),
             )
         }
+        expr if let Some(pattern) = crate::program::pattern::PatternSyntax::parse(expr) => {
+            let (value, text) = pattern.over_table(
+                types,
+                tokens,
+                enclosing,
+                reduce,
+                crate::program::pattern::PatternUse::Filter,
+                column,
+            )?;
+            if reduce && let ProjectValue::Null(_) | ProjectValue::Literal { .. } = &value {
+                return Ok(Predicate::Constant {
+                    value: matches!(
+                        &value,
+                        ProjectValue::Literal {
+                            value: feldera_sql_rel_model::literals::LiteralValue::Boolean {
+                                value: true
+                            },
+                            ..
+                        }
+                    ),
+                    pretty: text.pretty,
+                    diagnostic: text.diagnostic,
+                });
+            }
+            (value, text.pretty, text.diagnostic)
+        }
         expr if let Some((bounds, op)) = integer_bounds(expr)
             && (!reduce || op == BooleanConnective::Or) =>
         {

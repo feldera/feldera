@@ -16,6 +16,75 @@ use feldera_sql_rel_model::{
     types::{SqlType, TypeKind},
 };
 
+mod table;
+pub(super) use table::PatternUse;
+
+pub(super) struct PatternSyntax<'a> {
+    operator: LikeOperator,
+    negated: bool,
+    text: &'a Expr,
+    pattern: &'a Expr,
+    escape: Option<&'a Expr>,
+}
+
+impl<'a> PatternSyntax<'a> {
+    pub(super) fn parse(expr: &'a Expr) -> Option<Self> {
+        let (operator, negated, text, pattern, escape) = match expr {
+            Expr::Like {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char,
+            } => (LikeOperator::Like, *negated, expr, pattern, escape_char),
+            Expr::ILike {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char,
+            } => (LikeOperator::ILike, *negated, expr, pattern, escape_char),
+            _ => return None,
+        };
+        Some(Self {
+            operator,
+            negated,
+            text,
+            pattern,
+            escape: escape.as_deref(),
+        })
+    }
+
+    fn arguments(&self) -> impl Iterator<Item = &'a Expr> {
+        [self.text, self.pattern].into_iter().chain(self.escape)
+    }
+
+    fn key(&self) -> &'static str {
+        match self.operator {
+            LikeOperator::Like => "SqlStdOperatorTable.LIKE",
+            LikeOperator::ILike => "SqlLibraryOperators.ILIKE",
+        }
+    }
+
+    fn render(&self, text: &str, pattern: &str, escape: Option<&str>) -> String {
+        let negation = if self.negated { "NOT " } else { "" };
+        let mut sql = format!("{text} {negation}{} {pattern}", self.operator.sql());
+        if let Some(escape) = escape {
+            sql.push_str(" ESCAPE ");
+            sql.push_str(escape);
+        }
+        sql
+    }
+
+    fn position(
+        &self,
+        tokens: &DeclarationTokens<'_>,
+        enclosing: usize,
+    ) -> Result<feldera_sql_rel_model::relation_metadata::Coordinates, Failure> {
+        tokens.pattern_position(self.text, self.escape.unwrap_or(self.pattern), enclosing)
+    }
+}
+
 pub(super) fn bind(
     program: &mut Program,
     expression: &Expr,
@@ -23,31 +92,13 @@ pub(super) fn bind(
     enclosing: usize,
     fold: bool,
 ) -> Result<Option<ConstantOperand>, Failure> {
-    let (operator, negated, text, pattern, escape) = match expression {
-        Expr::Like {
-            negated,
-            any: false,
-            expr,
-            pattern,
-            escape_char,
-        } => (LikeOperator::Like, *negated, expr, pattern, escape_char),
-        Expr::ILike {
-            negated,
-            any: false,
-            expr,
-            pattern,
-            escape_char,
-        } => (LikeOperator::ILike, *negated, expr, pattern, escape_char),
-        _ => return Ok(None),
+    let Some(syntax) = PatternSyntax::parse(expression) else {
+        return Ok(None);
     };
-    let last = escape.as_deref().unwrap_or(pattern);
-    let position = || tokens.infix_literal_position(text, last, enclosing);
-    let expressions = [text.as_ref(), pattern.as_ref()]
-        .into_iter()
-        .chain(escape.as_deref());
-    let text = Cell::parse(text)?;
-    let pattern = Cell::parse(pattern)?;
-    let escape = escape.as_deref().map(Cell::parse).transpose()?;
+    let position = || syntax.position(tokens, enclosing);
+    let text = Cell::parse(syntax.text)?;
+    let pattern = Cell::parse(syntax.pattern)?;
+    let escape = syntax.escape.map(Cell::parse).transpose()?;
     let operands = || [&text, &pattern].into_iter().chain(&escape);
     {
         let mut charsets = operands().filter_map(|cell| cell.kind.charset());
@@ -65,18 +116,11 @@ pub(super) fn bind(
         }
     }
     let render = |quoted| {
-        let mut sql = format!(
-            "{} {}{} {}",
-            text.text.render(quoted),
-            if negated { "NOT " } else { "" },
-            operator.sql(),
-            pattern.text.render(quoted)
-        );
-        if let Some(escape) = &escape {
-            sql.push_str(" ESCAPE ");
-            sql.push_str(&escape.text.render(quoted));
-        }
-        sql
+        syntax.render(
+            &text.text.render(quoted),
+            &pattern.text.render(quoted),
+            escape.as_ref().map(|e| e.text.render(quoted)).as_deref(),
+        )
     };
     let mut display = SqlDisplay::atom(render(true));
     display.diagnostic = format!("({})", render(false));
@@ -90,7 +134,13 @@ pub(super) fn bind(
         },
     );
     let root = if fold {
-        let value = fold_literals(operator, negated, &text, &pattern, escape.as_ref())?;
+        let value = fold_literals(
+            syntax.operator,
+            syntax.negated,
+            &text,
+            &pattern,
+            escape.as_ref(),
+        )?;
         graph::append_literal(program, ty, value)
     } else {
         let position = ObjectPosition::user(position()?);
@@ -101,7 +151,11 @@ pub(super) fn bind(
         };
         let mut args = Vec::with_capacity(if escape.is_some() { 3 } else { 2 });
         let mut input_kind = TypeKind::Null {};
-        for (cell, expr) in [text, pattern].into_iter().chain(escape).zip(expressions) {
+        for (cell, expr) in [text, pattern]
+            .into_iter()
+            .chain(escape)
+            .zip(syntax.arguments())
+        {
             let mut cell = cell;
             if matches!(cell.kind, TypeKind::Null {}) {
                 // Calcite infers unknown trailing arguments from the input.
@@ -118,12 +172,9 @@ pub(super) fn bind(
             }
             args.push(root);
         }
-        let key = match operator {
-            LikeOperator::Like => "SqlStdOperatorTable.LIKE",
-            LikeOperator::ILike => "SqlLibraryOperators.ILIKE",
-        };
-        let predicate = graph::append_constant_call(program, call(key), args, ty, position.clone());
-        if negated {
+        let predicate =
+            graph::append_constant_call(program, call(syntax.key()), args, ty, position.clone());
+        if syntax.negated {
             graph::append_constant_call(
                 program,
                 call("SqlStdOperatorTable.NOT"),

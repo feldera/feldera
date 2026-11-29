@@ -115,6 +115,17 @@ public class S1ProgramTests {
         Assert.assertThrows(IOException.class, () -> S1Program.decode(invalid, new S1BuiltinOperatorRegistry()));
     }
 
+    @Test public void lineEndingsInsideLiteralPreserveSourceAndCoordinates() throws IOException {
+        for (String newline: List.of("\r", "\n", "\r\n")) {
+            String sql = "CREATE TABLE t(s VARCHAR DEFAULT 'a" + newline + "b');";
+            var wire = capture(sql);
+            Assert.assertEquals(sql, wire.at("/table/type_table/sources/0/text").textValue());
+            var table = wire.path("statements").get(3);
+            Assert.assertEquals(2, table.at("/source/position/end_line").intValue());
+            S1Program.decode(wire, new S1BuiltinOperatorRegistry());
+        }
+    }
+
     @Test public void generatedSqlKeepsItsOwnSourceWhenUserTextIsShort() throws IOException {
         var wire = capture("CREATE VIEW v AS SELECT 1 AS x;");
         var sources = S1ExpressionSources.decode(wire.at("/table/type_table/sources"));

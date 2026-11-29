@@ -480,7 +480,9 @@ impl Cell {
                         if *v { "TRUE" } else { "FALSE" }.into(),
                     ),
                     Value::SingleQuotedString(text)
-                        if text.bytes().all(|b| !b.is_ascii_control() || b == b'\t') =>
+                        if text.bytes().all(|b| {
+                            !b.is_ascii_control() || matches!(b, b'\t' | b'\r' | b'\n')
+                        }) =>
                     {
                         return Ok(Self::character(text, "", CharacterMetadata::implicit()));
                     }

@@ -849,13 +849,14 @@ fn parse_submissions(
 ) -> Result<(Vec<Statement>, String), Failure> {
     let mut statements = Vec::new();
     let mut lines = Vec::new();
+    let mut preceding_lines = 0;
     for submission in submissions {
         if submission.batch != 0 {
             return Err(unsupported("expected one compilation batch"));
         }
         let parsed = feldera_sql_parser::parse_at_with_starts(
             &submission.sql,
-            lines.len() as u64,
+            preceding_lines,
             &mut record_start,
         )
         .map_err(parse_failure)?;
@@ -867,6 +868,9 @@ fn parse_submissions(
         statements.extend(parsed);
         let trimmed = submission.sql.trim_end_matches('\n');
         if !trimmed.is_empty() || submission.sql.is_empty() {
+            // Joining submissions adds LF, completing a terminal CRLF.
+            let prior = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            preceding_lines += feldera_sql_source::source_lines(prior).count() as u64;
             lines.extend(trimmed.split('\n'));
         }
     }
@@ -1251,7 +1255,7 @@ fn projection_diagnostic(
     kind: DiagnosticKind,
     message: &str,
 ) -> Option<CompilerDiagnostic> {
-    let lines: Vec<_> = sql.trim_end_matches('\n').split('\n').collect();
+    let lines: Vec<_> = feldera_sql_source::source_lines(sql.trim_end_matches('\n')).collect();
     let range = feldera_sql_source::SourceRange::from_character_span(
         &lines,
         (start.line, start.column),

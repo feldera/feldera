@@ -538,6 +538,11 @@ public class VariantTests extends SqlIoTest {
     }
 
     @Test
+    public void typeOfUntypedNull() {
+        this.testQuery("SELECT TYPEOF(NULL)", new DBSPStringLiteral("NULL"));
+    }
+
+    @Test
     public void testUDT() {
         this.compileRustTestCase("""
                 CREATE TYPE x AS (v INTEGER, w INTEGER);

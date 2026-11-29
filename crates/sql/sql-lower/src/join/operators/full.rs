@@ -44,7 +44,7 @@ impl Unmatched<'_> {
             let input_tests = if left { &tests.left } else { &tests.right };
             if !input_tests.is_empty() || !tests.pair.is_empty() {
                 let offset = if left { 0 } else { indexes[0].width };
-                let extra = tests.extra_keys(i, indexes[0].width);
+                let extra = tests.extra_keys(input_tests, offset..offset + current.width);
                 summands.push(self.filtered_rows(input, missing, offset, left, matched, &extra)?);
                 continue;
             }

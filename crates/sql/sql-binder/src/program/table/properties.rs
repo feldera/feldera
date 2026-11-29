@@ -87,7 +87,7 @@ fn connector_diagnostics(
     let mut warnings = Vec::new();
     let has_errors = validation.error.is_some() || diagnostics.iter().any(|d| !d.warning);
     let mut messages = Vec::new();
-    let lines: Vec<_> = tokens.sql.split('\n').collect();
+    let lines: Vec<_> = feldera_sql_source::source_lines(tokens.sql).collect();
     for d in diagnostics {
         let range = connector_position(&origin, d.position);
         if has_errors {

@@ -117,7 +117,7 @@ pub(super) fn bind_parsed_table(
     many: bool,
 ) -> Result<Program, Failure> {
     check_prelude(&program)?;
-    let lines: Vec<_> = sql.split('\n').collect();
+    let lines: Vec<_> = feldera_sql_source::source_lines(sql).collect();
     let declarations = DeclarationTokens::split(sql, &lines, starts)?;
     if declarations.len() != parsed.len() {
         return Err(unsupported(
@@ -764,6 +764,8 @@ fn bind_field(
         | Expr::IsNotTrue(_)
         | Expr::IsNotFalse(_)
         | Expr::Substring { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
         | Expr::BinaryOp { .. }
         | Expr::Function(_)
         | Expr::TypedString(_)

@@ -150,6 +150,9 @@ impl Predicate {
             "SqlStdOperatorTable.IS_NULL"
                 | "SqlStdOperatorTable.IS_NOT_NULL"
                 | "SqlStdOperatorTable.SEARCH"
+                | "SqlStdOperatorTable.LIKE"
+                | "SqlLibraryOperators.ILIKE"
+                | "SqlStdOperatorTable.NOT"
                 | "SqlStdOperatorTable.AND"
                 | "SqlStdOperatorTable.OR"
         ) && super::integer::comparison(key).is_none()
@@ -299,7 +302,10 @@ impl Predicate {
                     };
                     boolean["code"] = "BOOL".into();
                     boolean["mayBeNull"] = false.into();
-                    let mut wrap = ids.node("DBSPUnaryExpression", &self.position);
+                    let mut wrap = match body.get("position") {
+                        Some(position) => ids.node("DBSPUnaryExpression", position),
+                        None => ids.generated("DBSPUnaryExpression"),
+                    };
                     wrap["source"] = body;
                     wrap["type"] = reference(&boolean)?;
                     wrap["opcode"] = "WRAP_BOOL".into();

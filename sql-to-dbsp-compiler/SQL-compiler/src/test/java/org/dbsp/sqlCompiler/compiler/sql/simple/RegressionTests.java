@@ -19,6 +19,7 @@ import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
 import org.junit.Assert;
 import org.junit.Test;
@@ -833,6 +834,31 @@ public class RegressionTests extends SqlIoTest {
                 ------------------------
                  1  |  1 | 1  |  10 |  1
                     |    | 1  |  20 | -1""");
+        }
+
+    @Test
+    public void reversingSharedArrayLeavesSliceInputIntact() {
+        var ccs = this.getCCS("""
+                CREATE VIEW v AS SELECT ARRAY_SLICE(ARRAY[1, 2], 1, 1)[1] AS first,
+                                        ARRAY_REVERSE(ARRAY[1, 2])[1] AS last;""");
+        ccs.stepWeightOne("", """
+                 first | last
+                --------------
+                 1     | 2""");
+    }
+
+    @Test
+    public void booleanUnknownDefault() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(k INT, b BOOLEAN DEFAULT UNKNOWN);
+                CREATE VIEW v AS SELECT k, b IS NULL AS missing FROM t;""");
+        var table = ccs.getCircuit().getInput(new ProgramIdentifier("t", false));
+        var defaultValue = table.getMetadata().getColumnMetadata(1).defaultValue;
+        Assert.assertTrue(defaultValue instanceof DBSPBoolLiteral literal && literal.hasValue(null));
+        ccs.stepWeightOne("INSERT INTO t VALUES (1, NULL);", """
+                 k | missing
+                -------------
+                 1 | true""");
     }
 
     @Test

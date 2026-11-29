@@ -102,9 +102,7 @@ impl FrontendDiagnostics {
         let mut messages = limits.types;
         let mut bytes = limits.source_bytes;
         let lines: Vec<usize> = types.sources.first().map_or_else(Vec::new, |source| {
-            source
-                .text
-                .split('\n')
+            feldera_sql_source::source_lines(&source.text)
                 .map(|line| line.encode_utf16().count())
                 .collect()
         });

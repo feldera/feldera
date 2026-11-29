@@ -298,7 +298,7 @@ fn source_range(
     let convert = |line: u64, column: u64, start: bool| {
         let line = u32::try_from(line).ok()?;
         let chars = usize::try_from(column.checked_sub(1)?).ok()?;
-        let text = sql.split('\n').nth(line.checked_sub(1)? as usize)?;
+        let text = feldera_sql_source::source_lines(sql).nth(line.checked_sub(1)? as usize)?;
         let prefix: usize = text.chars().take(chars).map(char::len_utf16).sum();
         if text.chars().count() < chars {
             return None;

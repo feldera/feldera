@@ -167,6 +167,17 @@ pub(super) fn projection(
                 format!("({diagnostic} {})", test.sql),
             )
         }
+        expr if let Some(pattern) = crate::program::pattern::PatternSyntax::parse(expr) => {
+            let (value, text) = pattern.over_table(
+                types,
+                tokens,
+                enclosing,
+                fold,
+                crate::program::pattern::PatternUse::Projection,
+                column,
+            )?;
+            (value, text.pretty, text.diagnostic)
+        }
         expr if let Some((bounds, op)) = super::filter::integer_bounds(expr) => {
             let spelling = if references.written_only {
                 super::filter::QuerySpelling::Parsed

@@ -151,6 +151,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlArray
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlUserDefinedAggregationFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.CalciteOptimizer;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.ConstantArrayFunctions;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.PropertyList;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlAttributeDefinition;
@@ -369,7 +370,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         // We use a series of planner stages later to perform the real optimizations.
         RelOptPlanner planner = new HepPlanner(new HepProgramBuilder().build());
         planner.setExecutor(org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.FoldTrace.wrap(
-                RexUtil.EXECUTOR));
+                ConstantArrayFunctions::reduce));
         HintStrategyTable hints = HintStrategyTable.builder()
                 .hintStrategy(HINT_BROADCAST, HintStrategy.builder(HintPredicates.JOIN)
                         .optionChecker(this::checkHintHasArgument)
@@ -845,6 +846,11 @@ public class SqlToRelCompiler implements IWritesLogs {
         String toParse = this.newlines + sql;
         if (saveLines) {
             int lines = sql.split("\n").length;
+            // The source buffer joins API submissions with LF. A terminal CR
+            // forms one CRLF with that separator.
+            for (int i = 0; i + 1 < sql.length(); i++)
+                if (sql.charAt(i) == '\r' && sql.charAt(i + 1) != '\n')
+                    lines++;
             this.newlines.append("\n".repeat(lines));
         }
         return toParse;
@@ -1402,7 +1408,12 @@ public class SqlToRelCompiler implements IWritesLogs {
             Utilities.enforce(lastStatement instanceof CreateViewStatement);
             CreateViewStatement cv = (CreateViewStatement) lastStatement;
             RelNode node = cv.getRel();
-            if (node instanceof LogicalValues) {
+            if (node instanceof LogicalValues values) {
+                // UNKNOWN needs a validator to supply its BOOLEAN type. The original
+                // SQL node belongs to the outer statement, not the synthesized SELECT.
+                if (value instanceof SqlLiteral literal && literal.getTypeName() == SqlTypeName.BOOLEAN
+                        && literal.getValue() == null)
+                    return values.getTuples().get(0).get(0);
                 Utilities.enforce(this.converter != null);
                 return this.converter.convertExpression(value);
             }

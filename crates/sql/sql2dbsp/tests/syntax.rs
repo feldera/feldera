@@ -586,6 +586,68 @@ fn binding_submissions_preserves_the_api_source_and_batch_boundary() {
 }
 
 #[test]
+fn mixed_line_endings_preserve_literal_bytes_and_submission_positions() {
+    for newline in ["\r", "\n", "\r\n"] {
+        let value = format!("a{newline}b");
+        let first = format!("CREATE TABLE t(s VARCHAR DEFAULT '{value}');");
+        let second = "CREATE VIEW v AS SELECT s FROM t;";
+        let request = serde_json::json!({"id": "line-break", "submissions": [
+            {"sql": first, "many": true, "batch": 0},
+            {"sql": second, "many": true, "batch": 0}
+        ]});
+        let bound = invoke("--bind-submissions", &request.to_string());
+        assert!(
+            bound.status.success(),
+            "{}",
+            String::from_utf8_lossy(&bound.stderr)
+        );
+        let program: serde_json::Value = serde_json::from_slice(&bound.stdout).unwrap();
+        assert_eq!(
+            program["context"]["sources"]["program"],
+            format!("{first}\n{second}\n")
+        );
+        assert_eq!(program["statements"][4]["source"]["position"]["line"], 3);
+        let literal = &program["expressions"]["expressions"][0]["kind"]["literal"]["value"];
+        assert_eq!(literal["value"], value);
+    }
+}
+
+#[test]
+fn typeof_null_returns_a_required_string_and_unknown_is_a_nullable_boolean_default() {
+    let result = invoke(
+        "--emit-s1",
+        "CREATE TABLE t(b BOOLEAN DEFAULT UNKNOWN); CREATE VIEW v AS SELECT TYPEOF(NULL) AS s;",
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let program: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let literals: Vec<_> = program["expressions"]["expressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["kind"]["literal"])
+        .collect();
+    let types = &program["table"]["type_table"]["types"];
+    let default = types
+        .get(literals[0]["ty"].as_u64().unwrap() as usize)
+        .unwrap();
+    assert_eq!(default["kind"]["kind"], "boolean");
+    assert_eq!(default["nullable"], true);
+    assert_eq!(literals[0]["value"]["kind"], "null");
+    let text = types
+        .get(literals[1]["ty"].as_u64().unwrap() as usize)
+        .unwrap();
+    assert_eq!(text["nullable"], false);
+    assert_eq!(
+        literals[1]["value"],
+        serde_json::json!({"kind":"character", "value":"NULL"})
+    );
+}
+
+#[test]
 fn constant_folding_respects_the_sql_optimization_level() {
     let sql = "CREATE VIEW v AS SELECT 1 + 2 AS x;";
     for level in ["0", "1", "2"] {
@@ -903,6 +965,43 @@ fn retained_patterns_distinguish_untyped_nulls_and_keep_escape_arguments() {
             .unwrap()
             .contains("(_UTF-8'😀') LIKE (_UTF-8'😀')")
     );
+}
+
+#[test]
+fn column_patterns_keep_sql_spelling_and_normalize_only_unescaped_wildcards() {
+    let sql = "CREATE TABLE t(s VARCHAR, e VARCHAR); CREATE VIEW v AS \
+               SELECT s LIKE '#_%__%%' ESCAPE '#' AS b, s NOT LIKE '%%' ESCAPE e AS n \
+               FROM t WHERE s LIKE '%';";
+    let result = invoke("--emit-s1", sql);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let program: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let expressions = program["expressions"]["expressions"].as_array().unwrap();
+    let values: Vec<_> = expressions
+        .iter()
+        .filter_map(|e| e["kind"]["literal"]["value"]["value"].as_str())
+        .collect();
+    assert!(values.contains(&"#___%"));
+    let operators: Vec<_> = program["expressions"]["operator_objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|op| op["key"].as_str())
+        .collect();
+    for op in ["LIKE", "IS_NOT_NULL", "IS_NULL", "AND"] {
+        assert!(
+            operators.contains(&format!("SqlStdOperatorTable.{op}").as_str()),
+            "{operators:?}"
+        );
+    }
+    let statement = &program["statements"].as_array().unwrap().last().unwrap()["source"];
+    assert!(statement["statement_text"]
+        .as_str()
+        .unwrap()
+        .contains("'#_%__%%'"));
 }
 
 #[test]

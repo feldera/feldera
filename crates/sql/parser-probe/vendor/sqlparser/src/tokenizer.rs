@@ -835,7 +835,7 @@ impl State<'_> {
             None => None,
             Some(s) => {
                 self.byte_offset += s.len_utf8();
-                if s == '\n' {
+                if s == '\n' || (s == '\r' && self.peekable.peek() != Some(&'\n')) {
                     self.line += 1;
                     self.col = 1;
                 } else {
