@@ -178,7 +178,7 @@ impl VisitorMut for Attachments {
 }
 
 fn parse_comment(text: &str, span: Span) -> Result<OptimizerHint, ParserError> {
-    let mut tokens = super::unicode::tokens_with_dialect(text, &HintDialect)
+    let mut tokens = super::unicode::raw_tokens(text, &HintDialect)
         .map_err(|error| at_delimiter(error, "invalid hint comment", opener(span)))?;
     for token in &mut tokens {
         let shift = |location: Location| {
@@ -194,6 +194,7 @@ fn parse_comment(text: &str, span: Span) -> Result<OptimizerHint, ParserError> {
         };
         token.span = Span::new(shift(token.span.start), shift(token.span.end));
     }
+    let mut tokens = super::unicode::decode_tokens(&tokens, |_| {})?;
     // The EOF is the original closing delimiter, not upstream's empty span.
     let end = Location::new(span.end.line, span.end.column - 2);
     tokens.push(TokenWithSpan {

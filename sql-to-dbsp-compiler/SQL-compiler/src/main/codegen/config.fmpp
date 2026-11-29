@@ -26,6 +26,7 @@ data: {
       "org.dbsp.sqlCompiler.compiler.frontend.parser.SqlCreateIndex"
       "org.dbsp.sqlCompiler.compiler.frontend.parser.SqlCreateTable"
       "org.dbsp.sqlCompiler.compiler.frontend.parser.SqlForeignKey"
+      "org.dbsp.sqlCompiler.compiler.frontend.parser.UnicodeEscapes"
     ]
 
     # Every keyword token is reserved unless one of the two lists below mentions

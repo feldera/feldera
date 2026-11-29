@@ -413,8 +413,8 @@ characters. Rust and the Java parser agreed on all 138 directed syntax
 verdicts, and all 68 accepted cases retained their Java AST after formatting.
 Six malformed escapes matched the Java compiler's diagnostic source ranges.
 All 1,061 shared negative diagnostics and all 8,571 frozen formatting
-comparisons still matched. The Java CLI crashes while reporting an invalid
-UESCAPE argument when Calcite supplies no source position.
+comparisons still matched. This run exposed a Java CLI crash when Calcite rejected a UESCAPE argument
+without a source position.
 
 The Rust parser and formatter now preserve unpaired UTF-16 code units in
 escaped character literals. Schema preview reports Java's `Invalid string
@@ -426,15 +426,17 @@ The formatter preserved Java's AST on all 16 directed programs and all
 structured diagnostic policy. One verdict differs for a quoted identifier
 with a lone surrogate. Java writes its name as `?` in the public schema.
 
-The parser and formatter now retain the UTF-16 code units of quoted identifiers
-with lone surrogates. Names that print as the same question mark remain distinct
-in the AST. Schema preview reports these programs as unsupported because the
-S1 catalog stores UTF-8 names. Rust and the pinned Java parser agree on all
-2,136 adversarial verdicts. All 1,061 rejections match on C0, and Java recovers
-the original AST on all 1,075 acceptances and all 8,571 frozen programs.
-A further 114 directed cases matched on verdict, including 11 matched diagnostic
-ranges and 103 formatter round trips. These cases cover ordinary and escaped
-names at the 128-unit limit, hints, SELECT aliases and function calls.
+The approved Java baseline rejects escaped identifiers containing an unpaired
+UTF-16 surrogate during parsing. Both compilers report the first unpaired
+code unit and underline the identifier. Both locate invalid UESCAPE characters
+at the quoted argument. This covers table names, column aliases, compound
+names, hints, custom escapes, and multibyte characters. With the corrected
+pinned parser, all 2,136 adversarial verdicts match. The 1,062 rejections
+match the structured diagnostic policy, and the 1,074 accepted programs retain
+their Java AST after formatting. All 8,571 frozen programs retain their AST
+and their 34,015 formatted submissions are byte-identical to the previous run.
+Another 135 directed cases matched on verdict, with 114 matching rejection
+diagnostics and 21 matching formatter ASTs.
 
 To check observable runtime behavior, pass `--format-sql /path/to/sql2dbsp`
 to `run_p2_runtime.py` in the classic replay below. Use a separate output

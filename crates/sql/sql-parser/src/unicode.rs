@@ -13,31 +13,30 @@ use sqlparser_064::{
 };
 
 pub(super) fn tokens(sql: &str) -> Result<Vec<TokenWithSpan>, ParserError> {
-    tokens_with_dialect(sql, &FelderaDialect)
+    decode_tokens(&raw_tokens(sql, &FelderaDialect)?, |_| {})
 }
 
-pub(super) fn tokens_with_dialect(
+pub(super) fn raw_tokens(
     sql: &str,
     dialect: &dyn Dialect,
 ) -> Result<Vec<TokenWithSpan>, ParserError> {
-    tokenize(sql, dialect, |_| {})
-}
-
-pub(super) fn tokenize(
-    sql: &str,
-    dialect: &dyn Dialect,
-    mut record_unicode_name: impl FnMut(Location),
-) -> Result<Vec<TokenWithSpan>, ParserError> {
-    let tokens = super::string_literals::join_charset_prefixes(
+    Ok(super::string_literals::join_charset_prefixes(
         Tokenizer::new(dialect, sql)
             .with_raw_unicode_literals()
             .tokenize_with_location()?,
-    );
+    ))
+}
+
+/// Decode after placing the tokens in the containing submission or hint.
+pub(super) fn decode_tokens(
+    tokens: &[TokenWithSpan],
+    mut record_unicode_name: impl FnMut(Location),
+) -> Result<Vec<TokenWithSpan>, ParserError> {
     let mut result = Vec::with_capacity(tokens.len());
     let mut index = 0;
     while index < tokens.len() {
         if matches!(tokens[index].token, Token::UnicodeStringLiteral(_)) {
-            index = unicode_literal(&tokens, index, &mut result)?;
+            index = unicode_literal(tokens, index, &mut result)?;
             continue;
         }
         let Some(name) = unicode_name(&tokens[index..]) else {
@@ -45,12 +44,23 @@ pub(super) fn tokenize(
             index += 1;
             continue;
         };
-        let (escape, end) = escape_clause(&tokens, index + 3)?;
+        let (escape, end) = escape_clause(tokens, index + 3)?;
         let mut token = tokens[index].clone();
         token.span.end = tokens[end - 1].span.end;
         token.token = match decode(name, escape) {
             Ok(decoded) => Token::make_word(&decoded, Some('"')),
-            Err(EscapeError::Unpaired(units)) => Token::make_ill_formed_identifier(units),
+            Err(EscapeError::Unpaired(units)) => {
+                let error = char::decode_utf16(units)
+                    .find_map(Result::err)
+                    .expect("invalid UTF-16");
+                return Err(super::diagnostic::located(
+                    format!(
+                        "Illegal identifier literal 'U+{:04X}': unpaired UTF-16 surrogate",
+                        error.unpaired_surrogate()
+                    ),
+                    token.span,
+                ));
+            }
             Err(EscapeError::Malformed(message)) => {
                 return Err(super::diagnostic::located(message, token.span));
             }
@@ -79,14 +89,23 @@ fn escape_clause(tokens: &[TokenWithSpan], end: usize) -> Result<(char, usize), 
             tokens[suffix].span.start,
         ));
     };
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(ch) if chars.next().is_none() && valid_escape(ch) => Ok((ch, index + 1)),
-        _ => Err(super::diagnostic::at(
-            "unsupported or invalid UESCAPE character",
-            span.start,
-        )),
+    let mut units = text.encode_utf16();
+    let single = units.next().filter(|_| units.next().is_none());
+    let Some(ch) = single.and_then(|unit| char::from_u32(u32::from(unit))) else {
+        return Err(super::diagnostic::located(
+            format!("UESCAPE '{text}' must be exactly one character"),
+            *span,
+        ));
+    };
+    if !valid_escape(ch) {
+        return Err(super::diagnostic::located(
+            format!(
+                "UESCAPE '{text}' may not be hex digit, whitespace, plus sign, or double quote"
+            ),
+            *span,
+        ));
     }
+    Ok((ch, index + 1))
 }
 
 fn unicode_literal(
@@ -274,38 +293,25 @@ mod tests {
     }
 
     #[test]
-    fn unpaired_identifier_units_survive_formatting_and_name_comparison() {
-        let sql = r#"CREATE TABLE t(U&"x\D800" INT, U&"x!DC00" UESCAPE '!' INT, "x?" INT, "x�" INT, U&"x!D800" UESCAPE '!' INT)"#;
-        let original = parse(sql);
-        let Statement::CreateTable(table) = &original[0] else {
-            panic!("expected table")
-        };
-        let names: Vec<_> = table.columns.iter().map(|column| &column.name).collect();
-        assert_eq!(names[0], names[4]);
-        assert_eq!(
-            names.iter().collect::<std::collections::HashSet<_>>().len(),
-            4
-        );
-        assert_eq!(
-            names
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            4
-        );
-        assert_eq!(original, parse(&original[0].to_string()));
+    fn unpaired_identifier_reports_the_first_invalid_code_unit() {
+        let sql = r#"SELECT 1 AS U&"!D83D!DE00!DC01!D800" UESCAPE '!'"#;
+        let error = crate::syntax_diagnostic(sql).unwrap().unwrap();
+        assert!(error.message.contains("U+DC01"));
+        let span = error.span.unwrap();
+        assert_eq!(span.start, Location::new(1, 13));
+        assert_eq!(span.end.column as usize, sql.len() + 1);
     }
 
     #[test]
     fn identifier_length_uses_decoded_utf16_in_expressions_calls_and_hints() {
-        let name = format!(r#"U&"{}\D800""#, "😀".repeat(63));
+        let name = format!(r#"U&"{}\D83D\DE00""#, "😀".repeat(63));
         for sql in [
             format!("SELECT {name}"),
             format!("SELECT {name}()"),
             format!("SELECT /*+ H({name}) */ 1"),
         ] {
             assert!(crate::parse(&sql).is_ok(), "{sql}");
-            let overlong = sql.replace(r"\D800", r"ab\D800");
+            let overlong = sql.replace(r"\D83D", r"a\D83D");
             let diagnostic = crate::syntax_diagnostic(&overlong).unwrap().unwrap();
             let span = diagnostic.span.unwrap();
             assert_eq!(span.start.column as usize, overlong.find("U&").unwrap() + 1);

@@ -608,24 +608,23 @@ fn character_set_mismatches_have_located_validation_errors() {
 }
 
 #[test]
-fn preview_preserves_the_distinction_between_unpaired_names_and_question_marks() {
+fn malformed_unicode_identifiers_have_a_located_syntax_error() {
     for sql in [
         r#"CREATE VIEW v AS SELECT 1 AS U&"\D800";"#,
         r#"CREATE TABLE t(U&"\DC00" INT, "?" VARCHAR); CREATE VIEW v AS SELECT "?" FROM t;"#,
         r#"CREATE TYPE x AS (U&"\D800" INT);"#,
         r#"CREATE VIEW v AS SELECT /*+ H(U&"\D800") */ 1;"#,
     ] {
-        assert!(invoke("--check-syntax", sql).status.success(), "{sql}");
+        assert!(!invoke("--check-syntax", sql).status.success(), "{sql}");
         let result: serde_json::Value =
             serde_json::from_slice(&invoke("--preview", sql).stdout).unwrap();
-        assert_eq!(result["status"], "unsupported", "{sql}");
-        assert!(
-            result["reason"]
-                .as_str()
-                .unwrap()
-                .contains("unpaired UTF-16"),
-            "{result}"
-        );
+        assert_eq!(result["status"], "error", "{sql}");
+        let message = &result["messages"][0];
+        assert_eq!(message["error_type"], "Error parsing SQL");
+        let start = sql.find("U&").unwrap();
+        let end = start + sql[start + 3..].find('"').unwrap() + 4;
+        assert_eq!(message["start_column"], start + 1, "{sql}");
+        assert_eq!(message["end_column"], end, "{sql}");
     }
 }
 

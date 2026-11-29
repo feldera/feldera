@@ -132,10 +132,6 @@ public final class ParserProbe {
         Throwable cause = error.getCause();
         // SqlLiteral validates hexadecimal digits and Unicode escapes during
         // parsing, before the validator runs. Match only these resource errors.
-        // SqlParserUtil checks the UESCAPE character without a parser position.
-        if (cause != null && cause.getClass() == CalciteException.class
-                && raisedBy(cause, "org.apache.calcite.sql.parser.SqlParserUtil", "checkUnicodeEscapeChar"))
-            return true;
         if (error.getPos() != null && cause != null
                 && cause.getClass() == org.apache.calcite.sql.validate.SqlValidatorException.class
                 && (RESOURCE.binaryLiteralInvalid().ex().getMessage().equals(cause.getMessage())
@@ -147,7 +143,9 @@ public final class ParserProbe {
             return true;
         return error.getPos() != null && cause != null
                 && cause.getClass() == CalciteException.class
-                && (RESOURCE.illegalMinusDate().ex().getMessage().equals(cause.getMessage())
+                && (raisedBy(cause, "org.apache.calcite.sql.parser.SqlParserUtil", "checkUnicodeEscapeChar")
+                    || raisedBy(cause, "org.dbsp.sqlCompiler.compiler.frontend.parser.UnicodeEscapes", "identifier")
+                    || RESOURCE.illegalMinusDate().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.selectExcludeRequiresStar().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.selectReplaceRequiresStar().ex().getMessage().equals(cause.getMessage())
                     || RESOURCE.illegalQueryExpression().ex().getMessage().equals(cause.getMessage())

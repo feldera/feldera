@@ -87,6 +87,32 @@ public class ParserTests {
     }
 
     @Test
+    public void unicodeEscapeErrorsKeepTheirTokenPositions() throws SqlParseException {
+        for (String prefix : List.of("SELECT U&'text' UESCAPE ", "SELECT 1 AS U&\"x\" UESCAPE ")) {
+            for (String argument : List.of("'ab'", "'٢'", "''", "'😀'")) {
+                SqlParseException error = Assert.assertThrows(SqlParseException.class,
+                        () -> this.getCompiler().parse(prefix + "\n  " + argument));
+                Assert.assertEquals(2, error.getPos().getLineNum());
+                Assert.assertEquals(3, error.getPos().getColumnNum());
+                Assert.assertEquals(2 + argument.length(), error.getPos().getEndColumnNum());
+            }
+        }
+        for (String sql : List.of("CREATE TABLE U&\"t\\D800\" (a INT)",
+                "CREATE VIEW v AS SELECT 1 AS U&\"\\DC00\"",
+                "SELECT t.U&\"!DFFF\" UESCAPE '!' FROM t")) {
+            int start = sql.indexOf("U&");
+            int end = sql.indexOf('"', start + 3) + 1;
+            if (sql.contains("UESCAPE")) end = sql.indexOf("'!'") + 3;
+            SqlParseException error = Assert.assertThrows(SqlParseException.class,
+                    () -> this.getCompiler().parse(sql));
+            Assert.assertTrue(error.getMessage(), error.getMessage().contains("unpaired UTF-16 surrogate"));
+            Assert.assertEquals(start + 1, error.getPos().getColumnNum());
+            Assert.assertEquals(end, error.getPos().getEndColumnNum());
+        }
+        this.getCompiler().parse("CREATE TABLE U&\"t\\D83D\\DE00\" (a INT)");
+    }
+
+    @Test
     public void ddlTest() throws SqlParseException {
         SqlToRelCompiler calcite = this.getCompiler();
         String ddl = "CREATE TABLE T (\n" +

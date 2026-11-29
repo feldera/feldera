@@ -29,7 +29,10 @@ mod values;
 
 pub use table::bind_table_program;
 
-use super::{Failure, SelectItem, Statement as ParsedStatement, Submission, Upstream, unsupported};
+use super::{
+    Failure, SelectItem, Statement as ParsedStatement, Submission, Upstream, parse_failure,
+    unsupported,
+};
 use feldera_sql_rel_model::{
     TypeId,
     catalog::{CatalogSchema, Column, Name},
@@ -62,7 +65,7 @@ pub fn bind_constant_program(
         return Err(unsupported("constant program requires one SQL batch"));
     }
     let sql = submission.sql.trim_end_matches('\n');
-    let parsed = super::parse_for_binding(sql, 0, |_| {})?;
+    let parsed = super::parse_feldera(sql).map_err(parse_failure)?;
     bind_parsed_constant(id, program, &parsed, sql, submission.many)
 }
 
@@ -136,7 +139,8 @@ impl CompilationMode<'_> {
     pub fn bind_sql(self, id: String, source: &str) -> Result<Program, Failure> {
         let sql = source.trim_end_matches('\n');
         let mut starts = Vec::new();
-        let statements = super::parse_for_binding(sql, 0, |loc| starts.push(loc))?;
+        let statements = feldera_sql_parser::parse_at_with_starts(sql, 0, |loc| starts.push(loc))
+            .map_err(parse_failure)?;
         bind_statements(self, id, &statements, &starts, sql, true)
     }
 

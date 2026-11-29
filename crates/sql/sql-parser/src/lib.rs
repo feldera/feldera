@@ -894,8 +894,7 @@ pub fn parse_at_with_starts(
     preceding_lines: u64,
     record_start: impl FnMut(sqlparser_064::tokenizer::Location),
 ) -> Result<Vec<Statement>, ParserError> {
-    let mut unicode_names = Vec::new();
-    let mut tokens = unicode::tokenize(sql, &FelderaDialect, |pos| unicode_names.push(pos))?;
+    let mut tokens = unicode::raw_tokens(sql, &FelderaDialect)?;
     if preceding_lines != 0 {
         for token in &mut tokens {
             if token.span.start.line != 0 {
@@ -924,13 +923,10 @@ pub fn parse_at_with_starts(
             }
         }
     }
+    // DESCRIBE lookahead distinguishes Unicode identifiers from ordinary quoted names.
+    let mut unicode_names = Vec::new();
+    let mut tokens = unicode::decode_tokens(&tokens, |pos| unicode_names.push(pos))?;
     attributes::validate_tokens(&mut tokens)?;
-    // Calcite distinguishes ordinary quoted names from U&"..." in the
-    // DESCRIBE lookahead. Both have the same decoded identifier token.
-    // Each location also belongs to a checked token span above.
-    for name in &mut unicode_names {
-        name.line += preceding_lines;
-    }
     statements::parse_with_starts(tokens, &unicode_names, record_start)
 }
 

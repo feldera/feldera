@@ -197,6 +197,16 @@
                                 <replace file="${project.build.directory}/fmpp-generated/javacc/Parser.jj"
                                          token="&lt;SUBSTITUTE&gt; &lt;LPAREN&gt; sample = StringLiteral()"
                                          value="&lt;SUBSTITUTE&gt; &lt;LPAREN&gt; sample = SampleNameLiteral()"/>
+                                <!-- Locate UESCAPE errors at the argument in both grammar productions.
+                                     Check decoded identifier segments before constructing catalog names. -->
+                                <replace file="${project.build.directory}/fmpp-generated/javacc/Parser.jj"
+                                         failOnNoReplacements="true"
+                                         token="SqlParserUtil.checkUnicodeEscapeChar(s)"
+                                         value="UnicodeEscapes.escapeCharacter(s, getPos())"/>
+                                <replace file="${project.build.directory}/fmpp-generated/javacc/Parser.jj"
+                                         failOnNoReplacements="true"
+                                         token="id = lit.toValue();"
+                                         value="id = UnicodeEscapes.identifier(lit.toValue(), pos);"/>
                                 <copy todir="${project.build.directory}/generated-sources" overwrite="true">
                                     <fileset dir="${project.build.directory}/fmpp-generated">
                                         <different targetdir="${project.build.directory}/generated-sources"

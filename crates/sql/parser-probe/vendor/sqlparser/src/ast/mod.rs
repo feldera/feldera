@@ -267,14 +267,8 @@ impl<T> DerefMut for Parens<T> {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Ident {
-    /// The identifier without quotes. An unpaired UTF-16 surrogate appears as '?' here.
+    /// The value of the identifier without quotes.
     pub value: String,
-    /// Original code units when the name cannot be represented as UTF-8.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub ill_formed_utf16: Option<Box<[u16]>>,
     /// The starting quote if any. Valid quote characters are the single quote,
     /// double quote, backtick, and opening square bracket.
     pub quote_style: Option<char>,
@@ -287,14 +281,11 @@ impl PartialEq for Ident {
         let Ident {
             value,
             quote_style,
-            ill_formed_utf16,
             // exhaustiveness check; we ignore spans in comparisons
             span: _,
         } = self;
 
-        value == &other.value
-            && quote_style == &other.quote_style
-            && ill_formed_utf16 == &other.ill_formed_utf16
+        value == &other.value && quote_style == &other.quote_style
     }
 }
 
@@ -303,14 +294,12 @@ impl core::hash::Hash for Ident {
         let Ident {
             value,
             quote_style,
-            ill_formed_utf16,
             // exhaustiveness check; we ignore spans in hashes
             span: _,
         } = self;
 
         value.hash(state);
         quote_style.hash(state);
-        ill_formed_utf16.hash(state);
     }
 }
 
@@ -327,7 +316,6 @@ impl Ord for Ident {
         let Ident {
             value,
             quote_style,
-            ill_formed_utf16,
             // exhaustiveness check; we ignore spans in ordering
             span: _,
         } = self;
@@ -335,7 +323,6 @@ impl Ord for Ident {
         let Ident {
             value: other_value,
             quote_style: other_quote_style,
-            ill_formed_utf16: other_utf16,
             // exhaustiveness check; we ignore spans in ordering
             span: _,
         } = other;
@@ -344,7 +331,6 @@ impl Ord for Ident {
         value
             .cmp(other_value)
             .then_with(|| quote_style.cmp(other_quote_style))
-            .then_with(|| ill_formed_utf16.cmp(other_utf16))
     }
 }
 
@@ -356,7 +342,6 @@ impl Ident {
     {
         Ident {
             value: value.into(),
-            ill_formed_utf16: None,
             quote_style: None,
             span: Span::empty(),
         }
@@ -371,7 +356,6 @@ impl Ident {
         assert!(quote == '\'' || quote == '"' || quote == '`' || quote == '[');
         Ident {
             value: value.into(),
-            ill_formed_utf16: None,
             quote_style: Some(quote),
             span: Span::empty(),
         }
@@ -384,7 +368,6 @@ impl Ident {
     {
         Ident {
             value: value.into(),
-            ill_formed_utf16: None,
             quote_style: None,
             span,
         }
@@ -398,7 +381,6 @@ impl Ident {
         assert!(quote == '\'' || quote == '"' || quote == '`' || quote == '[');
         Ident {
             value: value.into(),
-            ill_formed_utf16: None,
             quote_style: Some(quote),
             span,
         }
@@ -409,7 +391,6 @@ impl From<&str> for Ident {
     fn from(value: &str) -> Self {
         Ident {
             value: value.to_string(),
-            ill_formed_utf16: None,
             quote_style: None,
             span: Span::empty(),
         }
@@ -420,15 +401,7 @@ pub(crate) fn fmt_ident(
     f: &mut fmt::Formatter,
     value: &str,
     quote_style: Option<char>,
-    ill_formed_utf16: Option<&[u16]>,
 ) -> fmt::Result {
-    if let Some(units) = ill_formed_utf16 {
-        f.write_str("U&\"")?;
-        for unit in units {
-            write!(f, "\\{unit:04X}")?;
-        }
-        return f.write_str("\"");
-    }
     match quote_style {
         Some('[') => write!(f, "[{value}]"),
         Some(q) => {
@@ -441,12 +414,7 @@ pub(crate) fn fmt_ident(
 
 impl fmt::Display for Ident {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt_ident(
-            f,
-            &self.value,
-            self.quote_style,
-            self.ill_formed_utf16.as_deref(),
-        )
+        fmt_ident(f, &self.value, self.quote_style)
     }
 }
 

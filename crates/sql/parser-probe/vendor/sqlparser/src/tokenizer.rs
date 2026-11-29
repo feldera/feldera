@@ -25,7 +25,6 @@
 #[cfg(not(feature = "std"))]
 use alloc::{
     borrow::ToOwned,
-    boxed::Box,
     format,
     string::{String, ToString},
     vec,
@@ -431,24 +430,9 @@ impl Token {
     /// lookup and sets the `Word::keyword` accordingly.
     pub fn make_word(word: &str, quote_style: Option<char>) -> Self {
         Token::Word(Word {
-            ill_formed_utf16: None,
             keyword: keyword_lookup(word, quote_style),
             value: word.to_string(),
             quote_style,
-        })
-    }
-
-    /// Make a quoted identifier from decoded UTF-16 containing an unpaired surrogate.
-    pub fn make_ill_formed_identifier(units: Vec<u16>) -> Self {
-        // Java's UTF-8 output replaces each unpaired surrogate with a question mark.
-        let value = char::decode_utf16(units.iter().copied())
-            .map(|ch| ch.unwrap_or('?'))
-            .collect();
-        Token::Word(Word {
-            keyword: Keyword::NoKeyword,
-            value,
-            ill_formed_utf16: Some(units.into_boxed_slice()),
-            quote_style: Some('"'),
         })
     }
 
@@ -456,7 +440,6 @@ impl Token {
     /// avoiding an extra allocation when the caller already has an owned value.
     fn make_word_owned(word: String, quote_style: Option<char>) -> Self {
         Token::Word(Word {
-            ill_formed_utf16: None,
             keyword: keyword_lookup(&word, quote_style),
             value: word,
             quote_style,
@@ -492,12 +475,6 @@ pub struct Word {
     /// The value of the token, without the enclosing quotes, and with the
     /// escape sequences (if any) processed (TODO: escapes are not handled)
     pub value: String,
-    /// Original code units for a Unicode quoted identifier containing a lone surrogate.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub ill_formed_utf16: Option<Box<[u16]>>,
     /// An identifier can be "quoted" (&lt;delimited identifier> in ANSI parlance).
     /// The standard and most implementations allow using double quotes for this,
     /// but some implementations support other quoting styles as well (e.g. \[MS SQL])
@@ -509,12 +486,7 @@ pub struct Word {
 
 impl fmt::Display for Word {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        crate::ast::fmt_ident(
-            f,
-            &self.value,
-            self.quote_style,
-            self.ill_formed_utf16.as_deref(),
-        )
+        crate::ast::fmt_ident(f, &self.value, self.quote_style)
     }
 }
 
@@ -3192,7 +3164,6 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Word(Word {
                 value: "foo".to_string(),
-                ill_formed_utf16: None,
                 quote_style: None,
                 keyword: Keyword::NoKeyword,
             }),
@@ -3934,7 +3905,6 @@ mod tests {
                 Token::Div,
                 Token::Word(Word {
                     value: "comment".to_string(),
-                    ill_formed_utf16: None,
                     quote_style: None,
                     keyword: Keyword::COMMENT,
                 }),
@@ -4836,14 +4806,12 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Word(Word {
                 value: "table".to_string(),
-                ill_formed_utf16: None,
                 quote_style: None,
                 keyword: Keyword::TABLE,
             }),
             Token::Period,
             Token::Word(Word {
                 value: "_col".to_string(),
-                ill_formed_utf16: None,
                 quote_style: None,
                 keyword: Keyword::NoKeyword,
             }),
@@ -4859,7 +4827,6 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Word(Word {
                 value: "table".to_string(),
-                ill_formed_utf16: None,
                 quote_style: None,
                 keyword: Keyword::TABLE,
             }),
@@ -4867,7 +4834,6 @@ mod tests {
             Token::Period,
             Token::Word(Word {
                 value: "_col".to_string(),
-                ill_formed_utf16: None,
                 quote_style: None,
                 keyword: Keyword::NoKeyword,
             }),
@@ -4909,7 +4875,6 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Word(Word {
                 value: "word".to_string(),
-                ill_formed_utf16: None,
                 quote_style: None,
                 keyword: Keyword::NoKeyword,
             }),
@@ -4930,7 +4895,6 @@ mod tests {
             Token::Whitespace(Whitespace::Space),
             Token::Word(Word {
                 value: "KEY_BLOCK_SIZE".to_string(),
-                ill_formed_utf16: None,
                 quote_style: None,
                 keyword: Keyword::KEY_BLOCK_SIZE,
             }),
@@ -5116,7 +5080,6 @@ mod tests {
         assert_eq!(
             Word {
                 value: "a\"b".to_string(),
-                ill_formed_utf16: None,
                 quote_style: Some('"'),
                 keyword: Keyword::NoKeyword,
             }
@@ -5126,7 +5089,6 @@ mod tests {
         assert_eq!(
             Word {
                 value: "a`b".to_string(),
-                ill_formed_utf16: None,
                 quote_style: Some('`'),
                 keyword: Keyword::NoKeyword,
             }
@@ -5136,7 +5098,6 @@ mod tests {
         assert_eq!(
             Word {
                 value: "a b".to_string(),
-                ill_formed_utf16: None,
                 quote_style: Some('['),
                 keyword: Keyword::NoKeyword,
             }
