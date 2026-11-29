@@ -346,9 +346,9 @@ pub(super) fn append_set(
     program: &mut Program,
     form: RelationForm,
     all: bool,
+    row: TypeId,
     inputs: Vec<u32>,
 ) -> Result<u32, Failure> {
-    let row = program.producers.relations[inputs[0] as usize].row;
     let mut fields = Vec::new();
     for &input in &inputs {
         let ty = program.producers.relations[input as usize].row;

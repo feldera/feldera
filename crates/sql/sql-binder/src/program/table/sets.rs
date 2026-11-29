@@ -3,7 +3,10 @@
 
 use super::{BoundQuery, DeclarationTokens, Failure, bind_select, derived, unsupported};
 use crate::{Select, SetExpr, program::graph::append_set};
-use feldera_sql_rel_model::{ValidationLimits, input_producers::SetKind, program::Program};
+use feldera_sql_rel_model::{
+    TypeId, TypeTable, ValidationLimits, catalog::Name, input_producers::SetKind, program::Program,
+    types::TypeKind,
+};
 use sqlparser_064::ast::{SetOperator, SetQuantifier};
 use std::collections::HashSet;
 
@@ -26,6 +29,60 @@ impl SetOperation {
             _ => return Err(unsupported("expected a positional set operation")),
         };
         Ok(Self { kind, all })
+    }
+
+    /// UNION can return a NULL from any input, INTERSECT only from all inputs,
+    /// and EXCEPT only from its left input. Field names also come from the left.
+    fn merge_fields(
+        self,
+        types: &TypeTable,
+        left: &mut [(Name, TypeId)],
+        right: &[(Name, TypeId)],
+    ) -> Result<(), Failure> {
+        if left.len() != right.len() {
+            return Err(unsupported("set operands have different widths"));
+        }
+        for ((_, lhs), (_, rhs)) in left.iter_mut().zip(right) {
+            let a = &types.types[lhs.0 as usize];
+            let b = &types.types[rhs.0 as usize];
+            if a.kind != b.kind || a.origin != b.origin {
+                return Err(unsupported("set inputs require column type coercion"));
+            }
+            match self.kind {
+                SetKind::Union if b.nullable => *lhs = *rhs,
+                SetKind::Intersect if !b.nullable => *lhs = *rhs,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn append(
+        self,
+        program: &mut Program,
+        inputs: Vec<u32>,
+        fields: &[(Name, TypeId)],
+    ) -> Result<u32, Failure> {
+        // An identity projection can disappear, leaving the original input names
+        // on the relation and the SQL aliases in the validated output schema.
+        let first = program.producers.relations[inputs[0] as usize].row;
+        let mut row = program.table.type_table.types[first.0 as usize].clone();
+        let TypeKind::Row {
+            fields: columns, ..
+        } = &mut row.kind
+        else {
+            return Err(unsupported("set operand requires a row type"));
+        };
+        if columns.len() != fields.len() {
+            return Err(unsupported(
+                "set operand width differs from the validated row",
+            ));
+        }
+        for (col, (_, ty)) in columns.iter_mut().zip(fields) {
+            col.ty = *ty;
+        }
+        let row = crate::program::graph::insert_type(&mut program.table.type_table, row);
+        append_set(program, self.kind.form(), self.all, row, inputs)
     }
 }
 
@@ -105,14 +162,7 @@ fn bind_set(
     let separator = format!("\n{keyword}{quantifier}\n");
     for operand in operands.into_iter().rev() {
         let right = bind(program, operand, tokens, names, depth)?;
-        if !result
-            .fields
-            .iter()
-            .map(|f| f.1)
-            .eq(right.fields.iter().map(|f| f.1))
-        {
-            return Err(unsupported("set inputs require column type coercion"));
-        }
+        operation.merge_fields(&program.table.type_table, &mut result.fields, &right.fields)?;
         inputs.push(right.relation);
         result.warnings.extend(right.warnings);
         result.text.pretty.push_str(&separator);
@@ -132,7 +182,7 @@ fn bind_set(
 
     result.rewritten_project = false;
     result.kind = keyword;
-    result.relation = append_set(program, operation.kind.form(), operation.all, inputs)?;
+    result.relation = operation.append(program, inputs, &result.fields)?;
     Ok(result)
 }
 
@@ -153,20 +203,14 @@ fn literal_set<'a>(
         names,
     )?;
     let mut text = first.text;
-    let fields = first.fields;
+    let mut fields = first.fields;
     let keyword = op.kind.keyword();
     let separator = format!("\n{keyword}{}\n", if op.all { " ALL" } else { "" });
     let mut rows = vec![first.rows.into_literals()?];
     let mut indices = vec![0];
     for select in selects {
         let right = derived::prepare(program, select, tokens, names)?;
-        if !fields
-            .iter()
-            .map(|f| f.1)
-            .eq(right.fields.iter().map(|f| f.1))
-        {
-            return Err(unsupported("set inputs require column type coercion"));
-        }
+        op.merge_fields(&program.table.type_table, &mut fields, &right.fields)?;
         let right_rows = right.rows.into_literals()?;
         indices.push(
             if let Some(index) = rows.iter().position(|left| left.same_rows(&right_rows)) {
@@ -205,7 +249,7 @@ fn literal_set<'a>(
             .map(|rows| rows.append(program))
             .collect::<Result<Vec<_>, _>>()?;
         let inputs = indices.into_iter().map(|i| relations[i]).collect();
-        append_set(program, op.kind.form(), op.all, inputs)?
+        op.append(program, inputs, &fields)?
     };
     Ok(BoundQuery {
         rewritten_project: false,

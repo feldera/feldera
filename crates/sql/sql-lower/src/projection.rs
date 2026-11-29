@@ -341,7 +341,7 @@ impl Projection<'_> {
         let mut body = ids.node("DBSPTupleExpression", &position);
         body["type"] = output_ref.clone();
         body["fields"] = values.into();
-        let closure = parameter.close(ids, output_ref, body, &position)?;
+        let closure = parameter.close(ids, output_ref, body, Some(&position))?;
         Ok(
             json!({"class":"DBSPMapOperator","id":ids.next_operator(),"annotations":[],
             "provenance":{"id":ids.next_origin(),"kind":"LastRel","position":position,"positions":[],"relation":relation},

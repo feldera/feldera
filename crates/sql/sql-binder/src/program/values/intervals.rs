@@ -83,6 +83,6 @@ pub(super) fn bind(
     }
     match inputs.as_slice() {
         [only] => Ok(*only),
-        _ => graph::append_set(program, RelationForm::LogicalUnion, true, inputs),
+        _ => graph::append_set(program, RelationForm::LogicalUnion, true, row, inputs),
     }
 }

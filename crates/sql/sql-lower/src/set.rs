@@ -1,8 +1,11 @@
 //! Lower positional set operations from typed FRel to collection operators.
 
+mod coercion;
+use coercion::SetCoercions;
+
 use super::{
     source_table::{range, Ids},
-    view::{lower_stream, stream_schema, Stream},
+    view::{lower_stream, Stream},
     Error,
 };
 use feldera_sql_ir::{Circuit, NodeId, OperatorKind as Op, OutputPort};
@@ -94,6 +97,7 @@ impl SetQuery<'_> {
         }
         let mut inputs = Vec::with_capacity(producer.inputs.len());
         let mut first_names = Vec::new();
+        let mut schemas = Vec::new();
         for &input in &producer.inputs {
             let row = program.producers.relations[input as usize].row;
             let TypeKind::Row { fields, .. } = &program.table.type_table.types[row.0 as usize].kind
@@ -102,7 +106,7 @@ impl SetQuery<'_> {
             };
             // Input rows retain their own names. The SQL result inherits its
             // names from the left operand, and the view can rename them again.
-            let child = stream_schema(schema, fields)?;
+            let child = super::projection::input_schema(program, input, schema)?;
             let names: Vec<_> = fields.iter().map(|f| f.name.name.as_str()).collect();
             if inputs.is_empty() {
                 first_names = names;
@@ -114,16 +118,42 @@ impl SetQuery<'_> {
                 ));
             }
             inputs.push(self.stream(checkpoint, ids, &child, input)?);
+            schemas.push(child);
         }
         let id = ids.relation(relation);
         let origin = set_origin(kind, &inputs, all, id, ids.plan(relation)?)?;
-        let circuit = &mut checkpoint["circuit"];
-        let multiplicities = if all || kind == SetKind::Union {
-            Multiplicities::new()
+        let distinct_inputs = !all && kind != SetKind::Union;
+        let needs_cast = schemas.iter().any(|input| {
+            input
+                .columns
+                .iter()
+                .map(|c| c.ty)
+                .ne(schema.columns.iter().map(|c| c.ty))
+        });
+        let graph = (distinct_inputs || needs_cast)
+            .then(|| Circuit::from_json(checkpoint["circuit"].clone()))
+            .transpose()?;
+        let multiplicities = if distinct_inputs {
+            stream_multiplicities(graph.as_ref().expect("distinct inputs require a circuit"))?
         } else {
-            let graph = Circuit::from_json(circuit.clone()).map_err(|e| Error(e.to_string()))?;
-            stream_multiplicities(&graph).map_err(|e| Error(e.to_string()))?
+            Multiplicities::new()
         };
+        let generated = checkpoint["next_generated_name"]
+            .as_u64()
+            .ok_or_else(|| Error("missing generated name counter".into()))?;
+        let coercions = if needs_cast {
+            Some(SetCoercions::new(
+                program,
+                ids,
+                schema,
+                &schemas,
+                &inputs,
+                graph.as_ref().expect("coercions require a circuit"),
+            )?)
+        } else {
+            None
+        };
+        let circuit = &mut checkpoint["circuit"];
         let mut writer = SetWriter {
             operators: circuit["allOperators"]
                 .as_array_mut()
@@ -132,11 +162,18 @@ impl SetQuery<'_> {
             relation: origin.clone(),
             intermediate: None,
         };
-        let output = writer.combine(kind, all, &inputs, &multiplicities)?;
+        let mut operands = SetInputs {
+            streams: &inputs,
+            multiplicities,
+            coercions,
+            generated,
+        };
+        let output = writer.combine(kind, all, &mut operands)?;
+        checkpoint["next_generated_name"] = operands.generated.into();
         Ok(Stream {
             select: None,
             operator: output.id.into(),
-            output_type: output.ty.clone(),
+            output_type: json!({"node":output.ty}),
             relation: json!({"ref":id}),
             origin,
         })
@@ -144,9 +181,34 @@ impl SetQuery<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Port<'a> {
+struct Port {
     id: u64,
-    ty: &'a Value,
+    ty: u64,
+}
+
+struct SetInputs<'a> {
+    streams: &'a [Rc<Stream>],
+    multiplicities: Multiplicities,
+    coercions: Option<SetCoercions>,
+    generated: u64,
+}
+
+impl SetInputs<'_> {
+    fn port(
+        &mut self,
+        writer: &mut SetWriter<'_>,
+        index: usize,
+        negate: bool,
+    ) -> Result<Port, Error> {
+        let mut port = writer.input(&self.streams[index], &self.multiplicities)?;
+        if negate {
+            port = writer.operator(Op::Negate, &[port], false);
+        }
+        match &mut self.coercions {
+            Some(coercions) => coercions.apply(writer, port, index, &mut self.generated),
+            None => Ok(port),
+        }
+    }
 }
 
 struct SetWriter<'a> {
@@ -175,7 +237,7 @@ impl SetWriter<'_> {
         provenance(id, last, relation)
     }
 
-    fn emit<'a>(&mut self, op: Op, inputs: &[Port<'a>], provenance: Value) -> Port<'a> {
+    fn emit(&mut self, op: Op, inputs: &[Port], provenance: Value) -> Port {
         let id = self.ids.next_operator();
         let ty = inputs[0].ty;
         let edges: Vec<_> = inputs
@@ -184,23 +246,25 @@ impl SetWriter<'_> {
             .collect();
         self.operators
             .push(json!({"class":op.wire_name(),"id":id,"inputs":edges,
-            "outputType":ty,"annotations":[],"provenance":provenance}));
+            "outputType":{"node":ty},"annotations":[],"provenance":provenance}));
         Port { id, ty }
     }
 
-    fn operator<'a>(&mut self, op: Op, inputs: &[Port<'a>], last: bool) -> Port<'a> {
+    fn operator(&mut self, op: Op, inputs: &[Port], last: bool) -> Port {
         let provenance = self.provenance(last);
         self.emit(op, inputs, provenance)
     }
 
-    fn input<'a>(&mut self, stream: &'a Stream, facts: &Multiplicities) -> Result<Port<'a>, Error> {
+    fn input(&mut self, stream: &Stream, facts: &Multiplicities) -> Result<Port, Error> {
         let id = stream
             .operator
             .as_u64()
             .ok_or_else(|| Error("missing set input operator".into()))?;
         let port = Port {
             id,
-            ty: &stream.output_type,
+            ty: stream.output_type["node"]
+                .as_u64()
+                .ok_or_else(|| Error("missing set stream type".into()))?,
         };
         if facts.is_empty() {
             return Ok(port);
@@ -221,7 +285,7 @@ impl SetWriter<'_> {
 
     /// Retain positive weights for EXCEPT ALL, or emit one copy per positive
     /// weight for EXCEPT DISTINCT. Positive operates on a delta stream.
-    fn difference<'a>(&mut self, inputs: &[Port<'a>], all: bool) -> Port<'a> {
+    fn difference(&mut self, inputs: &[Port], all: bool) -> Port {
         let sum = self.operator(Op::Sum, inputs, false);
         if all {
             let delta = self.operator(Op::Differentiate, &[sum], false);
@@ -232,19 +296,18 @@ impl SetWriter<'_> {
         }
     }
 
-    fn combine<'a>(
+    fn combine(
         &mut self,
         kind: SetKind,
         all: bool,
-        inputs: &'a [Rc<Stream>],
-        facts: &Multiplicities,
-    ) -> Result<Port<'a>, Error> {
-        let first = self.input(&inputs[0], facts)?;
+        inputs: &mut SetInputs<'_>,
+    ) -> Result<Port, Error> {
+        let first = inputs.port(self, 0, false)?;
         if kind == SetKind::Intersect {
             let mut current = first;
-            for stream in &inputs[1..] {
+            for index in 1..inputs.streams.len() {
                 // A intersect B = A minus (A minus B), for sets and multisets.
-                let next = self.input(stream, facts)?;
+                let next = inputs.port(self, index, false)?;
                 let negative = self.operator(Op::Negate, &[next], false);
                 let difference = self.difference(&[current, negative], all);
                 let negative_difference = self.operator(Op::Negate, &[difference], false);
@@ -253,13 +316,8 @@ impl SetWriter<'_> {
             return Ok(current);
         }
         let mut ports = vec![first];
-        for stream in &inputs[1..] {
-            let port = self.input(stream, facts)?;
-            ports.push(if kind == SetKind::Except {
-                self.operator(Op::Negate, &[port], false)
-            } else {
-                port
-            });
+        for index in 1..inputs.streams.len() {
+            ports.push(inputs.port(self, index, kind == SetKind::Except)?);
         }
         if kind == SetKind::Except {
             return Ok(self.difference(&ports, all));

@@ -867,10 +867,26 @@ VALUES_SET_CASES = {
         ("except_all_shared", "(1),(2),(1)", "EXCEPT ALL", "(1),(2),(1)"),
         ("intersect_shared_duplicates", "(1),(1),(2)", "INTERSECT", "(1),(1),(2)"),
         ("intersect_all_shared", "(NULL),(2),(NULL)", "INTERSECT ALL", "(NULL),(2),(NULL)"),
+        ("union_widens_nullability", "(1),(1)", "UNION", "(CAST(NULL AS INT)),(1)"),
+        ("except_filters_nulls", "(1),(2)", "EXCEPT ALL", "(CAST(NULL AS INT)),(1)"),
+        ("except_nullable_left", "(NULL),(2)", "EXCEPT", "(1),(2)"),
+        ("intersect_nullable_left", "(NULL),(1)", "INTERSECT ALL", "(1),(2)"),
         ("time_precision", "(TIME '12:00:00'),(TIME '12:00:00.123')", "UNION ALL",
          "(TIME '12:00:00.12'),(TIME '12:00:00.456')"),
     )
 }
+
+VALUES_SET_CASES.update({
+    "set_multiple_nullable_fields": "CREATE TABLE l(a INT NOT NULL, b VARCHAR NOT NULL, c BIGINT NOT NULL);"
+                                    " CREATE TABLE r(x INT, y VARCHAR, z BIGINT);"
+                                    " CREATE VIEW v AS SELECT * FROM l EXCEPT SELECT * FROM r;",
+    "set_multiple_input_casts": "CREATE TABLE l(a INT NOT NULL); CREATE TABLE r(x INT);"
+                                " CREATE TABLE s(y INT NOT NULL); CREATE VIEW v AS"
+                                " SELECT * FROM l UNION ALL SELECT * FROM r UNION ALL SELECT * FROM s;",
+    "set_mixed_nullability": "CREATE TABLE l(a INT NOT NULL, b VARCHAR);"
+                             " CREATE TABLE r(x INT, y VARCHAR NOT NULL); CREATE VIEW v AS"
+                             " SELECT a AS n, b FROM l INTERSECT ALL SELECT x,y FROM r;",
+})
 
 VALUES_SET_CASES["values_set_shared_chain"] = (
     "CREATE VIEW v AS SELECT * FROM (VALUES (1),(2)) a(x)"

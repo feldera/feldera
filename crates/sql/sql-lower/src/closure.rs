@@ -15,16 +15,16 @@ pub(super) struct RowParameter {
     fields: Vec<ParameterField>,
 }
 
-struct ParameterField {
-    ty: Value,
-    needs_clone: bool,
+#[derive(Clone)]
+pub(super) struct ParameterField {
+    pub(super) ty: Value,
+    pub(super) needs_clone: bool,
 }
 
 impl RowParameter {
     pub(super) fn new(ids: &mut Ids, layout: &RowLayout<'_>, ordinal: u64) -> Result<Self, Error> {
         let position = super::source_table::range(0, 0, 0, 0);
         let tuple = layout.tuple(ids, &position, true);
-        let tuple_ref = reference(&tuple)?;
         let fields = tuple["tupFields"]
             .as_array()
             .expect("constructed tuple")
@@ -37,7 +37,21 @@ impl RowParameter {
                 })
             })
             .collect::<Result<_, Error>>()?;
-        let mut ty = ids.node("DBSPTypeRef", &position);
+        Self::with_tuple(ids, tuple, fields, ordinal, Some(&position))
+    }
+
+    pub(super) fn with_tuple(
+        ids: &mut Ids,
+        tuple: Value,
+        fields: Vec<ParameterField>,
+        ordinal: u64,
+        position: Option<&Value>,
+    ) -> Result<Self, Error> {
+        let tuple_ref = reference(&tuple)?;
+        let mut ty = match position {
+            Some(range) => ids.node("DBSPTypeRef", range),
+            None => ids.generated("DBSPTypeRef"),
+        };
         ty["type"] = tuple;
         ty["mutable"] = false.into();
         ty["code"] = "REF".into();
@@ -66,6 +80,16 @@ impl RowParameter {
         self.ty["type"]["tupFields"][index]["typeArgs"]
             .get(0)
             .ok_or_else(|| Error("expected an array element in the parameter tuple".into()))
+    }
+
+    /// Tuple-cast reduction substitutes a separate variable path for each field.
+    pub(super) fn read_cast_field(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
+        if index != 0 {
+            self.variable = ids.generated("DBSPVariablePath");
+            self.variable["type"] = reference(&self.ty)?;
+            self.variable["variable"] = self.name.clone().into();
+        }
+        self.read_owned(ids, index)
     }
 
     pub(super) fn read_owned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
@@ -116,7 +140,7 @@ impl RowParameter {
         ids: &mut Ids,
         result: Value,
         body: Value,
-        position: &Value,
+        position: Option<&Value>,
     ) -> Result<Value, Error> {
         let mut param = ids.generated("DBSPParameter");
         param["type"] = reference(&self.ty)?;
@@ -126,7 +150,10 @@ impl RowParameter {
         ty["parameterTypes"] = json!([self.ty]);
         ty["code"] = "FUNCTION".into();
         ty["mayBeNull"] = false.into();
-        let mut closure = ids.node("DBSPClosureExpression", position);
+        let mut closure = match position {
+            Some(range) => ids.node("DBSPClosureExpression", range),
+            None => ids.generated("DBSPClosureExpression"),
+        };
         closure["type"] = ty;
         closure["parameters"] = json!([param]);
         closure["body"] = body;

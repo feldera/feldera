@@ -192,6 +192,6 @@ impl Predicate {
                 (result, body)
             }
         };
-        parameter.close(ids, result, body, &self.position)
+        parameter.close(ids, result, body, Some(&self.position))
     }
 }
