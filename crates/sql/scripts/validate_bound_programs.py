@@ -877,6 +877,14 @@ VALUES_SET_CASES = {
 }
 
 VALUES_SET_CASES.update({
+    "set_widens_signed_integer": "CREATE TABLE l(a SMALLINT NOT NULL, b INT);"
+                                 " CREATE TABLE r(x BIGINT, y BIGINT NOT NULL); CREATE VIEW v AS"
+                                 " SELECT t.* FROM l AS t EXCEPT ALL SELECT x,y FROM r;",
+    "set_widens_successive_inputs": "CREATE TABLE l(a SMALLINT); CREATE TABLE r(x INT);"
+                                    " CREATE TABLE s(y BIGINT); CREATE VIEW v AS"
+                                    " SELECT a FROM l UNION ALL SELECT x FROM r UNION ALL SELECT y FROM s;",
+    "set_widens_grouping_key": "CREATE TABLE l(a INT); CREATE TABLE r(x BIGINT); CREATE VIEW v AS"
+                               " SELECT a FROM l GROUP BY a INTERSECT ALL SELECT x FROM r;",
     "set_multiple_nullable_fields": "CREATE TABLE l(a INT NOT NULL, b VARCHAR NOT NULL, c BIGINT NOT NULL);"
                                     " CREATE TABLE r(x INT, y VARCHAR, z BIGINT);"
                                     " CREATE VIEW v AS SELECT * FROM l EXCEPT SELECT * FROM r;",

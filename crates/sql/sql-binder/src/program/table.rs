@@ -381,15 +381,10 @@ fn table_key(table: &sqlparser_064::ast::CreateTable) -> Result<Vec<String>, Fai
         .collect()
 }
 
-fn bind_select(
-    program: &mut Program,
+fn resolve_table(
+    program: &Program,
     select: &crate::Select,
-    tokens: &DeclarationTokens<'_>,
-) -> Result<BoundQuery, Failure> {
-    crate::check_select_clauses(select, true)?;
-    let GroupByExpr::Expressions(groups, _) = &select.group_by else {
-        return Err(unsupported("expected ordinary grouping expressions"));
-    };
+) -> Result<(crate::TableInput, u32, Vec<TableColumn>), Failure> {
     let input =
         projection_input(select, false)?.ok_or_else(|| unsupported("expected a table in FROM"))?;
     let (schema, relation) = program
@@ -413,6 +408,20 @@ fn bind_select(
             ty: col.ty,
         })
         .collect();
+    Ok((input, schema, columns))
+}
+
+fn bind_select(
+    program: &mut Program,
+    select: &crate::Select,
+    tokens: &DeclarationTokens<'_>,
+    casts: Option<&[sets::widen::ColumnCast]>,
+) -> Result<BoundQuery, Failure> {
+    crate::check_select_clauses(select, true)?;
+    let GroupByExpr::Expressions(groups, _) = &select.group_by else {
+        return Err(unsupported("expected ordinary grouping expressions"));
+    };
+    let (input, schema, columns) = resolve_table(program, select)?;
     let columns = columns.as_slice();
     let report_expression_error =
         |failure: Failure| failure.with_compiler_diagnostic(tokens.sql, None);
@@ -437,6 +446,9 @@ fn bind_select(
         )
         .map_err(report_expression_error)?
     };
+    if let Some(casts) = casts {
+        sets::widen::apply(program, &mut projection, casts, tokens, groups.is_empty())?;
+    }
     let predicate = select
         .selection
         .as_ref()

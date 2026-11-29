@@ -1,6 +1,8 @@
 //! Bind positional set operations. The SQL result takes its field names from
 //! the left operand, even when an identity projection disappears from the plan.
 
+pub(super) mod widen;
+
 use super::{BoundQuery, DeclarationTokens, Failure, bind_select, derived, unsupported};
 use crate::{Select, SetExpr, program::graph::append_set};
 use feldera_sql_rel_model::{
@@ -105,7 +107,7 @@ pub(in crate::program) fn bind(
             }
             derived::prepare(program, select, tokens, names)?.append(program)
         }
-        SetExpr::Select(select) => bind_select(program, select, tokens),
+        SetExpr::Select(select) => bind_select(program, select, tokens, None),
         SetExpr::SetOperation {
             op, set_quantifier, ..
         } => {
@@ -155,13 +157,25 @@ fn bind_set(
     }
     let first_scan = program.catalog.tables.len();
 
-    let mut result = bind(program, left, tokens, names, depth)?;
+    operands.push(left);
+    operands.reverse();
+    let casts = widen::infer(program, &operands);
+    let mut bind_operand = |program: &mut Program, i: usize, expr: &SetExpr| match &casts {
+        Some(arms) => bind_select(
+            program,
+            expr.as_select().expect("table SELECT"),
+            tokens,
+            Some(&arms[i]),
+        ),
+        None => bind(program, expr, tokens, names, depth),
+    };
+    let mut result = bind_operand(program, 0, operands[0])?;
     let mut inputs = vec![result.relation];
     let keyword = operation.kind.keyword();
     let quantifier = if operation.all { " ALL" } else { "" };
     let separator = format!("\n{keyword}{quantifier}\n");
-    for operand in operands.into_iter().rev() {
-        let right = bind(program, operand, tokens, names, depth)?;
+    for (i, operand) in operands.into_iter().enumerate().skip(1) {
+        let right = bind_operand(program, i, operand)?;
         operation.merge_fields(&program.table.type_table, &mut result.fields, &right.fields)?;
         inputs.push(right.relation);
         result.warnings.extend(right.warnings);
