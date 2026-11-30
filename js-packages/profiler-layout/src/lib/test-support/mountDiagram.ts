@@ -151,29 +151,113 @@ export const colorDistance = (a: Rgba, b: Rgba): number =>
 // biome-ignore lint/suspicious/noExplicitAny: the cytoscape instance, typed as in `mountDiagram`
 let mountedCy: any
 
+/** Make `cy` the instance that `settle` waits for, and make it draw each element from its own
+ *  texture.
+ *
+ *  Cytoscape can also draw from layer textures, which hold many elements each. The two textures have
+ *  different antialiasing, for example 20% more ink in a chip. For 250 ms after an element changes,
+ *  and until it makes the layer textures, cytoscape draws from the element textures. No timer
+ *  requests a redraw when the 250 ms end, so the canvas can keep either picture. When `getLayers`
+ *  returns null, cytoscape draws from the element textures, as it does at a high zoom. The names are
+ *  from cytoscape 3.35. */
+// biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
+const adoptCy = (cy: any) => {
+  const layerCache = cy.renderer().data.lyrTxrCache
+  if (typeof layerCache.getLayers !== 'function') {
+    throw new Error('cytoscape has no `getLayers` to override: update `adoptCy` for this version')
+  }
+  layerCache.getLayers = () => null
+  mountedCy = cy
+}
+
+/** When an element has no texture at the right resolution, cytoscape can draw it from a texture at
+ *  another resolution and queue the right one. It makes the queued textures in later animation
+ *  frames, but only in a frame that has time left over. So on a busy machine, many frames can pass
+ *  without a draw. After it makes the texture of an element in view, a debounce timer of 100 ms
+ *  requests a redraw (`deqRedrawThreshold`). On a busy machine, this timer can fire much later.
+ *
+ *  `settle` returns after `QUIET_FRAMES` frames that have no draw, no queued texture, and no texture
+ *  made since the last draw. These frames are at least 120 ms apart. This gives other asynchronous
+ *  redraws time to start, for example the redraw after a background image loads. */
+const QUIET_FRAMES = 2
+const QUIET_FRAME_INTERVAL_MS = 120
+
 const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve))
 
-/** Wait 150 ms for the diagram to react to the test, then wait until cytoscape draws the result.
- *  Cytoscape draws on animation frames. A busy machine can delay a frame past any fixed timeout,
- *  and a pixel probe then reads the previous frame. */
+/** The texture caches of the canvas renderer of `cy`: one each for the body, the label, the source
+ *  label and the target label of an element. These are renderer internals of cytoscape 3.35. */
+// biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
+const textureCaches = (cy: any): any[] => {
+  const { eleTxrCache, lblTxrCache, slbTxrCache, tlbTxrCache } = cy.renderer().data
+  return [eleTxrCache, lblTxrCache, slbTxrCache, tlbTxrCache]
+}
+
+interface Box {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+const boxesIntersect = (a: Box, b: Box) =>
+  a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2
+
+/** Wait until the diagram has reacted to the test and cytoscape has drawn the result with its final
+ *  textures. Cytoscape draws on animation frames. A busy machine can delay a frame past any fixed
+ *  timeout, and a pixel probe then reads the previous frame. */
 export const settle = async () => {
-  await new Promise((resolve) => setTimeout(resolve, 150))
   if (!mountedCy) {
+    await new Promise((resolve) => setTimeout(resolve, 150))
     return
   }
-  // Cytoscape requests its frame callback during the previous frame, so its callback runs before
-  // this one. Cytoscape emits `render` after each draw, so a frame without `render` had no draw
-  // pending.
+  const cy = mountedCy
+  const caches = textureCaches(cy)
   let hasDrawn = false
+  let isRedrawPending = false
   const onRender = () => {
     hasDrawn = true
+    isRedrawPending = false
   }
-  mountedCy.on('render', onRender)
-  do {
-    hasDrawn = false
-    await nextFrame()
-  } while (hasDrawn)
-  mountedCy.off('render', onRender)
+  // Cytoscape requests a redraw after it makes the texture of an element in view. This check copies
+  // its `shouldRedraw`.
+  // biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
+  const onDequeue = (requests: Array<{ eles: any[] }>) => {
+    const view = cy.extent()
+    if (
+      requests.some((request) =>
+        request.eles.some((ele) => boxesIntersect(ele.boundingBox(), view))
+      )
+    ) {
+      isRedrawPending = true
+    }
+  }
+  cy.on('render', onRender)
+  for (const cache of caches) {
+    cache.onDequeue(onDequeue)
+  }
+  try {
+    // Cytoscape requests its frame callback during the previous frame, so its callback runs before
+    // this one. A draw thus emits `render` before this frame callback runs.
+    let quietFrames = 0
+    let lastQuietFrame = Number.NEGATIVE_INFINITY
+    while (quietFrames < QUIET_FRAMES) {
+      hasDrawn = false
+      await nextFrame()
+      const now = performance.now()
+      const isQueued = caches.some((cache) => cache.getElementQueue().size() > 0)
+      if (hasDrawn || isRedrawPending || isQueued) {
+        quietFrames = 0
+        lastQuietFrame = Number.NEGATIVE_INFINITY
+      } else if (now - lastQuietFrame >= QUIET_FRAME_INTERVAL_MS) {
+        quietFrames++
+        lastQuietFrame = now
+      }
+    }
+  } finally {
+    cy.off('render', onRender)
+    for (const cache of caches) {
+      cache.offDequeue(onDequeue)
+    }
+  }
 }
 
 /** Mount the diagram over `profile`, wait for its layout, and hand back the cytoscape instance with
@@ -264,7 +348,7 @@ export async function mountDiagram(
     _cyreg: { cy: any }
   }
   let cy = container._cyreg.cy
-  mountedCy = cy
+  adoptCy(cy)
   await settle()
   if (!keepOpeningView) {
     cy.maxZoom(8)
@@ -496,16 +580,20 @@ export async function mountDiagram(
       await rendered.rerender({ ...props, profile: buildModel() })
       await layout
       cy = container._cyreg.cy
-      mountedCy = cy
+      adoptCy(cy)
       await settle()
       return cy
     },
     /** Removes the diagram from the page, but keeps the component mounted. */
-    cleanup: () => wrapper.remove(),
+    cleanup: () => {
+      wrapper.remove()
+      mountedCy = undefined
+    },
     /** Unmounts the component, which disposes the diagram, and removes the diagram from the page. */
     unmount: () => {
       rendered.unmount()
       wrapper.remove()
+      mountedCy = undefined
     }
   }
 }
