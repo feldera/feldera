@@ -70,7 +70,7 @@ use feldera_types::completion_token::{
     CompletionStatusArgs, CompletionStatusResponse, CompletionTokenResponse,
 };
 use feldera_types::config::{
-    DynamicConfig, PipelineIdentity, SyncConfig, ignored::ignored_settings,
+    DynamicConfig, PipelineIdentity, SyncConfig, parse_pipeline_config,
 };
 use feldera_types::coordination::{
     AdHocScan, CheckpointOutputAssignment, CheckpointOutputAssignmentQuery, CoordinationActivate,
@@ -1440,7 +1440,7 @@ fn parse_config_with_deferred_logging(
     let string = read_config_file_as_string(path, deferred_logging)?;
     // The rejected token can be a credential: keep the category and the
     // position, not the value.
-    let mut config: PipelineConfig = serde_json::from_str(&string).map_err(|e| {
+    let (mut config, ignored) = parse_pipeline_config(&string).map_err(|e| {
         ControllerError::pipeline_config_parse_error(&format!(
             "configuration file '{}' must be JSON: {} (line {}, column {})",
             path.display(),
@@ -1450,16 +1450,14 @@ fn parse_config_with_deferred_logging(
         ))
     })?;
 
-    if let Ok(value) = serde_json::from_str(&string) {
-        for setting in ignored_settings::<PipelineConfig>(&value) {
-            deferred_logging.push(
-                Level::WARN,
-                format!(
-                    "Ignoring pipeline configuration setting '{setting}', which this version \
+    for setting in ignored {
+        deferred_logging.push(
+            Level::WARN,
+            format!(
+                "Ignoring pipeline configuration setting '{setting}', which this version \
 of the pipeline does not recognize (it may be misspelled, or newer than this pipeline)."
-                ),
-            );
-        }
+            ),
+        );
     }
 
     // This is run in the pipeline process itself, so on a multihost deployment every

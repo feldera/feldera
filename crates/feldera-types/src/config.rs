@@ -50,6 +50,8 @@ use utoipa::openapi::{ObjectBuilder, OneOfBuilder, Ref, RefOr, Schema, SchemaTyp
 
 pub mod dev_tweaks;
 pub mod ignored;
+mod json_file;
+pub use json_file::parse_pipeline_config;
 pub use dev_tweaks::DevTweaks;
 
 const DEFAULT_MAX_PARALLEL_CONNECTOR_INIT: u64 = 10;
