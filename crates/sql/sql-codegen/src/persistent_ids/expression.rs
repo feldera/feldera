@@ -3,7 +3,7 @@ mod control;
 mod scalar;
 
 use crate::{expression::Printer, text, types::rust_type};
-use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, NodeId, TypeKind};
+use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, Node, NodeId, TypeKind};
 use std::fmt::Write;
 
 fn newline(out: &mut String, depth: usize) {
@@ -93,6 +93,110 @@ fn tuple(
     Ok(true)
 }
 
+fn field(
+    edit: &CircuitEditor,
+    node: &Node,
+    depth: usize,
+    borrowed: bool,
+    out: &mut String,
+) -> Result<bool, Error> {
+    let source = node.edge("expression")?;
+    let source_ty = edit.expression_type(edit.expression(source)?)?;
+    let index = node
+        .data("fieldNo")
+        .and_then(|n| n.as_u64())
+        .ok_or_else(|| Error::new("missing tuple field index"))?;
+    let ty = edit.type_id(node.edge("type")?)?;
+    if !render(edit, source, depth, out)? {
+        return Ok(false);
+    }
+    if !edit.nullable(source_ty)? {
+        write!(out, ".{index}").unwrap();
+        if !borrowed && edit.nullable(ty)? {
+            out.push_str(".as_ref()");
+            if !edit.requires_clone(ty)? {
+                out.push_str(".cloned()");
+            }
+        }
+        return Ok(true);
+    }
+    let Some(column) = edit
+        .node(source_ty.into())?
+        .edges("tupFields")?
+        .get(index as usize)
+        .copied()
+    else {
+        return Err(Error::new("field outside nullable tuple"));
+    };
+    if edit.expr_kind(edit.expression(source)?)? != Expr::Field {
+        out.push_str(".as_ref()");
+    }
+    newline(out, depth + 1);
+    if edit.nullable(edit.type_id(column)?)? {
+        write!(out, ".and_then(|x| x.{index}").unwrap();
+        out.push_str(if edit.requires_clone(ty)? && !borrowed {
+            ".as_ref()"
+        } else {
+            ".clone()"
+        });
+    } else {
+        out.push_str(".map(|x| ");
+        if edit.requires_clone(ty)? {
+            out.push('&');
+        }
+        write!(out, "x.{index}").unwrap();
+    }
+    out.push(')');
+    Ok(true)
+}
+
+fn array(edit: &CircuitEditor, id: NodeId, depth: usize, out: &mut String) -> Result<bool, Error> {
+    let node = edit.node(id)?;
+    let ty = edit.type_id(node.edge("type")?)?;
+    if node.field("data").is_none() {
+        let Ok(none) = Printer::new(edit.circuit()).null_literal(ty.into()) else {
+            return Ok(false);
+        };
+        out.push_str(&none);
+        return Ok(true);
+    }
+    let nullable = edit.nullable(ty)?;
+    if nullable {
+        out.push_str("Some(");
+    }
+    let elements = node.edges("data")?;
+    if elements.is_empty() {
+        let [element] = edit.node(ty.into())?.edges("typeArgs")?[..] else {
+            return Err(Error::new("array requires an element type"));
+        };
+        let Ok(element) = rust_type(edit.circuit(), element) else {
+            return Ok(false);
+        };
+        write!(out, "Arc::new(Vec::<{element}>::new())").unwrap();
+    } else {
+        out.push_str("Arc::new(vec!(");
+        let multiline = elements.len() > 1;
+        let inner = depth + usize::from(multiline);
+        for element in elements {
+            if multiline {
+                newline(out, inner);
+            }
+            if !render(edit, element, inner, out)? {
+                return Ok(false);
+            }
+            out.push(',');
+        }
+        if multiline {
+            newline(out, depth);
+        }
+        out.push_str("))");
+    }
+    if nullable {
+        out.push(')');
+    }
+    Ok(true)
+}
+
 /// Return false when this expression has no byte-exact rendering yet. The caller
 /// discards the partial preimage and leaves this operator's ID unset.
 pub(super) fn render(
@@ -109,6 +213,7 @@ pub(super) fn render(
     match kind {
         Expr::Closure => return closure(edit, id, depth, out),
         Expr::Tuple | Expr::RawTuple => return tuple(edit, id, kind == Expr::RawTuple, depth, out),
+        Expr::Array => return array(edit, id, depth, out),
         Expr::Block => return control::block(edit, node, depth, out),
         Expr::If => return control::conditional(edit, node, depth, out),
         Expr::MinMax => {
@@ -189,25 +294,17 @@ pub(super) fn render(
             }
             out.push(')');
         }
-        Expr::Field => {
-            let source = node.edge("expression")?;
-            if edit.nullable(edit.expression_type(edit.expression(source)?)?)? {
-                return Ok(false);
+        Expr::Field => return field(edit, node, depth, false, out),
+        Expr::Borrow => {
+            out.push('&');
+            if node.data("mut").and_then(|v| v.as_bool()) == Some(true) {
+                out.push_str("mut ");
             }
-            if !render(edit, source, depth, out)? {
-                return Ok(false);
+            let value = node.edge("expression")?;
+            if edit.expr_kind(edit.expression(value)?)? == Expr::Field {
+                return field(edit, edit.node(value)?, depth, true, out);
             }
-            let index = node
-                .data("fieldNo")
-                .and_then(|n| n.as_u64())
-                .ok_or_else(|| Error::new("missing tuple field index"))?;
-            write!(out, ".{index}").unwrap();
-            if edit.nullable(ty()?)? {
-                out.push_str(".as_ref()");
-                if !edit.requires_clone(ty()?)? {
-                    out.push_str(".cloned()");
-                }
-            }
+            return render(edit, value, depth, out);
         }
         Expr::Deref => {
             out.push_str("(*");
@@ -236,7 +333,9 @@ pub(super) fn render(
         Expr::EqualityComparator => return child("comparator", depth, out),
         Expr::ZSet if node.array_fields("data")?.is_empty() => out.push_str("zset!()"),
         Expr::IndexedZSet => out.push_str("indexed_zset!()"),
-        Expr::BoolLiteral
+        Expr::NullLiteral
+        | Expr::VoidLiteral
+        | Expr::BoolLiteral
         | Expr::I8Literal
         | Expr::I16Literal
         | Expr::I32Literal
@@ -249,4 +348,43 @@ pub(super) fn render(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feldera_sql_ir::Circuit;
+    use serde_json::json;
+
+    #[test]
+    fn nullable_tuple_access_preserves_the_reference_printers_borrowing() -> Result<(), Error> {
+        let circuit = Circuit::from_json(json!({
+            "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[]
+        }))?;
+        let (circuit, roots) = circuit.with_inner_roots([json!({
+            "class":"DBSPTypeTuple", "id":1, "code":"TUPLE", "mayBeNull":true,
+            "tupFields":[
+                {"class":"DBSPTypeInteger","id":2,"code":"INT32","signed":true,"width":32,"mayBeNull":true},
+                {"class":"DBSPTypeString","id":3,"code":"STRING","precision":-1,"fixed":false,"mayBeNull":true},
+                {"class":"DBSPTypeInteger","id":4,"code":"INT32","signed":true,"width":32,"mayBeNull":false}
+            ]
+        })])?;
+        let mut edit = CircuitEditor::new(circuit);
+        let row = edit.named_variable(edit.type_id(roots[0])?, "row")?;
+        let copy = edit.tuple_field(row, 0)?;
+        let string = edit.tuple_field(row, 1)?;
+        let borrowed = edit.borrow_value(string)?;
+        let required = edit.tuple_field(row, 2)?;
+        for (value, expected) in [
+            (copy, "row.as_ref()\n    .and_then(|x| x.0.clone())"),
+            (string, "row.as_ref()\n    .and_then(|x| x.1.as_ref())"),
+            (borrowed, "&row.as_ref()\n    .and_then(|x| x.1.clone())"),
+            (required, "row.as_ref()\n    .map(|x| x.2)"),
+        ] {
+            let mut actual = String::new();
+            assert!(render(&edit, value.into(), 0, &mut actual)?);
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
 }

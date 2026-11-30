@@ -92,6 +92,37 @@ pub(crate) fn cast_operand_name(ty: &Node, include_interval_units: bool) -> Resu
     Ok(name)
 }
 
+/// SQL runtime overload and optional length arguments used by a scalar cast.
+pub(super) fn scalar_cast(
+    target: &Node,
+    source: &Node,
+) -> Result<(String, Option<(i64, bool)>), Error> {
+    let function = format!(
+        "cast_to_{}_{}{}",
+        cast_operand_name(target, true)?,
+        // Casts within one interval family truncate to the destination unit.
+        cast_operand_name(source, source.class() != target.class())?,
+        decimal_args([target, source])?,
+    );
+    let width = if matches!(
+        target.inner_kind(),
+        Some(InnerKind::Type(TypeKind::String | TypeKind::Binary))
+    ) {
+        let precision = target
+            .data("precision")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| Error::new("missing cast precision"))?;
+        let fixed = target
+            .data("fixed")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| Error::new("missing cast fixedness"))?;
+        Some((precision, fixed))
+    } else {
+        None
+    };
+    Ok((function, width))
+}
+
 pub(super) type Locations = std::cell::RefCell<Vec<(i32, i32)>>;
 
 pub(super) struct Printer<'a> {
@@ -553,29 +584,11 @@ impl Printer<'_> {
                     node(self.circuit, n.edge("source")?)?.edge("type")?,
                 )?;
                 let dest = node(self.circuit, target)?;
-                let dims = decimal_args([dest, source])?;
-                let extra = if dest.inner_kind().is_some_and(|k| {
-                    matches!(k, InnerKind::Type(TypeKind::String | TypeKind::Binary))
-                }) {
-                    let precision = dest
-                        .data("precision")
-                        .and_then(|v| v.as_i64())
-                        .ok_or_else(|| Error::new("missing cast precision"))?;
-                    let fixed = dest
-                        .data("fixed")
-                        .and_then(|v| v.as_bool())
-                        .ok_or_else(|| Error::new("missing cast fixedness"))?;
-                    format!(", {precision}, {fixed}")
-                } else {
-                    String::new()
-                };
-                Ok(format!(
-                    "cast_to_{}_{}{dims}({}{extra})",
-                    cast_operand_name(dest, true)?,
-                    // Casting within one interval family truncates by the destination unit.
-                    cast_operand_name(source, source.class() != dest.class())?,
-                    child("source")?
-                ))
+                let (function, width) = scalar_cast(dest, source)?;
+                let extra = width
+                    .map(|(precision, fixed)| format!(", {precision}, {fixed}"))
+                    .unwrap_or_default();
+                Ok(format!("{function}({}{extra})", child("source")?))
             }
             Expr::Binary | Expr::TimeAddSub | Expr::ConditionalIncrement => self.binary(n, kind),
             _ => Err(Error::new(format!(

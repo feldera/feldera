@@ -81,9 +81,8 @@ impl Printer<'_> {
                 runtime_name(self.circuit, left_type_id)?,
                 runtime_name(self.circuit, right_type_id)?
             ),
-            "IS_DISTINCT" | "MAX_NULL_WINS" | "EQ" | "NEQ" | "GT" | "LT" | "GTE" | "LTE" => {
-                nullable_overload(opcode, left_ty, right_ty)?
-            }
+            "COALESCE" | "IS_DISTINCT" | "MAX_NULL_WINS" | "EQ" | "NEQ" | "GT" | "LT" | "GTE"
+            | "LTE" => nullable_overload(opcode, left_ty, right_ty)?,
             "ARRAY_CONVERT" => format!(
                 "array_map{}{}",
                 argument_suffix(left_ty)?,

@@ -418,6 +418,57 @@ fn ranking_keeps_sort_columns_in_the_index_and_only_emits_requested_values() {
 }
 
 #[test]
+fn scalar_projection_stream_ids_match_the_reference() {
+    // Each ID comes from the map closure in the direct incremental Java circuit.
+    let cases = [
+        (
+            "CREATE TABLE t(s VARCHAR, i BIGINT NOT NULL, v DECIMAL(7,3), d DATE);
+             CREATE VIEW vv AS SELECT CAST(s AS INTEGER) AS c1, CAST(i AS VARCHAR(9)) AS c2,
+             CAST(v AS DECIMAL(4,2)) AS c3, CAST(d AS VARCHAR) AS c4 FROM t;",
+            "696ed57f0224ab352f1a6559768007f41e77fa2df49e2f088bacbabd8f40efcd",
+        ),
+        (
+            "CREATE TABLE t(a INT, b INT, p BOOLEAN);
+             CREATE VIEW vv AS SELECT ARRAY[a,b] AS items,
+             CASE WHEN p THEN ARRAY[a] ELSE CAST(NULL AS INT ARRAY) END AS u,
+             COALESCE(a,b) AS first_value_col FROM t;",
+            "23f0bd154105ef4ae1b8571786c1671c527a3e17272d7088f04509b5098bce58",
+        ),
+        (
+            "CREATE TABLE t(id BIGINT NOT NULL, vals BIGINT ARRAY, label VARCHAR);
+             CREATE VIEW vv AS SELECT id, CASE WHEN CARDINALITY(vals)=0 THEN NULL ELSE vals END AS vals,
+             COALESCE(label,'') AS label FROM t;",
+            "a10e971f0f0af97dfc9dbd40d1bfeec1103c6d41d259ea6005315e167b3c35bf",
+        ),
+    ];
+    for (query, expected) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let sql = temp.path().join("query.sql");
+        fs::write(&sql, query).unwrap();
+        let dir = temp.path().join("out");
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&dir)
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report = read_json(&dir.join("dataflow.json"));
+        let map = report["mir"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|op| op["operation"] == "map")
+            .unwrap();
+        assert_eq!(map["persistent_id"], expected, "{query}");
+    }
+}
+
+#[test]
 fn input_stream_ids_match_the_reference_storage_layouts() {
     // Direct Java --gen2 -i --alltables produces these Merkle roots.
     let cases = [

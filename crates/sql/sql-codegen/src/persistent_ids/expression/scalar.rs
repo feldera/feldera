@@ -1,6 +1,6 @@
 //! Exact spelling of scalar expressions inside persistent-ID closures.
 use super::{newline, text, Printer};
-use crate::expression::{cast_operand_name, quoted_literal};
+use crate::expression::{quoted_literal, scalar_cast};
 use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, Node, TypeKind};
 use std::fmt::Write;
 
@@ -19,7 +19,9 @@ pub(super) fn render(
             let lazy = matches!(opcode, "AND" | "OR");
             if !matches!(
                 opcode,
-                "EQ" | "NEQ"
+                "COALESCE"
+                    | "EQ"
+                    | "NEQ"
                     | "GT"
                     | "LT"
                     | "GTE"
@@ -38,7 +40,11 @@ pub(super) fn render(
             let Ok(function) = Printer::new(edit.circuit()).binary_function(node, kind) else {
                 return Ok(false);
             };
-            write!(out, "{function}(").unwrap();
+            out.push_str(&function);
+            if opcode == "COALESCE" {
+                out.push('!');
+            }
+            out.push('(');
             newline(out, depth + 1);
             if !child("left", depth + 1, out)? {
                 return Ok(false);
@@ -76,20 +82,16 @@ pub(super) fn render(
                 return Ok(false);
             };
             let source = input_type("source")?;
-            if edit.type_kind(edit.type_id(target)?)? != TypeKind::Integer
-                || edit.type_kind(source)? != TypeKind::Integer
-            {
+            let Ok((function, width)) = scalar_cast(edit.node(target)?, edit.node(source.into())?)
+            else {
                 return Ok(false);
-            }
-            write!(
-                out,
-                "cast_to_{}_{}(",
-                cast_operand_name(edit.node(target)?, false)?,
-                cast_operand_name(edit.node(source.into())?, false)?
-            )
-            .unwrap();
+            };
+            write!(out, "{function}(").unwrap();
             if !child("source", depth, out)? {
                 return Ok(false);
+            }
+            if let Some((precision, fixed)) = width {
+                write!(out, ",{precision},{fixed}").unwrap();
             }
             out.push(')');
         }
