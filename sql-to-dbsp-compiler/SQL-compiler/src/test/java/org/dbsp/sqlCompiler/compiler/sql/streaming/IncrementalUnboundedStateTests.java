@@ -96,6 +96,20 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
     }
 
     @Test
+    public void nonIncrementalProgram() {
+        // The compiler reports unbounded state only for incremental circuits: the program
+        // of tableLateness gives no warning when the compilation is not incremental
+        CompilerOptions options = this.testOptions();
+        options.languageOptions.incrementalize = false;
+        DBSPCompiler compiler = new DBSPCompiler(options);
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE orders(id INT, customer INT, ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR);
+                """ + UNBOUNDED_JOIN);
+        compiler.getFinalCircuit(false);
+        this.assertUnboundedStateWarnings(compiler, "");
+    }
+
+    @Test
     public void silenced() {
         this.assertNoUnboundedStateWarnings("""
                 SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON;

@@ -194,8 +194,11 @@ public class CircuitOptimizer extends Passes {
         this.add(new OptimizeWithGraph(compiler, g -> new CloneOperatorsWithFanout(compiler, g)));
         this.add(new LinearPostprocessRetainKeys(compiler));
         this.add(new ExpandIndexedInputs(compiler));
-        // Needs the GC operators of MonotoneAnalyzer and the primary-key indexes of ExpandIndexedInputs
-        this.add(new FindUnboundedState(compiler));
+        // Needs the GC operators of MonotoneAnalyzer and the primary-key indexes of ExpandIndexedInputs.
+        // Only an incremental compilation reports unbounded state
+        if (options.languageOptions.incrementalize) {
+            this.add(new FindUnboundedState(compiler));
+        }
         this.add(new Conditional(compiler, new InsertWeightValidation(compiler),
                 this.compiler.metadata::enforcePositiveInputs));
         this.add(new OptimizeWithGraph(compiler, g -> new FilterJoinVisitor(compiler, g)));
