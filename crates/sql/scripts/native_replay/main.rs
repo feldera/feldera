@@ -3,6 +3,7 @@ mod record;
 use native_pipeline::udf_bindings;
 
 use anyhow::{bail, ensure, Context, Result};
+use dbsp::circuit::{CircuitConfig, CircuitStorageConfig, Mode, StorageConfig};
 use dbsp::typed_batch::IndexedZSetReader;
 use feldera_sql_native::{engine, runtime::Program};
 use feldera_sqllib::Timestamp;
@@ -70,24 +71,57 @@ fn collect(ports: &engine::Ports, schema: &ProgramSchema, updates: &mut Updates)
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [bundle, fixture, clock] = args.as_slice() else {
-        bail!("expected BUNDLE TRANSACTIONS.json CLOCK")
+    let [bundle, fixture, clock, extra @ ..] = args.as_slice() else {
+        bail!("expected BUNDLE TRANSACTIONS.json CLOCK [CHECKPOINT_AFTER STORAGE_DIR]")
     };
     let bundle = PathBuf::from(bundle);
     let schema: ProgramSchema =
         serde_json::from_reader(BufReader::new(File::open(bundle.join("schema.json"))?))?;
     let steps: Vec<Step> = serde_json::from_reader(BufReader::new(File::open(fixture)?))?;
     ensure!(!steps.is_empty(), "empty native replay");
+    let checkpoint = match extra {
+        [] => None,
+        [count, directory] => {
+            let count: usize = count.to_str().context("invalid checkpoint step")?.parse()?;
+            ensure!(
+                (1..steps.len()).contains(&count),
+                "checkpoint must fall between transactions"
+            );
+            Some((count, PathBuf::from(directory)))
+        }
+        _ => bail!("expected both CHECKPOINT_AFTER and STORAGE_DIR"),
+    };
     let names: BTreeSet<_> = steps.iter().flat_map(|step| step.expected.keys()).collect();
     let empty: Updates = names
         .into_iter()
         .map(|name| (name.clone(), Vec::new()))
         .collect();
-    // SAFETY: this local benchmark opens the bundle produced by sql2dbsp for this host.
-    let mut program =
-        unsafe { Program::load(&bundle.join(format!("circuit.{}", env::consts::DLL_EXTENSION)))? };
-    udf_bindings::bind(&mut program)?;
-    let (mut circuit, ports) = engine::start(Arc::new(program), 1usize.into())?;
+    let start = |initial| -> Result<_> {
+        let mut config = CircuitConfig::with_workers(1);
+        if let Some((_, path)) = &checkpoint {
+            let storage = CircuitStorageConfig::for_config(
+                StorageConfig {
+                    path: path
+                        .to_str()
+                        .context("storage path must be UTF-8")?
+                        .to_owned(),
+                    cache: Default::default(),
+                },
+                Default::default(),
+            )?
+            .with_init_checkpoint(initial);
+            config = config
+                .with_mode(Mode::Persistent)
+                .with_storage(Some(storage));
+        }
+        // SAFETY: this local benchmark opens the bundle produced by sql2dbsp for this host.
+        let mut program = unsafe {
+            Program::load(&bundle.join(format!("circuit.{}", env::consts::DLL_EXTENSION)))?
+        };
+        udf_bindings::bind(&mut program)?;
+        engine::start(Arc::new(program), config)
+    };
+    let (mut circuit, mut ports) = start(None)?;
     let mut rows = empty.clone();
     if let Some(input) = ports.inputs.get("now") {
         use feldera_sql_native::{runtime::udf::UdfValue, Value};
@@ -117,6 +151,17 @@ fn main() -> Result<()> {
         circuit.transaction()?;
         collect(&ports, &schema, &mut rows)?;
         transcript.push(std::mem::replace(&mut rows, empty.clone()));
+        if checkpoint
+            .as_ref()
+            .is_some_and(|(step, _)| *step == transcript.len())
+        {
+            let saved = circuit.checkpoint().run()?;
+            circuit
+                .kill()
+                .map_err(|_| anyhow::anyhow!("native worker failed before restore"))?;
+            drop(ports);
+            (circuit, ports) = start(Some(saved.uuid))?;
+        }
     }
     circuit
         .kill()

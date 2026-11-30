@@ -99,7 +99,8 @@ def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLO
     transcript = []
     with ExitStack() as stack:
         log = stack.enter_context((directory / "server.log").open("xb"))
-        proc = subprocess.Popen([executable.resolve(), "--config-file", config.resolve(), "--initial", "running",
+        proc = subprocess.Popen([executable.resolve(), "--bind-address", "127.0.0.1",
+                                 "--config-file", config.resolve(), "--initial", "running",
                                  "--deployment-id", str(uuid.uuid4()), *engine_args],
                                 cwd=directory, stdout=log, stderr=log)
         try:

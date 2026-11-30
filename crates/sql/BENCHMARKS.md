@@ -182,6 +182,10 @@ python3 crates/sql/scripts/benchmark_native_pipeline.py --source "$SQL" "$RESULT
 replay writes `verified.json` and the complete row changes in `transcript.json`.
 To rerun transactions against the same compiled circuit, replace `--source "$SQL"`
 with `--bundle "$RESULTS/bundle"` and choose a fresh output directory.
+Use `--checkpoint-after N` to run the first N transactions in persistent mode,
+save a DBSP checkpoint, reload the native library and its UDF bindings, and
+restore the circuit before the next transaction. The replay checks updates on
+both sides of the restart. The output directory retains the checkpoint.
 
 For a fresh comparison with direct Java, run the multi-crate benchmark
 with `--backend cranelift`. Both compilers consume the same SQL and UDF sources.
@@ -242,8 +246,11 @@ other compiler jobs ran. The 2,471,681,312-byte executable and the Cranelift
 pipeline returned identical full rows and error streams for all six transactions.
 
 Direct Java generated the full incremental classic workspace in 1,077.86
-seconds. All 16,291 files matched the separately emitted workspace submitted
-to Cargo. In Gen-2 mode Java took 1,014.26 seconds with 16.66 GiB peak RSS.
+seconds. A second compilation with the profiler enabled took 769.43 seconds.
+All 16,291 generated files, the schema and the diagnostics matched the
+workspace submitted to Cargo. Two direct Java profiler captures differed in
+three SQL source ranges on one flat-map operator. In Gen-2 mode Java took
+1,014.26 seconds with 16.66 GiB peak RSS.
 It emitted 495,730,200 bytes of optimized circuit JSON, 121,554,488 bytes of
 dataflow, 3,923,914 bytes of schema, and 4,193,430,875 bytes of diagnostics.
 Forge loaded all 54,722 operators with the workload UDF library. These times
@@ -252,11 +259,25 @@ full output checks described above.
 
 The Forge server ran a separate five-UDF insert/retract fixture on both
 compilers' Gen-2 outputs. Their circuits, schemas, diagnostics, dataflow
-reports, and transactions matched. On the WORKER driving-table slice the
-servers agreed on all six transactions and all 22 persistent IDs.
-Operator order and six operators' SQL origins differed. On the full Java
+reports, and transactions matched. On 2026-12-01 revision `220ac4b18`
+matched direct Java on the WORKER driving-table slice. The canonical Gen-2
+circuit, schema, diagnostics and complete profiler report agreed, including
+all 22 persistent IDs and SQL origins. Forge replayed six transactions on
+both artifacts and returned identical output changes. On the full Java
 graph the Forge server reached runtime construction and rejected the first
 `DBSPNestedOperator`. The full-workload Forge result above covers IR loading.
+
+On that same slice, the Cranelift runtime checkpointed after updates to both
+driving tables, reloaded the bundle, and completed the remaining four
+transactions. All six transactions matched the uninterrupted Java classic
+server's transcript. Its schema, diagnostics and profiler report also matched.
+
+Three larger branches feeding the WORKER output compiled with both Gen-2
+compilers at the same revision. For branches with 24, 80 and 170 SQL
+declarations, Java emitted 83, 270 and 631 operators and Rust emitted
+100, 345 and 869. The canonical circuits, schemas, diagnostics and profiler
+reports differed on each branch. These runs do not establish equivalent
+optimizer workloads for a full compiler speed comparison.
 
 ## Repeated Nexmark queries, 2026-11-29
 

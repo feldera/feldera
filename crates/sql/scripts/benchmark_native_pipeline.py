@@ -58,10 +58,15 @@ def build_native(out, bundle, cache, udf, udf_toml, *, source=None, driver=None)
     return result
 
 
-def replay_native(out, executable, bundle, fixture, steps, clock):
+def replay_native(out, executable, bundle, fixture, steps, clock, *, checkpoint_after=None):
     names = {name for step in steps for name in step["expected"]}
+    command = [executable, bundle, fixture, clock]
+    if checkpoint_after is not None:
+        storage = out / "checkpoint-state"
+        storage.mkdir()
+        command.extend([str(checkpoint_after), storage])
     with (out / "replay.log").open("xb") as log, (out / "transcript.json").open("xb") as rows:
-        execution = timed([executable, bundle, fixture, clock], log, stdout=rows)
+        execution = timed(command, log, stdout=rows)
     transcript = read_records((out / "transcript.json").read_bytes())
     if len(transcript) != len(steps):
         raise ValueError("Native replay did not complete every transaction")
@@ -70,19 +75,25 @@ def replay_native(out, executable, bundle, fixture, steps, clock):
         for name in rows:
             rows[name] = checked_rows(rows[name], None)
     (out / "transcript.json").write_text(record_json(transcript) + "\n")
-    return transcript, {"transactions": len(steps), "replay_ns": execution.elapsed_ns,
-                        "replay_peak_rss_bytes": execution.peak_rss_bytes}
+    stats = {"transactions": len(steps), "replay_ns": execution.elapsed_ns,
+             "replay_peak_rss_bytes": execution.peak_rss_bytes}
+    if checkpoint_after is not None:
+        stats["checkpoint_after"] = checkpoint_after
+    return transcript, stats
 
 
 def benchmark(args):
     steps = read_steps(args.replay)
+    if args.checkpoint_after is not None and not 0 < args.checkpoint_after < len(steps):
+        raise ValueError("--checkpoint-after must leave at least one transaction before and after restore")
     out = args.output
     out.mkdir()
     fixed = {"clock": args.replay_clock, "replay_sha256": file_digest(args.replay),
              "udf_sha256": file_digest(args.udf) if args.udf else None,
              "udf_toml_sha256": file_digest(args.udf_toml) if args.udf_toml else None,
              "platform": platform.platform(), "rustc": subprocess.check_output(["rustc", "-Vv"], text=True),
-             "profile": "release", "build_target": str(args.build_target.resolve())}
+             "profile": "release", "build_target": str(args.build_target.resolve()),
+             "checkpoint_after": args.checkpoint_after}
     bundle = args.bundle or out / "bundle"
     if args.source:
         fixed.update(sql_sha256=file_digest(args.source), compiler_sha256=file_digest(args.driver))
@@ -90,7 +101,8 @@ def benchmark(args):
     result = build_native(out, bundle, args.build_target, args.udf, args.udf_toml,
                           source=args.source, driver=args.driver)
     transcript, replay_stats = replay_native(out, result["host"]["executable"], bundle,
-                                             args.replay, steps, args.replay_clock)
+                                             args.replay, steps, args.replay_clock,
+                                             checkpoint_after=args.checkpoint_after)
     if args.reference_transcript:
         expected = read_records(args.reference_transcript.read_bytes())
         if record_json(transcript) != record_json(expected):
@@ -111,6 +123,8 @@ if __name__ == "__main__":
     cli.add_argument("--udf", type=Path)
     cli.add_argument("--udf-toml", type=Path)
     cli.add_argument("--replay", type=Path, required=True)
+    cli.add_argument("--checkpoint-after", type=int, metavar="N",
+                     help="checkpoint after N transactions and reload the circuit before processing the rest")
     cli.add_argument("--replay-clock", default=DEFAULT_REPLAY_CLOCK)
     cli.add_argument("--reference-transcript", type=Path, help="compare every output field with a classic replay")
     args = cli.parse_args()
