@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+import tomllib
 
 from run_p2_runtime import TEMPLATE, file_hash, standalone_manifest
 
@@ -57,13 +58,13 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         shutil.copyfile(TEMPLATE.parents[1] / "Cargo.lock", project / "Cargo.lock")
         # The manager seeds a fresh workspace with the runtime lock. Cargo adds
         # the generated, query-specific packages when resolving the workspace.
-        commands = [("build", ["--workspace"], [])]
+        main = "feldera_pipe_sql_pipeline_main"
         if bin_rustc_args:
-            # Build every generated library, including any not referenced by main.
-            # Apply linker options only to the server, keeping dependency builds identical.
-            main = "feldera_pipe_sql_pipeline_main"
-            commands = [("build", ["--workspace", "--lib"], []),
-                        ("rustc", ["--locked", "-p", main, "--bin", main], ["--", *bin_rustc_args])]
+            # Resolve features with the server present. A preliminary --lib build
+            # can compile all operators again when the server enables more features.
+            command = ("rustc", ["-p", main, "--bin", main], ["--", *bin_rustc_args])
+        else:
+            command = ("build", ["--workspace"], [])
         generated = {p.resolve() for p in project.glob("crates/*/Cargo.toml")}
         install_udf(project / "crates" / "feldera_pipe_sql_pipeline_globals" / "src", udf, udf_toml)
     else:
@@ -71,7 +72,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         for output, source in (("circuit.rs", "lib.rs"), ("stubs.rs", "stubs.rs")):
             shutil.copyfile(artifacts / output, project / "src" / source)
         flags = ["--locked", "--features", "catalog", "--bin", "sql_pipeline"]
-        commands = [("rustc", flags, ["--", *bin_rustc_args])] if bin_rustc_args else [("build", flags, [])]
+        command = ("rustc", flags, ["--", *bin_rustc_args]) if bin_rustc_args else ("build", flags, [])
         generated = {(project / "Cargo.toml").resolve()}
         if udf:
             shutil.copyfile(udf, project / "src" / "udf.rs")
@@ -79,51 +80,66 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
     log = work_dir / "cargo.jsonl"
     diagnostics = work_dir / "cargo.stderr"
     invocations = []
-    with log.open("xb") as stream, diagnostics.open("xb") as errors:
-        for subcommand, flags, extra in commands:
-            command = ["cargo", subcommand, "--offline", *flags, "--profile", profile, "--manifest-path", manifest,
-                       "--target-dir", target_dir, "--message-format=json-render-diagnostics", *extra]
-            invoked = time.perf_counter_ns()
-            result = subprocess.run(command, env={**os.environ, "CARGO_INCREMENTAL": "0",
-                                    "CARGO_BUILD_BUILD_DIR": str(shared_build_dir.resolve())}, stdout=stream, stderr=errors)
-            finished = time.perf_counter_ns()
-            invocations.append({"command": list(map(str, command)), "wall_ns": finished - invoked,
-                                "exit_code": result.returncode})
-            (work_dir / "cargo-timing.json").write_text(json.dumps(invocations, indent=2) + "\n")
-            if result.returncode:
-                raise RuntimeError(f"cargo {subcommand} exited with {result.returncode}. See {diagnostics}")
     built = set()
     executables = []
-    libraries = 0
-    rebuilt_dependencies = 0
+    libraries = set()
     dependencies = set()
-    with log.open() as stream:
-        for line in stream:
-            record = json.loads(line)
-            if record["reason"] != "compiler-artifact":
-                continue
-            package = Path(record["manifest_path"]).resolve()
-            if package in generated:
-                if record["fresh"] and package in built:
-                    # The server consumes the libraries built by the first invocation.
+    rebuilt_dependencies = 0
+
+    def invoke(subcommand, flags, extra):
+        nonlocal rebuilt_dependencies
+        argv = ["cargo", subcommand, "--offline", *flags, "--profile", profile, "--manifest-path", manifest,
+                "--target-dir", target_dir, "--message-format=json-render-diagnostics", *extra]
+        with log.open("ab") as stream, diagnostics.open("ab") as errors:
+            offset = stream.tell()
+            invoked = time.perf_counter_ns()
+            result = subprocess.run(argv, env={**os.environ, "CARGO_INCREMENTAL": "0",
+                                    "CARGO_BUILD_BUILD_DIR": str(shared_build_dir.resolve())}, stdout=stream, stderr=errors)
+            finished = time.perf_counter_ns()
+        invocations.append({"command": list(map(str, argv)), "wall_ns": finished - invoked,
+                            "exit_code": result.returncode})
+        (work_dir / "cargo-timing.json").write_text(json.dumps(invocations, indent=2) + "\n")
+        if result.returncode:
+            raise RuntimeError(f"cargo {subcommand} exited with {result.returncode}. See {diagnostics}")
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            for line in stream:
+                record = json.loads(line)
+                if record["reason"] != "compiler-artifact":
                     continue
-                if record["fresh"]:
-                    raise ValueError(f"Cargo reused the measured pipeline target: {record['target']['name']}")
-                built.add(package)
-                if "bin" in record["target"]["kind"]:
-                    executables.append(Path(record["executable"]))
-                elif "lib" in record["target"]["kind"]:
-                    libraries += 1
-            else:
-                dependencies.add((record["package_id"], record["target"]["name"], tuple(sorted(record["features"]))))
-                rebuilt_dependencies += int(not record["fresh"])
-    if built != generated or libraries == 0 or len(executables) != 1:
+                package = Path(record["manifest_path"]).resolve()
+                if package in generated:
+                    if record["fresh"] and package not in built:
+                        raise ValueError(f"Cargo reused the measured pipeline target: {record['target']['name']}")
+                    built.add(package)
+                    if "bin" in record["target"]["kind"]:
+                        executables.append(Path(record["executable"]))
+                    elif "lib" in record["target"]["kind"]:
+                        libraries.add(package)
+                else:
+                    dependencies.add((record["package_id"], record["target"]["name"], tuple(sorted(record["features"]))))
+                    rebuilt_dependencies += int(not record["fresh"])
+        return finished
+
+    finished = invoke(*command)
+    missing = sorted(generated - built)
+    if template is None and bin_rustc_args and missing:
+        # Build only the libraries the server did not reach. Selecting the
+        # whole workspace again can rebuild its transitive dependencies with
+        # a different feature set.
+        flags = ["--locked", "--lib"]
+        for path in missing:
+            with path.open("rb") as package_manifest:
+                name = tomllib.load(package_manifest)["package"]["name"]
+            flags.extend(["-p", name])
+        finished = invoke("build", flags, [])
+    if built != generated or not libraries or len(executables) != 1:
         raise ValueError(f"Incomplete pipeline build: missing crates {generated - built}, binaries {executables}")
     executable = executables[0].resolve()
     if not executable.is_relative_to(target_dir.resolve()) or not executable.is_file():
         raise ValueError(f"Missing pipeline executable at {executable}")
     return finished, {"cargo_build_ns": finished - start, "rebuilt_dependency_artifacts": rebuilt_dependencies,
-                      "generated_crates": len(built), "generated_library_targets": libraries,
+                      "generated_crates": len(built), "generated_library_targets": len(libraries),
                       "executable_bytes": executable.stat().st_size, "lock_sha256": file_hash(project / "Cargo.lock"),
                       "runtime_dependencies_sha256": hashlib.sha256(json.dumps(sorted(dependencies)).encode()).hexdigest(),
                       "executable": str(executable)}
