@@ -377,10 +377,15 @@ impl StepJournal for Journal {
 
     fn write(&self, record: &StepMetadata) -> Result<(), StepError> {
         let path = self.path.clone().join(format!("{}.bin", record.step));
+        // Write structs as maps, with field names.  As arrays, a field that is
+        // skipped when it is unset moves the fields after it, and the record
+        // does not decode.  `read` decodes both forms.
         let mut data = FBuf::new();
-        rmp_serde::encode::write(&mut data, record).map_err(|error| StepError::EncodeError {
-            path: self.path.as_ref().into(),
-            error,
+        rmp_serde::encode::write_named(&mut data, record).map_err(|error| {
+            StepError::EncodeError {
+                path: self.path.as_ref().into(),
+                error,
+            }
         })?;
         // Commit before returning: a step is replayable only if its journal
         // record survives a crash, and `write` alone leaves the record in the
@@ -513,7 +518,7 @@ mod tests {
     };
     use feldera_storage::StoragePath;
     use feldera_types::checkpoint::CheckpointMetadata;
-    use feldera_types::config::{FileBackendConfig, PipelineConfig};
+    use feldera_types::config::{FileBackendConfig, InputEndpointConfig, PipelineConfig};
     use feldera_types::constants::{CHECKPOINT_FILE_NAME, STATE_FILE, STATUS_FILE, STEPS_FILE};
     use serde_json::json;
     use tempfile::TempDir;
@@ -781,6 +786,58 @@ mod tests {
             assert_eq!(&journal.read(expected.step).unwrap().unwrap(), expected);
         }
         assert_eq!(journal.read(records.len() as u64).unwrap(), None);
+    }
+
+    /// A record of `step` that adds a `file_input` endpoint with the transport
+    /// config `config`.
+    fn record_adding_file_input(step: u64, config: serde_json::Value) -> StepMetadata {
+        let endpoint: InputEndpointConfig = serde_json::from_value(json!({
+            "stream": "t",
+            "transport": { "name": "file_input", "config": config },
+            "format": { "name": "csv" }
+        }))
+        .unwrap();
+        StepMetadata {
+            add_inputs: HashMap::from([("file".to_string(), endpoint)]),
+            ..record(step)
+        }
+    }
+
+    /// A record that adds an endpoint whose config skips an unset field reads
+    /// back as written.  `FileInputConfig` skips `buffer_size` when it is
+    /// unset, and `follow` comes after it.
+    #[test]
+    fn journal_record_with_a_skipped_config_field_reads_back() {
+        init_test_logger();
+        let tempdir = TempDir::new().unwrap();
+        let journal = journal_in(&tempdir);
+        let records = [
+            record_adding_file_input(0, json!({ "path": "input.csv" })),
+            record_adding_file_input(1, json!({ "path": "input.csv", "follow": true })),
+            record_adding_file_input(2, json!({ "path": "input.csv", "buffer_size": "64Ki" })),
+        ];
+        for record in &records {
+            journal.write(record).unwrap();
+            assert_eq!(&journal.read(record.step).unwrap().unwrap(), record);
+        }
+    }
+
+    /// A record that a version before named fields wrote, with structs as
+    /// arrays, still reads, so that its journal replays after an upgrade.
+    #[test]
+    fn journal_reads_a_record_with_structs_as_arrays() {
+        init_test_logger();
+        let tempdir = TempDir::new().unwrap();
+        let journal = journal_in(&tempdir);
+        // As arrays, only a config that sets every skippable field round-trips.
+        let record = record_adding_file_input(
+            5,
+            json!({ "path": "input.csv", "buffer_size": "64Ki", "follow": true }),
+        );
+        let encoded = rmp_serde::to_vec(&record).unwrap();
+        std::fs::create_dir_all(tempdir.path().join("journal")).unwrap();
+        std::fs::write(tempdir.path().join("journal/5.bin"), encoded).unwrap();
+        assert_eq!(journal.read(5).unwrap().unwrap(), record);
     }
 
     /// A step is replayable only if its record survives a crash, and a backend's `write`
