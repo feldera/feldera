@@ -6,6 +6,36 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn filtered_aggregate_join_key_keeps_the_reference_origin_sequence() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("query.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE a(k INT, flag BOOLEAN);
+         CREATE TABLE b(k INT);
+         CREATE VIEW v AS SELECT b.k FROM b JOIN
+         (SELECT k FROM a GROUP BY k HAVING NOT BOOL_OR(flag)) g ON b.k = g.k;",
+    )
+    .unwrap();
+    let dir = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&dir)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report = read_json(&dir.join("dataflow.json"));
+    let index = &report["mir"]["s5"];
+    assert_eq!(index["operation"], "flat_map_index");
+    // Direct Java folds the join's non-null key test into HAVING before
+    // applying the aggregate projection that supplies the index.
+    assert_eq!(index["calcite"], serde_json::json!({
+        "seq": [{"final": 4}, {"partial": 6}, {"partial": 3}]
+    }));
+}
+
+#[test]
 fn narrowing_two_joins_keeps_each_changed_index_at_its_reader() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("joins.sql");

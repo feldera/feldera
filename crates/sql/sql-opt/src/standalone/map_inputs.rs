@@ -1,5 +1,7 @@
 //! Inline row projections before their single reader so that source column
 //! analysis can see through aliases and intermediate tuples.
+mod null_guards;
+
 use crate::{
     compose_projection, is_map_projection,
     stream_rewrites::{body_members, place_insertions},
@@ -58,7 +60,7 @@ pub(super) fn total_projection(edit: &CircuitEditor, function: NodeId) -> Result
 }
 
 pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<bool, Error> {
-    check_scalar(edit, root, ColumnUse::Evaluated)
+    check_scalar(edit, root, ColumnUse::Evaluated, |_| Ok(false))
 }
 
 #[derive(PartialEq)]
@@ -67,7 +69,12 @@ enum ColumnUse {
     Discarded,
 }
 
-fn check_scalar(edit: &CircuitEditor, root: NodeId, usage: ColumnUse) -> Result<bool, Error> {
+fn check_scalar(
+    edit: &CircuitEditor,
+    root: NodeId,
+    usage: ColumnUse,
+    present: impl Fn(NodeId) -> Result<bool, Error>,
+) -> Result<bool, Error> {
     let mut pending = vec![root];
     let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
@@ -125,7 +132,7 @@ fn check_scalar(edit: &CircuitEditor, root: NodeId, usage: ColumnUse) -> Result<
             {
                 true
             }
-            Expr::Cast => usage == ColumnUse::Discarded || infallible_cast(edit, node)?,
+            Expr::Cast => usage == ColumnUse::Discarded || infallible_cast(edit, node, &present)?,
             Expr::Unwrap => has_fallback(edit, node.edge("expression")?)?,
             kind => kind.is_numeric_literal(),
         };
@@ -137,10 +144,14 @@ fn check_scalar(edit: &CircuitEditor, root: NodeId, usage: ColumnUse) -> Result<
     Ok(true)
 }
 
-fn infallible_cast(edit: &CircuitEditor, cast: &Node) -> Result<bool, Error> {
+fn infallible_cast(
+    edit: &CircuitEditor,
+    cast: &Node,
+    present: &impl Fn(NodeId) -> Result<bool, Error>,
+) -> Result<bool, Error> {
     let source = edit.expression_type(edit.expression(cast.edge("source")?)?)?;
     let target = edit.type_id(cast.edge("type")?)?;
-    if edit.nullable(source)? && !edit.nullable(target)? {
+    if edit.nullable(source)? && !edit.nullable(target)? && !present(cast.edge("source")?)? {
         return Ok(false);
     }
     if edit.same_type_ignoring_nullability(source, target)? {
@@ -190,7 +201,7 @@ fn can_prune_scalar_columns(
         } else {
             ColumnUse::Discarded
         };
-        if !check_scalar(edit, id, usage)? {
+        if !check_scalar(edit, id, usage, |_| Ok(false))? {
             return Ok(false);
         }
     }
@@ -392,7 +403,10 @@ pub(super) fn fuse(
             .next()
             .ok_or_else(|| Error::new("projection has no input"))?;
         // The intermediate stream can consolidate rows before the reader runs.
-        if !total_projection(&edit, after)?
+        let reader_is_total = total_projection(&edit, after)?
+            || !indexed_input
+                && null_guards::total_on_filtered_rows(&edit, input.operator, before, after)?;
+        if !reader_is_total
             || !(total_projection(&edit, before)?
                 || !indexed_input && can_prune_scalar_columns(&edit, before, after)?)
         {
