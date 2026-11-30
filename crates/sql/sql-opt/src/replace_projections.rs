@@ -275,21 +275,39 @@ pub fn replace_common_projections(
     apply(CircuitEditor::new(circuit), state, next)
 }
 
-/// Keep a single, narrower source stream when all branches read only part of its row.
-pub(super) fn share_source_columns(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
-    let groups = crate::common_projections::source_projections(&circuit)?;
+/// Project the union of columns read by branches sharing an output stream.
+pub(super) fn share_columns(
+    circuit: Circuit,
+    next: &mut u64,
+    producer: Op,
+    can_move_reader: impl Fn(&CircuitEditor, NodeId) -> Result<bool, Error>,
+) -> Result<Circuit, Error> {
+    let groups = crate::common_projections::row_projections(&circuit, producer)?;
     if groups.is_empty() {
         return Ok(circuit);
+    }
+    let mut edit = CircuitEditor::new(circuit);
+    let mut eligible = Vec::new();
+    'groups: for group in groups {
+        for &reader in &group.readers {
+            let function = edit.node(NodeId::Outer(reader))?.edge("function")?;
+            if !can_move_reader(&edit, function)? {
+                continue 'groups;
+            }
+        }
+        eligible.push(group);
+    }
+    if eligible.is_empty() {
+        return Ok(edit.circuit().clone());
     }
     let mut state = Replacements {
         outputs: HashMap::new(),
         inputs: HashMap::new(),
-        origin: circuit.provenance()?.empty_relation()?,
+        origin: edit.circuit().provenance()?.empty_relation()?,
         narrowed: HashMap::new(),
         widths: BTreeMap::new(),
     };
-    let mut edit = CircuitEditor::new(circuit);
-    for closure in crate::common_projections::closures(&mut edit, next, groups)? {
+    for closure in crate::common_projections::closures(&mut edit, next, eligible)? {
         let map = if closure.original_output_size.is_some() {
             &mut state.outputs
         } else {

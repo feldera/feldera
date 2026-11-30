@@ -793,6 +793,29 @@ fn gen2_prunes_unused_columns_on_both_sides_of_union_all() {
 }
 
 #[test]
+fn shared_join_indexes_retain_fields_used_by_either_branch() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("shared-join.sql");
+    fs::write(&sql, "CREATE TABLE t(k INT, a INT, b INT, c INT);
+        CREATE TABLE u(k INT);
+        CREATE LOCAL VIEW j AS SELECT t.* FROM t JOIN u ON t.k=u.k;
+        CREATE VIEW v AS SELECT a AS d FROM j WHERE b>0 UNION ALL SELECT b AS d FROM j;").unwrap();
+    let artifacts = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2").arg(&artifacts).arg(sql).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let schema = read_json(&artifacts.join("schema.json"));
+    let unused: Vec<_> = schema["inputs"][0]["fields"].as_array().unwrap()
+        .iter().filter(|f| f["unused"] == true).map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(unused, ["c"]);
+    let report = read_json(&artifacts.join("dataflow.json"));
+    let join = report["mir"].as_object().unwrap().values()
+        .find(|op| op["operation"] == "join_balanced").unwrap();
+    // Direct Java preserves both branch values in this join's state layout.
+    assert_eq!(join["persistent_id"], "5e287ec3820ce89412930bf2c6e24617085e63241b6acdac8cb2eaea62968b30");
+}
+
+#[test]
 fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("filters.sql");

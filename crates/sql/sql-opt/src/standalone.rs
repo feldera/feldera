@@ -70,6 +70,15 @@ fn narrow_snapshot_inputs(
     let circuit = map_inputs::project_sums(circuit, next)?;
     let circuit = join_inputs::narrow(circuit, next, warnings)?;
     let circuit = map_inputs::fuse(circuit, next, all_tables, warnings)?;
+    // A shared join needs every field used by any branch. A separate map per
+    // branch cannot push that common layout into the join's two indexes.
+    let circuit = input_usage::trim_shared_join_filters(circuit, next)?;
+    let circuit = crate::replace_projections::share_columns(
+        circuit,
+        next,
+        Op::StreamJoin,
+        map_inputs::total_projection,
+    )?;
     let circuit = map_inputs::split_reader_projections(circuit, next)?;
     let circuit = join_inputs::narrow(circuit, next, warnings)?;
     let circuit = input_usage::trim_projected_filters(circuit, next, warnings)?;
@@ -152,7 +161,10 @@ fn project_filtered_inputs(
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, Error> {
     let circuit = input_usage::trim_filters_after(circuit, next, &[Op::SourceMultiset])?;
-    let circuit = crate::replace_projections::share_source_columns(circuit, next)?;
+    let circuit =
+        crate::replace_projections::share_columns(circuit, next, Op::SourceMultiset, |_, _| {
+            Ok(true)
+        })?;
     // Predicate pushdown can repeat a projection. Preserve errors in projections
     // evaluated on rows that the pushed predicate would discard.
     let (circuit, messages) =

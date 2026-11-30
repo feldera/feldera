@@ -123,10 +123,10 @@ pub fn common_projections(circuit: &Circuit) -> Result<Vec<CommonProjection>, Er
     })
 }
 
-pub(super) fn source_projections(circuit: &Circuit) -> Result<Vec<CommonProjection>, Error> {
+pub(super) fn row_projections(circuit: &Circuit, kind: Op) -> Result<Vec<CommonProjection>, Error> {
     let mut sites = candidates(circuit)?;
     sites.retain(|&producer, readers| {
-        circuit.node(producer).and_then(|op| op.operator_kind()) == Some(Op::SourceMultiset)
+        circuit.node(producer).and_then(|op| op.operator_kind()) == Some(kind)
             && readers.iter().all(|&id| {
                 matches!(
                     circuit.node(id).and_then(|op| op.operator_kind()),

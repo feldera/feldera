@@ -107,7 +107,16 @@ pub(super) fn trim_filters_after(
     next: &mut u64,
     producers: &[Op],
 ) -> Result<Circuit, Error> {
-    Ok(trim_filters_once(circuit, next, producers)?.0)
+    Ok(trim_filters_once(circuit, next, |kind, _| producers.contains(&kind))?.0)
+}
+
+/// Expose the fields needed by a filtered branch before taking the union
+/// of the fields read by all branches of a shared snapshot join.
+pub(super) fn trim_shared_join_filters(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    Ok(trim_filters_once(circuit, next, |kind, readers| {
+        kind == Op::StreamJoin && readers > 1
+    })?
+    .0)
 }
 
 /// Pushing a projection through one filter can expose unused columns at an
@@ -119,7 +128,7 @@ pub(super) fn trim_projected_filters(
 ) -> Result<Circuit, Error> {
     let mut circuit = super::map_inputs::fuse(circuit, next, true, warnings)?;
     loop {
-        let (trimmed, changed) = trim_filters_once(circuit, next, &[Op::Map])?;
+        let (trimmed, changed) = trim_filters_once(circuit, next, |kind, _| kind == Op::Map)?;
         if !changed {
             return Ok(trimmed);
         }
@@ -130,7 +139,7 @@ pub(super) fn trim_projected_filters(
 fn trim_filters_once(
     circuit: Circuit,
     next: &mut u64,
-    producers: &[Op],
+    eligible: impl Fn(Op, usize) -> bool,
 ) -> Result<(Circuit, bool), Error> {
     let members = body_members(&circuit)?;
     let readers = super::projection_readers(&circuit, &members)?;
@@ -147,13 +156,13 @@ fn trim_filters_once(
         if node.operator_kind() != Some(Op::Filter) || readers.get(&filter) != Some(&1) {
             continue;
         }
-        if node
-            .inputs()
-            .next()
-            .and_then(|p| circuit.node(p.operator))
-            .and_then(|n| n.operator_kind())
-            .is_some_and(|kind| producers.contains(&kind))
-        {
+        if node.inputs().next().is_some_and(|port| {
+            let producer = port.operator;
+            circuit
+                .node(producer)
+                .and_then(Node::operator_kind)
+                .is_some_and(|kind| eligible(kind, readers.get(&producer).copied().unwrap_or(0)))
+        }) {
             candidates.insert(id);
         }
     }
