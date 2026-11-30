@@ -392,7 +392,8 @@ impl<'a> Command<'a> {
                 let incremental = input["options"]["languageOptions"]["incrementalize"]
                     .as_bool()
                     .ok_or("missing S3 incrementalize option")?;
-                let graph = feldera_sql_ir::Circuit::from_checkpoint_json(input["circuit"].take())?;
+                let graph = feldera_sql_ir::Circuit::from_checkpoint_json(input["circuit"].take())?
+                    .with_program_settings(&input["settings"])?;
                 output.write_all(
                     feldera_sql_codegen::rust_handles(&graph, incremental)?.as_bytes(),
                 )?;

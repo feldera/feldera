@@ -207,6 +207,7 @@ impl CircuitEditor {
         writer.node(self.circuit().root, 0)?;
         let mut circuit = wire::validated(self.circuit().root, writer.nodes)?;
         circuit.live_relations = self.circuit().live_relations;
+        circuit.physical_settings = self.circuit().physical_settings;
         Ok(CircuitRewrite {
             circuit,
             rebuilt_inputs,

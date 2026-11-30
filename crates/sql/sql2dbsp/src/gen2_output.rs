@@ -77,6 +77,7 @@ pub(super) fn compile(
         .as_str()
         .ok_or("missing weight variable")?;
     let (graph, warnings) = feldera_sql_opt::optimize_gen2(graph, &mut next, weight)?;
+    let graph = feldera_sql_codegen::annotate_table_ids(graph)?;
     let entries = metadata["diagnostics"]["messages"]
         .as_array_mut()
         .ok_or("missing diagnostics")?;

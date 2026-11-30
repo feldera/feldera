@@ -46,6 +46,28 @@ pub fn optimize_gen2(
     let circuit = delta_streams(aggregates.circuit, next, true)?;
     let circuit = crate::remove_constant_filters(circuit, next)?;
     let circuit = crate::propagate_empty_sources(circuit, next)?;
+    // The public schema already identifies keyed tables. Avoid a full
+    // expression traversal for large append-only or unkeyed workloads.
+    let has_keys = circuit
+        .root()
+        .data("metadata")
+        .and_then(|m| m["inputs"].as_array())
+        .is_some_and(|tables| {
+            tables.iter().any(|t| {
+                t["primary_key"]
+                    .as_array()
+                    .is_some_and(|keys| !keys.is_empty())
+            })
+        });
+    let circuit = if has_keys {
+        let options = crate::IndexOptions {
+            dedup_keys: true,
+            lazy_upsert: circuit.physical_settings().lazy_upsert,
+        };
+        crate::expand_indexed_inputs(circuit, options, next)?
+    } else {
+        circuit
+    };
     let circuit = crate::remove_deindex_operators(circuit, next)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
     let circuit = lower_functions(circuit, next, true, &mut warnings)?;

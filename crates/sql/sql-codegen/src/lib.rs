@@ -5,6 +5,8 @@ mod declarations;
 mod expression;
 mod handles;
 pub use handles::{rust_handles, workspace::compile as compile_workspace};
+mod table_ids;
+pub use table_ids::annotate_table_ids;
 mod types;
 mod udf;
 
@@ -107,7 +109,7 @@ pub fn compile_rust_handles_with_profile(
     incremental: bool,
 ) -> Result<String, Error> {
     let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
-    let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
+    let mut editor = feldera_sql_ir::CircuitEditor::new(annotate_table_ids(circuit)?);
     let declarations = udf::write_sql_functions(&mut editor, &mut next)?;
     handles::emit_handles(editor.circuit(), Some(&declarations), incremental)
 }

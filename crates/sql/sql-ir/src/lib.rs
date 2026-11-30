@@ -24,6 +24,8 @@ pub use live::FullSnapshotRequired;
 mod mir;
 pub use feldera_sql_source::numeric_text;
 mod operator;
+mod settings;
+pub use settings::PhysicalSettings;
 pub mod provenance;
 mod wire;
 pub use wire::LiveCircuitDecoder;
@@ -323,6 +325,7 @@ impl<T: Clone> DerefMut for Shared<T> {
 
 #[derive(Clone, Debug)]
 pub struct Circuit {
+    physical_settings: PhysicalSettings,
     // A live optimizer request can refer to relation snapshots held by its JVM caller.
     live_relations: bool,
     root: NodeId,

@@ -2,6 +2,25 @@
 mod binary;
 use crate::{identifier, node, text, types::rust_type};
 use feldera_sql_ir::{Circuit, Error, ExpressionKind as Expr, InnerKind, Node, NodeId, TypeKind};
+use std::fmt::Write;
+
+// Match the Rust string spelling that is part of Java's persistent IDs.
+fn quoted_literal(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            ' '..='~' => out.push(c),
+            _ => write!(out, "\\u{{{:04x}}}", u32::from(c)).unwrap(),
+        }
+    }
+    out.push('"');
+    out
+}
 
 pub(super) fn nullable(ty: &Node) -> Result<bool, Error> {
     ty.data("mayBeNull")
@@ -211,7 +230,10 @@ impl Printer<'_> {
                     return self.null_literal(ty_id);
                 };
                 let literal = match kind {
-                    Expr::StringLiteral => format!("SqlString::from({:?})", text(n, "value")?),
+                    Expr::StringLiteral => format!(
+                        "SqlString::from(arcstr::literal!({}))",
+                        quoted_literal(text(n, "value")?)
+                    ),
                     Expr::StrLiteral => format!("{:?}", text(n, "value")?),
                     Expr::DecimalLiteral => {
                         let precision = ty

@@ -83,7 +83,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
             record = json.loads(line)
             if record["reason"] != "compiler-artifact":
                 continue
-            package = Path(record["manifest_path"])
+            package = Path(record["manifest_path"]).resolve()
             if package in generated:
                 if record["fresh"]:
                     raise ValueError(f"Cargo reused the measured pipeline target: {record['target']['name']}")
@@ -97,7 +97,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
                 rebuilt_dependencies += int(not record["fresh"])
     if built != generated or libraries == 0 or len(executables) != 1:
         raise ValueError(f"Incomplete pipeline build: missing crates {generated - built}, binaries {executables}")
-    executable = executables[0]
+    executable = executables[0].resolve()
     if not executable.is_relative_to(target_dir.resolve()) or not executable.is_file():
         raise ValueError(f"Missing pipeline executable at {executable}")
     return finished, {"cargo_build_ns": finished - start, "rebuilt_dependency_artifacts": rebuilt_dependencies,

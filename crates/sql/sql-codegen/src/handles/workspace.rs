@@ -35,7 +35,7 @@ pub fn compile(
     // Closure parameters are local to their operator. Canonical names let identical
     // bodies from separately bound views share one monomorphization.
     let circuit = feldera_sql_opt::canonicalize_names(circuit, &mut next)?;
-    let mut edit = CircuitEditor::new(circuit);
+    let mut edit = CircuitEditor::new(crate::annotate_table_ids(circuit)?);
     let functions = udf::write_sql_functions(&mut edit, &mut next)?;
     let circuit = edit.finish()?;
     let decl = shared_types(&circuit)?;

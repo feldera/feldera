@@ -29,7 +29,7 @@ use feldera_sql_ir::Circuit;
 use feldera_sql_rel_model::{
     diagnostics::DiagnosticBoundary, program::Program, statements::Statement,
 };
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::Value;
 use std::fmt;
 
@@ -494,7 +494,8 @@ pub fn lower_to_circuit(
     }
     drop(ids);
     origin_order::assign(graph)?;
-    let circuit = Circuit::from_json(graph.take()).map_err(|e| Error(e.to_string()))?;
+    let circuit =
+        Circuit::from_json(graph.take())?.with_program_settings(&checkpoint["settings"])?;
     circuit.provenance().map_err(|e| Error(e.to_string()))?;
     Ok(LoweredProgram {
         circuit,

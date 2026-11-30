@@ -100,6 +100,7 @@ pub(super) fn rust_type(circuit: &Circuit, id: NodeId) -> Result<String, Error> 
         TypeKind::Timestamp => "Timestamp".into(),
         TypeKind::TimestampTz => "TimestampTz".into(),
         TypeKind::GeoPoint => "GeoPoint".into(),
+        TypeKind::Variant if circuit.physical_settings().flat_variant => "SqlVariant".into(),
         TypeKind::Variant => "Variant".into(),
         TypeKind::Uuid => "Uuid".into(),
         TypeKind::Null | TypeKind::Void => "()".into(),

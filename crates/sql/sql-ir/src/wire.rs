@@ -80,6 +80,7 @@ pub(super) fn validated(root: NodeId, nodes: Arena) -> Result<Circuit, Error> {
     validate_inner_graph(&nodes)?;
     Ok(Circuit {
         live_relations: false,
+        physical_settings: Default::default(),
         root,
         nodes: super::Shared(nodes.into()),
     })

@@ -122,3 +122,56 @@ fn pipeline_artifacts_expose_unused_tables_and_omit_internal_sources() {
         assert_eq!(schema, read_json(&output.join("schema.json")));
     }
 }
+
+#[test]
+fn input_stream_ids_match_the_reference_storage_layouts() {
+    // Direct Java --gen2 -i --alltables produces these Merkle roots.
+    let cases = [
+        (
+            "CREATE TABLE t(k INT NOT NULL PRIMARY KEY)",
+            "source_map",
+            "214986c7ef7af40fb7ea76ab30c1f5d52c3358f622429e7a4b0a4648d5110dc3",
+        ),
+        (
+            "CREATE TABLE t(j VARIANT)",
+            "source_multiset",
+            "d93caa6b69ea27463df1b46ab3d14d44f9c0892fe76faa44f998391262dd1de9",
+        ),
+        (
+            "SET feldera_flat_variant = 'off'; CREATE TABLE t(j VARIANT)",
+            "source_multiset",
+            "6a0cece132c0efb4d36302eb2888d34b88224e412852ad690ce41fb4ce14a523",
+        ),
+        (
+            "CREATE TABLE t(a VARCHAR DEFAULT 'ab')",
+            "source_multiset",
+            "ba0e7d5fd11676c4696491e2699bf335336802af0a48f184c6053f82b69a6269",
+        ),
+    ];
+    for (ddl, operation, hash) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let sql = temp.path().join("tables.sql");
+        fs::write(&sql, format!("{ddl}; CREATE VIEW v AS SELECT * FROM t;")).unwrap();
+        let artifacts = temp.path().join("artifacts");
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&artifacts)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report = read_json(&artifacts.join("dataflow.json"));
+        let table = report["mir"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|op| op["table"] == "t")
+            .unwrap();
+        assert_eq!(table["operation"], operation, "{ddl}");
+        assert_eq!(table["persistent_id"], hash, "{ddl}");
+    }
+}
