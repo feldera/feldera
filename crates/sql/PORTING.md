@@ -16,6 +16,12 @@ Allocation IDs are not persistent IDs.
 
 ## Local compiler and phase status
 
+`sql2dbsp --emit-rust-handles FILE` runs the parser, binder, relational
+lowerer, classic circuit optimizer, and Rust printer in one process. The standalone
+optimizer runs the passes required for this output mode. The P3 and P5 rows
+below track parity with the production compiler across the corpus.
+[Benchmark commands and scope](BENCHMARKS.md#standalone-classic-rust-code-generation)
+
 The local Gen-2 driver takes a SQL file through the Rust parser and binder,
 Java circuit optimization with optional Rust passes via JNI, and Rust artifact emission. The Rust lowerer handles table scans,
 column projections, integer and floating-point arithmetic, numeric ABS,

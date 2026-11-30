@@ -35,6 +35,10 @@ functions. Their required signatures are available with
 `sql2dbsp --emit-udf-stubs FILE`.
 
 The source and linked-cycle measurements cover the classic typed-handle API.
+Java uses its classic optimizer schedule. The standalone Rust path resolves
+recursion, prunes unused operators, incrementalizes the graph, and lowers
+expressions and aggregates. The two schedules can produce different DBSP
+graphs and different amounts of work for rustc.
 The executable constructs a circuit when run. The linked-cycle timer starts
 at compiler launch and stops when Cargo exits after linking. The benchmark
 hashes the generated source after that interval. The hybrid and Gen-2
