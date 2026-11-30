@@ -230,12 +230,15 @@ impl<'a> RowNumber<'a> {
             }
             _ => {
                 let root = match &input {
-                    Input::Table { table, schema } => super::append_table_scan(
+                    Input::Table { schema, .. } => super::append_table_scan(
                         program,
                         *schema,
                         scan_row,
-                        table.name.clone(),
-                        super::scan_hint(table, &select.from[0].relation, tokens)?,
+                        super::scan_hint(
+                            &program.catalog.schemas[*schema as usize].name.name,
+                            &select.from[0].relation,
+                            tokens,
+                        )?,
                     )?,
                     Input::Derived { relation, .. } => *relation,
                 };

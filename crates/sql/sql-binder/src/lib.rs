@@ -570,7 +570,10 @@ fn infer_call(
     depth: usize,
 ) -> Result<(SqlType, Vec<BoundExpression>), Failure> {
     if !binary && sampled_arity(name) != Some(args.len()) {
-        return Err(unsupported("scalar name or arity is outside the probe"));
+        return Err(unsupported(format!(
+            "unsupported scalar function {name} with {} arguments",
+            args.len()
+        )));
     }
     let operands = args
         .into_iter()
@@ -726,7 +729,7 @@ fn bind(node: &Expr, scope: &ColumnScope<'_>, depth: usize) -> Result<BoundExpre
                 BinaryOperator::Minus => "-",
                 BinaryOperator::Multiply => "*",
                 BinaryOperator::Divide => "/",
-                _ => return Err(unsupported("binary operator outside the arithmetic slice")),
+                _ => return Err(unsupported(format!("unsupported arithmetic operator {op}"))),
             };
             let (ty, operands) =
                 infer_call(operator, true, vec![left, right], scope, range, depth)?;

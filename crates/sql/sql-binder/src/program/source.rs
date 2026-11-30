@@ -1037,6 +1037,24 @@ impl<'a> DeclarationTokens<'a> {
         })
     }
 
+    /// Calcite locates a declared view column from its preceding delimiter through its type.
+    pub(super) fn declared_view_column(
+        &self,
+        name: Span,
+        next_name: Option<Span>,
+    ) -> Result<Coordinates, Failure> {
+        let first = self.tokens.partition_point(|t| t.span.start < name.start);
+        let end = next_name.map_or(self.tokens.len(), |next| {
+            self.tokens.partition_point(|t| t.span.start < next.start)
+        });
+        let range = first
+            .checked_sub(1)
+            .zip(end.checked_sub(1))
+            .and_then(|(begin, end)| self.tokens.get(begin..end))
+            .ok_or_else(|| unsupported("missing declared view column position"))?;
+        self.token_range(range)
+    }
+
     pub(super) fn column_ranges(
         &self,
         definitions: &[sqlparser_064::ast::ColumnDef],

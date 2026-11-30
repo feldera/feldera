@@ -139,20 +139,8 @@ fn sorted_elements(
     array: ExprId,
     ascending: bool,
 ) -> Result<Option<Vec<Literal>>, Failure> {
-    let graph = &program.expressions;
-    let Some((operator, args)) = graph.scalar_call(array) else {
+    let Some(mut elements) = super::literal_elements(program, array) else {
         return Ok(None);
-    };
-    if operator != &OperatorObject::array_constructor() {
-        return Ok(None);
-    }
-    let mut elements = match args
-        .iter()
-        .map(|id| graph.literal(*id).cloned())
-        .collect::<Option<Vec<_>>>()
-    {
-        Some(elements) => elements,
-        None => return Ok(None),
     };
     sort_by_value(&mut elements, ascending, |literal| &literal.value)?;
     Ok(Some(elements))

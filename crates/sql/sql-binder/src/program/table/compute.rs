@@ -449,16 +449,18 @@ pub(super) fn projection(
                     tokens,
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
-            } else if matches!(
-                name.as_str(),
-                "CHAR_LENGTH"
-                    | "ROUND"
-                    | "TRUNCATE"
-                    | "REPEAT"
-                    | "GREATEST"
-                    | "LEAST"
-                    | "ARRAY_CONCAT"
-            ) && arguments.iter().any(|expr| !super::closed::is_closed(expr))
+            } else if feldera_sql_rel_model::operators::ArrayCombination::named(&name)
+                .is_some_and(|op| op.compares_elements)
+                || matches!(
+                    name.as_str(),
+                    "CHAR_LENGTH"
+                        | "ROUND"
+                        | "TRUNCATE"
+                        | "REPEAT"
+                        | "GREATEST"
+                        | "LEAST"
+                        | "ARRAY_CONCAT"
+                ) && arguments.iter().any(|expr| !super::closed::is_closed(expr))
             {
                 super::scalar_call::bind(
                     program,

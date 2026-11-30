@@ -1,17 +1,19 @@
 //! Lower view definitions and attach sinks for public outputs.
 
+mod recursive;
+
 use super::{
+    source_table::{name, statement_position, Ids, RowLayout},
     Error,
-    source_table::{Ids, RowLayout, name, statement_position},
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
     program::Program,
     relation_properties::Properties,
-    statements::{RelRoot, StatementSource, ViewKind},
+    statements::{Statement, StatementSource, ViewKind},
     types::{Field, TypeKind},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{borrow::Cow, collections::HashMap, rc::Rc};
 
 /// An inner definition and an earlier use both identify the same arena node.
@@ -118,9 +120,12 @@ fn resolve_scan<'a>(
         || !hint.options.is_empty()
         || !hint.inherit_path.is_empty()
         || !relation.metadata.traits.is_empty()
-        || [namespace, table_name, alias]
-            .iter()
-            .any(|s| !s.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        || alias != table_name && !alias.chars().all(|c| c.is_alphanumeric() || c == '_')
+        || !table_name
+            .strip_suffix("-decl")
+            .unwrap_or(table_name)
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_')
     {
         return Err(Error("unsupported scan or view metadata".into()));
     }
@@ -130,17 +135,10 @@ fn resolve_scan<'a>(
         .position(|id| *id == scan_id)
         .ok_or_else(|| Error("missing table scan allocation".into()))?;
     let input = program
-        .statements
+        .catalog
+        .schemas
         .iter()
-        .find_map(|s| match s {
-            feldera_sql_rel_model::statements::Statement::CreateTable { name, schema, .. }
-            | feldera_sql_rel_model::statements::Statement::CreateView { name, schema, .. }
-                if name.name == *table_name =>
-            {
-                Some(&program.catalog.schemas[*schema as usize])
-            }
-            _ => None,
-        })
+        .find(|s| s.name.name == *table_name)
         .ok_or_else(|| Error(format!("missing source table {table_name}")))?;
     if schema.columns.len() != fields.as_ref().map_or(input.columns.len(), Vec::len)
         || schema.columns.iter().enumerate().any(|(i, output)| {
@@ -228,15 +226,22 @@ pub(super) fn scan_stream(
     let input = operators
         .iter_mut()
         .find(|op| match op["class"].as_str() {
-            Some("DBSPSourceMultisetOperator") => op["tableName"]["name"] == table_name,
+            Some("DBSPSourceMultisetOperator" | "DBSPViewDeclarationOperator") => {
+                op["tableName"]["name"] == table_name
+            }
             Some("DBSPViewOperator") => op["viewName"]["name"] == table_name,
             _ => false,
         })
         .ok_or_else(|| Error(format!("missing input relation {table_name}")))?;
     let position = statement_position(source);
     let mut input_origin = scan.relation(schema, &position, scan_plan_id);
-    let mut relation = if input["class"] == "DBSPSourceMultisetOperator" {
+    let mut relation = if input["class"] != "DBSPViewOperator" {
         let position = input["sourceNamePosition"].clone();
+        let positions = if input["sourceNameEmpty"] == true {
+            Vec::new()
+        } else {
+            vec![position.clone()]
+        };
         let children = input["provenance"]["children"]
             .as_array_mut()
             .expect("source origins");
@@ -256,7 +261,7 @@ pub(super) fn scan_stream(
                 index,
                 json!({
                     "id":ids.next_origin(), "kind":"LastRel", "position":position,
-                    "positions":[position], "relation":input_origin
+                    "positions":positions, "relation":input_origin
                 }),
             );
         }
@@ -349,11 +354,21 @@ pub(super) fn lower(
     checkpoint: &mut Value,
     program: &Program,
     ids: &mut Ids,
-    schema: &CatalogSchema,
-    kind: ViewKind,
-    root: &RelRoot,
-    source: &StatementSource,
+    statement: &Statement,
+    declared: Option<&CatalogSchema>,
 ) -> Result<(), Error> {
+    let Statement::CreateView {
+        schema,
+        view_kind: kind,
+        root,
+        source,
+        ..
+    } = statement
+    else {
+        return Err(Error("expected a view definition".into()));
+    };
+    let schema = &program.catalog.schemas[*schema as usize];
+    let kind = *kind;
     if !root.hints.is_empty()
         || !root.collation.is_empty()
         || !matches!(
@@ -389,16 +404,30 @@ pub(super) fn lower(
     };
     let query_schema = stream_schema(schema, fields)?;
     let mut query = Query::new(program, source, ids.next_correlation);
-    let stream = query.build(checkpoint, ids, &query_schema, root.relation, false)?;
+    let mut stream = query.build(checkpoint, ids, &query_schema, root.relation, false)?;
     ids.next_correlation = query.next_correlation.get();
+    let layout = RowLayout::new(schema, &program.table.type_table)?;
+    let position = statement_position(source);
+    let (structure, map_origin) = if let Some(declared) = declared {
+        let declared = RowLayout::new(declared, &program.table.type_table)?;
+        let (structure, origin) = recursive::cast_to_declaration(
+            checkpoint,
+            ids,
+            &layout,
+            &declared,
+            &mut stream,
+            &position,
+        )?;
+        (structure, Some(origin))
+    } else {
+        (layout.structure(ids, &position), None)
+    };
     let Stream {
         operator: source_id,
         output_type,
         relation,
         ..
     } = stream;
-    let layout = RowLayout::new(schema, &program.table.type_table)?;
-    let position = statement_position(source);
     let graph = &mut checkpoint["circuit"];
     let operators = graph["allOperators"]
         .as_array_mut()
@@ -408,7 +437,6 @@ pub(super) fn lower(
         .find(|op| op["class"] == "DBSPViewOperator" && op["metadata"]["system"] == true)
         .ok_or_else(|| Error("missing system view".into()))?;
     let any = reference(&system_view["function"]["type"]["resultType"])?;
-    let structure = layout.structure(ids, &position);
     let mut fields = Vec::with_capacity(schema.columns.len());
     let mut columns = Vec::with_capacity(schema.columns.len());
     for ((column, ty), descriptor) in schema
@@ -431,23 +459,26 @@ pub(super) fn lower(
         }
         relation
     };
+    let recursive = declared.is_some();
     let metadata = |columns: &[Value]| {
         with_properties(json!({"viewName":name(&schema.name),"viewKind":kind,
-        "emitFinalColumn":-1,"recursive":false,"system":false,"columns":columns}))
+        "emitFinalColumn":-1,"recursive":recursive,"system":false,"columns":columns}))
     };
     let view_id = ids.next_operator();
     let origin = |id: u64, kind: &str, relation: &Value| json!({"id":id,"kind":kind,"position":position,"positions":[position],"relation":relation});
     let relation_ref = json!({"ref":relation.get("ref").unwrap_or(&relation["id"])});
     let row_ref = reference(&structure)?;
-    let view_origin = if kind == ViewKind::Local {
-        "LastRel"
-    } else {
-        "IntermediateRel"
+    let view_origin = match (kind, map_origin) {
+        (ViewKind::Local, _) => origin(ids.next_origin(), "LastRel", &relation),
+        (_, Some(id)) => json!({"ref":id}),
+        _ => origin(ids.next_origin(), "IntermediateRel", &relation),
     };
-    operators.push(json!({"class":"DBSPViewOperator","id":view_id,"annotations":[],
-        "provenance":origin(ids.next_origin(),view_origin,&relation),"inputs":[{"outputNumber":0,"operator":{"node":source_id}}],
+    operators.push(
+        json!({"class":"DBSPViewOperator","id":view_id,"annotations":[],
+        "provenance":view_origin,"inputs":[{"outputNumber":0,"operator":{"node":source_id}}],
         "originalRowType":structure,"outputType":output_type,"function":identity(ids,&any),
-        "viewName":name(&schema.name),"query":source.statement_text,"metadata":metadata(&columns)}));
+        "viewName":name(&schema.name),"query":source.statement_text,"metadata":metadata(&columns)}),
+    );
     if kind == ViewKind::Local {
         return Ok(());
     }

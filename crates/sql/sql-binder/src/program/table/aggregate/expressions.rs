@@ -347,13 +347,17 @@ pub(in crate::program::table) fn bind(
         aggregate.append(program, input, row, &projection, predicate.as_ref())?;
     if scan_required
         && membership.is_none()
-        && let Input::Table(table, schema) = source
+        && let Input::Table(_, schema) = source
     {
         if let Some(filter::Predicate::Expression { value, .. }) = &predicate {
             graph::append_table_filter(program, scan_row, value);
         }
-        let hint = table::scan_hint(&table, &select.from[0].relation, tokens)?;
-        table::append_table_scan(program, schema, scan_row, table.name, hint)?;
+        let hint = table::scan_hint(
+            &program.catalog.schemas[schema as usize].name.name,
+            &select.from[0].relation,
+            tokens,
+        )?;
+        table::append_table_scan(program, schema, scan_row, hint)?;
     }
     if let Some(having) = having {
         let (value, q, d) = having.expression;

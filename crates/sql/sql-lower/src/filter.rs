@@ -3,13 +3,13 @@
 mod boolean;
 
 use super::{
-    Error,
     closure::RowParameter,
-    projection::{Computed, quote},
+    projection::{quote, Computed},
     select_sql::SelectSql,
-    source_table::{Ids, RowLayout, range},
-    view::Stream,
+    source_table::{range, Ids, RowLayout},
     view::reference,
+    view::Stream,
+    Error,
 };
 use crate::closure::ExpressionInputs;
 use boolean::BooleanField;
@@ -22,7 +22,7 @@ use feldera_sql_rel_model::{
     relation_properties::Properties,
     types::TypeKind,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(super) fn over_relation(program: &Program, id: u32) -> bool {
     matches!(
@@ -144,39 +144,29 @@ impl Predicate {
             return Err(Error("expected a Boolean field or a predicate call".into()));
         };
         let resolved = &program.expressions.operators[operator.0 as usize];
-        let OperatorObject::Builtin {
-            registry,
-            registry_version,
-            key,
-        } = &program.expressions.operator_objects[resolved.object.0 as usize]
-        else {
-            return Err(Error("expected a built-in filter predicate".into()));
-        };
-        if registry != "calcite-s1-fixture" || registry_version != "1" {
-            return Err(Error("unsupported filter operator registry".into()));
-        }
-        if key == "SqlStdOperatorTable.IS_TRUE" {
-            let [argument] = arguments.as_slice() else {
-                return Err(Error("IS TRUE requires one operand".into()));
-            };
-            return Ok(Self {
-                position,
-                condition: Condition::Field(BooleanField::resolve(program, *argument, true)?),
-            });
-        }
-        if !matches!(
-            key.as_str(),
-            "SqlStdOperatorTable.IS_NULL"
-                | "SqlStdOperatorTable.IS_NOT_NULL"
-                | "SqlStdOperatorTable.SEARCH"
-                | "SqlStdOperatorTable.LIKE"
-                | "SqlLibraryOperators.ILIKE"
-                | "SqlStdOperatorTable.NOT"
-                | "SqlStdOperatorTable.AND"
-                | "SqlStdOperatorTable.OR"
-        ) && super::integer::comparison(key).is_none()
+        let object = &program.expressions.operator_objects[resolved.object.0 as usize];
+        if let (
+            OperatorObject::Builtin {
+                registry,
+                registry_version,
+                key,
+            },
+            [argument],
+        ) = (object, arguments.as_slice())
         {
-            return Err(Error("unsupported comparison operator".into()));
+            if registry == "calcite-s1-fixture"
+                && registry_version == "1"
+                && key == "SqlStdOperatorTable.IS_TRUE"
+                && matches!(
+                    program.expressions.expressions[argument.0 as usize].kind,
+                    ObjectKind::InputRef { .. }
+                )
+            {
+                return Ok(Self {
+                    position,
+                    condition: Condition::Field(BooleanField::resolve(program, *argument, true)?),
+                });
+            }
         }
         let expression = Box::new(Computed::resolve(program, root)?);
         Ok(Self {

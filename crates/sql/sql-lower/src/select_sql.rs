@@ -1,8 +1,8 @@
 //! Render SQL provenance for a chain of scans, filters, projections and groups.
 
 use super::{
-    Error,
     projection::{self, Field, Projection},
+    Error,
 };
 use feldera_sql_rel_model::catalog::CatalogSchema;
 use serde_json::Value;
@@ -18,7 +18,7 @@ pub(super) struct SelectSql {
     joined: bool,
     aliases: usize,
     offset: usize,
-    has_join: bool,
+    pub(super) has_join: bool,
     pub(super) has_lateral: bool,
 }
 

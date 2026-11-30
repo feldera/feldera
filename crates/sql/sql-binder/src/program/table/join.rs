@@ -30,14 +30,8 @@ use feldera_sql_rel_model::{
 use sqlparser_064::ast::{SelectItemQualifiedWildcardKind, WildcardAdditionalOptions};
 
 enum JoinSource {
-    Table {
-        schema: u32,
-        name: String,
-        hint: Hint,
-    },
-    Relation {
-        id: u32,
-    },
+    Table { schema: u32, hint: Hint },
+    Relation { id: u32 },
 }
 
 pub(super) struct Input {
@@ -69,6 +63,7 @@ impl Input {
         context: &mut super::QueryContext,
         depth: usize,
         eager: bool,
+        recursive_from: bool,
     ) -> Result<Self, Failure> {
         let first = program.table.relations;
         if matches!(factor, TableFactor::Derived { .. }) {
@@ -110,23 +105,40 @@ impl Input {
             program,
             columns.iter().map(|c| (c.name.name.as_str(), c.ty)),
         );
-        let hint = super::scan_hint(&table, factor, tokens)?;
+        let hint = super::scan_hint(
+            &program.catalog.schemas[schema as usize].name.name,
+            factor,
+            tokens,
+        )?;
+        let reference = |quoted| {
+            let id = |name: &str| {
+                if quoted {
+                    format!("`{name}`")
+                } else {
+                    name.to_owned()
+                }
+            };
+            let mut sql = id(&table.name);
+            if !context.forward_views.contains_key(&table.name) {
+                sql = format!("{}.{sql}", id("schema"));
+            }
+            if !recursive_from || matches!(factor, TableFactor::Table { alias: Some(_), .. }) {
+                sql.push_str(&format!(" AS {}", id(&table.qualifier)));
+            }
+            sql
+        };
         let sql = QueryText {
-            pretty: format!("`schema`.`{}` AS `{}`", table.name, table.qualifier),
-            diagnostic: format!("schema.{} AS {}", table.name, table.qualifier),
+            pretty: reference(true),
+            diagnostic: reference(false),
         };
         // A derived right input may allocate scans while binding. In that case
         // allocate the named left scan now to preserve SQL construction order.
         let source = if eager {
             JoinSource::Relation {
-                id: append_table_scan(program, schema, row, table.name, hint)?,
+                id: append_table_scan(program, schema, row, hint)?,
             }
         } else {
-            JoinSource::Table {
-                schema,
-                name: table.name,
-                hint,
-            }
+            JoinSource::Table { schema, hint }
         };
         Ok(Self {
             qualifiers: vec![(table.qualifier, columns.len())],
@@ -150,8 +162,8 @@ impl Input {
             return append_values(program, self.row, 0, Vec::new());
         }
         match &self.source {
-            JoinSource::Table { schema, name, hint } => {
-                append_table_scan(program, *schema, self.row, name.clone(), hint.clone())
+            JoinSource::Table { schema, hint } => {
+                append_table_scan(program, *schema, self.row, hint.clone())
             }
             JoinSource::Relation { id } => Ok(*id),
         }

@@ -191,6 +191,18 @@ impl Operand {
     }
 }
 
+pub(super) fn inverse(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "SqlStdOperatorTable.EQUALS" => "SqlStdOperatorTable.NOT_EQUALS",
+        "SqlStdOperatorTable.NOT_EQUALS" => "SqlStdOperatorTable.EQUALS",
+        "SqlStdOperatorTable.LESS_THAN" => "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL",
+        "SqlStdOperatorTable.LESS_THAN_OR_EQUAL" => "SqlStdOperatorTable.GREATER_THAN",
+        "SqlStdOperatorTable.GREATER_THAN" => "SqlStdOperatorTable.LESS_THAN_OR_EQUAL",
+        "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL" => "SqlStdOperatorTable.LESS_THAN",
+        _ => return None,
+    })
+}
+
 /// A WHERE or WHEN clause tests for TRUE. A SELECT item must preserve UNKNOWN.
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::program::table) enum Context {
@@ -403,6 +415,9 @@ impl<'a> Comparison<'a> {
                 || matches!(v,TableOperand::Computed(v) if matches!(v.as_ref(), ProjectValue::Call { .. }))
         };
         let has_column = dynamic(&lhs.value) || dynamic(&rhs.value);
+        let has_null = matches!(lhs.value, TableOperand::Null(_))
+            || matches!(rhs.value, TableOperand::Null(_));
+        let null_safe = matches!(token, "IS DISTINCT FROM" | "IS NOT DISTINCT FROM");
         let common = match (&left_type.kind, &right_type.kind) {
             (TypeKind::Row { .. }, TypeKind::Row { .. }) if left_type.kind == right_type.kind => {
                 return Err(crate::program::equality::row_comparison_error(
@@ -418,11 +433,18 @@ impl<'a> Comparison<'a> {
             {
                 common.clone()
             }
-            (left, right) if has_column && left == right && left.supports_direct_comparison() => {
+            (left, right)
+                if (has_column
+                    || null_safe
+                    || has_null
+                    || matches!(left, TypeKind::Boolean {}))
+                    && left == right
+                    && left.supports_direct_comparison() =>
+            {
                 left.clone()
             }
             (TypeKind::Null {}, other) | (other, TypeKind::Null {})
-                if has_column && other.supports_direct_comparison() =>
+                if (has_column || null_safe || has_null) && other.supports_direct_comparison() =>
             {
                 other.clone()
             }
@@ -463,7 +485,6 @@ impl<'a> Comparison<'a> {
             }
         ) && matches!(left_type.kind, TypeKind::Character { .. })
             && matches!(right_type.kind, TypeKind::Character { .. });
-        let null_safe = matches!(token, "IS DISTINCT FROM" | "IS NOT DISTINCT FROM");
         let equality = null_safe || matches!(token, "=" | "<>");
         let collection = matches!(common, TypeKind::Map { .. } | TypeKind::Array { .. });
         let common = if collection {
@@ -508,6 +529,25 @@ impl<'a> Comparison<'a> {
             parenthesize(right, rhs.pretty)
         );
         let diagnostic = format!("({} {token} {})", lhs.diagnostic, rhs.diagnostic);
+        if arithmetic.reduce_constants
+            && let (Some(left), Some(right)) = (
+                boolean_literal(types, &lhs.value),
+                boolean_literal(types, &rhs.value),
+            )
+        {
+            let result = if null_safe {
+                Some((left == right) == (token == "IS NOT DISTINCT FROM"))
+            } else {
+                left.zip(right).and_then(|(l, r)| compare(key, l.cmp(&r)))
+            };
+            if let Some(value) = result {
+                return Ok(Predicate::Constant {
+                    value,
+                    pretty,
+                    diagnostic,
+                });
+            }
+        }
         if null_safe {
             return Ok(Predicate::Expression {
                 value: ProjectValue::Call {
@@ -674,6 +714,36 @@ pub(in crate::program) fn constant(
         reduction_changed: folded,
         display: SqlDisplay::scalar(pretty, diagnostic),
     }))
+}
+
+/// Read a Boolean literal through a cast that only changes its nullability.
+fn boolean_literal(types: &TypeTable, operand: &TableOperand) -> Option<Option<bool>> {
+    match operand {
+        TableOperand::Null(_) => Some(None),
+        TableOperand::Computed(value) => match value.as_ref() {
+            ProjectValue::Call {
+                key: "SqlStdOperatorTable.CAST",
+                arguments,
+                ty,
+                ..
+            } if matches!(types.types[ty.0 as usize].kind, TypeKind::Boolean {})
+                && let [arg] = arguments.as_slice()
+                && matches!(types.types[arg.ty().0 as usize].kind, TypeKind::Boolean {}) =>
+            {
+                boolean_literal(types, arg)
+            }
+            ProjectValue::Literal {
+                value: LiteralValue::Boolean { value },
+                ..
+            } => Some(Some(*value)),
+            ProjectValue::Literal {
+                value: LiteralValue::Null {},
+                ..
+            } => Some(None),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Evaluating at both Boolean endpoints gives either the original input,

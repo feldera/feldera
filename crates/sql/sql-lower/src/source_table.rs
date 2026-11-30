@@ -8,8 +8,8 @@ mod type_declaration;
 
 use super::Error;
 pub(super) use column_layout::ColumnLayout;
-use column_layout::{Repr, field, field_hash, structure};
-use feldera_sql_ir::{TypeKind as CircuitType, build::CollectionType};
+use column_layout::{field, field_hash, structure, Repr};
+use feldera_sql_ir::{build::CollectionType, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
     catalog::{CatalogSchema, Name},
     operators::DiagnosticSource,
@@ -17,7 +17,7 @@ use feldera_sql_rel_model::{
     statements::StatementSource,
     types::{Precision, TimeZone, TypeKind, TypeTable},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 pub(super) use type_declaration::declare_record;
 
 pub(super) struct Ids {
@@ -255,6 +255,10 @@ impl<'a> RowLayout<'a> {
         Ok(Self { schema, columns })
     }
 
+    pub(super) fn schema(&self) -> &CatalogSchema {
+        self.schema
+    }
+
     pub(super) fn tuple_spelling(&self) -> String {
         let fields = self
             .columns
@@ -411,7 +415,7 @@ pub(super) fn lower(
     schema: &CatalogSchema,
     program: &feldera_sql_rel_model::program::Program,
     source: &StatementSource,
-    identifier: &DiagnosticSource,
+    identifier: Option<&DiagnosticSource>,
     ids: &mut Ids,
     diagnostics: &mut Value,
 ) -> Result<(Value, Value), Error> {
@@ -470,15 +474,15 @@ pub(super) fn lower(
     metadata["materialized"] = settings.materialized.into();
     metadata["foreign_keys"] = json!([]);
     let mut operator = json!({
-        "class": "DBSPSourceMultisetOperator", "id": ids.operator,
+        "class": if identifier.is_some() { "DBSPSourceMultisetOperator" } else { "DBSPViewDeclarationOperator" }, "id": ids.operator,
         "provenance": {
             "id": ids.origin, "kind": "RelAnd", "position": range(0, 0, 0, 0),
             "positions": [], "children": [],
         },
         "annotations": [], "inputs": [],
         "originalRowType": original, "outputType": output,
-        "tableName": table_name, "sourceNamePosition": location(&identifier.origin),
-        "sourceNameEmpty": identifier.empty,
+        "tableName": table_name, "sourceNamePosition": identifier.map_or_else(|| range(0,0,0,0), |id| location(&id.origin)),
+        "sourceNameEmpty": identifier.is_none_or(|id| id.empty),
         "metadata": {
             "tableName": table_name, "materialized": settings.materialized,
             "changes": if settings.append_only { "AppendOnly" } else { "Unrestricted" },

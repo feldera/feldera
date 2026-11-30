@@ -64,8 +64,11 @@ pub(super) fn bind(
         program,
         schema,
         row,
-        table.name.clone(),
-        super::scan_hint(table, &select.from[0].relation, tokens)?,
+        super::scan_hint(
+            &program.catalog.schemas[schema as usize].name.name,
+            &select.from[0].relation,
+            tokens,
+        )?,
     )?;
     let mut filters = Vec::new();
     let mut right_inputs = Vec::new();

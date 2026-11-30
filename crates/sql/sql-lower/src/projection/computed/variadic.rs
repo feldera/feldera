@@ -1,6 +1,6 @@
 //! Variadic operators that combine operands left to right at a single result type.
-use super::{Computed, Operand, cast};
-use crate::{Error, closure::ExpressionInputs, source_table::Ids, view::reference};
+use super::{cast, Computed, Operand};
+use crate::{closure::ExpressionInputs, source_table::Ids, view::reference, Error};
 use feldera_sql_rel_model::{
     expressions::ExprId,
     program::Program,
@@ -16,23 +16,17 @@ pub(super) struct VariadicFold {
 impl VariadicFold {
     pub(super) fn resolve(
         program: &Program,
-        key: &str,
+        name: &'static str,
         args: &[ExprId],
         result: &SqlType,
         budget: &mut usize,
         depth: usize,
     ) -> Result<Self, Error> {
-        let name = match key {
-            "SqlLibraryOperators.ARRAY_CONCAT" => "ARRAY_CONCAT",
-            "SqlLibraryOperators.GREATEST" => "GREATEST",
-            "SqlLibraryOperators.LEAST" => "LEAST",
-            _ => return Err(Error("unknown variadic operator".into())),
-        };
         if args.is_empty() || args.len() - 1 > depth {
             return Err(Error(format!("invalid {name} operand count")));
         }
         let valid = |ty: &SqlType| {
-            if name == "ARRAY_CONCAT" {
+            if feldera_sql_rel_model::operators::ArrayCombination::named(name).is_some() {
                 matches!(ty.kind, TypeKind::Array { .. })
             } else {
                 matches!(
@@ -66,7 +60,14 @@ impl VariadicFold {
             .iter()
             .map(|(a, _)| a.digest())
             .collect::<Vec<_>>();
-        format!("{}({})", self.name, args.join(", "))
+        let name = if feldera_sql_rel_model::operators::ArrayCombination::named(self.name)
+            .is_some_and(|op| op.compares_elements)
+        {
+            self.name.to_ascii_lowercase()
+        } else {
+            self.name.to_owned()
+        };
+        format!("{name}({})", args.join(", "))
     }
     pub(super) fn sql(
         &self,
@@ -94,13 +95,12 @@ impl VariadicFold {
                 right = cast(ids, &call.position, right, ty_ref.clone());
             }
             result = Some(if let Some(left) = result {
-                if self.name == "ARRAY_CONCAT" {
-                    let runtime = if call.result.nullable() {
-                        "array_concatNN"
-                    } else {
-                        "array_concat__"
-                    };
-                    call.apply_typed(ids, runtime, vec![left, right], |_| ty_ref.clone())
+                if let Some(op) =
+                    feldera_sql_rel_model::operators::ArrayCombination::named(self.name)
+                {
+                    let suffix = if call.result.nullable() { "NN" } else { "__" };
+                    let runtime = format!("{}{suffix}", op.name.to_ascii_lowercase());
+                    call.apply_typed(ids, &runtime, vec![left, right], |_| ty_ref.clone())
                 } else {
                     let mut node = ids.node("DBSPBinaryExpression", &call.position);
                     node["type"] = ty_ref.clone();

@@ -1069,12 +1069,14 @@ pub(super) fn append_table_scan(
     program: &mut Program,
     schema: u32,
     row: TypeId,
-    table: String,
     alias: Hint,
 ) -> Result<u32, Failure> {
     let relation = program.table.relations;
     let table_id = program.catalog.tables.len() as u32;
-    let name = vec!["schema".into(), table];
+    let name = vec![
+        "schema".into(),
+        program.catalog.schemas[schema as usize].name.name.clone(),
+    ];
     let environment = reserve_environment(
         program,
         |owner| matches!(owner, InputOwner::Relations { inputs } if inputs.is_empty()),

@@ -90,9 +90,32 @@ pub(in crate::program) fn bind(
     }
     let eager = matches!(clauses[0].right, TableFactor::Derived { .. });
     let first_relation = program.table.relations;
-    let mut left = Input::bind(program, first, tokens, context, depth, eager)?;
+    let recursive_from = !context.forward_views.is_empty()
+        && std::iter::once(first)
+            .chain(clauses.iter().map(|clause| clause.right))
+            .any(|factor| {
+                crate::table_factor_input(factor, false)
+                    .is_ok_and(|input| context.forward_views.contains_key(&input.name))
+            });
+    let mut left = Input::bind(
+        program,
+        first,
+        tokens,
+        context,
+        depth,
+        eager,
+        recursive_from,
+    )?;
     for clause in preceding {
-        let right = bind_right(program, &left, clause, tokens, context, depth)?;
+        let right = bind_right(
+            program,
+            &left,
+            clause,
+            tokens,
+            context,
+            depth,
+            recursive_from,
+        )?;
         let query = bind_pair(program, None, tokens, context, [&left, &right], clause)?;
         let offset = left.columns.len();
         left.qualifiers.extend(
@@ -116,7 +139,7 @@ pub(in crate::program) fn bind(
     if crate::program::unnest::is_unnest(last.right) {
         return unnest::bind(program, select, tokens, context, left, last);
     }
-    let right = bind_right(program, &left, last, tokens, context, depth)?;
+    let right = bind_right(program, &left, last, tokens, context, depth, recursive_from)?;
     let mut query = bind_pair(
         program,
         Some(select),
@@ -137,8 +160,17 @@ fn bind_right(
     tokens: &DeclarationTokens<'_>,
     context: &mut QueryContext,
     depth: usize,
+    recursive_from: bool,
 ) -> Result<Input, Failure> {
-    let right = Input::bind(program, clause.right, tokens, context, depth, false)?;
+    let right = Input::bind(
+        program,
+        clause.right,
+        tokens,
+        context,
+        depth,
+        false,
+        recursive_from,
+    )?;
     let name = &right.qualifiers[0].0;
     if left.qualifiers.iter().any(|(alias, _)| alias == name) {
         return Err(tokens.compilation_error(

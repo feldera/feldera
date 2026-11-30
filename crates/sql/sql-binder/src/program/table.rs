@@ -24,9 +24,11 @@ mod logic;
 mod map_lookup;
 mod membership;
 pub(super) mod properties;
+mod recursive;
 mod scalar_call;
 mod scope;
 mod searched_case;
+pub(super) use coalesce::constant as constant_coalesce;
 use constants::apply_filtered_projection;
 pub(super) use filter::comparison::constant as constant_comparison;
 pub(super) use searched_case::constant as constant_case;
@@ -72,6 +74,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct QueryContext {
     pub(super) types: Aliases,
+    pub(super) forward_views: std::collections::HashMap<String, u32>,
     next_anonymous: usize,
     pub(super) pruned_projects: bool,
     /// Branch nodes that set simplification can make unreachable.
@@ -226,19 +229,20 @@ pub(super) fn bind_parsed_table(
             }
             continue;
         }
+        if let ParsedStatement::DeclareRecursiveView { name, columns, .. } = parsed_statement {
+            let (view, schema) =
+                recursive::declare(&mut program, name, columns, tokens, &names.types)?;
+            names.forward_views.insert(view, schema);
+            continue;
+        }
         let ParsedStatement::Upstream(statement) = parsed_statement else {
             return Err(unsupported("expected CREATE TABLE or CREATE VIEW"));
         };
         let bound = match statement.as_ref() {
             Upstream::Set(_) | Upstream::CreateFunction(_) => continue,
-            Upstream::CreateTable(table) => declare_table(
-                &mut program,
-                table,
-                tokens,
-                &names.types,
-                &mut defaults,
-                &policy,
-            ),
+            Upstream::CreateTable(table) => {
+                declare_table(&mut program, table, tokens, &names, &mut defaults, &policy)
+            }
             Upstream::CreateView(view) => super::bind_view(&mut program, view, tokens, &mut names),
             Upstream::Insert(insert) => super::insert::bind(&mut program, insert, tokens),
             _ => {
@@ -260,6 +264,7 @@ pub(super) fn bind_parsed_table(
             super::settings::apply(&mut program, &policy, Some(failure))?;
         }
     }
+    recursive::unused_declarations(&mut program);
     super::settings::apply(&mut program, &policy, None)?;
     finish(program, &names)
 }
@@ -273,7 +278,7 @@ fn declare_table(
     program: &mut Program,
     table: &sqlparser_064::ast::CreateTable,
     tokens: &DeclarationTokens,
-    aliases: &declarations::Aliases,
+    names: &QueryContext,
     defaults: &mut attributes::DefaultLiterals,
     policy: &feldera_sql_rel_model::diagnostics::WarningPolicy,
 ) -> Result<(), Failure> {
@@ -304,6 +309,7 @@ fn declare_table(
         });
     }
     if system_relation(&table_name.name)
+        || names.forward_views.contains_key(&table_name.name)
         || program
             .catalog
             .schemas
@@ -339,7 +345,7 @@ fn declare_table(
         let primary_key = inline_key || unbound_key.remove(column_name.name.as_str());
         let (ty, spelling) = declare_type(
             &mut program.table.type_table,
-            aliases,
+            &names.types,
             &column.data_type,
             nullable && !primary_key,
             ValidationLimits::default().depth,
@@ -525,15 +531,21 @@ fn table_key(table: &sqlparser_064::ast::CreateTable) -> Result<Vec<Name>, Failu
 }
 
 fn scan_hint(
-    input: &crate::TableInput,
+    catalog_name: &str,
     factor: &TableFactor,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Hint, Failure> {
+    let alias = match factor {
+        TableFactor::Table {
+            alias: Some(alias), ..
+        } => alias.name.value.to_lowercase(),
+        _ => catalog_name.to_owned(),
+    };
     Ok(Hint {
         name: "alias".into(),
         position: tokens.coordinates(factor.span())?,
         inherit_path: vec![],
-        list: vec![input.qualifier.clone()],
+        list: vec![alias],
         options: vec![],
     })
 }
@@ -552,19 +564,28 @@ fn declared_columns(
     program: &Program,
     input: &crate::TableInput,
 ) -> Result<(u32, Vec<TableColumn>), Failure> {
-    let (schema, relation) = program
-        .catalog
-        .schemas
+    // A definition replaces the forward declaration for subsequent reads.
+    let schema = program
+        .statements
         .iter()
-        .enumerate()
-        .find(|(_, relation)| relation.name.name == input.name && !system_relation(&input.name))
+        .rev()
+        .find_map(|statement| match statement {
+            Statement::CreateView { name, schema, .. }
+            | Statement::CreateTable { name, schema, .. }
+            | Statement::DeclareView { name, schema, .. }
+                if !system_relation(&input.name) && name.name == input.name =>
+            {
+                Some(*schema)
+            }
+            _ => None,
+        })
         .ok_or_else(|| {
             unsupported(format!(
                 "expected a declared relation in FROM, found {}",
                 input.name
             ))
         })?;
-    let schema = schema as u32;
+    let relation = &program.catalog.schemas[schema as usize];
     let columns: Vec<_> = relation
         .columns
         .iter()
@@ -669,10 +690,8 @@ fn bind_select(
                     &mut subquery_warnings,
                 );
             }
-            filter::bind_columns(program, expression, references.spelling(), tokens, |expr| {
-                references.bind(expr)
-            })
-            .map(exists::Selection::Scalar)
+            filter::bind_in_scope(program, expression, references, tokens)
+                .map(exists::Selection::Scalar)
         })
         .transpose()
         .map_err(|e| report_expression_error(e, &program.table.type_table))?;
@@ -729,12 +748,16 @@ fn bind_select(
         tokens,
     )?);
     let view_row = super::projected_row(program, &fields);
-    let scan_hint = scan_hint(&input, &select.from[0].relation, tokens)?;
+    let scan_hint = scan_hint(
+        &program.catalog.schemas[schema as usize].name.name,
+        &select.from[0].relation,
+        tokens,
+    )?;
     let root = if let Some(exists::Selection::Join(join, _)) = &selection {
         if aggregate.is_some() || grouping.is_some() {
             return Err(unsupported("aggregate over a data-dependent EXISTS"));
         }
-        let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
+        let scan = append_table_scan(program, schema, scan_row, scan_hint)?;
         join.append(program, scan, columns, &input, &projection, view_row)?
     } else if let Some(aggregate) = &aggregate {
         let (root, scan_required) = aggregate.append(
@@ -748,7 +771,7 @@ fn bind_select(
             if let Some(filter::Predicate::Expression { value, .. }) = predicate {
                 append_table_filter(program, scan_row, value);
             }
-            append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
+            append_table_scan(program, schema, scan_row, scan_hint)?;
         }
         root
     } else if matches!(
@@ -770,7 +793,7 @@ fn bind_select(
             }
             _ => None,
         };
-        let scan = append_table_scan(program, schema, scan_row, input.name.clone(), scan_hint)?;
+        let scan = append_table_scan(program, schema, scan_row, scan_hint)?;
         project.or(filter).unwrap_or(scan)
     };
     let mut view_source = render_table_query(

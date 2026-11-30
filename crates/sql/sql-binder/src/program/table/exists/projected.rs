@@ -54,7 +54,7 @@ pub(in crate::program) fn bind(
     context: &mut QueryContext,
     depth: usize,
 ) -> Result<BoundQuery, Failure> {
-    let outer = Input::bind(program, input(select)?, tokens, context, depth, true)?;
+    let outer = Input::bind(program, input(select)?, tokens, context, depth, true, false)?;
     let scope = outer.scope();
     let mut relation = outer.scan(program, false, context)?;
     let mut from = QueryText {
@@ -87,7 +87,15 @@ pub(in crate::program) fn bind(
         let inner_select = query_body(subquery)?
             .as_select()
             .ok_or_else(|| unsupported("expected SELECT in projected EXISTS"))?;
-        let inner = Input::bind(program, input(inner_select)?, tokens, context, depth, true)?;
+        let inner = Input::bind(
+            program,
+            input(inner_select)?,
+            tokens,
+            context,
+            depth,
+            true,
+            false,
+        )?;
         let local = inner.scope();
         let inner_fields = bind_projection(program, &inner_select.projection, local, tokens)?;
         let selection = inner_select

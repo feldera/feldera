@@ -247,10 +247,7 @@ pub(super) fn project(
     };
     let filtered_join = selects_filtered_join(&select.from[0].relation);
     if let Some(expr) = &select.selection {
-        let predicate =
-            super::filter::bind_columns(program, expr, scope.spelling(), tokens, |expr| {
-                scope.bind(expr)
-            })?;
+        let predicate = super::filter::bind_in_scope(program, expr, scope, tokens)?;
         let (pretty, diagnostic) = predicate.render();
         query.text.pretty.push_str(&format!("\nWHERE {pretty}"));
         query

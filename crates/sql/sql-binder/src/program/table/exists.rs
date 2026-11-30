@@ -247,7 +247,11 @@ fn table_cardinality(
         };
         Cardinality::Scan(Box::new(Scan {
             correlation,
-            hint: super::scan_hint(&input, &select.from[0].relation, tokens)?,
+            hint: super::scan_hint(
+                &program.catalog.schemas[schema as usize].name.name,
+                &select.from[0].relation,
+                tokens,
+            )?,
             table: input.name,
             schema,
             row: super::insert_row_fields(

@@ -351,7 +351,7 @@ impl ColumnFunction {
                 true
             }
             _ if matches!(self, Self::Runtime(op) if op.searches_array() ||
-                matches!(op, RuntimeFunction::ArrayFlatten | RuntimeFunction::Abs | RuntimeFunction::ArraysOverlap)) =>
+                matches!(op, RuntimeFunction::ArrayFlatten | RuntimeFunction::ArraySlice | RuntimeFunction::Abs | RuntimeFunction::ArraysOverlap)) =>
             {
                 match expr {
                     Expr::Function(_) | Expr::BinaryOp { .. } => true,

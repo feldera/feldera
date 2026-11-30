@@ -2,7 +2,7 @@
 pub mod diagnostics;
 
 use feldera_sql_rel_model::compilation_context::CompilerOptions;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::error::Error;
 
 /// Return an S2 checkpoint on success, or the SQL diagnostics from binding.
@@ -36,6 +36,103 @@ mod tests {
     use feldera_sql_rel_model::operators::{FunctionBody, OperatorObject};
 
     #[test]
+    fn recursive_view_reads_its_declaration_then_publishes_its_definition() {
+        let sql = "CREATE TABLE edge(src INT, dst INT);
+            DECLARE RECURSIVE VIEW paths(src INT, dst INT);
+            CREATE VIEW paths AS SELECT src, dst FROM edge UNION
+                SELECT paths.src, e.dst FROM paths JOIN edge e ON paths.dst = e.src;
+            CREATE VIEW reachable AS SELECT * FROM paths;";
+        let program = feldera_sql_binder::bind_sql("feedback".into(), sql).unwrap();
+        let checkpoint = feldera_sql_lower::lower_program(
+            &program,
+            feldera_sql_lower::Input::Sql(None),
+            "test",
+            "test",
+        )
+        .unwrap();
+        let circuit = &checkpoint["circuit"];
+        feldera_sql_ir::Circuit::from_json(circuit.clone()).unwrap();
+        let operators = circuit["allOperators"].as_array().unwrap();
+        let view = |name: &str| {
+            operators
+                .iter()
+                .find(|op| op["class"] == "DBSPViewOperator" && op["viewName"]["name"] == name)
+                .unwrap()
+        };
+        let declaration = operators
+            .iter()
+            .find(|op| op["class"] == "DBSPViewDeclarationOperator")
+            .unwrap();
+        assert_eq!(declaration["tableName"]["name"], "paths-decl");
+        assert!(declaration["provenance"]["children"][0]["relation"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("'paths-decl'"));
+        assert!(operators
+            .iter()
+            .any(|op| op["inputs"][0]["operator"]["node"] == declaration["id"]));
+        let paths = view("paths");
+        assert_eq!(paths["metadata"]["recursive"], true);
+        let cast = operators
+            .iter()
+            .find(|op| op["id"] == paths["inputs"][0]["operator"]["node"])
+            .unwrap();
+        assert_eq!(cast["class"], "DBSPMapOperator");
+        assert_eq!(paths["provenance"]["ref"], cast["provenance"]["id"]);
+        assert_eq!(
+            view("reachable")["inputs"][0]["operator"]["node"],
+            paths["id"]
+        );
+    }
+
+    #[test]
+    fn recursive_definition_checks_declared_names_types_and_nullability() {
+        for statement in [
+            "CREATE VIEW p AS SELECT b AS x FROM t",
+            "CREATE VIEW p AS SELECT a AS other FROM t",
+            "CREATE VIEW p AS SELECT a AS x, a AS y FROM t",
+            "CREATE VIEW p AS SELECT n AS x FROM t",
+            "CREATE TABLE p(x INT)",
+        ] {
+            let sql = format!(
+                "CREATE TABLE t(a INT NOT NULL, b BOOLEAN, n INT);
+                DECLARE RECURSIVE VIEW p(x INT NOT NULL); {statement};"
+            );
+            assert!(
+                feldera_sql_binder::bind_sql("declaration".into(), &sql).is_err(),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_array_set_calls_and_nullable_booleans_lower_in_filters() {
+        let sql = "CREATE TABLE t(a INT ARRAY, b INT ARRAY NOT NULL, active BOOLEAN);
+            CREATE VIEW v AS SELECT ARRAY_EXCEPT(a, b) AS remaining FROM t
+            WHERE COALESCE(active, FALSE) OR
+            (CASE WHEN FALSE THEN active ELSE TRUE END) IS NOT DISTINCT FROM FALSE;";
+        let program = feldera_sql_binder::bind_sql("filter".into(), sql).unwrap();
+        let checkpoint = feldera_sql_lower::lower_program(
+            &program,
+            feldera_sql_lower::Input::Sql(None),
+            "test",
+            "test",
+        )
+        .unwrap();
+        let circuit = &checkpoint["circuit"];
+        feldera_sql_ir::Circuit::from_json(circuit.clone()).unwrap();
+        let operators = circuit["allOperators"].as_array().unwrap();
+        assert!(operators
+            .iter()
+            .any(|op| op["class"] == "DBSPFilterOperator"));
+        assert!(operators.iter().any(|op| {
+            op["function"]["body"]
+                .to_string()
+                .contains("array_exceptNN")
+        }));
+    }
+
+    #[test]
     fn lower_filtered_array_as_a_lateral_collection() {
         let sql = "CREATE TABLE t(id INT, a BIGINT ARRAY);
             CREATE VIEW v AS SELECT t.id, u.n FROM t CROSS JOIN
@@ -52,11 +149,9 @@ mod tests {
         let circuit = &checkpoint["circuit"];
         feldera_sql_ir::Circuit::from_json(circuit.clone()).unwrap();
         let operators = circuit["allOperators"].as_array().unwrap();
-        assert!(
-            operators
-                .iter()
-                .any(|op| op["class"] == "DBSPFlatMapOperator")
-        );
+        assert!(operators
+            .iter()
+            .any(|op| op["class"] == "DBSPFlatMapOperator"));
         assert!(operators.iter().any(|op| {
             op["provenance"]["relation"]["digest"]
                 .as_str()
@@ -236,11 +331,9 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-        assert!(
-            program.table.type_table.sources[source.0 as usize]
-                .text
-                .contains("(i +\r\n i)")
-        );
+        assert!(program.table.type_table.sources[source.0 as usize]
+            .text
+            .contains("(i +\r\n i)"));
         assert!(matches!(
             program.expressions.expressions[body.0 as usize].kind,
             feldera_sql_rel_model::expression_objects::ObjectKind::Call { .. }

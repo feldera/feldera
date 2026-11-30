@@ -33,41 +33,41 @@ mod text_points;
 mod user_function;
 use self::json::JsonCall;
 pub(super) use array_flatten::warn_untyped_null;
-use arrays_overlap::ArraysOverlap;
 pub(super) use arrays_overlap::warn_array_float_equality;
+use arrays_overlap::ArraysOverlap;
 use float_math::MathCall;
 use float_predicate::FloatTest;
 pub(super) use map::warn_duplicate_keys;
-use rounding::RoundingCall;
 pub(super) use rounding::warn_rounding;
+use rounding::RoundingCall;
 use runtime_constructor::RuntimeConstructor;
 
 use super::{
     array::{ArrayConstructor, CollectionLengthArgument, EmptyArrayCast},
     date_diff::DateDiff,
-    interval_count::{Datetime, IntervalCount, cast},
+    interval_count::{cast, Datetime, IntervalCount},
     temporal::{Operation, TemporalCall},
     text_function::TextCall,
 };
 use crate::{
-    Error,
     closure::ExpressionInputs,
     integer::SignedInteger,
-    source_table::{ColumnLayout, Ids, range},
+    source_table::{range, ColumnLayout, Ids},
+    Error,
 };
 use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
-    ValidationLimits,
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     operators::{
-        ABS_KEY, ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
-        SIGN_KEY, Truncation, TruthTest,
+        ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
+        Truncation, TruthTest, ABS_KEY, SIGN_KEY,
     },
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
+    ValidationLimits,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(crate) struct Computed {
     call: Call,
@@ -611,22 +611,6 @@ impl Computed {
             }
             _ => false,
         };
-        if position.is_none()
-            && TruthTest::from_key(key).is_none()
-            && !matches!(
-                key.as_str(),
-                "SqlStdOperatorTable.NOT"
-                    | "SqlStdOperatorTable.AND"
-                    | "SqlStdOperatorTable.OR"
-                    | "SqlStdOperatorTable.IS_NULL"
-                    | "SqlStdOperatorTable.IS_NOT_NULL"
-            )
-            && key != feldera_sql_rel_model::operators::MAP_CONSTRUCTOR_KEY
-            && !decimal_cast
-            && !scalar_cast
-        {
-            return Err(Error("missing scalar call position".into()));
-        }
         let mut operation_nullable = result.nullable;
         let call = match (registry.as_str(), key.as_str(), arguments.as_slice()) {
             ("calcite-s1-fixture", feldera_sql_rel_model::operators::MAP_CONSTRUCTOR_KEY, args) => {
@@ -824,18 +808,36 @@ impl Computed {
             }
             (
                 "calcite-s1-fixture",
-                key @ ("SqlLibraryOperators.GREATEST"
-                | "SqlLibraryOperators.LEAST"
-                | "SqlLibraryOperators.ARRAY_CONCAT"),
+                key @ ("SqlLibraryOperators.GREATEST" | "SqlLibraryOperators.LEAST"),
                 args,
             ) => Call::Variadic(variadic::VariadicFold::resolve(
                 program,
-                key,
+                if key == "SqlLibraryOperators.GREATEST" {
+                    "GREATEST"
+                } else {
+                    "LEAST"
+                },
                 args,
                 result,
                 budget,
                 child_depth,
             )?),
+            (_, _, args)
+                if let Some(op) =
+                    feldera_sql_rel_model::operators::ArrayCombination::from_operator(object) =>
+            {
+                if !op.accepts_arity(args.len()) {
+                    return Err(Error(format!("invalid {} operand count", op.name)));
+                }
+                Call::Variadic(variadic::VariadicFold::resolve(
+                    program,
+                    op.name,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?)
+            }
             ("calcite-s1-fixture", key, args)
                 if let Some(op) =
                     feldera_sql_rel_model::operators::Concatenation::from_key(key) =>

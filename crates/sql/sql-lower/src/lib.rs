@@ -149,6 +149,7 @@ pub fn lower_program(
         view::restore_system_scan(&mut checkpoint, program)?;
     }
     let mut ids = source_table::Ids::after(&checkpoint["circuit"], program, plan_ids);
+    let mut declared_views = std::collections::HashMap::new();
     let mut precision_warnings = std::collections::HashSet::new();
     for (index, statement) in program.statements.iter().enumerate() {
         let diagnostics = &mut checkpoint["diagnostics"];
@@ -327,9 +328,7 @@ pub fn lower_program(
             }
         }
         if let Statement::CreateView {
-            source,
             schema,
-            view_kind,
             emit_final: -1,
             root,
             ..
@@ -349,10 +348,10 @@ pub fn lower_program(
                 &mut checkpoint,
                 program,
                 &mut ids,
-                &program.catalog.schemas[*schema as usize],
-                *view_kind,
-                root,
-                source,
+                statement,
+                declared_views
+                    .get(&program.catalog.schemas[*schema as usize].name.name)
+                    .copied(),
             )
             .map_err(|error| {
                 Error(format!(
@@ -362,20 +361,31 @@ pub fn lower_program(
             })?;
             continue;
         }
-        let Statement::CreateTable {
-            source,
-            schema,
-            name_diagnostic,
-            foreign_keys,
-            ..
-        } = statement
-        else {
-            return Err(Error("unsupported statement in Rust S2 lowering".into()));
+        let (source, schema, identifier) = match statement {
+            Statement::DeclareView {
+                source,
+                schema,
+                name,
+            } => {
+                declared_views.insert(
+                    name.name.clone(),
+                    &program.catalog.schemas[*schema as usize],
+                );
+                (source, schema, None)
+            }
+            Statement::CreateTable {
+                source,
+                schema,
+                name_diagnostic,
+                foreign_keys,
+                ..
+            } if foreign_keys.is_empty() => (source, schema, Some(name_diagnostic)),
+            _ => return Err(Error("unsupported statement in Rust S2 lowering".into())),
         };
         let schema = &program.catalog.schemas[*schema as usize];
-        if !foreign_keys.is_empty() || schema.columns.iter().any(|c| c.unused) {
+        if schema.columns.iter().any(|c| c.unused) {
             return Err(Error(format!(
-                "unsupported metadata on table {}",
+                "unsupported unused field on table {}",
                 schema.name.name
             )));
         }
@@ -383,7 +393,7 @@ pub fn lower_program(
             schema,
             program,
             source,
-            name_diagnostic,
+            identifier,
             &mut ids,
             &mut checkpoint["diagnostics"],
         )?;
@@ -392,10 +402,12 @@ pub fn lower_program(
             .as_array_mut()
             .expect("system circuit")
             .push(operator);
-        graph["metadata"]["inputs"]
-            .as_array_mut()
-            .expect("system schema")
-            .push(metadata);
+        if identifier.is_some() {
+            graph["metadata"]["inputs"]
+                .as_array_mut()
+                .expect("system schema")
+                .push(metadata);
+        }
     }
     let diagnostics = &mut checkpoint["diagnostics"];
     apply_boundary(diagnostics, &program.diagnostics.after);

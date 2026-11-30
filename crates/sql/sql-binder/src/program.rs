@@ -292,9 +292,10 @@ fn bind_statements(
         {
             table::bind_parsed_table(id, prelude, statements, starts, sql, many)
         }
-        [ParsedStatement::CreateType(_), ..] => {
-            table::bind_parsed_table(id, prelude, statements, starts, sql, many)
-        }
+        [
+            ParsedStatement::CreateType(_) | ParsedStatement::DeclareRecursiveView { .. },
+            ..,
+        ] => table::bind_parsed_table(id, prelude, statements, starts, sql, many),
         _ => Err(unsupported(
             "expected a constant view or a table followed by a view",
         )),
@@ -358,6 +359,23 @@ fn bind_view(
         })
     {
         interval::validate_output(program, &declaration, &query, view, tokens)?;
+    }
+    if let Some(index) = names.forward_views.remove(&declaration.name.name) {
+        let declared = &program.catalog.schemas[index as usize];
+        if declared.columns.len() != query.fields.len()
+            || query.fields.iter().enumerate().any(|(i, (name, ty))| {
+                let column = &declared.columns[i];
+                let inferred = &program.table.type_table.types[ty.0 as usize];
+                let expected = &program.table.type_table.types[column.ty.0 as usize];
+                declaration.columns.get(i).unwrap_or(name).name != column.name.name
+                    || inferred.kind != expected.kind
+                    || inferred.nullable && !expected.nullable
+            })
+        {
+            return Err(unsupported(
+                "recursive definition requires conversion to the declared row type",
+            ));
+        }
     }
     append_view(program, tokens.range()?, declaration, query)
 }
@@ -993,6 +1011,9 @@ fn constant_call(
     if name == "MAP_CONTAINS_KEY" {
         return map_lookup::bind(program, scope, &arguments, position()?, batch).map(Some);
     }
+    if name == "COALESCE" {
+        return table::constant_coalesce(program, scope, &arguments, position()?, batch).map(Some);
+    }
     if name == "SORT_ARRAY" {
         return array::sort::bind(
             program,
@@ -1014,7 +1035,7 @@ fn constant_call(
             .map(Some);
     }
     if let Some(operation) = feldera_sql_rel_model::operators::ArrayTransform::named(&name) {
-        return array::transform(operation, program, scope, &arguments, position()?, fold)
+        return array::transform(operation, program, scope, &arguments, position()?, batch)
             .map(Some);
     }
     if name == "DATEDIFF" {

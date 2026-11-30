@@ -426,6 +426,18 @@ pub(super) fn computed(
 }
 
 /// Calcite orders NULL before any scalar and compares UUIDs by unsigned bytes.
+fn literal_elements(
+    program: &Program,
+    array: ExprId,
+) -> Option<Vec<feldera_sql_rel_model::literals::Literal>> {
+    let graph = &program.expressions;
+    let (operator, args) = graph.scalar_call(array)?;
+    if operator != &OperatorObject::array_constructor() {
+        return None;
+    }
+    args.iter().map(|id| graph.literal(*id).cloned()).collect()
+}
+
 fn compare_elements(left: &LiteralValue, right: &LiteralValue) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering;
     match (left, right) {

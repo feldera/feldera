@@ -185,6 +185,18 @@ pub(super) fn apply(
             )?);
         }
     }
+    if failure.is_none() {
+        program
+            .diagnostics
+            .after
+            .messages
+            .retain(|warning| !policy.suppresses(&warning.category));
+        if policy.promotes() {
+            for warning in &program.diagnostics.after.messages {
+                messages.push(crate::schema::render_warning(warning, &lines, false)?);
+            }
+        }
+    }
     if let Some(mut failure) = failure {
         for mut d in failure
             .compiler_diagnostic

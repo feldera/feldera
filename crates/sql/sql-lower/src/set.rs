@@ -5,16 +5,16 @@ mod permutation;
 use coercion::SetCoercions;
 
 use super::{
-    Error,
-    source_table::{Ids, range},
+    source_table::{range, Ids},
     view::{Query, Stream},
+    Error,
 };
 use feldera_sql_ir::{Circuit, NodeId, OperatorKind as Op, OutputPort};
-use feldera_sql_opt::{Multiplicities, stream_multiplicities};
+use feldera_sql_opt::{stream_multiplicities, Multiplicities};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, input_producers::SetKind, relation_properties::Properties,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::rc::Rc;
 
 pub(super) fn lower(
@@ -61,24 +61,36 @@ pub(super) fn lower(
     let separator = format!("\n{operation}\n");
     let mut sql = Vec::with_capacity(inputs.len());
     let mut named_sql = Vec::new();
+    let mut aliases = 0;
     for ((child, stream), schema) in producer.inputs.iter().zip(&inputs).zip(&schemas) {
+        // A set expression prints its operands in one alias scope, including
+        // aliases allocated by earlier operands whose SQL elides them.
+        let scoped = if aliases != 0 && stream.select.as_ref().is_some_and(|s| s.has_join) {
+            Some(query.select_in_scope(*child, schema, aliases)?)
+        } else {
+            None
+        };
+        let original = stream.origin["sql"]
+            .as_str()
+            .ok_or_else(|| Error("missing input SQL".into()))?;
         let operand = match query.nested_set_sql.get(child) {
             Some(nested) => format!("SELECT *\nFROM ({nested})"),
-            None => stream.origin["sql"]
-                .as_str()
-                .ok_or_else(|| Error("missing input SQL".into()))?
-                .to_owned(),
+            None => match &scoped {
+                Some(select) => select.render_sql(schema, !original.starts_with("SELECT *\n"))?,
+                None => original.to_owned(),
+            },
         };
         if nested {
             let named = match (
                 &program.properties.relations[*child as usize].fields,
-                &stream.select,
+                scoped.as_ref().or(stream.select.as_ref()),
             ) {
                 (Properties::Project { .. }, Some(select)) => select.derived_projection(schema)?,
                 _ => operand.clone(),
             };
             named_sql.push(named);
         }
+        aliases += stream.select.as_ref().map_or(1, |s| s.alias_count() + 1);
         sql.push(operand);
     }
     if nested {
@@ -87,10 +99,6 @@ pub(super) fn lower(
             .insert(relation, named_sql.join(&separator));
     }
     let sql = sql.join(&separator);
-    let aliases = inputs
-        .iter()
-        .map(|input| input.select.as_ref().map_or(1, |s| s.alias_count() + 1))
-        .sum();
     let select = super::select_sql::SelectSql::derived(&sql, schema, aliases);
     let origin = set_origin(kind, &inputs, all, id, ids.plan(relation)?, sql)?;
     let distinct_inputs = !all && kind != SetKind::Union;

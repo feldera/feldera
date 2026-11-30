@@ -4,6 +4,7 @@
 //! objects: their qualified names and declared types are transported explicitly.
 //! Object IDs preserve sharing without interning equal declarations by name.
 
+mod array_combine;
 mod array_reduction;
 mod array_transform;
 mod arrays_overlap;
@@ -20,6 +21,7 @@ mod string_slice;
 mod text_function;
 mod truncation;
 mod truth_test;
+pub use array_combine::ArrayCombination;
 pub use array_reduction::ArrayReduction;
 pub use array_transform::ArrayTransform;
 pub use binary_text::BinaryText;

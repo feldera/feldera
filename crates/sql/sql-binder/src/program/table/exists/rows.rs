@@ -177,13 +177,7 @@ impl ExistsJoin {
             {
                 Ok(outer)
             } else {
-                append_table_scan(
-                    program,
-                    scan.schema,
-                    scan.row,
-                    scan.table.clone(),
-                    scan.hint.clone(),
-                )
+                append_table_scan(program, scan.schema, scan.row, scan.hint.clone())
             }
         };
         let negated = self.negation.is_some();

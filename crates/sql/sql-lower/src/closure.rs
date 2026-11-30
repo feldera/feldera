@@ -1,12 +1,12 @@
 //! A DBSP closure parameter borrows an anonymous tuple. Each field read has
 //! its own dereference node and shares the variable binding with other reads.
 use super::{
-    Error,
     source_table::{Ids, RowLayout},
     view::reference,
+    Error,
 };
 use feldera_sql_ir::{CircuitEditor, ExpressionId, Field, NodeId};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(super) fn edge(id: impl Into<NodeId>) -> Field {
     Field::Reference(id.into())
@@ -192,6 +192,14 @@ impl<'a> RowParameter<'a> {
         })
     }
 
+    pub(super) fn deref(&mut self, ids: &mut Ids) -> Result<Value, Error> {
+        let mut deref = ids.generated("DBSPDerefExpression");
+        let var_ref = reference(&self.variable)?;
+        deref["expression"] = std::mem::replace(&mut self.variable, var_ref);
+        deref["type"] = self.tuple.clone();
+        Ok(deref)
+    }
+
     fn local_column(&self, index: usize) -> Result<usize, Error> {
         index
             .checked_sub(self.first_column)
@@ -252,10 +260,7 @@ impl ExpressionInputs for RowParameter<'_> {
             literal["type"] = field_type;
             return Ok(literal);
         }
-        let mut deref = ids.generated("DBSPDerefExpression");
-        let var_ref = reference(&self.variable)?;
-        deref["expression"] = std::mem::replace(&mut self.variable, var_ref);
-        deref["type"] = self.tuple.clone();
+        let deref = self.deref(ids)?;
         let mut field = ids.generated("DBSPFieldExpression");
         field["expression"] = deref;
         field["type"] = field_type;

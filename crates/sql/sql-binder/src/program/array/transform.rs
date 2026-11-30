@@ -1,8 +1,8 @@
 //! Fold unary transformations after coercion to the array's common element type.
 use super::{LiteralArray, can_fold_elements, element_value};
 use crate::program::{
-    ConstantOperand, ConstantScope, composite_null_cast, graph, literal::is_null_literal,
-    source::SqlDisplay, without_parentheses,
+    ConstantFolding, ConstantOperand, ConstantScope, composite_null_cast, graph,
+    literal::is_null_literal, source::SqlDisplay, without_parentheses,
 };
 use crate::{Expr, Failure, unsupported};
 use feldera_sql_rel_model::{
@@ -23,8 +23,9 @@ pub(in crate::program) fn bind(
     scope: &ConstantScope,
     args: &[&Expr],
     position: Coordinates,
-    fold: bool,
+    batch: ConstantFolding,
 ) -> Result<ConstantOperand, Failure> {
+    let fold = matches!(batch, ConstantFolding::Enabled(_));
     let tokens = scope.tokens;
     let &[arg] = args else {
         return Err(unsupported("expected one array argument"));
@@ -66,6 +67,64 @@ pub(in crate::program) fn bind(
             display,
             folded: false,
             reduction_changed: reduce,
+        });
+    }
+    if !is_null_literal(arg) && !matches!(arg, Expr::Cast { expr, .. } if is_null_literal(expr)) {
+        let checkpoint = graph::ExpressionCheckpoint::new(program);
+        let input = crate::program::constant_operand(program, scope, arg, batch)?;
+        let ty = result_type(operation, &mut program.table.type_table, input.ty)?;
+        let display = display(operation, &input.display.pretty, &input.display.diagnostic);
+        if fold
+            && let TypeKind::Array { element, .. } =
+                program.table.type_table.types[ty.0 as usize].kind
+            && can_fold_elements(&program.table.type_table.types[element.0 as usize].kind)
+            && let Some(mut elements) = super::literal_elements(program, input.root)
+        {
+            match operation {
+                ArrayTransform::Reverse => elements.reverse(),
+                ArrayTransform::Compact => {
+                    elements.retain(|v| !matches!(v.value, LiteralValue::Null {}))
+                }
+                ArrayTransform::Distinct => {
+                    let mut seen = HashSet::new();
+                    elements.retain(|v| seen.insert(v.value.clone()));
+                }
+            }
+            if !elements.is_empty() {
+                checkpoint.restore(program);
+                let values = elements
+                    .into_iter()
+                    .map(|v| graph::append_literal(program, v.ty, v.value))
+                    .collect();
+                let root = graph::append_constant_call(
+                    program,
+                    feldera_sql_rel_model::operators::OperatorObject::array_constructor(),
+                    values,
+                    ty,
+                    ObjectPosition::Absent {},
+                );
+                return Ok(ConstantOperand {
+                    root,
+                    ty,
+                    display,
+                    folded: false,
+                    reduction_changed: true,
+                });
+            }
+        }
+        let root = graph::append_constant_call(
+            program,
+            operation.operator(),
+            vec![input.root],
+            ty,
+            ObjectPosition::user(position),
+        );
+        return Ok(ConstantOperand {
+            root,
+            ty,
+            display,
+            folded: false,
+            reduction_changed: input.reduction_changed,
         });
     }
     if !fold {

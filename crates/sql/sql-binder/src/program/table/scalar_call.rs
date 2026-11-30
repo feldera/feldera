@@ -43,7 +43,8 @@ pub(super) fn bind(
     let text = |ty: &SqlType| matches!(ty.kind, TypeKind::Character { .. });
     let valid_extrema =
         matches!(name, "GREATEST" | "LEAST") && operands.iter().all(|ty| numeric(ty));
-    let valid_arrays = name == "ARRAY_CONCAT"
+    let array = feldera_sql_rel_model::operators::ArrayCombination::named(name);
+    let valid_arrays = array.is_some_and(|op| op.accepts_arity(operands.len()))
         && operands
             .iter()
             .all(|ty| matches!(ty.kind, TypeKind::Array { .. }));
@@ -83,7 +84,7 @@ pub(super) fn bind(
                 common = common_type(types, common, value.ty())?;
             }
             let key = match name {
-                "ARRAY_CONCAT" => "SqlLibraryOperators.ARRAY_CONCAT",
+                _ if let Some(array) = array => array.key,
                 "GREATEST" => "SqlLibraryOperators.GREATEST",
                 _ => "SqlLibraryOperators.LEAST",
             };
@@ -101,7 +102,7 @@ pub(super) fn bind(
     let decimal = matches!(result.kind, TypeKind::Decimal { .. });
     let position = ObjectPosition::user(position);
     let call = ProjectValue::Call {
-        registry: CALCITE,
+        registry: array.map_or(CALCITE, |op| op.registry),
         key,
         arguments: values.into_iter().map(Into::into).collect(),
         ty: insert_type(types, result),

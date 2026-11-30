@@ -18,13 +18,65 @@ pub(super) fn bind(
     tokens: &DeclarationTokens,
     position: Coordinates,
 ) -> Result<(ProjectValue, String, String), Failure> {
+    bind_with(
+        program,
+        args,
+        position,
+        program.context.options.language.optimization_level >= 2,
+        |program, arg| Ok(bind_operand(program, arg, scope, tokens)?.expression),
+    )
+}
+
+pub(in crate::program) fn constant(
+    program: &mut Program,
+    scope: &crate::program::ConstantScope,
+    args: &[&Expr],
+    position: Coordinates,
+    batch: crate::program::ConstantFolding,
+) -> Result<crate::program::ConstantOperand, Failure> {
+    use crate::program::{
+        ConstantFolding, ConstantOperand, constant_operand, graph, source::SqlDisplay,
+    };
+    let fold = matches!(batch, ConstantFolding::Enabled(_));
+    let mut reduced = false;
+    let (value, pretty, diagnostic) = bind_with(program, args, position, fold, |program, arg| {
+        let checkpoint = graph::ExpressionCheckpoint::new(program);
+        let arg = constant_operand(program, scope, arg, batch)?;
+        reduced |= arg.reduction_changed;
+        Ok((
+            checkpoint.close(program, arg.root)?,
+            arg.display.pretty,
+            arg.display.diagnostic,
+        ))
+    })?;
+    let ty = value.ty();
+    let reduction_changed = reduced
+        || (fold
+            && !matches!(&value, ProjectValue::Call { key: "SqlStdOperatorTable.COALESCE", arguments, .. } if arguments.len() == args.len()));
+    let root = graph::compose_expression(program, &value, &[]);
+    Ok(ConstantOperand {
+        root,
+        ty,
+        folded: program.expressions.literal(root).is_some(),
+        reduction_changed,
+        display: SqlDisplay::scalar(pretty, diagnostic),
+    })
+}
+
+fn bind_with(
+    program: &mut Program,
+    args: &[&Expr],
+    position: Coordinates,
+    fold: bool,
+    mut bind: impl FnMut(&mut Program, &Expr) -> Result<(ProjectValue, String, String), Failure>,
+) -> Result<(ProjectValue, String, String), Failure> {
     let mut values = Vec::with_capacity(args.len());
     let mut pretty = Vec::with_capacity(args.len());
     let mut diagnostic = Vec::with_capacity(args.len());
     let mut result = None;
     let mut nullable = true;
     for arg in args {
-        let (value, q, d) = bind_operand(program, arg, scope, tokens)?.expression;
+        let (value, q, d) = bind(program, arg)?;
         let ty = value.ty();
         let types = &mut program.table.type_table;
         nullable &= types.types[ty.0 as usize].nullable;
@@ -46,7 +98,7 @@ pub(super) fn bind(
         },
     );
     // Validate every operand before removing unreachable arguments.
-    if program.context.options.language.optimization_level >= 2 {
+    if fold {
         values.retain(|value| {
             !matches!(
                 value,
@@ -66,9 +118,7 @@ pub(super) fn bind(
     }
     let value = match values.as_slice() {
         [] => ProjectValue::Null(ty),
-        [only] if only.ty() == ty && program.context.options.language.optimization_level >= 2 => {
-            values.pop().unwrap()
-        }
+        [only] if only.ty() == ty && fold => values.pop().unwrap(),
         _ => ProjectValue::Call {
             registry: CALCITE,
             key: "SqlStdOperatorTable.COALESCE",

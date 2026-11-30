@@ -1,11 +1,11 @@
 //! ARRAYS_OVERLAP uses the first array's element type to align its operands.
 use super::Computed;
 use crate::{
-    Error,
     closure::ExpressionInputs,
     projection::{array::ArrayArgument, interval_count::cast},
     source_table::{ColumnLayout, Ids},
     view::reference,
+    Error,
 };
 use feldera_sql_rel_model::{
     column_type::ColumnType,
@@ -33,28 +33,33 @@ pub(in crate::projection) fn warn_array_float_equality(
     };
     let graph = &program.expressions;
     let object = graph.operators[operator.0 as usize].object;
-    let Some(function) = [
+    let object = &graph.operator_objects[object.0 as usize];
+    let function = [
         RuntimeFunction::ArrayRemove,
         RuntimeFunction::ArrayPosition,
         RuntimeFunction::ArrayContains,
         RuntimeFunction::ArraysOverlap,
     ]
     .into_iter()
-    .find(|function| function.matches(&graph.operator_objects[object.0 as usize])) else {
-        return;
-    };
-    let Some(first) = arguments.first() else {
+    .find(|function| function.matches(object));
+    let (name, ty) = if let Some(op) =
+        feldera_sql_rel_model::operators::ArrayCombination::from_operator(object)
+            .filter(|op| op.compares_elements)
+    {
+        (op.name, expr.ty)
+    } else if let (Some(function), Some(first)) = (function, arguments.first()) {
+        (function.name(), graph.expressions[first.0 as usize].ty)
+    } else {
         return;
     };
     let types = &program.table.type_table;
-    let ty = graph.expressions[first.0 as usize].ty;
     let TypeKind::Array { element, .. } = types.types[ty.0 as usize].kind else {
         return;
     };
-    if let Some(name) = floating_type(types, element) {
+    if let Some(float) = floating_type(types, element) {
         messages.push(serde_json::json!({
             "type": "Floating point equality",
-            "message": floating_equality_message(function.name(), &floating_subject(name)),
+            "message": floating_equality_message(name, &floating_subject(float)),
             "warning": true, "continuation": false, "context": context,
             "range": crate::source_table::expression_range(&expr.position)
         }));
