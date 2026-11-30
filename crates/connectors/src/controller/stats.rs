@@ -67,7 +67,7 @@ use feldera_types::{
     },
     checkpoint::CheckpointActivity,
     config::{FtModel, PipelineConfig},
-    coordination::Completion,
+    coordination::{Completion, StepInputs},
     memory_pressure::MemoryPressure,
     suspend::{PermanentSuspendError, SuspendError},
     time_series::SampleStatistics,
@@ -181,6 +181,11 @@ pub struct GlobalControllerMetrics {
     /// state, so a reported pause means that no step can take connector
     /// input.
     reported_state: Atomic<PipelineState>,
+
+    /// True if a step that did not poll every input endpoint took a step
+    /// request.  The next step that polls every endpoint takes the request
+    /// again (see [Self::unset_step_requested]).
+    deferred_step_request: AtomicBool,
 
     /// True once the pipeline has run.  Until then, no reader has buffered
     /// input, so a paused pipeline still polls its endpoints: the first poll
@@ -359,6 +364,7 @@ impl GlobalControllerMetrics {
         Self {
             state: Atomic::new(PipelineState::Paused),
             reported_state: Atomic::new(PipelineState::Paused),
+            deferred_step_request: AtomicBool::new(false),
             has_run: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             fatal_error: OnceLock::new(),
@@ -521,8 +527,25 @@ impl GlobalControllerMetrics {
         self.total_processed_bytes.load(Ordering::Acquire)
     }
 
-    fn unset_step_requested(&self) -> bool {
-        self.step_requested.swap(false, Ordering::Acquire)
+    /// Clears the step request and returns true if there was one.  The
+    /// caller then takes a step that polls `inputs`.
+    ///
+    /// A connector requests a step so that the step polls it, but a step with
+    /// any `inputs` other than [StepInputs::All] can skip that connector, for
+    /// example a step of a paused pipeline or a step that waits for
+    /// checkpoint barriers.  Such a step still takes the request, so this
+    /// defers it to the next step with [StepInputs::All].  Without that, the
+    /// clock, which ticks only when a step polls it, could stop ticking.
+    fn unset_step_requested(&self, inputs: StepInputs) -> bool {
+        let requested = self.step_requested.swap(false, Ordering::Acquire);
+        if inputs == StepInputs::All {
+            self.deferred_step_request.swap(false, Ordering::Acquire) || requested
+        } else {
+            if requested {
+                self.deferred_step_request.store(true, Ordering::Release);
+            }
+            requested
+        }
     }
 
     fn bootstrap_in_progress(&self) -> bool {
@@ -1076,8 +1099,10 @@ impl ControllerStatus {
         new_processed_records
     }
 
-    pub fn unset_step_requested(&self) -> bool {
-        self.global_metrics.unset_step_requested()
+    /// Clears the step request and returns true if there was one, for a step
+    /// that polls `inputs`.  See `GlobalControllerMetrics::unset_step_requested`.
+    pub fn unset_step_requested(&self, inputs: StepInputs) -> bool {
+        self.global_metrics.unset_step_requested(inputs)
     }
 
     /// Terminates the pipeline because a suspend completed successfully; see

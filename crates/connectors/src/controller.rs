@@ -3866,6 +3866,13 @@ impl CircuitThread {
                 .as_ref()
                 .and_then(|request| request.seq);
             let step_selection = self.next_step_selection(coordination_request.as_ref());
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let mut hook = self.controller.step_selection_hook.lock().unwrap();
+                if hook.as_mut().is_some_and(|hook| hook(&step_selection)) {
+                    *hook = None;
+                }
+            }
             let action = trigger.trigger(
                 self.last_checkpoint(),
                 self.last_checkpoint_sync(),
@@ -6435,7 +6442,11 @@ impl StepTrigger {
             match request.action {
                 StepAction::Step if request.step >= step => Some(Action::Step),
                 StepAction::Trigger if request.step >= step => {
-                    if self.controller.status.unset_step_requested() {
+                    if self
+                        .controller
+                        .status
+                        .unset_step_requested(step_selection.inputs)
+                    {
                         // The `clock` connector requests steps explicitly.
                         Some(Action::Step)
                     } else {
@@ -6456,7 +6467,11 @@ impl StepTrigger {
             && now >= push.at
         {
             Some(Action::SyncCheckpoint(push.checkpoint))
-        } else if self.controller.status.unset_step_requested() {
+        } else if self
+            .controller
+            .status
+            .unset_step_requested(step_selection.inputs)
+        {
             // This is after checking the checkpoint timer so that step requests
             // can't indefinitely delay a checkpoint.
             Some(Action::Step)
@@ -8659,6 +8674,12 @@ pub struct ControllerInner {
     #[cfg(any(test, feature = "testing"))]
     collect_input_hook: Mutex<Option<JournalStepHook>>,
 
+    /// Runs on the circuit thread after it selects the inputs of the next step
+    /// and before it decides whether to take that step.  Removed once it
+    /// returns true.
+    #[cfg(any(test, feature = "testing"))]
+    step_selection_hook: Mutex<Option<StepSelectionHook>>,
+
     /// Makes replay hand each journaled step to the input endpoints as soon as
     /// the previous step is done, as it did before a bug fix.
     ///
@@ -8676,6 +8697,9 @@ type CommitStepHook = Box<dyn FnOnce(&ControllerInner) + Send>;
 
 #[cfg(any(test, feature = "testing"))]
 type JournalStepHook = Box<dyn FnMut(&ControllerInner, &[&str]) -> bool + Send>;
+
+#[cfg(any(test, feature = "testing"))]
+type StepSelectionHook = Box<dyn FnMut(&StepSelection) -> bool + Send>;
 
 /// Returns `lir`, the result of [`CircuitDriver::lir`], as the controller keeps it: an engine
 /// that keeps no LIR returns `NotImplemented`, which leaves the controller without one, so that
@@ -8801,6 +8825,8 @@ impl ControllerInner {
                 journal_step_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 collect_input_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                step_selection_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 feed_replay_early: AtomicBool::new(false),
                 modified_output_endpoints,

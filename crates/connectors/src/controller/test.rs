@@ -4926,6 +4926,70 @@ pub fn paused_pipeline_polls_until_it_first_runs(engine: &dyn PipelineTestEngine
     controller.stop().unwrap();
 }
 
+/// A step request that arrives just after a start, while the circuit thread
+/// still selects the inputs of a paused pipeline, does not get lost.
+///
+/// The clock requests a step on a start and adds a tick only when that step
+/// polls it.  If a paused step takes the request without polling the clock,
+/// the clock never ticks again (issue #8104).
+#[engine_test(requires(WallClock))]
+pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    // With an hour between ticks, only a step request adds a tick.
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "clock_resolution_usecs": 3_600_000_000u64,
+    }))
+    .unwrap();
+    let controller = engine
+        .controller(
+            &TestCircuit::Clock,
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+    let status = controller.status();
+    let metrics = &status.global_metrics;
+
+    controller.start();
+    wait(|| status.num_total_processed_records() == 1, 10_000)
+        .expect("the clock did not tick at the first start");
+    controller.pause();
+    wait(
+        || metrics.reported_state() == super::PipelineState::Paused,
+        10_000,
+    )
+    .expect("the circuit thread never reported the pause");
+
+    // Hold the circuit thread after it selects the inputs of a paused step.
+    let (entered_sender, entered) = mpsc::channel();
+    let (release, release_receiver) = mpsc::channel::<()>();
+    *controller.inner.step_selection_hook.lock().unwrap() = Some(Box::new(move |selection| {
+        if selection.inputs != StepInputs::Paused {
+            return false;
+        }
+        entered_sender.send(()).unwrap();
+        let _ = release_receiver.recv();
+        true
+    }));
+    controller.inner.unpark_circuit();
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the circuit thread did not select paused inputs");
+
+    // Start, and let the clock request its step before the circuit thread
+    // goes on.
+    controller.start();
+    wait(|| metrics.step_requested.load(Ordering::Acquire), 10_000)
+        .expect("the clock did not request a step at the start");
+    release.send(()).unwrap();
+
+    wait(|| status.num_total_processed_records() == 2, 10_000)
+        .expect("the clock did not tick after the start");
+    controller.stop().unwrap();
+}
+
 /// In a paused multihost pipeline, a step with [StepInputs::Paused] takes the
 /// input forced into an HTTP input endpoint.  Other input stays buffered.
 #[engine_test]
@@ -8187,7 +8251,7 @@ pub fn push_timer_wakes_only_a_pipeline_that_pushes_by_itself(engine: &dyn Pipel
     // A stopped controller requests no more steps, so each call of `trigger`
     // below sees only the state that the test sets up.
     controller.stop().unwrap();
-    inner.status.unset_step_requested();
+    inner.status.unset_step_requested(StepInputs::All);
 
     let mut trigger = StepTrigger::new(inner);
     trigger.checkpoint_interval = None;
@@ -8270,7 +8334,7 @@ pub fn requested_checkpoint_does_not_spin(engine: &dyn PipelineTestEngine) {
     // A stopped controller requests no more steps, so each call of `trigger`
     // below sees only the state that the test sets up.
     controller.stop().unwrap();
-    inner.status.unset_step_requested();
+    inner.status.unset_step_requested(StepInputs::All);
 
     let mut trigger = StepTrigger::new(inner);
     // The checkpoint timer expires at once.
@@ -8308,6 +8372,81 @@ pub fn requested_checkpoint_does_not_spin(engine: &dyn PipelineTestEngine) {
         deadline.is_none_or(|deadline| deadline > Instant::now()),
         "the pipeline parks until {deadline:?}, which has passed, so its circuit thread spins"
     );
+}
+
+/// A step request that a step with only some inputs takes is deferred to the
+/// next step with every input, once.  Without a request, no step happens.
+#[engine_test]
+pub fn partial_step_defers_its_step_request(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "clock_resolution_usecs": null,
+    }))
+    .unwrap();
+    let controller = engine
+        .controller(
+            &identity(&[None]),
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+    let inner = controller.inner.clone();
+    // A stopped controller requests no more steps, so each call of `trigger`
+    // below sees only the state that the test sets up.
+    controller.stop().unwrap();
+    inner.status.unset_step_requested(StepInputs::All);
+
+    let mut trigger = StepTrigger::new(inner.clone());
+    trigger.checkpoint_interval = None;
+    let last = LastCheckpoint {
+        timestamp: Instant::now(),
+        id: None,
+    };
+    let decide = |trigger: &mut StepTrigger, inputs: StepInputs| {
+        let selection = StepSelection {
+            inputs,
+            committed: HashSet::new(),
+        };
+        let action = trigger.trigger(
+            last.clone(),
+            last.clone(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            &selection,
+            None,
+            0,
+        );
+        action == Action::Step
+    };
+
+    // Without a request, no selection steps, so a start adds no step.
+    for inputs in [StepInputs::Paused, StepInputs::All] {
+        assert!(!decide(&mut trigger, inputs), "{inputs:?} stepped");
+    }
+
+    for partial in [StepInputs::Paused, StepInputs::CheckpointBarriers] {
+        // A partial step takes the request, and the next partial selection
+        // does not step again, so a paused pipeline does not spin.
+        inner.request_step();
+        assert!(decide(&mut trigger, partial), "{partial:?} did not step");
+        assert!(!decide(&mut trigger, partial), "{partial:?} stepped again");
+
+        // The next step with every input takes the request, once.
+        assert!(
+            decide(&mut trigger, StepInputs::All),
+            "the request that {partial:?} took is lost"
+        );
+        assert!(
+            !decide(&mut trigger, StepInputs::All),
+            "the request that {partial:?} took stepped twice"
+        );
+    }
 }
 
 /// Waits until `controller` takes no step for 1 s, so that the steps after
