@@ -18157,27 +18157,5 @@
         "description": "Use a JWT token obtained via an OAuth2/OIDC\n                               login workflow or an API key obtained via\n                               the `/v0/api-keys` endpoint."
       }
     }
-  },
-  "tags": [
-    {
-      "name": "Pipeline management",
-      "description": "Create, retrieve, update, delete and deploy pipelines."
-    },
-    {
-      "name": "Pipeline interaction",
-      "description": "Interact with deployed pipelines."
-    },
-    {
-      "name": "Configuration",
-      "description": "Retrieve configuration."
-    },
-    {
-      "name": "API keys",
-      "description": "Create, retrieve and delete API keys."
-    },
-    {
-      "name": "Metrics",
-      "description": "Retrieve metrics across pipelines."
-    }
-  ]
+  }
 }

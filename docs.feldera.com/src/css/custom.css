@@ -204,14 +204,16 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 .markdown h1,
-.markdown > header > h1 {
+.markdown > header > h1,
+.redoc-wrap .api-content h1 {
   font-size: var(--text-3xl);
   line-height: var(--leading-extra-tight);
   letter-spacing: -0.03em;
   margin-bottom: 1.5rem;
 }
 
-.markdown h2 {
+.markdown h2,
+.redoc-wrap [data-section-id^="section/"] h2 {
   font-size: var(--text-2xl);
   line-height: var(--leading-extra-tight);
   letter-spacing: -0.025em;
@@ -219,7 +221,8 @@ h1, h2, h3, h4, h5, h6 {
   margin-bottom: 1rem;
 }
 
-.markdown h3 {
+.markdown h3,
+.redoc-wrap .redoc-markdown h3 {
   font-size: var(--text-xl);
   line-height: 1.25;
   letter-spacing: -0.015em;
@@ -247,16 +250,19 @@ h1, h2, h3, h4, h5, h6 {
 
 @media (min-width: 768px) {
   .markdown h1,
-  .markdown > header > h1 {
+  .markdown > header > h1,
+  .redoc-wrap .api-content h1 {
     font-size: var(--text-4xl);
     line-height: 1.25;
   }
 
-  .markdown h2 {
+  .markdown h2,
+  .redoc-wrap [data-section-id^="section/"] h2 {
     font-size: var(--text-3xl);
   }
 
-  .markdown h3 {
+  .markdown h3,
+  .redoc-wrap .redoc-markdown h3 {
     font-size: var(--text-2xl);
   }
 
@@ -1312,4 +1318,17 @@ blockquote {
 }
 .markdown .experimental-note::before {
   content: "Experimental";
+}
+
+/* REST API reference (Redoc at /api/). The heading rules above also cover its intro headings; Redoc sets its own color on them. */
+.redoc-wrap .api-content h1,
+.redoc-wrap [data-section-id^="section/"] h2,
+.redoc-wrap .redoc-markdown h3 {
+  color: var(--ifm-heading-color);
+}
+
+/* Each Redoc section already has its own top padding. The extra `.api-content` wins over the
+   heading rule above without depending on rule order, which the CSS minifier can change. */
+.redoc-wrap .api-content [data-section-id^="section/"] h2 {
+  margin-top: 0;
 }
