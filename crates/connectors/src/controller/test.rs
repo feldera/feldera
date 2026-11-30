@@ -1,6 +1,8 @@
 use super::{
     Action, FtState, IDLE_STEP_INTERVAL, LastCheckpoint, OutputEndpointDescr, StepSelection,
-    StepTrigger, TransactionState, journal::StepMetadata, stats::CompletionToken,
+    StepTrigger, TransactionState,
+    journal::{InputChecksums, InputLog, StepMetadata},
+    stats::CompletionToken,
 };
 #[cfg(test)]
 use super::{IdleStepTimer, OutputEndpointControl, TimedPush};
@@ -1369,10 +1371,38 @@ impl InputEndpoint for OpenRecordingEndpoint {
 }
 
 /// A non-fault-tolerant input endpoint that knows the resume features
-/// `features` and records the resume info that it was opened with.
+/// `features` and records the resume info that it was opened with, and the
+/// metadata of the steps that it is asked to replay.
 struct ResumeFeaturesEndpoint {
     features: &'static [&'static str],
     opened_with: Arc<Mutex<Option<Option<serde_json::Value>>>>,
+    replayed: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+/// An input reader that records the metadata of each step that it is asked
+/// to replay, instead of replaying it, and passes other commands to `inner`.
+struct ReplayRecordingReader {
+    inner: Box<dyn InputReader>,
+    replayed: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+impl InputReader for ReplayRecordingReader {
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+
+    fn request(&self, command: InputReaderCommand) {
+        match command {
+            InputReaderCommand::Replay { metadata, .. } => {
+                self.replayed.lock().unwrap().push(metadata)
+            }
+            command => self.inner.request(command),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
 }
 
 impl InputEndpoint for ResumeFeaturesEndpoint {
@@ -1394,7 +1424,10 @@ impl TransportInputEndpoint for ResumeFeaturesEndpoint {
         resume_info: Option<serde_json::Value>,
     ) -> anyhow::Result<Box<dyn InputReader>> {
         *self.opened_with.lock().unwrap() = Some(resume_info.clone());
-        TransactionalInputEndpoint::new().open(consumer, parser, schema, resume_info)
+        Ok(Box::new(ReplayRecordingReader {
+            inner: TransactionalInputEndpoint::new().open(consumer, parser, schema, resume_info)?,
+            replayed: self.replayed.clone(),
+        }))
     }
 }
 
@@ -1595,6 +1628,7 @@ pub fn resume_info_requires_known_features(engine: &dyn PipelineTestEngine) {
             Some(Box::new(ResumeFeaturesEndpoint {
                 features,
                 opened_with: opened_with.clone(),
+                replayed: Default::default(),
             })),
             Some((seek, Default::default())),
         );
@@ -1618,6 +1652,124 @@ pub fn resume_info_requires_known_features(engine: &dyn PipelineTestEngine) {
                 "the rejected endpoint was opened"
             );
             assert!(controller.input_endpoint_id_by_name(name).is_err());
+        }
+    }
+
+    // An integrated endpoint is checked after it is created, before it is
+    // opened.  Creating one does not connect or start work, so a rejected one
+    // leaves nothing behind.
+    let endpoint_config: InputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_input1",
+        "transport": {
+            "name": "delta_table_input",
+            "config": { "uri": "file:///nonexistent", "mode": "snapshot" }
+        }
+    }))
+    .unwrap();
+    let mut seek = json!({"version": 3, "snapshot_timestamp": null, "eoi": false});
+    require_resume_features(&mut seek, &["x"]);
+    let error = controller
+        .inner
+        .add_input_endpoint(
+            "integrated",
+            endpoint_config,
+            None,
+            Some((seek, Default::default())),
+        )
+        .expect_err("an unknown required feature must be rejected");
+    assert!(error.to_string().contains("'x'"), "{error}");
+    assert!(controller.input_endpoint_id_by_name("integrated").is_err());
+
+    controller.stop().unwrap();
+}
+
+/// Replay of a journaled step whose resume info requires a feature that the
+/// endpoint does not know fails with an error that names the feature, and the
+/// endpoint does not replay the step.  If the endpoint knows every feature, it
+/// replays the step without the list of features.
+#[engine_test]
+pub fn replay_requires_known_features(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "inputs": {}
+    }))
+    .unwrap();
+    let controller = engine
+        .controller(
+            &identity(&[Some("output")]),
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+
+    for (name, features, known) in [
+        ("knows_all", &["a", "b"][..], true),
+        ("knows_one", &["a"][..], false),
+    ] {
+        let endpoint_config: InputEndpointConfig = serde_json::from_value(json!({
+            "stream": "test_input1",
+            "transport": { "name": "file_input", "config": { "path": "unused" } },
+            "format": { "name": "csv" }
+        }))
+        .unwrap();
+        let opened_with = Arc::new(Mutex::new(None));
+        let replayed = Arc::new(Mutex::new(Vec::new()));
+        let endpoint_id = controller
+            .inner
+            .add_input_endpoint(
+                name,
+                endpoint_config,
+                Some(Box::new(ResumeFeaturesEndpoint {
+                    features,
+                    opened_with: opened_with.clone(),
+                    replayed: replayed.clone(),
+                })),
+                None,
+            )
+            .unwrap();
+        wait(
+            || {
+                controller.status().input_status()[&endpoint_id]
+                    .reader
+                    .is_some()
+            },
+            default_timeout_ms(),
+        )
+        .unwrap();
+
+        let mut metadata = json!({"cursor": 3});
+        require_resume_features(&mut metadata, &["a", "b"]);
+        let step = StepMetadata {
+            step: 0,
+            transaction_id: 0,
+            remove_inputs: HashSet::new(),
+            add_inputs: HashMap::new(),
+            changed_inputs: HashMap::new(),
+            input_logs: HashMap::from([(
+                name.to_string(),
+                InputLog {
+                    data: rmpv::Value::Nil,
+                    metadata,
+                    checksums: InputChecksums {
+                        num_records: 0,
+                        hash: 0,
+                    },
+                },
+            )]),
+            changed_outputs: HashMap::new(),
+        };
+        let result = FtState::replay_step(0, &step, &controller.inner);
+        if known {
+            result.unwrap();
+            assert_eq!(*replayed.lock().unwrap(), [json!({"cursor": 3})]);
+        } else {
+            let error = result.expect_err("an unknown required feature must be rejected");
+            assert!(error.to_string().contains("'b'"), "{error}");
+            assert!(!error.to_string().contains("'a'"), "{error}");
+            assert!(replayed.lock().unwrap().is_empty());
         }
     }
 
