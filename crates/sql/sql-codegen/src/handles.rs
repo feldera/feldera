@@ -41,13 +41,19 @@ fn tuple(items: &[String]) -> String {
 }
 
 pub fn rust_handles(circuit: &Circuit, incremental: bool) -> Result<String, Error> {
-    emit_handles(circuit, None, incremental)
+    emit_handles(
+        circuit,
+        None,
+        incremental,
+        feldera_sql_opt::stream_multiplicities(circuit)?,
+    )
 }
 
 pub(super) fn emit_handles(
     circuit: &Circuit,
     declarations: Option<&str>,
     incremental: bool,
+    facts: feldera_sql_opt::Multiplicities,
 ) -> Result<String, Error> {
     let mut out = String::from("#![allow(non_snake_case, non_camel_case_types, unused_imports, unused_variables, unused_parens, unused_mut)]\n");
     let shared = crate::declarations::shared_types(circuit)?;
@@ -64,7 +70,7 @@ pub(super) fn emit_handles(
     let mut writer = CircuitWriter {
         circuit,
         locations: None,
-        facts: feldera_sql_opt::stream_multiplicities(circuit)?,
+        facts,
         body: String::new(),
         inputs: Vec::new(),
         outputs: Vec::new(),
@@ -160,7 +166,8 @@ impl CircuitWriter<'_> {
             .inputs()
             .map(|p| stream(circuit, p))
             .collect::<Result<Vec<_>, _>>()?;
-        self.simple(id, number, scope, &ports)
+        let hash = op.operator_hash(true)?.map(|id| format!("Some({id:?})"));
+        self.simple(id, number, scope, &ports, hash.as_deref())
     }
 
     fn simple(
@@ -169,6 +176,7 @@ impl CircuitWriter<'_> {
         number: u64,
         scope: &str,
         ports: &[String],
+        persistent_id: Option<&str>,
     ) -> Result<(), Error> {
         let circuit = self.circuit;
         let op = node(circuit, id)?;
@@ -178,8 +186,7 @@ impl CircuitWriter<'_> {
             locations: self.locations.as_ref(),
         };
         let facts = &self.facts;
-        let persistent_id = op.operator_hash(true)?;
-        let hash = persistent_id.map_or_else(|| "None".into(), |s| format!("Some({s:?})"));
+        let hash = persistent_id.unwrap_or("None");
         let unary = || match ports {
             [input] => Ok(input.as_str()),
             _ => Err(Error::new(format!("{} requires one input", op.class()))),
@@ -275,12 +282,11 @@ impl CircuitWriter<'_> {
                     }
                     Op::Deindex => format!("{}.map({})", unary()?, function()?),
                     Op::StreamAggregate | Op::Aggregate => {
-                        let method = if kind == Op::Aggregate {
-                            "aggregate"
+                        if kind == Op::Aggregate {
+                            format!("{}.aggregate_persistent({hash}, {})", unary()?, function()?)
                         } else {
-                            "stream_aggregate"
-                        };
-                        format!("{}.{method}({})", unary()?, function()?)
+                            format!("{}.stream_aggregate({})", unary()?, function()?)
+                        }
                     }
                     Op::Map | Op::MapIndex | Op::Filter | Op::FlatMap => {
                         let method = match kind {
@@ -366,15 +372,7 @@ impl CircuitWriter<'_> {
                 results.push("()".into());
                 continue;
             };
-            let feldera_sql_ir::Field::Object(fields) = name else {
-                return Err(Error::new("invalid recursive output name"));
-            };
-            let Some(feldera_sql_ir::Field::Data(name)) = fields.get("name") else {
-                return Err(Error::new("unnamed recursive output"));
-            };
-            let name = name
-                .as_str()
-                .ok_or_else(|| Error::new("invalid recursive output name"))?;
+            let name = name.identifier()?;
             let ty = node(c, source.operator)?.edge("outputType")?;
             let NodeId::Outer(number) = id else {
                 return Err(Error::new("missing recursive operator id"));

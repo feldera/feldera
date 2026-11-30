@@ -1,0 +1,171 @@
+//! The deployed compiler hashes the exact whitespace of its Rust expression printer.
+use crate::{expression::Printer, text, types::rust_type};
+use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, NodeId, TypeKind};
+use std::fmt::Write;
+
+fn newline(out: &mut String, depth: usize) {
+    out.push('\n');
+    out.extend(std::iter::repeat_n(' ', depth * 4));
+}
+
+fn closure(
+    edit: &CircuitEditor,
+    id: NodeId,
+    depth: usize,
+    out: &mut String,
+) -> Result<bool, Error> {
+    let node = edit.node(id)?;
+    out.push_str("move |");
+    for param in node.edges("parameters")? {
+        let param = edit.node(param)?;
+        let Ok(ty) = rust_type(edit.circuit(), param.edge("type")?) else {
+            return Ok(false);
+        };
+        write!(out, "{}: {ty}, ", text(param, "name")?).unwrap();
+    }
+    let body = node.edge("body")?;
+    let result = edit.expression_type(edit.expression(body)?)?;
+    if edit.type_kind(result)? == TypeKind::Void {
+        return Ok(false);
+    }
+    let Ok(result) = rust_type(edit.circuit(), result.into()) else {
+        return Ok(false);
+    };
+    out.push_str("| -> ");
+    newline(out, depth);
+    write!(out, "{result} {{").unwrap();
+    newline(out, depth + 1);
+    if !render(edit, body, depth + 1, out)? {
+        return Ok(false);
+    }
+    newline(out, depth);
+    out.push('}');
+    Ok(true)
+}
+
+fn tuple(
+    edit: &CircuitEditor,
+    id: NodeId,
+    raw: bool,
+    depth: usize,
+    out: &mut String,
+) -> Result<bool, Error> {
+    let node = edit.node(id)?;
+    if node.field("fields").is_none() {
+        return Ok(false);
+    }
+    let fields = node.edges("fields")?;
+    let nullable = edit.nullable(edit.expression_type(edit.expression(id)?)?)?;
+    if nullable {
+        out.push_str("Some");
+    }
+    let multiline = raw || fields.len() > 2;
+    if !raw {
+        if nullable {
+            out.push('(');
+        }
+        write!(out, "Tup{}::new", fields.len()).unwrap();
+    }
+    out.push('(');
+    let inner_depth = depth + usize::from(multiline);
+    for (i, field) in fields.into_iter().enumerate() {
+        if i > 0 && !raw {
+            out.push_str(", ");
+        }
+        if multiline {
+            newline(out, inner_depth);
+        }
+        if !render(edit, field, inner_depth, out)? {
+            return Ok(false);
+        }
+        if raw {
+            out.push_str(", ");
+        }
+    }
+    if raw {
+        newline(out, depth);
+    }
+    out.push(')');
+    if !raw && nullable {
+        out.push(')');
+    }
+    Ok(true)
+}
+
+/// Return false when this expression has no byte-exact rendering yet. The caller
+/// discards the partial preimage and leaves this operator's ID unset.
+pub(super) fn render(
+    edit: &CircuitEditor,
+    id: NodeId,
+    depth: usize,
+    out: &mut String,
+) -> Result<bool, Error> {
+    let node = edit.node(id)?;
+    let expr = edit.expression(id)?;
+    let kind = edit.expr_kind(expr)?;
+    let ty = || edit.expression_type(expr);
+    let child = |name: &str, depth, out: &mut String| render(edit, node.edge(name)?, depth, out);
+    match kind {
+        Expr::Closure => return closure(edit, id, depth, out),
+        Expr::Tuple | Expr::RawTuple => return tuple(edit, id, kind == Expr::RawTuple, depth, out),
+        Expr::VariablePath => out.push_str(text(node, "variable")?),
+        Expr::Field => {
+            let source = node.edge("expression")?;
+            if edit.nullable(edit.expression_type(edit.expression(source)?)?)? {
+                return Ok(false);
+            }
+            if !render(edit, source, depth, out)? {
+                return Ok(false);
+            }
+            let index = node
+                .data("fieldNo")
+                .and_then(|n| n.as_u64())
+                .ok_or_else(|| Error::new("missing tuple field index"))?;
+            write!(out, ".{index}").unwrap();
+            if edit.nullable(ty()?)? {
+                out.push_str(".as_ref()");
+                if !edit.requires_clone(ty()?)? {
+                    out.push_str(".cloned()");
+                }
+            }
+        }
+        Expr::Deref => {
+            out.push_str("(*");
+            if !child("expression", depth, out)? {
+                return Ok(false);
+            }
+            out.push(')');
+        }
+        Expr::Clone => {
+            let value = edit.expression(node.edge("expression")?)?;
+            if !render(edit, value.into(), depth, out)? {
+                return Ok(false);
+            }
+            out.push_str(
+                if edit.expr_kind(value)? == Expr::Field
+                    && edit.nullable(edit.expression_type(value)?)?
+                {
+                    ".cloned()"
+                } else {
+                    ".clone()"
+                },
+            );
+        }
+        Expr::NoComparator => (),
+        Expr::FieldComparator => out.push_str(text(edit.node(ty()?.into())?, "name")?),
+        Expr::EqualityComparator => return child("comparator", depth, out),
+        Expr::ZSet if node.array_fields("data")?.is_empty() => out.push_str("zset!()"),
+        Expr::IndexedZSet => out.push_str("indexed_zset!()"),
+        Expr::BoolLiteral
+        | Expr::I8Literal
+        | Expr::I16Literal
+        | Expr::I32Literal
+        | Expr::I64Literal
+        | Expr::USizeLiteral
+        | Expr::StringLiteral => {
+            out.push_str(&Printer::new(edit.circuit()).expression(id)?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}

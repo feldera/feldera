@@ -17,6 +17,7 @@ pub use edit::CircuitEditor;
 mod expression;
 pub use expression::{BinaryOp, ExpressionId, OperatorSite, RefParameter, TypeId};
 mod gen2;
+pub use gen2::public_operator_metadata;
 mod inner;
 mod json;
 mod live;
@@ -90,6 +91,16 @@ pub enum Field {
 }
 
 impl Field {
+    /// SQL spelling stored in a program identifier, including quoted case.
+    pub fn identifier(&self) -> Result<&str, Error> {
+        if let Self::Object(fields) = self {
+            if let Some(Self::Data(Value::String(name))) = fields.get("name") {
+                return Ok(name);
+            }
+        }
+        Err(Error::new("missing relation name"))
+    }
+
     /// Append inner dependencies in their serialized field order.
     pub fn collect_inner_edges(&self, edges: &mut Vec<NodeId>) {
         match self {
@@ -216,7 +227,9 @@ impl Node {
 
     /// SQL spelling of a table or view name, including the case of quoted identifiers.
     pub fn relation_name(&self, field: &str) -> Result<&str, Error> {
-        mir::identifier(self.field(field))
+        self.field(field)
+            .ok_or_else(|| Error::new("missing relation name"))?
+            .identifier()
     }
 
     /// Input order is significant, including repeated uses of the same port.

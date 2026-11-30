@@ -38,7 +38,10 @@ impl Circuit {
                 if let Some(flag) = column.get_mut("unused") {
                     *flag = Field::Data(true.into());
                 }
-                let field = crate::mir::identifier(column.get("name"))?;
+                let field = column
+                    .get("name")
+                    .ok_or_else(|| Error::new("missing column name"))?
+                    .identifier()?;
                 let range = column
                     .get("position")
                     .map(Field::source_range)

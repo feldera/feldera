@@ -6,8 +6,10 @@ use crate::{
     trim_topk_projection, FieldRewriteError, IndexedValueUse,
 };
 use feldera_sql_expr::{live_parameter_field_paths, SimplifyWarning};
-use feldera_sql_ir::{Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op};
-use std::collections::HashMap;
+use feldera_sql_ir::{
+    Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op, OutputPort,
+};
+use std::collections::{BTreeMap, HashMap};
 
 pub(super) fn narrow(
     circuit: Circuit,
@@ -64,21 +66,60 @@ pub(super) fn narrow(
         )?;
         edit.set_operator_field(id, "function", Field::Reference(reader.into()))?;
     }
-    for (_, top) in members {
+    let mut replacements = BTreeMap::new();
+    let mut indexes = Vec::new();
+    for &(body, top) in &members {
         if edit.node(top)?.operator_kind() == Some(Op::IndexedTopK) {
-            narrow_input(&mut edit, top, &readers, next, warnings)?;
+            if let Some((source, index)) =
+                narrow_input(&mut edit, body, top, &readers, next, warnings)?
+            {
+                replacements.insert(
+                    source,
+                    OutputPort {
+                        operator: index,
+                        number: 0,
+                    },
+                );
+                indexes.push((source, top, index));
+            }
         }
     }
-    edit.finish()
+    if indexes.is_empty() {
+        return edit.finish();
+    }
+
+    // Keep the SQL origins of both the partition projection and the window.
+    // The old index stays in the arena until the writer relocates its definitions.
+    let mut origins = edit.circuit().provenance()?;
+    let updates = indexes
+        .into_iter()
+        .map(|(source, top, index)| Ok((index, origins.fuse_origins(index, source, top)?)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    for (index, origin) in updates {
+        edit.set_intermediate_origin(index, origin)?;
+    }
+    let mut orders = BTreeMap::<NodeId, Vec<NodeId>>::new();
+    for &(body, source) in &members {
+        let order = orders.entry(body).or_default();
+        if let Some(new) = replacements.get(&source) {
+            order.push(new.operator);
+        }
+        order.push(source);
+    }
+    for (body, order) in orders {
+        edit.order_body_operators(body, &order)?;
+    }
+    Ok(edit.finish_forwarding(&replacements)?.circuit)
 }
 
 fn narrow_input(
     edit: &mut CircuitEditor,
+    body: NodeId,
     top: NodeId,
     readers: &HashMap<NodeId, usize>,
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
-) -> Result<(), Error> {
+) -> Result<Option<(NodeId, NodeId)>, Error> {
     let op = edit.node(top)?;
     let source = op
         .inputs()
@@ -87,11 +128,11 @@ fn narrow_input(
         .operator;
     let index = edit.node(source)?;
     if index.operator_kind() != Some(Op::MapIndex) || readers.get(&source) != Some(&1) {
-        return Ok(());
+        return Ok(None);
     }
     let before = index.edge("function")?;
     if !total_projection(edit, before)? {
-        return Ok(());
+        return Ok(None);
     }
     let stream = index.edge("outputType")?;
     let producer = op.edge("outputProducer")?;
@@ -101,10 +142,10 @@ fn narrow_input(
         edit.node(equality)?.edge("comparator")?,
     ];
     let Some(compared) = topk_compared_fields(edit, orders)? else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(paths) = live_parameter_field_paths(edit.circuit(), producer)? else {
-        return Ok(());
+        return Ok(None);
     };
     let [_, paths] = paths
         .try_into()
@@ -116,20 +157,20 @@ fn narrow_input(
     let pair = borrowed_pair(edit, stream)?;
     let plan = match project_indexed_reader(None, edit, producer, pair, uses, next, warnings) {
         Ok(Some(plan)) => plan,
-        Ok(None) | Err(FieldRewriteError::Binding(_)) => return Ok(()),
+        Ok(None) | Err(FieldRewriteError::Binding(_)) => return Ok(None),
         Err(FieldRewriteError::InvalidIr(error)) => return Err(error),
     };
     let Some(projected) =
         compose_indexed_projection(edit, before, plan.projection.into(), true, next, warnings)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let function = edit.expression_type(projected)?;
     let pair = edit.type_id(edit.node(function.into())?.edge("resultType")?)?;
     let output = edit.indexed_zset_from_pair(pair)?;
     let row = edit.type_id(edit.node(output.into())?.edge("elementType")?)?;
     let Some(name) = display_type(edit.circuit(), row.into())? else {
-        return Ok(());
+        return Ok(None);
     };
     let comparators = project_topk_comparators(edit, orders, row, &name, &plan.used)?;
     let [rank, ties] = comparators.as_slice() else {
@@ -137,9 +178,20 @@ fn narrow_input(
     };
     let equality =
         edit.derive_inner(equality, [("comparator", Field::Reference((*ties).into()))])?;
-    edit.set_operator_field(source, "function", Field::Reference(projected.into()))?;
-    edit.set_operator_field(source, "outputType", Field::Reference(output.into()))?;
+    let inputs = edit.node(source)?.inputs().collect::<Vec<_>>();
+    let index = edit.append_operator(
+        body,
+        top,
+        Op::MapIndex,
+        &inputs,
+        [
+            ("function", Field::Reference(projected.into())),
+            ("outputType", Field::Reference(output.into())),
+        ],
+    )?;
+    edit.copy_annotations(source, index)?;
     edit.set_operator_field(top, "outputProducer", Field::Reference(plan.reader.into()))?;
     edit.set_operator_field(top, "function", Field::Reference((*rank).into()))?;
-    edit.set_operator_field(top, "equalityComparator", Field::Reference(equality))
+    edit.set_operator_field(top, "equalityComparator", Field::Reference(equality))?;
+    Ok(Some((source, index)))
 }

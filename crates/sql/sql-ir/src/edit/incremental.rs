@@ -273,7 +273,7 @@ impl CircuitEditor {
         if node.operator_kind() != Some(Op::SourceMultiset) {
             return Err(Error::new("weight validation requires an unkeyed table"));
         }
-        let name = crate::mir::identifier(node.field("tableName"))?;
+        let name = node.relation_name("tableName")?;
         let properties = [
             ("outputType", Field::Reference(node.edge("outputType")?)),
             ("message", Field::Data(format!("Table {name}").into())),

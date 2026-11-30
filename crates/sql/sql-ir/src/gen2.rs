@@ -182,7 +182,8 @@ fn valid_position(position: &Field) -> bool {
         matches!(fields.get(*key), Some(Field::Data(number)) if number.as_u64().is_some_and(|n| n > 0)))
 }
 
-fn public_operator_metadata(metadata: &mut Value) -> Result<(), Error> {
+/// Convert checkpoint metadata to the representation shared by the public circuit and Merkle writer.
+pub fn public_operator_metadata(metadata: &mut Value) -> Result<(), Error> {
     for key in ["columnMetadata", "columns"] {
         if let Some(columns) = metadata.get_mut(key).and_then(Value::as_array_mut) {
             for column in columns.iter_mut().filter_map(Value::as_object_mut) {

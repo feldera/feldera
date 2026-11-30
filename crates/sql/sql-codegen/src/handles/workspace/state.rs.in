@@ -23,4 +23,4 @@ pub fn sql_error_position(locations: &[u8], site: usize) -> SourcePosition {
     )
 }
 
-pub type Factory = fn(&mut RootCircuit, &mut BuildState, &[u32], &'static [u8]) -> anyhow::Result<()>;
+pub type Factory = fn(&mut RootCircuit, &mut BuildState, &[u32], Option<&str>, &'static [u8]) -> anyhow::Result<()>;

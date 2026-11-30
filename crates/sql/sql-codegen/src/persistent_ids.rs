@@ -1,0 +1,304 @@
+//! Persistent and local code IDs for the standalone compiler's physical streams.
+mod expression;
+use crate::{
+    table_ids::{digest, hash_json, table_id},
+    types::rust_type,
+};
+use feldera_sql_ir::{
+    Circuit, CircuitEditor, Error, Field, InnerKind, Node, NodeId, OperatorKind as Op, OutputPort,
+};
+use feldera_sql_opt::{display_type, editor_multiplicities, Multiplicities};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum HashProfile {
+    Classic,
+    Gen2,
+}
+
+#[derive(Default)]
+struct Hashes {
+    global: Option<String>,
+    local: Option<String>,
+}
+
+fn json_digest(object: Map<String, Value>) -> String {
+    let mut text = String::new();
+    hash_json(&Value::Object(object), 0, &mut text);
+    digest(&text)
+}
+
+struct Encoder<'a> {
+    edit: &'a CircuitEditor,
+    profile: HashProfile,
+    inner: HashMap<NodeId, Option<String>>,
+}
+
+impl Encoder<'_> {
+    fn inner_hash(&mut self, id: NodeId) -> Result<Option<String>, Error> {
+        if let Some(hash) = self.inner.get(&id) {
+            return Ok(hash.clone());
+        }
+        let hash = match self.edit.node(id)?.inner_kind() {
+            Some(InnerKind::Type(_)) => rust_type(self.edit.circuit(), id).ok().map(|s| digest(&s)),
+            Some(InnerKind::Expression(_)) => {
+                let mut s = String::new();
+                expression::render(self.edit, id, 0, &mut s)?.then(|| digest(&s))
+            }
+            _ => None,
+        };
+        self.inner.insert(id, hash.clone());
+        Ok(hash)
+    }
+
+    fn metadata(&mut self, value: &Field) -> Result<Option<Value>, Error> {
+        Ok(Some(match value {
+            Field::Data(value) => value.clone(),
+            Field::Reference(id) | Field::Definition(id) => {
+                return Ok(self.inner_hash(*id)?.map(Value::String))
+            }
+            Field::Object(fields) => {
+                let mut object = Map::new();
+                for (key, value) in fields {
+                    let Some(value) = self.metadata(value)? else {
+                        return Ok(None);
+                    };
+                    object.insert(key.clone(), value);
+                }
+                Value::Object(object)
+            }
+            Field::Array(fields) => {
+                let mut values = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let Some(value) = self.metadata(field)? else {
+                        return Ok(None);
+                    };
+                    values.push(value);
+                }
+                Value::Array(values)
+            }
+        }))
+    }
+
+    fn view_fields(&mut self, op: &Node) -> Result<Option<Map<String, Value>>, Error> {
+        let Some(Field::Object(fields)) = op.field("metadata") else {
+            return Err(Error::new("missing view metadata"));
+        };
+        let mut metadata = Map::new();
+        for key in [
+            "viewName",
+            "viewKind",
+            "emitFinalColumn",
+            "columns",
+            "recursive",
+            "system",
+            "properties",
+        ] {
+            let Some(field) = fields.get(key) else {
+                continue;
+            };
+            if self.profile == HashProfile::Classic {
+                if key == "properties" {
+                    continue;
+                }
+                if key == "columns" {
+                    metadata.insert(key.into(), json!([]));
+                    continue;
+                }
+            }
+            let Some(value) = self.metadata(field)? else {
+                return Ok(None);
+            };
+            metadata.insert(key.into(), value);
+        }
+        let mut metadata = Value::Object(metadata);
+        feldera_sql_ir::public_operator_metadata(&mut metadata)?;
+        let name = op
+            .field("viewName")
+            .ok_or_else(|| Error::new("missing view name"))?;
+        let Some(name) = self.metadata(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            [("viewName".into(), name), ("metadata".into(), metadata)]
+                .into_iter()
+                .collect(),
+        ))
+    }
+
+    fn local_inputs(&mut self, op: &Node) -> Result<Option<Vec<Value>>, Error> {
+        let mut inputs = Vec::new();
+        for port in op.inputs() {
+            let producer = self.edit.node(port.operator)?;
+            // A multi-output producer selects its type by port number.
+            if port.number != 0 || producer.field("outputType").is_none() {
+                return Ok(None);
+            }
+            let Some(ty) = self.inner_hash(producer.edge("outputType")?)? else {
+                return Ok(None);
+            };
+            inputs.push(Value::String(ty));
+        }
+        Ok(Some(inputs))
+    }
+
+    fn operator(
+        &mut self,
+        op: &Node,
+        multiset: bool,
+        previous: &HashMap<NodeId, Hashes>,
+        retained: bool,
+    ) -> Result<Hashes, Error> {
+        let graph = self.edit.circuit();
+        let kind = op.operator_kind().expect("circuit member");
+        if matches!(kind, Op::SourceMultiset | Op::SourceMap | Op::SourceLazyMap) {
+            let hash = table_id(graph, op)?;
+            return Ok(Hashes {
+                global: hash.clone().filter(|_| !retained),
+                local: hash,
+            });
+        }
+        // Each list follows the operator's InnerVisitor.accept property order.
+        let fields: &[&str] = match kind {
+            Op::IndexedTopK => &[
+                "outputType",
+                "function",
+                "limit",
+                "outputProducer",
+                "equalityComparator",
+            ],
+            Op::Sink | Op::View => &["originalRowType", "outputType", "function"],
+            Op::Map
+            | Op::MapIndex
+            | Op::Filter
+            | Op::IncrementalConstant
+            | Op::Constant
+            | Op::Sum
+            | Op::Subtract
+            | Op::Negate
+            | Op::Integrate
+            | Op::Differentiate
+            | Op::Distinct
+            | Op::StreamDistinct
+            | Op::Deindex
+            | Op::Noop
+            | Op::Positive => &["outputType", "function"],
+            _ => return Ok(Hashes::default()),
+        };
+        let mut common = Map::new();
+        for &key in fields {
+            if key == "function" && op.field(key).and_then(Field::node_id).is_none() {
+                continue;
+            }
+            let Some(hash) = self.inner_hash(op.edge(key)?)? else {
+                return Ok(Hashes::default());
+            };
+            common.insert(key.into(), hash.into());
+        }
+        common.insert("class".into(), op.class().into());
+        common.insert("depth".into(), 2.into());
+        let mut suffix = Map::new();
+        suffix.insert("isMultiset".into(), multiset.into());
+        if matches!(kind, Op::Sink | Op::View) {
+            let Some(view) = self.view_fields(op)? else {
+                return Ok(Hashes::default());
+            };
+            suffix.extend(view);
+        }
+        if kind == Op::IndexedTopK {
+            suffix.insert(
+                "numbering".into(),
+                op.data("numbering")
+                    .ok_or_else(|| Error::new("missing TopK numbering"))?
+                    .clone(),
+            );
+        }
+        let local = self.local_inputs(op)?.map(|inputs| {
+            let mut local = common.clone();
+            local.insert("inputs".into(), inputs.into());
+            local.extend(suffix.clone());
+            json_digest(local)
+        });
+        let mut hashes = Hashes {
+            global: None,
+            local,
+        };
+        if retained {
+            return Ok(hashes);
+        }
+        let mut inputs = Vec::new();
+        for port in op.inputs() {
+            let Some(hash) = previous.get(&port.operator).and_then(|h| h.global.as_ref()) else {
+                return Ok(hashes);
+            };
+            inputs.push(json!({"outputNumber": port.number, "operator":hash}));
+        }
+        if let Some(ty) = display_type(graph, op.edge("outputType")?)? {
+            common.insert("outputTypes".into(), digest(&format!("{ty};")).into());
+            common.insert("inputs".into(), inputs.into());
+            common.extend(suffix);
+            hashes.global = Some(json_digest(common));
+        }
+        Ok(hashes)
+    }
+}
+
+/// Global IDs depend on every input. A partial encoding can still supply a local code ID.
+/// Recursive components and retention-prefixed global IDs require additional Merkle rounds.
+pub fn annotate_stream_ids(
+    graph: Circuit,
+    profile: HashProfile,
+) -> Result<(Circuit, Multiplicities), Error> {
+    let edit = CircuitEditor::new(graph);
+    let facts = editor_multiplicities(&edit)?;
+    let mut encoder = Encoder {
+        edit: &edit,
+        profile,
+        inner: HashMap::new(),
+    };
+    let retained: HashSet<_> = edit
+        .circuit()
+        .operators()
+        .filter(|(_, op)| {
+            matches!(
+                op.operator_kind(),
+                Some(
+                    Op::IntegrateTraceRetainKeys
+                        | Op::IntegrateTraceRetainValues
+                        | Op::IntegrateTraceRetainNValues
+                )
+            )
+        })
+        .filter_map(|(_, op)| op.inputs().next().map(|p| p.operator))
+        .collect();
+    let mut hashes = HashMap::new();
+    for (id, op) in edit.circuit().operators() {
+        if op.operator_kind() == Some(Op::Nested) {
+            continue;
+        }
+        let port = OutputPort {
+            operator: id,
+            number: 0,
+        };
+        let value = encoder.operator(op, facts[&port], &hashes, retained.contains(&id))?;
+        hashes.insert(id, value);
+    }
+    let mut graph = edit.finish()?;
+    for (id, hashes) in hashes {
+        if hashes.global.is_none() && hashes.local.is_none() {
+            let op = graph.node(id).expect("circuit member");
+            if op.operator_hash(true)?.is_none() && op.operator_hash(false)?.is_none() {
+                continue;
+            }
+        }
+        let annotations = graph.annotations_mut(id)?;
+        annotations.retain(|a| a["class"] != "OperatorHash");
+        for (global, hash) in [(true, hashes.global), (false, hashes.local)] {
+            if let Some(hash) = hash {
+                annotations.push(json!({"class":"OperatorHash", "hash":hash, "global":global}));
+            }
+        }
+    }
+    Ok((graph, facts))
+}

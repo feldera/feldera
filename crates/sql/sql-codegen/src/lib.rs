@@ -5,8 +5,10 @@ mod declarations;
 mod expression;
 mod handles;
 mod native_udf;
-pub use native_udf::native_udf_bindings;
 pub use handles::{rust_handles, workspace::compile as compile_workspace};
+pub use native_udf::native_udf_bindings;
+mod persistent_ids;
+pub use persistent_ids::{annotate_stream_ids, HashProfile};
 mod table_ids;
 pub use table_ids::annotate_table_ids;
 mod types;
@@ -111,7 +113,8 @@ pub fn compile_rust_handles_with_profile(
     incremental: bool,
 ) -> Result<String, Error> {
     let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
-    let mut editor = feldera_sql_ir::CircuitEditor::new(annotate_table_ids(circuit)?);
+    let (circuit, facts) = annotate_stream_ids(circuit, HashProfile::Classic)?;
+    let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
     let declarations = udf::write_sql_functions(&mut editor, &mut next)?;
-    handles::emit_handles(editor.circuit(), Some(&declarations), incremental)
+    handles::emit_handles(editor.circuit(), Some(&declarations), incremental, facts)
 }

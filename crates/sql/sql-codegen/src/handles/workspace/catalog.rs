@@ -115,10 +115,7 @@ impl<'a> Relations<'a> {
         if input {
             writeln!(s, "    state.catalog.register_{materialized}input_zset::<_, Record>({stream}.clone(), h0, {schema:?});").unwrap();
         } else {
-            let hash = op
-                .operator_hash(true)?
-                .map_or_else(|| "None".into(), |h| format!("Some({h:?})"));
-            writeln!(s, "    state.catalog.register_{materialized}output_zset_persistent::<_, Record>({hash}, {stream}, {schema:?});").unwrap();
+            writeln!(s, "    state.catalog.register_{materialized}output_zset_persistent::<_, Record>(persistent_id, {stream}, {schema:?});").unwrap();
         }
         Ok(s)
     }

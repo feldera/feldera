@@ -65,7 +65,7 @@ impl Circuit {
             let node = &self.nodes[&id];
             if node.operator_kind() == Some(OperatorKind::View) {
                 views.insert(
-                    identifier(node.field("viewName"))?,
+                    node.relation_name("viewName")?,
                     OutputPort {
                         operator: id,
                         number: 0,
@@ -92,7 +92,7 @@ impl Circuit {
                 }
                 let port = crate::wire::output(port)
                     .ok_or_else(|| Error::new("invalid internal output"))?;
-                views.entry(identifier(Some(name))?).or_insert(OutputPort {
+                views.entry(name.identifier()?).or_insert(OutputPort {
                     operator: port.operator,
                     number: 0,
                 });
@@ -205,7 +205,7 @@ impl Circuit {
             _ => None,
         };
         if let Some((label, field)) = name_field {
-            let text = identifier(node.field(field))?;
+            let text = node.relation_name(field)?;
             entry[label] = text.into();
             if kind == OperatorKind::ViewDeclaration {
                 if let Some(port) = views.get(text.replace("-decl", "").as_str()) {
@@ -263,15 +263,6 @@ impl Circuit {
         }
         Ok(())
     }
-}
-
-pub(crate) fn identifier(value: Option<&Field>) -> Result<&str, Error> {
-    if let Some(Field::Object(fields)) = value {
-        if let Some(Field::Data(Value::String(name))) = fields.get("name") {
-            return Ok(name);
-        }
-    }
-    Err(Error::new("missing relation name"))
 }
 
 pub(super) fn annotations(node: &Node) -> Result<&[Value], Error> {

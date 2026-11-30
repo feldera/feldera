@@ -20,10 +20,18 @@ pub fn circuit(config: CircuitConfig) -> Result<(DBSPHandle, static_connectors::
             let arity = word(&mut wiring);
             inputs.clear();
             inputs.extend((0..arity).map(|_| word(&mut wiring)));
+            let hash_len = word(&mut wiring) as usize;
+            let (hash, rest) = wiring.split_at(hash_len);
+            wiring = rest;
+            let persistent_id = if hash.is_empty() {
+                None
+            } else {
+                Some(std::str::from_utf8(hash).expect("generated stream id"))
+            };
             let sites = word(&mut wiring) as usize;
             let (locations, rest) = wiring.split_at(sites * 8);
             wiring = rest;
-            GROUPS[group][factory](circuit, &mut state, &inputs, locations)?;
+            GROUPS[group][factory](circuit, &mut state, &inputs, persistent_id, locations)?;
         }
         Ok(state.catalog)
     }))

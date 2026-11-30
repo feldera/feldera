@@ -56,7 +56,7 @@ pub(super) fn rust_type(circuit: &Circuit, id: NodeId) -> Result<String, Error> 
             if args.is_empty() {
                 "()".into()
             } else {
-                format!("({},)", args.join(", "))
+                format!("({}, )", args.join(", "))
             }
         }
         TypeKind::Decimal => format!("SqlDecimal<{}, {}>", number("precision")?, number("scale")?),

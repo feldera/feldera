@@ -35,11 +35,11 @@ pub fn annotate_table_ids(mut graph: Circuit) -> Result<Circuit, Error> {
     Ok(graph)
 }
 
-fn digest(text: &str) -> String {
+pub(super) fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn table_id(graph: &Circuit, op: &Node) -> Result<Option<String>, Error> {
+pub(super) fn table_id(graph: &Circuit, op: &Node) -> Result<Option<String>, Error> {
     let Some(Field::Object(metadata)) = op.field("metadata") else {
         return Err(Error::new("missing input table metadata"));
     };
@@ -165,7 +165,7 @@ fn metadata_value(graph: &Circuit, field: &Field) -> Result<Value, Error> {
 
 // JsonStream uses one space per nesting level. Object members share a line,
 // while each array element starts on its own line. Whitespace enters the hash.
-fn hash_json(value: &Value, depth: usize, out: &mut String) {
+pub(super) fn hash_json(value: &Value, depth: usize, out: &mut String) {
     fn line(out: &mut String, indent: usize) {
         out.push('\n');
         out.extend(std::iter::repeat_n(' ', indent));

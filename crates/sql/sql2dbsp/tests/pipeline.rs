@@ -340,3 +340,74 @@ fn input_stream_ids_match_the_reference_storage_layouts() {
         assert_eq!(table["persistent_id"], hash, "{ddl}");
     }
 }
+
+#[test]
+fn bounded_rank_streams_match_deployed_ids_and_profiler_positions() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("rank.sql");
+    fs::write(&sql, "CREATE TABLE t (k INT NOT NULL, val INT NOT NULL);\nCREATE VIEW v AS SELECT k,val,rn FROM (SELECT k,val,ROW_NUMBER() OVER (PARTITION BY k ORDER BY val DESC) AS rn FROM t) WHERE rn <= 2;").unwrap();
+    let artifacts = temp.path().join("output");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let graph = read_json(&artifacts.join("circuit.json"));
+    let mir = read_json(&artifacts.join("dataflow.json"));
+    // Direct Java --gen2 -i --alltables in circuit order, global then local.
+    let expected = [
+        (
+            "dcbda8ed0fa610f7837fea1152354680bbd4331377f436b7e3d15817113b0952",
+            "dcbda8ed0fa610f7837fea1152354680bbd4331377f436b7e3d15817113b0952",
+        ),
+        (
+            "22427766cb07a4baa49d3be1faa1d4392680a71b8ad4770a468c05624ccc09bb",
+            "a13ba9aeac797f1c5c6860a90bcf2f566af5bd72281df92d4ec70f6f4a0d46e7",
+        ),
+        (
+            "472d7cc1fc0c3d3ce9957a6912f28d19c92b4697209a0357fcbc1685e4eb93e1",
+            "6dabbceddafd4012632b59b2d40c2647f95e3f91b78232a16fa7fe378f0c1006",
+        ),
+        (
+            "5376e350ac6369aee892da79f9a17278815f366a039c0912b4936e1f03edd1a2",
+            "60db92b2782c6eb7760fb82483e5887545d1f2d0c8cfdd226aacb592f3c2fb21",
+        ),
+        (
+            "c41cd870c1363367d466ccb745697672512e46b985a6d035a6603e5fa3fa8dd3",
+            "41d2a9391b6241438d720428f63b898bf53fec45a753027baae160b02a9f0259",
+        ),
+        (
+            "f11bcf8ec65979e96fa2b731905e9ce3c0652db849b907c7887295c8241eb2a6",
+            "f5c6c28b29c29b608adcc0d89fba3c0383cdb04a5bf302c33e71a7817e3c169e",
+        ),
+        (
+            "8d02155cd59637e1c3401e68b855657027157ade3844193964c667c3d0c0d694",
+            "81f3885cb97c9b3af8c06e4faf6b79a8510ebca10384f8e9db33e31c2d29f3b5",
+        ),
+    ];
+    let operators = graph["allOperators"].as_array().unwrap();
+    assert_eq!(operators.len(), expected.len());
+    for (i, (op, (global, local))) in operators.iter().zip(expected).enumerate() {
+        let hashes: Vec<_> = op["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["class"] == "OperatorHash")
+            .map(|a| (a["global"].as_bool().unwrap(), a["hash"].as_str().unwrap()))
+            .collect();
+        assert_eq!(hashes, [(true, global), (false, local)]);
+        assert_eq!(mir["mir"][format!("s{i}")]["persistent_id"], global);
+    }
+    assert_eq!(
+        mir["mir"]["s1"]["positions"],
+        serde_json::json!([{
+            "start_line_number": 2, "start_column": 53, "end_line_number": 2, "end_column": 64
+        }])
+    );
+}

@@ -29,7 +29,6 @@ pub use repeat::{repeat, RepeatResult};
 mod map_fusion;
 mod monotonicity;
 mod projection_key;
-pub use projection_key::display_type;
 pub use monotonicity::aggregate::{
     aggregate_transfer, chain_minimum_transfer, minimum_transfer, minimum_transfer_for_output,
     AggregateTransfer,
@@ -66,6 +65,7 @@ pub use monotonicity::schedule::{
 pub use monotonicity::{
     filter_lower_bounds, filter_transfer, unary_preserves_order, unary_waterline, FilterBound,
 };
+pub use projection_key::display_type;
 mod static_candidates;
 mod static_items;
 pub use map_fusion::{
@@ -344,7 +344,10 @@ pub use merge_gc::{
 pub use metadata_casts::{
     expand_circuit_casts, expand_metadata_casts, expand_metadata_casts_with_warnings,
 };
-pub use multiset::{plan_multiplicities, stream_multiplicities, Multiplicities, MultiplicityPlan};
+pub use multiset::{
+    editor_multiplicities, plan_multiplicities, stream_multiplicities, Multiplicities,
+    MultiplicityPlan,
+};
 pub use nested::{build_nested_operators, NestedDiagnostics, NestedResult};
 pub use operator_hashes::{
     check_persistent_ids, ComputedHashes, PersistentIdFinding, PrefixInputs,

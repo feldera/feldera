@@ -126,10 +126,10 @@ pub fn propagate_constants(
         .map(|(body, id)| (id, body))
         .collect();
     let order = circuit.operator_order(BodyOrder::Postorder)?;
-    let mut facts = crate::stream_multiplicities(&circuit)?;
     let mut replacements = BTreeMap::<NodeId, OutputPort>::new();
     let mut warnings = Vec::new();
     let mut edit = CircuitEditor::new(circuit);
+    let mut facts = crate::editor_multiplicities(&edit)?;
     for id in order {
         let consumer = edit.node(id)?;
         let Some(op @ (Op::Map | Op::Filter | Op::Negate | Op::Distinct)) =

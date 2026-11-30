@@ -35,7 +35,11 @@ pub(crate) fn lower(
     };
     let output = OutputPort::from_field(output).context("missing recursive output")?;
     ensure!(output.number == 0, "unsupported recursive output port");
-    let name = node(c, output.operator)?.relation_name("viewName")?;
+    // The final optimizer pass can forward the view to an unnamed producer.
+    let [view] = body.array_fields("outputViews")? else {
+        bail!("native recursion requires one output view name")
+    };
+    let name = view.identifier()?;
     let imports: Vec<_> = body.inputs().collect();
     let mut slots = HashMap::new();
     let mut steps = Vec::new();

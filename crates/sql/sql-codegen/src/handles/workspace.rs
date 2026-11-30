@@ -35,7 +35,8 @@ pub fn compile(
     // Closure parameters are local to their operator. Canonical names let identical
     // bodies from separately bound views share one monomorphization.
     let circuit = feldera_sql_opt::canonicalize_names(circuit, &mut next)?;
-    let mut edit = CircuitEditor::new(crate::annotate_table_ids(circuit)?);
+    let (circuit, facts) = crate::annotate_stream_ids(circuit, crate::HashProfile::Classic)?;
+    let mut edit = CircuitEditor::new(circuit);
     let functions = udf::write_sql_functions(&mut edit, &mut next)?;
     let circuit = edit.finish()?;
     let decl = shared_types(&circuit)?;
@@ -58,7 +59,7 @@ pub fn compile(
     let dir = project.write(&project.globals, &globals, &tuples)?;
     fs::write(dir.join("stubs.rs"), udf::udf_stubs(&circuit)?)?;
     fs::write(dir.join("udf.rs"), "")?;
-    build_graph(&project, &circuit)?;
+    build_graph(&project, &circuit, facts)?;
     let schema = circuit
         .root()
         .data("metadata")
@@ -71,11 +72,15 @@ pub fn compile(
     Ok(())
 }
 
-fn build_graph(project: &Packages<'_>, circuit: &Circuit) -> Result<()> {
+fn build_graph(
+    project: &Packages<'_>,
+    circuit: &Circuit,
+    facts: feldera_sql_opt::Multiplicities,
+) -> Result<()> {
     let mut writer = CircuitWriter {
         circuit,
         locations: Some(Default::default()),
-        facts: feldera_sql_opt::stream_multiplicities(circuit)?,
+        facts,
         body: String::new(),
         inputs: Vec::new(),
         outputs: Vec::new(),
@@ -114,7 +119,7 @@ fn build_graph(project: &Packages<'_>, circuit: &Circuit) -> Result<()> {
             if nested {
                 writer.nested(id)?;
             } else {
-                writer.simple(id, 0, "RootCircuit", &args)?;
+                writer.simple(id, 0, "RootCircuit", &args, Some("persistent_id"))?;
             }
             body.push_str(&writer.body);
             writer.body.clear();
@@ -155,6 +160,11 @@ fn build_graph(project: &Packages<'_>, circuit: &Circuit) -> Result<()> {
                 .ok_or("operator input must precede its consumer")?;
             wiring.extend_from_slice(&slot.to_le_bytes());
         }
+        // Stream IDs belong to invocations. Embedding them in factory source would
+        // recompile identical code once for every distinct upstream graph.
+        let hash = op.operator_hash(true)?.unwrap_or("").as_bytes();
+        wiring.extend_from_slice(&u32::try_from(hash.len())?.to_le_bytes());
+        wiring.extend_from_slice(hash);
         // Store SQL coordinates with the invocation so identical factories at
         // different places in the input still share one monomorphization.
         let sites = writer
@@ -220,7 +230,7 @@ fn write_group(project: &Packages<'_>, index: usize, factories: &[String]) -> Re
     let mut names = Vec::new();
     for (i, body) in factories.iter().enumerate() {
         let function = format!("build_{i}");
-        writeln!(source,"fn {function}(circuit: &mut RootCircuit, state: &mut BuildState, inputs: &[u32], locations: &'static [u8]) -> anyhow::Result<()> {{\n{body}    Ok(())\n}}")?;
+        writeln!(source,"fn {function}(circuit: &mut RootCircuit, state: &mut BuildState, inputs: &[u32], persistent_id: Option<&str>, locations: &'static [u8]) -> anyhow::Result<()> {{\n{body}    Ok(())\n}}")?;
         names.push(function);
     }
     writeln!(

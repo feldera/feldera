@@ -297,10 +297,14 @@ pub fn plan_multiplicities(circuit: &Circuit) -> Result<MultiplicityPlan, Error>
 /// All live output ports, including the error and waterline outputs of sources.
 /// Recursive regions apply distinct at their published boundary.
 pub fn stream_multiplicities(circuit: &Circuit) -> Result<Multiplicities, Error> {
-    let edit = CircuitEditor::new(circuit.clone());
+    editor_multiplicities(&CircuitEditor::new(circuit.clone()))
+}
+
+/// Analyze a circuit already owned by a lowering or emission pass.
+pub fn editor_multiplicities(edit: &CircuitEditor) -> Result<Multiplicities, Error> {
     let mut facts = Multiplicities::new();
-    for id in circuit.operator_order(BodyOrder::Preorder)? {
-        record_outputs(&edit, id, &mut facts)?;
+    for id in edit.circuit().operator_order(BodyOrder::Preorder)? {
+        record_outputs(edit, id, &mut facts)?;
     }
     Ok(facts)
 }
