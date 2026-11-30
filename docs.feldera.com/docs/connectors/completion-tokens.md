@@ -73,7 +73,7 @@ A token is also `"complete"` when an output connector gave up on some of that
 output, for example after an error that it cannot recover from. The status
 of a token does not report such errors. To find them, check the status of
 each output connector (`fatal_error` and the error counters) with the
-[connector status](/api/get-output-status) endpoint.
+[connector status](/api/#operation/get_pipeline_output_connector_status) endpoint.
 
 ## Waiting for output on an HTTP stream
 
