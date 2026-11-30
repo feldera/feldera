@@ -50,9 +50,11 @@ pub struct StepMetadata {
     /// replay drops the output of a paused endpoint exactly as the recorded
     /// run did.
     ///
-    /// This field must stay last: older versions encoded records as arrays, so
-    /// a journal written before this field existed is one element short, and
-    /// only a trailing field can be defaulted.
+    /// Older versions encoded records as arrays, so a journal written before
+    /// this field existed is one element short, and only trailing fields can
+    /// be defaulted.  So this field must not move, and a field added after it
+    /// must have `#[serde(default)]`.  `test_read_record_without_changed_outputs`
+    /// fails otherwise.
     #[serde(default)]
     pub changed_outputs: HashMap<String, bool>,
 }
@@ -129,6 +131,10 @@ mod tests {
     /// A record written before [StepMetadata::changed_outputs] existed is one
     /// element short of the current struct.  It must still decode, with no
     /// output endpoint changes to replay.
+    ///
+    /// This fails if `changed_outputs` moves, or if a field after it has no
+    /// `#[serde(default)]`: then the old record is missing a field that must
+    /// have a value.
     #[test]
     fn test_read_record_without_changed_outputs() {
         /// [StepMetadata] as it was before `changed_outputs` was added.
