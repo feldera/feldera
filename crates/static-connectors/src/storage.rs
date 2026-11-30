@@ -840,6 +840,41 @@ mod tests {
         assert_eq!(journal.read(5).unwrap().unwrap(), record);
     }
 
+    /// After a rollback, a version from before `changed_outputs` existed
+    /// reads a record that this version wrote.  It decodes by field name and
+    /// skips the field that it does not know.
+    #[test]
+    fn an_older_version_reads_a_journal_record() {
+        /// `StepMetadata` as an older version knew it.
+        #[derive(serde::Deserialize)]
+        struct OlderStepMetadata {
+            step: u64,
+            transaction_id: i64,
+            remove_inputs: HashSet<String>,
+            add_inputs: HashMap<String, InputEndpointConfig>,
+            changed_inputs: HashMap<String, bool>,
+            input_logs: HashMap<String, serde::de::IgnoredAny>,
+        }
+
+        init_test_logger();
+        let tempdir = TempDir::new().unwrap();
+        let journal = journal_in(&tempdir);
+        let mut record = record_adding_file_input(3, json!({ "path": "input.csv" }));
+        record.remove_inputs.insert("gone".to_string());
+        record.changed_inputs.insert("file".to_string(), true);
+        record.changed_outputs.insert("output".to_string(), true);
+        journal.write(&record).unwrap();
+
+        let encoded = std::fs::read(tempdir.path().join("journal/3.bin")).unwrap();
+        let older: OlderStepMetadata = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(older.step, record.step);
+        assert_eq!(older.transaction_id, record.transaction_id);
+        assert_eq!(older.remove_inputs, record.remove_inputs);
+        assert_eq!(older.add_inputs, record.add_inputs);
+        assert_eq!(older.changed_inputs, record.changed_inputs);
+        assert!(older.input_logs.is_empty());
+    }
+
     /// A step is replayable only if its record survives a crash, and a backend's `write`
     /// leaves the record in the page cache. `FILES_SYNCED` counts the whole process, and
     /// concurrent tests can only inflate it, so this asserts a lower bound.
