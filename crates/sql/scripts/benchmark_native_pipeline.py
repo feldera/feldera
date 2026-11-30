@@ -11,7 +11,7 @@ import time
 
 from benchmark_classic_build import install_udf
 from benchmark_rust_handles import link, timed
-from replay_pipeline import DEFAULT_REPLAY_CLOCK, checked_rows, check_step, read_records, record_json
+from replay_pipeline import DEFAULT_REPLAY_CLOCK, checked_rows, check_step, read_records, read_steps, record_json
 from run_determinism import file_digest
 from run_p2_runtime import create_test_project
 
@@ -23,8 +23,7 @@ def build_host(bundle, project, cache, udf, udf_toml, started):
     create_test_project(project, "native_pipeline")
     manifest = project / "Cargo.toml"
     extra = (f'feldera-sql-native = {{ path = {json.dumps(str(root / "crates/sql/sql-native"))}, '
-             'features = ["dbsp-runtime"] }\n'
-             f'feldera-fxp = {{ path = {json.dumps(str(root / "crates/fxp"))} }}\n')
+             'features = ["dbsp-runtime"] }\n')
     manifest.write_text(manifest.read_text().replace("[dependencies]\n", "[dependencies]\n" + extra, 1))
     src = project / "src"
     for name in ("main.rs", "record.rs"):
@@ -38,11 +37,45 @@ def build_host(bundle, project, cache, udf, udf_toml, started):
     return link(project, "native_pipeline", cache, started)
 
 
-def benchmark(args):
-    steps = read_records(args.replay.read_bytes())
-    if not steps or not any(rows for step in steps for rows in step["expected"].values()):
-        raise ValueError("A replay must exercise at least one observable output change")
+def build_native(out, bundle, cache, udf, udf_toml, *, source=None, driver=None):
+    started = time.perf_counter_ns()
+    result = {}
+    if source:
+        with (out / "compiler.log").open("xb") as log:
+            compilation = timed([driver, "--emit-native-bundle", bundle, source], log)
+        started = compilation.start_ns
+        result.update(sql_to_bundle_ns=compilation.elapsed_ns, compiler_peak_rss_bytes=compilation.peak_rss_bytes)
+        (out / "sql-timing.json").write_text(json.dumps(result, indent=2) + "\n")
+    lib = bundle / ("circuit.dylib" if sys.platform == "darwin" else "circuit.so")
+    host = build_host(bundle, out / "host", cache, udf, udf_toml, started)
+    result["library_sha256"] = file_digest(lib)
+    result["library_bytes"] = lib.stat().st_size
+    result["schema_sha256"] = file_digest(bundle / "schema.json")
+    result["host"] = host
+    if source:
+        result["sql_through_host_link_ns"] = host["total_ns"]
+    (out / "build.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+def replay_native(out, executable, bundle, fixture, steps, clock):
     names = {name for step in steps for name in step["expected"]}
+    with (out / "replay.log").open("xb") as log, (out / "transcript.json").open("xb") as rows:
+        execution = timed([executable, bundle, fixture, clock], log, stdout=rows)
+    transcript = read_records((out / "transcript.json").read_bytes())
+    if len(transcript) != len(steps):
+        raise ValueError("Native replay did not complete every transaction")
+    for index, (step, rows) in enumerate(zip(steps, transcript)):
+        check_step(index, step, rows, names)
+        for name in rows:
+            rows[name] = checked_rows(rows[name], None)
+    (out / "transcript.json").write_text(record_json(transcript) + "\n")
+    return transcript, {"transactions": len(steps), "replay_ns": execution.elapsed_ns,
+                        "replay_peak_rss_bytes": execution.peak_rss_bytes}
+
+
+def benchmark(args):
+    steps = read_steps(args.replay)
     out = args.output
     out.mkdir()
     fixed = {"clock": args.replay_clock, "replay_sha256": file_digest(args.replay),
@@ -54,38 +87,16 @@ def benchmark(args):
     if args.source:
         fixed.update(sql_sha256=file_digest(args.source), compiler_sha256=file_digest(args.driver))
     (out / "profile.json").write_text(json.dumps(fixed, indent=2) + "\n")
-    started = time.perf_counter_ns()
-    result = {}
-    if args.source:
-        with (out / "compiler.log").open("xb") as log:
-            compilation = timed([args.driver, "--emit-native-bundle", bundle, args.source], log)
-        result.update(sql_to_bundle_ns=compilation.elapsed_ns, compiler_peak_rss_bytes=compilation.peak_rss_bytes)
-    lib = bundle / ("circuit.dylib" if sys.platform == "darwin" else "circuit.so")
-    result["library_sha256"] = file_digest(lib)
-    result["library_bytes"] = lib.stat().st_size
-    result["schema_sha256"] = file_digest(bundle / "schema.json")
-    host = build_host(bundle, out / "host", args.build_target, args.udf, args.udf_toml, started)
-    result["host"] = host
-    if args.source:
-        result["sql_through_host_link_ns"] = host["total_ns"]
-    (out / "build.json").write_text(json.dumps(result, indent=2) + "\n")
-    with (out / "replay.log").open("xb") as log, (out / "transcript.json").open("xb") as rows:
-        execution = timed([host["executable"], bundle, args.replay, args.replay_clock], log, stdout=rows)
-    transcript = read_records((out / "transcript.json").read_bytes())
-    if len(transcript) != len(steps):
-        raise ValueError("Native replay did not complete every transaction")
-    for index, (step, rows) in enumerate(zip(steps, transcript)):
-        check_step(index, step, rows, names)
-        for name in rows:
-            rows[name] = checked_rows(rows[name], None)
-    (out / "transcript.json").write_text(record_json(transcript) + "\n")
+    result = build_native(out, bundle, args.build_target, args.udf, args.udf_toml,
+                          source=args.source, driver=args.driver)
+    transcript, replay_stats = replay_native(out, result["host"]["executable"], bundle,
+                                             args.replay, steps, args.replay_clock)
     if args.reference_transcript:
         expected = read_records(args.reference_transcript.read_bytes())
         if record_json(transcript) != record_json(expected):
             raise ValueError(f"Native rows differ from {args.reference_transcript}. See {out}")
         result["reference_transcript_sha256"] = file_digest(args.reference_transcript)
-    result.update(transactions=len(steps), replay_ns=execution.elapsed_ns,
-                  replay_peak_rss_bytes=execution.peak_rss_bytes)
+    result.update(replay_stats)
     (out / "verified.json").write_text(json.dumps(result, indent=2) + "\n")
 
 

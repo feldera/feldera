@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare direct Java and standalone Rust from SQL through a linked catalog server."""
+"""Compare direct Java with a linked standalone Rust workspace or Cranelift bundle."""
 
 import argparse
 import json
@@ -10,9 +10,10 @@ import shutil
 import subprocess
 
 from benchmark_classic_build import build
+from benchmark_native_pipeline import build_native, replay_native
 from benchmark_rust_handles import timed
 from compile_bound_gen2 import CompilationProfile
-from replay_pipeline import DEFAULT_REPLAY_CLOCK, record_json, replay
+from replay_pipeline import DEFAULT_REPLAY_CLOCK, read_steps, record_json, replay
 from run_determinism import classpath_digest, file_digest
 
 
@@ -23,6 +24,11 @@ def write_record(path, value):
 def measure(args, side, trial):
     artifacts = trial / side
     artifacts.mkdir()
+    if side == "cranelift":
+        bundle = artifacts / "bundle"
+        receipt = build_native(artifacts, bundle, args.build_target, args.udf, args.udf_toml,
+                               source=args.source, driver=args.driver)
+        return receipt, json.loads((bundle / "schema.json").read_bytes())
     profile = CompilationProfile("classic", pipeline=True)
     if side == "java":
         project = profile.circuit_output(artifacts)
@@ -47,6 +53,17 @@ def measure(args, side, trial):
     return receipt, json.loads(schema.read_bytes())
 
 
+def observations(args, trial, side, build, schema, steps):
+    if side == "cranelift":
+        artifacts = trial / side
+        rows, stats = replay_native(artifacts, build["host"]["executable"], artifacts / "bundle",
+                                    args.replay, steps, args.replay_clock)
+        write_record(artifacts / "replay-timing.json", stats)
+        return rows
+    return replay(Path(build["executable"]), args.replay, trial / side / "replay",
+                  timeout=args.replay_timeout, clock=args.replay_clock, schema=schema)
+
+
 def benchmark(args):
     if args.pairs < 1:
         raise ValueError("--pairs must be positive")
@@ -54,6 +71,11 @@ def benchmark(args):
         raise ValueError("--replay-timeout must be positive")
     if args.udf_toml and not args.udf:
         raise ValueError("--udf-toml requires --udf")
+    native = args.backend == "cranelift"
+    if native and args.profile != "release":
+        raise ValueError("The Cranelift replay host requires --profile release")
+    candidate = "cranelift" if native else "rust"
+    steps = read_steps(args.replay)
     args.output.mkdir()
     write_record(args.output / "profile.json", {
         "source_sha256": file_digest(args.source), "udf_sha256": file_digest(args.udf) if args.udf else None,
@@ -68,8 +90,9 @@ def benchmark(args):
         "replay_timeout_seconds": args.replay_timeout,
         "replay_clock": args.replay_clock,
         "shared_build_dir": str(args.build_target.resolve()),
-        "optimizer": {"java": "classic", "rust": "standalone physical lowering"},
-        "scope": "incremental SQL through code generation and linking of every pipeline crate",
+        "optimizer": {"java": "classic", candidate: "standalone physical lowering"},
+        "scope": ("incremental SQL through linking the Java-generated catalog server and the Cranelift UDF replay host"
+                  if native else "incremental SQL through code generation and linking of every pipeline crate"),
     })
     records = []
     for index in range(args.pairs):
@@ -77,16 +100,14 @@ def benchmark(args):
         trial.mkdir()
         builds = {}
         schemas = {}
-        order = ["java", "rust"] if index % 2 == 0 else ["rust", "java"]
+        order = ["java", candidate] if index % 2 == 0 else [candidate, "java"]
         for side in order:
             builds[side], schemas[side] = measure(args, side, trial)
-        if builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
+        if not native and builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
             raise ValueError(f"Runtime package versions or features differ. See {trial}")
-        transcripts = [replay(Path(builds[side]["executable"]), args.replay, trial / side / "replay",
-                              timeout=args.replay_timeout, clock=args.replay_clock, schema=schemas[side])
-                       for side in order]
-        if schemas["java"] != schemas["rust"]:
+        if schemas["java"] != schemas[candidate]:
             raise ValueError(f"Public schemas differ. See {trial}")
+        transcripts = [observations(args, trial, side, builds[side], schemas[side], steps) for side in order]
         if record_json(transcripts[0]) != record_json(transcripts[1]):
             raise ValueError(f"Runtime output differs. See {trial}")
         records.append({"order": order, "builds": builds})
@@ -99,6 +120,8 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path, help="new directory for raw artifacts and build receipts")
     parser.add_argument("--driver", required=True, type=Path)
+    parser.add_argument("--backend", choices=("rust-workspace", "cranelift"), default="rust-workspace",
+                        help="compile the Rust side to a Cargo workspace or a native library and UDF replay host")
     parser.add_argument("--classpath", required=True)
     parser.add_argument("--java", default=shutil.which("java"))
     parser.add_argument("--jvm-arg", action="append", default=[])

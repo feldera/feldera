@@ -41,12 +41,22 @@ fn decode(ty: &ColumnType, json: &Json) -> Result<Value> {
         }
         SqlType::Decimal => {
             let decimal: DynamicDecimal = serde_json::from_value(json.clone())?;
-            let scale = ty.scale.context("missing decimal scale")?.try_into()?;
-            let sig = feldera_fxp::parse_fixed_coefficient(&decimal.to_string(), scale)
-                .map_err(|e| anyhow::anyhow!("invalid decimal: {e}"))?;
             let precision = u32::try_from(ty.precision.context("missing decimal precision")?)?;
+            let scale = u8::try_from(ty.scale.context("missing decimal scale")?)?;
             ensure!(
-                sig.unsigned_abs() < 10u128.checked_pow(precision).context("invalid precision")?,
+                (1..=38).contains(&precision) && u32::from(scale) <= precision,
+                "invalid DECIMAL({precision}, {scale})"
+            );
+            // The connector deserializes Fixed<P, S> by truncating excess
+            // fractional digits towards zero before checking precision.
+            let truncated = decimal.trunc_digits(scale);
+            let factor = 10i128.pow(u32::from(scale - truncated.exponent()));
+            let sig = truncated
+                .significand()
+                .checked_mul(factor)
+                .context("decimal overflow")?;
+            ensure!(
+                sig.unsigned_abs() < 10u128.pow(precision),
                 "decimal overflow"
             );
             Value::Decimal(sig)

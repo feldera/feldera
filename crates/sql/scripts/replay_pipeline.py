@@ -19,6 +19,13 @@ def read_records(text):
     return json.loads(text, parse_float=Decimal)
 
 
+def read_steps(fixture):
+    steps = read_records(fixture.read_bytes())
+    if not steps or not any(rows for step in steps for rows in step["expected"].values()):
+        raise ValueError("A replay must exercise at least one observable output change")
+    return steps
+
+
 def record_json(value):
     """Keep decimal digits and JSON types intact in inputs, transcripts and comparisons."""
     if isinstance(value, dict):
@@ -65,9 +72,7 @@ def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLO
     if timeout <= 0:
         raise ValueError("Pipeline replay timeout must be positive")
     directory.mkdir()
-    steps = read_records(fixture.read_bytes())
-    if not steps or not any(rows for step in steps for rows in step["expected"].values()):
-        raise ValueError("A replay must exercise at least one observable output change")
+    steps = read_steps(fixture)
     names = sorted({name for step in steps for name in step["expected"]})
     # The fixture uses public schema names. The connector API accepts SQL names,
     # including the surrounding quotes for case-sensitive relations.

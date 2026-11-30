@@ -159,6 +159,22 @@ replay writes `verified.json` and the complete row changes in `transcript.json`.
 To rerun transactions against the same compiled circuit, replace `--source "$SQL"`
 with `--bundle "$RESULTS/bundle"` and choose a fresh output directory.
 
+For a fresh comparison with direct Java, run the multi-crate benchmark
+with `--backend cranelift`. Both compilers consume the same SQL and UDF sources.
+Java generates a Cargo workspace and rustc links the catalog server. Cranelift
+emits a circuit library and rustc links the UDF replay host. The native build
+receipt records SQL-to-library and SQL-through-host-link time separately.
+The harness compares the public schemas and every output field across the
+requested transactions at the same fixed clock before recording a verified
+pair. The server uses its JSON connectors and the host drives DBSP directly.
+
+```sh
+python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
+    --backend cranelift --driver target/release/sql2dbsp --classpath "$CLASSPATH" \
+    --udf "$UDF_DIR/udf.rs" --udf-toml "$UDF_DIR/udf.toml" \
+    --build-target "$CARGO_CACHE" --replay "$REPLAY"
+```
+
 On 2026-11-30, standalone compiler `14122da30` built a 22,446,600-byte
 Cranelift library from the full WORKER SQL in 1,084.48 seconds with 44.42 GiB
 peak compiler RSS on macOS ARM64. SQL through linking the replay executable
