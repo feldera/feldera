@@ -7990,6 +7990,72 @@ pub fn push_timer_wakes_only_a_pipeline_that_pushes_by_itself(engine: &dyn Pipel
     );
 }
 
+/// An idle pipeline whose checkpoint timer expired requests a checkpoint.
+/// While that checkpoint is requested, for example while it waits for an
+/// output connector, the pipeline does not park until the expired timer:
+/// that deadline is in the past, so the circuit thread would spin until the
+/// checkpoint completes (#8120).
+#[engine_test]
+pub fn requested_checkpoint_does_not_spin(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "clock_resolution_usecs": null,
+    }))
+    .unwrap();
+    let controller = engine
+        .controller(
+            &identity(&[None]),
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+    let inner = controller.inner.clone();
+    // A stopped controller requests no more steps, so each call of `trigger`
+    // below sees only the state that the test sets up.
+    controller.stop().unwrap();
+    inner.status.unset_step_requested();
+
+    let mut trigger = StepTrigger::new(inner);
+    // The checkpoint timer expires at once.
+    trigger.checkpoint_interval = Some(Duration::ZERO);
+    trigger.sync_interval = None;
+    let last_checkpoint = LastCheckpoint {
+        timestamp: Instant::now(),
+        id: Some(uuid::Uuid::now_v7()),
+    };
+    let selection = StepSelection {
+        inputs: StepInputs::All,
+        committed: HashSet::new(),
+    };
+    let decide = |trigger: &mut StepTrigger, checkpoint_requested: bool| {
+        trigger.trigger(
+            last_checkpoint.clone(),
+            last_checkpoint.clone(),
+            false,
+            false,
+            false,
+            checkpoint_requested,
+            false,
+            &selection,
+            None,
+            0,
+        )
+    };
+
+    assert_eq!(decide(&mut trigger, false), Action::Checkpoint);
+
+    let Action::Park(deadline) = decide(&mut trigger, true) else {
+        panic!("an idle pipeline that waits for a checkpoint must park");
+    };
+    assert!(
+        deadline.is_none_or(|deadline| deadline > Instant::now()),
+        "the pipeline parks until {deadline:?}, which has passed, so its circuit thread spins"
+    );
+}
+
 /// Waits until `controller` takes no step for 1 s, so that the steps after
 /// `start()` are done, and returns the step count.
 fn wait_for_idle(controller: &Controller) -> u64 {
