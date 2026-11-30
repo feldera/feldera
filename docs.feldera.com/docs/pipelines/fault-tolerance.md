@@ -155,7 +155,10 @@ Kubernetes evicts its pod, a pipeline writes a checkpoint and then
 exits.  Kubernetes kills the pipeline
 `pipeline.terminationGracePeriodSeconds` (a Helm value, default 60)
 after the `SIGTERM`, so set it longer than a checkpoint takes.
-Multihost pipelines exit without a checkpoint.  On Kubernetes, Force
+When any pod of a multihost pipeline gets `SIGTERM`, the pipeline
+writes one checkpoint of all its hosts, and then the pods that got
+`SIGTERM` exit.  The other hosts restart from that checkpoint.  A
+checkpoint that is already in progress counts.  On Kubernetes, Force
 Stop also sends `SIGTERM`.  If the checkpoint finishes within 2
 seconds, the pipeline keeps it.  When fault tolerance is disabled, a
 pipeline exits on `SIGTERM` without a checkpoint.

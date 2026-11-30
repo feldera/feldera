@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Multihost pipelines with fault tolerance write a checkpoint of all their
+  hosts when any of their pods gets `SIGTERM`, for example when Kubernetes
+  evicts a pod or drains a node.  Before, each host exited at once, so the
+  pipeline restarted from an older checkpoint.  See
+  [Writing checkpoints](/pipelines/fault-tolerance#writing-checkpoints).
+
 - The PostgreSQL output connector in materialized mode now writes an update
   of a row that is not in the table. Before, the `UPDATE` did not change the
   table, so a row that is missing because an earlier batch failed to write

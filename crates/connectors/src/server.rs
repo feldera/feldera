@@ -128,6 +128,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::WatchStream;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, info, info_span, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -324,6 +325,15 @@ pub(crate) struct ServerState {
 
     /// Leaf lock.
     ///
+    /// What a host of a multihost pipeline does on SIGTERM.
+    sigterm: Mutex<SigtermState>,
+
+    /// Cancelled when a host that waits after SIGTERM may exit (see
+    /// [SigtermState::event]).
+    sigterm_exit: CancellationToken,
+
+    /// Leaf lock.
+    ///
     /// The values that this host's distributed input connectors chose for all
     /// the hosts to use, once the connectors have initialized.  This is set
     /// before initialization completes, because completing it needs the other
@@ -437,6 +447,8 @@ impl ServerState {
             samply_state: Default::default(),
             has_coordinator: desired_status == RuntimeDesiredStatus::Coordination,
             coordination_activate: Default::default(),
+            sigterm: Default::default(),
+            sigterm_exit: CancellationToken::new(),
             input_choices: Default::default(),
             leases: Default::default(),
             incarnation_uuid: Uuid::now_v7(),
@@ -1342,7 +1354,9 @@ pub fn run_server(
     Ok(())
 }
 
-/// Writes a checkpoint on SIGTERM, then exits by raising SIGTERM again.
+/// On SIGTERM, writes a checkpoint, or for a host of a multihost pipeline
+/// waits for the coordinator to write one (see [SigtermState]).  Then exits by
+/// raising SIGTERM again.
 #[cfg(unix)]
 async fn checkpoint_on_sigterm(
     mut sigterm: tokio::signal::unix::Signal,
@@ -1352,15 +1366,150 @@ async fn checkpoint_on_sigterm(
 
     sigterm.recv().await;
     info!("received SIGTERM");
-    match checkpoint_before_exit(&state).await {
-        Ok(true) => info!("checkpoint written, exiting"),
-        Ok(false) => info!(
-            "pipeline has no circuit, no fault tolerance, or more than one host, exiting without a checkpoint"
-        ),
-        Err(error) => error!("checkpoint failed ({error}), exiting"),
+    if state.sigterm_event(SigtermEvent::Sigterm) {
+        // The status stream reports `terminating` to the coordinator.
+        state.desired_status_change.notify_waiters();
+        info!(
+            "waiting for the coordinator to write a checkpoint of all hosts and tell this host to exit"
+        );
+        state.sigterm_exit.cancelled().await;
+        info!("exiting at the coordinator's request");
+        // Let the reply to the coordinator's request go out.
+        sleep(Duration::from_millis(250)).await;
+    } else {
+        match checkpoint_before_exit(&state).await {
+            Ok(true) => info!("checkpoint written, exiting"),
+            Ok(false) => info!(
+                "pipeline has no circuit, no fault tolerance, or more than one host, exiting without a checkpoint"
+            ),
+            Err(error) => error!("checkpoint failed ({error}), exiting"),
+        }
     }
     // Does not return: if raising SIGTERM fails, it aborts.
     let _ = emulate_default_handler(SIGTERM);
+}
+
+/// What a host of a multihost pipeline does on SIGTERM.
+///
+/// With [CoordinationActivate::checkpoint_on_sigterm], the host does not exit
+/// at once on SIGTERM.  It reports [CoordinationStatus::terminating], so that
+/// the coordinator writes a checkpoint of all the hosts.  It exits when the
+/// coordinator sends `/coordination/exit` or `/coordination/restart`, or at
+/// SIGKILL.  A closed status stream does not end the wait, because the
+/// coordinator reconnects after any error.
+#[derive(Debug, Default)]
+struct SigtermState {
+    /// From [CoordinationActivate::checkpoint_on_sigterm].
+    checkpoint_on_sigterm: bool,
+
+    /// The coordinator sent `/coordination/exit`.
+    exit: bool,
+
+    /// The host received SIGTERM and waits for the coordinator.
+    terminating: bool,
+}
+
+/// An event that [SigtermState::event] processes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SigtermEvent {
+    /// The host received SIGTERM.
+    Sigterm,
+
+    /// The coordinator sent `/coordination/exit`.
+    Exit,
+
+    /// The coordinator sent `/coordination/restart`.
+    Restart,
+}
+
+impl SigtermState {
+    /// Processes `event` and returns true if the host received SIGTERM and
+    /// waits for the coordinator.
+    ///
+    /// After [SigtermEvent::Sigterm], true means that the host must wait for
+    /// the coordinator.  After another event, true means that the host may
+    /// exit now.
+    fn event(&mut self, event: SigtermEvent) -> bool {
+        match event {
+            SigtermEvent::Sigterm => self.terminating = self.checkpoint_on_sigterm && !self.exit,
+            SigtermEvent::Exit => self.exit = true,
+            SigtermEvent::Restart => (),
+        }
+        self.terminating
+    }
+}
+
+impl ServerState {
+    /// Processes `event` for SIGTERM handling (see [SigtermState::event]) and
+    /// wakes [checkpoint_on_sigterm] if the host may exit now.
+    fn sigterm_event(&self, event: SigtermEvent) -> bool {
+        let result = self.sigterm.lock().unwrap().event(event);
+        if result && event != SigtermEvent::Sigterm {
+            self.sigterm_exit.cancel();
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod sigterm_tests {
+    use super::{SigtermEvent::*, SigtermState};
+
+    fn state(checkpoint_on_sigterm: bool) -> SigtermState {
+        SigtermState {
+            checkpoint_on_sigterm,
+            ..SigtermState::default()
+        }
+    }
+
+    /// A host that an older coordinator activated exits at once.
+    #[test]
+    fn old_coordinator() {
+        let mut state = state(false);
+        assert!(!state.event(Sigterm));
+        assert!(!state.terminating);
+    }
+
+    /// `/coordination/exit` ends the wait, and before SIGTERM, it means that
+    /// the host does not wait at all.
+    #[test]
+    fn exit() {
+        let mut state = state(true);
+        assert!(state.event(Sigterm));
+        assert!(state.event(Exit));
+
+        let mut state = self::state(true);
+        assert!(!state.event(Exit));
+        assert!(!state.event(Sigterm));
+        assert!(!state.terminating);
+    }
+
+    /// A restart ends the wait, and otherwise it does not change anything.
+    #[test]
+    fn restart() {
+        let mut state = state(true);
+        assert!(!state.event(Restart));
+        assert!(state.event(Sigterm));
+        assert!(state.event(Restart));
+    }
+
+    /// The server state lets the waiting task go only for an event after
+    /// SIGTERM that ends the wait.
+    #[test]
+    fn server_state_wakes_waiter() {
+        let state = super::ServerState::for_error(
+            super::ControllerError::io_error("test", std::io::Error::other("test")),
+            uuid::Uuid::nil(),
+            true,
+        );
+        state.sigterm.lock().unwrap().checkpoint_on_sigterm = true;
+        assert!(!state.sigterm_event(Restart));
+        assert!(!state.sigterm_exit.is_cancelled());
+        assert!(state.sigterm_event(Sigterm));
+        assert!(!state.sigterm_exit.is_cancelled());
+        assert!(state.sigterm_event(Restart));
+        assert!(state.sigterm_exit.is_cancelled());
+    }
 }
 
 /// Writes a checkpoint.
@@ -1858,6 +2007,7 @@ fn coordination_services(cfg: &mut web::ServiceConfig) {
         .service(coordination_checkpoint_prepare)
         .service(coordination_checkpoint_release)
         .service(coordination_checkpoint_complete)
+        .service(coordination_exit)
         .service(coordination_checkpoint_pull)
         .service(coordination_checkpoint_pull_status)
         .service(coordination_checkpoint_push)
@@ -3215,6 +3365,7 @@ pub mod test_http_helpers {
                 input_distribution: BTreeMap::new(),
                 input_choices: BTreeMap::new(),
                 host_urls,
+                checkpoint_on_sigterm: false,
             };
             let response = self.servers[host]
                 .post("/coordination/activate")
@@ -5551,7 +5702,9 @@ async fn coordination_activate_handler(
     state: WebData<ServerState>,
     args: web::Json<CoordinationActivate>,
 ) -> Result<HttpResponse, PipelineError> {
-    *state.coordination_activate.lock().unwrap() = Some(args.into_inner());
+    let args = args.into_inner();
+    state.sigterm.lock().unwrap().checkpoint_on_sigterm = args.checkpoint_on_sigterm;
+    *state.coordination_activate.lock().unwrap() = Some(args);
     state.desired_status_change.notify_waiters();
     Ok(HttpResponse::Ok().finish())
 }
@@ -5559,11 +5712,17 @@ async fn coordination_activate_handler(
 #[get("/coordination/status")]
 async fn coordination_status(state: WebData<ServerState>) -> Result<HttpResponse, PipelineError> {
     let stream = unfold((state, None), |(state, prev)| async move {
-        let status = match prev {
-            None => get_status(&state, false),
+        let get = |state: &ServerState| {
+            (
+                get_status(state, false),
+                state.sigterm.lock().unwrap().terminating,
+            )
+        };
+        let (status, terminating) = match prev {
+            None => get(&state),
             Some(prev) => loop {
                 let notify = state.desired_status_change.notified();
-                let status = get_status(&state, false);
+                let status = get(&state);
                 if status != prev {
                     break status;
                 }
@@ -5587,8 +5746,9 @@ async fn coordination_status(state: WebData<ServerState>) -> Result<HttpResponse
                 incarnation_uuid: state.incarnation_uuid,
                 status: status.clone(),
                 capabilities: CoordinationCapabilities::current(),
+                terminating,
             },
-            (state, Some(status)),
+            (state, Some((status, terminating))),
         ))
     });
     Ok(
@@ -5662,6 +5822,14 @@ async fn coordination_checkpoint_complete(
     body: web::Json<CoordinationCheckpointCompleteBody>,
 ) -> Result<HttpResponse, PipelineError> {
     state.controller()?.checkpoint_complete(body.uuid);
+    Ok(HttpResponse::Ok().finish())
+}
+
+/// Tells this host not to wait for a checkpoint on SIGTERM.  A host that
+/// already waits exits.  A host that receives SIGTERM later exits at once.
+#[post("/coordination/exit")]
+async fn coordination_exit(state: WebData<ServerState>) -> Result<HttpResponse, PipelineError> {
+    state.sigterm_event(SigtermEvent::Exit);
     Ok(HttpResponse::Ok().finish())
 }
 
@@ -6139,10 +6307,16 @@ async fn coordination_restart(
         });
     }
 
+    let terminating = state.sigterm_event(SigtermEvent::Restart);
     tokio::spawn(async move {
         // Sleep for a second to allow the successful reply to (usually)
         // propagate to the requester.
         sleep(Duration::from_secs(1)).await;
+
+        if terminating {
+            // [checkpoint_on_sigterm] exits.
+            return;
+        }
 
         // Exit the process with a special code to tell the supervisor to
         // restart us.

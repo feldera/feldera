@@ -176,6 +176,16 @@ pub struct CoordinationStatus {
     /// A pipeline that predates this field supports none of them.
     #[serde(default)]
     pub capabilities: CoordinationCapabilities,
+
+    /// The pipeline received SIGTERM and waits for the coordinator to write a
+    /// checkpoint of all the hosts and send `/coordination/exit` (see
+    /// [CoordinationActivate::checkpoint_on_sigterm]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminating: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Coordination features that a pipeline supports.
@@ -216,6 +226,12 @@ pub struct CoordinationCapabilities {
     /// that value.
     #[serde(default)]
     pub accepts_paused_step_inputs: bool,
+
+    /// The pipeline obeys [CoordinationActivate::checkpoint_on_sigterm],
+    /// reports [CoordinationStatus::terminating], and accepts
+    /// `/coordination/exit`.
+    #[serde(default)]
+    pub checkpoint_on_sigterm: bool,
 }
 
 impl CoordinationCapabilities {
@@ -227,6 +243,7 @@ impl CoordinationCapabilities {
             step_request_seq: true,
             has_checkpoint_output_assignment: true,
             accepts_paused_step_inputs: true,
+            checkpoint_on_sigterm: true,
         }
     }
 }
@@ -290,6 +307,19 @@ pub struct CoordinationActivate {
     /// leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_urls: Vec<String>,
+
+    /// On SIGTERM, wait for the coordinator instead of exiting at once.
+    ///
+    /// The pipeline then reports [CoordinationStatus::terminating] and exits
+    /// when it receives `/coordination/exit` or `/coordination/restart`.  A
+    /// pipeline that received `/coordination/exit` before SIGTERM exits at
+    /// once on SIGTERM.
+    ///
+    /// The coordinator sets this only if all the hosts have
+    /// [CoordinationCapabilities::checkpoint_on_sigterm] and fault tolerance
+    /// is enabled.  A coordinator that predates this field sends `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub checkpoint_on_sigterm: bool,
 }
 
 /// `/coordination/input/choices` reply.
