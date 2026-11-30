@@ -1,7 +1,11 @@
 //! Emit the classic DBSP circuit factory with typed input and output handles.
 mod chunks;
 pub(super) mod workspace;
-use crate::{expression::Printer, node, types::rust_type};
+use crate::{
+    expression::{Locations, Printer},
+    node,
+    types::rust_type,
+};
 use feldera_sql_ir::{Circuit, Error, NodeId, OperatorKind as Op, OutputPort};
 use std::fmt::Write;
 
@@ -59,6 +63,7 @@ pub(super) fn emit_handles(
     out.push_str(&shared.source);
     let mut writer = CircuitWriter {
         circuit,
+        locations: None,
         facts: feldera_sql_opt::stream_multiplicities(circuit)?,
         body: String::new(),
         inputs: Vec::new(),
@@ -130,6 +135,7 @@ pub(super) fn emit_handles(
 
 struct CircuitWriter<'a> {
     circuit: &'a Circuit,
+    locations: Option<Locations>,
     facts: feldera_sql_opt::Multiplicities,
     body: String,
     inputs: Vec<(String, String)>,
@@ -167,7 +173,10 @@ impl CircuitWriter<'_> {
         let circuit = self.circuit;
         let op = node(circuit, id)?;
         let kind = op.operator_kind().expect("body operator");
-        let printer = Printer(circuit);
+        let printer = Printer {
+            circuit,
+            locations: self.locations.as_ref(),
+        };
         let facts = &self.facts;
         let persistent_id = op.operator_hash(true)?;
         let hash = persistent_id.map_or_else(|| "None".into(), |s| format!("Some({s:?})"));

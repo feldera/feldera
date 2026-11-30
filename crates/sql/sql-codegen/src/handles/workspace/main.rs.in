@@ -5,18 +5,25 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
 pub fn circuit(config: CircuitConfig) -> Result<(DBSPHandle, static_connectors::Catalog), Error> {
+    fn word(wiring: &mut &[u8]) -> u32 {
+        let (value, rest) = wiring.split_first_chunk::<4>().expect("incomplete circuit wiring");
+        *wiring = rest;
+        u32::from_le_bytes(*value)
+    }
     static_connectors::server::init_circuit(config, Box::new(|circuit| {
         let mut state = BuildState::new();
-        let mut words = include_bytes!("wiring.bin").chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
+        let mut wiring: &'static [u8] = include_bytes!("wiring.bin");
         let mut inputs = Vec::new();
-        while let Some(group) = words.next() {
-            let factory = words.next().expect("factory index");
-            let arity = words.next().expect("factory arity") as usize;
+        while !wiring.is_empty() {
+            let group = word(&mut wiring) as usize;
+            let factory = word(&mut wiring) as usize;
+            let arity = word(&mut wiring);
             inputs.clear();
-            inputs.extend(words.by_ref().take(arity));
-            assert_eq!(inputs.len(), arity, "incomplete factory inputs");
-            GROUPS[group as usize][factory as usize](circuit, &mut state, &inputs)?;
+            inputs.extend((0..arity).map(|_| word(&mut wiring)));
+            let sites = word(&mut wiring) as usize;
+            let (locations, rest) = wiring.split_at(sites * 8);
+            wiring = rest;
+            GROUPS[group][factory](circuit, &mut state, &inputs, locations)?;
         }
         Ok(state.catalog)
     }))

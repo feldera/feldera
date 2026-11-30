@@ -342,7 +342,7 @@ impl Lower<'_> {
             E::HandleError => {
                 let cast = node(self.circuit, n.edge("source")?)?;
                 if matches!(cast.inner_kind(), Some(InnerKind::Expression(E::Unwrap)))
-                    && text(n, "runtimeBehavior")? == "Panic"
+                    && matches!(text(n, "runtimeBehavior")?, "Panic" | "PanicWithSource")
                 {
                     return self.expr(n.edge("source")?);
                 }
@@ -352,7 +352,7 @@ impl Lower<'_> {
                     cast.class()
                 );
                 let safe = match text(n, "runtimeBehavior")? {
-                    "Panic" => false,
+                    "Panic" | "PanicWithSource" => false,
                     "ReturnNone" => true,
                     s => bail!("native error mode {s}"),
                 };

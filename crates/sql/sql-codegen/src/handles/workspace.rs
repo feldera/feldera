@@ -74,6 +74,7 @@ pub fn compile(
 fn build_graph(project: &Packages<'_>, circuit: &Circuit) -> Result<()> {
     let mut writer = CircuitWriter {
         circuit,
+        locations: Some(Default::default()),
         facts: feldera_sql_opt::stream_multiplicities(circuit)?,
         body: String::new(),
         inputs: Vec::new(),
@@ -154,6 +155,18 @@ fn build_graph(project: &Packages<'_>, circuit: &Circuit) -> Result<()> {
                 .ok_or("operator input must precede its consumer")?;
             wiring.extend_from_slice(&slot.to_le_bytes());
         }
+        // Store SQL coordinates with the invocation so identical factories at
+        // different places in the input still share one monomorphization.
+        let sites = writer
+            .locations
+            .as_mut()
+            .expect("workspace locations")
+            .get_mut();
+        wiring.extend_from_slice(&u32::try_from(sites.len())?.to_le_bytes());
+        for (line, column) in sites.drain(..) {
+            wiring.extend_from_slice(&u32::try_from(line)?.to_le_bytes());
+            wiring.extend_from_slice(&u32::try_from(column)?.to_le_bytes());
+        }
         for port in published(circuit, id)? {
             slots.insert(port, u32::try_from(slots.len())?);
         }
@@ -207,7 +220,7 @@ fn write_group(project: &Packages<'_>, index: usize, factories: &[String]) -> Re
     let mut names = Vec::new();
     for (i, body) in factories.iter().enumerate() {
         let function = format!("build_{i}");
-        writeln!(source,"fn {function}(circuit: &mut RootCircuit, state: &mut BuildState, inputs: &[u32]) -> anyhow::Result<()> {{\n{body}    Ok(())\n}}")?;
+        writeln!(source,"fn {function}(circuit: &mut RootCircuit, state: &mut BuildState, inputs: &[u32], locations: &'static [u8]) -> anyhow::Result<()> {{\n{body}    Ok(())\n}}")?;
         names.push(function);
     }
     writeln!(

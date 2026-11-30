@@ -81,7 +81,7 @@ impl<'a> Relations<'a> {
                 return Err(Error::new("invalid column metadata"));
             };
             let init = match column.get("defaultValue").and_then(Field::node_id) {
-                Some(default) => format!("Some({})", Printer(circuit).expression(default)?),
+                Some(default) => format!("Some({})", Printer::new(circuit).expression(default)?),
                 None if nullable(node(circuit, ty)?)? => "Some(None)".into(),
                 None => "None".into(),
             };

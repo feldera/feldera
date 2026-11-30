@@ -8,8 +8,7 @@ use crate::{
     remove_redundant_integrates, resolve_view_references, ViewResolution,
 };
 use feldera_sql_ir::{
-    BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, NodeId, OperatorKind as Op,
-    TypeKind,
+    BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, OperatorKind as Op, TypeKind,
 };
 
 pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
@@ -96,6 +95,7 @@ fn lower_functions(
                 edit.install_lowered_function(id, fold)?;
             }
         }
+        let mut sites = feldera_sql_expr::ErrorSites::for_operator();
         for field in ["function", "outputProducer", "init"] {
             let Some(root) = edit.node(id)?.field(field).and_then(Field::node_id) else {
                 continue;
@@ -108,19 +108,16 @@ fn lower_functions(
             }
             let adjusted = feldera_sql_expr::adjust_index_root(&mut edit, root)?;
             let expr = edit.expression(adjusted)?;
+            let expanded =
+                feldera_sql_expr::simplify_and_expand_casts(&mut edit, expr, next, Some(warnings))?;
+            // Gen-2 assigns indices after its final expression rewrites.
             let prepared = if keep_aggregate_lists {
-                // Gen-2 assigns error indices after its final expression rewrites.
-                feldera_sql_expr::simplify_and_expand_casts(&mut edit, expr, next, Some(warnings))?
+                expanded.into()
             } else {
-                feldera_sql_expr::prepare_column_default_with_warnings(
-                    &mut edit,
-                    expr,
-                    next,
-                    Some(warnings),
-                )?
+                sites.wrap(&mut edit, expanded.into())?
             };
-            if NodeId::from(prepared) != root {
-                edit.set_operator_field(id, field, Field::Reference(prepared.into()))?;
+            if prepared != root {
+                edit.set_operator_field(id, field, Field::Reference(prepared))?;
             }
         }
     }

@@ -73,11 +73,25 @@ fn cast_operand_name(ty: &Node, include_interval_units: bool) -> Result<String, 
     Ok(name)
 }
 
-pub(super) struct Printer<'a>(pub &'a Circuit);
+pub(super) type Locations = std::cell::RefCell<Vec<(i32, i32)>>;
+
+pub(super) struct Printer<'a> {
+    pub circuit: &'a Circuit,
+    pub locations: Option<&'a Locations>,
+}
+
+impl<'a> Printer<'a> {
+    pub fn new(circuit: &'a Circuit) -> Self {
+        Self {
+            circuit,
+            locations: None,
+        }
+    }
+}
 
 impl Printer<'_> {
     fn null_literal(&self, ty: NodeId) -> Result<String, Error> {
-        let ty = rust_type(self.0, ty)?;
+        let ty = rust_type(self.circuit, ty)?;
         let value = ty
             .strip_prefix("Option<")
             .and_then(|t| t.strip_suffix('>'))
@@ -86,11 +100,11 @@ impl Printer<'_> {
     }
 
     fn path(&self, path: NodeId) -> Result<String, Error> {
-        node(self.0, path)?
+        node(self.circuit, path)?
             .edges("components")?
             .into_iter()
             .map(|id| {
-                let segment = node(self.0, id)?;
+                let segment = node(self.circuit, id)?;
                 let sym = text(segment, "identifier")?;
                 let mut name = match sym {
                     "vec!" => "vec!".to_owned(),
@@ -103,7 +117,7 @@ impl Printer<'_> {
                 let args = segment
                     .edges("genericArgs")?
                     .into_iter()
-                    .map(|id| rust_type(self.0, id))
+                    .map(|id| rust_type(self.circuit, id))
                     .collect::<Result<Vec<_>, _>>()?;
                 if !args.is_empty() {
                     name.push_str(&format!("::<{}>", args.join(", ")));
@@ -115,10 +129,10 @@ impl Printer<'_> {
     }
 
     pub fn expression(&self, id: NodeId) -> Result<String, Error> {
-        let n = node(self.0, id)?;
+        let n = node(self.circuit, id)?;
         let child = |key| self.expression(n.edge(key)?);
         let ty_id = n.edge("type")?;
-        let ty = node(self.0, ty_id)?;
+        let ty = node(self.circuit, ty_id)?;
         let wrap = |s| -> Result<String, Error> {
             Ok(if nullable(ty)? {
                 format!("Some({s})")
@@ -159,7 +173,7 @@ impl Printer<'_> {
                     raw.parse::<u128>().map(|v| v.to_string())
                 }
                 .map_err(|_| Error::new("invalid integer literal"))?;
-                let name = runtime_name(self.0, ty_id)?;
+                let name = runtime_name(self.circuit, ty_id)?;
                 wrap(format!("{literal}{}", name.trim_end_matches('N')))
             }
             Expr::BoolLiteral => match n.data("value") {
@@ -245,13 +259,13 @@ impl Printer<'_> {
                     .data("fieldNo")
                     .and_then(|n| n.as_u64())
                     .ok_or_else(|| Error::new("missing tuple field number"))?;
-                let base_type = node(self.0, node(self.0, base)?.edge("type")?)?;
+                let base_type = node(self.circuit, node(self.circuit, base)?.edge("type")?)?;
                 if nullable(base_type)? {
                     let fields = base_type.edges("tupFields")?;
                     let field = fields
                         .get(index as usize)
                         .ok_or_else(|| Error::new("tuple field out of range"))?;
-                    let method = if nullable(node(self.0, *field)?)? {
+                    let method = if nullable(node(self.circuit, *field)?)? {
                         "and_then"
                     } else {
                         "map"
@@ -309,7 +323,7 @@ impl Printer<'_> {
             Expr::Block => {
                 let mut body = String::from("{ ");
                 for id in n.edges("contents")? {
-                    let stmt = node(self.0, id)?;
+                    let stmt = node(self.circuit, id)?;
                     match stmt.class() {
                         "DBSPExpressionStatement" => {
                             body.push_str(&self.expression(stmt.edge("expression")?)?)
@@ -324,7 +338,7 @@ impl Printer<'_> {
                                 };
                             body.push_str(&format!(
                                 "let {mutable}{name}: {}",
-                                rust_type(self.0, stmt.edge("type")?)?
+                                rust_type(self.circuit, stmt.edge("type")?)?
                             ));
                             if let Some(init) = stmt.field("initializer").and_then(|f| f.node_id())
                             {
@@ -350,8 +364,10 @@ impl Printer<'_> {
                     "NOT" if !nullable(ty)? => Ok(format!("(!{source})")),
                     "NOT" => Ok(format!("({source}).map(|value| !value)")),
                     op @ ("NEG" | "IS_TRUE" | "IS_FALSE" | "IS_NOT_TRUE" | "IS_NOT_FALSE") => {
-                        let operand =
-                            runtime_name(self.0, node(self.0, n.edge("source")?)?.edge("type")?)?;
+                        let operand = runtime_name(
+                            self.circuit,
+                            node(self.circuit, n.edge("source")?)?.edge("type")?,
+                        )?;
                         Ok(format!("{}_{operand}_({source})", op.to_ascii_lowercase()))
                     }
                     "WRAP_BOOL" => Ok(format!("wrap_bool({source})")),
@@ -372,7 +388,7 @@ impl Printer<'_> {
                     let element = only_argument(ty)?;
                     format!(
                         "std::sync::Arc::new(Vec::<{}>::new())",
-                        rust_type(self.0, element)?
+                        rust_type(self.circuit, element)?
                     )
                 } else {
                     format!("std::sync::Arc::new(vec![{}])", values.join(", "))
@@ -381,14 +397,14 @@ impl Printer<'_> {
             }
             Expr::Fold => Ok(format!(
                 "dbsp::operator::Fold::<_, _, {}, _, _>::with_output({}, {}, {})",
-                rust_type(self.0, n.edge("semigroup")?)?,
+                rust_type(self.circuit, n.edge("semigroup")?)?,
                 child("zero")?,
                 child("increment")?,
                 child("postProcess")?
             )),
             Expr::IsNull => {
-                let inner = node(self.0, n.edge("expression")?)?;
-                if nullable(node(self.0, inner.edge("type")?)?)? {
+                let inner = node(self.circuit, n.edge("expression")?)?;
+                if nullable(node(self.circuit, inner.edge("type")?)?)? {
                     Ok(format!("({}).is_none()", child("expression")?))
                 } else {
                     Ok("false".into())
@@ -417,7 +433,7 @@ impl Printer<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 if kind == Expr::Apply
                     && matches!(
-                        node(self.0, n.edge("function")?)?.inner_kind(),
+                        node(self.circuit, n.edge("function")?)?.inner_kind(),
                         Some(InnerKind::Expression(Expr::Closure))
                     )
                 {
@@ -453,7 +469,7 @@ impl Printer<'_> {
                 let params = n
                     .edges("parameters")?
                     .into_iter()
-                    .map(|id| parameter(self.0, id))
+                    .map(|id| parameter(self.circuit, id))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!(
                     "move |{}| {{ {} }}",
@@ -472,21 +488,48 @@ impl Printer<'_> {
                 child("expression")?
             )),
             Expr::HandleError => {
+                let value = child("source")?;
                 let function = match text(n, "runtimeBehavior")? {
                     "Panic" => "handle_error",
                     "ReturnNone" => "handle_error_safe",
+                    "PanicWithSource" => {
+                        let position = n
+                            .field("position")
+                            .ok_or_else(|| Error::new("missing SQL error position"))?
+                            .source_range()?;
+                        if !position.is_valid() {
+                            return Err(Error::new("invalid SQL error position"));
+                        }
+                        let site = if let Some(locations) = self.locations {
+                            let mut locations = locations.borrow_mut();
+                            let index = locations.len();
+                            locations.push((position.start_line_number, position.start_column));
+                            format!("sql_error_position(locations, {index})")
+                        } else {
+                            format!(
+                                "SourcePosition::new({}, {})",
+                                position.start_line_number, position.start_column
+                            )
+                        };
+                        return Ok(format!(
+                            "({value}).unwrap_or_else(|error| panic!(\"{{}}: {{error}}\", {site}))"
+                        ));
+                    }
                     mode => {
                         return Err(Error::new(format!(
                             "unsupported scalar error behavior {mode}"
                         )))
                     }
                 };
-                Ok(format!("{function}({})", child("source")?))
+                Ok(format!("{function}({value})"))
             }
             Expr::Cast => {
                 let target = only_argument(ty)?;
-                let source = node(self.0, node(self.0, n.edge("source")?)?.edge("type")?)?;
-                let dest = node(self.0, target)?;
+                let source = node(
+                    self.circuit,
+                    node(self.circuit, n.edge("source")?)?.edge("type")?,
+                )?;
+                let dest = node(self.circuit, target)?;
                 let dims = decimal_args([dest, source])?;
                 let extra = if dest.inner_kind().is_some_and(|k| {
                     matches!(k, InnerKind::Type(TypeKind::String | TypeKind::Binary))

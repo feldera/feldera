@@ -6,12 +6,12 @@ use feldera_sql_ir::{Error, ExpressionKind as Expr, InnerKind, Node, TypeKind};
 impl Printer<'_> {
     pub(super) fn binary(&self, n: &Node, kind: Expr) -> Result<String, Error> {
         let ty_id = n.edge("type")?;
-        let ty = node(self.0, ty_id)?;
-        let left_type_id = node(self.0, n.edge("left")?)?.edge("type")?;
-        let right_type_id = node(self.0, n.edge("right")?)?.edge("type")?;
+        let ty = node(self.circuit, ty_id)?;
+        let left_type_id = node(self.circuit, n.edge("left")?)?.edge("type")?;
+        let right_type_id = node(self.circuit, n.edge("right")?)?.edge("type")?;
         let opcode = text(n, "opcode")?;
-        let left_ty = node(self.0, left_type_id)?;
-        let right_ty = node(self.0, right_type_id)?;
+        let left_ty = node(self.circuit, left_type_id)?;
+        let right_ty = node(self.circuit, right_type_id)?;
         let left = self.expression(n.edge("left")?)?;
         let right = self.expression(n.edge("right")?)?;
         let nullable_overload = || -> Result<String, Error> {
@@ -43,12 +43,12 @@ impl Printer<'_> {
                 return Ok(format!(
                     "{}_{}_{}({left}, || {right})",
                     opcode.to_ascii_lowercase(),
-                    runtime_name(self.0, left_type_id)?,
-                    runtime_name(self.0, right_type_id)?
+                    runtime_name(self.circuit, left_type_id)?,
+                    runtime_name(self.circuit, right_type_id)?
                 ))
             }
             "RUST_INDEX" | "SAFE_RUST_INDEX" => {
-                let element = node(self.0, only_argument(left_ty)?)?;
+                let element = node(self.circuit, only_argument(left_ty)?)?;
                 return Ok(format!(
                     "index{}{}{}(&{left}, {right})",
                     argument_suffix(left_ty)?,
@@ -94,12 +94,12 @@ impl Printer<'_> {
                         )))
                     }
                 };
-                let l = runtime_name(self.0, left_type_id)?;
-                let r = runtime_name(self.0, right_type_id)?;
+                let l = runtime_name(self.circuit, left_type_id)?;
+                let r = runtime_name(self.circuit, right_type_id)?;
                 if kind == Expr::TimeAddSub {
                     format!(
                         "{stem}_{}_{}_{}{}{}",
-                        runtime_name(self.0, ty_id)?.trim_end_matches('N'),
+                        runtime_name(self.circuit, ty_id)?.trim_end_matches('N'),
                         l.trim_end_matches('N'),
                         r.trim_end_matches('N'),
                         argument_suffix(left_ty)?,

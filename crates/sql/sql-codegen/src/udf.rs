@@ -72,7 +72,7 @@ pub(super) fn write_sql_functions(
         let result = rust_type(editor.circuit(), function.edge("returnType")?)?;
         let expression = editor.expression(body)?;
         let prepared = feldera_sql_expr::prepare_column_default(editor, expression, next_name)?;
-        let body = crate::expression::Printer(editor.circuit())
+        let body = crate::expression::Printer::new(editor.circuit())
             .expression(prepared.into())
             .map_err(|e| Error::new(format!("function {name}: {e}")))?;
         writeln!(
