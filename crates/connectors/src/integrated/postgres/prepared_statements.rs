@@ -73,9 +73,16 @@ impl RawQueries {
 
         match config.mode {
             PostgresWriteMode::Cdc => {
-                // In CDC mode, everything is an INSERT into the event log
+                // In CDC mode, everything is an INSERT into the event log.
+                // `on_conflict_do_nothing` skips a row that violates a unique
+                // constraint of the log.
+                let skip_conflicts = if config.on_conflict_do_nothing {
+                    " ON CONFLICT DO NOTHING"
+                } else {
+                    ""
+                };
                 raw_queries.insert = format!(
-                    r#"INSERT INTO "{table}" ({insert_columns}) SELECT {insert_columns} FROM jsonb_populate_recordset(NULL::"{table}", $1::jsonb)"#,
+                    r#"INSERT INTO "{table}" ({insert_columns}) SELECT {insert_columns} FROM jsonb_populate_recordset(NULL::"{table}", $1::jsonb){skip_conflicts}"#,
                 );
                 // For CDC mode, upsert and delete operations also use INSERT
                 raw_queries.upsert = raw_queries.insert.clone();
@@ -289,6 +296,30 @@ mod tests {
             queries
                 .insert
                 .contains(r#"SELECT id, name, "__feldera_op", "__feldera_ts" FROM"#)
+        );
+        assert_eq!(queries.insert, queries.upsert);
+        assert_eq!(queries.insert, queries.delete);
+    }
+
+    // The CDC statement has a conflict clause only with `on_conflict_do_nothing`.
+    #[test]
+    fn cdc_on_conflict_do_nothing_skips_conflicting_rows() {
+        let key = relation("k", &["id"]);
+        let value = relation("v", &["id", "name"]);
+        let mut config = writer_config(PostgresWriteMode::Cdc, &[]);
+        let queries = RawQueries::new(&key, &value, &config);
+        assert!(
+            !queries.insert.contains("ON CONFLICT"),
+            "{}",
+            queries.insert
+        );
+
+        config.on_conflict_do_nothing = true;
+        let queries = RawQueries::new(&key, &value, &config);
+        assert!(
+            queries.insert.ends_with(" ON CONFLICT DO NOTHING"),
+            "{}",
+            queries.insert
         );
         assert_eq!(queries.insert, queries.upsert);
         assert_eq!(queries.insert, queries.delete);

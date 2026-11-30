@@ -516,6 +516,85 @@ pub fn on_conflict_do_nothing(engine: &dyn PipelineTestEngine) {
     test_pg_on_conflict(engine, true, PostgresWriteMode::Materialized);
 }
 
+/// In cdc mode, `on_conflict_do_nothing` skips an event that the table already holds under its
+/// primary key: a second pipeline that writes the same events leaves the first copy of each.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn on_conflict_do_nothing_cdc(engine: &dyn PipelineTestEngine) {
+    let table_name = unique_pg_name("test_pg_on_conflict_cdc");
+    let url = postgres_url();
+    let data: Vec<Value> = random_records(1000);
+    let input = write_records_to_temp_file(&data);
+    let config: PipelineConfig = serde_json::from_value(json!({
+      "name": "test",
+      "workers": 4,
+      "inputs": {
+        "ins": {
+          "stream": "test_input1",
+          "transport": { "name": "file_input", "config": { "path": input.path() } },
+          "format": { "name": "json", "config": { "update_format": "raw", "array": false } }
+        }
+      },
+      "outputs": {
+        "test_output1": {
+          "stream": "test_output1",
+          "transport": {
+            "name": "postgres_output",
+            "config": {
+              "uri": &url,
+              "table": &table_name,
+              "mode": "cdc",
+              "on_conflict_do_nothing": true
+            }
+          },
+          "index": "idx"
+        }
+      }
+    }))
+    .unwrap();
+
+    let mut table = TempPgTable::new(&table_name, url, false, &None);
+    // `varchar_` stands in for a version column.
+    table
+        .client
+        .execute(
+            &format!("ALTER TABLE {table_name} ADD PRIMARY KEY (bigint_, varchar_, __feldera_op)"),
+            &[],
+        )
+        .expect("failed to add the primary key");
+
+    // Writes every event of `data` from a new pipeline. Returns the time window of the run, in
+    // microseconds since the epoch, and the number of events that the table skipped.
+    let run = || {
+        let start = now_micros();
+        let (controller, err_receiver) = test_circuit(engine, config.clone());
+        controller.start();
+        // A skipped event counts as transmitted too, so this also waits for a run whose
+        // events the table skips.
+        wait(
+            || {
+                pg_transmitted_totals(&controller).0 >= data.len() as u64
+                    || !err_receiver.is_empty()
+            },
+            60_000,
+        )
+        .expect("timeout: failed to write the events");
+        let skipped = pg_skipped_events(&controller);
+        controller.stop().unwrap();
+        assert!(err_receiver.is_empty(), "the connector reported an error");
+        (start..=now_micros(), skipped)
+    };
+    let (first_run, skipped) = run();
+    assert_eq!(skipped, 0);
+    // The same events again, with new `__feldera_ts` values.
+    let (_, skipped) = run();
+    assert_eq!(skipped, data.len() as u64);
+
+    let got = cdc_records_of(table.query());
+    assert!(same_rows(&rows_only(&got), &data));
+    assert!(got.iter().all(|(_, op)| op == "i"));
+    check_cdc_times(table.query(), |_, _| first_run.clone());
+}
+
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn insert0(engine: &dyn PipelineTestEngine) {
     pg_insert0(engine, PostgresWriteMode::Materialized);
@@ -1274,6 +1353,24 @@ fn pg_transmitted_totals(controller: &Controller) -> (u64, u64) {
             .transmitted_bytes
             .load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// Returns the `postgres_output_skipped_events_total` metric of the pipeline's only output
+/// endpoint, which must be in cdc mode.
+fn pg_skipped_events(controller: &Controller) -> u64 {
+    let status = controller.status();
+    let outputs = status.output_status();
+    let endpoint = outputs.values().next().expect("output endpoint");
+    let metrics = endpoint
+        .custom_metrics
+        .as_ref()
+        .expect("a cdc endpoint registers its metrics");
+    metrics
+        .metrics()
+        .into_iter()
+        .find(|(name, ..)| *name == "postgres_output_skipped_events_total")
+        .map(|(.., value)| value as u64)
+        .expect("the skipped events metric")
 }
 
 fn pg_total_processed_input_records(controller: &Controller) -> u64 {

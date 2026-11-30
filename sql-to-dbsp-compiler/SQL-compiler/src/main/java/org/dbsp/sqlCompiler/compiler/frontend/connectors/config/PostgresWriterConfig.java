@@ -94,11 +94,6 @@ public class PostgresWriterConfig implements IValidateConfig {
                             "\"cdc_ts_column\" must contain only ASCII characters");
                     ok = false;
                 }
-                if (onConflictDoNothing) {
-                    reporter.warnPath("on_conflict_do_nothing", "Invalid configuration",
-                            "\"on_conflict_do_nothing\" is not supported in CDC mode");
-                    ok = false;
-                }
             }
             case Materialized -> {
                 if (!cdcTsColumn.equals(DEFAULT_CDC_TS_COLUMN) && !cdcTsColumn.isBlank()) {

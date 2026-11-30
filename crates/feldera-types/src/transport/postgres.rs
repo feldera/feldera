@@ -440,16 +440,18 @@ pub struct PostgresWriterConfig {
     pub max_buffer_size: ConfigSize,
 
     /// Specifies how the connector handles conflicts when executing an `INSERT`
-    /// into a table with a primary key. By default, an existing row with the same
+    /// into a table with a primary key.
+    ///
+    /// When `mode = "materialized"`, by default, an existing row with the same
     /// key is overwritten. Setting this flag to `true` preserves the existing row
-    /// and ignores the new insert.
+    /// and ignores the new insert. This setting does not affect `UPDATE`
+    /// statements, which always replace the value associated with the key.
     ///
-    /// This setting does not affect `UPDATE` statements, which always replace the
-    /// value associated with the key.
-    ///
-    /// This setting is not supported when `mode = "cdc"`, since all operations
-    /// are performed as append-only `INSERT`s into the target table.
-    /// Any conflict in CDC mode will result in an error.
+    /// When `mode = "cdc"`, all operations are `INSERT`s, and by default, a
+    /// conflict is an error. Setting this flag to `true` skips the conflicting
+    /// row. A table whose primary key identifies each change, such as the
+    /// view's key, a version column, and `cdc_op_column`, then keeps one copy of
+    /// an event that the connector writes more than once.
     ///
     /// Default: `false`
     #[serde(default)]
@@ -511,10 +513,6 @@ impl PostgresWriterConfig {
 
                 if !self.cdc_ts_column.is_ascii() {
                     return Err("cdc_ts_column must contain only ASCII characters".to_string());
-                }
-
-                if self.on_conflict_do_nothing {
-                    return Err("on_conflict_do_nothing not supported in CDC mode since all operations are performed as append-only INSERTs into the target table".to_string());
                 }
             }
             PostgresWriteMode::Materialized => {
