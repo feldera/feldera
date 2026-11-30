@@ -3,7 +3,7 @@ use crate::{
     fanout::expensive,
     left_joins::uses_missing_value,
     propagate_constants::evaluate_constant_input,
-    rebuild::{input_type, noop_function, ProjectionNames},
+    rebuild::{input_type, ProjectionNames},
     stream_rewrites::{body_members, place_insertions, reader_counts},
 };
 use feldera_sql_expr::{reduce_closure_body_with_warnings, SimplifyWarning};
@@ -216,7 +216,6 @@ fn after_filter(
     producer: NodeId,
     kind: Op,
     filter: NodeId,
-    next: &mut u64,
 ) -> Result<NodeId, Error> {
     let node = edit.node(producer)?;
     let mut fields: Vec<_> = [
@@ -237,10 +236,6 @@ fn after_filter(
         fields.clear();
         let ty = input_type(edit, input)?;
         fields.push(("outputType", Field::Reference(ty.into())));
-        if kind == Op::Noop {
-            let identity = noop_function(edit, ty, next)?;
-            fields.push(("function", Field::Reference(identity.into())));
-        }
     }
     let id = edit.append_operator(body, producer, kind, &[input], fields)?;
     edit.copy_annotations(producer, id)?;
@@ -368,7 +363,11 @@ pub(crate) fn pull_filters_with(
                 first
             } else {
                 origins.inherit_origin(first, id);
-                let copy = after_filter(&mut edit, body, producer, kind, first, &mut names)?;
+                let copy = after_filter(&mut edit, body, producer, kind, first)?;
+                // Rebuilding the filter propagates its final input type to the
+                // copy. A Noop constructs its identity over that type at finish.
+                projections.replaced(first);
+                projections.visit(copy, edit.node(copy)?, &mut names)?;
                 origins.inherit_origin(copy, producer);
                 copy
             };
@@ -390,4 +389,51 @@ pub(crate) fn pull_filters_with(
     let result = projections.finish(edit.finish_forwarding(&replacements)?)?;
     *next = names;
     Ok((result, warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pulling_a_filter_across_a_noop_constructs_the_new_identity_once() {
+        let port = |id| json!({"operator":{"node":id},"outputNumber":0});
+        let circuit = Circuit::from_json(json!({
+            "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[
+                {"class":"DBSPSourceMultisetOperator","id":1,"annotations":[],"inputs":[],
+                 "outputType":{"class":"DBSPTypeZSet","id":1,"elementType":{
+                     "class":"DBSPTypeInteger","id":2,"width":32,"signed":true,"mayBeNull":false}}},
+                {"class":"DBSPNoopOperator","id":2,"annotations":[],"inputs":[port(1)],
+                 "outputType":{"node":1}},
+                {"class":"DBSPFilterOperator","id":3,"annotations":[],"inputs":[port(2)],
+                 "outputType":{"node":1},"function":{"class":"DBSPClosureExpression","id":3}},
+                {"class":"DBSPNoopOperator","id":4,"annotations":[],"inputs":[port(3)],
+                 "outputType":{"node":1}},
+                {"class":"DBSPSinkOperator","id":5,"annotations":[],"inputs":[port(4)],
+                 "outputType":{"node":1}}
+            ]
+        }))
+        .unwrap();
+        let mut next = 17;
+        let (circuit, _) = pull_filters(circuit, &mut next).unwrap();
+        let input = |id| circuit.node(id).unwrap().inputs().next().unwrap().operator;
+        let downstream = input(NodeId::Outer(5));
+        let noop = input(downstream);
+        let filter = input(noop);
+        assert_eq!(circuit.node(noop).unwrap().operator_kind(), Some(Op::Noop));
+        assert_eq!(
+            circuit.node(filter).unwrap().operator_kind(),
+            Some(Op::Filter)
+        );
+        assert_eq!(input(filter), NodeId::Outer(1));
+        let binding = |id| {
+            let function = circuit.node(id).unwrap().edge("function").unwrap();
+            let parameter = circuit.node(function).unwrap().edges("parameters").unwrap()[0];
+            circuit.node(parameter).unwrap().data("name").unwrap()
+        };
+        assert_eq!(binding(noop), "t_17");
+        assert_eq!(binding(downstream), "t_18");
+        assert_eq!(next, 19);
+    }
 }
