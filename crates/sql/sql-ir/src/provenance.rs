@@ -184,6 +184,25 @@ impl<'a> Provenance<'a> {
             .collect()
     }
 
+    /// The shared empty origin of operators introduced without a SQL source location.
+    pub fn empty_relation(&self) -> Result<Value, Error> {
+        if let Some((id, _)) = self
+            .origins
+            .iter()
+            .find(|(_, origin)| matches!(origin.kind, OriginKind::Empty))
+        {
+            return Ok(serde_json::json!({"ref": id.0}));
+        }
+        let id = self
+            .last_origin_number()
+            .checked_add(1)
+            .filter(|&n| n <= i32::MAX as u32)
+            .ok_or_else(|| Error::new("relational origin identity exhausted"))?;
+        Ok(
+            serde_json::json!({"id": id, "kind":"CalciteEmptyRel", "position": SourceRange::default(), "positions":[]}),
+        )
+    }
+
     /// Allocate origins beyond the original checkpoint's identity range.
     pub(crate) fn last_origin_number(&self) -> u32 {
         self.origins.last_key_value().map_or(0, |(id, _)| id.0)

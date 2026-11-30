@@ -246,14 +246,37 @@ pub fn pull_filters(
     circuit: Circuit,
     next: &mut u64,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
-    pull_filters_with(circuit, next, |_, _| Ok(true))
+    let (graph, warnings, _) = pull_once(circuit, next, &|_, _| Ok(true))?;
+    Ok((graph, warnings))
 }
 
-pub(crate) fn pull_filters_with(
-    circuit: Circuit,
+/// A pulled predicate can meet another filter or projection at its new input.
+/// Recompute fanout after dead-code elimination before moving it again.
+pub(crate) fn optimize_filters(
+    mut circuit: Circuit,
     next: &mut u64,
     may_repeat_map: impl Fn(&CircuitEditor, NodeId) -> Result<bool, Error>,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
+    let mut size = circuit.operator_order(BodyOrder::Preorder)?.len();
+    let mut warnings = Vec::new();
+    for _ in 0..size.max(10) {
+        let (pulled, messages, changed) = pull_once(circuit, next, &may_repeat_map)?;
+        warnings.extend(messages);
+        circuit = crate::remove_dead_operators(pulled, next)?;
+        let remaining = circuit.operator_order(BodyOrder::Preorder)?.len();
+        if !changed && remaining == size {
+            return Ok((circuit, warnings));
+        }
+        size = remaining;
+    }
+    Err(Error::new("filter pushdown did not converge"))
+}
+
+fn pull_once(
+    circuit: Circuit,
+    next: &mut u64,
+    may_repeat_map: &impl Fn(&CircuitEditor, NodeId) -> Result<bool, Error>,
+) -> Result<(Circuit, Vec<SimplifyWarning>, bool), Error> {
     let members = body_members(&circuit)?;
     let readers = reader_counts(&circuit, &members);
     let bodies: HashMap<_, _> = members.iter().map(|&(body, id)| (id, body)).collect();
@@ -379,6 +402,10 @@ pub(crate) fn pull_filters_with(
         replacements.insert(id, output(last));
         projections.replaced(id);
     }
+    if replacements.is_empty() {
+        *next = names;
+        return Ok((original, warnings, false));
+    }
     place_insertions(&mut edit, &members, |id| {
         inserted_filters
             .get(&id)
@@ -388,7 +415,7 @@ pub(crate) fn pull_filters_with(
     })?;
     let result = projections.finish(edit.finish_forwarding(&replacements)?)?;
     *next = names;
-    Ok((result, warnings))
+    Ok((result, warnings, true))
 }
 
 #[cfg(test)]
@@ -396,25 +423,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn filter_and_noops(filter_id: u64) -> Circuit {
+        let port = |id| json!({"operator":{"node":id},"outputNumber":0});
+        let mut operators = vec![json!({
+            "class":"DBSPSourceMultisetOperator","id":1,"annotations":[],"inputs":[],
+            "outputType":{"class":"DBSPTypeZSet","id":1,"elementType":{
+                "class":"DBSPTypeInteger","id":2,"width":32,"signed":true,"mayBeNull":false}}
+        })];
+        for id in 2..=4 {
+            let mut op = json!({"class":"DBSPNoopOperator","id":id,"annotations":[],
+                "inputs":[port(id - 1)],"outputType":{"node":1}});
+            if id == filter_id {
+                op["class"] = json!("DBSPFilterOperator");
+                op["function"] = json!({"class":"DBSPClosureExpression","id":3});
+            }
+            operators.push(op);
+        }
+        operators.push(json!({"class":"DBSPSinkOperator","id":5,"annotations":[],
+            "inputs":[port(4)],"outputType":{"node":1}}));
+        Circuit::from_json(json!({"class":"DBSPCircuit","id":0,
+            "declarations":[],"allOperators":operators}))
+        .unwrap()
+    }
+
     #[test]
     fn pulling_a_filter_across_a_noop_constructs_the_new_identity_once() {
-        let port = |id| json!({"operator":{"node":id},"outputNumber":0});
-        let circuit = Circuit::from_json(json!({
-            "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[
-                {"class":"DBSPSourceMultisetOperator","id":1,"annotations":[],"inputs":[],
-                 "outputType":{"class":"DBSPTypeZSet","id":1,"elementType":{
-                     "class":"DBSPTypeInteger","id":2,"width":32,"signed":true,"mayBeNull":false}}},
-                {"class":"DBSPNoopOperator","id":2,"annotations":[],"inputs":[port(1)],
-                 "outputType":{"node":1}},
-                {"class":"DBSPFilterOperator","id":3,"annotations":[],"inputs":[port(2)],
-                 "outputType":{"node":1},"function":{"class":"DBSPClosureExpression","id":3}},
-                {"class":"DBSPNoopOperator","id":4,"annotations":[],"inputs":[port(3)],
-                 "outputType":{"node":1}},
-                {"class":"DBSPSinkOperator","id":5,"annotations":[],"inputs":[port(4)],
-                 "outputType":{"node":1}}
-            ]
-        }))
-        .unwrap();
+        let circuit = filter_and_noops(3);
         let mut next = 17;
         let (circuit, _) = pull_filters(circuit, &mut next).unwrap();
         let input = |id| circuit.node(id).unwrap().inputs().next().unwrap().operator;
@@ -435,5 +469,21 @@ mod tests {
         assert_eq!(binding(noop), "t_17");
         assert_eq!(binding(downstream), "t_18");
         assert_eq!(next, 19);
+    }
+
+    #[test]
+    fn standalone_pushdown_crosses_both_noops() {
+        let (circuit, warnings) =
+            optimize_filters(filter_and_noops(4), &mut 0, |_, _| Ok(true)).unwrap();
+        assert!(warnings.is_empty());
+        let filters: Vec<_> = circuit
+            .operators()
+            .filter(|(_, node)| node.operator_kind() == Some(Op::Filter))
+            .collect();
+        assert_eq!(filters.len(), 1);
+        assert_eq!(
+            filters[0].1.inputs().next().unwrap().operator,
+            NodeId::Outer(1)
+        );
     }
 }

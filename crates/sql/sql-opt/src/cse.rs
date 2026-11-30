@@ -269,8 +269,7 @@ fn aliases_in_body(
     parent: &Node,
     terms: &mut Terms,
     aliases: &mut BTreeMap<NodeId, NodeId>,
-    inactive_constants: &BTreeSet<NodeId>,
-    follow_aliases: bool,
+    state: &CseState,
 ) -> Result<(), KeyComparisonError> {
     let Some(Field::Array(body)) = parent.field("allOperators") else {
         return Ok(());
@@ -309,6 +308,14 @@ fn aliases_in_body(
         if !can_have_sibling(kind, &inputs) {
             continue;
         }
+        if state.preserve_source_filters
+            && kind == Op::Filter
+            && inputs.first().is_some_and(|p| {
+                circuit.node(p.operator).and_then(Node::operator_kind) == Some(Op::SourceMultiset)
+            })
+        {
+            continue;
+        }
         if matches!(kind, Op::Constant | Op::IncrementalConstant) {
             let previous = constants.entry(kind).or_default();
             for &base in previous.iter() {
@@ -329,7 +336,7 @@ fn aliases_in_body(
                 match circuit.node(port.operator).and_then(Node::operator_kind) {
                     Some(Op::Delta) => false,
                     Some(Op::Constant | Op::IncrementalConstant) => {
-                        !inactive_constants.contains(&port.operator)
+                        !state.seen_constants.contains(&port.operator)
                             && !aliases.contains_key(&port.operator)
                     }
                     _ => true,
@@ -338,7 +345,7 @@ fn aliases_in_body(
         {
             continue;
         }
-        if follow_aliases && !matches!(kind, Op::Deindex | Op::Noop | Op::AggregateZero) {
+        if state.follow_aliases && !matches!(kind, Op::Deindex | Op::Noop | Op::AggregateZero) {
             // Producers precede their consumers. A retained representative is
             // never itself an alias in this traversal. Constant and Delta
             // successors have separate visitation rules on subsequent rounds.
@@ -386,6 +393,23 @@ pub fn common_subexpressions_with_names(
 /// The standalone emitters consume the fixed point. Intermediate rounds and
 /// their temporary projection parameter names are only observable in replay.
 pub(super) fn share_for_emission(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    for_emission(circuit, next, false)
+}
+
+/// Independent filters over the same source can narrow the row differently. Keep
+/// them separate until the common input projection has been chosen.
+pub(super) fn share_before_field_pruning(
+    circuit: Circuit,
+    next: &mut u64,
+) -> Result<Circuit, Error> {
+    for_emission(circuit, next, true)
+}
+
+fn for_emission(
+    circuit: Circuit,
+    next: &mut u64,
+    preserve_source_filters: bool,
+) -> Result<Circuit, Error> {
     let order = circuit.operator_order(BodyOrder::Preorder)?;
     // Trace retention policies can change when their control inputs merge.
     // Follow producer aliases only for the physical operators below. A Noop
@@ -439,6 +463,7 @@ pub(super) fn share_for_emission(circuit: Circuit, next: &mut u64) -> Result<Cir
     });
     CseState {
         follow_aliases,
+        preserve_source_filters,
         ..CseState::default()
     }
     .run(circuit, next, &BTreeMap::new())
@@ -449,6 +474,7 @@ pub(super) fn share_for_emission(circuit: Circuit, next: &mut u64) -> Result<Cir
 #[derive(Clone, Default)]
 pub struct CseState {
     follow_aliases: bool,
+    preserve_source_filters: bool,
     seen_constants: BTreeSet<NodeId>,
 }
 
@@ -509,26 +535,12 @@ impl CseState {
     ) -> Result<BTreeMap<NodeId, NodeId>, KeyComparisonError> {
         let mut terms = Terms::with_shuffles(shuffles);
         let mut aliases = BTreeMap::new();
-        aliases_in_body(
-            circuit,
-            circuit.root(),
-            &mut terms,
-            &mut aliases,
-            &self.seen_constants,
-            self.follow_aliases,
-        )?;
+        aliases_in_body(circuit, circuit.root(), &mut terms, &mut aliases, self)?;
 
         for id in circuit.operator_order(BodyOrder::Preorder)? {
             let node = circuit.node(id).expect("validated body member");
             if node.operator_kind() == Some(Op::Nested) {
-                aliases_in_body(
-                    circuit,
-                    node,
-                    &mut terms,
-                    &mut aliases,
-                    &self.seen_constants,
-                    self.follow_aliases,
-                )?;
+                aliases_in_body(circuit, node, &mut terms, &mut aliases, self)?;
             }
         }
         Ok(aliases)

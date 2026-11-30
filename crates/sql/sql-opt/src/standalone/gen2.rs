@@ -24,7 +24,7 @@ pub fn optimize_gen2(
     // Share repeated view definitions before expanding their aggregates and
     // creating separate incremental traces for their readers.
     let circuit = crate::remove_dead_operators(circuit, next)?;
-    let circuit = crate::cse::share_for_emission(circuit, next)?;
+    let circuit = crate::cse::share_before_field_pruning(circuit, next)?;
     let circuit = super::map_inputs::project_sums(circuit, next)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
@@ -88,12 +88,12 @@ pub fn optimize_gen2(
     let circuit = crate::remove_deindex_operators(circuit, next)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
     let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::SourceMultiset])?;
+    let circuit = crate::replace_projections::share_source_columns(circuit, next)?;
     // A projected row is evaluated again after a pushed filter. Preserve
     // evaluation of fallible expressions on rows rejected by the predicate.
     let (circuit, pulled) =
-        crate::pull_filters::pull_filters_with(circuit, next, super::map_inputs::total_projection)?;
+        crate::pull_filters::optimize_filters(circuit, next, super::map_inputs::total_projection)?;
     warnings.extend(pulled);
-    let circuit = crate::remove_dead_operators(circuit, next)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     let filtered_join = circuit.operators().any(|(_, op)| {
         op.operator_kind() == Some(Op::Filter)
@@ -111,6 +111,7 @@ pub fn optimize_gen2(
         circuit
     };
     let circuit = crate::balance_joins(circuit, next)?;
+    let circuit = crate::cse::share_for_emission(circuit, next)?;
     let circuit =
         crate::fanout::clone_total_filters(circuit, next, super::map_inputs::total_projection)?;
     let circuit = if crate::chain_readers(&circuit)?.is_empty() {

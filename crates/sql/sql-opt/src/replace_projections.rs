@@ -257,7 +257,7 @@ pub fn replace_common_projections(
     let (circuit, roots) =
         circuit.with_inner_roots(output_closures.into_iter().chain(input_closures))?;
     let (outputs, inputs) = roots.split_at(producers.len());
-    let mut state = Replacements {
+    let state = Replacements {
         outputs: producers
             .into_iter()
             .map(NodeId::Outer)
@@ -272,8 +272,40 @@ pub fn replace_common_projections(
         narrowed: HashMap::new(),
         widths: BTreeMap::new(),
     };
-    let members = body_members(&circuit)?;
+    apply(CircuitEditor::new(circuit), state, next)
+}
+
+/// Keep a single, narrower source stream when all branches read only part of its row.
+pub(super) fn share_source_columns(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    let groups = crate::common_projections::source_projections(&circuit)?;
+    if groups.is_empty() {
+        return Ok(circuit);
+    }
+    let mut state = Replacements {
+        outputs: HashMap::new(),
+        inputs: HashMap::new(),
+        origin: circuit.provenance()?.empty_relation()?,
+        narrowed: HashMap::new(),
+        widths: BTreeMap::new(),
+    };
     let mut edit = CircuitEditor::new(circuit);
+    for closure in crate::common_projections::closures(&mut edit, next, groups)? {
+        let map = if closure.original_output_size.is_some() {
+            &mut state.outputs
+        } else {
+            &mut state.inputs
+        };
+        map.insert(NodeId::Outer(closure.operator), closure.function.into());
+    }
+    apply(edit, state, next)
+}
+
+fn apply(
+    mut edit: CircuitEditor,
+    mut state: Replacements,
+    next: &mut u64,
+) -> Result<Circuit, Error> {
+    let members = body_members(edit.circuit())?;
     let mut iter = members.into_iter().peekable();
     while let Some((body, id)) = iter.next() {
         let node = edit.node(id)?;
