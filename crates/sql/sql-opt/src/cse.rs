@@ -393,7 +393,7 @@ pub fn common_subexpressions_with_names(
 /// The standalone emitters consume the fixed point. Intermediate rounds and
 /// their temporary projection parameter names are only observable in replay.
 pub(super) fn share_for_emission(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
-    for_emission(circuit, next, false)
+    emission_state(&circuit, false)?.run(circuit, next, &BTreeMap::new())
 }
 
 /// Independent filters over the same source can narrow the row differently. Keep
@@ -402,14 +402,10 @@ pub(super) fn share_before_field_pruning(
     circuit: Circuit,
     next: &mut u64,
 ) -> Result<Circuit, Error> {
-    for_emission(circuit, next, true)
+    emission_state(&circuit, true)?.run(circuit, next, &BTreeMap::new())
 }
 
-fn for_emission(
-    circuit: Circuit,
-    next: &mut u64,
-    preserve_source_filters: bool,
-) -> Result<Circuit, Error> {
+fn emission_state(circuit: &Circuit, preserve_source_filters: bool) -> Result<CseState, Error> {
     let order = circuit.operator_order(BodyOrder::Preorder)?;
     // Trace retention policies can change when their control inputs merge.
     // Follow producer aliases only for the physical operators below. A Noop
@@ -438,6 +434,7 @@ fn for_emission(
                     | Op::MapIndex
                     | Op::Filter
                     | Op::FlatMap
+                    | Op::FlatMapIndex
                     | Op::Join
                     | Op::LeftJoin
                     | Op::JoinIndex
@@ -469,12 +466,11 @@ fn for_emission(
             )
         )
     });
-    CseState {
+    Ok(CseState {
         follow_aliases,
         preserve_source_filters,
         ..CseState::default()
-    }
-    .run(circuit, next, &BTreeMap::new())
+    })
 }
 
 /// One scheduled CSE instance can be invoked repeatedly by its enclosing optimizer.
@@ -661,6 +657,34 @@ mod tests {
         let batched = share_for_emission(graph, &mut 11)?;
         assert_eq!(batched.to_json(), reference.to_json());
         assert_eq!(batched.operators().count(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fused_filter_index_shares_its_transitive_readers_in_one_round() -> Result<(), Error> {
+        let graph = Circuit::from_json(json!({
+            "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[
+                operator(Op::SourceMultiset, 1, &[]),
+                operator(Op::FlatMapIndex, 2, &[1]), operator(Op::FlatMapIndex, 3, &[1]),
+                operator(Op::Map, 4, &[3]), operator(Op::Map, 5, &[2]),
+                operator(Op::MapIndex, 6, &[5]), operator(Op::MapIndex, 7, &[4]),
+                operator(Op::Sum, 8, &[6, 7])
+            ]
+        }))?;
+        let reference = common_subexpressions_with_names(graph.clone(), &mut 9)?;
+        let mut rounds = Vec::new();
+        let shared = emission_state(&graph, false)?.run_observing(
+            graph,
+            &mut 9,
+            &BTreeMap::new(),
+            |aliases| {
+                rounds.push(aliases.len());
+            },
+        )?;
+        assert_eq!(rounds, [3]);
+        assert_eq!(shared.to_json(), reference.to_json());
+        let inputs: Vec<_> = shared.node(NodeId::Outer(8)).unwrap().inputs().collect();
+        assert_eq!(inputs[0], inputs[1]);
         Ok(())
     }
 

@@ -68,6 +68,7 @@ fn narrow_snapshot_inputs(
     // columns. Only the resulting projection can move to the sum's inputs.
     let circuit = input_usage::trim_filters_after(circuit, next, &[Op::Sum])?;
     let circuit = map_inputs::project_sums(circuit, next)?;
+    let circuit = join_inputs::narrow(circuit, next, warnings)?;
     let circuit = map_inputs::fuse(circuit, next, all_tables, warnings)?;
     let circuit = map_inputs::split_reader_projections(circuit, next)?;
     let circuit = join_inputs::narrow(circuit, next, warnings)?;

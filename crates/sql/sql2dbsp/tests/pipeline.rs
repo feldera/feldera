@@ -6,6 +6,48 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn narrowing_two_joins_keeps_each_changed_index_at_its_reader() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("joins.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE a(k INT, x INT, y INT);
+         CREATE TABLE b(k INT, x INT, y INT);
+         CREATE LOCAL VIEW j1 AS SELECT a.k, a.x, b.y FROM a JOIN b ON a.k=b.k;
+         CREATE LOCAL VIEW j2 AS SELECT a.y, b.k, b.x FROM a JOIN b ON a.y=b.x;
+         CREATE VIEW v1 AS SELECT x FROM j1;
+         CREATE VIEW v2 AS SELECT y FROM j2;",
+    )
+    .unwrap();
+    let dir = temp.path().join("gen2");
+    let output = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&dir)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let report = read_json(&dir.join("dataflow.json"));
+    let mir = &report["mir"];
+    // The reference compiler retains the first pair of indexes on a and
+    // constructs the two narrowed indexes on b at their respective joins.
+    for (join, left, right, sink, view) in [
+        ("s6", "s3", "s5", "s7", "v1"),
+        ("s9", "s4", "s8", "s10", "v2"),
+    ] {
+        assert_eq!(mir[join]["operation"], "join_balanced");
+        assert_eq!(mir[join]["inputs"], serde_json::json!([
+            {"node": left, "output": 0}, {"node": right, "output": 0}
+        ]));
+        assert_eq!(mir[left]["inputs"][0]["node"], "s0");
+        assert_eq!(mir[right]["inputs"][0]["node"], "s2");
+        assert_eq!(mir[sink]["inputs"][0]["node"], join);
+        assert_eq!(mir[sink]["view"], view);
+    }
+}
+
+#[test]
 fn pruned_groups_keep_their_stream_ids_at_the_consuming_view() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("groups.sql");
