@@ -1,8 +1,8 @@
 # JSON Format
 
 Feldera can ingest and output data in the JSON format
-- via [`/ingress`](/api/insert-data) and
-  [`/egress`](/api/subscribe-to-view)
+- via [`/ingress`](/api/#operation/http_input) and
+  [`/egress`](/api/#operation/http_output)
   REST endpoints, or
 - as a payload received from or sent to a connector
 
@@ -371,7 +371,7 @@ See also the [input/output connector tutorial](/tutorials/basics/part3.md).
 
 ### Streaming JSON over HTTP
 
-When sending data to a pipeline over HTTP via the [`/ingress`](/api/insert-data)
+When sending data to a pipeline over HTTP via the [`/ingress`](/api/#operation/http_input)
 API endpoint, the data format is specified as part of the URL, e.g.:
 
 ```bash
@@ -386,7 +386,7 @@ curl -X 'POST' 'http://127.0.0.1:8080/v0/pipelines/PIPELINE_NAME/ingress/TABLE_N
 ```
 
 When receiving data from a pipeline over HTTP via the
-[`/egress`](/api/subscribe-to-view)
+[`/egress`](/api/#operation/http_output)
 API endpoint, we currently only support the insert/delete data change event
 format with array encapsulation.  Specify `?format=json` in the URL
 to choose this encoding for output data.

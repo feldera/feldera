@@ -51,18 +51,18 @@ waiting for earlier inputs to be processed.
 There are two ways to generate a completion token, depending on the type of the input connector:
 
 1. The [HTTP input connector](/connectors/sources/http) returns a token
- in response to every [`/ingress`](/api/insert-data) request.
+ in response to every [`/ingress`](/api/#operation/http_input) request.
  This token tracks completion for the data ingested as part of this request.
 
 2. For all other input connectors, use the
- [`/completion_token`](/api/get-completion-token)
+ [`/completion_token`](/api/#operation/completion_token)
  endpoint to generate a token. This token tracks all inputs ingested by the connector
  before the endpoint was invoked.
 
 ## Checking completion status
 
 To check the processing status of a token, call the
-[`/completion_status`](/api/check-completion-status)
+[`/completion_status`](/api/#operation/completion_status)
 endpoint with the token.  The endpoint returns
 `"complete"` if the data associated with the token has been fully processed and all outputs derived from
 it have been written to all connected data sinks.  It returns `"inprogress"` otherwise.
@@ -79,7 +79,7 @@ each output connector (`fatal_error` and the error counters) with the
 
 For an [HTTP output connector](/connectors/sinks/http), "written to the
 sink" means that the pipeline has queued the output for the stream that an
-[`/egress`](/api/subscribe-to-view) request opened.  The data can still be in
+[`/egress`](/api/#operation/http_output) request opened.  The data can still be in
 transit when the token completes, so a client that reads the stream cannot
 conclude from `"complete"` alone that it has received the output.
 
