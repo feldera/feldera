@@ -1,4 +1,7 @@
 //! The deployed compiler hashes the exact whitespace of its Rust expression printer.
+mod control;
+mod scalar;
+
 use crate::{expression::Printer, text, types::rust_type};
 use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, NodeId, TypeKind};
 use std::fmt::Write;
@@ -25,22 +28,16 @@ fn closure(
     }
     let body = node.edge("body")?;
     let result = edit.expression_type(edit.expression(body)?)?;
-    if edit.type_kind(result)? == TypeKind::Void {
-        return Ok(false);
+    out.push_str("| ");
+    if edit.type_kind(result)? != TypeKind::Void {
+        let Ok(result) = rust_type(edit.circuit(), result.into()) else {
+            return Ok(false);
+        };
+        out.push_str("-> ");
+        newline(out, depth);
+        write!(out, "{result} ").unwrap();
     }
-    let Ok(result) = rust_type(edit.circuit(), result.into()) else {
-        return Ok(false);
-    };
-    out.push_str("| -> ");
-    newline(out, depth);
-    write!(out, "{result} {{").unwrap();
-    newline(out, depth + 1);
-    if !render(edit, body, depth + 1, out)? {
-        return Ok(false);
-    }
-    newline(out, depth);
-    out.push('}');
-    Ok(true)
+    control::braced(edit, body, depth, out)
 }
 
 fn tuple(
@@ -52,7 +49,11 @@ fn tuple(
 ) -> Result<bool, Error> {
     let node = edit.node(id)?;
     if node.field("fields").is_none() {
-        return Ok(false);
+        let Ok(none) = Printer::new(edit.circuit()).null_literal(node.edge("type")?) else {
+            return Ok(false);
+        };
+        out.push_str(&none);
+        return Ok(true);
     }
     let fields = node.edges("fields")?;
     let nullable = edit.nullable(edit.expression_type(edit.expression(id)?)?)?;
@@ -108,6 +109,25 @@ pub(super) fn render(
     match kind {
         Expr::Closure => return closure(edit, id, depth, out),
         Expr::Tuple | Expr::RawTuple => return tuple(edit, id, kind == Expr::RawTuple, depth, out),
+        Expr::Block => return control::block(edit, node, depth, out),
+        Expr::If => return control::conditional(edit, node, depth, out),
+        Expr::Binary
+        | Expr::Unary
+        | Expr::Cast
+        | Expr::Unwrap
+        | Expr::HandleError
+        | Expr::IsNull => return scalar::render(edit, node, kind, depth, out),
+        Expr::Some => {
+            out.push_str("Some(");
+            if !child("expression", depth, out)? {
+                return Ok(false);
+            }
+            out.push(')');
+        }
+        Expr::Return => {
+            out.push_str("return ");
+            return child("argument", depth, out);
+        }
         Expr::VariablePath => out.push_str(text(node, "variable")?),
         Expr::Path => {
             let path = edit.node(node.edge("path")?)?;

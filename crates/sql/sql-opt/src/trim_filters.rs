@@ -2,7 +2,7 @@
 //! reader must be able to run on the narrower stream element.
 use crate::rebuild::ProjectionNames;
 use crate::row_projection::RowProjection;
-use crate::stream_rewrites::{append_map, body_members, reader_counts};
+use crate::stream_rewrites::{append_map, body_members, place_insertions, reader_counts};
 use feldera_sql_expr::{
     input_field_paths,
     lexical_scope::{inspect_references, BindingDiagnostic},
@@ -30,10 +30,26 @@ pub fn trim_filters(
     }
     let members = body_members(&circuit)?;
     let candidates = single_reader_filters(&circuit, &members, candidates)?;
-    let parents: HashMap<_, _> = members.into_iter().map(|(body, id)| (id, body)).collect();
+    trim_selected(circuit, &members, candidates, next, |c, f| {
+        input_field_paths(c, f).map(Some)
+    })
+}
+
+pub(crate) fn trim_selected(
+    circuit: Circuit,
+    members: &[(NodeId, NodeId)],
+    candidates: BTreeSet<NodeId>,
+    next: &mut u64,
+    mut fields: impl FnMut(&Circuit, NodeId) -> Result<Option<BTreeSet<Vec<usize>>>, Error>,
+) -> Result<Circuit, Error> {
+    if candidates.is_empty() {
+        return Ok(circuit);
+    }
+    let parents: HashMap<_, _> = members.iter().map(|&(body, id)| (id, body)).collect();
     let order = circuit.operator_order(BodyOrder::Postorder)?;
     let mut edit = CircuitEditor::new(circuit.clone());
     let mut replacements = BTreeMap::new();
+    let mut insertions = HashMap::new();
     let mut names = *next;
     let mut projections = ProjectionNames::default();
     for id in order {
@@ -63,7 +79,7 @@ pub fn trim_filters(
             function,
             predicate,
             &mut names,
-            |closure| input_field_paths(&circuit, closure).map(Some),
+            |closure| fields(&circuit, closure),
         )?;
         let trimmed = match trimmed {
             FilterTrim::Narrowed(trimmed) => trimmed,
@@ -71,16 +87,17 @@ pub fn trim_filters(
             FilterTrim::Binding(issue) => {
                 return Err(Error::new(format!("invalid filter binding: {issue:?}")));
             }
-            FilterTrim::InspectFields(_) => {
-                return Err(Error::new("missing detached filter dependencies"));
-            }
+            FilterTrim::InspectFields(_) => continue,
         };
         let body = parents[&id];
-        let [pre, _, post] = trimmed.append(&mut edit, body, [filter, id], kind, input)?;
-        edit.place_before(body, pre, id)?;
-        replacements.insert(id, output(post));
+        let added = trimmed.append(&mut edit, body, [filter, id], kind, input)?;
+        replacements.insert(id, output(added[2]));
+        insertions.insert(id, added);
         projections.replaced(id);
     }
+    place_insertions(&mut edit, members, |id| {
+        insertions.get(&id).into_iter().flatten().copied()
+    })?;
     let circuit = projections.finish(edit.finish_forwarding(&replacements)?)?;
     *next = names;
     Ok(circuit)

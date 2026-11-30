@@ -172,6 +172,12 @@ impl Encoder<'_> {
             Op::Map
             | Op::MapIndex
             | Op::Filter
+            | Op::FlatMap
+            | Op::FlatMapIndex
+            | Op::Join
+            | Op::JoinIndex
+            | Op::LeftJoin
+            | Op::LeftJoinIndex
             | Op::IncrementalConstant
             | Op::Constant
             | Op::Sum
@@ -205,6 +211,17 @@ impl Encoder<'_> {
                 return Ok(Hashes::default());
             };
             suffix.extend(view);
+        }
+        if matches!(
+            kind,
+            Op::Join | Op::JoinIndex | Op::LeftJoin | Op::LeftJoinIndex
+        ) {
+            suffix.insert(
+                "balanced".into(),
+                op.data("balanced")
+                    .ok_or_else(|| Error::new("missing join balance flag"))?
+                    .clone(),
+            );
         }
         if kind == Op::IndexedTopK {
             suffix.insert(

@@ -80,6 +80,15 @@ pub fn optimize_gen2(
     };
     let circuit = crate::remove_deindex_operators(circuit, next)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
+    let circuit = super::input_usage::trim_filters(circuit, next)?;
+    let circuit = crate::remove_dead_operators(circuit, next)?;
+    // A projected row is evaluated again after a pushed filter. Preserve
+    // evaluation of fallible expressions on rows rejected by the predicate.
+    let (circuit, pulled) =
+        crate::pull_filters::pull_filters_with(circuit, next, super::map_inputs::total_projection)?;
+    warnings.extend(pulled);
+    let circuit = crate::remove_dead_operators(circuit, next)?;
+    let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     let circuit = crate::balance_joins(circuit, next)?;
     let circuit = if crate::chain_readers(&circuit)?.is_empty() {
         circuit

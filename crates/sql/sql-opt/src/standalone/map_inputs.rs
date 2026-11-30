@@ -4,9 +4,9 @@ use crate::{compose_projection, stream_rewrites::body_members, CompositionError}
 use feldera_sql_expr::{lexical_scope::push_expression_children, SimplifyWarning};
 use feldera_sql_ir::{
     Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, InnerKind, Node, NodeId,
-    OperatorKind as Op,
+    OperatorKind as Op, OutputPort,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 fn opcode(node: &Node) -> Option<&str> {
     node.data("opcode")?.as_str()
@@ -106,19 +106,25 @@ pub(super) fn fuse(
     let readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
     let mut changed = false;
+    let mut forwarded = BTreeMap::<NodeId, OutputPort>::new();
     for (_, reader) in members {
         let op = edit.node(reader)?;
-        if !matches!(op.operator_kind(), Some(Op::Map | Op::MapIndex)) {
+        let Some(kind @ (Op::Map | Op::MapIndex)) = op.operator_kind() else {
             continue;
-        }
+        };
         let after = op.edge("function")?;
-        let producer = op
+        let output_type = op.edge("outputType")?;
+        let original_input = op
             .inputs()
             .next()
-            .ok_or_else(|| Error::new("map has no input"))?
-            .operator;
-        let map = edit.node(producer)?;
-        if map.operator_kind() != Some(Op::Map) || readers.get(&producer) != Some(&1) {
+            .ok_or_else(|| Error::new("map has no input"))?;
+        let port = forwarded
+            .get(&original_input.operator)
+            .copied()
+            .unwrap_or(original_input);
+        let map = edit.node(port.operator)?;
+        if map.operator_kind() != Some(Op::Map) || readers.get(&original_input.operator) != Some(&1)
+        {
             continue;
         }
         let before = map.edge("function")?;
@@ -132,15 +138,30 @@ pub(super) fn fuse(
         }
         match compose_projection(&mut edit, before, after, true, warnings) {
             Ok(Some(fused)) => {
-                edit.set_operator_field(reader, "function", Field::Reference(fused.into()))?;
-                edit.rewire_inputs(reader, &[input])?;
+                if kind == Op::Map {
+                    // Map composition keeps the producer's relational origin.
+                    edit.set_operator_field(
+                        port.operator,
+                        "function",
+                        Field::Reference(fused.into()),
+                    )?;
+                    edit.set_operator_field(
+                        port.operator,
+                        "outputType",
+                        Field::Reference(output_type),
+                    )?;
+                    forwarded.insert(reader, port);
+                } else {
+                    edit.set_operator_field(reader, "function", Field::Reference(fused.into()))?;
+                    edit.rewire_inputs(reader, &[input])?;
+                }
                 changed = true;
             }
             Ok(None) | Err(CompositionError::BindingConflict { .. }) => (),
             Err(CompositionError::Ir(error)) => return Err(error),
         }
     }
-    let circuit = edit.finish()?;
+    let circuit = edit.finish_forwarding(&forwarded)?.circuit;
     if changed {
         Ok(crate::eliminate_dead_code(circuit, next, all_tables)?.circuit)
     } else {

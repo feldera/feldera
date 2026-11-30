@@ -5,7 +5,7 @@ use feldera_sql_ir::{Circuit, Error, ExpressionKind as Expr, InnerKind, Node, No
 use std::fmt::Write;
 
 // Match the Rust string spelling that is part of Java's persistent IDs.
-fn quoted_literal(value: &str) -> String {
+pub(crate) fn quoted_literal(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
         match c {
@@ -75,7 +75,7 @@ fn runtime_base(ty: &Node) -> Result<String, Error> {
     })
 }
 
-fn cast_operand_name(ty: &Node, include_interval_units: bool) -> Result<String, Error> {
+pub(crate) fn cast_operand_name(ty: &Node, include_interval_units: bool) -> Result<String, Error> {
     let mut name = runtime_base(ty)?;
     if include_interval_units
         && matches!(
@@ -109,7 +109,7 @@ impl<'a> Printer<'a> {
 }
 
 impl Printer<'_> {
-    fn null_literal(&self, ty: NodeId) -> Result<String, Error> {
+    pub(crate) fn null_literal(&self, ty: NodeId) -> Result<String, Error> {
         let ty = rust_type(self.circuit, ty)?;
         let value = ty
             .strip_prefix("Option<")

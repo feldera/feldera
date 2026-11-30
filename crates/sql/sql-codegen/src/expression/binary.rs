@@ -14,14 +14,6 @@ impl Printer<'_> {
         let right_ty = node(self.circuit, right_type_id)?;
         let left = self.expression(n.edge("left")?)?;
         let right = self.expression(n.edge("right")?)?;
-        let nullable_overload = || -> Result<String, Error> {
-            Ok(format!(
-                "{}_{}_{}",
-                opcode.to_ascii_lowercase(),
-                super::suffix(left_ty)?,
-                super::suffix(right_ty)?
-            ))
-        };
         match opcode {
             "COALESCE" => {
                 let method = if nullable(ty)? {
@@ -41,10 +33,8 @@ impl Printer<'_> {
             "MUL_WEIGHT" => return Ok(format!("({left}).mul_by_ref(&{right})")),
             "AND" | "OR" => {
                 return Ok(format!(
-                    "{}_{}_{}({left}, || {right})",
-                    opcode.to_ascii_lowercase(),
-                    runtime_name(self.circuit, left_type_id)?,
-                    runtime_name(self.circuit, right_type_id)?
+                    "{}({left}, || {right})",
+                    self.binary_function(n, kind)?
                 ))
             }
             "RUST_INDEX" | "SAFE_RUST_INDEX" => {
@@ -57,7 +47,7 @@ impl Printer<'_> {
                 ));
             }
             "AGG_MIN" | "AGG_MAX" => {
-                let name = nullable_overload()?;
+                let name = nullable_overload(opcode, left_ty, right_ty)?;
                 return Ok(
                     if let Some(cond) = n.field("condition").and_then(|f| f.node_id()) {
                         format!(
@@ -71,9 +61,28 @@ impl Printer<'_> {
             }
             _ => {}
         }
-        let name = match opcode {
+        let name = self.binary_function(n, kind)?;
+        Ok(format!("{name}({left}, {right})"))
+    }
+
+    /// SQL runtime entry point shared with the persistent-ID expression printer.
+    pub(crate) fn binary_function(&self, n: &Node, kind: Expr) -> Result<String, Error> {
+        let ty_id = n.edge("type")?;
+        let ty = node(self.circuit, ty_id)?;
+        let left_type_id = node(self.circuit, n.edge("left")?)?.edge("type")?;
+        let right_type_id = node(self.circuit, n.edge("right")?)?.edge("type")?;
+        let left_ty = node(self.circuit, left_type_id)?;
+        let right_ty = node(self.circuit, right_type_id)?;
+        let opcode = text(n, "opcode")?;
+        Ok(match opcode {
+            "AND" | "OR" => format!(
+                "{}_{}_{}",
+                opcode.to_ascii_lowercase(),
+                runtime_name(self.circuit, left_type_id)?,
+                runtime_name(self.circuit, right_type_id)?
+            ),
             "IS_DISTINCT" | "MAX_NULL_WINS" | "EQ" | "NEQ" | "GT" | "LT" | "GTE" | "LTE" => {
-                nullable_overload()?
+                nullable_overload(opcode, left_ty, right_ty)?
             }
             "ARRAY_CONVERT" => format!(
                 "array_map{}{}",
@@ -109,7 +118,15 @@ impl Printer<'_> {
                     format!("{stem}_{l}_{r}{}", decimal_args([left_ty, right_ty, ty])?)
                 }
             }
-        };
-        Ok(format!("{name}({left}, {right})"))
+        })
     }
+}
+
+fn nullable_overload(opcode: &str, left: &Node, right: &Node) -> Result<String, Error> {
+    Ok(format!(
+        "{}_{}_{}",
+        opcode.to_ascii_lowercase(),
+        super::suffix(left)?,
+        super::suffix(right)?
+    ))
 }

@@ -1,11 +1,13 @@
 //! Record input columns read by projections and predicates before changing the
 //! table layout for incremental execution.
+use crate::stream_rewrites::body_members;
 use crate::{
     consumer_graph::{successors, Successors},
     input_fields::{reader_column_mask, SourceColumns},
 };
-use feldera_sql_expr::{live_field_dependencies, SimplifyWarning};
+use feldera_sql_expr::{live_field_dependencies, live_parameter_field_paths, SimplifyWarning};
 use feldera_sql_ir::{Circuit, Error, Node, NodeId, OperatorKind as Op};
+use std::collections::BTreeSet;
 
 fn read_columns(circuit: &Circuit, function: NodeId, used: &mut [bool]) -> Result<bool, Error> {
     let Some(paths) = live_field_dependencies(circuit, function)? else {
@@ -96,4 +98,43 @@ pub(super) fn mark_unused(
         });
     }
     Ok(circuit)
+}
+
+/// Narrow a source row to the union of the fields used by its filter and the
+/// following projection. Skip closures whose dependencies cannot be resolved.
+pub(super) fn trim_filters(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    let members = body_members(&circuit)?;
+    let readers = super::projection_readers(&circuit, &members)?;
+    let mut candidates = BTreeSet::new();
+    for &(_, id) in &members {
+        let op = circuit.node(id).expect("circuit member");
+        if !matches!(op.operator_kind(), Some(Op::Map | Op::MapIndex)) {
+            continue;
+        }
+        let Some(filter) = op.inputs().next().map(|p| p.operator) else {
+            continue;
+        };
+        let node = circuit.node(filter).expect("validated map input");
+        if node.operator_kind() != Some(Op::Filter) || readers.get(&filter) != Some(&1) {
+            continue;
+        }
+        if node
+            .inputs()
+            .next()
+            .and_then(|p| circuit.node(p.operator))
+            .and_then(|n| n.operator_kind())
+            == Some(Op::SourceMultiset)
+        {
+            candidates.insert(id);
+        }
+    }
+    crate::trim_filters::trim_selected(circuit, &members, candidates, next, |c, f| {
+        let Some(paths) = live_parameter_field_paths(c, f)? else {
+            return Ok(None);
+        };
+        let [paths] = paths
+            .try_into()
+            .map_err(|_| Error::new("expected one source row parameter"))?;
+        Ok(Some(paths))
+    })
 }

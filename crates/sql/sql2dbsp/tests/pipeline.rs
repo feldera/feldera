@@ -379,6 +379,43 @@ fn input_stream_ids_match_the_reference_storage_layouts() {
 }
 
 #[test]
+fn filter_and_nullable_join_key_ids_match_the_reference() {
+    // Direct Java --gen2 -i --alltables --ignoreOrder. The modulo filter
+    // inserts a located integer cast. The join filters out null keys before
+    // unwrapping them, then combines the key predicate with the SQL filter.
+    for (query, operation, id, origin) in [
+        (
+            "CREATE TABLE t(k BIGINT, value BIGINT, unused VARCHAR);\n\
+             CREATE VIEW v AS SELECT value, k FROM t WHERE MOD(k, 123) = 0;",
+            "flat_map",
+            "04ac2905e096f1eb58e2275fd8aa508299d4c666c903c79eecfa3885db5a0a14",
+            serde_json::json!({"final":2}),
+        ),
+        (
+            "CREATE TABLE l(k BIGINT, v BIGINT, flag INT);\n\
+             CREATE TABLE r(k BIGINT, v VARCHAR);\n\
+             CREATE VIEW v AS SELECT l.v AS left_v, r.v AS right_v FROM l JOIN r ON l.k=r.k WHERE l.flag=10;",
+            "join_balanced",
+            "9a3a51ccfba66e5a293c0bd413ce72989db1527d848c0be2b0e976e4590222e2",
+            serde_json::json!({"partial":4}),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let sql = temp.path().join("query.sql");
+        fs::write(&sql, query).unwrap();
+        let dir = temp.path().join("out");
+        let output = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2").arg(&dir).arg(sql).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let dataflow = read_json(&dir.join("dataflow.json"));
+        let op = dataflow["mir"].as_object().unwrap().values()
+            .find(|op| op["operation"] == operation).unwrap();
+        assert_eq!(op["persistent_id"], id);
+        assert_eq!(op["calcite"], origin);
+    }
+}
+
+#[test]
 fn bounded_rank_streams_match_deployed_ids_and_profiler_positions() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("rank.sql");

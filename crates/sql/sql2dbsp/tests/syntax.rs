@@ -43,7 +43,7 @@ fn emits_a_batch_circuit_with_sql_and_external_functions() {
         "with_step_size(StepSize::FullSteps)",
         "pub fn bump(",
         "pub mod udf;",
-        ".aggregate(",
+        ".aggregate_persistent(",
         ".accumulate_output_persistent(",
     ] {
         assert!(rust.contains(required), "missing {required}");

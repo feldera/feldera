@@ -27,16 +27,26 @@ pub(super) fn place_replacements(
     members: &[(NodeId, NodeId)],
     replacements: &BTreeMap<NodeId, OutputPort>,
 ) -> Result<(), Error> {
+    place_insertions(edit, members, |id| {
+        replacements.get(&id).map(|p| p.operator)
+    })
+}
+
+/// Schedule an ordered sequence of new operators immediately before each original slot.
+pub(super) fn place_insertions<I: IntoIterator<Item = NodeId>>(
+    edit: &mut CircuitEditor,
+    members: &[(NodeId, NodeId)],
+    before: impl Fn(NodeId) -> I,
+) -> Result<(), Error> {
     for group in members.chunk_by(|a, b| a.0 == b.0) {
-        if !group.iter().any(|(_, id)| replacements.contains_key(id)) {
+        let body = group[0].0;
+        let size = edit.node(body)?.array_fields("allOperators")?.len();
+        if size == group.len() {
             continue;
         }
-        let body = group[0].0;
-        let mut order = Vec::with_capacity(edit.node(body)?.array_fields("allOperators")?.len());
+        let mut order = Vec::with_capacity(size);
         for &(_, id) in group {
-            if let Some(port) = replacements.get(&id) {
-                order.push(port.operator);
-            }
+            order.extend(before(id));
             order.push(id);
         }
         edit.order_body_operators(body, &order)?;

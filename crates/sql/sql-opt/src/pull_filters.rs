@@ -4,7 +4,7 @@ use crate::{
     left_joins::uses_missing_value,
     propagate_constants::evaluate_constant_input,
     rebuild::{input_type, noop_function, ProjectionNames},
-    stream_rewrites::{body_members, reader_counts},
+    stream_rewrites::{body_members, place_insertions, reader_counts},
 };
 use feldera_sql_expr::{reduce_closure_body_with_warnings, SimplifyWarning};
 use feldera_sql_ir::{
@@ -251,14 +251,23 @@ pub fn pull_filters(
     circuit: Circuit,
     next: &mut u64,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
+    pull_filters_with(circuit, next, |_, _| Ok(true))
+}
+
+pub(crate) fn pull_filters_with(
+    circuit: Circuit,
+    next: &mut u64,
+    may_repeat_map: impl Fn(&CircuitEditor, NodeId) -> Result<bool, Error>,
+) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
     let members = body_members(&circuit)?;
     let readers = reader_counts(&circuit, &members);
-    let bodies: HashMap<_, _> = members.into_iter().map(|(body, id)| (id, body)).collect();
+    let bodies: HashMap<_, _> = members.iter().map(|&(body, id)| (id, body)).collect();
     let order = circuit.operator_order(BodyOrder::Postorder)?;
     let original = circuit.clone();
     let mut provenance = None;
     let mut edit = CircuitEditor::new(circuit);
     let mut replacements = BTreeMap::new();
+    let mut inserted_filters = HashMap::new();
     let mut projections = ProjectionNames::default();
     let mut names = *next;
     let mut warnings = Vec::new();
@@ -322,7 +331,11 @@ pub fn pull_filters(
                     &mut warnings,
                 )?),
                 Op::Map | Op::MapIndex => {
-                    pull_filter_through_map(&mut edit, kind, function?, predicate, &mut warnings)?
+                    let function = function?;
+                    if !may_repeat_map(&edit, function)? {
+                        continue;
+                    }
+                    pull_filter_through_map(&mut edit, kind, function, predicate, &mut warnings)?
                 }
                 Op::Aggregate
                 | Op::StreamAggregate
@@ -361,10 +374,19 @@ pub fn pull_filters(
             };
             (first, last)
         };
-        edit.place_before(body, first, id)?;
+        if first != last {
+            inserted_filters.insert(id, first);
+        }
         replacements.insert(id, output(last));
         projections.replaced(id);
     }
+    place_insertions(&mut edit, &members, |id| {
+        inserted_filters
+            .get(&id)
+            .copied()
+            .into_iter()
+            .chain(replacements.get(&id).map(|p| p.operator))
+    })?;
     let result = projections.finish(edit.finish_forwarding(&replacements)?)?;
     *next = names;
     Ok((result, warnings))
