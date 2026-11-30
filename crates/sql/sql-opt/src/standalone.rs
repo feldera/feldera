@@ -54,6 +54,25 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
     lower_classic_circuit(circuit, next, false)
 }
 
+/// Push projected fields into the snapshot branches while their join and
+/// aggregate inputs are still visible. Both incremental backends use this
+/// layout to determine which SQL input columns a pipeline consumes.
+fn narrow_snapshot_inputs(
+    circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+    warnings: &mut Vec<feldera_sql_expr::SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    // A filter after UNION ALL needs both its predicate and its reader's
+    // columns. Only the resulting projection can move to the sum's inputs.
+    let circuit = input_usage::trim_filters_after(circuit, next, &[Op::Sum])?;
+    let circuit = map_inputs::project_sums(circuit, next)?;
+    let circuit = map_inputs::fuse(circuit, next, all_tables, warnings)?;
+    let circuit = join_inputs::narrow(circuit, next, warnings)?;
+    let circuit = input_usage::trim_projected_filters(circuit, next, warnings)?;
+    aggregate_inputs::narrow(circuit, next, warnings)
+}
+
 /// Physical sources and sinks exchange changes. The manager also exposes unused input tables.
 pub fn lower_classic_circuit(
     circuit: Circuit,
@@ -73,9 +92,10 @@ pub fn lower_classic_circuit(
     )?;
     let circuit = crate::sums::forward_unary_sums(circuit)?;
     let circuit = crate::cse::share_for_emission(circuit, next)?;
-    let circuit = aggregate_inputs::narrow(circuit, next, &mut Vec::new())?;
+    let circuit = narrow_snapshot_inputs(circuit, next, all_tables, &mut Vec::new())?;
     let circuit = delta_streams(circuit, next, all_tables)?;
     let circuit = map_inputs::fuse(circuit, next, all_tables, &mut Vec::new())?;
+    let circuit = input_usage::trim_filters_after(circuit, next, &[Op::Join, Op::StarJoin])?;
     let circuit = join_inputs::narrow(circuit, next, &mut Vec::new())?;
     let circuit = topk::narrow(circuit, next, &mut Vec::new())?;
     let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;

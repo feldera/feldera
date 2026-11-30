@@ -2,6 +2,7 @@
 mod coercion;
 mod constant;
 mod simplify;
+pub(super) use simplify::truth_test;
 
 pub(in crate::program) use constant::bind as constant;
 

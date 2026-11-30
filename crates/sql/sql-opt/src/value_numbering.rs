@@ -8,7 +8,7 @@ pub use collect::NumberingSpellings;
 
 use self::key::{Form, Key, Number};
 use crate::expression_uses::{shared_expression_uses, NumberedExpression, OperandUse};
-use feldera_sql_ir::{Circuit, Error, ExpressionKind, InnerKind, NodeId};
+use feldera_sql_ir::{Circuit, CircuitEditor, Error, ExpressionKind, InnerKind, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -18,6 +18,31 @@ fn inner(id: NodeId) -> u64 {
         unreachable!("inner visitor follows inner edges")
     };
     id
+}
+
+/// Apply scalar CSE within each projection after its final field layout is known.
+pub(super) fn share_projection_values(
+    edit: &mut CircuitEditor,
+    root: NodeId,
+    next: &mut u64,
+) -> Result<NodeId, Error> {
+    let tree = feldera_sql_expr::ensure_expression_tree(edit, root)?;
+    let Some(spellings) = NumberingSpellings::projection(edit.circuit(), tree)? else {
+        return Ok(root);
+    };
+    let crate::LexicalResolution::Bound(references) =
+        crate::lexical_references(edit.circuit(), tree)?
+    else {
+        return Ok(root);
+    };
+    let numbers = spellings.number(edit.circuit(), tree, &references)?;
+    let Some(plan) = numbers.plan(edit.circuit(), tree)? else {
+        return Ok(root);
+    };
+    if plan.reads.is_empty() {
+        return Ok(root);
+    }
+    Ok(plan.apply(edit, tree, next)?.unwrap_or(root))
 }
 
 /// Find the variable whose stored value can change through a mutable borrow.

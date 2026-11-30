@@ -1,4 +1,5 @@
 //! Persistent and local code IDs for the standalone compiler's physical streams.
+mod aggregate;
 mod component;
 mod expression;
 use crate::{
@@ -44,6 +45,7 @@ impl Encoder<'_> {
         }
         let hash = match self.edit.node(id)?.inner_kind() {
             Some(InnerKind::Type(_)) => rust_type(self.edit.circuit(), id).ok().map(|s| digest(&s)),
+            Some(InnerKind::AggregateList) => aggregate::render(self.edit, id)?.map(|s| digest(&s)),
             Some(InnerKind::Expression(_)) => {
                 let mut s = String::new();
                 expression::render(self.edit, id, 0, &mut s)?.then(|| digest(&s))

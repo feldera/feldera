@@ -92,7 +92,10 @@ fn check_scalar(edit: &CircuitEditor, root: NodeId, usage: ColumnUse) -> Result<
             | Expr::If
             | Expr::BoolLiteral
             | Expr::StringLiteral => true,
-            Expr::Unary => matches!(opcode(node), Some("NOT" | "WRAP_BOOL")),
+            Expr::Unary => matches!(
+                opcode(node),
+                Some("NOT" | "WRAP_BOOL" | "IS_TRUE" | "IS_FALSE" | "IS_NOT_TRUE" | "IS_NOT_FALSE")
+            ),
             Expr::Binary => {
                 matches!(opcode(node), Some("COALESCE" | "EQ" | "NEQ" | "AND" | "OR"))
                     || usage == ColumnUse::Discarded
@@ -373,15 +376,18 @@ pub(super) fn fuse(
             .copied()
             .unwrap_or(original_input);
         let map = edit.node(port.operator)?;
-        if readers.get(&original_input.operator) != Some(&1) {
-            continue;
-        }
         let indexed_input = match (map.operator_kind(), kind) {
             (Some(Op::Map), _) => false,
             (Some(Op::MapIndex), Op::MapIndex) => true,
             _ => continue,
         };
         let before = map.edge("function")?;
+        let shared = readers.get(&original_input.operator) != Some(&1);
+        // An aggregate can keep the full index while another reader needs
+        // just its key and one value. Compute the smaller index at the source.
+        if shared && (!indexed_input || crate::fanout::expensive(edit.circuit(), before)?) {
+            continue;
+        }
         let input = map
             .inputs()
             .next()
@@ -433,7 +439,7 @@ pub(super) fn fuse(
                             number: 0,
                         },
                     );
-                    indexes.insert(reader, (port.operator, index));
+                    indexes.insert(reader, ((!shared).then_some(port.operator), index));
                 }
                 changed = true;
             }
@@ -447,7 +453,10 @@ pub(super) fn fuse(
         // its origin first, even if the operator IDs are out of body order.
         let updates = members
             .iter()
-            .filter_map(|&(_, reader)| Some((reader, *indexes.get(&reader)?)))
+            .filter_map(|&(_, reader)| {
+                let &(source, index) = indexes.get(&reader)?;
+                Some((reader, (source?, index)))
+            })
             .map(|(reader, (source, index))| {
                 Ok((index, origins.fuse_origins(index, source, reader)?))
             })

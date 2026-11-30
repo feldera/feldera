@@ -38,20 +38,36 @@ fn component_reads(circuit: &Circuit, parts: &[NodeId]) -> Result<Option<Paramet
 
 fn elidable_extremum(edit: &CircuitEditor, id: NodeId) -> Result<bool, Error> {
     let part = edit.node(id)?;
-    if !matches!(
-        part.inner_kind(),
-        Some(InnerKind::Expression(Expr::MinMaxAggregate))
-    ) || !super::map_inputs::total_projection(edit, part.edge("comparedValue")?)?
-    {
+    match part.inner_kind() {
+        Some(InnerKind::Expression(Expr::MinMaxAggregate)) => {
+            if !super::map_inputs::total_projection(edit, part.edge("comparedValue")?)? {
+                return Ok(false);
+            }
+        }
+        Some(InnerKind::Expression(Expr::NonLinearAggregate)) => {
+            let semigroup = edit.node(part.edge("semigroup")?)?;
+            if !matches!(
+                semigroup.data("name").and_then(|v| v.as_str()),
+                Some("MinSemigroup" | "MaxSemigroup")
+            ) {
+                return Ok(false);
+            }
+        }
+        _ => return Ok(false),
+    }
+    if part.field("postProcess").and_then(Field::node_id).is_some() {
         return Ok(false);
     }
     let increment = edit.node(edit.node(part.edge("increment")?)?.edge("body")?)?;
-    Ok(increment.field("condition").is_none()
-        && matches!(
-            increment.data("opcode").and_then(|op| op.as_str()),
-            Some("AGG_MIN" | "AGG_MAX")
-        )
-        && super::map_inputs::total_expression(edit, increment.edge("right")?)?)
+    if let Some(condition) = increment.field("condition").and_then(Field::node_id) {
+        if !super::map_inputs::total_expression(edit, condition)? {
+            return Ok(false);
+        }
+    }
+    Ok(matches!(
+        increment.data("opcode").and_then(|op| op.as_str()),
+        Some("AGG_MIN" | "AGG_MAX")
+    ) && super::map_inputs::total_expression(edit, increment.edge("right")?)?)
 }
 
 /// MIN and MAX on a projected column can be omitted when no consumer reads the
@@ -210,6 +226,11 @@ pub(super) fn narrow(
         let body = edit.expression(edit.node(projected.into())?.edge("body")?)?;
         let output = edit.indexed_zset_from_pair(edit.expression_type(body)?)?;
         let list = plan.aggregate_list(&mut edit, variable, empty)?;
+        let width = crate::statistics::type_width(edit.circuit(), stream, &mut Default::default())?;
+        edit.annotate(
+            input.operator,
+            serde_json::json!({"class":"IsProjection", "outputSize":width}),
+        )?;
         edit.set_operator_field(
             input.operator,
             "function",

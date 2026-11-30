@@ -71,7 +71,11 @@ fn connective(
     }
 }
 
-fn truth_test(types: &mut TypeTable, value: ProjectValue, positive: bool) -> ProjectValue {
+pub(in crate::program::table) fn truth_test(
+    types: &mut TypeTable,
+    value: ProjectValue,
+    positive: bool,
+) -> ProjectValue {
     let nullable = types.types[value.ty().0 as usize].nullable;
     let key = match (nullable, positive) {
         (false, true) => return value,

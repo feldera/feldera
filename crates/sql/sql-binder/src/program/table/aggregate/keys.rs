@@ -110,7 +110,7 @@ impl GroupKeys {
                 .unwrap_or_else(|| format!("$f{ordinal}"));
             inputs.push(Input {
                 value: key.value,
-                sql: key.pretty,
+                sql: Some(key.pretty),
                 name,
             });
         }

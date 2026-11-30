@@ -1,5 +1,6 @@
 //! Bind aggregates over the validated columns of a SELECT input.
 
+mod conditional;
 mod derived;
 pub(super) mod expressions;
 mod keys;
@@ -86,7 +87,7 @@ struct Input {
     name: String,
     value: ProjectValue,
     // Compare expressions before identity casts are removed from the relational projection.
-    sql: String,
+    sql: Option<String>,
 }
 
 impl Input {
@@ -410,6 +411,7 @@ impl BoundAggregate {
         // are removed. Only an identity projection has disappeared at this point.
         plan.argument_free = plan.inputs.is_empty();
         plan.direct_input = plan.direct_projection(scope.len());
+        plan.filter_conditional_extrema(program, &input_names);
         let mut names = std::collections::HashSet::new();
         for (index, input) in plan.inputs.iter_mut().enumerate() {
             if !names.insert(input.name.clone()) {
@@ -490,7 +492,7 @@ impl BoundAggregate {
         // FILTER wraps nullable predicates in IS TRUE. Its nonnullable result
         // needs a separate field when the same predicate is also a grouping key.
         if let Some(index) = self.inputs.iter().position(|input| {
-            (input.sql == sql && input.value.ty() == value.ty())
+            (input.sql.as_deref() == Some(&sql) && input.value.ty() == value.ty())
                 || matches!(value, ProjectValue::Call { .. })
                     && filter::conjunction::same_value(&input.value, &value)
         }) {
@@ -500,7 +502,7 @@ impl BoundAggregate {
         self.inputs.push(Input {
             name: name.map_or_else(|| format!("$f{index}"), str::to_owned),
             value,
-            sql,
+            sql: Some(sql),
         });
         index
     }

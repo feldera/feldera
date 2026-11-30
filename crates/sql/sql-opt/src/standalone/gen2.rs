@@ -25,11 +25,7 @@ pub fn optimize_gen2(
     // creating separate incremental traces for their readers.
     let circuit = crate::remove_dead_operators(circuit, next)?;
     let circuit = crate::cse::share_before_field_pruning(circuit, next)?;
-    let circuit = super::map_inputs::project_sums(circuit, next)?;
-    let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
-    let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
-    let circuit = super::input_usage::trim_projected_filters(circuit, next, &mut warnings)?;
-    let circuit = super::aggregate_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = super::narrow_snapshot_inputs(circuit, next, true, &mut warnings)?;
     let weight_id = circuit
         .last_inner_id()
         .unwrap_or(0)
@@ -128,6 +124,18 @@ pub fn optimize_gen2(
     let circuit = crate::cse::share_for_emission(circuit, next)?;
     let (circuit, simplified) = crate::simplify_expressions(circuit, next)?;
     warnings.extend(simplified);
+    let circuit = crate::expression_visitor::rewrite_expressions(
+        circuit,
+        next,
+        |edit, root, context, next| {
+            if let crate::expression_visitor::Context::Operator(id) = context {
+                if matches!(edit.node(id)?.operator_kind(), Some(Op::Map | Op::MapIndex)) {
+                    return crate::value_numbering::share_projection_values(edit, root, next);
+                }
+            }
+            Ok(root)
+        },
+    )?;
     let circuit = crate::create_runtime_error_wrappers(circuit, next)?;
     let circuit = crate::canonicalize_names(circuit, next)?;
     let sinks = crate::constant_views(&circuit, "error_view")?;

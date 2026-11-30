@@ -47,7 +47,7 @@ impl Printer<'_> {
                 ));
             }
             "AGG_MIN" | "AGG_MAX" => {
-                let name = nullable_overload(opcode, left_ty, right_ty)?;
+                let name = self.binary_function(n, kind)?;
                 return Ok(
                     if let Some(cond) = n.field("condition").and_then(|f| f.node_id()) {
                         format!(
@@ -81,8 +81,8 @@ impl Printer<'_> {
                 runtime_name(self.circuit, left_type_id)?,
                 runtime_name(self.circuit, right_type_id)?
             ),
-            "COALESCE" | "IS_DISTINCT" | "MAX_NULL_WINS" | "EQ" | "NEQ" | "GT" | "LT" | "GTE"
-            | "LTE" => nullable_overload(opcode, left_ty, right_ty)?,
+            "AGG_MIN" | "AGG_MAX" | "COALESCE" | "IS_DISTINCT" | "MAX_NULL_WINS" | "EQ" | "NEQ"
+            | "GT" | "LT" | "GTE" | "LTE" => nullable_overload(opcode, left_ty, right_ty)?,
             "ARRAY_CONVERT" => format!(
                 "array_map{}{}",
                 argument_suffix(left_ty)?,

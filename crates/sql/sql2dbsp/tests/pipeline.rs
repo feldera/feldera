@@ -6,6 +6,53 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn conditional_extrema_share_their_predicate_and_keep_separate_aggregate_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("extrema.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(k INT, a INT, b INT, p BOOLEAN, q BOOLEAN, ok BOOLEAN NOT NULL);
+        CREATE VIEW v AS SELECT k, MIN(CASE WHEN p THEN a END) AS lo,
+        MAX(CASE WHEN p THEN b END) AS hi, BOOL_OR(q) AS seen FROM t GROUP BY k;",
+    )
+    .unwrap();
+    let output = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&output)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let graph = read_json(&output.join("circuit.json"));
+    let operators = graph["allOperators"].as_array().unwrap();
+    assert_eq!(
+        operators[2]["function"]["body"]["class"],
+        "DBSPLetExpression"
+    );
+    let dataflow = read_json(&output.join("dataflow.json"));
+    let mir = &dataflow["mir"];
+    // Direct Java's indexed extrema branch and its narrower BOOL_OR sibling.
+    for (stream, hash) in [
+        (
+            "s2",
+            "0210c0077f4b763ea261c021f1eb92833c541e0625aa7c25a0439111d701041d",
+        ),
+        (
+            "s4",
+            "f80d9ab5aa16ff35daefdeb32ed761445e84cf03404df790395c8bd48bfe3670",
+        ),
+    ] {
+        assert_eq!(mir[stream]["inputs"][0]["node"], "s1");
+        assert_eq!(mir[stream]["persistent_id"], hash);
+    }
+}
+
+#[test]
 fn recursive_component_and_its_consumer_match_deployed_stream_ids() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("reach.sql");
@@ -423,6 +470,62 @@ fn gen2_prunes_unused_columns_on_both_sides_of_union_all() {
             .map(|op| op["persistent_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, sum_ids);
+    }
+}
+
+#[test]
+fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("filters.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(k INT, a INT, b INT);
+         CREATE TABLE u(k INT, a INT, b INT);
+         CREATE TABLE l(k INT, x INT);
+         CREATE TABLE r(k INT, y INT, z INT);
+         CREATE LOCAL VIEW combined AS SELECT * FROM t UNION ALL SELECT * FROM u;
+         CREATE LOCAL VIEW joined AS SELECT l.*, r.y FROM l JOIN r ON l.k=r.k;
+         CREATE VIEW v AS SELECT k FROM combined WHERE a > 0;
+         CREATE VIEW w AS SELECT k FROM joined WHERE y > 0;",
+    )
+    .unwrap();
+    for mode in ["--emit-native-bundle", "--emit-gen2"] {
+        let artifacts = temp.path().join(mode);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg(mode)
+            .arg(&artifacts)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let schema = read_json(&artifacts.join("schema.json"));
+        let unused: Vec<_> = schema["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|table| {
+                table["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|field| field["unused"] == true)
+                    .map(|field| {
+                        (
+                            table["name"].as_str().unwrap(),
+                            field["name"].as_str().unwrap(),
+                        )
+                    })
+            })
+            .collect();
+        assert_eq!(
+            unused,
+            [("t", "b"), ("u", "b"), ("l", "x"), ("r", "z")],
+            "{mode}"
+        );
     }
 }
 

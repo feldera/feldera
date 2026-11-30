@@ -1,6 +1,6 @@
 //! Exact spelling of scalar expressions inside persistent-ID closures.
-use super::{Printer, newline, text};
-use crate::expression::{quoted_literal, scalar_cast};
+use super::{newline, text, Printer};
+use crate::expression::{quoted_literal, runtime_name, scalar_cast};
 use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, Node, TypeKind};
 use std::fmt::Write;
 
@@ -14,6 +14,31 @@ pub(super) fn render(
     let child = |field, depth, out: &mut String| super::render(edit, node.edge(field)?, depth, out);
     let input_type = |field| edit.expression_type(edit.expression(node.edge(field)?)?);
     match kind {
+        Expr::ConditionalIncrement => {
+            let Ok(function) = Printer::new(edit.circuit()).binary_function(node, kind) else {
+                return Ok(false);
+            };
+            let filter = node.field("condition").and_then(|value| value.node_id());
+            out.push_str(&function);
+            if filter.is_some() {
+                out.push_str("_conditional");
+            }
+            out.push('(');
+            if !child("left", depth, out)? {
+                return Ok(false);
+            }
+            out.push_str(", ");
+            if !child("right", depth, out)? {
+                return Ok(false);
+            }
+            if let Some(filter) = filter {
+                out.push_str(", ");
+                if !super::render(edit, filter, depth, out)? {
+                    return Ok(false);
+                }
+            }
+            out.push(')');
+        }
         Expr::Binary => {
             let opcode = text(node, "opcode")?;
             let lazy = matches!(opcode, "AND" | "OR");
@@ -78,11 +103,15 @@ pub(super) fn render(
                 out.push_str("})");
                 return Ok(true);
             }
-            out.push_str(match text(node, "opcode")? {
-                "NOT" => "(!",
-                "WRAP_BOOL" => "wrap_bool(",
+            match text(node, "opcode")? {
+                "NOT" => out.push_str("(!"),
+                "WRAP_BOOL" => out.push_str("wrap_bool("),
+                op @ ("IS_TRUE" | "IS_NOT_TRUE" | "IS_FALSE" | "IS_NOT_FALSE") => {
+                    let operand = runtime_name(edit.circuit(), input_type("source")?.into())?;
+                    write!(out, "{}_{operand}_(", op.to_ascii_lowercase()).unwrap();
+                }
                 _ => return Ok(false),
-            });
+            }
             if !child("source", depth, out)? {
                 return Ok(false);
             }

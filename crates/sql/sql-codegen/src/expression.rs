@@ -84,7 +84,7 @@ pub(super) fn constant_weight(field: &feldera_sql_ir::Field) -> Result<i64, Erro
         .ok_or_else(|| Error::new("invalid constant weight"))
 }
 
-fn runtime_name(circuit: &Circuit, id: NodeId) -> Result<String, Error> {
+pub(super) fn runtime_name(circuit: &Circuit, id: NodeId) -> Result<String, Error> {
     let ty = node(circuit, id)?;
     Ok(format!("{}{}", runtime_base(ty)?, suffix(ty)?))
 }

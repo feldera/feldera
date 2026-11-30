@@ -233,6 +233,7 @@ pub(super) fn render(
             return temporal::render(edit, node, kind, depth, out);
         }
         Expr::Binary
+        | Expr::ConditionalIncrement
         | Expr::Unary
         | Expr::Cast
         | Expr::Unwrap
@@ -244,6 +245,27 @@ pub(super) fn render(
                 return Ok(false);
             }
             out.push(')');
+        }
+        Expr::Lazy => {
+            out.push_str("LazyCell::new(|| { ");
+            if !child("expression", depth, out)? {
+                return Ok(false);
+            }
+            out.push_str(" })");
+        }
+        Expr::Let => {
+            out.push_str("{let ");
+            out.push_str(text(edit.node(node.edge("variable")?)?, "variable")?);
+            out.push_str(" = ");
+            if !child("initializer", depth, out)? {
+                return Ok(false);
+            }
+            out.push(';');
+            newline(out, depth);
+            if !child("consumer", depth, out)? {
+                return Ok(false);
+            }
+            out.push('}');
         }
         Expr::Return => {
             out.push_str("return ");

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// CSE keys include the live compiler's rendering of types, literals and operators.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct NumberingSpellings {
     types: HashMap<u64, String>,
     literals: HashMap<u64, Option<String>>,
@@ -36,6 +36,76 @@ struct DefinitionSite {
 }
 
 impl NumberingSpellings {
+    /// Supply value-number keys for a standalone scalar projection. An opaque
+    /// call may observe external state, so leave that closure intact.
+    pub(super) fn projection(circuit: &Circuit, root: NodeId) -> Result<Option<Self>, Error> {
+        let mut result = Self {
+            rewrite: true,
+            ..Self::default()
+        };
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let node = circuit.node(id).expect("projection expression");
+            crate::lexical_scope::push_expression_children(node, &mut pending);
+            let Some(&InnerKind::Expression(kind)) = node.inner_kind() else {
+                continue;
+            };
+            match kind {
+                Expr::VariablePath
+                | Expr::Closure
+                | Expr::Field
+                | Expr::Deref
+                | Expr::Clone
+                | Expr::Borrow
+                | Expr::If
+                | Expr::Some
+                | Expr::IsNull
+                | Expr::RawTuple => continue,
+                Expr::Tuple => {
+                    if node.field("fields").is_none() {
+                        result.absent_tuples.insert(inner(id), "None".into());
+                    }
+                }
+                Expr::Binary | Expr::Unary => {
+                    let opcode = text(node, "opcode")?;
+                    // The numberer compares symbols within one closure. The
+                    // enum names identify each operator without a Java printer.
+                    result
+                        .symbols
+                        .entry(opcode.into())
+                        .or_insert_with(|| opcode.into());
+                }
+                Expr::Cast => (),
+                Expr::BoolLiteral
+                | Expr::StringLiteral
+                | Expr::I8Literal
+                | Expr::I16Literal
+                | Expr::I32Literal
+                | Expr::I64Literal
+                | Expr::U8Literal
+                | Expr::U16Literal
+                | Expr::U32Literal
+                | Expr::U64Literal => {
+                    result.literals.insert(
+                        inner(id),
+                        node.data("value")
+                            .filter(|v| !v.is_null())
+                            .map(ToString::to_string),
+                    );
+                }
+                _ => return Ok(None),
+            }
+            let ty = node.edge("type")?;
+            if let std::collections::hash_map::Entry::Vacant(slot) = result.types.entry(inner(ty)) {
+                let Some(name) = crate::display_type(circuit, ty)? else {
+                    return Ok(None);
+                };
+                slot.insert(name);
+            }
+        }
+        Ok(Some(result))
+    }
+
     fn definition(
         &self,
         circuit: &Circuit,
