@@ -124,7 +124,7 @@ pipeline's pushes fail until it is restarted.
 ## Standby mode
 
 Pipelines can start in **standby** mode by passing `initial=standby` to the
-[start pipeline](/api/start-pipeline) endpoint. A standby
+[start pipeline](/api/#operation/post_pipeline_start) endpoint. A standby
 pipeline does not process data. Instead, it continuously pulls the latest
 checkpoint from object store at the interval specified by `standby_pull_interval`,
 staying ready for immediate activation.
