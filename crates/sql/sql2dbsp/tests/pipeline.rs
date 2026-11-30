@@ -246,6 +246,49 @@ fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
 }
 
 #[test]
+fn ranking_keeps_sort_columns_in_the_index_and_only_emits_requested_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("rank.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(k INT NOT NULL, junk INT NOT NULL, score BIGINT NOT NULL, tag VARCHAR NOT NULL);
+         CREATE VIEW v AS SELECT tag FROM (SELECT k, score, tag,
+         ROW_NUMBER() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM t) WHERE rn <= 2;",
+    )
+    .unwrap();
+    let artifacts = temp.path().join("artifacts");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let circuit = read_json(&artifacts.join("circuit.json"));
+    let ops = circuit["allOperators"].as_array().unwrap();
+    let op = |kind: &str| ops.iter().find(|op| op["class"] == kind).unwrap();
+    let index = &op("DBSPMapIndexOperator")["function"]["body"]["fields"];
+    let columns = |row: &Value| {
+        row["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["fieldNo"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(columns(&index[0]), [0]);
+    assert_eq!(columns(&index[1]), [2, 3]);
+    let top = op("DBSPIndexedTopKOperator");
+    assert_eq!(top["function"]["fieldNo"], 0);
+    assert_eq!(top["equalityComparator"]["comparator"]["fieldNo"], 0);
+    assert_eq!(columns(&top["outputProducer"]["body"]), [1]);
+}
+
+#[test]
 fn input_stream_ids_match_the_reference_storage_layouts() {
     // Direct Java --gen2 -i --alltables produces these Merkle roots.
     let cases = [

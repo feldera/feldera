@@ -62,6 +62,28 @@ pub fn trim_indexed_reader<'a>(
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Option<IndexedReaderProjection>, FieldRewriteError<'a>> {
+    project_indexed_reader(
+        Some(original),
+        edit,
+        reader,
+        input,
+        consumer,
+        next,
+        warnings,
+    )
+}
+
+/// A live caller resolves the closure with `live_parameter_field_paths`.
+/// Detached field observations require a second check against their original bindings.
+pub(super) fn project_indexed_reader<'a>(
+    original: Option<&'a Circuit>,
+    edit: &mut CircuitEditor,
+    reader: NodeId,
+    input: TypeId,
+    consumer: IndexedValueUse,
+    next: &mut u64,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Option<IndexedReaderProjection>, FieldRewriteError<'a>> {
     let parameters = edit.node(reader)?.edges("parameters")?;
     let (slot, parameter, paths) = match (&consumer, parameters.as_slice()) {
         (IndexedValueUse::LinearAggregate { paths }, &[row]) => (0, row, paths),
@@ -69,7 +91,9 @@ pub fn trim_indexed_reader<'a>(
         _ => return Err(Error::new("unexpected parameter count in indexed input reader").into()),
     };
     let declared = edit.type_id(edit.node(parameter)?.edge("type")?)?;
-    let Some(mut used) = RowFields::new(original).projection_mask(declared.into(), paths)? else {
+    let Some(mut used) = RowFields::new(original.unwrap_or(edit.circuit()))
+        .projection_mask(declared.into(), paths)?
+    else {
         return Ok(None);
     };
     if let IndexedValueUse::TopK {
@@ -85,8 +109,10 @@ pub fn trim_indexed_reader<'a>(
             return Ok(None);
         }
     }
-    if let Some(issue) = inspect_references(original, reader, false)?.diagnostic {
-        return Err(FieldRewriteError::Binding(issue));
+    if let Some(original) = original {
+        if let Some(issue) = inspect_references(original, reader, false)?.diagnostic {
+            return Err(FieldRewriteError::Binding(issue));
+        }
     }
     let narrowed = compressed_field_type(edit, declared, 1, &used)?;
     let replacement =

@@ -29,6 +29,7 @@ pub use repeat::{repeat, RepeatResult};
 mod map_fusion;
 mod monotonicity;
 mod projection_key;
+pub use projection_key::display_type;
 pub use monotonicity::aggregate::{
     aggregate_transfer, chain_minimum_transfer, minimum_transfer, minimum_transfer_for_output,
     AggregateTransfer,

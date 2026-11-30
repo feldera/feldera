@@ -5,6 +5,7 @@ mod input_usage;
 mod join_inputs;
 mod map_inputs;
 mod system;
+mod topk;
 pub use gen2::optimize_gen2;
 
 use crate::{
@@ -38,6 +39,17 @@ fn projection_readers(
     Ok(readers)
 }
 
+/// Indexed closures receive references to the key and value in a raw pair.
+fn borrowed_pair(
+    edit: &mut CircuitEditor,
+    stream: NodeId,
+) -> Result<feldera_sql_ir::TypeId, Error> {
+    let key = edit.type_id(edit.node(stream)?.edge("keyType")?)?;
+    let value = edit.type_id(edit.node(stream)?.edge("elementType")?)?;
+    let fields = [edit.reference_type(key)?, edit.reference_type(value)?];
+    edit.tuple_type(stream, true, fields.map(NodeId::from))
+}
+
 pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
     lower_classic_circuit(circuit, next, false)
 }
@@ -65,6 +77,7 @@ pub fn lower_classic_circuit(
     let circuit = delta_streams(circuit, next, all_tables)?;
     let circuit = map_inputs::fuse(circuit, next, all_tables, &mut Vec::new())?;
     let circuit = join_inputs::narrow(circuit, next, &mut Vec::new())?;
+    let circuit = topk::narrow(circuit, next, &mut Vec::new())?;
     let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
     lower_functions(circuit, next, false, &mut Vec::new())
 }

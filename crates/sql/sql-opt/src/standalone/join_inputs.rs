@@ -116,12 +116,7 @@ fn narrow_indexes(
         if edit.type_kind(key)? != feldera_sql_ir::TypeKind::Tuple {
             return Ok(());
         }
-        let value = edit.type_id(edit.node(stream)?.edge("elementType")?)?;
-        let refs = [edit.reference_type(key)?, edit.reference_type(value)?];
-        pairs.push(
-            edit.tuple_type(stream, true, refs.map(NodeId::from))?
-                .into(),
-        );
+        pairs.push(super::borrowed_pair(edit, stream)?.into());
     }
     let JoinInputRewrite::Narrowed {
         inputs: projections,

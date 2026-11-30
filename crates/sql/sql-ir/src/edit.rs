@@ -446,7 +446,11 @@ impl CircuitEditor {
             (name, kind),
             ("outputType", Some(InnerKind::Type(_)))
                 | (
-                    "function" | "partitioningFunction" | "outputProducer" | "init",
+                    "function"
+                        | "partitioningFunction"
+                        | "outputProducer"
+                        | "init"
+                        | "equalityComparator",
                     Some(InnerKind::Expression(_))
                 )
                 | ("aggregate", Some(InnerKind::AggregateList))

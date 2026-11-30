@@ -3,6 +3,7 @@
 //! not distinguish keys, while operand nullability in a binary expression does.
 mod comparators;
 mod types;
+pub use types::display_type;
 use feldera_sql_ir::numeric_text::{decimal_text, floating_text};
 use feldera_sql_ir::{
     BinaryOp, CircuitEditor, Error, ExpressionId, ExpressionKind as Expr, InnerKind, Node, NodeId,

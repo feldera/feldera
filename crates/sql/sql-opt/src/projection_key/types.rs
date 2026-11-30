@@ -1,6 +1,8 @@
 //! Compare the spelling of types in printed closures and generic call paths.
 use super::{string, Term};
-use feldera_sql_ir::{CircuitEditor, Error, Node, NodeId, TypeId, TypeKind as Ty};
+use feldera_sql_ir::{
+    Circuit, CircuitEditor, Error, InnerKind, Node, NodeId, TypeId, TypeKind as Ty,
+};
 
 type TypeTerm = (Term, Vec<NodeId>);
 
@@ -84,8 +86,15 @@ pub(super) fn type_term(edit: &CircuitEditor, ty: TypeId) -> Result<Option<TypeT
 
 /// Match the Java debug printer used for temporal keys.
 pub(super) fn scalar_spelling(edit: &CircuitEditor, ty: TypeId) -> Result<Option<String>, Error> {
-    let node = edit.node(ty.into())?;
-    let mut text = match edit.type_kind(ty)? {
+    scalar_type_name(
+        edit.node(ty.into())?,
+        edit.type_kind(ty)?,
+        edit.nullable(ty)?,
+    )
+}
+
+fn scalar_type_name(node: &Node, kind: Ty, nullable: bool) -> Result<Option<String>, Error> {
+    let mut text = match kind {
         Ty::Any => return Ok(Some("_".to_owned())),
         Ty::Str => "str".to_owned(),
         Ty::Void => "void".to_owned(),
@@ -94,7 +103,7 @@ pub(super) fn scalar_spelling(edit: &CircuitEditor, ty: TypeId) -> Result<Option
                 return Ok(None);
             };
             let name = node.sql_identifier_name()?;
-            let marker = if edit.nullable(ty)? { "?" } else { "" };
+            let marker = if nullable { "?" } else { "" };
             return Ok(Some(format!("struct {marker} {name} {hash_name}")));
         }
         Ty::Null => "null".to_owned(),
@@ -109,7 +118,7 @@ pub(super) fn scalar_spelling(edit: &CircuitEditor, ty: TypeId) -> Result<Option
                 "ShortInterval"
             };
             // The Java printer puts the nullability marker before the unit qualifier.
-            let suffix = if edit.nullable(ty)? { "?" } else { "" };
+            let suffix = if nullable { "?" } else { "" };
             return Ok(Some(format!("{name}{suffix}({units})")));
         }
         Ty::Variant => "VARIANT".to_owned(),
@@ -168,8 +177,56 @@ pub(super) fn scalar_spelling(edit: &CircuitEditor, ty: TypeId) -> Result<Option
         }
         _ => return Ok(None),
     };
-    if edit.nullable(ty)? {
+    if nullable {
         text.push('?');
     }
     Ok(Some(text))
+}
+
+/// Java's diagnostic type spelling enters comparator names and global persistent IDs.
+pub fn display_type(circuit: &Circuit, id: NodeId) -> Result<Option<String>, Error> {
+    let node = circuit
+        .node(id)
+        .ok_or_else(|| Error::new("missing displayed type"))?;
+    let Some(InnerKind::Type(kind)) = node.inner_kind() else {
+        return Err(Error::new("expected a displayed type"));
+    };
+    let nullable = node
+        .data("mayBeNull")
+        .and_then(|n| n.as_bool())
+        .ok_or_else(|| Error::new("missing type nullability"))?;
+    let suffix = if nullable { "?" } else { "" };
+    let (name, args) = match kind {
+        Ty::Tuple | Ty::RawTuple => {
+            let args = node.edges("tupFields")?;
+            (format!("Tup{}{suffix}", args.len()), args)
+        }
+        Ty::ZSet => ("WSet".into(), vec![node.edge("elementType")?]),
+        Ty::IndexedZSet => (
+            "IndexedWSet".into(),
+            vec![node.edge("keyType")?, node.edge("elementType")?],
+        ),
+        Ty::Array | Ty::Map | Ty::Option | Ty::User | Ty::Vec | Ty::Result | Ty::SqlResult => {
+            let Some(name) = string(node, "name") else {
+                return Ok(None);
+            };
+            (name.into(), node.edges("typeArgs")?)
+        }
+        _ => return scalar_type_name(node, *kind, nullable),
+    };
+    let mut arguments = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(arg) = display_type(circuit, arg)? else {
+            return Ok(None);
+        };
+        arguments.push(arg);
+    }
+    let args = arguments.join(", ");
+    Ok(Some(match kind {
+        Ty::RawTuple if args.is_empty() => "()".into(),
+        Ty::RawTuple => format!("({args}, )"),
+        Ty::Tuple => format!("{name}<{args}>"),
+        _ if args.is_empty() => format!("{name}{suffix}"),
+        _ => format!("{name}<{args}>{suffix}"),
+    }))
 }

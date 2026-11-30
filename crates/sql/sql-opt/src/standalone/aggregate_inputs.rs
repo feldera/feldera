@@ -74,11 +74,7 @@ pub(super) fn narrow(
             Ok(None) | Err(FieldRewriteError::Binding(_)) => continue,
             Err(FieldRewriteError::InvalidIr(error)) => return Err(error),
         };
-        let key = edit.type_id(edit.node(stream)?.edge("keyType")?)?;
-        let value = edit.type_id(edit.node(stream)?.edge("elementType")?)?;
-        let key = edit.reference_type(key)?;
-        let value = edit.reference_type(value)?;
-        let pair = edit.tuple_type(stream, true, [key.into(), value.into()])?;
+        let pair = super::borrowed_pair(&mut edit, stream)?;
         let plan = project_aggregate_input(
             &mut edit,
             AggregateInput {

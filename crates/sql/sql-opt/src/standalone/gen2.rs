@@ -47,6 +47,7 @@ pub fn optimize_gen2(
     let circuit = delta_streams(aggregates.circuit, next, true)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = super::topk::narrow(circuit, next, &mut warnings)?;
     let circuit = super::input_usage::mark_unused(circuit, &mut warnings)?;
     let circuit = crate::remove_constant_filters(circuit, next)?;
     let circuit = crate::propagate_empty_sources(circuit, next)?;
