@@ -32,6 +32,7 @@ members = [
   "crates/sql/sql-ir",
   "crates/sql/sql-lower",
   "crates/sql/sql-expr",
+  "crates/sql/sql-native",
   "crates/sql/sql-opt",
   "crates/sql/sql-opt-jni",
   "crates/sql/sql-parser",

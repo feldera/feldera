@@ -1,0 +1,48 @@
+[package]
+name = "feldera-sql-native"
+description = "Ahead-of-time native code generation for Feldera SQL circuits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+cranelift-codegen = "=0.125.0"
+cranelift-frontend = "=0.125.0"
+cranelift-module = "=0.125.0"
+cranelift-native = "=0.125.0"
+cranelift-object = "=0.125.0"
+feldera-sql-expr = { path = "../sql-expr" }
+feldera-sql-ir = { path = "../sql-ir" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+libloading = "0.8"
+
+[features]
+dbsp-runtime = ["dep:dbsp", "dep:rkyv", "dep:size-of", "dep:feldera-macros"]
+
+[dependencies.dbsp]
+workspace = true
+optional = true
+
+[dependencies.rkyv]
+workspace = true
+optional = true
+
+[dependencies.size-of]
+workspace = true
+optional = true
+
+[dependencies.feldera-macros]
+workspace = true
+optional = true
+
+[dev-dependencies]
+feldera-sql-binder = { path = "../sql-binder" }
+feldera-sql-lower = { path = "../sql-lower" }
+feldera-sql-opt = { path = "../sql-opt" }

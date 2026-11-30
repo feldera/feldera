@@ -20,6 +20,7 @@ const USAGE: &str =
     "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --emit-plan) FILE
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions | --preview | --schema) FILE
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
+       sql2dbsp --emit-native LIBRARY FILE
        sql2dbsp (--emit-rust-handles | --emit-udf-stubs | --emit-sql-functions) FILE
        sql2dbsp --lower-submissions PRODUCER RUNTIME_ABI REQUEST.json
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
@@ -79,6 +80,7 @@ enum Command<'a> {
     Submissions(CompilationMode<'a>),
     Plan,
     CompileRust,
+    CompileNative(&'a OsStr),
     UdfStubs,
     SqlFunctions,
     RustHandles,
@@ -157,6 +159,9 @@ impl<'a> Command<'a> {
             workspace,
         };
         match remaining {
+            [mode, library, file] if mode == "--emit-native" => {
+                Some((Self::CompileNative(library), file))
+            }
             [mode, state, file] if mode == "--insert-limiters" => {
                 Some((Self::Limiters(state), file))
             }
@@ -368,7 +373,7 @@ impl<'a> Command<'a> {
                     feldera_sql_codegen::rust_handles(&graph, incremental)?.as_bytes(),
                 )?;
             }
-            Self::CompileRust | Self::UdfStubs | Self::SqlFunctions => {
+            Self::CompileNative(_) | Self::CompileRust | Self::UdfStubs | Self::SqlFunctions => {
                 let program = Engine::Classic.batch().bind_sql(name(), source)?;
                 let lowered = feldera_sql_lower::lower_to_circuit(
                     &program,
@@ -378,6 +383,12 @@ impl<'a> Command<'a> {
                 )?;
                 drop(program);
                 let (circuit, next) = lowered.into_circuit();
+                if let Self::CompileNative(library) = self {
+                    let mut next = next;
+                    let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
+                    feldera_sql_native::compile(circuit, next, Path::new(library)).map_err(|e|format!("{e:#}"))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 let rendered = if matches!(self, Self::CompileRust) {
                     feldera_sql_codegen::compile_rust_handles(circuit, next)?
                 } else if matches!(self, Self::SqlFunctions) {
