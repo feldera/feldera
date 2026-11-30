@@ -52,7 +52,6 @@ optional = true
 feldera-sql-binder = { path = "../sql-binder" }
 feldera-sql-codegen = { path = "../sql-codegen" }
 feldera-sql-lower = { path = "../sql-lower" }
-feldera-sql-opt = { path = "../sql-opt" }
 
 [[test]]
 name = "execution"

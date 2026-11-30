@@ -486,7 +486,8 @@ impl<'a> Command<'a> {
                 let (circuit, next) = lowered.into_circuit();
                 if let Self::CompileNative(library) = self {
                     let mut next = next;
-                    let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
+                    let (circuit, _) =
+                        feldera_sql_codegen::prepare_handles_circuit(circuit, &mut next)?;
                     feldera_sql_native::compile(circuit, next, Path::new(library))
                         .map_err(|e| format!("{e:#}"))?;
                     return Ok(ExitCode::SUCCESS);

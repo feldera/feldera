@@ -116,11 +116,19 @@ pub fn compile_rust_handles_with_profile(
     mut next: u64,
     incremental: bool,
 ) -> Result<String, Error> {
-    let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
-    let (circuit, facts) = prepare_classic_expressions(circuit, &mut next)?;
+    let (circuit, facts) = prepare_handles_circuit(circuit, &mut next)?;
     let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
     let declarations = udf::write_sql_functions(&mut editor, &mut next)?;
     handles::emit_handles(editor.circuit(), Some(&declarations), incremental, facts)
+}
+
+/// Optimize and name streams for a program exposed through typed handles.
+pub fn prepare_handles_circuit(
+    circuit: Circuit,
+    next: &mut u64,
+) -> Result<(Circuit, feldera_sql_opt::Multiplicities), Error> {
+    let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, next)?;
+    prepare_classic_expressions(circuit, next)
 }
 
 pub struct CatalogCircuit {

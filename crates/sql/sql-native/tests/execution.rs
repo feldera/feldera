@@ -18,7 +18,7 @@ fn build(sql: &str) -> Result<Arc<Program>> {
         "test",
     )?
     .into_circuit();
-    let c = feldera_sql_opt::lower_for_rust_handles(c, &mut next)?;
+    let (c, _) = feldera_sql_codegen::prepare_handles_circuit(c, &mut next)?;
     let dir = tempfile::tempdir()?;
     let library = dir.path().join("program.lib");
     compile(c, next, &library)?;
@@ -29,6 +29,11 @@ fn build(sql: &str) -> Result<Arc<Program>> {
 #[test]
 fn machine_code_checks_sql_overflow_and_nulls() -> Result<()> {
     let p = build(QUERY)?;
+    assert!(p
+        .plan()
+        .operators
+        .iter()
+        .all(|op| op.persistent_id.is_some()));
     let kernel = p
         .plan()
         .operators
