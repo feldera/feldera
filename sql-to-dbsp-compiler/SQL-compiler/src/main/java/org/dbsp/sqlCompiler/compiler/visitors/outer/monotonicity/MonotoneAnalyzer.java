@@ -29,7 +29,25 @@ import java.util.function.Function;
 
 /** Implements a dataflow analysis for detecting values that change monotonically,
  * and inserts nodes that prune the internal circuit state where possible.
- * It also hooks up all operators that produce lateness errors to the error view. */
+ * It also hooks up all operators that produce lateness errors to the error view.
+ *
+ * <p>Invariants of the GC operators ({@link org.dbsp.sqlCompiler.circuit.operator.IGCOperator}).
+ * The integrators of a stream are the consumers that keep an integral of that input
+ * ({@link SeparateIntegrators#integratesInput}) and the producer, when it holds the integrator
+ * of its output ({@link SeparateIntegrators#hasPostIntegrator}).
+ * <ul>
+ *     <li>{@link SeparateIntegrators} gives each integrator a stream of its own, with a noop.</li>
+ *     <li>{@link InsertLimiters} creates each GC operator for one integrator, on the stream
+ *     of that integrator.</li>
+ *     <li>{@link MergeGC} lets integrators share an integral only when their GC operators can be
+ *     merged; the merged operator keeps a row when one of them keeps it.  An integrator
+ *     without a GC operator shares only with integrators that have none.</li>
+ *     <li>A later pass removes a noop only when no GC operator reads the input of the noop, or
+ *     no consumer of the noop keeps an integral; see
+ *     {@link org.dbsp.sqlCompiler.compiler.visitors.outer.RemoveNoops}.</li>
+ * </ul>
+ * In the final circuit a GC operator thus removes a row only when no integrator of its stream
+ * reads the row again. */
 public class MonotoneAnalyzer implements CircuitTransform, IWritesLogs {
     final DBSPCompiler compiler;
 
