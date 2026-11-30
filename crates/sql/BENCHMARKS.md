@@ -84,8 +84,9 @@ SHA-256 of each input in the local run's `profile.json`.
 
 Each side saves compiler wall time and peak RSS in `sql-timing.json` before
 starting Cargo. `cargo-timing.json` records each completed Cargo invocation,
-including its exit status. With separate final-link flags, its two entries
-cover the workspace libraries and the server binary respectively.
+including its exit status. With separate final-link flags, Cargo builds the
+server and its transitive dependencies together. If any generated libraries
+are outside that dependency graph, a second invocation builds those packages.
 
 Both classic compilers write a diagnostic report during the measured SQL
 compilation. The harness compares the diagnostics, including source positions
@@ -132,6 +133,9 @@ both compilers' function signatures against that library before the benchmark
 compares the artifacts. The standalone benchmark validates each circuit in turn
 and compares the canonical node records byte for byte using a temporary file.
 Set `TMPDIR` to a volume with room for the canonical reference graph.
+Use `--reference-java` to select the JDK. For the full WORKER reference run,
+`--reference-jvm-arg=-Xmx32g --reference-jvm-arg=-Xss8m` sets the heap and
+thread stack sizes used in the recorded Java Gen-2 compilation.
 Each side's elapsed time is saved when the compiler
 finishes. A pair enters `samples.jsonl` only after its comparisons pass.
 

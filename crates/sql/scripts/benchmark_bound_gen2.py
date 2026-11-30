@@ -20,7 +20,7 @@ from replay_pipeline import record_json
 
 
 def direct(source, output, classpath, engine="gen2", incremental=False, pipeline_profile=False, *,
-           assertions=True, library=None, revision=None, rust_passes=False):
+           assertions=True, library=None, revision=None, rust_passes=False, java="java", jvm_args=()):
     profile = CompilationProfile(engine, incremental, pipeline_profile)
     output.mkdir()
     engine_flags = ["--gen2"] if engine == "gen2" else []
@@ -28,7 +28,7 @@ def direct(source, output, classpath, engine="gen2", incremental=False, pipeline
     if not pipeline_profile:
         engine_flags.append("--je")
     circuit = profile.circuit_output(output)
-    jvm = ["java", *(["-ea"] if assertions else [])]
+    jvm = [java, *jvm_args, *(["-ea"] if assertions else [])]
     if library is not None:
         jvm.extend(["--enable-native-access=ALL-UNNAMED", f"-Djava.library.path={library.parent}"])
         engine_flags.extend(["--rust-frontend", "--dump-producer-commit", revision,
@@ -179,7 +179,8 @@ def benchmark(args):
         "source_sha256": file_digest(source), "driver_sha256": file_digest(args.driver),
         "comparator_sha256": file_digest(args.comparator), "classpath": classpath_digest(args.classpath),
         "revision": args.revision, "architecture": platform.machine(), "platform": platform.platform(),
-        "java": subprocess.run(["java", "-version"], capture_output=True, check=True, text=True).stderr,
+        "java": subprocess.run([args.reference_java, "-version"], capture_output=True, check=True, text=True).stderr,
+        "reference_java": args.reference_java, "reference_jvm_args": args.reference_jvm_arg,
         "samples": args.samples, "warmups": args.warmups,
         "lowering": "Rust" if args.rust_lowering else "Java",
         "engine": args.engine,
@@ -257,7 +258,8 @@ def benchmark(args):
                 start = time.perf_counter_ns()
                 if mode == "direct_java":
                     elapsed[mode] = direct(source, reference, args.classpath, args.engine, args.incremental,
-                                           args.pipeline_profile, assertions=not (args.supervised or args.standalone))
+                                           args.pipeline_profile, assertions=not (args.supervised or args.standalone),
+                                           java=args.reference_java, jvm_args=args.reference_jvm_arg)
                 elif args.standalone:
                     subprocess.run([args.driver, "--emit-gen2", candidate, source], check=True)
                     elapsed[mode] = time.perf_counter_ns() - start
@@ -331,6 +333,9 @@ if __name__ == "__main__":
     parser.add_argument("--driver", required=True, type=Path)
     parser.add_argument("--comparator", required=True, type=Path)
     parser.add_argument("--classpath", required=True)
+    parser.add_argument("--reference-java", default="java", help="Java executable for the direct reference compiler")
+    parser.add_argument("--reference-jvm-arg", action="append", default=[], metavar="ARG",
+                        help="JVM argument for the direct reference compiler, e.g. --reference-jvm-arg=-Xss8m")
     parser.add_argument("--revision", required=True)
     add_profile_options(parser)
     parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
