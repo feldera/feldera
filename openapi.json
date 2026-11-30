@@ -18175,5 +18175,31 @@
         "description": "Use a JWT token obtained via an OAuth2/OIDC\n                               login workflow or an API key obtained via\n                               the `/v0/api-keys` endpoint."
       }
     }
-  }
+  },
+  "tags": [
+    {
+      "name": "Platform",
+      "description": "Read the configuration and health of the Feldera instance, and manage API keys, tenants, users and OIDC trust."
+    },
+    {
+      "name": "Metrics & Debugging",
+      "description": "Monitor and debug pipelines with metrics, statistics, logs, events, profiles and support bundles."
+    },
+    {
+      "name": "Pipeline CRUD",
+      "description": "Create, read, update and delete pipelines."
+    },
+    {
+      "name": "Pipeline Lifecycle",
+      "description": "Start, pause, stop and checkpoint pipelines, and run transactions and ad-hoc SQL queries on them."
+    },
+    {
+      "name": "Input Connectors",
+      "description": "Send data to a pipeline over HTTP, and monitor and control its input connectors."
+    },
+    {
+      "name": "Output Connectors",
+      "description": "Receive data from a pipeline over HTTP, and monitor and control its output connectors."
+    }
+  ]
 }

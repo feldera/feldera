@@ -580,6 +580,15 @@ It contains the following fields:
         feldera_cloud1_client::license::DisplaySchedule,
         feldera_cloud1_client::license::LicenseInformation,
     ),),
+    // One sentence per endpoint group. The names must match the `tag` of the endpoints.
+    tags(
+        (name = "Platform", description = "Read the configuration and health of the Feldera instance, and manage API keys, tenants, users and OIDC trust."),
+        (name = "Metrics & Debugging", description = "Monitor and debug pipelines with metrics, statistics, logs, events, profiles and support bundles."),
+        (name = "Pipeline CRUD", description = "Create, read, update and delete pipelines."),
+        (name = "Pipeline Lifecycle", description = "Start, pause, stop and checkpoint pipelines, and run transactions and ad-hoc SQL queries on them."),
+        (name = "Input Connectors", description = "Send data to a pipeline over HTTP, and monitor and control its input connectors."),
+        (name = "Output Connectors", description = "Receive data from a pipeline over HTTP, and monitor and control its output connectors."),
+    ),
 )]
 pub struct ApiDoc;
 
