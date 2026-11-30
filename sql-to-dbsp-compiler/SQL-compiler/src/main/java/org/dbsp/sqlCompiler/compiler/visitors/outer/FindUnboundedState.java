@@ -37,7 +37,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPNoopOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateWithWaterlineOperator;
@@ -122,8 +121,9 @@ public class FindUnboundedState extends Passes {
 
     /** Streams whose integral is bounded by their data; a GC operator never adds a stream */
     final Set<OutputPort> bounded = new HashSet<>();
-    /** Streams whose integral, kept by the operator that reads the stream, a GC operator prunes;
-     * a stream is recorded by {@link #carriedStream} */
+    /** Streams whose integral, kept by the operators that read the stream, a GC operator prunes.
+     * A noop makes a new stream: a GC operator of its input does not prune the integral of its
+     * output. */
     final Set<OutputPort> gcedStreams = new HashSet<>();
     /** Operators whose state may grow without bound */
     public final List<UnboundedOperator> unbounded = new ArrayList<>();
@@ -164,17 +164,10 @@ public class FindUnboundedState extends Passes {
         return port.kind() == StreamKind.WATERLINE || this.bounded.contains(port);
     }
 
-    /** The stream that {@code port} carries: a noop operator outputs the stream of its input */
-    static OutputPort carriedStream(OutputPort port) {
-        while (port.node().is(DBSPNoopOperator.class))
-            port = port.node().to(DBSPNoopOperator.class).input();
-        return port;
-    }
-
     /** True if the integral of the stream, kept by the operator that reads the stream, is bounded:
      * the stream is bounded, or a GC operator prunes the integral */
     boolean isIntegralBounded(OutputPort port) {
-        return this.isBounded(port) || this.gcedStreams.contains(carriedStream(port));
+        return this.isBounded(port) || this.gcedStreams.contains(port);
     }
 
     /** True if some output stream of the operator has its stream pruned by a GC operator */
@@ -301,7 +294,7 @@ public class FindUnboundedState extends Passes {
         @Override
         public void postorder(DBSPOperator node) {
             if (node.is(IGCOperator.class))
-                FindUnboundedState.this.gcedStreams.add(carriedStream(node.to(IGCOperator.class).data()));
+                FindUnboundedState.this.gcedStreams.add(node.to(IGCOperator.class).data());
         }
     }
 

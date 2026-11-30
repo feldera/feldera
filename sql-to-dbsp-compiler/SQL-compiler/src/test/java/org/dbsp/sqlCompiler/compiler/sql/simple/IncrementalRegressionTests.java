@@ -2754,6 +2754,29 @@ public class IncrementalRegressionTests extends SqlIoTest {
         });
     }
 
+    /** Issue 8121: a join reads the output of an aggregate whose output integral is garbage
+     * collected.  Table b has no LATENESS, so a row of b is never late, and it can match a
+     * group below the waterline of ts.  Expected outputs validated with Postgres. */
+    @Test
+    public void issue8121JoinOfAggregateOutput() {
+        String sql = """
+                CREATE TABLE t (ts BIGINT NOT NULL LATENESS 10, x INT);
+                CREATE TABLE b (k BIGINT, y INT);
+                CREATE LOCAL VIEW A AS SELECT ts, COUNT(*) AS c FROM t GROUP BY ts;
+                CREATE VIEW V AS SELECT A.ts, A.c, b.y FROM A JOIN b ON A.ts = b.k;""";
+        this.runWithAndWithoutLateness(sql, ccs -> {
+            // Enough steps for the compaction after each step to prune the integrals
+            for (int ts = 100; ts <= 4000; ts += 100)
+                ccs.step("INSERT INTO t VALUES(" + ts + ", 1);", """
+                         ts | c | y | weight
+                        ---------------------""");
+            ccs.step("INSERT INTO b VALUES(100, 7);", """
+                     ts | c | y | weight
+                    ---------------------
+                     100 | 1 | 7 | 1""");
+        });
+    }
+
     /** LEAD within a partition changes the predecessor in the same partition.
      * Expected outputs validated with Postgres. */
     @Test

@@ -898,6 +898,19 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
     }
 
     @Test
+    public void starJoinOfWindowAggregates() {
+        // Three window aggregates compile to a star join of the rows and three rolling
+        // aggregates.  The waterline of ts bounds each input of the star join
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(k INT NOT NULL, ts INT NOT NULL LATENESS 10, v INT NOT NULL);
+                CREATE VIEW V AS SELECT k, ts, v,
+                    SUM(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS s5,
+                    SUM(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 20 PRECEDING AND CURRENT ROW) AS s20,
+                    SUM(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 50 PRECEDING AND CURRENT ROW) AS s50
+                FROM T;""");
+    }
+
+    @Test
     public void starJoinOfAggregatesGroupedByLatenessColumn() {
         // The star join reads the aggregates through noop operators, which carry the streams
         // that the RetainKeys of the aggregates prune
@@ -993,6 +1006,26 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
                     1|CREATE TABLE T(ts TIMESTAMP LATENESS INTERVAL 1 HOUR, k INT, x INT);
                     2|CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts DESC NULLS FIRST) AS prev FROM T;
                                                         ^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void joinOfAggregateOutput() {
+        // Issue 8121.  Table B has no LATENESS, so the join keeps each row of the aggregate
+        // output; the GC operator of the aggregate output does not bound the state of the join
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts BIGINT NOT NULL LATENESS 10, x INT);
+                CREATE TABLE B(k BIGINT, y INT);
+                CREATE LOCAL VIEW A AS SELECT ts, COUNT(*) AS c FROM T GROUP BY ts;
+                CREATE VIEW V AS SELECT A.ts, A.c, B.y FROM A JOIN B ON A.ts = B.k;""",
+                """
+                (no input file): Unbounded state
+                (no input file):4:57: warning: Unbounded state: The state of a JOIN in the code implementing view 'v' may grow without bound
+                    3|CREATE LOCAL VIEW A AS SELECT ts, COUNT(*) AS c FROM T GROUP BY ts;
+                    4|CREATE VIEW V AS SELECT A.ts, A.c, B.y FROM A JOIN B ON A.ts = B.k;
+                                                                              ^^^^^^^^^^
                 Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
                 See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
                 """);

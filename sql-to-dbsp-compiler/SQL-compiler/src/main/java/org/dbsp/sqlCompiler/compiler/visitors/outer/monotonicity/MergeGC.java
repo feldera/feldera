@@ -159,6 +159,54 @@ public class MergeGC extends Passes {
             }
         }
 
+        /** The GC operators that garbage-collect the integral of {@code port} and that this
+         * pass keeps. */
+        List<IGCOperator> gcOperators(OutputPort port) {
+            List<IGCOperator> result = new ArrayList<>();
+            for (Port<DBSPOperator> succ : this.getGraph().getSuccessors(port.node())) {
+                DBSPOperator node = succ.node();
+                if (node.is(IGCOperator.class) && !this.removed.contains(node) &&
+                        node.to(IGCOperator.class).garbageCollects(port))
+                    result.add(node.to(IGCOperator.class));
+            }
+            return result;
+        }
+
+        /** True if two integrals of the same data can become one integral that has the GC
+         * operators of both: each GC operator of one integral can be merged with a GC operator
+         * of the other integral; see {@link FindMultipleRetains#canMerge}.
+         * @param first   The GC operators of the first integral.
+         * @param second  The GC operators of the second integral. */
+        static boolean canMergeRetention(List<IGCOperator> first, List<IGCOperator> second) {
+            return Linq.all(first, a -> Linq.any(second, b -> FindMultipleRetains.canMerge(a, b))) &&
+                    Linq.all(second, b -> Linq.any(first, a -> FindMultipleRetains.canMerge(a, b)));
+        }
+
+        /** Make {@code producer} the canonical representative of {@code noops} when the consumers
+         * of the noops can share the integral that {@code producer} keeps of its output:
+         * {@link #canMergeRetention} holds for the GC operators of the noops and the GC operators
+         * of the producer.  {@link MergeNoops} then replaces the noops with the producer, and
+         * {@link MergeRetain} merges the GC operators, so that the shared integral keeps a row
+         * when the producer or a consumer keeps it.
+         *
+         * <p>Otherwise this method records nothing: the noops stay, and the consumers keep an
+         * integral of their own.  A consumer without a GC operator is such a case: it reads each
+         * row of the output, and the GC operators of the producer would prune rows of a shared
+         * integral.
+         * @param producer  Operator that holds the integrator of its output.
+         * @param noops     Noops that read {@code producer}, whose consumers can share one
+         *                  integral, and which share one integral among themselves. */
+        void shareWithProducer(DBSPSimpleOperator producer, List<DBSPOperator> noops) {
+            List<IGCOperator> ofProducer = this.gcOperators(producer.outputPort());
+            List<IGCOperator> ofNoops = new ArrayList<>();
+            for (DBSPOperator noop : noops)
+                ofNoops.addAll(this.gcOperators(noop.getOutput(0)));
+            if (!canMergeRetention(ofNoops, ofProducer))
+                return;
+            for (DBSPOperator noop : noops)
+                this.canonical.put(noop, producer);
+        }
+
         /** True if {@code left} and {@code right} carry the same values: they are the same port, or
          * ports of operators whose inputs carry the same values and that are equivalent once one
          * is rebuilt on the inputs of the other.  InsertLimiters builds a separate chain of
@@ -202,9 +250,20 @@ public class MergeGC extends Passes {
                     continue;
                 groups.computeIfAbsent(noop.inputs.get(0), p -> new ArrayList<>()).add(noop);
             }
-            for (List<DBSPOperator> group : groups.values())
+            for (List<DBSPOperator> group : groups.values()) {
                 if (group.size() > 1)
                     this.findMergeableNoops(group);
+                if (!SeparateIntegrators.hasPostIntegrator(operator))
+                    continue;
+                // findMergeableNoops merges all the noops of a group or none
+                boolean merged = group.size() > 1 && this.canonical.get(group.get(1)) == group.get(0);
+                if (merged) {
+                    this.shareWithProducer(operator, group);
+                } else {
+                    for (DBSPOperator noop : group)
+                        this.shareWithProducer(operator, List.of(noop));
+                }
+            }
         }
     }
 

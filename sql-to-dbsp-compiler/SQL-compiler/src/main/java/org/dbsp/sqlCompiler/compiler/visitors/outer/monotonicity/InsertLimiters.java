@@ -1115,6 +1115,47 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.map(join, result, true);
     }
 
+    /** Retain the inputs of a star join.  The trace of an input is read with the keys of the
+     * changes of the other inputs, so a key of input i may be GCed only when it is below
+     * WL(input j[key]) for each other input j.  Input i gets no GC operator when another input
+     * has no bound, or when the other inputs have no monotone key field in common.
+     * @param integrators  The delayed integrals of the inputs, from the expansion of {@code join}. */
+    void retainStarJoinInputs(DBSPStarJoinBaseOperator join, List<DBSPDelayedIntegralOperator> integrators) {
+        int size = join.inputs.size();
+        // The monotone type of each input that has a bound; null for an input without a bound
+        List<IMaybeMonotoneType> projections = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            MonotoneExpression monotone = this.expansionMonotoneValues.get(integrators.get(i).input());
+            boolean bounded = monotone != null && this.bound.get(join.inputs.get(i)) != null;
+            projections.add(bounded ? Monotonicity.getBodyType(monotone) : null);
+        }
+        for (int i = 0; i < size; i++) {
+            List<Integer> others = new ArrayList<>();
+            for (int j = 0; j < size; j++)
+                if (j != i)
+                    others.add(j);
+            if (Linq.any(others, j -> projections.get(j) == null))
+                continue;
+            // The key fields that are monotone in each other input
+            PartiallyMonotoneTuple commonKey = null;
+            for (int j : others) {
+                IMaybeMonotoneType other = projections.get(j);
+                commonKey = Monotonicity.commonKey(commonKey == null ? other : commonKey, other);
+            }
+            if (commonKey == null || !commonKey.getFieldType(0).mayBeMonotone())
+                continue;
+            PartiallyMonotoneTuple target = commonKey;
+            List<OutputPort> keyBounds = Linq.map(others,
+                    j -> this.project(this.bound.get(join.inputs.get(j)), projections.get(j), target));
+            OutputPort bound = keyBounds.get(0);
+            if (keyBounds.size() > 1) {
+                bound = createMinBound(this.compiler, keyBounds);
+                this.addOperator(bound.node());
+            }
+            this.createRetainKeys(join.getRelNode(), this.mapped(join.inputs.get(i)), target, bound);
+        }
+    }
+
     public boolean processStarJoin(DBSPStarJoinBaseOperator join) {
         OperatorDeltaExpansion expanded = this.expandedInto.get(join);
         if (expanded == null)
@@ -1131,6 +1172,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         StarJoinDeltaExpansion expansion = expanded.to(StarJoinDeltaExpansion.class);
         for (var integral: expansion.integrators)
             this.processIntegral(integral);
+        this.retainStarJoinInputs(join, expansion.integrators);
         for (var star: expansion.joins) {
             for (var op : star.joins)
                 this.processJoin(op);
@@ -1181,6 +1223,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         StarJoinFilterMapDeltaExpansion expansion = expanded.to(StarJoinFilterMapDeltaExpansion.class);
         for (var integral: expansion.integrators)
             this.processIntegral(integral);
+        this.retainStarJoinInputs(join, expansion.integrators);
         for (var star: expansion.joins) {
             for (var op : star.joins)
                 this.processJoin(op);

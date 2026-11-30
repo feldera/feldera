@@ -559,21 +559,26 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
      * aggregates. */
     static final List<String> STAR_COLUMNS = List.of("j", "k", "t", "a1", "a2", "a3", "a4");
 
-    /** Views with several aggregates give the same output with and without LATENESS on t. */
-    @Test
-    public void starJoinsSameOutputWithoutLateness() {
-        TablePair<Left> pair = new TablePair<>("STAR", true, Left.class, Set.of("t"), LATENESS);
+    /** The differential program of {@code views} over the tables of {@code pair}. */
+    static String starProgram(TablePair<Left> pair, List<StarView> views) {
         StringBuilder sql = new StringBuilder();
         sql.append(pair.create("LATE_", true)).append(pair.create("PLAIN_", false));
         for (String prefix : TablePair.PREFIXES) {
             List<String> branches = new ArrayList<>();
-            for (StarView view : STAR_VIEWS)
-                branches.add(view.over(prefix + "STAR"));
+            for (StarView view : views)
+                branches.add(view.over(prefix + pair.name));
             sql.append("CREATE LOCAL VIEW ").append(prefix).append("ALL AS ")
                     .append(String.join("\nUNION ALL ", branches)).append(";\n");
         }
         sql.append(DifferentialTester.differenceView(STAR_COLUMNS));
-        var tester = new DifferentialTester(this.getCCS(sql.toString()), List.of(pair), STAR_COLUMNS);
+        return sql.toString();
+    }
+
+    /** Views with several aggregates give the same output with and without LATENESS on t. */
+    @Test
+    public void starJoinsSameOutputWithoutLateness() {
+        TablePair<Left> pair = new TablePair<>("STAR", true, Left.class, Set.of("t"), LATENESS);
+        var tester = new DifferentialTester(this.getCCS(starProgram(pair, STAR_VIEWS)), List.of(pair), STAR_COLUMNS);
         // No waterline yet: groups of one and of several rows, and a NULL t
         List<Record> lefts = new ArrayList<>();
         for (Record row : INITIAL)
@@ -592,6 +597,51 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
         // Move the waterline to 190, then change the groups again after the second compaction
         tester.insert(new Left(9, 200, 0));
         tester.insert(Set.of("STAR"), new Left(0, 195, 29), new Left(0, 195, 30));
+    }
+
+    /** 40 rounds of changes near the waterline of {@code pair}, each in steps of their own, so
+     * that the compaction after each step prunes the integrals many times.  A round moves
+     * the waterline, adds a row to the newest group of t and a row between the waterline and the
+     * newest row, and in every second round deletes the latter. */
+    static void manySteps(DifferentialTester tester, String pair) {
+        Set<String> reach = Set.of(pair);
+        for (int i = 0; i < 40; i++) {
+            int newest = 300 + 7 * i;
+            // Moves the waterline to newest - LATENESS
+            tester.insert(reach, new Left(i % 3, newest, i));
+            Left old = new Left((i + 1) % 3, newest - 9 + (i % 5), 100 + i);
+            tester.insert(reach, new Left((i + 2) % 3, newest, 200 + i), old);
+            if (i % 2 == 0)
+                tester.delete(reach, old);
+        }
+    }
+
+    /** Views with several aggregates give the same output with and without LATENESS on t
+     * after many steps. */
+    @Test
+    public void starJoinsSameOutputAfterManySteps() {
+        TablePair<Left> pair = new TablePair<>("STAR", true, Left.class, Set.of("t"), LATENESS);
+        var tester = new DifferentialTester(this.getCCS(starProgram(pair, STAR_VIEWS)), List.of(pair), STAR_COLUMNS);
+        manySteps(tester, pair.name);
+    }
+
+    /** A view with three window aggregates over table S, which compiles to a star join of the
+     * rows and the three rolling aggregates.  The inputs of this star join have no GC operator
+     * of their own; the star join gives each input a RetainKeys. */
+    static final StarView WINDOWS = new StarView("windows",
+            "SELECT 'windows' AS j, CAST(k AS VARCHAR) AS k, CAST(t AS VARCHAR) AS t, " +
+            "CAST(SUM(v) OVER (PARTITION BY k ORDER BY t RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS VARCHAR) AS a1, " +
+            "CAST(SUM(v) OVER (PARTITION BY k ORDER BY t RANGE BETWEEN 20 PRECEDING AND CURRENT ROW) AS VARCHAR) AS a2, " +
+            "CAST(SUM(v) OVER (PARTITION BY k ORDER BY t RANGE BETWEEN 50 PRECEDING AND CURRENT ROW) AS VARCHAR) AS a3, " +
+            "CAST(v AS VARCHAR) AS a4 FROM S");
+
+    /** A view with several window aggregates gives the same output with and without LATENESS
+     * on t after many steps. */
+    @Test
+    public void starJoinOfWindowsSameOutputAfterManySteps() {
+        TablePair<Left> pair = new TablePair<>("WINDOWS", false, Left.class, Set.of("t"), LATENESS);
+        var tester = new DifferentialTester(this.getCCS(starProgram(pair, List.of(WINDOWS))), List.of(pair), STAR_COLUMNS);
+        manySteps(tester, pair.name);
     }
 
     /** The GC operators of each star view: K is a RetainKeys operator, N a RetainNValues operator. */
