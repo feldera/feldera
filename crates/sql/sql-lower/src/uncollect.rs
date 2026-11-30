@@ -69,9 +69,9 @@ pub(super) fn lower(
         TypeKind::Array { element, .. }
             if !matches!(types.types[element.0 as usize].kind, TypeKind::Row { .. }) =>
         {
-            (vec![element], "`col_0`")
+            (vec![element], &["col_0"][..])
         }
-        TypeKind::Map { key, value } if !ordinality => (vec![key, value], "`KEY`, `VALUE`"),
+        TypeKind::Map { key, value } if !ordinality => (vec![key, value], &["KEY", "VALUE"][..]),
         _ => {
             return Err(Error(
                 "expected an array of scalar elements or a map".into(),
@@ -111,15 +111,10 @@ pub(super) fn lower(
     let child_text = child.origin["text"]
         .as_str()
         .ok_or_else(|| Error("missing UNNEST input description".into()))?;
-    let (modifier, digest_modifier, sql_modifier, ordinal_column) = if *ordinality {
-        (
-            "(withOrdinality=[true])",
-            ",withOrdinality=true",
-            " WITH ORDINALITY",
-            ", `ORDINALITY`",
-        )
+    let (modifier, digest_modifier) = if *ordinality {
+        ("(withOrdinality=[true])", ",withOrdinality=true")
     } else {
-        ("", "", "", "")
+        ("", "")
     };
     let (text, sql, select, digest_modifier) = if !passthrough.is_empty() {
         let indices = passthrough
@@ -148,17 +143,16 @@ pub(super) fn lower(
             "Uncollect{modifier}\n  {}",
             child_text.replace('\n', "\n  ")
         );
-        let sql = if input_name == "LogicalValues" {
-            text.clone()
+        let (sql, select) = if input_name == "LogicalValues" {
+            (text.clone(), None)
         } else {
             let sql = child.origin["sql"]
                 .as_str()
                 .ok_or_else(|| Error("missing UNNEST input SQL".into()))?;
-            format!(
-                "SELECT *\nFROM UNNEST(({sql})){sql_modifier} AS `t0` ({aliases}{ordinal_column})"
-            )
+            let select = crate::select_sql::SelectSql::unnest(sql, aliases, *ordinality);
+            (select.render_sql(schema, false)?, Some(select))
         };
-        (text, sql, None, digest_modifier.into())
+        (text, sql, select, digest_modifier.into())
     };
     let id = ids.relation(root);
     let origin = json!({"id":id,"relId":id,"planId":ids.plan(root)?,"tableScan":false,

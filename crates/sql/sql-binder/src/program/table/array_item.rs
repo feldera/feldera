@@ -27,8 +27,10 @@ fn array_operand(
     tokens: &DeclarationTokens<'_>,
 ) -> Result<(TableOperand, String, String), Failure> {
     let (inner, enclosing) = without_parentheses(expr);
-    if let Expr::Array(a) = inner {
-        return array::LiteralArray::parse(a)?.table_operand(
+    if let Expr::Array(a) = inner
+        && let Ok(literals) = array::LiteralArray::parse(a)
+    {
+        return literals.table_operand(
             &mut program.table.type_table,
             tokens.scalar_array_position(inner, enclosing)?,
         );
@@ -38,8 +40,9 @@ fn array_operand(
     {
         return Ok((TableOperand::Null(ty), sql.pretty, sql.diagnostic));
     }
-    let (field, pretty, diagnostic) = references.bind(expr)?;
-    Ok((TableOperand::Column(field), pretty, diagnostic))
+    let (array, pretty, diagnostic) =
+        super::bind_operand(program, expr, references, tokens)?.expression;
+    Ok((array.into(), pretty, diagnostic))
 }
 
 fn index_operand(

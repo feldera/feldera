@@ -384,6 +384,9 @@ fn bind_query(
         crate::SetExpr::Select(select) if unnest::is_input(select) => {
             unnest::bind(program, select, tokens, &names.types)
         }
+        crate::SetExpr::Select(select) if table::exists::projected::matches(select) => {
+            table::exists::projected::bind(program, select, tokens, names, depth + 1)
+        }
         crate::SetExpr::Select(select) if table::join::is_join(select) => {
             table::join::bind(program, select, tokens, names, depth + 1)
         }
@@ -602,6 +605,9 @@ fn constant_operand(
     let (tokens, aliases) = (scope.tokens, scope.aliases);
     let fold = matches!(batch, ConstantFolding::Enabled(_));
     use sqlparser_064::ast::Spanned;
+    if let Some(operand) = array::empty_cast::bind(program, aliases, expr, tokens)? {
+        return Ok(operand);
+    }
     if let Some(operand) = table::constant_case(program, scope, expr, batch)? {
         return Ok(operand);
     }

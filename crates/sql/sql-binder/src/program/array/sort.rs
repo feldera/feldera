@@ -4,7 +4,7 @@ use crate::{
     Expr, Failure, Value,
     program::{
         ConstantOperand, graph,
-        graph::{ProjectInput, ProjectValue, TableOperand},
+        graph::{ProjectValue, TableOperand},
         literal::{Cell, is_null_literal},
         source::{DeclarationTokens, SqlDisplay},
         table::ProjectionExpression,
@@ -243,13 +243,13 @@ pub(in crate::program) fn over_table(
     args: &[&Expr],
     tokens: &DeclarationTokens,
     position: Coordinates,
-    column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
+    bind: impl Fn(&mut Program, &Expr) -> Result<(ProjectValue, String, String), Failure>,
     resolve: impl FnOnce(&mut Program, &Expr) -> Result<TypeId, Failure>,
 ) -> Result<ProjectionExpression, Failure> {
     let (arg, flag) = arguments(args, tokens, &position)?;
     let (inner, enclosing) = without_parentheses(arg);
     let mut foldable = None;
-    let (input, pretty, diagnostic) = if let Expr::Array(array) = inner {
+    let (input, pretty, diagnostic): (TableOperand, _, _) = if let Expr::Array(array) = inner {
         let array = LiteralArray::parse(array)?;
         let (ty, elements) = array.typed_elements(&mut program.table.type_table)?;
         let source = ObjectPosition::user(tokens.scalar_array_position(inner, enclosing)?);
@@ -265,8 +265,8 @@ pub(in crate::program) fn over_table(
             array.render(false, true)?,
         )
     } else {
-        let (input, pretty, diagnostic) = column(arg)?;
-        (TableOperand::Column(input), pretty, diagnostic)
+        let (input, pretty, diagnostic) = bind(program, arg)?;
+        (input.into(), pretty, diagnostic)
     };
     let ty = input.ty();
     let direction = direction(program, ty, flag, tokens, &position, resolve)?;

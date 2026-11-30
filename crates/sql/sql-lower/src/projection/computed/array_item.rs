@@ -1,8 +1,8 @@
 //! SQL array reads borrow the collection and return a nullable element.
 use super::{Computed, Operand};
 use crate::{
-    closure::ExpressionInputs, projection::array::ArrayArgument, source_table::Ids,
-    view::reference, Error,
+    Error, closure::ExpressionInputs, projection::array::ArrayArgument, source_table::Ids,
+    view::reference,
 };
 use feldera_sql_ir::BinaryOp;
 use feldera_sql_rel_model::{
@@ -66,15 +66,21 @@ impl ArrayItem {
     ) -> Result<Value, Error> {
         let mut array = self.array.lower(ids, row, false)?;
         let ty = if let ArrayArgument::Column(i) = self.array {
-            let element = row.array_element_type(i)?;
             if self.nullable_element {
-                reference(element)?
+                row.array_element_type(i)?
             } else {
                 computed.result.node(ids)
             }
         } else if self.nullable_element {
             // The result defines the type before the constructor refers to it.
-            let element = &mut array["type"]["typeArgs"][0];
+            // The lambda variable owns its reference type and its pointee.
+            let array_type = match self.array {
+                ArrayArgument::LambdaParameter(_) => &mut array["expression"]["type"]["type"],
+                _ => &mut array["type"],
+            };
+            let element = array_type.pointer_mut("/typeArgs/0").ok_or_else(|| {
+                Error("expected the array element type in the subscript operand".into())
+            })?;
             let reference = reference(element)?;
             std::mem::replace(element, reference)
         } else {

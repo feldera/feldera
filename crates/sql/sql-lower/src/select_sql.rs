@@ -27,6 +27,12 @@ pub(super) struct SelectSql {
 #[derive(Clone)]
 enum FromClause {
     Sql(String),
+    Unnest {
+        input: String,
+        modifier: &'static str,
+        aliases: String,
+        suffix: String,
+    },
     Wrapped {
         columns: String,
         input: Box<FromClause>,
@@ -46,6 +52,15 @@ impl FromClause {
     fn render(&self, offset: usize) -> String {
         match self {
             Self::Sql(sql) => sql.clone(),
+            Self::Unnest {
+                input,
+                modifier,
+                aliases,
+                suffix,
+            } => format!(
+                "FROM UNNEST(({input})){modifier} AS `{}` ({aliases}){suffix}",
+                table_alias(1 + offset)
+            ),
             Self::Wrapped {
                 columns,
                 input,
@@ -61,7 +76,9 @@ impl FromClause {
 
     fn push_str(&mut self, text: &str) {
         match self {
-            Self::Sql(sql) | Self::Wrapped { suffix: sql, .. } => sql.push_str(text),
+            Self::Sql(sql)
+            | Self::Wrapped { suffix: sql, .. }
+            | Self::Unnest { suffix: sql, .. } => sql.push_str(text),
         }
     }
 }
@@ -98,30 +115,71 @@ impl SelectSql {
 
     pub(super) fn joined(
         from: String,
-        inputs: [(&CatalogSchema, &str); 2],
+        columns: Vec<(String, String)>,
         aliases: usize,
         offset: usize,
+        has_lateral: bool,
     ) -> Self {
-        let mut expressions = Vec::new();
-        for (schema, alias) in inputs {
-            for column in &schema.columns {
-                expressions.push(SqlExpression {
-                    text: format!("`{alias}`.{}", projection::quote(&column.name.name)),
-                    precedence: u8::MAX,
-                    qualified_column: Some(column.name.name.clone()),
-                });
-            }
-        }
         Self {
-            expressions,
+            expressions: columns
+                .into_iter()
+                .map(|(text, name)| SqlExpression {
+                    text,
+                    precedence: u8::MAX,
+                    qualified_column: Some(name),
+                })
+                .collect(),
             from: FromClause::Sql(from),
             grouped: false,
             joined: true,
             has_join: true,
-            has_lateral: false,
+            has_lateral,
             offset,
-            // A join exposes its input aliases. It introduces no alias of its own.
+            // Calcite allocates aliases for join operands but not the join itself.
             aliases: aliases - 1,
+        }
+    }
+
+    pub(super) fn join_columns(&self) -> Result<Vec<(String, String)>, Error> {
+        self.expressions
+            .iter()
+            .map(|col| {
+                Ok((
+                    col.text.clone(),
+                    col.qualified_column
+                        .clone()
+                        .ok_or_else(|| Error("expected a named join column".into()))?,
+                ))
+            })
+            .collect()
+    }
+    pub(super) fn unnest(input: &str, columns: &[&str], ordinality: bool) -> Self {
+        let names = columns
+            .iter()
+            .copied()
+            .chain(ordinality.then_some("ORDINALITY"));
+        let expressions = names
+            .clone()
+            .map(|name| SqlExpression {
+                text: projection::quote(name),
+                precedence: u8::MAX,
+                qualified_column: None,
+            })
+            .collect();
+        Self {
+            expressions,
+            from: FromClause::Unnest {
+                input: input.into(),
+                modifier: if ordinality { " WITH ORDINALITY" } else { "" },
+                aliases: names.map(projection::quote).collect::<Vec<_>>().join(", "),
+                suffix: String::new(),
+            },
+            grouped: false,
+            joined: false,
+            has_join: false,
+            has_lateral: false,
+            offset: 0,
+            aliases: 1,
         }
     }
 
@@ -151,16 +209,16 @@ impl SelectSql {
         }
     }
 
-    pub(super) fn derived(sql: &str, schema: &CatalogSchema) -> Self {
+    pub(super) fn derived(sql: &str, schema: &CatalogSchema, alias: usize) -> Self {
         Self {
             expressions: names(schema),
-            from: FromClause::Sql(format!("FROM ({sql}) AS `t`")),
+            from: FromClause::Sql(format!("FROM ({sql}) AS `{}`", table_alias(alias))),
             grouped: false,
             joined: false,
             has_join: false,
             has_lateral: false,
             offset: 0,
-            aliases: 1,
+            aliases: alias + 1,
         }
     }
 

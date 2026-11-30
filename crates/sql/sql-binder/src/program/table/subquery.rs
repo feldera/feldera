@@ -34,6 +34,9 @@ pub(in crate::program) fn bind_derived(
     if !joins.is_empty() {
         return Err(unsupported("expected a single derived query"));
     }
+    if super::aggregate::expressions::needed(select) {
+        return super::aggregate::expressions::bind(program, select, tokens, names, depth);
+    }
     let (qualifier, from, mut query) = bind_input(program, relation, tokens, names, depth)?;
     project(program, select, tokens, &qualifier, from, &mut query, names)?;
     query.kind = "SELECT";
@@ -188,7 +191,7 @@ pub(super) fn project(
     let copied_select = crate::program::literal::has_supplementary_string(select);
     let mut fields = match &mut aggregate {
         Some(aggregate) => std::mem::take(&mut aggregate.projection),
-        None if !groups.is_empty() || matches!(select.distinct, Some(Distinct::Distinct)) => {
+        None if !groups.is_empty() => {
             return Err(unsupported(
                 "grouping a derived query without aggregate calls",
             ));
@@ -203,6 +206,7 @@ pub(super) fn project(
             tokens,
         )?,
     };
+    let distinct = aggregate.is_none() && matches!(select.distinct, Some(Distinct::Distinct));
     let scope = super::ColumnReferences::validated(&columns, qualifier);
     let mut outer_warnings =
         crate::program::equality::comparisons(select, &program.table.type_table, tokens, |expr| {
@@ -224,6 +228,14 @@ pub(super) fn project(
         .iter()
         .map(|f| (f.name.clone(), f.value.ty()))
         .collect();
+    if distinct {
+        query.warnings.extend(crate::program::equality::distinct(
+            &program.table.type_table,
+            select,
+            &query.fields,
+            tokens,
+        )?);
+    }
     let hint = || -> Result<Hint, Failure> {
         Ok(Hint {
             name: "alias".into(),
@@ -271,6 +283,9 @@ pub(super) fn project(
                 fields.iter().map(|f| &f.value),
             )
         };
+        if distinct {
+            distinct_rows(program, query);
+        }
         query.projection_history = Default::default();
         return Ok(());
     }
@@ -283,6 +298,7 @@ pub(super) fn project(
                 | Properties::Scan { .. }
                 | Properties::Filter { .. }
                 | Properties::Join { .. }
+                | Properties::Set { .. }
                 | Properties::Values { .. }
         ) {
             return Err(unsupported(
@@ -402,7 +418,26 @@ pub(super) fn project(
     {
         program.producers.relations[relation].row = row;
     }
+    if distinct {
+        distinct_rows(program, query);
+    }
     Ok(())
+}
+
+fn distinct_rows(program: &mut Program, query: &mut BoundQuery) {
+    let input = query.relation;
+    query.projection_history.attach(program, input);
+    let input_row = program.producers.relations[input as usize].row;
+    let row = crate::program::projected_row(program, &query.fields);
+    query.relation = crate::program::graph::append_aggregate_on(
+        program,
+        input,
+        row,
+        input_row,
+        (0..query.fields.len() as u32).collect(),
+        vec![],
+    );
+    query.projection_history = Default::default();
 }
 
 pub(super) fn selects_filtered_join(input: &TableFactor) -> bool {

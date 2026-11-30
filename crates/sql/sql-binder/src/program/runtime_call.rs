@@ -374,7 +374,7 @@ pub(super) fn over_columns(
         if matches!(expr, Expr::Case { .. })
             || matches!(
                 function,
-                ColumnFunction::Runtime(op) if op.searches_array()
+                ColumnFunction::Runtime(op) if op.searches_array() || op == RuntimeFunction::ArrayFlatten
             ) && (matches!(expr, Expr::BinaryOp { .. } | Expr::Function(_))
                 || matches!(expr, Expr::Array(_) | Expr::Cast { .. })
                     && !super::table::closed::is_closed(expr)

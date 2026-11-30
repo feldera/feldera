@@ -6,18 +6,18 @@ mod residual;
 use predicate::{KeyNulls, Predicate};
 
 use super::{
+    Error,
     projection::{expressions, input_schema, quote},
     select_sql::SelectSql,
-    source_table::{expression_range, range, Ids, RowLayout},
+    source_table::{Ids, RowLayout, expression_range, range},
     view::{Query, Stream},
-    Error,
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
     input_producers::RelationForm,
     relation_properties::{JoinKind, Properties},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -133,51 +133,86 @@ fn render(
     };
     // A filtered scan occupies a derived-table alias before the join names it.
     let mut aliases = offset;
-    let mut from_input =
-        |relation: u32, schema: &CatalogSchema| -> Result<(String, String), Error> {
-            let form = program.producers.relations[relation as usize].form;
-            let input = query.producer(relation)?;
-            let sql = input.origin["sql"]
-                .as_str()
-                .ok_or_else(|| Error("missing join input SQL".into()))?;
-            let sql = match form {
-                RelationForm::LogicalFilter
-                | RelationForm::LogicalProject
-                | RelationForm::LogicalAggregate => {
-                    let select = query.select_in_scope(relation, schema, aliases)?;
-                    let sql = if form == RelationForm::LogicalFilter {
-                        select.render_sql(schema, false)?
-                    } else {
-                        select.derived_projection(schema)?
-                    };
-                    aliases += select.alias_count();
-                    format!("({sql})")
+    let mut has_lateral = false;
+    let mut from_input = |relation: u32,
+                          schema: &CatalogSchema,
+                          right_input: bool|
+     -> Result<(String, Vec<(String, String)>), Error> {
+        let form = program.producers.relations[relation as usize].form;
+        let input = query.producer(relation)?;
+        let sql = input.origin["sql"]
+            .as_str()
+            .ok_or_else(|| Error("missing join input SQL".into()))?;
+        if form == RelationForm::LogicalJoin {
+            let nested = query.select_in_scope(relation, schema, aliases)?;
+            aliases += nested.alias_count() + 1;
+            has_lateral |= nested.has_lateral;
+            let columns = nested.join_columns()?;
+            let from = nested.render_sql(schema, false)?;
+            let from = from
+                .strip_prefix("SELECT *\nFROM ")
+                .ok_or_else(|| Error("missing nested join SQL".into()))?;
+            return Ok((
+                if right_input {
+                    format!("({from})")
+                } else {
+                    from.to_owned()
+                },
+                columns,
+            ));
+        }
+        let sql = match form {
+            RelationForm::LogicalFilter
+            | RelationForm::LogicalProject
+            | RelationForm::LogicalWindow
+            | RelationForm::Uncollect
+            | RelationForm::LogicalAggregate => {
+                let select = query.select_in_scope(relation, schema, aliases)?;
+                has_lateral |= select.has_lateral;
+                let sql = if form == RelationForm::LogicalFilter {
+                    select.render_sql(schema, false)?
+                } else {
+                    select.derived_projection(schema)?
+                };
+                aliases += select.alias_count();
+                format!("({sql})")
+            }
+            form if form.set_kind().is_some() => {
+                if let Some(select) = &input.select {
+                    aliases += select.alias_count().saturating_sub(1);
                 }
-                RelationForm::LogicalValues => format!("({sql})"),
-                RelationForm::LogicalTableScan => sql
-                    .strip_prefix("SELECT *\nFROM ")
-                    .ok_or_else(|| Error("missing join table name".into()))?
-                    .into(),
-                _ => return Err(Error("unsupported relational input below the join".into())),
-            };
-            let alias = super::select_sql::table_alias(aliases);
-            aliases += 1;
-            Ok((format!("{sql} AS `{alias}`"), alias))
+                format!("({sql})")
+            }
+            RelationForm::LogicalValues => format!("({sql})"),
+            RelationForm::LogicalTableScan => sql
+                .strip_prefix("SELECT *\nFROM ")
+                .ok_or_else(|| Error("missing join table name".into()))?
+                .into(),
+            _ => return Err(Error("unsupported relational input below the join".into())),
         };
-    let (left_sql, l) = from_input(*left, lhs)?;
-    let (right_sql, r) = from_input(*right, rhs)?;
-    let keyword = kind.to_ascii_uppercase();
-    let predicate = Predicate::read(program, root, lhs.columns.len(), |index| {
-        let (schema, alias, i) = if index < lhs.columns.len() {
-            (lhs, &l, index)
-        } else {
-            (rhs, &r, index - lhs.columns.len())
-        };
-        let field = schema
+        let alias = super::select_sql::table_alias(aliases);
+        aliases += 1;
+        let columns = schema
             .columns
+            .iter()
+            .map(|c| {
+                (
+                    format!("`{alias}`.{}", quote(&c.name.name)),
+                    c.name.name.clone(),
+                )
+            })
+            .collect();
+        Ok((format!("{sql} AS `{alias}`"), columns))
+    };
+    let (left_sql, mut columns) = from_input(*left, lhs, false)?;
+    let (right_sql, right_columns) = from_input(*right, rhs, true)?;
+    columns.extend(right_columns);
+    let keyword = kind.to_ascii_uppercase();
+    let predicate = Predicate::read(program, root, lhs.columns.len(), |i| {
+        columns
             .get(i)
-            .ok_or_else(|| Error("join field outside input".into()))?;
-        Ok(format!("`{alias}`.{}", quote(&field.name.name)))
+            .map(|(sql, _)| sql.clone())
+            .ok_or_else(|| Error("join field outside input".into()))
     })?;
     let from = if kind == "inner" && predicate.is_unconditional() {
         format!("FROM {left_sql},\n{right_sql}")
@@ -188,7 +223,7 @@ fn render(
         )
     };
     Ok((
-        SelectSql::joined(from, [(lhs, &l), (rhs, &r)], aliases - offset, offset),
+        SelectSql::joined(from, columns, aliases - offset, offset, has_lateral),
         predicate,
     ))
 }

@@ -356,7 +356,8 @@ pub(super) fn projection(
                 .into_scalar(&mut program.table.type_table)
         }
         Expr::BinaryOp { left, op, right } => {
-            let bound = arithmetic.infix(types, [left, right], op, column, enclosing)?;
+            let bound =
+                arithmetic.infix_in_scope(program, [left, right], op, references, enclosing)?;
             evaluation_failed = bound.evaluation_failed;
             reduced = bound.reduced;
             before_evaluation = bound.before_evaluation;
@@ -372,6 +373,14 @@ pub(super) fn projection(
             let name = name.to_ascii_uppercase();
             if name == "NULLIF" {
                 super::coalesce::null_if(
+                    program,
+                    &arguments,
+                    references,
+                    tokens,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
+            } else if name == "ARRAY_FILTER" {
+                super::array_filter::bind(
                     program,
                     &arguments,
                     references,
@@ -401,7 +410,7 @@ pub(super) fn projection(
                 (
                     ProjectValue::Call {
                         registry: crate::frel::FELDERA,
-                        key: "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$NowFunction#now",
+                        key: feldera_sql_rel_model::operators::NOW_KEY,
                         ty,
                         arguments: vec![],
                         position: ObjectPosition::user(
@@ -509,7 +518,9 @@ pub(super) fn projection(
                     &arguments,
                     tokens,
                     tokens.call_position(function.name.span(), enclosing)?,
-                    column,
+                    |p, expr| {
+                        super::bind_operand(p, expr, references, tokens).map(|v| v.expression)
+                    },
                     |p, expr| {
                         super::bind_field(p, expr, None, references, tokens, ordinal)
                             .map(|field| field.value.ty())
@@ -522,19 +533,27 @@ pub(super) fn projection(
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));
                 };
-                let (input, pretty, diagnostic) = column(arg)?;
-                if !matches!(
-                    types.types[input.ty.0 as usize].kind,
-                    TypeKind::Array { .. }
-                ) {
-                    return Err(unsupported("expected an ARRAY column"));
+                if super::closed::is_closed(arg) {
+                    return super::closed::projection(
+                        program,
+                        expression,
+                        tokens,
+                        crate::program::array::Context::Projection,
+                    )
+                    .map(|p| p.into_field(ordinal, alias));
                 }
-                let ty = crate::program::array::transform_result_type(operation, types, input.ty)?;
+                let (input, pretty, diagnostic) =
+                    super::bind_operand(program, arg, references, tokens)?.expression;
+                let ty = crate::program::array::transform_result_type(
+                    operation,
+                    &mut program.table.type_table,
+                    input.ty(),
+                )?;
                 (
                     ProjectValue::Call {
                         registry: CALCITE,
                         key: operation.key(),
-                        arguments: vec![TableOperand::Column(input)],
+                        arguments: vec![input.into()],
                         ty,
                         position: ObjectPosition::user(
                             tokens.call_position(function.name.span(), enclosing)?,

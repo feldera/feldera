@@ -113,14 +113,19 @@ impl Call {
         };
         matches!(
             call.name.to_string().to_ascii_uppercase().as_str(),
-            "SUM" | "AVG" | "COUNT" | "MIN" | "MAX" | "BOOL_OR" | "BOOL_AND"
+            "SUM" | "AVG" | "COUNT" | "MIN" | "MAX" | "BOOL_OR" | "BOOL_AND" | "ARRAY_AGG"
         )
         .then_some(call)
     }
 
     fn transport(&self, program: &mut Program) -> Aggregate {
         let object = OperatorObject::Builtin {
-            registry: CALCITE.into(),
+            registry: if self.key == feldera_sql_rel_model::operators::ARRAY_AGG_KEY {
+                feldera_sql_rel_model::operators::INTERNAL_REGISTRY
+            } else {
+                CALCITE
+            }
+            .into(),
             registry_version: "1".into(),
             key: self.key.into(),
         };
@@ -280,6 +285,7 @@ impl BoundAggregate {
                 "SUM" => "SqlStdOperatorTable.SUM",
                 "AVG" => "SqlStdOperatorTable.AVG",
                 "COUNT" => "SqlStdOperatorTable.COUNT",
+                "ARRAY_AGG" => feldera_sql_rel_model::operators::ARRAY_AGG_KEY,
                 "MIN" => "SqlStdOperatorTable.MIN",
                 "MAX" => "SqlStdOperatorTable.MAX",
                 "BOOL_OR" => "SqlLibraryOperators.BOOL_OR",
@@ -725,6 +731,12 @@ fn result_type(
         };
         let mut result = program.table.type_table.types[input.0 as usize].clone();
         match (&mut result.kind, name) {
+            (kind, "ARRAY_AGG") => {
+                *kind = TypeKind::Array {
+                    element: input,
+                    cardinality: feldera_sql_rel_model::types::Cardinality::Unbounded,
+                }
+            }
             (TypeKind::Boolean {}, "BOOL_OR" | "BOOL_AND") => {}
             (TypeKind::Integer { .. }, "SUM" | "MIN" | "MAX" | "AVG")
             | (TypeKind::Decimal { .. }, "AVG") => {}

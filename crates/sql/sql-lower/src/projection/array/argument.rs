@@ -1,7 +1,10 @@
 use super::{ArrayConstructor, EmptyArrayCast};
-use crate::projection::{array_transform::ArrayCall, computed::Computed};
+use crate::projection::{
+    array_transform::ArrayCall,
+    computed::{Computed, LambdaParameter},
+};
 use crate::{
-    closure::ExpressionInputs, projection::literal::ProjectedLiteral, source_table::Ids, Error,
+    Error, closure::ExpressionInputs, projection::literal::ProjectedLiteral, source_table::Ids,
 };
 use feldera_sql_rel_model::{
     expression_objects::ObjectKind, expressions::ExprId, operators::OperatorObject,
@@ -11,6 +14,7 @@ use serde_json::Value;
 
 pub(in crate::projection) enum ArrayArgument {
     Column(usize),
+    LambdaParameter(Box<LambdaParameter>),
     Literal(Box<ProjectedLiteral>),
     Constructor(Box<ArrayConstructor>),
     EmptyCast(Box<EmptyArrayCast>),
@@ -32,6 +36,9 @@ impl ArrayArgument {
     ) -> Result<Self, Error> {
         let expr = &program.expressions.expressions[id.0 as usize];
         Ok(match expr.kind {
+            ObjectKind::LambdaRef { .. } => {
+                Self::LambdaParameter(Box::new(LambdaParameter::resolve(program, id)?))
+            }
             ObjectKind::InputRef { object } => {
                 Self::Column(program.table.objects[object.0 as usize].field as usize)
             }
@@ -65,6 +72,7 @@ impl ArrayArgument {
 
     pub(in crate::projection) fn digest(&self) -> String {
         match self {
+            Self::LambdaParameter(p) => p.name.clone(),
             Self::Computed(call) => call.digest(),
             Self::Column(i) => format!("${i}"),
             Self::Literal(lit) => lit.digest.clone(),
@@ -79,6 +87,7 @@ impl ArrayArgument {
         column: &dyn Fn(usize) -> Result<String, Error>,
     ) -> Result<String, Error> {
         match self {
+            Self::LambdaParameter(p) => Ok(crate::projection::quote(&p.name)),
             Self::Computed(call) => call.sql(&|i, _| column(i)),
             Self::Column(i) => column(*i),
             Self::Literal(lit) => Ok(lit.value.sql.clone()),
@@ -95,6 +104,7 @@ impl ArrayArgument {
         owned: bool,
     ) -> Result<Value, Error> {
         match self {
+            Self::LambdaParameter(p) => p.read(ids, owned),
             Self::Computed(call) => call.lower(ids, row),
             Self::Column(i) if owned => row.read_cloned(ids, *i),
             Self::Column(i) => row.read(ids, *i),

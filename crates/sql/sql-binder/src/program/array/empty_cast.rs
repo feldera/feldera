@@ -37,8 +37,9 @@ pub(in crate::program) fn bind(
     let Expr::Function(function) = operand else {
         return Ok(None);
     };
-    let (name, args) = scalar_args(function)?;
-    if !name.eq_ignore_ascii_case("ARRAY") || !args.is_empty() {
+    if !crate::local_name(&function.name).is_ok_and(|name| name.value.eq_ignore_ascii_case("ARRAY"))
+        || !scalar_args(function)?.1.is_empty()
+    {
         return Ok(None);
     }
     let types = &mut program.table.type_table;

@@ -5,16 +5,16 @@ mod permutation;
 use coercion::SetCoercions;
 
 use super::{
-    source_table::{range, Ids},
-    view::{Query, Stream},
     Error,
+    source_table::{Ids, range},
+    view::{Query, Stream},
 };
 use feldera_sql_ir::{Circuit, NodeId, OperatorKind as Op, OutputPort};
-use feldera_sql_opt::{stream_multiplicities, Multiplicities};
+use feldera_sql_opt::{Multiplicities, stream_multiplicities};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, input_producers::SetKind, relation_properties::Properties,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::rc::Rc;
 
 pub(super) fn lower(
@@ -86,14 +86,13 @@ pub(super) fn lower(
             .nested_set_sql
             .insert(relation, named_sql.join(&separator));
     }
-    let origin = set_origin(
-        kind,
-        &inputs,
-        all,
-        id,
-        ids.plan(relation)?,
-        sql.join(&separator),
-    )?;
+    let sql = sql.join(&separator);
+    let aliases = inputs
+        .iter()
+        .map(|input| input.select.as_ref().map_or(1, |s| s.alias_count() + 1))
+        .sum();
+    let select = super::select_sql::SelectSql::derived(&sql, schema, aliases);
+    let origin = set_origin(kind, &inputs, all, id, ids.plan(relation)?, sql)?;
     let distinct_inputs = !all && kind != SetKind::Union;
     let needs_cast = schemas.iter().any(|input| {
         input
@@ -143,7 +142,7 @@ pub(super) fn lower(
     let output = writer.combine(kind, all, &mut operands)?;
     checkpoint["next_generated_name"] = operands.generated.into();
     Ok(Stream {
-        select: None,
+        select: Some(select),
         operator: output.id.into(),
         output_type: json!({"node":output.ty}),
         relation: json!({"ref":id}),

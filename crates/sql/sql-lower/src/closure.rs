@@ -1,12 +1,12 @@
 //! A DBSP closure parameter borrows an anonymous tuple. Each field read has
 //! its own dereference node and shares the variable binding with other reads.
 use super::{
+    Error,
     source_table::{Ids, RowLayout},
     view::reference,
-    Error,
 };
 use feldera_sql_ir::{CircuitEditor, ExpressionId, Field, NodeId};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn edge(id: impl Into<NodeId>) -> Field {
     Field::Reference(id.into())
@@ -27,7 +27,8 @@ pub(super) fn located(
     Ok(edit.expression(id)?)
 }
 
-pub(super) struct RowParameter {
+pub(super) struct RowParameter<'a> {
+    arena: Option<&'a CircuitEditor>,
     name: String,
     ty: Value,
     tuple: Value,
@@ -45,11 +46,20 @@ pub(super) struct ParameterField {
     pub(super) null_type: bool,
 }
 
+pub(super) fn component_ref(mut ty: &Value, path: &[usize]) -> Result<Value, Error> {
+    for &part in path {
+        ty = ty["typeArgs"]
+            .get(part)
+            .ok_or_else(|| Error("missing collection type argument".into()))?;
+    }
+    reference(ty)
+}
+
 /// An expression reads fields by ordinal. A closure borrows a tuple, while a
 /// SQL function receives each argument by value.
 pub(crate) trait ExpressionInputs {
     fn field(&self, index: usize) -> Result<&ParameterField, Error>;
-    fn collection_argument_type(&self, index: usize, argument: usize) -> Result<&Value, Error>;
+    fn component_type(&self, index: usize, path: &[usize]) -> Result<Value, Error>;
     fn type_position<'a>(&'a self, ty: &'a Value) -> Option<&'a Value>;
     fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error>;
 
@@ -59,8 +69,8 @@ pub(crate) trait ExpressionInputs {
     fn field_nullable(&self, index: usize) -> Result<bool, Error> {
         Ok(self.field(index)?.nullable)
     }
-    fn array_element_type(&self, index: usize) -> Result<&Value, Error> {
-        self.collection_argument_type(index, 0)
+    fn array_element_type(&self, index: usize) -> Result<Value, Error> {
+        self.component_type(index, &[0])
     }
     fn read_owned(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
         if self.field(index)?.needs_clone {
@@ -78,7 +88,7 @@ pub(crate) trait ExpressionInputs {
     }
 }
 
-impl RowParameter {
+impl<'a> RowParameter<'a> {
     pub(super) fn new(ids: &mut Ids, layout: &RowLayout<'_>, ordinal: u64) -> Result<Self, Error> {
         let position = super::source_table::range(0, 0, 0, 0);
         let tuple = layout.tuple(ids, &position, true);
@@ -121,6 +131,7 @@ impl RowParameter {
         variable["type"] = reference(&ty)?;
         variable["variable"] = name.clone().into();
         Ok(Self {
+            arena: None,
             name,
             ty,
             tuple: tuple_ref,
@@ -133,7 +144,7 @@ impl RowParameter {
     /// Borrow a variable already allocated in the circuit arena. Join
     /// expressions number both inputs together, even in a right-input filter.
     pub(super) fn borrowed(
-        edit: &CircuitEditor,
+        edit: &'a CircuitEditor,
         path: ExpressionId,
         first_column: usize,
     ) -> Result<Self, Error> {
@@ -171,6 +182,7 @@ impl RowParameter {
             .ok_or_else(|| Error("expected a row variable".into()))?
             .to_owned();
         Ok(Self {
+            arena: Some(edit),
             name,
             ty: reference(ty.into()),
             tuple: reference(tuple),
@@ -187,7 +199,7 @@ impl RowParameter {
     }
 }
 
-impl ExpressionInputs for RowParameter {
+impl ExpressionInputs for RowParameter<'_> {
     fn field(&self, index: usize) -> Result<&ParameterField, Error> {
         self.fields
             .get(self.local_column(index)?)
@@ -207,10 +219,29 @@ impl ExpressionInputs for RowParameter {
         }
     }
 
-    fn collection_argument_type(&self, index: usize, argument: usize) -> Result<&Value, Error> {
-        self.ty["type"]["tupFields"][self.local_column(index)?]["typeArgs"]
-            .get(argument)
-            .ok_or_else(|| Error("expected a collection component in the parameter tuple".into()))
+    fn component_type(&self, index: usize, path: &[usize]) -> Result<Value, Error> {
+        if let Some(edit) = self.arena {
+            let id = self.field_type(index)?["node"]
+                .as_u64()
+                .ok_or_else(|| Error("missing parameter field type".into()))?;
+            let mut ty = NodeId::Inner(id);
+            for &part in path {
+                ty = *edit
+                    .node(ty)?
+                    .edges("typeArgs")?
+                    .get(part)
+                    .ok_or_else(|| Error("missing collection type argument".into()))?;
+            }
+            let NodeId::Inner(id) = ty else {
+                return Err(Error("expected inner collection type".into()));
+            };
+            Ok(json!({"node": id}))
+        } else {
+            component_ref(
+                &self.ty["type"]["tupFields"][self.local_column(index)?],
+                path,
+            )
+        }
     }
 
     fn read(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
@@ -233,7 +264,7 @@ impl ExpressionInputs for RowParameter {
     }
 }
 
-impl RowParameter {
+impl RowParameter<'_> {
     /// Tuple-cast reduction substitutes a separate variable path for each field.
     pub(super) fn read_cast_field(&mut self, ids: &mut Ids, index: usize) -> Result<Value, Error> {
         if index != 0 {

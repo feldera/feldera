@@ -102,6 +102,11 @@ impl VisitorMut for ExtractCalls<'_> {
     }
 }
 
+enum Input {
+    Table(crate::TableInput, u32),
+    Derived { relation: u32, from: QueryText },
+}
+
 pub(in crate::program::table) fn bind(
     program: &mut Program,
     select: &Select,
@@ -122,7 +127,48 @@ pub(in crate::program::table) fn bind(
             "expected ordinary grouping columns before a post-aggregate expression",
         ));
     }
-    let (table, schema, columns) = table::resolve_table(program, select)?;
+    let (source, qualifier, columns, mut input_warnings) =
+        if table::subquery::has_query_input(select) {
+            let (qualifier, from, mut child) = table::subquery::bind_input(
+                program,
+                &select.from[0].relation,
+                tokens,
+                names,
+                depth,
+            )?;
+            child.projection_history.attach(program, child.relation);
+            let hint = feldera_sql_rel_model::relation_metadata::Hint {
+                name: "alias".into(),
+                position: tokens.relation_position(&select.from[0].relation)?,
+                inherit_path: vec![],
+                list: vec![qualifier.clone()],
+                options: vec![],
+            };
+            table::subquery::apply_derived_hint(
+                program,
+                child.relation,
+                hint,
+                table::subquery::selects_filtered_join(&select.from[0].relation),
+            );
+            let columns = child
+                .fields
+                .into_iter()
+                .map(|(name, ty)| TableColumn { name, ty })
+                .collect();
+            (
+                Input::Derived {
+                    relation: child.relation,
+                    from,
+                },
+                qualifier,
+                columns,
+                child.warnings,
+            )
+        } else {
+            let (table, schema, columns) = table::resolve_table(program, select)?;
+            let qualifier = table.qualifier.clone();
+            (Input::Table(table, schema), qualifier, columns, vec![])
+        };
     let mut extract = ExtractCalls {
         slots: Vec::new(),
         base_names: &columns,
@@ -135,7 +181,7 @@ pub(in crate::program::table) fn bind(
         extract.alias = Call::from_expression(expr).map(|_| {
             alias
                 .cloned()
-                .unwrap_or_else(|| Ident::new(format!("EXPR${i}")))
+                .unwrap_or_else(|| Ident::with_quote('"', format!("EXPR${i}")))
         });
         let mut expr = expr.clone();
         if let ControlFlow::Break(e) = expr.visit(&mut extract) {
@@ -164,7 +210,7 @@ pub(in crate::program::table) fn bind(
         program,
         &inner,
         groups,
-        Scope::Table(&columns, &table.qualifier),
+        Scope::Table(&columns, &qualifier),
         tokens,
     )?
     .ok_or_else(|| unsupported("expected aggregate calls in grouped SELECT or HAVING"))?;
@@ -200,28 +246,40 @@ pub(in crate::program::table) fn bind(
         .collect();
     let grouped = ColumnReferences {
         output_sql: Some(&sql),
-        ..ColumnReferences::validated(&available, &table.qualifier)
+        ..ColumnReferences::validated(&available, &qualifier)
     };
     let fields = outputs
         .iter()
         .enumerate()
-        .map(|(i, (expr, alias))| table::bind_field(program, expr, *alias, grouped, tokens, i))
+        .map(|(i, (expr, alias))| {
+            let mut field = table::bind_field(program, expr, *alias, grouped, tokens, i)?;
+            if alias.is_none()
+                && let graph::ProjectValue::Column(c) = &field.value
+                && c.field as usize >= groups.len()
+            {
+                field.name = projection[c.field as usize].name.clone();
+            }
+            Ok(field)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let having = having
         .as_ref()
         .map(|expr| table::bind_operand(program, expr, grouped, tokens))
         .transpose()?;
-    let scope = ColumnReferences::validated(&columns, &table.qualifier);
+    let scope = ColumnReferences::validated(&columns, &qualifier);
     let membership = if select
         .selection
         .as_ref()
         .is_some_and(table::membership::contains)
     {
+        let Input::Table(table, schema) = &source else {
+            return Err(unsupported("membership over derived aggregate input"));
+        };
         Some(table::membership::bind(
             program,
             select,
-            &table,
-            schema,
+            table,
+            *schema,
             &columns,
             tokens,
             (names, depth),
@@ -246,7 +304,23 @@ pub(in crate::program::table) fn bind(
         .as_ref()
         .map(|input| input.text())
         .or_else(|| predicate.as_ref().map(filter::Predicate::render));
-    let mut text = table::render_table_query(select, &table, scope, &fields, selection_text)?;
+    let mut text = match &source {
+        Input::Table(table, _) => {
+            table::render_table_query(select, table, scope, &fields, selection_text)?
+        }
+        Input::Derived { from, .. } => {
+            let items = table::render_select_items(select, &fields, &columns, &qualifier, false)?;
+            let mut text = QueryText {
+                pretty: format!("SELECT {}\nFROM {}", items.pretty, from.pretty),
+                diagnostic: format!("SELECT {}\nFROM {}", items.diagnostic, from.diagnostic),
+            };
+            if let Some((pretty, diagnostic)) = selection_text {
+                text.pretty.push_str(&format!("\nWHERE {pretty}"));
+                text.diagnostic.push_str(&format!("\nWHERE {diagnostic}"));
+            }
+            text
+        }
+    };
     aggregate.render_grouping(&mut text);
     let scan_row = graph::insert_row_fields(
         program,
@@ -257,11 +331,24 @@ pub(in crate::program::table) fn bind(
     let row = projected_row(program, &group_fields);
     let input = match &membership {
         Some(input) => super::AggregateInput::relation(program, input.relation, columns.len()),
-        None => super::AggregateInput::table(scan_row, columns.len()),
+        None => match &source {
+            Input::Table(..) => super::AggregateInput::table(scan_row, columns.len()),
+            Input::Derived { relation, .. } => {
+                let root = if let Some(filter::Predicate::Expression { value, .. }) = &predicate {
+                    graph::append_filter_on(program, *relation, scan_row, value)
+                } else {
+                    *relation
+                };
+                super::AggregateInput::relation(program, root, columns.len())
+            }
+        },
     };
     let (mut relation, scan_required) =
         aggregate.append(program, input, row, &projection, predicate.as_ref())?;
-    if scan_required && membership.is_none() {
+    if scan_required
+        && membership.is_none()
+        && let Input::Table(table, schema) = source
+    {
         if let Some(filter::Predicate::Expression { value, .. }) = &predicate {
             graph::append_table_filter(program, scan_row, value);
         }
@@ -302,6 +389,7 @@ pub(in crate::program::table) fn bind(
             tokens,
             |expr| scope.column_type(expr),
         )?);
+    aggregate.warnings.append(&mut input_warnings);
     if let Some(input) = membership {
         aggregate.warnings.extend(input.warnings);
     }

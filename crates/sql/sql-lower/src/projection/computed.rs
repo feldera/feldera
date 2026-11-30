@@ -1,5 +1,7 @@
 //! Scalar calls over fields of a projected row.
 
+mod array_filter;
+pub(super) use array_filter::LambdaParameter;
 mod array_flatten;
 mod array_item;
 mod array_reduction;
@@ -29,41 +31,41 @@ mod text_points;
 mod user_function;
 use self::json::JsonCall;
 pub(super) use array_flatten::warn_untyped_null;
-pub(super) use arrays_overlap::warn_array_float_equality;
 use arrays_overlap::ArraysOverlap;
+pub(super) use arrays_overlap::warn_array_float_equality;
 use float_math::MathCall;
 use float_predicate::FloatTest;
 pub(super) use map::warn_duplicate_keys;
-pub(super) use rounding::warn_rounding;
 use rounding::RoundingCall;
+pub(super) use rounding::warn_rounding;
 use runtime_constructor::RuntimeConstructor;
 
 use super::{
     array::{ArrayConstructor, CollectionLengthArgument, EmptyArrayCast},
     date_diff::DateDiff,
-    interval_count::{cast, Datetime, IntervalCount},
+    interval_count::{Datetime, IntervalCount, cast},
     temporal::{Operation, TemporalCall},
     text_function::TextCall,
 };
 use crate::{
+    Error,
     closure::ExpressionInputs,
     integer::SignedInteger,
-    source_table::{range, ColumnLayout, Ids},
-    Error,
+    source_table::{ColumnLayout, Ids, range},
 };
 use feldera_sql_ir::{BinaryOp, TypeKind as CircuitType};
 use feldera_sql_rel_model::{
+    ValidationLimits,
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     operators::{
-        ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
-        Truncation, TruthTest, ABS_KEY, SIGN_KEY,
+        ABS_KEY, ArrayReduction, BooleanConnective, JsonFunction, OperatorObject, RuntimeFunction,
+        SIGN_KEY, Truncation, TruthTest,
     },
     program::Program,
     types::{FloatFlavor, Precision, SqlType, TimeZone, TypeKind},
-    ValidationLimits,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(crate) struct Computed {
     call: Call,
@@ -80,6 +82,7 @@ enum CastSource {
 }
 
 pub(crate) enum Operand {
+    LambdaParameter(Box<array_filter::LambdaParameter>),
     Column(usize),
     Integer(SignedInteger),
     Literal(Box<super::literal::ProjectedLiteral>),
@@ -104,6 +107,9 @@ impl Operand {
             return Ok(Self::Literal(Box::new(value)));
         }
         match program.expressions.expressions[id.0 as usize].kind {
+            ObjectKind::LambdaRef { .. } => Ok(Self::LambdaParameter(Box::new(
+                array_filter::LambdaParameter::resolve(program, id)?,
+            ))),
             ObjectKind::InputRef { object } => Ok(Self::Column(
                 program.table.objects[object.0 as usize].field as usize,
             )),
@@ -144,6 +150,7 @@ impl Operand {
 
     pub(crate) fn digest(&self) -> String {
         match self {
+            Self::LambdaParameter(p) => p.name.clone(),
             Self::Column(index) => format!("${index}"),
             Self::Integer(integer) => integer.digest(),
             Self::Literal(value) => value.digest.clone(),
@@ -224,7 +231,11 @@ impl Operand {
     // same SQL type. Nullability alone does not distinguish the types.
     fn arithmetic_digest(&self, other: &Self, same_type: bool) -> String {
         let other_identifies_type = match other {
-            Self::Column(_) | Self::Call(_) | Self::Array(_) | Self::EmptyArray(_) => true,
+            Self::LambdaParameter(_)
+            | Self::Column(_)
+            | Self::Call(_)
+            | Self::Array(_)
+            | Self::EmptyArray(_) => true,
             Self::Integer(integer) => {
                 integer.width == feldera_sql_rel_model::types::IntegerWidth::I32
             }
@@ -248,6 +259,7 @@ impl Operand {
         min_precedence: u8,
     ) -> Result<String, Error> {
         match self {
+            Self::LambdaParameter(p) => Ok(super::quote(&p.name)),
             Self::Column(index) => field(*index, min_precedence),
             Self::Integer(integer) => Ok(integer.value.to_string()),
             Self::Literal(value) if min_precedence > 0 && value.has_wrapper() => Ok(value.sql()),
@@ -271,6 +283,7 @@ impl Operand {
         parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         match self {
+            Self::LambdaParameter(p) => p.read(ids, true),
             Self::Column(index) => parameter.read_owned(ids, *index),
             Self::Integer(integer) => Ok(integer.lower(ids)),
             Self::Literal(value) => value.lower(ids),
@@ -310,6 +323,8 @@ enum OperandCast {
 }
 
 enum Call {
+    Now,
+    ArrayFilter(Box<array_filter::ArrayFilter>),
     UserFunction(user_function::UserFunction),
     Search(search::IntegerRange),
     Pattern(Box<pattern::Pattern>),
@@ -1471,6 +1486,30 @@ impl Computed {
                     function: format!("{}_{suffix}{nullable}", digest_name.to_ascii_lowercase()),
                 }
             }
+            (
+                "feldera-s1-builtins",
+                feldera_sql_rel_model::operators::ARRAY_FILTER_KEY,
+                &[array, lambda],
+            ) => Call::ArrayFilter(Box::new(array_filter::ArrayFilter::resolve(
+                program,
+                array,
+                lambda,
+                result,
+                budget,
+                child_depth,
+            )?)),
+            ("feldera-s1-builtins", feldera_sql_rel_model::operators::NOW_KEY, &[])
+                if !result.nullable
+                    && matches!(
+                        result.kind,
+                        TypeKind::Timestamp {
+                            zone: TimeZone::None,
+                            precision: Precision::Specified(6)
+                        }
+                    ) =>
+            {
+                Call::Now
+            }
             ("feldera-s1-builtins", key, args) if key != ABS_KEY => {
                 let function = feldera_sql_rel_model::operators::TextFunction::from_key(key)
                     .ok_or_else(|| Error("unsupported Feldera projection function".into()))?;
@@ -1539,6 +1578,8 @@ impl Computed {
                 let [left, right] = &call.operands;
                 format!("div_null({}, {})", left.digest(), right.digest())
             }
+            Call::Now => "now()".into(),
+            Call::ArrayFilter(ref fun) => fun.digest(),
             Call::UserFunction(ref fun) => fun.digest(),
             Call::Search(ref range) => range.digest(),
             Call::Pattern(ref pattern) => pattern.digest(),
@@ -1682,6 +1723,8 @@ impl Computed {
                     right.sql(column, 0)?
                 )
             }
+            Call::Now => "NOW()".into(),
+            Call::ArrayFilter(ref fun) => fun.sql(column)?,
             Call::UserFunction(ref fun) => fun.sql(column)?,
             Call::Search(ref range) => range.sql(column)?,
             Call::Pattern(ref pattern) => pattern.sql(column, false)?,
@@ -1831,6 +1874,8 @@ impl Computed {
             return Ok(literal);
         }
         let expr = match self.call {
+            Call::Now => self.apply(ids, "now", vec![]),
+            Call::ArrayFilter(ref fun) => fun.lower(ids, self, parameter)?,
             Call::UserFunction(ref fun) => fun.lower(ids, self, parameter)?,
             Call::Search(ref range) => range.lower(ids, parameter, &self.position)?,
             Call::Pattern(ref pattern) => pattern.lower(ids, parameter, self)?,

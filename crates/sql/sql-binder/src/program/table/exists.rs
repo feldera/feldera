@@ -3,6 +3,7 @@
 mod correlation;
 mod domain;
 mod predicate;
+pub(in crate::program) mod projected;
 mod projection;
 mod rows;
 pub(super) use rows::ExistsJoin;
@@ -191,19 +192,10 @@ fn table_cardinality(
         .selection
         .as_ref()
         .map(|expr| {
-            let resolve = |expr: &crate::Expr| {
-                let reference = super::ColumnRef::parse(expr)?;
-                if local.owns(&reference) {
-                    return local.bind(expr);
-                }
-                let (mut input, pretty, diagnostic) = outer.bind(expr)?;
-                input.field += local.scope.len() as u32;
-                Ok((input, pretty, diagnostic))
-            };
             if correlated {
-                filter::bind_before_reduction(program, expr, local.spelling(), tokens, resolve)
+                bind_correlated_predicate(program, expr, local, outer, tokens)
             } else {
-                filter::bind_columns(program, expr, local.spelling(), tokens, resolve)
+                filter::bind_columns(program, expr, local.spelling(), tokens, |e| local.bind(e))
             }
         })
         .transpose()?;
@@ -282,6 +274,24 @@ fn table_cardinality(
         }))
     };
     Ok((rows, text))
+}
+
+fn bind_correlated_predicate(
+    program: &mut Program,
+    expr: &crate::Expr,
+    local: ColumnReferences<'_>,
+    outer: ColumnReferences<'_>,
+    tokens: &DeclarationTokens<'_>,
+) -> Result<Predicate, Failure> {
+    filter::bind_before_reduction(program, expr, local.spelling(), tokens, |expr| {
+        let reference = super::ColumnRef::parse(expr)?;
+        if local.owns(&reference) {
+            return local.bind(expr);
+        }
+        let (mut input, pretty, diagnostic) = outer.bind(expr)?;
+        input.field += local.scope.len() as u32;
+        Ok((input, pretty, diagnostic))
+    })
 }
 
 fn rejects_all_rows(program: &Program, predicate: &Predicate) -> bool {

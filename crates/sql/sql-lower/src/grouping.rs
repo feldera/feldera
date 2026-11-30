@@ -1,6 +1,7 @@
 //! Lower a single grouping set. Calcite represents
 //! DISTINCT as a projection of its keys followed by a set-valued stream.
 
+mod array_agg;
 mod call;
 pub(crate) use call::Call;
 mod count;
@@ -9,17 +10,16 @@ mod operators;
 mod sum;
 
 use super::{
-    projection,
-    source_table::{range, Ids},
+    Error, projection,
+    source_table::{Ids, range},
     view::{Query, Stream},
-    Error,
 };
 use feldera_sql_ir::{Field as IrField, NodeId, OperatorKind, OutputPort};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
     relation_properties::{OptionalName, Properties},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -70,7 +70,7 @@ pub(super) fn lower(
             let sql = child.origin["sql"]
                 .as_str()
                 .ok_or_else(|| Error("missing empty VALUES SQL".into()))?;
-            super::select_sql::SelectSql::derived(sql, &child_schema)
+            super::select_sql::SelectSql::derived(sql, &child_schema, 0)
         }
         None if matches!(
             program.properties.relations[*input as usize].fields,
@@ -82,7 +82,7 @@ pub(super) fn lower(
         None => {
             return Err(Error(
                 "unsupported grouping input for relational SQL".into(),
-            ))
+            ));
         }
     };
     let aggregates = calls

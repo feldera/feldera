@@ -1,6 +1,7 @@
 //! Resolve the two input scopes of a binary table join. Its ON condition sees
 //! the declared types. Its SELECT list sees the null extension of outer joins.
 mod chain;
+mod computed_keys;
 mod condition;
 mod projected;
 mod selection;
@@ -39,24 +40,29 @@ enum JoinSource {
     },
 }
 
-struct Input {
+pub(super) struct Input {
     // Each FROM alias owns a contiguous range in the physical input row.
     qualifiers: Vec<(String, usize)>,
     source: JoinSource,
-    sql: QueryText,
-    columns: Vec<TableColumn>,
-    row: TypeId,
-    warnings: Vec<feldera_sql_rel_model::diagnostics::FrontendWarning>,
+    pub(super) sql: QueryText,
+    pub(super) columns: Vec<TableColumn>,
+    pub(super) row: TypeId,
+    pub(super) warnings: Vec<feldera_sql_rel_model::diagnostics::FrontendWarning>,
     allocated: std::ops::Range<u32>,
 }
 
 impl Input {
+    pub(super) fn scope(&self) -> super::ColumnReferences<'_> {
+        debug_assert_eq!(self.qualifiers.len(), 1);
+        super::ColumnReferences::validated(&self.columns, &self.qualifiers[0].0)
+    }
+
     fn qualifier(&self, index: usize) -> &str {
         let scope = self.qualifiers.partition_point(|(_, end)| *end <= index);
         &self.qualifiers[scope].0
     }
 
-    fn bind(
+    pub(super) fn bind(
         program: &mut Program,
         factor: &TableFactor,
         tokens: &DeclarationTokens<'_>,
@@ -133,7 +139,7 @@ impl Input {
         })
     }
 
-    fn scan(
+    pub(super) fn scan(
         &self,
         program: &mut Program,
         empty: bool,
@@ -500,6 +506,18 @@ fn bind_pair(
                     physical_kind,
                     reduced,
                 )?
+            } else if optimize
+                && let Some(join) = computed_keys::project(
+                    program,
+                    relations,
+                    inputs,
+                    &fields,
+                    physical_kind,
+                    reduced,
+                    &condition.value,
+                )?
+            {
+                join
             } else {
                 build_join(
                     program,

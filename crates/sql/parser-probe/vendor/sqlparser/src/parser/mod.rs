@@ -2401,6 +2401,22 @@ impl<'a> Parser<'a> {
             return Ok(Expr::OuterJoin(Expr::CompoundIdentifier(idents).into()));
         }
 
+        // A subscript applies to the entire qualified name, e.g. t.items[1].
+        let name_len = access_chain
+            .iter()
+            .take_while(|op| matches!(op, AccessExpr::Dot(Expr::Identifier(_))))
+            .count();
+        if matches!(root, Expr::Identifier(_))
+            && name_len > 0
+            && matches!(access_chain.get(name_len), Some(AccessExpr::Subscript(_)))
+        {
+            let remaining = access_chain.split_off(name_len);
+            let name = Self::exprs_to_idents(root, access_chain)?;
+            return Ok(Expr::CompoundFieldAccess {
+                root: Box::new(Expr::CompoundIdentifier(name)),
+                access_chain: remaining,
+            });
+        }
         Ok(Expr::CompoundFieldAccess {
             root: Box::new(root),
             access_chain,

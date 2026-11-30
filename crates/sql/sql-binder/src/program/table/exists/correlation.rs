@@ -44,7 +44,7 @@ pub(super) struct Substitution {
     inner_width: usize,
 }
 
-fn conjuncts(value: &ProjectValue) -> Result<Vec<&ProjectValue>, Failure> {
+fn conjuncts(value: &ProjectValue) -> Result<Vec<std::borrow::Cow<'_, ProjectValue>>, Failure> {
     if let ProjectValue::Call {
         key: "SqlStdOperatorTable.AND",
         arguments,
@@ -54,14 +54,15 @@ fn conjuncts(value: &ProjectValue) -> Result<Vec<&ProjectValue>, Failure> {
         arguments
             .iter()
             .map(|arg| match arg {
-                TableOperand::Computed(value) => Ok(value.as_ref()),
+                TableOperand::Computed(value) => Ok(std::borrow::Cow::Borrowed(value.as_ref())),
+                TableOperand::Column(c) => Ok(std::borrow::Cow::Owned(ProjectValue::Column(*c))),
                 _ => Err(unsupported(
                     "expected comparisons in a correlated EXISTS filter",
                 )),
             })
             .collect()
     } else {
-        Ok(vec![value])
+        Ok(vec![std::borrow::Cow::Borrowed(value)])
     }
 }
 
@@ -88,7 +89,8 @@ impl Correlation {
         let Some(Predicate::Expression { value, .. }) = predicate else {
             return Err(unsupported("EXISTS requires a correlated equality"));
         };
-        let terms = conjuncts(value)?;
+        let conjuncts = conjuncts(value)?;
+        let terms: Vec<_> = conjuncts.iter().map(|term| term.as_ref()).collect();
         let position = match value {
             ProjectValue::Call { position, .. } => position.clone(),
             _ => ObjectPosition::Absent {},

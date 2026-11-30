@@ -1,11 +1,11 @@
 //! ARRAYS_OVERLAP uses the first array's element type to align its operands.
 use super::Computed;
 use crate::{
+    Error,
     closure::ExpressionInputs,
     projection::{array::ArrayArgument, interval_count::cast},
     source_table::{ColumnLayout, Ids},
     view::reference,
-    Error,
 };
 use feldera_sql_rel_model::{
     column_type::ColumnType,
@@ -190,10 +190,10 @@ impl ArraysOverlap {
                 let ty = if index == 1 && call.share_left_element {
                     let element = match &self.args[0] {
                         ArrayArgument::Column(i) => row.array_element_type(*i)?,
-                        _ => &args[0]["type"]["typeArgs"][0],
+                        _ => reference(&args[0]["type"]["typeArgs"][0])?,
                     };
                     let mut ty = target.type_node(ids);
-                    ty["typeArgs"] = serde_json::json!([reference(element)?]);
+                    ty["typeArgs"] = serde_json::json!([element]);
                     ty
                 } else {
                     target.node(ids)

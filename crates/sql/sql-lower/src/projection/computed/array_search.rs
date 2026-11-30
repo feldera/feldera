@@ -4,11 +4,11 @@ mod coercion;
 
 use super::{Computed, Operand};
 use crate::{
+    Error,
     closure::ExpressionInputs,
     projection::{array::ArrayArgument, interval_count::cast},
     source_table::{ColumnLayout, Ids},
     view::reference,
-    Error,
 };
 use coercion::Origin;
 use feldera_sql_rel_model::{
@@ -17,7 +17,7 @@ use feldera_sql_rel_model::{
     program::Program,
     types::{SqlType, TypeKind},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) struct ArraySearch {
     op: RuntimeFunction,
@@ -169,7 +169,7 @@ impl ArraySearch {
                 } else if let (Operand::Column(index), Some("ARRAY")) =
                     (&self.key, ty["code"].as_str())
                 {
-                    ty["typeArgs"] = json!([reference(row.array_element_type(*index)?)?]);
+                    ty["typeArgs"] = json!([row.array_element_type(*index)?]);
                 }
                 some["type"] = ty;
                 some["expression"] = value;
@@ -187,12 +187,11 @@ impl ArraySearch {
         let mut array = self.array.lower(ids, row, true)?;
         let mut key = self.lower_key(ids, row)?;
         if let Some(c) = &self.coercion {
-            let element = match &self.array {
-                ArrayArgument::Column(i) => row.array_element_type(*i)?,
-                _ => &array["type"]["typeArgs"][0],
-            };
             let common = match c.origin {
-                Origin::Element if !c.cast_array => reference(element)?,
+                Origin::Element if !c.cast_array => match &self.array {
+                    ArrayArgument::Column(i) => row.array_element_type(*i)?,
+                    _ => reference(&array["type"]["typeArgs"][0])?,
+                },
                 Origin::Key if !c.cast_key => {
                     let shared = reference(&key["type"])?;
                     std::mem::replace(&mut key["type"], shared)
@@ -201,13 +200,16 @@ impl ArraySearch {
                     let child = if from_key {
                         match self.key {
                             Operand::Column(i) => row.array_element_type(i)?,
-                            _ => &key["type"]["typeArgs"][0],
+                            _ => reference(&key["type"]["typeArgs"][0])?,
                         }
                     } else {
-                        &element["typeArgs"][0]
+                        match &self.array {
+                            ArrayArgument::Column(i) => row.component_type(*i, &[0, 0])?,
+                            _ => reference(&array["type"]["typeArgs"][0]["typeArgs"][0])?,
+                        }
                     };
                     let mut ty = c.common.type_node(ids);
-                    ty["typeArgs"] = json!([reference(child)?]);
+                    ty["typeArgs"] = json!([child]);
                     ty
                 }
                 // reduceType constructs a new DOUBLE for DECIMAL versus

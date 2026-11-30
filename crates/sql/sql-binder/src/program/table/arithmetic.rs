@@ -185,9 +185,80 @@ impl Arithmetic<'_, '_> {
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         enclosing: usize,
     ) -> Result<ProjectionExpression, Failure> {
+        let position = self.infix_position(operands, op, enclosing)?;
+        self.bind(types, operands, &op.to_string(), column, position)
+    }
+
+    pub(super) fn infix_in_scope(
+        &self,
+        program: &mut Program,
+        operands: [&Expr; 2],
+        op: &BinaryOperator,
+        references: super::ColumnReferences<'_>,
+        enclosing: usize,
+    ) -> Result<ProjectionExpression, Failure> {
+        let position = self.infix_position(operands, op, enclosing)?;
+        let symbol = op.to_string();
+        let mut bind = |arg, preceding| match self.operand(
+            &mut program.table.type_table,
+            arg,
+            &|e| references.bind(e),
+            preceding,
+        ) {
+            Err(e) if e.category == "outside_scope" => {
+                let bound = super::bind_operand(program, arg, references, self.tokens)?;
+                let (value, q, d) = bound.expression;
+                Ok((
+                    (value.into(), q, d),
+                    bound.before_evaluation,
+                    bound.evaluation_failed,
+                ))
+            }
+            result => result.map(|value| (value, None, false)),
+        };
+        let (left, before_left, failed_left) = bind(operands[0], None)?;
+        let (right, before_right, failed_right) = bind(operands[1], Some(operands[0]))?;
+        let types = &mut program.table.type_table;
+        let before = if before_left.is_some() || before_right.is_some() {
+            let mut lhs = left.clone();
+            let mut rhs = right.clone();
+            if let Some(original) = before_left {
+                lhs.0 = original.into();
+            }
+            if let Some(original) = before_right {
+                rhs.0 = original.into();
+            }
+            let original = Arithmetic {
+                tokens: self.tokens,
+                reduce_constants: false,
+            };
+            Some(
+                original
+                    .bind_values(types, operands, [lhs, rhs], &symbol, position.clone())?
+                    .expression
+                    .0,
+            )
+        } else {
+            None
+        };
+        let mut result = self.bind_values(types, operands, [left, right], &symbol, position)?;
+        if before.is_some() {
+            result.reduced = true;
+            result.before_evaluation = before;
+        }
+        result.evaluation_failed |= failed_left || failed_right;
+        Ok(result)
+    }
+
+    fn infix_position(
+        &self,
+        operands: [&Expr; 2],
+        op: &BinaryOperator,
+        enclosing: usize,
+    ) -> Result<ObjectPosition, Failure> {
         let [left, right] = operands;
         let tokens = self.tokens;
-        let position = if *op == BinaryOperator::Modulo {
+        Ok(if *op == BinaryOperator::Modulo {
             // Calcite replaces the infix operator with a MOD call at parser
             // position zero, then extends its range to cover the operands.
             let mut range = tokens.arithmetic_position(left, right, 0)?;
@@ -199,8 +270,7 @@ impl Arithmetic<'_, '_> {
             }
         } else {
             ObjectPosition::user(tokens.arithmetic_position(left, right, enclosing)?)
-        };
-        self.bind(types, operands, &op.to_string(), column, position)
+        })
     }
 
     pub(super) fn modulo(
@@ -230,11 +300,22 @@ impl Arithmetic<'_, '_> {
         column: impl Fn(&Expr) -> Result<(ProjectInput, String, String), Failure>,
         position: ObjectPosition,
     ) -> Result<ProjectionExpression, Failure> {
-        let (mut lhs, mut left_pretty, mut left_diagnostic) =
-            self.operand(types, left, &column, None)?;
-        let left_prefix = (symbol != "MOD").then_some(left);
-        let (mut rhs, mut right_pretty, mut right_diagnostic) =
-            self.operand(types, right, &column, left_prefix)?;
+        let lhs = self.operand(types, left, &column, None)?;
+        let rhs = self.operand(types, right, &column, (symbol != "MOD").then_some(left))?;
+        self.bind_values(types, [left, right], [lhs, rhs], symbol, position)
+    }
+
+    fn bind_values(
+        &self,
+        types: &mut TypeTable,
+        [left, right]: [&Expr; 2],
+        [
+            (mut lhs, mut left_pretty, mut left_diagnostic),
+            (mut rhs, mut right_pretty, mut right_diagnostic),
+        ]: [(TableOperand, String, String); 2],
+        symbol: &str,
+        position: ObjectPosition,
+    ) -> Result<ProjectionExpression, Failure> {
         // For ordinary infix arithmetic Rex infers a bare NULL on the right
         // from the left operand. MOD has an independent divisor type.
         if !self.reduce_constants

@@ -303,7 +303,7 @@ pub(super) fn as_output(operand: &TableOperand, output: TypeId) -> ProjectValue 
         }
         TableOperand::Null(ty) => ProjectValue::Null(*ty),
         TableOperand::Computed(value) => *value.clone(),
-        TableOperand::SearchRanges { .. } => {
+        TableOperand::Lambda { .. } | TableOperand::SearchRanges { .. } => {
             unreachable!("a SEARCH argument is never a scalar result")
         }
     };

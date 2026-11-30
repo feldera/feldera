@@ -1,17 +1,17 @@
 //! Emit SQL function declarations with scalar parameters bound by ordinal.
 use super::{
+    Error,
     closure::{ExpressionInputs, ParameterField},
     projection::Operand,
-    source_table::{location, range, ColumnLayout, Ids},
+    source_table::{ColumnLayout, Ids, location, range},
     view::reference,
-    Error,
 };
 use feldera_sql_rel_model::{
+    TypeId,
     operators::{FunctionBody, FunctionParameter, OperatorObject, OperatorObjectId},
     program::Program,
-    TypeId,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
 struct Parameter {
@@ -27,11 +27,12 @@ impl ExpressionInputs for Parameters {
             .map(|p| &p.field)
             .ok_or_else(|| Error("function parameter outside signature".into()))
     }
-    fn collection_argument_type(&self, index: usize, argument: usize) -> Result<&Value, Error> {
-        self.0
+    fn component_type(&self, index: usize, path: &[usize]) -> Result<Value, Error> {
+        let parameter = self
+            .0
             .get(index)
-            .and_then(|p| p.declaration["type"]["typeArgs"].get(argument))
-            .ok_or_else(|| Error("expected a collection parameter".into()))
+            .ok_or_else(|| Error("function parameter outside signature".into()))?;
+        super::closure::component_ref(&parameter.declaration["type"], path)
     }
     fn type_position<'a>(&'a self, ty: &'a Value) -> Option<&'a Value> {
         if let Some(id) = ty.get("node") {

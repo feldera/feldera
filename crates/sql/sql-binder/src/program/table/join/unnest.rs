@@ -30,8 +30,9 @@ pub(super) fn bind(
     };
     let source = Source::parse(clause.right)?;
     let scope = super::super::ColumnReferences::validated(&left.columns, left_name);
-    let (collection, pretty, diagnostic) = scope.bind(source.collection)?;
-    let layout = source.fields(program, collection.ty)?;
+    let (collection, pretty, diagnostic) =
+        super::super::bind_operand(program, source.collection, scope, tokens)?.expression;
+    let layout = source.fields(program, collection.ty())?;
     let qualifier = &layout.table.0.name;
     if qualifier == left_name {
         return Err(unsupported("duplicate relation name in UNNEST join"));
@@ -58,7 +59,7 @@ pub(super) fn bind(
             output: column.ty,
         })
         .collect();
-    let projection = super::projection(program, select, &fields, tokens)?;
+    let mut projection = super::projection(program, select, &fields, tokens)?;
     let render = |quoted, argument| {
         let columns = super::render_projection(&projection, quoted);
         let right = from_sql(
@@ -83,33 +84,66 @@ pub(super) fn bind(
     };
     // The physical element of an array keeps the source field name. The SQL
     // alias only names the field in the enclosing SELECT scope.
-    let input = left.scan(program, false, context)?;
-    let row_fields = left
+    let mut input = left.scan(program, false, context)?;
+    let mut row_fields: Vec<_> = left
         .columns
         .iter()
-        .map(|c| (c.name.name.as_str(), c.ty))
-        .chain(layout.columns.iter().map(|&(name, ty)| {
-            let name = if name == "EXPR$0" {
-                left.columns[collection.field as usize].name.name.as_str()
+        .map(|c| (c.name.name.clone(), c.ty))
+        .collect();
+    let index = match collection {
+        graph::ProjectValue::Column(c) => c.field,
+        value => {
+            // Calcite evaluates the collection once, then passes it through the
+            // flat map alongside the visible left row. Hide it in the SELECT.
+            let index = row_fields.len() as u32;
+            let mut values: Vec<_> = row_fields
+                .iter()
+                .enumerate()
+                .map(|(field, (_, ty))| {
+                    graph::ProjectValue::Column(graph::ProjectInput {
+                        field: field as u32,
+                        ty: *ty,
+                    })
+                })
+                .collect();
+            row_fields.push((format!("$f{index}"), value.ty()));
+            let row = graph::insert_row_fields(
+                program,
+                row_fields.iter().map(|(n, ty)| (n.as_str(), *ty)),
+            );
+            values.push(value);
+            input = graph::append_project_on(program, input, left.row, row, &values);
+            for field in &mut projection {
+                field.value.visit_columns(&mut |c| {
+                    if c.field >= index {
+                        c.field += 1;
+                    }
+                });
+            }
+            index
+        }
+    };
+    let retained = row_fields.len() as u32;
+    let collection_name = row_fields[index as usize].0.clone();
+    row_fields.extend(layout.columns.iter().map(|&(name, ty)| {
+        (
+            if name == "EXPR$0" {
+                collection_name.clone()
             } else {
-                name
-            };
-            (name, ty)
-        }));
+                name.into()
+            },
+            ty,
+        )
+    }));
+    let physical_width = row_fields.len();
     let row = graph::insert_row_fields(program, row_fields);
-    let mut relation = graph::append_uncollect(
-        program,
-        input,
-        row,
-        source.ordinality,
-        0..left.columns.len() as u32,
-        collection.field,
-    );
+    let mut relation =
+        graph::append_uncollect(program, input, row, source.ordinality, 0..retained, index);
     let output: Vec<_> = projection
         .iter()
         .map(|p| (p.name.clone(), p.value.ty()))
         .collect();
-    if !super::identity_projection(fields.len(), &projection) {
+    if !super::identity_projection(physical_width, &projection) {
         let result = projected_row(program, &output);
         relation = graph::append_project_on(
             program,

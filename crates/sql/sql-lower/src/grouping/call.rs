@@ -1,9 +1,9 @@
 //! Validated single-argument aggregates at the S1 boundary.
 
-use crate::{source_table::range, Error};
+use crate::{Error, source_table::range};
 use feldera_sql_ir::{CircuitEditor, ExpressionId, NodeId, TypeId};
 use feldera_sql_rel_model::{
-    operators::OperatorObject,
+    operators::{ARRAY_AGG_KEY, OperatorObject},
     program::Program,
     relation_properties::{Aggregate, OptionalField, OptionalFields},
     types::{IntegerWidth, TypeKind},
@@ -16,6 +16,7 @@ enum Function {
     Min(u32),
     Max(u32),
     BoolOr(u32),
+    ArrayAgg(u32),
 }
 
 pub(crate) struct Call {
@@ -34,7 +35,12 @@ impl Call {
         else {
             return Err(Error("expected a built-in aggregate".into()));
         };
-        if registry != "calcite-s1-fixture"
+        let expected_registry = if key == ARRAY_AGG_KEY {
+            "feldera-s1-internals"
+        } else {
+            "calcite-s1-fixture"
+        };
+        if registry != expected_registry
             || registry_version != "1"
             || call.distinct
             || call.approximate
@@ -79,6 +85,9 @@ impl Call {
             {
                 Function::BoolOr(i)
             }
+            (ARRAY_AGG_KEY, &[i]) if matches!(result.kind, TypeKind::Array { .. }) => {
+                Function::ArrayAgg(i)
+            }
             ("SqlStdOperatorTable.MIN", &[i]) => Function::Min(i),
             ("SqlStdOperatorTable.MAX", &[i]) => Function::Max(i),
             _ => return Err(Error(format!("unsupported aggregate signature for {key}"))),
@@ -97,6 +106,7 @@ impl Call {
     fn signature(&self) -> (&'static str, Option<u32>) {
         match self.function {
             Function::Count(i) => ("COUNT", i),
+            Function::ArrayAgg(i) => ("ARRAY_AGG", Some(i)),
             Function::Min(i) => ("MIN", Some(i)),
             Function::Max(i) => ("MAX", Some(i)),
             Function::BoolOr(i) => ("BOOL_OR", Some(i)),
@@ -133,6 +143,7 @@ impl Call {
         next: &mut u64,
     ) -> Result<(NodeId, ExpressionId), Error> {
         match self.function {
+            Function::ArrayAgg(i) => self.array_agg(i, edit, row, result, next),
             Function::Count(i) => self.count(i, edit, row, result, next),
             Function::NumericFold(kind, i) => self.numeric_fold(kind, i, edit, row, result, next),
             Function::Min(i) | Function::Max(i) | Function::BoolOr(i) => self.extremum(

@@ -264,7 +264,6 @@ fn equality(
     left_width: usize,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Option<(Term, QueryText)>, Failure> {
-    let types = &mut program.table.type_table;
     let (left, right, enclosing, spelling) = match without_parentheses(expr) {
         (
             Expr::BinaryOp {
@@ -295,8 +294,49 @@ fn equality(
         )
     };
     if !column(left) || !column(right) {
-        return Ok(None);
+        // Comparisons against a constant belong to the input filter binder.
+        if spelling != "=" || !opposite_inputs(left, right, fields, left_width, tokens) {
+            return Ok(None);
+        }
+        let original: Vec<_> = fields
+            .iter()
+            .map(|f| Field {
+                output: f.column.ty,
+                ..*f
+            })
+            .collect();
+        let scope = super::super::scope::Scope::Join(&original, tokens);
+        let lhs = scope.project(program, left, None, tokens, 0)?;
+        let rhs = scope.project(program, right, None, tokens, 0)?;
+        let types = &mut program.table.type_table;
+        let a = &types.types[lhs.value.ty().0 as usize];
+        let b = &types.types[rhs.value.ty().0 as usize];
+        if a.kind != b.kind || matches!(a.kind, TypeKind::Row { .. }) {
+            return Err(unsupported(
+                "computed join keys require compatible scalar types",
+            ));
+        }
+        let nullable = a.nullable || b.nullable;
+        return Ok(Some((
+            Term {
+                columns: None,
+                value: ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.EQUALS",
+                    arguments: vec![lhs.value.into(), rhs.value.into()],
+                    ty: insert_type(types, boolean(nullable)),
+                    position: ObjectPosition::user(
+                        tokens.infix_literal_position(left, right, enclosing)?,
+                    ),
+                },
+            },
+            QueryText {
+                pretty: format!("{} = {}", lhs.pretty, rhs.pretty),
+                diagnostic: format!("({} = {})", lhs.diagnostic, rhs.diagnostic),
+            },
+        )));
     }
+    let types = &mut program.table.type_table;
     let lhs = resolve(fields, left, tokens)?;
     let rhs = resolve(fields, right, tokens)?;
     let a = &types.types[lhs.column.ty.0 as usize];
@@ -358,4 +398,32 @@ fn equality(
             diagnostic: format!("({ld} {spelling} {rd})"),
         },
     )))
+}
+
+fn opposite_inputs(
+    left: &Expr,
+    right: &Expr,
+    fields: &[Field<'_>],
+    left_width: usize,
+    tokens: &DeclarationTokens<'_>,
+) -> bool {
+    use sqlparser_064::ast::visit_expressions;
+    use std::ops::ControlFlow;
+    let side = |expr: &Expr| {
+        let mut side = None;
+        let valid = visit_expressions(expr, |part| {
+            if matches!(part, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                let Ok(field) = resolve(fields, part, tokens) else {
+                    return ControlFlow::Break(());
+                };
+                let input = field.index >= left_width;
+                if side.replace(input).is_some_and(|prior| prior != input) {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        valid.is_continue().then_some(side).flatten()
+    };
+    matches!((side(left), side(right)), (Some(a), Some(b)) if a != b)
 }

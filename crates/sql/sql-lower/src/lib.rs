@@ -68,8 +68,11 @@ pub fn lower_program(
     }
     match input {
         Input::Sql(_) => program.validate_compiler_output(),
-        Input::Checkpoint => program.validate(Default::default(), Default::default(), Default::default()),
-    }.map_err(|e| Error(e.to_string()))?;
+        Input::Checkpoint => {
+            program.validate(Default::default(), Default::default(), Default::default())
+        }
+    }
+    .map_err(|e| Error(e.to_string()))?;
     let mut checkpoint: Value = serde_json::from_str(include_str!("system.s2.json"))
         .map_err(|e| Error(format!("invalid compiler system circuit: {e}")))?;
     system::check_catalog(program, &checkpoint["circuit"])?;
@@ -350,7 +353,13 @@ pub fn lower_program(
                 *view_kind,
                 root,
                 source,
-            )?;
+            )
+            .map_err(|error| {
+                Error(format!(
+                    "view {}: {error}",
+                    program.catalog.schemas[*schema as usize].name.name
+                ))
+            })?;
             continue;
         }
         let Statement::CreateTable {

@@ -246,6 +246,12 @@ pub(super) enum ProjectValue {
 
 #[derive(Clone)]
 pub(super) enum TableOperand {
+    /// The body's column zero denotes its own parameter in a fresh scope.
+    Lambda {
+        parameter: String,
+        element: TypeId,
+        body: Box<ProjectValue>,
+    },
     /// A rewrite can use one SQL operand more than once, as in BETWEEN.
     /// Its uses share the same S1 input-reference object.
     RepeatedColumn {
@@ -289,6 +295,7 @@ impl TableOperand {
             Self::Column(input) | Self::RepeatedColumn { column: input, .. } => input.ty,
             Self::Integer { ty, .. } | Self::SearchRanges { ty, .. } => *ty,
             Self::Computed(expression) => expression.ty(),
+            Self::Lambda { body, .. } => body.ty(),
         }
     }
 }
@@ -772,6 +779,32 @@ fn write_table_expression(
             let mut operands = Vec::with_capacity(arguments.len());
             for argument in arguments {
                 operands.push(match argument {
+                    TableOperand::Lambda {
+                        parameter,
+                        element,
+                        body,
+                    } => {
+                        let param = ExprId(program.expressions.expressions.len() as u32);
+                        program.expressions.expressions.push(ExpressionObject {
+                            ty: *element,
+                            position: ObjectPosition::Absent {},
+                            kind: ObjectKind::LambdaRef {
+                                index: 0,
+                                name: parameter.clone(),
+                            },
+                        });
+                        let result = compose_expression(program, body, &[param]);
+                        let id = ExprId(program.expressions.expressions.len() as u32);
+                        program.expressions.expressions.push(ExpressionObject {
+                            ty: body.ty(),
+                            position: ObjectPosition::Absent {},
+                            kind: ObjectKind::Lambda {
+                                parameters: vec![param],
+                                body: result,
+                            },
+                        });
+                        id
+                    }
                     TableOperand::Null(ty) => append_literal(program, *ty, LiteralValue::Null {}),
                     TableOperand::RepeatedColumn { column, location } => *repeated
                         .entry(*location)

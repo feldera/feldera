@@ -413,6 +413,7 @@ pub(super) fn remap_inputs(
                     | TableOperand::RepeatedColumn { column: input, .. } => remap(input),
                     TableOperand::Null(_)
                     | TableOperand::Integer { .. }
+                    | TableOperand::Lambda { .. }
                     | TableOperand::SearchRanges { .. } => Ok(()),
                     TableOperand::Computed(value) => remap_inputs(value, keys),
                 })

@@ -1,32 +1,27 @@
 //! Array transformations retained by Calcite's constant reduction.
-use super::{array::ArrayConstructor, computed::function_path};
+use super::{array::ArrayArgument, computed::function_path};
 use crate::{
-    closure::ExpressionInputs,
-    source_table::{expression_range, ColumnLayout, Ids},
     Error,
+    closure::ExpressionInputs,
+    source_table::{ColumnLayout, Ids, expression_range},
 };
 use feldera_sql_rel_model::{
+    TypeId,
     diagnostics::{floating_equality_message, floating_subject, floating_type},
     expression_objects::{ExpressionObject, ObjectKind},
     operators::ArrayTransform,
     program::Program,
     types::TypeKind,
-    TypeId,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(crate) struct ArrayCall {
     operation: ArrayTransform,
-    input: Input,
+    input: ArrayArgument,
     result: ColumnLayout,
     position: Value,
     action: Action,
     element: TypeId,
-}
-
-enum Input {
-    Constructor(Box<ArrayConstructor>),
-    Column(usize),
 }
 
 enum Action {
@@ -117,14 +112,7 @@ impl ArrayCall {
             (ArrayTransform::Reverse, true) => Action::Apply("array_reverseN"),
             (ArrayTransform::Reverse, false) => Action::Apply("array_reverse_"),
         };
-        let input = match graph.expressions[arg.0 as usize].kind {
-            ObjectKind::InputRef { object } => {
-                Input::Column(program.table.objects[object.0 as usize].field as usize)
-            }
-            _ => Input::Constructor(Box::new(ArrayConstructor::resolve_child(
-                program, arg, budget, depth,
-            )?)),
-        };
+        let input = ArrayArgument::resolve_child(program, arg, budget, depth)?;
         let column = types
             .column_type(expr.ty)
             .ok_or_else(|| Error("unsupported array transformation result".into()))?;
@@ -139,10 +127,7 @@ impl ArrayCall {
     }
 
     pub(super) fn digest(&self) -> String {
-        let argument = match &self.input {
-            Input::Constructor(array) => array.digest.clone(),
-            Input::Column(index) => format!("${index}"),
-        };
+        let argument = self.input.digest();
         format!("{}({argument})", self.operation.name())
     }
 
@@ -150,10 +135,7 @@ impl ArrayCall {
         &self,
         column: impl Fn(usize) -> Result<String, Error>,
     ) -> Result<String, Error> {
-        let argument = match &self.input {
-            Input::Constructor(array) => array.sql(&|i, _| column(i))?,
-            Input::Column(index) => column(*index)?,
-        };
+        let argument = self.input.sql(&column)?;
         Ok(format!("{}({argument})", self.operation.name()))
     }
 
@@ -163,20 +145,25 @@ impl ArrayCall {
         parameter: &mut dyn ExpressionInputs,
     ) -> Result<Value, Error> {
         if matches!(self.action, Action::CompactEmpty) {
+            // Construct the empty array directly. Building and then discarding
+            // the operand could discard the first definition of a shared type.
             return match &self.input {
-                Input::Constructor(array) => Ok(array.empty(ids)),
-                Input::Column(index) => {
+                ArrayArgument::Constructor(array) => Ok(array.empty(ids)),
+                ArrayArgument::Column(index) => {
                     let mut array = ids.generated("DBSPArrayExpression");
                     array["type"] = parameter.field_type(*index)?.clone();
                     array["data"] = json!([]);
                     Ok(array)
                 }
+                _ => {
+                    let mut array = ids.node("DBSPArrayExpression", &self.position);
+                    array["type"] = self.result.node(ids);
+                    array["data"] = json!([]);
+                    Ok(array)
+                }
             };
         }
-        let input = match &self.input {
-            Input::Constructor(array) => array.lower(ids, parameter)?,
-            Input::Column(index) => parameter.read_cloned(ids, *index)?,
-        };
+        let input = self.input.lower(ids, parameter, true)?;
         if let Action::Apply(function) = self.action {
             let mut expr = ids.node("DBSPApplyExpression", &self.position);
             expr["type"] = self.result.node(ids);

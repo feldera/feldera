@@ -2,22 +2,22 @@
 
 use super::{Computed, Operand};
 use crate::{
+    Error,
     closure::ExpressionInputs,
     projection::interval_count::cast,
-    source_table::{expression_range, ColumnLayout, Ids},
+    source_table::{ColumnLayout, Ids, expression_range},
     view::reference,
-    Error,
 };
 use feldera_sql_rel_model::{
+    ValidationLimits,
     column_type::ColumnType,
     diagnostics::{floating_equality_message, floating_subject, floating_type},
     expressions::ExprId,
     operators::{MapLookup, OperatorObject},
     program::Program,
     types::{SqlType, TypeKind},
-    ValidationLimits,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) struct LookupCall {
     map: Operand,
@@ -128,21 +128,21 @@ impl LookupCall {
         let mut key = self.key.lower(ids, row)?;
         if let Some(target) = &self.map_cast {
             let original_value = match self.map {
-                Operand::Column(index) => row.collection_argument_type(index, 1)?,
-                _ => &map["type"]["typeArgs"][1],
+                Operand::Column(index) => row.component_type(index, &[1])?,
+                _ => reference(&map["type"]["typeArgs"][1])?,
             };
             let mut ty = target.node(ids);
-            ty["typeArgs"][1] = reference(original_value)?;
+            ty["typeArgs"][1] = original_value;
             map = cast(ids, &call.position, map, ty);
         }
         if let Some(target) = &self.key_cast {
             let mut ty = target.node(ids);
             if self.share_key_element {
                 let map_key = match self.map {
-                    Operand::Column(index) => row.collection_argument_type(index, 0)?,
-                    _ => &map["type"]["typeArgs"][0],
+                    Operand::Column(index) => row.component_type(index, &[0, 0])?,
+                    _ => reference(&map["type"]["typeArgs"][0]["typeArgs"][0])?,
                 };
-                ty["typeArgs"][0] = reference(&map_key["typeArgs"][0])?;
+                ty["typeArgs"][0] = map_key;
             }
             key = cast(ids, &call.position, key, ty);
         }

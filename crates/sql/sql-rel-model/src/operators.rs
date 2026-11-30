@@ -169,6 +169,7 @@ pub const ABS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompile
 pub const DIV_NULL_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$DivNullFunction#div_null";
 pub const FINITE_OR_NULL_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$FiniteOrNullFunction#finite_or_null";
 
+pub const NOW_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$NowFunction#now";
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 /// Registry key for Calcite's SPLIT function.
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
@@ -179,6 +180,8 @@ pub const ARRAY_CONSTRUCTOR_KEY: &str = "SqlStdOperatorTable.ARRAY_VALUE_CONSTRU
 pub const SEQUENCE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$SequenceFunction#sequence";
 pub const ARRAY_SLICE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArraySliceFunction#array_slice";
 
+pub const ARRAY_AGG_KEY: &str = "array-aggregate";
+pub const ARRAY_FILTER_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ArrayFilterFunction#array_filter";
 pub const ARRAY_POSITION_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArrayPositionFunction#array_position";
 pub const ARRAY_CONTAINS_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArrayContainsFunction#array_contains";
 pub const ARRAY_REMOVE_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$ArrayRemoveFunction#array_remove";

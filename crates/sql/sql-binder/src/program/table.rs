@@ -3,6 +3,7 @@
 mod aggregate;
 mod arithmetic;
 mod array_constructor;
+mod array_filter;
 mod array_item;
 pub(super) use arithmetic::{Remainder, constant_infix};
 mod attributes;
@@ -13,7 +14,7 @@ mod constants;
 pub(super) mod cte;
 mod declarations;
 pub(super) mod derived;
-mod exists;
+pub(super) mod exists;
 mod filter;
 mod functions;
 mod grouping;
@@ -247,7 +248,16 @@ pub(super) fn bind_parsed_table(
                 ));
             }
         };
-        if let Err(failure) = bound {
+        if let Err(mut failure) = bound {
+            if failure.category == "outside_scope" && failure.span.is_none() {
+                let pos = tokens.range()?;
+                failure.span = Some([
+                    pos.line.into(),
+                    pos.column.into(),
+                    pos.end_line.into(),
+                    pos.end_column.into(),
+                ]);
+            }
             super::settings::apply(&mut program, &policy, Some(failure))?;
         }
     }
