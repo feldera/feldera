@@ -50,9 +50,9 @@ pub struct StepMetadata {
     /// replay drops the output of a paused endpoint exactly as the recorded
     /// run did.
     ///
-    /// This field must stay last: records are encoded as arrays, so a journal
-    /// written before this field existed is one element short, and only a
-    /// trailing field can be defaulted.
+    /// This field must stay last: older versions encoded records as arrays, so
+    /// a journal written before this field existed is one element short, and
+    /// only a trailing field can be defaulted.
     #[serde(default)]
     pub changed_outputs: HashMap<String, bool>,
 }
