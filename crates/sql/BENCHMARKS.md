@@ -32,7 +32,9 @@ The harness requests incremental circuits from both compilers. Add
 shared runtime dependencies and link a fresh release executable for each
 sample. SQL-defined functions are part of the generated source. Supply
 `--udf /path/to/udf.rs` when linking a program that declares external
-functions. Their required signatures are available with
+functions. Pass `--udf-toml /path/to/udf.toml` if they declare Cargo dependencies.
+The handles benchmark resolves these dependencies before the timed builds.
+Their required Rust signatures are available with
 `sql2dbsp --emit-udf-stubs FILE`.
 
 The source and linked-cycle measurements cover the classic typed-handle API.
@@ -63,6 +65,21 @@ measured pair with no warmups. Use `--deadline-seconds` to set the supervisor
 deadline for `--supervised`. The classic `--pipeline-profile` build accepts
 `--udf FILE` with `--classic-build-target` and installs it in both workspaces'
 globals crates before invoking Cargo.
+
+To benchmark the pipeline manager's multi-crate output against standalone Rust,
+use a connector replay with expected insert and delete updates. Both executables
+must produce the expected updates. The harness also compares public schemas and
+the resolved runtime dependencies.
+
+```sh
+python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
+    --driver target/release/sql2dbsp --classpath "$CLASSPATH" \
+    --udf "$UDF_DIR/udf.rs" --udf-toml "$UDF_DIR/udf.toml" \
+    --build-target "$CARGO_CACHE" --replay "$REPLAY"
+```
+
+For WORKER, use `udf.rs` and `udf.toml` from the same workload revision as the SQL.
+The QA workload declares two time-zone conversions and three decimal operations.
 
 ## Standalone Cranelift compilation
 

@@ -12,9 +12,10 @@ import sys
 import time
 from typing import NamedTuple
 
+from benchmark_classic_build import install_udf
 from benchmark_java_baseline import latency
 from run_determinism import classpath_digest
-from run_p2_runtime import create_test_project, file_hash
+from run_p2_runtime import create_test_project, file_hash, rename_test_package
 
 
 class Timing(NamedTuple):
@@ -43,10 +44,14 @@ def build_environment(cache):
     return {**os.environ, "CARGO_BUILD_BUILD_DIR": str(cache.resolve()), "CARGO_INCREMENTAL": "0"}
 
 
-def warm_dependencies(cache, directory):
+def warm_dependencies(cache, directory, udf, udf_toml):
     directory.mkdir()
-    create_test_project(directory, "handles_dependencies")
+    create_test_project(directory)
     (directory / "src" / "lib.rs").touch()
+    install_udf(directory / "src", udf, udf_toml)
+    if udf_toml:
+        subprocess.run(["cargo", "tree", "--offline", "--depth", "0", "--manifest-path", directory / "Cargo.toml"],
+                       check=True, stdout=subprocess.DEVNULL)
     with (directory / "cargo.log").open("xb") as log:
         subprocess.run(["cargo", "build", "--release", "--offline", "--locked", "--lib",
                         "--manifest-path", directory / "Cargo.toml", "--target-dir", directory / "target"],
@@ -100,10 +105,11 @@ def trial(args, mode, directory, package):
     if args.build_target:
         create_test_project(directory, package)
         src = directory / "src"
-        if args.udf:
-            shutil.copyfile(args.udf, src / "udf.rs")
-        else:
-            (src / "udf.rs").touch()
+        (src / "udf.rs").touch()
+        install_udf(src, args.udf, args.udf_toml)
+        if args.udf_toml:
+            lock = (args.output / "dependencies" / "Cargo.lock").read_text()
+            (directory / "Cargo.lock").write_text(rename_test_package(lock, package))
         if args.replay:
             shutil.copyfile(args.replay, src / "replay.rs")
             main = f'extern crate {package} as sql_pipeline;\ninclude!("replay.rs");\n'
@@ -148,6 +154,7 @@ def main():
     parser.add_argument("--classpath", help="also measure direct Java --handles on the same SQL")
     parser.add_argument("--build-target", type=Path, help="link fresh executables using this Cargo cache")
     parser.add_argument("--udf", type=Path, help="external function implementations to compile as udf.rs")
+    parser.add_argument("--udf-toml", type=Path, help="pipeline manager UDF dependency declarations")
     parser.add_argument("--replay", type=Path,
                         help="Rust main using sql_pipeline::circuit; compare its stdout after each linked pair")
     parser.add_argument("--samples", type=int, default=5)
@@ -157,6 +164,8 @@ def main():
         parser.error("specify positive samples and nonnegative warmups")
     if args.udf and not args.build_target:
         parser.error("--udf is used with --build-target")
+    if args.udf_toml and not args.udf:
+        parser.error("--udf-toml requires --udf")
     if args.replay and not (args.classpath and args.build_target and args.backend == "rust-handles"):
         parser.error("--replay requires --classpath, --build-target and the rust-handles backend")
     if args.backend == "cranelift" and args.build_target and not args.classpath:
@@ -169,9 +178,11 @@ def main():
     if args.build_target:
         profile["rustc"] = subprocess.check_output(["rustc", "-Vv"], text=True).strip()
         profile["cargo_cache"] = str(args.build_target.resolve())
-        warm_dependencies(args.build_target, args.output / "dependencies")
+        warm_dependencies(args.build_target, args.output / "dependencies", args.udf, args.udf_toml)
         if args.udf:
             profile["udf_sha256"] = file_hash(args.udf)
+        if args.udf_toml:
+            profile["udf_toml_sha256"] = file_hash(args.udf_toml)
     if args.backend == "rust-handles":
         profile.update(incremental=True, output_mode="typed handles",
                        rust_optimizer="standalone physical lowering", java_optimizer="classic")

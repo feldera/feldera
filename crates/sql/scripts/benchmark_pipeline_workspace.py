@@ -38,7 +38,8 @@ def measure(args, side, trial):
         started = time.perf_counter_ns()
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
         compiled = time.perf_counter_ns()
-    finished, receipt = build(None, artifacts, args.build_target, trial / "linked" / side, args.profile, udf=args.udf)
+    finished, receipt = build(None, artifacts, args.build_target, trial / "linked" / side, args.profile,
+                              udf=args.udf, udf_toml=args.udf_toml)
     receipt.update(sql_ns=compiled - started, end_to_end_ns=finished - started, schema_sha256=file_digest(schema))
     write_record(artifacts / "build.json", receipt)
     return receipt, json.loads(schema.read_bytes())
@@ -47,9 +48,12 @@ def measure(args, side, trial):
 def benchmark(args):
     if args.pairs < 1:
         raise ValueError("--pairs must be positive")
+    if args.udf_toml and not args.udf:
+        raise ValueError("--udf-toml requires --udf")
     args.output.mkdir()
     write_record(args.output / "profile.json", {
         "source_sha256": file_digest(args.source), "udf_sha256": file_digest(args.udf) if args.udf else None,
+        "udf_toml_sha256": file_digest(args.udf_toml) if args.udf_toml else None,
         "replay_sha256": file_digest(args.replay), "driver_sha256": file_digest(args.driver),
         "classpath": classpath_digest(args.classpath), "jvm_args": args.jvm_arg,
         "rustc": subprocess.check_output(["rustc", "-Vv"], text=True),
@@ -91,6 +95,7 @@ if __name__ == "__main__":
     parser.add_argument("--java", default=shutil.which("java"))
     parser.add_argument("--jvm-arg", action="append", default=[])
     parser.add_argument("--udf", type=Path, help="implementations installed in both generated workspaces")
+    parser.add_argument("--udf-toml", type=Path, help="pipeline manager UDF dependency declarations")
     parser.add_argument("--replay", type=Path, required=True, help="JSON transactions and expected connector updates")
     parser.add_argument("--build-target", type=Path, required=True, help="shared Cargo build cache for runtime crates")
     parser.add_argument("--pairs", type=int, default=1)

@@ -133,6 +133,8 @@ def benchmark(args):
         raise ValueError("--classic-build-target requires --engine classic")
     if args.udf and not args.classic_build_target:
         raise ValueError("--udf requires --classic-build-target")
+    if args.udf_toml and not args.udf:
+        raise ValueError("--udf-toml requires --udf")
     if args.deadline_seconds <= 0:
         raise ValueError("--deadline-seconds must be positive")
     if args.standalone:
@@ -194,7 +196,7 @@ def benchmark(args):
             lock = benchmark_classic_build.TEMPLATE.parents[1] / "Cargo.lock"
         else:
             template = args.output / "build-template"
-            benchmark_classic_build.prepare_template(template)
+            benchmark_classic_build.prepare_template(template, args.udf_toml)
             lock = template / "Cargo.lock"
         profile.update(
             scope="Fresh compiler processes through Cargo linking",
@@ -208,6 +210,8 @@ def benchmark(args):
         )
         if args.udf:
             profile["cargo_build"]["udf_sha256"] = file_digest(args.udf)
+        if args.udf_toml:
+            profile["cargo_build"]["udf_toml_sha256"] = file_digest(args.udf_toml)
     if args.rust_optimizer_passes or args.single_process:
         library = optimizer_library(args.driver)
         profile["optimizer_library"] = {"path": str(library), "sha256": file_digest(library)}
@@ -254,7 +258,8 @@ def benchmark(args):
                     artifacts = reference if mode == "direct_java" else candidate_artifacts
                     finished, builds[mode] = benchmark_classic_build.build(
                         template, artifacts, args.classic_build_target, args.output / "linked" / mode,
-                        args.cargo_profile, work_dir=reference if mode == "direct_java" else candidate, udf=args.udf,
+                        args.cargo_profile, work_dir=reference if mode == "direct_java" else candidate,
+                        udf=args.udf, udf_toml=args.udf_toml,
                     )
                     builds[mode]["sql_compilation_ns"] = elapsed[mode]
                     elapsed[mode] = finished - start
@@ -294,6 +299,7 @@ if __name__ == "__main__":
     parser.add_argument("--classic-build-target", type=Path,
                         help="include Cargo linking, using this target directory for shared dependencies")
     parser.add_argument("--udf", type=Path, help="compile the same external Rust function implementations on both sides")
+    parser.add_argument("--udf-toml", type=Path, help="pipeline manager UDF dependency declarations")
     parser.add_argument("--cargo-profile", choices=("dev", "release", "optimized", "unoptimized", "optimized_symbols"), default="release",
                         help="Cargo profile for the linked classic binary (default: release)")
     parser.add_argument("--warmups", type=int, help="warmup pairs (default 3, or 0 with --single-pair)")

@@ -11,7 +11,7 @@ import time
 from run_p2_runtime import TEMPLATE, file_hash, standalone_manifest
 
 
-def prepare_template(directory):
+def prepare_template(directory, udf_toml=None):
     directory.mkdir()
     source = directory / "src"
     source.mkdir()
@@ -19,6 +19,8 @@ def prepare_template(directory):
         (source / name).touch()
     shutil.copyfile(Path(__file__).with_name("benchmark_pipeline_main.rs"), source / "main.rs")
     (directory / "Cargo.toml").write_text(standalone_manifest("sql_pipeline"))
+    if udf_toml:
+        add_udf_dependencies(directory / "Cargo.toml", udf_toml)
     # Resolve the standalone manifest once, seeded with the checkout's locked runtime.
     # Each timed build consumes the resulting lockfile in --locked mode.
     shutil.copyfile(TEMPLATE.parents[1] / "Cargo.lock", directory / "Cargo.lock")
@@ -26,7 +28,24 @@ def prepare_template(directory):
                     "--depth", "0", "--features", "catalog"], stdout=subprocess.DEVNULL, check=True)
 
 
-def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None, udf=None):
+def add_udf_dependencies(manifest, udf_toml):
+    contents = manifest.read_text()
+    header = "[dependencies]\n"
+    if contents.count(header) != 1:
+        raise ValueError(f"{manifest}: expected a single dependency table")
+    manifest.write_text(contents.replace(header, header + udf_toml.read_text() + "\n", 1))
+
+
+def install_udf(src, udf, udf_toml):
+    if udf_toml and not udf:
+        raise ValueError("UDF dependencies require a Rust UDF implementation")
+    if udf:
+        shutil.copyfile(udf, src / "udf.rs")
+    if udf_toml:
+        add_udf_dependencies(src.parent / "Cargo.toml", udf_toml)
+
+
+def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None, udf=None, udf_toml=None):
     start = time.perf_counter_ns()
     work_dir = artifacts if work_dir is None else work_dir
     project = work_dir / "package"
@@ -37,16 +56,15 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         # the generated, query-specific packages when resolving the workspace.
         flags = ["--workspace"]
         generated = {p.resolve() for p in project.glob("crates/*/Cargo.toml")}
-        udf_path = project / "crates" / "feldera_pipe_sql_pipeline_globals" / "src" / "udf.rs"
+        install_udf(project / "crates" / "feldera_pipe_sql_pipeline_globals" / "src", udf, udf_toml)
     else:
         shutil.copytree(template, project)
         for output, source in (("circuit.rs", "lib.rs"), ("stubs.rs", "stubs.rs")):
             shutil.copyfile(artifacts / output, project / "src" / source)
         flags = ["--locked", "--features", "catalog", "--bin", "sql_pipeline"]
         generated = {(project / "Cargo.toml").resolve()}
-        udf_path = project / "src" / "udf.rs"
-    if udf is not None:
-        shutil.copyfile(udf, udf_path)
+        if udf:
+            shutil.copyfile(udf, project / "src" / "udf.rs")
     manifest = (project / "Cargo.toml").resolve()
     log = work_dir / "cargo.jsonl"
     with log.open("xb") as stream:
