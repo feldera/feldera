@@ -115,6 +115,7 @@ const config: Config = {
 
   clientModules: [
     require.resolve("./src/clientModules/detect-os.ts"),
+    require.resolve("./src/clientModules/redoc-follow-active-item.ts"),
     // Brand fonts, self-hosted: DM Sans for text, Geist Mono for labels and code.
     require.resolve("@fontsource-variable/dm-sans/wght.css"),
     require.resolve("@fontsource-variable/geist-mono/wght.css"),
