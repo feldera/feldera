@@ -43,18 +43,17 @@ pub(super) fn write(
     {
         return Err("Gen-2 dataflow requires a relational plan and source lines".into());
     }
-    // Move the three large sections into the report.
-    let report = Value::Object(
-        [
-            ("calcite_plan".into(), plan),
-            ("sources".into(), lines),
-            ("mir".into(), graph.mir()?),
-        ]
-        .into_iter()
-        .collect(),
-    );
-    save("dataflow.json", &report)?;
-    Ok(())
+    let mut writer = BufWriter::new(File::create_new(directory.join("dataflow.json"))?);
+    writer.write_all(b"{\"calcite_plan\":")?;
+    serde_json::to_writer(&mut writer, &plan)?;
+    drop(plan);
+    writer.write_all(b",\"sources\":")?;
+    serde_json::to_writer(&mut writer, &lines)?;
+    drop(lines);
+    writer.write_all(b",\"mir\":")?;
+    graph.write_mir_json(&mut writer)?;
+    writer.write_all(b"}\n")?;
+    Ok(writer.flush()?)
 }
 
 pub(super) fn compile(

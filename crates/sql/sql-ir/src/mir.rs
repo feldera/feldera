@@ -8,19 +8,54 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    io::Write,
 };
 
 impl Circuit {
     /// Emit the MIR section of a dataflow report for the supported operators.
     /// The plan and SQL source lines live in the checkpoint envelope.
     pub fn mir(&self) -> Result<Value, Error> {
-        // Valid programs use about 3 links per node; the budget grows with the circuit
-        // so that large programs pass and a small hostile input cannot amplify.
-        self.mir_with_link_limit(65_536.max(16 * self.nodes.len()))
+        self.mir_with_link_limit(self.mir_link_limit())
+    }
+
+    /// Serialize top-level entries as they are built. Only the nested circuits
+    /// and the current operator's profiler entry need to be materialized.
+    pub fn write_mir_json(&self, mut out: impl Write) -> Result<(), Box<dyn std::error::Error>> {
+        out.write_all(b"{")?;
+        let mut first = true;
+        self.visit_mir_entries(self.mir_link_limit(), |name, entry| {
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            serde_json::to_writer(&mut out, name)?;
+            out.write_all(b":")?;
+            serde_json::to_writer(&mut out, &entry)?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        out.write_all(b"}")?;
+        Ok(())
+    }
+
+    fn mir_link_limit(&self) -> usize {
+        65_536.max(16usize.saturating_mul(self.nodes.len()))
     }
 
     fn mir_with_link_limit(&self, limit: usize) -> Result<Value, Error> {
+        let mut graph = Map::new();
+        self.visit_mir_entries(limit, |name, entry| {
+            graph.insert(name.into(), entry);
+            Ok::<_, Error>(())
+        })?;
+        Ok(graph.into())
+    }
+
+    fn visit_mir_entries<E: From<Error>>(
+        &self,
+        limit: usize,
+        put: impl FnMut(&str, Value) -> Result<(), E>,
+    ) -> Result<(), E> {
         let origins = self.provenance()?;
         let order = self.operator_order(BodyOrder::Postorder)?;
         let mut links = PlanLinks::default();
@@ -40,24 +75,29 @@ impl Circuit {
         let mut nested = HashMap::new();
         for id in order {
             if self.nodes[&id].operator_kind() == Some(OperatorKind::Nested) {
-                let report = self.mir_body(id, &origins, &links, &mut nested)?;
-                nested.insert(id, report);
+                let mut report = Map::new();
+                self.visit_mir_body(id, &origins, &links, &mut nested, |name, entry| {
+                    report.insert(name.into(), entry);
+                    Ok::<_, Error>(())
+                })?;
+                nested.insert(id, report.into());
             }
         }
-        self.mir_body(self.root_id(), &origins, &links, &mut nested)
+        self.visit_mir_body(self.root_id(), &origins, &links, &mut nested, put)
     }
 
     fn mir_port(&self, port: OutputPort) -> Result<Value, Error> {
         Ok(json!({"node":compact_name(&self.nodes[&port.operator])?,"output":port.number}))
     }
 
-    fn mir_body(
+    fn visit_mir_body<E: From<Error>>(
         &self,
         parent: NodeId,
         origins: &Provenance<'_>,
         links: &PlanLinks<'_>,
         nested: &mut HashMap<NodeId, Value>,
-    ) -> Result<Value, Error> {
+        mut put: impl FnMut(&str, Value) -> Result<(), E>,
+    ) -> Result<(), E> {
         let body = &self.nodes[&parent];
         let operators = body.edges("allOperators")?;
         let mut views = BTreeMap::new();
@@ -73,16 +113,16 @@ impl Circuit {
                 );
             }
         }
-        let mut graph = Map::new();
+        let mut names_used = HashSet::with_capacity(operators.len());
         if body.operator_kind() == Some(OperatorKind::Nested) {
             let Some(Field::Array(ports)) = body.field("internalOutputs") else {
-                return Err(Error::new("missing nested outputs"));
+                return Err(Error::new("missing nested outputs").into());
             };
             let Some(Field::Array(names)) = body.field("outputViews") else {
-                return Err(Error::new("missing nested view names"));
+                return Err(Error::new("missing nested view names").into());
             };
             if names.len() != ports.len() {
-                return Err(Error::new("nested output names and ports differ in length"));
+                return Err(Error::new("nested output names and ports differ in length").into());
             }
             let mut outputs = Vec::with_capacity(ports.len());
             for (name, port) in names.iter().zip(ports) {
@@ -98,8 +138,9 @@ impl Circuit {
                 });
                 outputs.push(self.mir_port(port)?);
             }
-            graph.insert("operation".into(), "nested".into());
-            graph.insert("outputs".into(), outputs.into());
+            names_used.extend(["operation", "outputs"]);
+            put("operation", "nested".into())?;
+            put("outputs", outputs.into())?;
         }
         for id in operators {
             let node = &self.nodes[&id];
@@ -114,11 +155,12 @@ impl Circuit {
             } else {
                 self.mir_operator(id, node, kind, origins, links, &views)?
             };
-            if graph.insert(name.into(), entry).is_some() {
-                return Err(Error(format!("duplicate compact operator name {name}")));
+            if !names_used.insert(name) {
+                return Err(Error(format!("duplicate compact operator name {name}")).into());
             }
+            put(name, entry)?;
         }
-        Ok(graph.into())
+        Ok(())
     }
 
     fn mir_operator(

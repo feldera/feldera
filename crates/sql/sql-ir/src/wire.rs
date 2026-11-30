@@ -812,7 +812,11 @@ mod tests {
                  "annotations":[{"class":"CompactName","name":"view"}],"provenance":{"ref":0}}
             ]
         }]});
-        let mir = Circuit::from_checkpoint_json(graph).unwrap().mir().unwrap();
+        let circuit = Circuit::from_checkpoint_json(graph).unwrap();
+        let mir = circuit.mir().unwrap();
+        let mut streamed = Vec::new();
+        circuit.write_mir_json(&mut streamed).unwrap();
+        assert_eq!(streamed, serde_json::to_vec(&mir).unwrap());
         assert_eq!(
             mir["body"]["decl"]["backedges"],
             json!([{"node":"view","output":0}])
