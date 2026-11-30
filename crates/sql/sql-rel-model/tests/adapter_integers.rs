@@ -20,7 +20,8 @@ fn table(kind: TypeKind) -> TypeTable {
             nullable: false,
             origin: Origin::Absent {},
             kind,
-        }],
+        }]
+        .into(),
         roots: vec![TypeId(0)],
     }
 }

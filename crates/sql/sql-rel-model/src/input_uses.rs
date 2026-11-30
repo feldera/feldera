@@ -54,6 +54,13 @@ pub struct InputEnvironment {
     pub row: TypeId,
 }
 
+impl crate::indexed_arena::ArenaEntry for InputEnvironment {
+    type Key = InputOwner;
+    fn key(&self) -> &InputOwner {
+        &self.owner
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputUse {
@@ -69,7 +76,8 @@ pub struct InputUses {
     pub relations: u32,
     pub functions: u32,
     pub objects: Vec<InputReference>,
-    pub environments: Vec<InputEnvironment>,
+    #[schemars(with = "Vec<InputEnvironment>")]
+    pub environments: crate::indexed_arena::IndexedArena<InputEnvironment>,
     /// One record per distinct object/environment pair, in first-use order.
     pub uses: Vec<InputUse>,
 }

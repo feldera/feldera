@@ -152,8 +152,7 @@ pub(super) fn bind(
     })
 }
 
-/// CAST of a constructed array changes the element type while preserving
-/// the element nullability inferred from its inputs.
+/// ARRAY casts preserve the source array and element nullability.
 pub(super) fn cast(
     program: &mut Program,
     array: &Expr,
@@ -164,9 +163,6 @@ pub(super) fn cast(
 ) -> Result<(graph::ProjectValue, String, String), Failure> {
     let (source, sql, diagnostic) = bind_operand(program, array, scope, tokens)?.expression;
     let types = &mut program.table.type_table;
-    let TypeKind::Array { element, .. } = types.types[source.ty().0 as usize].kind else {
-        return Err(crate::unsupported("expected an ARRAY expression"));
-    };
     let (target, spelling) = super::declare_type(
         types,
         &Default::default(),
@@ -174,35 +170,11 @@ pub(super) fn cast(
         false,
         feldera_sql_rel_model::ValidationLimits::default().depth,
     )?;
-    let TypeKind::Array {
-        element: target_element,
-        cardinality,
-    } = types.types[target.0 as usize].kind
-    else {
-        return Err(crate::unsupported("expected an ARRAY cast target"));
-    };
-    let from = &types.types[element.0 as usize];
-    let to = &types.types[target_element.0 as usize];
-    if from.kind != to.kind && !from.kind.supports_column_cast_to(&to.kind) {
-        return Err(crate::unsupported("unsupported ARRAY element cast"));
-    }
-    let output_element = SqlType {
-        nullable: from.nullable,
-        ..to.clone()
-    };
-    let element = graph::insert_type(types, output_element);
-    let ty = graph::insert_type(
-        types,
-        SqlType {
-            nullable: false,
-            origin: Origin::Absent {},
-            kind: TypeKind::Array {
-                element,
-                cardinality,
-            },
-        },
-    );
-    let value = if source.ty() == ty {
+    let ty = array_cast_type(types, source.ty(), target)?;
+    let constructor = matches!(crate::program::without_parentheses(array).0, Expr::Array(_));
+    let value = if source.ty() == ty
+        && (constructor || program.context.options.language.optimization_level >= 2)
+    {
         source
     } else {
         graph::ProjectValue::Call {
@@ -219,6 +191,44 @@ pub(super) fn cast(
         value,
         spelling.cast(&sql, true, false),
         spelling.cast(&diagnostic, false, false),
+    ))
+}
+
+/// Replace each element kind while preserving nullability at every array level.
+fn array_cast_type(
+    types: &mut feldera_sql_rel_model::TypeTable,
+    source: feldera_sql_rel_model::TypeId,
+    target: feldera_sql_rel_model::TypeId,
+) -> Result<feldera_sql_rel_model::TypeId, Failure> {
+    let from = &types.types[source.0 as usize];
+    let to = &types.types[target.0 as usize];
+    let nullable = from.nullable;
+    let kind = match (&from.kind, &to.kind) {
+        (
+            TypeKind::Array { element: a, .. },
+            TypeKind::Array {
+                element: b,
+                cardinality,
+            },
+        ) => {
+            let (a, b, cardinality) = (*a, *b, *cardinality);
+            TypeKind::Array {
+                element: array_cast_type(types, a, b)?,
+                cardinality,
+            }
+        }
+        (a, b) if a == b || a.supports_column_cast_to(b) || matches!(a, TypeKind::Null {}) => {
+            b.clone()
+        }
+        _ => return Err(crate::unsupported("unsupported ARRAY element cast")),
+    };
+    Ok(graph::insert_type(
+        types,
+        SqlType {
+            kind,
+            nullable,
+            origin: Origin::Absent {},
+        },
     ))
 }
 

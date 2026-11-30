@@ -58,7 +58,7 @@ impl<'a> Emitter<'a> {
                         name: "(no input file)".into(),
                         text: sql.into(),
                     }],
-                    types: Vec::new(),
+                    types: Vec::new().into(),
                     roots: Vec::new(),
                 },
                 operator_objects: Vec::new(),

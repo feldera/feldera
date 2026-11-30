@@ -145,7 +145,9 @@ pub(super) fn projection(
             expr,
             data_type: target @ crate::DataType::Array(_),
             format: None,
-        } if matches!(crate::program::without_parentheses(expr).0, Expr::Array(_)) => {
+        } if matches!(crate::program::without_parentheses(expr).0, Expr::Array(_))
+            || !super::closed::is_closed(expr) =>
+        {
             super::array_constructor::cast(program, expr, target, references, tokens, enclosing)?
         }
         Expr::Cast {

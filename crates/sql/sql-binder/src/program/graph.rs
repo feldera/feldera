@@ -684,19 +684,18 @@ fn table_input(
     row: TypeId,
     inputs: &[u32],
 ) -> (InputEnvironmentId, EnvironmentId) {
-    if let Some(index) = program.table.environments.iter().position(|env|
-        matches!(&env.owner, InputOwner::Relations { inputs: existing } if existing == inputs)
-    ) {
+    let owner = InputOwner::Relations {
+        inputs: inputs.to_vec(),
+    };
+    if let Some(index) = program.table.environments.position(&owner) {
         let input = InputEnvironmentId(index as u32);
         return (input, add_environment(program, input));
     }
     let input = InputEnvironmentId(program.table.environments.len() as u32);
-    program.table.environments.push(InputEnvironment {
-        owner: InputOwner::Relations {
-            inputs: inputs.to_vec(),
-        },
-        row,
-    });
+    program
+        .table
+        .environments
+        .push(InputEnvironment { owner, row });
     (input, add_environment(program, input))
 }
 
@@ -1129,7 +1128,7 @@ fn append_relation(
 }
 
 pub(super) fn insert_type(types: &mut TypeTable, ty: SqlType) -> TypeId {
-    if let Some(index) = types.types.iter().position(|known| known == &ty) {
+    if let Some(index) = types.types.position(&ty) {
         return TypeId(index as u32);
     }
     let id = TypeId(types.types.len() as u32);

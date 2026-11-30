@@ -20,7 +20,7 @@ fn table(types: Vec<SqlType>) -> TypeTable {
     TypeTable {
         schema_version: TypeSchemaVersion::V0,
         sources: vec![],
-        types,
+        types: types.into(),
         roots: vec![TypeId(0)],
     }
 }
@@ -135,9 +135,9 @@ fn missing_references_and_orphan_cycles_fail() {
             .message
             .contains("cyclic")
     );
-    value.types = vec![array(1), array(0)];
+    value.types = vec![array(1), array(0)].into();
     assert!(value.validate(ValidationLimits::default()).is_err());
-    value.types = vec![ty(TypeKind::Boolean {})];
+    value.types = vec![ty(TypeKind::Boolean {})].into();
     value.roots = vec![TypeId(1)];
     assert_eq!(
         value

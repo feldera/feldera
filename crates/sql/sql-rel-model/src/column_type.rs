@@ -141,7 +141,8 @@ mod tests {
                     key: TypeId(0),
                     value: TypeId(0),
                 }),
-            ],
+            ]
+            .into(),
         };
         let map = &table.types[1];
         assert!(table.expand_column(map, 2, &mut 3).is_some());

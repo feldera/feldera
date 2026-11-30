@@ -20,16 +20,24 @@ pub enum TypeSchemaVersion {
 pub struct TypeTable {
     pub schema_version: TypeSchemaVersion,
     pub sources: Vec<Source>,
-    pub types: Vec<SqlType>,
+    #[schemars(with = "Vec<SqlType>")]
+    pub types: crate::indexed_arena::IndexedArena<SqlType>,
     pub roots: Vec<TypeId>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqlType {
     pub nullable: bool,
     pub origin: Origin,
     pub kind: TypeKind,
+}
+
+impl crate::indexed_arena::ArenaEntry for SqlType {
+    type Key = Self;
+    fn key(&self) -> &Self {
+        self
+    }
 }
 
 /// Maximum bounded character precision supported by Calcite.
@@ -156,7 +164,7 @@ impl SqlType {
 
 /// An omitted precision differs from an explicitly specified precision. This
 /// tagged representation also makes an accidental missing field an error.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
     content = "value",
@@ -168,7 +176,7 @@ pub enum Precision {
     Specified(#[schemars(range(max = 2147483647))] u32),
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypeKind {
     Boolean {},
@@ -252,7 +260,7 @@ pub enum TypeKind {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GeometryRepresentation {
     Sql,
@@ -260,7 +268,7 @@ pub enum GeometryRepresentation {
     Host,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntegerWidth {
     I8,
@@ -298,7 +306,7 @@ impl IntegerWidth {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FloatFlavor {
     Real,
@@ -316,7 +324,7 @@ impl FloatFlavor {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
     content = "value",
@@ -328,7 +336,7 @@ pub enum Cardinality {
     Bounded(u64),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StructKind {
     FullyQualified,
@@ -337,14 +345,14 @@ pub enum StructKind {
     PeekFieldsNoExpand,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
     pub name: Identifier,
     pub ty: TypeId,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CharacterMetadata {
     Absent {},
@@ -358,7 +366,7 @@ pub enum CharacterMetadata {
 
 /// Calcite omits built-in singleton collations from type digests, but includes
 /// separately constructed named collations with the same name and coercibility.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CollationIdentity {
     BuiltinImplicit,
@@ -366,7 +374,7 @@ pub enum CollationIdentity {
     Named,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Coercibility {
     Explicit,
@@ -375,7 +383,7 @@ pub enum Coercibility {
     None,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeZone {
     None,
@@ -384,7 +392,7 @@ pub enum TimeZone {
 }
 
 #[derive(
-    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+    Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum IntervalUnit {
@@ -476,7 +484,7 @@ impl IntervalUnit {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
     content = "value",
@@ -563,15 +571,23 @@ impl CharacterMetadata {
 impl TypeKind {
     /// SQL result of adding an interval to a local datetime.
     pub fn datetime_interval_result(&self, interval: &Self) -> Option<Self> {
-        let Self::Interval { start, .. } = *interval else { return None };
+        let Self::Interval { start, .. } = *interval else {
+            return None;
+        };
         match self {
-            Self::Timestamp { precision: Precision::Specified(p), zone: TimeZone::None } => {
+            Self::Timestamp {
+                precision: Precision::Specified(p),
+                zone: TimeZone::None,
+            } => {
                 let minimum = match start {
                     IntervalUnit::Millisecond => 3,
                     IntervalUnit::Microsecond => 6,
                     _ => 0,
                 };
-                Some(Self::Timestamp { precision: Precision::Specified((*p).max(minimum)), zone: TimeZone::None })
+                Some(Self::Timestamp {
+                    precision: Precision::Specified((*p).max(minimum)),
+                    zone: TimeZone::None,
+                })
             }
             Self::Date {} => Some(Self::Date {}),
             _ => self.time_interval_result(interval),

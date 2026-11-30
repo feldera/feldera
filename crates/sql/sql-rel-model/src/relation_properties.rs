@@ -258,7 +258,7 @@ impl RelationProperties {
             _ => unreachable!("producer validator checks row types"),
         };
         let width = |ty: TypeId| row(ty).len();
-        let mut budget = Budget::new(limits.references);
+        let mut budget = Budget::new(limits);
         budget.count(operators.len())?;
         let mut builtins = std::collections::HashSet::new();
         // Shared declarations are validated and budgeted by ExpressionObjects.

@@ -16,6 +16,7 @@ pub struct ValidationLimits {
     pub depth: usize,
     pub sources: usize,
     pub source_bytes: usize,
+    pub property_name_bytes: usize,
 }
 
 impl Default for ValidationLimits {
@@ -26,6 +27,7 @@ impl Default for ValidationLimits {
             depth: 256,
             sources: 10_000,
             source_bytes: 16 * 1024 * 1024,
+            property_name_bytes: 1024 * 1024,
         }
     }
 }
@@ -259,7 +261,10 @@ impl TypeTable {
                             IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month
                         )
                     };
-                    if start >= end || year_month(*start) != year_month(*end) || matches!(end, IntervalUnit::Millisecond | IntervalUnit::Microsecond) {
+                    if start >= end
+                        || year_month(*start) != year_month(*end)
+                        || matches!(end, IntervalUnit::Millisecond | IntervalUnit::Microsecond)
+                    {
                         return invalid(
                             path,
                             "interval bounds must increase within one interval family",

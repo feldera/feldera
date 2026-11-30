@@ -115,8 +115,56 @@ impl Program {
         .into_iter()
         .max()
         .unwrap();
+        // The input validator visits every field of every use environment.
+        // A wide reused row can account for many slots but only one type.
+        let mut input_slots = 0usize;
+        let mut input_references = self.table.uses.len() * 2 + self.table.objects.len();
+        for env in &self.table.environments {
+            use crate::input_uses::InputOwner;
+            input_references += 1 + match &env.owner {
+                InputOwner::Constant {} => 0,
+                InputOwner::Relations { inputs } => inputs.len(),
+                InputOwner::Window { inputs, .. } => inputs.len() + 1,
+                InputOwner::Function { .. } => 1,
+            };
+            if let Some(crate::types::SqlType {
+                kind: crate::types::TypeKind::Row { fields, .. },
+                ..
+            }) = self.table.type_table.types.get(env.row.0 as usize)
+            {
+                input_slots = input_slots.saturating_add(fields.len());
+            }
+        }
+        types.references = types.references.max(input_references).max(input_slots);
+        let expression_edges = graph
+            .expressions
+            .iter()
+            .map(|e| e.kind.children().count())
+            .sum::<usize>()
+            + graph
+                .operators
+                .iter()
+                .map(|op| op.parameters.len() + 2)
+                .sum::<usize>()
+            + graph
+                .relation_uses
+                .iter()
+                .map(|site| site.roots.len())
+                .sum::<usize>();
+        objects.graph.references = objects
+            .graph
+            .references
+            .max(expression_edges.saturating_add(input_references));
+        objects.states = objects
+            .states
+            .max(self.table.uses.len())
+            .max(graph.expressions.len());
+        objects.work = objects.work.max(objects.graph.references.saturating_mul(4));
         let mut bytes = 0;
+        let mut catalog_entries =
+            self.catalog.schemas.len() + self.catalog.tables.len() + self.catalog.scans.len();
         for schema in &self.catalog.schemas {
+            catalog_entries += schema.columns.len() + schema.properties.as_ref().map_or(0, Vec::len);
             for (name, diagnostic) in std::iter::once((&schema.name, &schema.diagnostic))
                 .chain(schema.columns.iter().map(|c| (&c.name, &c.diagnostic)))
             {
@@ -126,6 +174,7 @@ impl Program {
                 bytes += property.name.len() + property.value.len();
             }
         }
+        types.types = types.types.max(catalog_entries);
         bytes += self
             .catalog
             .tables
@@ -153,6 +202,7 @@ impl Program {
             .max(bytes)
             .max(sources)
             .max(statement_text);
+        types.property_name_bytes = types.property_name_bytes.max(bytes).max(sources);
         self.validate(types, LiteralLimits::default(), objects)
     }
 
@@ -222,7 +272,7 @@ impl Program {
             program: self,
             bytes: types.source_bytes,
             references: types.references,
-            metadata: RelationBudget::new(types.references),
+            metadata: RelationBudget::new(types),
             source: SourceId(0),
         };
         let mut roots = Vec::new();

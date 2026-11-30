@@ -165,10 +165,10 @@ pub(crate) struct Budget {
     strings: usize,
 }
 impl Budget {
-    pub(crate) fn new(references: usize) -> Self {
+    pub(crate) fn new(limits: crate::ValidationLimits) -> Self {
         Self {
-            remaining: references,
-            strings: 1024 * 1024,
+            remaining: limits.references,
+            strings: limits.property_name_bytes,
         }
     }
 

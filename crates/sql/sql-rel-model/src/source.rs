@@ -49,7 +49,7 @@ pub enum Origin {
 
 /// Retain the spelling and quoting independently. Case folding belongs to the
 /// binder and must not be repeated during decoding.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identifier {
     pub name: String,
