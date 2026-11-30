@@ -82,15 +82,16 @@ use feldera_adapterlib::utils::backoff::calculate_backoff_delay;
 use feldera_adapterlib::utils::datafusion::{
     ColumnNameSet, array_to_string, columns_referenced_by_expression,
     columns_referenced_by_order_by, create_session_context_with, execute_query_collect,
-    execute_singleton_query, quote_sql_identifier, timestamp_to_sql_expression,
-    validate_sql_expression, validate_sql_order_by, validate_timestamp_column,
+    execute_singleton_query, quote_sql_identifier, timestamp_order_key,
+    timestamp_to_sql_expression, validate_sql_expression, validate_sql_order_by,
+    validate_timestamp_column,
 };
 use feldera_adapterlib::utils::job_queue::JobQueue;
 use feldera_storage::tokio::TOKIO;
 use feldera_storage::tokio::TOKIO_DEDICATED_IO;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::{FtModel, PipelineConfig};
-use feldera_types::coordination::InputShard;
+use feldera_types::coordination::{InputFloor, InputShard};
 use feldera_types::program_schema::{Field, Relation};
 use feldera_types::transport::delta_table::{
     DeltaTableIngestMode, DeltaTableReaderConfig, DeltaTableTransactionMode,
@@ -1039,12 +1040,15 @@ const PER_HOST_SNAPSHOT_TRANSACTIONS_ENV: &str = "FELDERA_TEST_PER_HOST_SNAPSHOT
 /// Returns an error if a distributed connector cannot honor `config`.
 fn validate_distributed(config: &DeltaTableReaderConfig) -> AnyResult<()> {
     // A distributed connector divides the snapshot's files among the hosts,
-    // which read their parts independently.  Reading the snapshot in
-    // timestamp order, or a change data feed's rows in `cdc_order_by`
-    // order, needs a single reader.
-    if config.timestamp_column.is_some() {
+    // which read their parts in timestamp order together, through the
+    // coordinator.  Each range of timestamps would need a transaction that
+    // every host joins, which is not supported yet.  Reading a change data
+    // feed's rows in `cdc_order_by` order needs a single reader.
+    if config.timestamp_column.is_some()
+        && config.transaction_mode != DeltaTableTransactionMode::None
+    {
         bail!(
-            "a distributed DeltaLake connector does not support 'timestamp_column', because each host reads its part of the snapshot in its own order"
+            "a distributed DeltaLake connector with 'timestamp_column' requires 'transaction_mode' to be 'none'"
         );
     }
     if config.is_cdc() {
@@ -1305,6 +1309,10 @@ impl InputReader for DeltaTableInputReader {
 
     fn startup_choice(&self) -> Option<JsonValue> {
         self.inner.startup_choice.lock().unwrap().clone()
+    }
+
+    fn set_input_floor(&self, floor: InputFloor) {
+        self.inner.queue.set_input_floor(floor);
     }
 
     fn request(&self, command: InputReaderCommand) {
@@ -1941,7 +1949,17 @@ impl DeltaTableInputEndpointInner {
         resume_info: Option<DeltaResumeInfo>,
         distributed: Option<DistributedInput>,
     ) -> Self {
-        let queue = Arc::new(InputQueue::new(consumer.clone()));
+        // A distributed connector that reads its snapshot in timestamp order
+        // on more than one host orders its input with the other hosts.
+        let mut queue = InputQueue::new(consumer.clone());
+        if config.timestamp_column.is_some()
+            && distributed
+                .as_ref()
+                .is_some_and(|distributed| distributed.shard.n_hosts() > 1)
+        {
+            queue = queue.synchronized();
+        }
+        let queue = Arc::new(queue);
 
         let metrics = Arc::new(DeltaTableMetrics::new());
         consumer.set_custom_metrics(Arc::clone(&metrics) as Arc<dyn ConnectorMetrics>);
@@ -2735,6 +2753,9 @@ impl DeltaTableInputEndpointInner {
             &self.endpoint_name,
         );
 
+        // `start_raw` is `start` as DataFusion casts it to a string, from which
+        // a synchronized connector takes the range's key.
+        let mut start_raw = min.clone();
         let min = timestamp_to_sql_expression(&timestamp_field.columntype, &min);
         let max = timestamp_to_sql_expression(&timestamp_field.columntype, &max);
 
@@ -2758,45 +2779,64 @@ impl DeltaTableInputEndpointInner {
                 range_query = format!("{range_query} and {filter}");
             }
 
-            let range_record_count = self
-                .execute_snapshot_query(
-                    &range_query,
-                    "range",
-                    input_stream,
-                    receiver,
-                    self.config.max_retries(),
-                )
-                .await?;
+            let done = execute_singleton_query(
+                &self.datafusion,
+                &format!("select cast({end} > {max} as string)"),
+            )
+            .await?
+                == "true";
+
+            // A synchronized connector tags the range's records with the
+            // range's start (see `InputQueue::read_synchronized_range`).  The
+            // range is no wider than the column's `LATENESS`, as the
+            // synchronization requires.
+            let read = async {
+                let range_record_count = self
+                    .execute_snapshot_query(
+                        &range_query,
+                        "range",
+                        input_stream,
+                        receiver,
+                        self.config.max_retries(),
+                    )
+                    .await?;
+                // Queue the resume entry as part of the range, so that a
+                // synchronized connector admits it with the range's records.
+                if !done {
+                    self.queue.push_entry(
+                        InputQueueEntry::new_with_aux(
+                            Utc::now(),
+                            QueueEntry::ResumeInfo(Some(DeltaResumeInfo::snapshot_mode(
+                                // We verified that the table version is not None in the open_table method.
+                                table.version().unwrap() as i64,
+                                &end_raw,
+                            ))),
+                        )
+                        // If we started a transaction while processing the range query, commit it now.
+                        .with_commit_transaction(true),
+                        Vec::new(),
+                    );
+                }
+                Ok::<_, anyhow::Error>(range_record_count)
+            };
+            let range_record_count = if self.queue.input_floor().is_some() {
+                let lower = timestamp_order_key(timestamp_field, &start_raw)?;
+                self.queue.read_synchronized_range(lower, read).await
+            } else {
+                read.await
+            }?;
             self.metrics
                 .snapshot_records_total
                 .fetch_add(range_record_count as u64, Ordering::Relaxed);
             total_records += range_record_count;
 
             start = end.clone();
+            start_raw = end_raw.clone();
 
-            let done = execute_singleton_query(
-                &self.datafusion,
-                &format!("select cast({start} > {max} as string)"),
-            )
-            .await?;
-
-            if done == "true" {
+            if done {
                 break;
             }
 
-            self.queue.push_entry(
-                InputQueueEntry::new_with_aux(
-                    Utc::now(),
-                    QueueEntry::ResumeInfo(Some(DeltaResumeInfo::snapshot_mode(
-                        // We verified that the table version is not None in the open_table method.
-                        table.version().unwrap() as i64,
-                        &end_raw,
-                    ))),
-                )
-                // If we started a transaction while processing the range query, commit it now.
-                .with_commit_transaction(true),
-                Vec::new(),
-            );
             self.metrics
                 .set_last_ingested_version(table.version().unwrap() as i64);
         }
@@ -3069,6 +3109,10 @@ impl DeltaTableInputEndpointInner {
                 return;
             }
         };
+
+        // A synchronized connector orders only its snapshot, so after the
+        // snapshot it holds back none of the other hosts.
+        self.queue.set_reading_floor(InputFloor::Done);
 
         // Start following the table if required by the configuration.
         if self.follows() {
@@ -7998,6 +8042,165 @@ pub mod distributed_snapshot_tests {
         })
     }
 
+    /// Returns a Delta Lake table whose `id`s, its timestamp column, are 0 to
+    /// 29, in `dir`, and a distributed connector that reads its snapshot in
+    /// timestamp order on host 0 of 2, in ranges of 10, with a coordinator.
+    async fn synchronized_snapshot_endpoint(
+        dir: &tempfile::TempDir,
+    ) -> (
+        Arc<DeltaTable>,
+        Arc<DeltaTableInputEndpointInner>,
+        MockInputConsumer,
+        Relation,
+    ) {
+        // A table with the columns of the input stream, whose `id`s are
+        // 0 to 29, in one file.
+        let uri = format!("file://{}", dir.path().display());
+        let table = CreateBuilder::new()
+            .with_location(&uri)
+            .with_save_mode(SaveMode::Ignore)
+            .with_columns([
+                StructField::new("id", DataType::Primitive(PrimitiveType::Long), false),
+                StructField::new("b", DataType::Primitive(PrimitiveType::Boolean), false),
+                StructField::new("i", DataType::Primitive(PrimitiveType::Long), true),
+                StructField::new("s", DataType::Primitive(PrimitiveType::String), false),
+            ])
+            .await
+            .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int64, false),
+            ArrowField::new("b", ArrowDataType::Boolean, false),
+            ArrowField::new("i", ArrowDataType::Int64, true),
+            ArrowField::new("s", ArrowDataType::Utf8, false),
+        ]));
+        let ids = (0..30).collect::<Vec<i64>>();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(arrow::array::BooleanArray::from(vec![true; 30])),
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(StringArray::from(
+                    ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        let table = Arc::new(
+            table
+                .write(vec![batch])
+                .with_save_mode(SaveMode::Append)
+                .await
+                .unwrap(),
+        );
+
+        // `id` is the timestamp column, so the ranges are 0 to 9, 10 to
+        // 19, and 20 to 29.
+        let relation = stream_relation();
+        let mut columns = relation.fields.clone();
+        columns[0] = columns[0].clone().with_lateness("10");
+        let endpoint_relation = Relation::new(
+            SqlIdentifier::new("t", false),
+            columns,
+            false,
+            BTreeMap::new(),
+        );
+        let consumer = MockInputConsumer::new();
+        consumer.state().coordinated = true;
+        // Delta Lake's staged buffers cannot be hashed.
+        consumer.state().fault_tolerance = None;
+        let config: DeltaTableReaderConfig = serde_json::from_value(
+            json!({"uri": uri, "mode": "snapshot", "timestamp_column": "id"}),
+        )
+        .unwrap();
+        let shard = InputShard::new(0, 2, InputDistribution { home: 0 }).unwrap();
+        let endpoint = Arc::new(DeltaTableInputEndpointInner::new(
+            "t.delta",
+            config,
+            SessionContext::new(),
+            Box::new(consumer.clone()),
+            endpoint_relation,
+            None,
+            Some(DistributedInput {
+                shard,
+                choice: None,
+            }),
+        ));
+        *endpoint.schema_table.lock().unwrap() = Some(table.clone());
+        endpoint.register_snapshot_table(&table).await.unwrap();
+        (table, endpoint, consumer, relation)
+    }
+
+    /// A distributed connector that reads its snapshot in timestamp order on
+    /// several hosts reads its ranges without waiting for the global floor.
+    /// It holds each range back until the floor reaches the range's start,
+    /// and reports the start of the oldest range that it has not flushed as
+    /// its floor.  A range that the floor admits ends on its resume entry, except
+    /// the last one, whose resume entry the caller queues.
+    #[engine_test]
+    pub fn synchronized_ordered_snapshot(engine: &dyn ConnectorTestEngine) {
+        use feldera_types::coordination::{InputFloor, OrderKey};
+
+        run_async(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (table, endpoint, consumer, relation) = synchronized_snapshot_endpoint(&dir).await;
+            let collection = engine
+                .input_collection(&relation, &InputOptions::default())
+                .unwrap();
+            let mut input_stream = collection
+                .input_handle()
+                .handle
+                .configure_arrow_deserializer(SqlSerdeConfig::default())
+                .unwrap();
+            let (_sender, mut receiver) = channel(PipelineState::Running);
+
+            let key = |key| InputFloor::Key(OrderKey::from_i64(key));
+            // The queue reports its floor whenever it might change, so leave
+            // out repeats.
+            let reported = || {
+                let mut reported = consumer.state().reported_floors.clone();
+                reported.dedup();
+                reported
+            };
+            let held = || consumer.state().held.records;
+            // Returns the number of records flushed, and whether the flush
+            // ended on a resume entry.
+            let flush = || {
+                let (amt, _, aux) = endpoint.queue.flush_with_aux();
+                let resume = matches!(aux.last(), Some((_, QueueEntry::ResumeInfo(Some(_)))));
+                (amt.records, resume)
+            };
+
+            // The ranges are 0 to 9, 10 to 19, and 20 to 29.
+            let read =
+                endpoint.read_ordered_snapshot_inner(&table, input_stream.as_mut(), &mut receiver);
+            tokio::time::timeout(std::time::Duration::from_secs(30), read)
+                .await
+                .expect("the snapshot read should not wait for the floor")
+                .unwrap();
+            assert_eq!(reported(), [key(0)]);
+            assert_eq!(held(), 30);
+            assert_eq!(flush(), (0, false));
+
+            // Each range flushes once the floor reaches its start, and the
+            // connector's floor moves to the next range once it flushes the
+            // range, not before.
+            endpoint.queue.set_input_floor(key(0));
+            assert_eq!(reported(), [key(0)]);
+            assert_eq!(flush(), (10, true));
+            assert_eq!(reported(), [key(0), key(10)]);
+            endpoint.queue.set_input_floor(key(9));
+            assert_eq!(flush(), (0, false));
+            endpoint.queue.set_input_floor(key(10));
+            assert_eq!(reported(), [key(0), key(10)]);
+            assert_eq!(flush(), (10, true));
+            assert_eq!(reported(), [key(0), key(10), key(20)]);
+            endpoint.queue.set_input_floor(key(20));
+            assert_eq!(flush(), (10, false));
+            assert_eq!(held(), 0);
+        })
+    }
+
     /// A distributed connector rejects the settings that it cannot honor.
     #[test]
     fn distributed_rejects_unsupported_settings() {
@@ -8013,13 +8216,16 @@ pub mod distributed_snapshot_tests {
             json!({"mode": "snapshot_and_follow"}),
             json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
             json!({"mode": "snapshot_and_follow", "transaction_mode": "snapshot"}),
+            json!({"mode": "snapshot", "timestamp_column": "ts", "transaction_mode": "none"}),
         ] {
             assert!(validate(config.clone()).is_ok(), "{config}");
         }
         for config in [
             json!({"mode": "snapshot_and_follow", "transaction_mode": "none"}),
             json!({"mode": "cdc"}),
+            // The default `transaction_mode`, `always`, is not `none`.
             json!({"mode": "snapshot", "timestamp_column": "ts"}),
+            json!({"mode": "snapshot", "timestamp_column": "ts", "transaction_mode": "snapshot"}),
         ] {
             assert!(validate(config.clone()).is_err(), "{config}");
         }
