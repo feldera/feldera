@@ -1,9 +1,9 @@
 //! Render the public SQL messages saved in a compiler checkpoint.
 
 use feldera_sql_source::SourceRange;
-use serde::Deserialize;
+use serde::{ser::SerializeSeq, Deserialize, Serializer};
 use serde_json::{json, Value};
-use std::error::Error;
+use std::{error::Error, io::Write};
 
 #[derive(Deserialize)]
 struct Message<'a> {
@@ -32,6 +32,28 @@ pub fn render(messages: &Value, source: &Value) -> Result<Value, Box<dyn Error>>
         .iter()
         .map(|message| message.public(&lines))
         .collect()
+}
+
+/// A wide source line can occur in many snippets. Keep only the current
+/// rendered message while writing the public diagnostics array.
+pub fn write(
+    mut output: impl Write,
+    messages: &Value,
+    source: &Value,
+) -> Result<(), Box<dyn Error>> {
+    let lines = Vec::<&str>::deserialize(source)?;
+    let messages = messages
+        .as_array()
+        .ok_or("expected an array of diagnostics")?;
+    let mut serializer = serde_json::Serializer::new(&mut output);
+    let mut array = serializer.serialize_seq(Some(messages.len()))?;
+    for entry in messages {
+        array.serialize_element(&Message::deserialize(entry)?.public(&lines)?)?;
+    }
+    array.end()?;
+    writeln!(output)?;
+    output.flush()?;
+    Ok(())
 }
 
 /// Emit the structured message used by the platform for a raw SQL parse failure.

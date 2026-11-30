@@ -11,7 +11,8 @@ import time
 
 import benchmark_classic_build
 from benchmark_java_baseline import latency
-from benchmark_live_optimizer import artifact_json
+from benchmark_json import compare_dataflow, compare_diagnostics
+from benchmark_live_optimizer import JsonNumber, artifact_json
 from compile_bound_gen2 import CompilationProfile, add_profile_options, compile_program, optimizer_library, stages
 from run_determinism import classpath_digest, file_digest
 
@@ -45,7 +46,7 @@ def direct(source, output, classpath, engine="gen2", incremental=False, pipeline
 def replay_diagnostic(diagnostic):
     """FindUnboundedState omits JVM-local operator IDs on circuit replay."""
     if (diagnostic.get("error_type") != "Unbounded state" or not diagnostic.get("warning")
-            or diagnostic.get("start_line_number") != 0):
+            or diagnostic.get("start_line_number") not in (0, JsonNumber("0"))):
         return diagnostic
     prefix, separator, description = diagnostic["message"].rpartition(" may grow without bound; ")
     if separator and re.fullmatch(r"\w+ [0-9]+(?:, unbounded input [0-9]+ produced by \w+ [0-9]+)*",
@@ -81,10 +82,16 @@ def compare(reference, candidate, comparator, engine="gen2", workspace=False, *,
     compare_circuit(reference, candidate, comparator, engine, workspace, sequential=sequential)
     metadata = candidate if supervised or single_process else candidate / "lowered"
     for name in ("schema.json", "dataflow.json"):
+        if sequential and name == "dataflow.json":
+            compare_dataflow(reference / name, metadata / name)
+            continue
         expected = artifact_json((reference / name).read_bytes())
         actual = artifact_json((metadata / name).read_bytes())
         if expected != actual:
             raise ValueError(f"{candidate}: {name} differs from direct Java compilation")
+    if sequential and not supervised:
+        compare_diagnostics(reference / "diagnostics.json", metadata / "diagnostics.json", replay_diagnostic)
+        return
     messages = (reference / "diagnostics.json").read_bytes().strip()
     expected = json.loads(messages) if messages else []
     if supervised:

@@ -1,5 +1,6 @@
 package org.dbsp.sqlCompiler.compiler.errors;
 
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -12,7 +13,10 @@ import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.IHasSourcePositionRange;
 import org.dbsp.util.Utilities;
 
+import java.io.IOException;
+import java.io.OutputStreamWriter;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -299,7 +303,32 @@ public class CompilerMessages {
     public void show(PrintStream stream) {
         if (this.errorCount() +
                 (this.compiler.options.ioOptions.quiet ? 0 : this.warningCount()) > 0)
-            stream.println(this);
+            this.writeMessages(stream);
+    }
+
+    /** Long SQL lines can occur in thousands of warning snippets. Write one
+     * message at a time so the complete report can exceed the JVM string limit. */
+    private void writeMessages(PrintStream stream) {
+        if (this.compiler.options.ioOptions.emitJsonErrors) {
+            ObjectMapper mapper = Utilities.deterministicObjectMapper();
+            try (JsonGenerator json = mapper.getFactory().createGenerator(
+                    new OutputStreamWriter(stream, stream.charset()))) {
+                json.disable(JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+                json.useDefaultPrettyPrinter();
+                json.writeStartArray();
+                for (Message message: this.messages)
+                    json.writeTree(message.toJson(this.compiler.sources, mapper));
+                json.writeEndArray();
+            } catch (IOException e) {
+                throw new UncheckedIOException("Could not write compiler diagnostics", e);
+            }
+        } else {
+            for (Message message: this.messages) {
+                if (!this.compiler.options.ioOptions.quiet || !message.warning)
+                    stream.print(message);
+            }
+        }
+        stream.println();
     }
 
     @Override
@@ -336,6 +365,6 @@ public class CompilerMessages {
     public void print() {
         if (this.messages.isEmpty())
             return;
-        System.out.println(this);
+        this.writeMessages(System.out);
     }
 }

@@ -14,7 +14,6 @@ pub(super) fn write(
     directory: &Path,
     graph: &Circuit,
     mut metadata: Value,
-    messages: &Value,
 ) -> Result<(), Box<dyn Error>> {
     let save = |name: &str, value: &Value| -> std::io::Result<()> {
         let mut writer = BufWriter::new(File::create_new(directory.join(name))?);
@@ -32,7 +31,6 @@ pub(super) fn write(
             .data("metadata")
             .ok_or("missing public schema")?,
     )?;
-    save("diagnostics.json", messages)?;
     let plan = metadata["calcite_plan"].take();
     let lines = metadata["sources"]["lines"].take();
     drop(metadata);
@@ -85,11 +83,12 @@ pub(super) fn compile(
         json!({"range": w.position, "warning": true,
                                                         "type": w.kind, "message": w.message})
     }));
-    let messages = diagnostics::render(
+    diagnostics::write(
+        BufWriter::new(File::create_new(staging.path().join("diagnostics.json"))?),
         &metadata["diagnostics"]["messages"],
         &metadata["sources"]["lines"],
     )?;
-    write(staging.path(), &graph, metadata, &messages)?;
+    write(staging.path(), &graph, metadata)?;
     fs::create_dir(output)?;
     fs::rename(staging.path(), output)?;
     Ok(())

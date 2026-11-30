@@ -1,0 +1,142 @@
+"""Compare compiler reports one relation, MIR node, source line or diagnostic at a time."""
+
+from contextlib import contextmanager
+from itertools import zip_longest
+import json
+import mmap
+import os
+import re
+
+from benchmark_live_optimizer import artifact_json
+
+
+SPACE = re.compile(rb"[ \t\r\n]*")
+STRING = re.compile(rb'"(?:[^"\\]*\\.)*[^"\\]*"', re.DOTALL)
+STRUCTURE = re.compile(rb'["{}\[\]]')
+ATOM = re.compile(rb'[^,}\]\x20\t\r\n]+')
+
+
+class JsonFile:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 3 if data[:3] == b"\xef\xbb\xbf" else 0
+
+    def peek(self):
+        self.pos = SPACE.match(self.data, self.pos).end()
+        return self.data[self.pos:self.pos + 1]
+
+    def consume(self, token):
+        if self.peek() != token:
+            raise ValueError(f"expected {token!r} at byte {self.pos}")
+        self.pos += len(token)
+
+    def string_end(self, start):
+        match = STRING.match(self.data, start)
+        if match is None:
+            raise ValueError(f"unterminated JSON string at byte {start}")
+        return match.end()
+
+    def span(self):
+        """Locate one value. The ordinary strict JSON decoder validates its contents."""
+        token = self.peek()
+        start = self.pos
+        if token in (b"{", b"["):
+            depth = 1
+            self.pos += 1
+            while depth:
+                match = STRUCTURE.search(self.data, self.pos)
+                if match is None:
+                    raise ValueError(f"unterminated JSON container at byte {start}")
+                token = match[0]
+                self.pos = match.end()
+                if token == b'"':
+                    self.pos = self.string_end(match.start())
+                else:
+                    depth += 1 if token in (b"{", b"[") else -1
+        elif token == b'"':
+            self.pos = self.string_end(start)
+        else:
+            match = ATOM.match(self.data, start)
+            if match is None:
+                raise ValueError(f"expected a JSON value at byte {start}")
+            self.pos = match.end()
+        return slice(start, self.pos)
+
+    def members(self, opening):
+        """The caller consumes the value after each yielded name or array index."""
+        closing = b"}" if opening == b"{" else b"]"
+        self.consume(opening)
+        index = 0
+        if self.peek() != closing:
+            while True:
+                if opening == b"{":
+                    self.peek()
+                    end = self.string_end(self.pos)
+                    key = json.loads(self.data[self.pos:end])
+                    self.pos = end
+                    self.consume(b":")
+                    yield key
+                else:
+                    yield index
+                    index += 1
+                if self.peek() == closing:
+                    break
+                self.consume(b",")
+        self.consume(closing)
+
+    def sections(self):
+        for name in self.members(b"{"):
+            kind = self.peek()
+            if kind in (b"[", b"{"):
+                yield (name, None), kind
+                for key in self.members(kind):
+                    yield (name, key), self.span()
+            else:
+                yield (name, None), self.span()
+        self.consume(b"")
+
+    def messages(self):
+        if self.peek():
+            for _ in self.members(b"["):
+                yield artifact_json(self.data[self.span()])
+            self.consume(b"")
+
+
+@contextmanager
+def open_json(path):
+    with path.open("rb") as stream:
+        if not os.fstat(stream.fileno()).st_size:
+            yield JsonFile(b"")
+        else:
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                yield JsonFile(data)
+
+
+def compare_dataflow(expected, actual):
+    with open_json(expected) as left, open_json(actual) as right:
+        offsets = {}
+        for key, span in left.sections():
+            if key in offsets:
+                raise ValueError(f"{expected}: duplicate dataflow entry {key}")
+            offsets[key] = span
+        for key, span in right.sections():
+            original = offsets.pop(key, None)
+            if isinstance(span, slice) and isinstance(original, slice):
+                if artifact_json(left.data[original]) == artifact_json(right.data[span]):
+                    continue
+            elif span == original:
+                continue
+            raise ValueError(f"{actual}: dataflow entry {key} differs from {expected}")
+        if offsets:
+            raise ValueError(f"{actual}: missing dataflow entry {next(iter(offsets))}")
+
+
+def compare_diagnostics(expected, actual, normalize):
+    with open_json(expected) as left, open_json(actual) as right:
+        exact = normalized = True
+        missing = object()
+        for index, (a, b) in enumerate(zip_longest(left.messages(), right.messages(), fillvalue=missing)):
+            exact = exact and a == b
+            normalized = normalized and a is not missing and normalize(a) == b
+            if not (exact or normalized):
+                raise ValueError(f"{actual}: diagnostic {index} differs from {expected}")

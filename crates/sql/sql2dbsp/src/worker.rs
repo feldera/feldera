@@ -99,7 +99,8 @@ fn emit(
         if checkpoint["options"]["ioOptions"]["gen2"] == true {
             let graph =
                 feldera_sql_ir::Circuit::from_checkpoint_json(checkpoint["circuit"].take())?;
-            gen2_output::write(directory, &graph, checkpoint, &messages)?;
+            write_file(directory, "diagnostics.json", &messages)?;
+            gen2_output::write(directory, &graph, checkpoint)?;
         } else {
             let artifacts = Output::Artifacts.emit_checkpoint(checkpoint)?;
             for (field, filename) in [
