@@ -41,6 +41,9 @@ SITES = [
      "Can affect all downstream literal consumers and warnings", ["tumble/", "rows/", "range/", "regex_"]),
     ("calciteCompiler/optimizer/FoldTrace.java", "executor.reduce(builder, expressions, output)", "journal wrapper", "observed executor",
      "Records delegated executor results without replacing them", []),
+    ("calciteCompiler/optimizer/ConstantArrayFunctions.java", "RexUtil.EXECUTOR.reduce(builder, rewritten, results)",
+     "array constant reduction", "Calcite executor",
+     "Reverse and sort operate on copies so sibling expressions see the original array literal", []),
 ]
 
 RUST_WORKER = ("calciteCompiler/optimizer/RustFoldExecutor.java", "this.reduce(builder, expression, temporalPass)",

@@ -31,9 +31,9 @@ GUARDS = {
     'ForeignKeyConstraint': ('ddl.rs', 'foreign_key'),
     'IndexColumn': ('ddl.rs', 'primary_key'),
     'OrderByExpr': ('ddl.rs', 'primary_key'),
-    'TableSample': ('grammar.rs', 'table_factor'),
-    'TableSampleQuantity': ('grammar.rs', 'table_factor'),
-    'TableSampleSeed': ('grammar.rs', 'table_factor'),
+    'TableSample': ('table_sample.rs', 'parse'),
+    'TableSampleQuantity': ('table_sample.rs', 'parse'),
+    'TableSampleSeed': ('table_sample.rs', 'seed'),
 }
 EXHAUSTIVE_TYPE_POLICIES = {
     'DataType', 'ArrayElemTypeDef', 'CharacterLength', 'BinaryLength',
@@ -195,16 +195,25 @@ def declarations(source):
     return result
 
 
+def check_policy_functions(path, functions):
+    source = mask_comments(path.read_text())
+    for name in functions:
+        function = re.search(r'\bfn\s+' + name + r'\s*\(', source)
+        if function is None:
+            raise ValueError(f'{path}: missing policy function {name}')
+        start = source.index('{', function.end())
+        body = source[start + 1:close_delimiter(source, start)]
+        if re.search(r'\b_\s*=>|\.\.', body):
+            raise ValueError(f'{path}: {name} must explicitly enumerate variants and fields')
+
+
 def inventory(repository):
     sources, types = {}, []
     guards = {file: (repository / ADAPTER / file).read_text() for file, _ in GUARDS.values()}
     type_policy = repository / ADAPTER / 'type_policy.rs'
-    policy_text = mask_comments(type_policy.read_text())
-    if re.search(r'\b_\s*=>|\.\.', policy_text):
-        raise ValueError('Type policy must explicitly enumerate variants and fields')
+    check_policy_functions(type_policy, ['allows', 'numeric'])
     expression_policy = repository / ADAPTER / 'expression_policy.rs'
-    if re.search(r'\b_\s*=>|\.\.', mask_comments(expression_policy.read_text())):
-        raise ValueError('Expression policy must explicitly enumerate variants and fields')
+    check_policy_functions(expression_policy, ['allows'])
     for path in sorted((repository / AST).rglob('*.rs')):
         source = path.read_text()
         relative = str(path.relative_to(repository))
