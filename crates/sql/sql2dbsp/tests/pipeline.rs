@@ -773,6 +773,47 @@ fn gen2_groups_extrema_on_projected_rows_and_restores_the_result_column_order() 
 }
 
 #[test]
+fn avoiding_star_joins_expands_grouped_extrema_into_binary_joins() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("groups.sql");
+    fs::write(
+        &sql,
+        "SET FELDERA_AVOID_STAR_JOINS = ON;
+         CREATE TABLE a(k INT NOT NULL, v BIGINT);
+         CREATE VIEW v AS SELECT k, COUNT(*) AS n, MIN(v) AS lo, MAX(v) AS hi FROM a GROUP BY k;",
+    )
+    .unwrap();
+    let out = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&out)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let flow = read_json(&out.join("dataflow.json"));
+    let mir = &flow["mir"];
+    assert_eq!(mir["s5"]["operation"], "join_index_balanced");
+    assert_eq!(mir["s6"]["operation"], "join_balanced");
+    assert_eq!(
+        mir["s7"]["persistent_id"],
+        "e6c14028c02456be535f42cfdae233495557f5f7b06141a12716b403bbf484f1"
+    );
+    let graph = read_json(&out.join("circuit.json"));
+    let index = &graph["allOperators"][1];
+    assert_eq!(index["class"], "DBSPMapIndexOperator");
+    assert!(!index["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["class"] == "IsProjection"));
+}
+
+#[test]
 fn repeated_timestamp_arguments_match_the_deployed_map_id() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("format.sql");

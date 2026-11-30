@@ -128,7 +128,7 @@ fn expand_aggregates(
             _ => None,
         })
         .collect();
-    crate::expand_stream_aggregates(
+    let mut expanded = crate::expand_stream_aggregates(
         circuit,
         &crate::AggregateContext {
             weight_id,
@@ -136,7 +136,15 @@ fn expand_aggregates(
             append_only_inputs,
         },
         next,
-    )
+    )?;
+    // Expanding a group into independent accumulators can introduce a star
+    // join even when the SQL contains no joins.
+    if expanded.circuit.physical_settings().avoid_star_joins {
+        let (circuit, warnings) = crate::remove_star_joins(expanded.circuit, next)?;
+        expanded.circuit = circuit;
+        expanded.warnings.extend(warnings);
+    }
+    Ok(expanded)
 }
 
 /// Materialize common scalar computations in the closures published as Rust

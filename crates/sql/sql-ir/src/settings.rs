@@ -6,6 +6,7 @@ use serde_json::Value;
 pub struct PhysicalSettings {
     pub flat_variant: bool,
     pub lazy_upsert: bool,
+    pub avoid_star_joins: bool,
 }
 
 impl Default for PhysicalSettings {
@@ -13,6 +14,7 @@ impl Default for PhysicalSettings {
         Self {
             flat_variant: true,
             lazy_upsert: false,
+            avoid_star_joins: false,
         }
     }
 }
@@ -31,6 +33,7 @@ impl Circuit {
             let flag = match entry["name"].as_str() {
                 Some("feldera_flat_variant") => &mut self.physical_settings.flat_variant,
                 Some("feldera_lazy_upsert") => &mut self.physical_settings.lazy_upsert,
+                Some("feldera_avoid_star_joins") => &mut self.physical_settings.avoid_star_joins,
                 _ => continue,
             };
             let literal = &entry["value"];

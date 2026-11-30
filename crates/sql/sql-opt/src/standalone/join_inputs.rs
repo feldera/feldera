@@ -17,25 +17,40 @@ fn plain_join(kind: Option<Op>) -> bool {
     matches!(kind, Some(Op::Join | Op::StreamJoin | Op::StarJoin))
 }
 
-/// Fuse the key/value permutation that follows grouped aggregates into the
-/// indexed join. A fallible map must still run after the join consolidates rows.
+/// Build the next join's index directly in its producer. An already indexed
+/// join can also absorb the permutation that reconstructs a grouped result.
 pub(super) fn fold_indexed_outputs(
     circuit: Circuit,
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, CompositionError> {
-    let indexed = |kind| matches!(kind, Op::JoinIndex | Op::LeftJoinIndex | Op::StarJoinIndex);
-    if !circuit
-        .operators()
-        .any(|(_, op)| op.operator_kind().is_some_and(indexed))
-    {
+    fn accepts(producer: Op, indexed_reader: bool) -> bool {
+        match producer {
+            Op::JoinIndex | Op::LeftJoinIndex | Op::StarJoinIndex => true,
+            Op::Join | Op::LeftJoin | Op::StarJoin => indexed_reader,
+            _ => false,
+        }
+    }
+    if !circuit.operators().any(|(_, op)| {
+        match op.operator_kind() {
+            Some(Op::Nested) => true,
+            Some(kind @ (Op::Map | Op::MapIndex)) => op.inputs().next().is_some_and(|port| {
+                circuit
+                    .node(port.operator)
+                    .and_then(|n| n.operator_kind())
+                    .is_some_and(|producer| accepts(producer, kind == Op::MapIndex))
+            }),
+            _ => false,
+        }
+    }) {
         return Ok(circuit);
     }
     let (circuit, fused) = crate::project_outputs::project_outputs_with(
         circuit,
         next,
         |projection, edit, before, after, warnings| {
-            if indexed(projection.producer)
+            // Keep fallible expressions on their original side of consolidation.
+            if accepts(projection.producer, projection.indexed)
                 && total_projection(edit, before.into())?
                 && total_projection(edit, after)?
                 && crate::projection_composition::should_inline(edit, after, before.into())?

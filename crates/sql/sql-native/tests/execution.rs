@@ -120,6 +120,48 @@ fn aggregate_updates_and_retracts_a_group() -> Result<()> {
 
 #[cfg(feature = "dbsp-runtime")]
 #[test]
+fn a_join_can_supply_the_index_for_the_next_join() -> Result<()> {
+    use dbsp::typed_batch::IndexedZSetReader;
+    let program = build(
+        "CREATE TABLE a(k INT NOT NULL, av BIGINT NOT NULL);
+         CREATE TABLE b(k INT NOT NULL, bv BIGINT NOT NULL);
+         CREATE TABLE c(k INT NOT NULL, cv BIGINT NOT NULL);
+         CREATE VIEW v AS SELECT a.k, av, bv, cv FROM a JOIN b ON a.k=b.k JOIN c ON a.k=c.k;",
+    )?;
+    let operators = &program.plan().operators;
+    assert!(operators
+        .iter()
+        .any(|op| matches!(op.operation, Operation::BalancedJoin(_))
+            && op
+                .inputs
+                .iter()
+                .any(|&i| matches!(operators[i].operation, Operation::BalancedJoin(_)))));
+    let (mut circuit, ports) = feldera_sql_native::engine::start(program, 2usize.into())?;
+    let row = |value| Value::Row(vec![Value::Integer(1), Value::Integer(value)]);
+    let expected = Value::Row([1, 2, 3, 5].map(Value::Integer).to_vec());
+    let output = || {
+        ports.outputs["v"]
+            .concat()
+            .consolidate()
+            .iter()
+            .map(|(value, (), weight)| (value, weight))
+            .collect::<Vec<_>>()
+    };
+    ports.inputs["b"].push(row(3), 2);
+    ports.inputs["a"].push(row(2), 1);
+    circuit.transaction()?;
+    assert!(output().is_empty());
+    ports.inputs["c"].push(row(5), 1);
+    circuit.transaction()?;
+    assert_eq!(output(), [(expected.clone(), 2)]);
+    ports.inputs["b"].push(row(3), -1);
+    circuit.transaction()?;
+    assert_eq!(output(), [(expected, -1)]);
+    Ok(())
+}
+
+#[cfg(feature = "dbsp-runtime")]
+#[test]
 fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
     use dbsp::typed_batch::IndexedZSetReader;
     let program = build(

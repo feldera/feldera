@@ -226,11 +226,8 @@ pub(super) fn narrow(
         let body = edit.expression(edit.node(projected.into())?.edge("body")?)?;
         let output = edit.indexed_zset_from_pair(edit.expression_type(body)?)?;
         let list = plan.aggregate_list(&mut edit, variable, empty)?;
-        let width = crate::statistics::type_width(edit.circuit(), stream, &mut Default::default())?;
-        edit.annotate(
-            input.operator,
-            serde_json::json!({"class":"IsProjection", "outputSize":width}),
-        )?;
+        // OptimizeProjections copies the original index's annotations when it
+        // fuses the temporary value projection introduced by RemoveUnusedFields.
         edit.set_operator_field(
             input.operator,
             "function",
