@@ -2749,16 +2749,16 @@ impl InputEndpointStatus {
         }
     }
 
-    /// Divides the backpressure thresholds evenly among the `n_hosts` hosts of
-    /// a distributed connector, until its reader reports the share it actually
-    /// reads (see [Self::set_share]).  Otherwise, each host would queue up to
-    /// the full thresholds, multiplying the connector's buffering by `n_hosts`.
     /// Records that the endpoint knows the resume features `features`.
     pub fn with_resume_features(mut self, features: &'static [&'static str]) -> Self {
         self.resume_features = features;
         self
     }
 
+    /// Divides the backpressure thresholds evenly among the `n_hosts` hosts of
+    /// a distributed connector, until its reader reports the share it actually
+    /// reads (see [Self::set_share]).  Otherwise, each host would queue up to
+    /// the full thresholds, multiplying the connector's buffering by `n_hosts`.
     pub fn share_queue(mut self, n_hosts: usize) -> Self {
         self.set_share(1, n_hosts);
         self
