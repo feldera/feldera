@@ -19,8 +19,8 @@ import org.dbsp.util.Utilities;
 import javax.annotation.Nullable;
 import java.util.List;
 
-/** The output half of the integral of a stream that closes a cycle: it produces the integral
- * as it was before the step.  It has no inputs.  The stream comes from the input half
+/** The output half of the integral of a stream: it produces the integral as it was before
+ * the step, so a cycle can read it.  It has no inputs.  The stream comes from the input half
  * {@link DBSPIntegralInputOperator} whose {@link DBSPIntegralInputOperator#output} field refers
  * to this operator. */
 public final class DBSPIntegralOutputOperator extends DBSPSimpleOperator implements ISplitOutput, IPrimitive {

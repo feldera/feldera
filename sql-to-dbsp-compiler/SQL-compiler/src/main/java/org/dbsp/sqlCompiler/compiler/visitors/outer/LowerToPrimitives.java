@@ -15,7 +15,6 @@ import org.dbsp.sqlCompiler.circuit.operator.IPrimitive;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
-import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPJoinKernelOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -108,12 +107,27 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         this.map(operator.outputPort(), kernel.outputPort(), false);
     }
 
+    /** Adds the two halves of the integral of {@code spine}, with the persistent id {@code id}.
+     * Returns the input half, which produces the integral after the step; its
+     * {@link DBSPIntegralInputOperator#output} produces the integral before the step. */
+    DBSPIntegralInputOperator addIntegral(
+            DBSPSimpleOperator parent, RegionAnnotation region, OutputPort spine, @Nullable String id) {
+        CalciteRelNode node = parent.getRelNode();
+        var before = this.inheritAnnotations(parent, region,
+                new DBSPIntegralOutputOperator(node, spine.outputType()), id);
+        this.addOperator(before);
+        var after = this.inheritAnnotations(parent, region,
+                new DBSPIntegralInputOperator(node, spine, before), id);
+        this.addOperator(after);
+        return after;
+    }
+
     /** The incremental join of two streams of changes: the changes of L join R are
      * dL join R + L' join dR, where R holds the changes of the step and L' does not.  Each side
-     * has an accumulator, whose output 1 is a snapshot of the changes of the step, and an
-     * integral of that accumulator.  Kernel {@code dl-r} joins the changes of the left side with
-     * the right side after the step; kernel {@code l-dr} joins the left side before the step with
-     * the changes of the right side.
+     * has an accumulator, whose output 1 is a snapshot of the changes of the step, and the two
+     * halves of the integral of that accumulator.  Kernel {@code dl-r} joins the changes of the
+     * left side with the right side after the step; kernel {@code l-dr} joins the left side
+     * before the step with the changes of the right side.
      *
      * @param function The function of the kernels: the key, the left value, and the right value
      *                 to the output. */
@@ -131,22 +145,20 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         var leftChanges = this.inheritAnnotations(operator, region, new DBSPAccumulatorOperator(node, left),
                 extend(streamId(left), ".accumulator"));
         this.addOperator(leftChanges);
-        var leftIntegral = this.inheritAnnotations(operator, region,
-                new DBSPIntegralOperator(node, leftChanges.getOutput(0)), extend(streamId(left), integral));
-        this.addOperator(leftIntegral);
+        var leftIntegral = this.addIntegral(
+                operator, region, leftChanges.getOutput(0), extend(streamId(left), integral));
         var rightChanges = this.inheritAnnotations(operator, region, new DBSPAccumulatorOperator(node, right),
                 extend(streamId(right), ".accumulator"));
         this.addOperator(rightChanges);
-        var rightIntegral = this.inheritAnnotations(operator, region,
-                new DBSPIntegralOperator(node, rightChanges.getOutput(0)), extend(streamId(right), integral));
-        this.addOperator(rightIntegral);
+        var rightIntegral = this.addIntegral(
+                operator, region, rightChanges.getOutput(0), extend(streamId(right), integral));
         var leftDelta = this.inheritAnnotations(operator, region,
                 new DBSPJoinKernelOperator(node, function, operator.outputType,
-                        leftChanges.getOutput(1), rightIntegral.getOutput(1)), extend(join, ".dl-r"));
+                        leftChanges.getOutput(1), rightIntegral.outputPort()), extend(join, ".dl-r"));
         this.addOperator(leftDelta);
         var rightDelta = this.inheritAnnotations(operator, region,
                 new DBSPJoinKernelOperator(node, function, operator.outputType,
-                        leftIntegral.getOutput(0), rightChanges.getOutput(1)), extend(join, ".l-dr"));
+                        leftIntegral.output.outputPort(), rightChanges.getOutput(1)), extend(join, ".l-dr"));
         this.addOperator(rightDelta);
         // The output of the join keeps the id of the join
         var sum = this.inheritAnnotations(operator, region,

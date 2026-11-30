@@ -135,6 +135,11 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
         return VisitDecision.STOP;
     }
 
+    /** Writes an edge that reads {@code port}. */
+    protected void edge(OutputPort port) {
+        port.asJson(this);
+    }
+
     @Override
     public VisitDecision preorder(DBSPOperator operator) {
         if (this.preorder(operator.to(IDBSPOuterNode.class)).stop())
@@ -144,7 +149,7 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
         this.label("inputs");
         this.stream.beginArray();
         for (OutputPort port: operator.inputs) {
-            port.asJson(this);
+            this.edge(port);
         }
         this.stream.endArray();
         ISplitInput split = operator.as(ISplitInput.class);
@@ -167,7 +172,7 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
             if (port == null)
                 this.stream.appendNull();
             else
-                port.asJson(this);
+                this.edge(port);
         }
         this.stream.endArray();
 

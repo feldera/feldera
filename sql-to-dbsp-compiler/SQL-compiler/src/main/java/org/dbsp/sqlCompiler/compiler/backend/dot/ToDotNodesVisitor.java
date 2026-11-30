@@ -19,7 +19,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IGCOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IStateful;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
-import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.backend.rust.ToRustInnerVisitor;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
@@ -367,22 +366,6 @@ public class ToDotNodesVisitor extends CircuitVisitor {
                 .append(DBSPAccumulatorOperator.OPERATION)
                 .append(annotations(node))
                 .append("|<p0> spine|<p1> changes\" ]")
-                .newline();
-        return VisitDecision.STOP;
-    }
-
-    /** Port 0, delayed, is the integral before the step; port 1, current, is the integral after the step. */
-    @Override
-    public VisitDecision preorder(DBSPIntegralOperator node) {
-        this.stream.append(node.getNodeName(false))
-                .append(" [ shape=record")
-                .append(STATEFUL_COLOR)
-                .append(" label=\"<pN>")
-                .append(node.getIdString())
-                .append(" ")
-                .append(DBSPIntegralOperator.OPERATION)
-                .append(annotations(node))
-                .append("|<p0> delayed|<p1> current\" ]")
                 .newline();
         return VisitDecision.STOP;
     }
