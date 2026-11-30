@@ -921,8 +921,15 @@ fn constant_call(
         let position = ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?);
         return math_call(program, math, &arguments, position).map(Some);
     }
-    if matches!(name.as_str(), "ROUND" | "TRUNCATE") {
+    if matches!(name.as_str(), "ROUND" | "TRUNCATE" | "TRUNC") {
         return round(program, &name, &arguments, function.name.span()).map(Some);
+    }
+    if name == "CONCAT" && !fold {
+        let position = tokens.call_position(function.name.span(), enclosing)?;
+        return string_cast::unreduced_concat(program, &arguments, position, |program, arg| {
+            constant_operand(program, scope, arg, batch)
+        })
+        .map(Some);
     }
     if matches!(name.as_str(), "CONCAT" | "CONCAT_WS") {
         return string_cast::concat(program, &name, &arguments, tokens, fold).map(Some);
@@ -1188,11 +1195,7 @@ impl ViewDeclaration {
         } else {
             ViewKind::Standard
         };
-        let ident = super::local_name(&view.name)?;
-        let name = Name {
-            name: ident.value.to_lowercase(),
-            quoted: false,
-        };
+        let name = table::identifier(super::relation_ident(&view.name)?).0;
         let mut columns = Vec::with_capacity(view.columns.len());
         for col in &view.columns {
             if col.data_type.is_some() || col.options.is_some() {
@@ -1230,7 +1233,8 @@ impl ViewDeclaration {
         if self.columns.is_empty() {
             return Ok(());
         }
-        let view_range = source_origin(&tokens.coordinates(super::local_name(&view.name)?.span)?);
+        let view_range =
+            source_origin(&tokens.coordinates(super::relation_ident(&view.name)?.span)?);
         let mut diagnostics =
             diagnostics::StatementDiagnostics::new(source_origin(&tokens.range()?));
         if self.columns.len() != query.fields.len() {

@@ -221,17 +221,13 @@ fn argument_cast(
     }
 }
 
-pub(super) fn null_datetime(ids: &mut Ids, timestamp: bool) -> Value {
-    if timestamp {
-        null_literal(
-            ids,
-            CircuitType::Timestamp,
-            "TIMESTAMP",
-            "DBSPTimestampLiteral",
-        )
-    } else {
-        null_time(ids)
-    }
+pub(super) fn null_datetime(ids: &mut Ids, kind: CircuitType) -> Result<Value, Error> {
+    Ok(match kind {
+        CircuitType::Date => null_literal(ids, kind, "DATE", "DBSPDateLiteral"),
+        CircuitType::Timestamp => null_literal(ids, kind, "TIMESTAMP", "DBSPTimestampLiteral"),
+        CircuitType::Time => null_time(ids),
+        _ => return Err(Error("expected a datetime result".into())),
+    })
 }
 
 pub(super) fn null_time(ids: &mut Ids) -> Value {

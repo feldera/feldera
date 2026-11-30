@@ -3,6 +3,7 @@
 
 mod cast;
 mod decimal;
+mod interval;
 
 use super::{ProjectInput, ProjectValue, Projection, TableOperand, TypeId, filter};
 use crate::program::graph::insert_type;
@@ -384,7 +385,9 @@ pub(super) fn reduce<'a>(
             }
             continue;
         }
-        if let Some(replacement) = decimal::simplify(types, value, &known) {
+        if let Some(replacement) =
+            interval::product(types, value).or_else(|| decimal::simplify(types, value, &known))
+        {
             folded.push((index, value, replacement));
             continue;
         }

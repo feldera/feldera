@@ -364,6 +364,66 @@ pub(super) fn affix(
     Ok(folded(program, TypeKind::Boolean {}, value, display, true))
 }
 
+/// Reconstruct the original call when another expression prevents projection folding.
+pub(super) fn unreduced_concat(
+    program: &mut Program,
+    args: &[&Expr],
+    position: feldera_sql_rel_model::relation_metadata::Coordinates,
+    mut bind: impl FnMut(&mut Program, &Expr) -> Result<ConstantOperand, Failure>,
+) -> Result<ConstantOperand, Failure> {
+    use feldera_sql_rel_model::{expression_objects::ObjectPosition, operators::Concatenation};
+    let op = Concatenation::Function;
+    let mut operands = Vec::with_capacity(args.len());
+    for arg in args {
+        let mut value = bind(program, arg)?;
+        if matches!(
+            program.table.type_table.types[value.ty.0 as usize].kind,
+            TypeKind::Null {}
+        ) {
+            value.ty = graph::insert_type(&mut program.table.type_table, SqlType::varchar(true));
+            value.root = graph::append_literal(program, value.ty, LiteralValue::Null {});
+        }
+        operands.push(value);
+    }
+    let types = &mut program.table.type_table;
+    let args = operands
+        .iter()
+        .map(|v| &types.types[v.ty.0 as usize])
+        .collect::<Vec<_>>();
+    let result = op
+        .result(&args)
+        .ok_or_else(|| unsupported("expected character operands for CONCAT"))?;
+    let ty = graph::insert_type(types, result);
+    let root = graph::append_calcite_call(
+        program,
+        op.key(),
+        operands.iter().map(|v| v.root).collect(),
+        ty,
+        ObjectPosition::user(position),
+    );
+    let render = |pretty| {
+        format!(
+            "CONCAT({})",
+            operands
+                .iter()
+                .map(|v| if pretty {
+                    v.display.pretty.as_str()
+                } else {
+                    v.display.diagnostic.as_str()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Ok(ConstantOperand {
+        root,
+        ty,
+        display: SqlDisplay::scalar(render(true), render(false)),
+        folded: false,
+        reduction_changed: false,
+    })
+}
+
 /// CONCAT propagates a null input. CONCAT_WS skips null parts but propagates
 /// a null separator. Inferred widths include all declared parts in both cases.
 pub(super) fn concat(

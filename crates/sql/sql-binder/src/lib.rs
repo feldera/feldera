@@ -963,6 +963,13 @@ fn resolved_name(ident: &Ident) -> String {
     }
 }
 
+fn relation_ident(name: &ObjectName) -> Result<&Ident, Failure> {
+    match name.0.as_slice() {
+        [ObjectNamePart::Identifier(ident)] => Ok(ident),
+        _ => Err(unsupported("expected a local relation name")),
+    }
+}
+
 fn local_name(name: &ObjectName) -> Result<&Ident, Failure> {
     match name.0.as_slice() {
         [ObjectNamePart::Identifier(ident)] if ident.quote_style.is_none() => Ok(ident),
@@ -1024,7 +1031,7 @@ fn bind_query_projection(
     let Upstream::CreateView(view) = view.as_ref() else {
         return Err(unsupported("expected a trailing CREATE VIEW"));
     };
-    let view_name = local_name(&view.name)?.value.to_lowercase();
+    let view_name = resolved_name(relation_ident(&view.name)?);
     if system_relation(&view_name) {
         return Err(unsupported("view name conflicts with a system relation"));
     }
@@ -1056,7 +1063,7 @@ fn bind_query_projection(
                 "only plain table declarations can precede the scalar view",
             ));
         };
-        let declared = local_name(&table.name)?.value.to_lowercase();
+        let declared = resolved_name(relation_ident(&table.name)?);
         if system_relation(&declared) || declared == view_name || !tables.insert(declared.clone()) {
             return Err(unsupported("ambiguous scalar projection relation name"));
         }
@@ -1173,7 +1180,7 @@ fn table_factor_input(factor: &TableFactor, generated: bool) -> Result<TableInpu
     {
         return Err(unsupported("expected an unfiltered table scan"));
     }
-    let name = local_name(name)?.value.to_lowercase();
+    let name = resolved_name(relation_ident(name)?);
     let qualifier = match alias {
         None => name.clone(),
         Some(alias)

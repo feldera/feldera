@@ -153,5 +153,6 @@ pub(super) fn factor(unit: IntervalUnit) -> i64 {
         Minute => 60 * MICROS_PER_SECOND,
         Second => MICROS_PER_SECOND,
         Millisecond => 1000,
+        Microsecond => 1,
     }
 }

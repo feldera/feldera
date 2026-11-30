@@ -36,6 +36,42 @@ mod tests {
     use feldera_sql_rel_model::operators::{FunctionBody, OperatorObject};
 
     #[test]
+    fn datetime_intervals_preserve_their_qualifier_and_quoted_view_name() {
+        use feldera_sql_rel_model::{
+            expression_objects::ObjectKind,
+            literals::{IntervalStorageUnit, LiteralValue},
+        };
+        let sql = r#"CREATE TABLE events(ts TIMESTAMP(6), n BIGINT);
+            CREATE MATERIALIZED VIEW "Offsets" AS SELECT
+                ts + CAST(-2.7 AS DOUBLE) * INTERVAL '1' DAY AS shifted,
+                TIMESTAMPDIFF(DAY, ts, TIMESTAMPADD(MICROSECOND, n, ts)) AS elapsed FROM events;"#;
+        for level in [0, 2] {
+            let mut mode = feldera_sql_binder::Engine::Gen2.batch();
+            mode.optimization_level = level;
+            let program = mode.bind_sql("intervals".into(), sql).unwrap();
+            let view = &program.catalog.schemas.last().unwrap().name;
+            assert_eq!(view.name, "Offsets");
+            assert!(view.quoted);
+            let reduced = program.expressions.expressions.iter().any(|expr| {
+                matches!(
+                    &expr.kind, ObjectKind::Literal { literal } if matches!(&literal.value,
+                        LiteralValue::Interval { unit: IntervalStorageUnit::Milliseconds, value }
+                        if value.scale == 3 && value.coefficient == "-172800000000")
+                )
+            });
+            assert_eq!(reduced, level == 2);
+            let mut s2 = feldera_sql_lower::lower_program(
+                &program,
+                feldera_sql_lower::Input::Sql(None),
+                "test",
+                "test",
+            )
+            .unwrap();
+            feldera_sql_ir::Circuit::from_json(s2["circuit"].take()).unwrap();
+        }
+    }
+
+    #[test]
     fn recursive_view_reads_its_declaration_then_publishes_its_definition() {
         let sql = "CREATE TABLE edge(src INT, dst INT);
             DECLARE RECURSIVE VIEW paths(src INT, dst INT);

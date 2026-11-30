@@ -168,7 +168,7 @@ pub(super) fn unreduced(
 ) -> Result<ConstantOperand, Failure> {
     let (first, scale) = match args {
         [first] => (*first, None),
-        [first, scale] if matches!(name, "ROUND" | "TRUNCATE") => (*first, Some(*scale)),
+        [first, scale] if matches!(name, "ROUND" | "TRUNCATE" | "TRUNC") => (*first, Some(*scale)),
         _ => {
             return Err(unsupported(
                 "expected a number and an optional rounding scale",
@@ -266,7 +266,11 @@ fn builtin(name: &str) -> OperatorObject {
     OperatorObject::Builtin {
         registry: crate::frel::CALCITE.into(),
         registry_version: "1".into(),
-        key: format!("SqlStdOperatorTable.{name}"),
+        key: if name == "TRUNC" {
+            "SqlLibraryOperators.TRUNC_BIG_QUERY".into()
+        } else {
+            format!("SqlStdOperatorTable.{name}")
+        },
     }
 }
 

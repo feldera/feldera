@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 pub(super) fn name(key: &str) -> Option<&'static str> {
     Some(match key {
         "SqlStdOperatorTable.ROUND" => "ROUND",
+        "SqlLibraryOperators.TRUNC_BIG_QUERY" => "TRUNC",
         "SqlStdOperatorTable.TRUNCATE" => "TRUNCATE",
         "SqlStdOperatorTable.CEIL" => "CEIL",
         "SqlStdOperatorTable.FLOOR" => "FLOOR",
@@ -48,7 +49,9 @@ impl RoundingCall {
     ) -> Result<Self, Error> {
         let (value, scale) = match args {
             [value] => (*value, None),
-            [value, scale] if matches!(name, "ROUND" | "TRUNCATE") => (*value, Some(*scale)),
+            [value, scale] if matches!(name, "ROUND" | "TRUNCATE" | "TRUNC") => {
+                (*value, Some(*scale))
+            }
             _ => {
                 return Err(Error(
                     "expected a number and optional rounding scale".into(),

@@ -415,6 +415,13 @@ impl<'a> DeclarationTokens<'a> {
         if let Some((test, operand)) = super::null_test::NullTest::parse(inner) {
             return self.postfix_predicate_span(operand, test.suffix(), enclosing);
         }
+        if let Expr::Floor { expr, .. } | Expr::Ceil { expr, .. } = inner {
+            let keyword = self.prefix_keyword(
+                self.literal_span(expr)?,
+                &[Keyword::FLOOR, Keyword::CEIL, Keyword::CEILING],
+            )?;
+            return self.call_span(keyword, enclosing);
+        }
         if let Expr::Extract { expr, .. } = inner {
             let keyword = self.prefix_keyword(self.literal_span(expr)?, &[Keyword::EXTRACT])?;
             return self.call_span(keyword, enclosing);

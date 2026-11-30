@@ -7,7 +7,7 @@ use feldera_sql_rel_model::{
     program::Program,
     relation_metadata::Coordinates,
     source::Origin,
-    types::{IntervalEnd, IntervalUnit, Precision, SqlType, TimeZone, TypeKind},
+    types::{IntegerWidth, IntervalEnd, IntervalUnit, Precision, SqlType, TimeZone, TypeKind},
 };
 
 pub(super) fn bind(
@@ -22,11 +22,11 @@ pub(super) fn bind(
             "expected a TIMESTAMPADD unit, count, and timestamp",
         ));
     };
-    if unit.quote_style.is_some() || !unit.value.eq_ignore_ascii_case("MILLISECOND") {
-        return Err(unsupported(
-            "expected the MILLISECOND unit for TIMESTAMPADD",
-        ));
-    }
+    let unit = match unit.value.to_ascii_uppercase().as_str() {
+        "MILLISECOND" if unit.quote_style.is_none() => IntervalUnit::Millisecond,
+        "MICROSECOND" if unit.quote_style.is_none() => IntervalUnit::Microsecond,
+        _ => return Err(unsupported("unsupported TIMESTAMPADD unit")),
+    };
     let (count, count_sql, count_diagnostic) =
         bind_operand(program, count, scope, tokens)?.expression;
     let (timestamp, timestamp_sql, timestamp_diagnostic) =
@@ -49,11 +49,15 @@ pub(super) fn bind(
         nullable: nullable || datetime.nullable,
         origin: Origin::Absent {},
         kind: TypeKind::Timestamp {
-            precision: Precision::Specified(precision.max(3)),
+            precision: Precision::Specified(precision.max(if unit == IntervalUnit::Microsecond {
+                6
+            } else {
+                3
+            })),
             zone: TimeZone::None,
         },
     };
-    let render = |n, t| format!("TIMESTAMPADD(MILLISECOND, {n}, {t})");
+    let render = |n, t| format!("TIMESTAMPADD({}, {n}, {t})", unit.sql_name());
     let pretty = render(count_sql, timestamp_sql);
     let diagnostic = render(count_diagnostic, timestamp_diagnostic);
     if program.context.options.language.optimization_level >= 2
@@ -78,40 +82,81 @@ pub(super) fn bind(
         nullable: false,
         origin: Origin::Absent {},
         kind: TypeKind::Interval {
-            start: IntervalUnit::Millisecond,
+            start: unit,
             end: IntervalEnd::Single,
             leading_precision: Precision::Unspecified,
             fractional_precision: Precision::Unspecified,
         },
     };
-    let unit = ProjectValue::Literal {
-        ty: insert_type(types, interval.clone()),
-        value: LiteralValue::Interval {
-            value: ExactDecimal {
-                coefficient: "1".into(),
-                scale: 0,
-            },
-            unit: IntervalStorageUnit::Milliseconds,
-        },
-    };
     let position = ObjectPosition::user(position);
-    let product = ProjectValue::Call {
-        registry: crate::frel::CALCITE,
-        key: "SqlStdOperatorTable.CHECKED_MULTIPLY",
-        arguments: vec![unit.into(), count.into()],
-        ty: insert_type(
-            types,
-            SqlType {
-                nullable,
-                ..interval
+    let interval_ty = insert_type(
+        types,
+        SqlType {
+            nullable,
+            ..interval.clone()
+        },
+    );
+    let constant_micros = if program.context.options.language.optimization_level >= 2
+        && let ProjectValue::Integer { value, .. } = count
+    {
+        if unit == IntervalUnit::Microsecond {
+            Some(value)
+        } else {
+            value.checked_mul(1000)
+        }
+    } else {
+        None
+    };
+    let offset = if let Some(micros) = constant_micros {
+        ProjectValue::Literal {
+            ty: interval_ty,
+            value: LiteralValue::Interval {
+                value: ExactDecimal {
+                    coefficient: micros.to_string(),
+                    scale: 3,
+                },
+                unit: IntervalStorageUnit::Milliseconds,
             },
-        ),
-        position: position.clone(),
+        }
+    } else {
+        let unit_interval = ProjectValue::Literal {
+            ty: insert_type(types, interval.clone()),
+            value: LiteralValue::Interval {
+                value: ExactDecimal {
+                    coefficient: "1".into(),
+                    scale: 0,
+                },
+                unit: IntervalStorageUnit::Milliseconds,
+            },
+        };
+        let product = ProjectValue::Call {
+            registry: crate::frel::CALCITE,
+            key: "SqlStdOperatorTable.CHECKED_MULTIPLY",
+            arguments: vec![unit_interval.into(), count.into()],
+            ty: interval_ty,
+            position: position.clone(),
+        };
+        // The Rex interval literal is stored in milliseconds for either qualifier.
+        if unit == IntervalUnit::Microsecond {
+            let divisor = ProjectValue::Integer {
+                ty: insert_type(types, SqlType::signed_integer(IntegerWidth::I32, false)),
+                value: 1000,
+            };
+            ProjectValue::Call {
+                registry: crate::frel::CALCITE,
+                key: "SqlStdOperatorTable.CHECKED_DIVIDE",
+                ty: product.ty(),
+                arguments: vec![product.into(), divisor.into()],
+                position: position.clone(),
+            }
+        } else {
+            product
+        }
     };
     let sum = ProjectValue::Call {
         registry: crate::frel::CALCITE,
         key: "SqlStdOperatorTable.DATETIME_PLUS",
-        arguments: vec![timestamp.into(), product.into()],
+        arguments: vec![timestamp.into(), offset.into()],
         ty: insert_type(types, result),
         position,
     };

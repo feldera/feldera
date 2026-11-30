@@ -16,7 +16,6 @@ use super::{
 use crate::{
     Expr, Select, SelectItem, TableFactor,
     frel::CALCITE,
-    local_name,
     program::{
         OutputNames,
         graph::{ProjectInput, ProjectValue, append_join, append_project_on, append_values},
@@ -200,7 +199,10 @@ fn projection(
             SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(q),
                 options,
-            ) => (Some(local_name(q)?.value.to_lowercase()), options),
+            ) => (
+                Some(crate::resolved_name(crate::relation_ident(q)?)),
+                options,
+            ),
             _ => {
                 let (expr, alias) = projection_item(item)?;
                 let scope = super::scope::Scope::Join(fields, tokens);

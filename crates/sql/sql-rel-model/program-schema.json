@@ -1581,7 +1581,8 @@
         "hour",
         "minute",
         "second",
-        "millisecond"
+        "millisecond",
+        "microsecond"
       ]
     },
     "IoOptions": {

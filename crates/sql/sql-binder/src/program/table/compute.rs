@@ -451,6 +451,26 @@ pub(super) fn projection(
         {
             slice.over_table(program, references, tokens, enclosing, fold)?
         }
+        Expr::Floor { expr, field } | Expr::Ceil { expr, field }
+            if matches!(
+                field,
+                crate::CeilFloorKind::DateTimeField(crate::DateTimeField::NoDateTime)
+            ) && !super::closed::is_closed(expr) =>
+        {
+            let name = if matches!(inner, Expr::Floor { .. }) {
+                "FLOOR"
+            } else {
+                "CEIL"
+            };
+            super::scalar_call::bind(
+                program,
+                name,
+                &[expr],
+                references,
+                tokens,
+                tokens.coordinates(tokens.literal_span(expression)?)?,
+            )?
+        }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
             let name = name.to_ascii_uppercase();
@@ -481,9 +501,21 @@ pub(super) fn projection(
             } else if feldera_sql_rel_model::operators::ArrayCombination::named(&name).is_some()
                 || matches!(
                     name.as_str(),
-                    "CHAR_LENGTH" | "ROUND" | "TRUNCATE" | "REPEAT" | "GREATEST" | "LEAST"
-                ) && arguments.iter().any(|expr| !super::closed::is_closed(expr))
+                    "CHAR_LENGTH"
+                        | "ROUND"
+                        | "TRUNCATE"
+                        | "TRUNC"
+                        | "REPEAT"
+                        | "GREATEST"
+                        | "LEAST"
+                )
             {
+                if feldera_sql_rel_model::operators::ArrayCombination::named(&name).is_none()
+                    && arguments.iter().all(|expr| super::closed::is_closed(expr))
+                    && let Some(bound) = super::closed::try_projection(program, expression, tokens)?
+                {
+                    return Ok(bound.into_field(ordinal, alias));
+                }
                 super::scalar_call::bind(
                     program,
                     &name,
@@ -517,6 +549,19 @@ pub(super) fn projection(
                     "NOW()".into(),
                     "NOW()".into(),
                 )
+            } else if name == "TIMESTAMPDIFF"
+                && arguments
+                    .iter()
+                    .skip(1)
+                    .any(|arg| !super::closed::is_closed(arg))
+            {
+                crate::program::timestamp_diff::over_table(
+                    program,
+                    tokens,
+                    &arguments,
+                    references,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
             } else if name == "TIMESTAMPADD" {
                 super::timestamp_add::bind(
                     program,
@@ -730,9 +775,10 @@ pub(super) fn projection(
                 let [source] = arguments.as_slice() else {
                     return Err(unsupported(format!("expected one {name} argument")));
                 };
-                let (input, pretty, diagnostic) = column(source)?;
-                let ty = input.ty;
-                let kind = &types.types[ty.0 as usize].kind;
+                let (input, pretty, diagnostic) =
+                    super::bind_operand(program, source, references, tokens)?.expression;
+                let ty = input.ty();
+                let kind = &program.table.type_table.types[ty.0 as usize].kind;
                 if !matches!(
                     kind,
                     TypeKind::Integer { .. }
@@ -748,7 +794,7 @@ pub(super) fn projection(
                 let mut call = ProjectValue::Call {
                     registry: CALCITE,
                     key: SIGN_KEY,
-                    arguments: vec![TableOperand::Column(input)],
+                    arguments: vec![input.into()],
                     ty,
                     position: position.clone(),
                 };

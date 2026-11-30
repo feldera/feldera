@@ -397,6 +397,7 @@ pub enum IntervalUnit {
     Minute,
     Second,
     Millisecond,
+    Microsecond,
 }
 
 impl IntervalUnit {
@@ -409,7 +410,7 @@ impl IntervalUnit {
         match self {
             Self::Week => Self::Day,
             Self::Quarter => Self::Month,
-            Self::Millisecond => Self::Second,
+            Self::Millisecond | Self::Microsecond => Self::Second,
             field => field,
         }
     }
@@ -426,6 +427,7 @@ impl IntervalUnit {
             Minute => "MINUTE",
             Second => "SECOND",
             Millisecond => "MILLISECOND",
+            Microsecond => "MICROSECOND",
         }
     }
 
@@ -462,6 +464,7 @@ impl IntervalUnit {
             Quarter => &[Quarter],
             Week => &[Week],
             Millisecond => &[Millisecond],
+            Microsecond => &[Microsecond],
             Day | Hour | Minute | Second => &[Day, Hour, Minute, Second],
         };
         let first = family.iter().position(|unit| *unit == self)?;
@@ -558,6 +561,23 @@ impl CharacterMetadata {
 }
 
 impl TypeKind {
+    /// SQL result of adding an interval to a local datetime.
+    pub fn datetime_interval_result(&self, interval: &Self) -> Option<Self> {
+        let Self::Interval { start, .. } = *interval else { return None };
+        match self {
+            Self::Timestamp { precision: Precision::Specified(p), zone: TimeZone::None } => {
+                let minimum = match start {
+                    IntervalUnit::Millisecond => 3,
+                    IntervalUnit::Microsecond => 6,
+                    _ => 0,
+                };
+                Some(Self::Timestamp { precision: Precision::Specified((*p).max(minimum)), zone: TimeZone::None })
+            }
+            Self::Date {} => Some(Self::Date {}),
+            _ => self.time_interval_result(interval),
+        }
+    }
+
     /// TIME arithmetic preserves the clock precision or widens it to the
     /// explicitly declared fractional-second precision of the interval.
     pub fn time_interval_result(&self, interval: &Self) -> Option<Self> {

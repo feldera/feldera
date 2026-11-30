@@ -15,7 +15,7 @@ mod concat;
 mod div_null;
 mod float_math;
 mod float_predicate;
-mod interval_product;
+mod interval_scale;
 mod json;
 mod logic;
 mod map;
@@ -410,7 +410,7 @@ enum Call {
     Temporal(Box<TemporalCall>),
     Rounding(Box<RoundingCall>),
     IntervalCount(Box<IntervalCount>),
-    IntervalProduct(Box<interval_product::IntervalProduct>),
+    IntervalScale(Box<interval_scale::IntervalScale>),
     IntervalCast {
         argument: Operand,
         cast_operand: bool,
@@ -564,6 +564,19 @@ impl Computed {
                             (&input.kind, &result.kind),
                             (TypeKind::Binary { .. }, TypeKind::Binary { .. })
                         ));
+                let numeric_call = matches!(source.kind, ObjectKind::Call { .. })
+                    && matches!(
+                        input.kind,
+                        TypeKind::Integer { .. }
+                            | TypeKind::Float { .. }
+                            | TypeKind::Decimal { .. }
+                    )
+                    && matches!(
+                        result.kind,
+                        TypeKind::Integer { .. }
+                            | TypeKind::Float { .. }
+                            | TypeKind::Decimal { .. }
+                    );
                 let collection_cast =
                     matches!(result.kind, TypeKind::Array { .. } | TypeKind::Map { .. })
                         && super::array::widens_collection_nullability(
@@ -582,6 +595,7 @@ impl Computed {
                 (source.ty == expr.ty
                     || widens_nullability
                     || widens_integer
+                    || numeric_call
                     || collection_cast
                     || matches!(source.kind, ObjectKind::InputRef { .. })
                     || input.kind.is_scalar_variant_cast_to(&result.kind)
@@ -1194,9 +1208,9 @@ impl Computed {
             {
                 Call::DatetimeCast(Box::new(Datetime::resolve(program, id)?))
             }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_]) => {
-                Call::IntervalCount(Box::new(IntervalCount::resolve(program, id)?))
-            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_]) => Call::IntervalCount(
+                Box::new(IntervalCount::resolve(program, id, budget, child_depth)?),
+            ),
             (
                 "calcite-s1-fixture",
                 key @ ("SqlStdOperatorTable.IS_NULL" | "SqlStdOperatorTable.IS_NOT_NULL"),
@@ -1311,29 +1325,14 @@ impl Computed {
                 &[time, interval],
             ) if matches!(
                 result.kind,
-                TypeKind::Time { .. } | TypeKind::Timestamp { .. }
+                TypeKind::Date {} | TypeKind::Time { .. } | TypeKind::Timestamp { .. }
             ) =>
             {
                 let ty = |id: ExprId| {
                     &program.table.type_table.types
                         [program.expressions.expressions[id.0 as usize].ty.0 as usize]
                 };
-                let derived = match (&ty(time).kind, &ty(interval).kind) {
-                    (
-                        TypeKind::Timestamp {
-                            precision: Precision::Specified(p),
-                            zone: TimeZone::None,
-                        },
-                        TypeKind::Interval {
-                            start: feldera_sql_rel_model::types::IntervalUnit::Millisecond,
-                            ..
-                        },
-                    ) => Some(TypeKind::Timestamp {
-                        precision: Precision::Specified((*p).max(3)),
-                        zone: TimeZone::None,
-                    }),
-                    (clock, interval) => clock.time_interval_result(interval),
-                };
+                let derived = ty(time).kind.datetime_interval_result(&ty(interval).kind);
                 if derived.as_ref() != Some(&result.kind)
                     || result.nullable != (ty(time).nullable || ty(interval).nullable)
                 {
@@ -1351,13 +1350,21 @@ impl Computed {
                     },
                 }
             }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.CHECKED_MULTIPLY", &[number, unit])
-                if matches!(result.kind, TypeKind::Interval { .. }) =>
-            {
-                Call::IntervalProduct(Box::new(interval_product::IntervalProduct::resolve(
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlStdOperatorTable.CHECKED_MULTIPLY"
+                | "SqlStdOperatorTable.CHECKED_DIVIDE"),
+                &[number, unit],
+            ) if matches!(result.kind, TypeKind::Interval { .. }) => {
+                Call::IntervalScale(Box::new(interval_scale::IntervalScale::resolve(
                     program,
                     [number, unit],
                     result,
+                    if key == "SqlStdOperatorTable.CHECKED_DIVIDE" {
+                        BinaryOp::DivInterval
+                    } else {
+                        BinaryOp::MulInterval
+                    },
                     budget,
                     child_depth,
                 )?))
@@ -1737,8 +1744,9 @@ impl Computed {
                 ref digest_type,
                 ..
             } => format!("CAST({}):{digest_type}", argument.digest()),
-            Call::IntervalProduct(ref product) => format!(
-                "*({}, {})",
+            Call::IntervalScale(ref product) => format!(
+                "{}({}, {})",
+                product.symbol(),
                 product.operands()[0].digest(),
                 product.operands()[1].digest()
             ),
@@ -1786,7 +1794,7 @@ impl Computed {
                 opcode: BinaryOp::Add | BinaryOp::Sub,
                 ..
             } => 3,
-            Call::Arithmetic { .. } | Call::IntervalProduct(_) => 4,
+            Call::Arithmetic { .. } | Call::IntervalScale(_) => 4,
             Call::Comparison { .. } | Call::TextPoints(_) | Call::Pattern(_) => 2,
             Call::TruthTest { .. } | Call::NullTest { .. } => 1,
             Call::Not(_) | Call::Search(_) | Call::Logic(_) => 0,
@@ -1906,12 +1914,13 @@ impl Computed {
                 ref sql_type,
                 ..
             } => format!("CAST({} AS {sql_type})", argument.sql(column, 0)?),
-            Call::IntervalProduct(ref product) => format!(
-                "{} * {}",
+            Call::IntervalScale(ref product) => format!(
+                "{} {} {}",
                 product.operands()[0].sql(column, 4)?,
+                product.symbol(),
                 product.operands()[1].sql(column, 5)?
             ),
-            Call::IntervalCount(ref count) => count.sql(),
+            Call::IntervalCount(ref count) => count.sql(column)?,
             Call::DatetimeCast(ref value) => value.sql(),
             Call::CollectionLength {
                 name, ref argument, ..
@@ -2178,7 +2187,7 @@ impl Computed {
                 interval: Operand::Literal(ref value),
                 ..
             } if value.value.is_null() => {
-                runtime_constructor::null_datetime(ids, self.result.is_timestamp())
+                runtime_constructor::null_datetime(ids, self.result.circuit_type())?
             }
             Call::TimeInterval {
                 ref time,
@@ -2190,7 +2199,7 @@ impl Computed {
                 let left = time.lower(ids, parameter)?;
                 if matches!(
                     left["class"].as_str(),
-                    Some("DBSPTimeLiteral" | "DBSPTimestampLiteral")
+                    Some("DBSPTimeLiteral" | "DBSPTimestampLiteral" | "DBSPDateLiteral")
                 ) && left.get("value").is_none()
                 {
                     left
@@ -2232,7 +2241,7 @@ impl Computed {
             Call::Rounding(ref call) => call.lower(ids, parameter, self)?,
             Call::TextFunction(ref call) => call.lower(ids, self, parameter)?,
             Call::DatetimeCast(ref value) => value.lower(ids),
-            Call::IntervalProduct(ref product) => product.lower(ids, self, parameter)?,
+            Call::IntervalScale(ref product) => product.lower(ids, self, parameter)?,
             Call::IntervalCast {
                 ref argument,
                 cast_operand,
@@ -2248,7 +2257,7 @@ impl Computed {
             }
             Call::IntervalCount(ref count) => {
                 let ty = self.result.node(ids);
-                count.lower(ids, ty)?
+                count.lower(ids, parameter, ty)?
             }
             Call::TypedCast {
                 ref argument,

@@ -439,7 +439,8 @@
         "hour",
         "minute",
         "second",
-        "millisecond"
+        "millisecond",
+        "microsecond"
       ]
     },
     "Origin": {

@@ -183,6 +183,99 @@ pub(super) fn bind(
     })
 }
 
+/// Bind row-dependent datetime operands before expanding the unit conversion.
+pub(super) fn over_table(
+    program: &mut Program,
+    tokens: &DeclarationTokens<'_>,
+    args: &[&Expr],
+    scope: super::table::ColumnReferences,
+    coordinates: Coordinates,
+) -> Result<(graph::ProjectValue, String, String), Failure> {
+    use graph::ProjectValue;
+
+    let &[unit, start, end] = args else {
+        return Err(unsupported(
+            "TIMESTAMPDIFF requires a unit and two datetime operands",
+        ));
+    };
+    let unit = Unit::parse(unit)?;
+    let (start, start_sql, start_diag) =
+        super::table::bind_operand(program, start, scope, tokens)?.expression;
+    let (end, end_sql, end_diag) =
+        super::table::bind_operand(program, end, scope, tokens)?.expression;
+    let types = &mut program.table.type_table;
+    let operands = [
+        &types.types[start.ty().0 as usize],
+        &types.types[end.ty().0 as usize],
+    ];
+    if !operands.iter().all(|ty| {
+        matches!(
+            ty.kind,
+            TypeKind::Date {}
+                | TypeKind::Timestamp {
+                    zone: TimeZone::None,
+                    ..
+                }
+        )
+    }) {
+        return Err(unsupported("expected DATE or local TIMESTAMP operands"));
+    }
+    let nullable = operands.iter().any(|ty| ty.nullable);
+    let interval = graph::insert_type(
+        types,
+        SqlType {
+            nullable,
+            kind: TypeKind::Interval {
+                start: unit.interval,
+                end: IntervalEnd::Single,
+                leading_precision: Precision::Unspecified,
+                fractional_precision: Precision::Unspecified,
+            },
+            origin: Origin::Absent {},
+        },
+    );
+    let ty = graph::insert_type(types, SqlType::signed_integer(unit.width, nullable));
+    let make_call = |key, ty, arguments| ProjectValue::Call {
+        key,
+        ty,
+        arguments,
+        registry: crate::frel::CALCITE,
+        position: ObjectPosition::user(coordinates.clone()),
+    };
+    let delta = make_call(
+        "SqlStdOperatorTable.MINUS_DATE",
+        interval,
+        vec![end.into(), start.into()],
+    );
+    let count = make_call("SqlStdOperatorTable.CAST", ty, vec![delta.into()]);
+    let value = match unit.scale {
+        Scale::Identity => count,
+        Scale::Divide(n) | Scale::Multiply(n) => {
+            let factor = ProjectValue::Integer {
+                ty: graph::insert_type(types, SqlType::signed_integer(IntegerWidth::I32, false)),
+                value: n,
+            };
+            let key = if matches!(unit.scale, Scale::Multiply(_)) {
+                "SqlStdOperatorTable.CHECKED_MULTIPLY"
+            } else {
+                "SqlStdOperatorTable.CHECKED_DIVIDE"
+            };
+            make_call(key, ty, vec![count.into(), factor.into()])
+        }
+    };
+    Ok((
+        value,
+        format!(
+            "TIMESTAMPDIFF({}, {start_sql}, {end_sql})",
+            unit.spelling.pretty
+        ),
+        format!(
+            "TIMESTAMPDIFF({}, {start_diag}, {end_diag})",
+            unit.spelling.diagnostic
+        ),
+    ))
+}
+
 /// Calcite promotes a DATE paired with a TIME to TIMESTAMP(6) during validation.
 fn datetime_operand(
     program: &mut Program,

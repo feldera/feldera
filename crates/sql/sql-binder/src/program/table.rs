@@ -55,8 +55,8 @@ use super::{
 };
 use crate::{
     Expr, Failure, SelectItem, Spanned, Statement as ParsedStatement, Submission, Upstream,
-    local_name, map_table_columns, parse_submissions, projection_input, system_relation,
-    unsupported, unsupported_niladic,
+    map_table_columns, parse_submissions, projection_input, system_relation, unsupported,
+    unsupported_niladic,
 };
 use feldera_sql_rel_model::{
     TypeId, ValidationLimits,
@@ -292,8 +292,8 @@ fn declare_table(
     policy: &feldera_sql_rel_model::diagnostics::WarningPolicy,
 ) -> Result<(), Failure> {
     super::literal::check_string_literals(&table.columns, tokens)?;
-    let table_ident = local_name(&table.name)?;
-    let table_name = name(&table_ident.value);
+    let table_ident = crate::relation_ident(&table.name)?;
+    let table_name = identifier(table_ident).0;
     // Generated from the same operator table as SqlToRelCompiler.functionExists.
     static CONFLICTS: std::sync::LazyLock<HashSet<&'static str>> =
         std::sync::LazyLock::new(|| include_str!("reserved_table_names.txt").lines().collect());
@@ -1047,7 +1047,7 @@ fn bind_projection_with_outer(
             SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 options,
-            ) if local_name(name)?.value.to_lowercase() == qualifier => Some(options),
+            ) if crate::resolved_name(crate::relation_ident(name)?) == qualifier => Some(options),
             _ => None,
         };
         if let Some(options) = wildcard {
@@ -1173,6 +1173,8 @@ fn bind_table_field(
         Expr::CompoundFieldAccess { .. }
         | Expr::Case { .. }
         | Expr::Cast { .. }
+        | Expr::Ceil { .. }
+        | Expr::Floor { .. }
         | Expr::Extract { .. }
         | Expr::IsDistinctFrom(..)
         | Expr::IsNotDistinctFrom(..)
@@ -1381,13 +1383,6 @@ fn render_column(qualifier: &str, column: &str) -> (String, String) {
     )
 }
 
-fn name(ident: &str) -> Name {
-    Name {
-        name: ident.to_lowercase(),
-        quoted: false,
-    }
-}
-
 fn render_table(
     position: Coordinates,
     table: &Name,
@@ -1419,8 +1414,14 @@ fn render_table(
     let diagnostic = diagnostic.join(", ");
     StatementText {
         position,
-        pretty: format!("CREATE TABLE `{}` ({pretty})", table.name),
-        diagnostic: format!("CREATE TABLE {} ({diagnostic})", table.name),
+        pretty: format!(
+            "CREATE TABLE {} ({pretty})",
+            TypeSpelling::identifier(table).quoted
+        ),
+        diagnostic: format!(
+            "CREATE TABLE {} ({diagnostic})",
+            TypeSpelling::identifier(table).diagnostic
+        ),
     }
 }
 

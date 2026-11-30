@@ -1,6 +1,8 @@
 //! Lower CAST(datetime subtraction AS integer), preserving the interval unit
 //! and each implicit conversion in Java's circuit and plan.
 
+use super::computed::Operand;
+use crate::closure::ExpressionInputs;
 use crate::{
     source_table::{range, Ids},
     values::temporal::{TemporalKind, TemporalLiteral},
@@ -143,8 +145,12 @@ impl Datetime {
 }
 
 pub(super) struct IntervalCount {
-    left: Datetime,
-    right: Datetime,
+    left: Operand,
+    right: Operand,
+    promote_left: bool,
+    promote_right: bool,
+    nullable: bool,
+    promoted_type: Option<crate::source_table::ColumnLayout>,
     unit: IntervalUnit,
     width: IntegerWidth,
     minus_position: Value,
@@ -152,7 +158,12 @@ pub(super) struct IntervalCount {
 }
 
 impl IntervalCount {
-    pub(super) fn resolve(program: &Program, id: ExprId) -> Result<Self, Error> {
+    pub(super) fn resolve(
+        program: &Program,
+        id: ExprId,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<Self, Error> {
         let (args, cast_position) = operands(program, id, "SqlStdOperatorTable.CAST")?;
         let &[minus] = args else {
             return Err(Error("interval cast requires one operand".into()));
@@ -181,27 +192,55 @@ impl IntervalCount {
         else {
             return Err(Error("expected a single-unit datetime difference".into()));
         };
-        if ty(id).nullable
-            || ty(minus).nullable
+        let nullable = ty(left).nullable || ty(right).nullable;
+        if ty(id).nullable != nullable
+            || ty(minus).nullable != nullable
             || matches!(unit, IntervalUnit::Quarter | IntervalUnit::Week)
         {
             return Err(Error("unsupported interval count type".into()));
         }
-        let left = Datetime::resolve(program, left)?;
-        let right = Datetime::resolve(program, right)?;
-        if left.kind().sql_name() != right.kind().sql_name()
-            && !matches!(
-                (left.kind(), right.kind()),
-                (TemporalKind::Timestamp(_), _) | (_, TemporalKind::Timestamp(_))
-            )
-        {
+        let datetime = |id| match ty(id).kind {
+            TypeKind::Date {} => Some("date"),
+            TypeKind::Time {
+                zone: TimeZone::None,
+                ..
+            } => Some("time"),
+            TypeKind::Timestamp {
+                zone: TimeZone::None,
+                ..
+            } => Some("timestamp"),
+            _ => None,
+        };
+        let lhs = datetime(left).ok_or_else(|| Error("expected a datetime operand".into()))?;
+        let rhs = datetime(right).ok_or_else(|| Error("expected a datetime operand".into()))?;
+        let promote_left = lhs != rhs && rhs == "timestamp";
+        let promote_right = lhs != rhs && lhs == "timestamp";
+        if lhs != rhs && !promote_left && !promote_right {
             return Err(Error(
                 "expected matching datetime types or a common timestamp".into(),
             ));
         }
+        // Different nullabilities require different circuit type objects.
+        let promoted_type =
+            if (promote_left || promote_right) && ty(left).nullable != ty(right).nullable {
+                let (source, target) = if promote_left {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let mut kind = ty(target).clone();
+                kind.nullable = ty(source).nullable;
+                Some(crate::source_table::ColumnLayout::scalar(&kind)?)
+            } else {
+                None
+            };
         Ok(Self {
-            left,
-            right,
+            left: Operand::resolve(program, left, budget, depth)?,
+            right: Operand::resolve(program, right, budget, depth)?,
+            promote_left,
+            promote_right,
+            promoted_type,
+            nullable,
             unit,
             width,
             minus_position,
@@ -211,35 +250,49 @@ impl IntervalCount {
 
     pub(super) fn digest(&self) -> String {
         format!(
-            "CAST(-({}, {})):{} NOT NULL",
+            "CAST(-({}, {})):{}{}",
             self.left.digest(),
             self.right.digest(),
-            self.width.signed_sql_name()
+            self.width.signed_sql_name(),
+            if self.nullable { "" } else { " NOT NULL" }
         )
     }
 
-    pub(super) fn sql(&self) -> String {
-        format!(
+    pub(super) fn sql(
+        &self,
+        column: &impl Fn(usize, u8) -> Result<String, Error>,
+    ) -> Result<String, Error> {
+        Ok(format!(
             "CAST(({} - {}) AS {})",
-            self.left.sql(),
-            self.right.sql(),
+            self.left.sql(column, 0)?,
+            self.right.sql(column, 0)?,
             self.width.signed_sql_name()
-        )
+        ))
     }
 
-    pub(super) fn lower(&self, ids: &mut Ids, result_type: Value) -> Result<Value, Error> {
-        let mut left = self.left.lower(ids);
-        let mut right = self.right.lower(ids);
-        if self.left.kind().sql_name() != self.right.kind().sql_name() {
-            // Both operands share the timestamp type. Its first occurrence in
-            // the checkpoint must carry the definition for the Java reader.
-            if matches!(self.left.kind(), TemporalKind::Timestamp(_)) {
-                right = cast(ids, &self.minus_position, right, reference(&left["type"])?);
-            } else {
-                let ty_ref = reference(&right["type"])?;
-                let ty = std::mem::replace(&mut right["type"], ty_ref);
-                left = cast(ids, &self.minus_position, left, ty);
-            }
+    pub(super) fn lower(
+        &self,
+        ids: &mut Ids,
+        parameter: &mut dyn ExpressionInputs,
+        result_type: Value,
+    ) -> Result<Value, Error> {
+        let mut left = self.left.lower(ids, parameter)?;
+        let mut right = self.right.lower(ids, parameter)?;
+        if self.promote_right {
+            let ty = match &self.promoted_type {
+                Some(ty) => ty.node(ids),
+                None => reference(&left["type"])?,
+            };
+            right = cast(ids, &self.minus_position, right, ty);
+        } else if self.promote_left {
+            let ty = match &self.promoted_type {
+                Some(ty) => ty.node(ids),
+                None => {
+                    let ty_ref = reference(&right["type"])?;
+                    std::mem::replace(&mut right["type"], ty_ref)
+                }
+            };
+            left = cast(ids, &self.minus_position, left, ty);
         }
         use IntervalUnit::*;
         let (class, code, units_field, units) = match self.unit {
@@ -274,7 +327,7 @@ impl IntervalCount {
         let mut ty = ids.node(class, &range(0, 0, 0, 0));
         ty["units"] = units.into();
         ty["code"] = code.into();
-        ty["mayBeNull"] = false.into();
+        ty["mayBeNull"] = self.nullable.into();
         let mut difference = ids.node("DBSPTimeAddSub", &self.minus_position);
         difference["left"] = left;
         difference["right"] = right;

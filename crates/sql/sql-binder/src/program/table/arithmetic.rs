@@ -378,15 +378,59 @@ impl Arithmetic<'_, '_> {
         }
         let left_type = &types.types[lhs.ty().0 as usize];
         let right_type = &types.types[rhs.ty().0 as usize];
-        let kind = match (&left_type.kind, &right_type.kind) {
-            (left, right) if matches!(symbol, "MOD" | "%") => left.arithmetic_result("MOD", right),
-            (TypeKind::Null {}, ty) | (ty, TypeKind::Null {}) => {
-                ty.common_numeric_operand(ty).cloned()
+        let numeric = |ty: &TypeKind| {
+            matches!(
+                ty,
+                TypeKind::Integer { signed: true, .. }
+                    | TypeKind::Decimal { .. }
+                    | TypeKind::Float { .. }
+            )
+        };
+        let interval_product =
+            |a: &TypeKind, b: &TypeKind| matches!(a, TypeKind::Interval { .. }) && numeric(b);
+        let temporal = match symbol {
+            "+" => left_type
+                .kind
+                .datetime_interval_result(&right_type.kind)
+                .map(|kind| ("SqlStdOperatorTable.DATETIME_PLUS", kind, false))
+                .or_else(|| {
+                    right_type
+                        .kind
+                        .datetime_interval_result(&left_type.kind)
+                        .map(|kind| ("SqlStdOperatorTable.DATETIME_PLUS", kind, true))
+                }),
+            "-" => left_type
+                .kind
+                .datetime_interval_result(&right_type.kind)
+                .map(|kind| ("SqlStdOperatorTable.MINUS_DATE", kind, false)),
+            "*" if interval_product(&left_type.kind, &right_type.kind) => Some((
+                "SqlStdOperatorTable.CHECKED_MULTIPLY",
+                left_type.kind.clone(),
+                false,
+            )),
+            "*" if interval_product(&right_type.kind, &left_type.kind) => Some((
+                "SqlStdOperatorTable.CHECKED_MULTIPLY",
+                right_type.kind.clone(),
+                false,
+            )),
+            _ => None,
+        };
+        let (key, kind, reverse) = if let Some(temporal) = temporal {
+            temporal
+        } else {
+            let kind = match (&left_type.kind, &right_type.kind) {
+                (left, right) if matches!(symbol, "MOD" | "%") => {
+                    left.arithmetic_result("MOD", right)
+                }
+                (TypeKind::Null {}, ty) | (ty, TypeKind::Null {}) => {
+                    ty.common_numeric_operand(ty).cloned()
+                }
+                (left, right) => left.arithmetic_result(symbol, right),
             }
-            (left, right) => left.arithmetic_result(symbol, right),
-        }
-        .ok_or_else(|| unsupported("arithmetic operands require compatible numeric types"))?;
-        let key = arithmetic_key(symbol, matches!(kind, TypeKind::Integer { .. }))?;
+            .ok_or_else(|| unsupported("arithmetic operands require compatible numeric types"))?;
+            let key = arithmetic_key(symbol, matches!(kind, TypeKind::Integer { .. }))?;
+            (key, kind, false)
+        };
         let decimal = matches!(kind, TypeKind::Decimal { .. });
         let result = SqlType {
             kind,
@@ -397,7 +441,11 @@ impl Arithmetic<'_, '_> {
         let mut value = ProjectValue::Call {
             registry: CALCITE,
             key,
-            arguments: vec![lhs, rhs],
+            arguments: if reverse {
+                vec![rhs, lhs]
+            } else {
+                vec![lhs, rhs]
+            },
             ty,
             position: position.clone(),
         };

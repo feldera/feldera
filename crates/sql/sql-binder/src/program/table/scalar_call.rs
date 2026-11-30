@@ -59,15 +59,15 @@ pub(super) fn bind(
             SqlType::varchar(nullable),
             false,
         ),
-        ("ROUND" | "TRUNCATE", [arg, ..])
+        ("ROUND" | "TRUNCATE" | "TRUNC", [arg, ..])
             if numeric(arg)
                 && (operands.len() == 1
                     || matches!(operands.as_slice(), [_, scale] if matches!(scale.kind, TypeKind::Integer {signed:true,width:IntegerWidth::I32}))) =>
         {
-            let key = if name == "ROUND" {
-                "SqlStdOperatorTable.ROUND"
-            } else {
-                "SqlStdOperatorTable.TRUNCATE"
+            let key = match name {
+                "ROUND" => "SqlStdOperatorTable.ROUND",
+                "TRUNC" => "SqlLibraryOperators.TRUNC_BIG_QUERY",
+                _ => "SqlStdOperatorTable.TRUNCATE",
             };
             (
                 key,
@@ -77,6 +77,18 @@ pub(super) fn bind(
                 },
                 false,
             )
+        }
+        ("FLOOR" | "CEIL", [arg]) if numeric(arg) => {
+            let mut result = (*arg).clone();
+            if let TypeKind::Decimal { scale, .. } = &mut result.kind {
+                *scale = 0;
+            }
+            let key = if name == "FLOOR" {
+                "SqlStdOperatorTable.FLOOR"
+            } else {
+                "SqlStdOperatorTable.CEIL"
+            };
+            (key, result, false)
         }
         (_, [_, ..]) if valid_extrema || valid_arrays => {
             let mut common = values[0].ty();

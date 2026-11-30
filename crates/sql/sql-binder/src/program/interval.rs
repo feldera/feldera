@@ -200,7 +200,7 @@ pub(super) fn validate_output(
 ) -> Result<(), Failure> {
     let mut messages = Vec::new();
     let mut names = super::OutputNames::default();
-    let range = crate::local_name(&view.name)?.span;
+    let range = crate::relation_ident(&view.name)?.span;
     for (i, (field, id)) in query.fields.iter().enumerate() {
         let name = &declaration.columns.get(i).unwrap_or(field).name;
         let name = names.disambiguate(name).unwrap_or_else(|| name.clone());
