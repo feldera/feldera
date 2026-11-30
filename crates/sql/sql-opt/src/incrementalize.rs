@@ -1,6 +1,6 @@
 //! Convert snapshot sources and sinks into an incremental circuit before stream optimization.
 use crate::OperatorInputs;
-use feldera_sql_ir::{Circuit, CircuitEditor, Error, OperatorKind as Op};
+use feldera_sql_ir::{BodyOrder, Circuit, CircuitEditor, Error, OperatorKind as Op};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -40,20 +40,39 @@ pub fn incremental_boundaries(
 }
 
 pub fn incrementalize(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
-    // Inserting a boundary never changes which operators were in the original body.
-    let sites = crate::stream_rewrites::body_members(&circuit)?;
-
+    let bodies: Vec<_> = std::iter::once(circuit.root_id())
+        .chain(
+            circuit
+                .operator_order(BodyOrder::Preorder)?
+                .into_iter()
+                .filter(|&id| {
+                    circuit
+                        .node(id)
+                        .is_some_and(|n| n.operator_kind() == Some(Op::Nested))
+                }),
+        )
+        .collect();
     let mut edit = CircuitEditor::new(circuit);
     edit.mark_incremental();
-    for (body, id) in sites {
-        let kind = edit
-            .node(id)?
-            .operator_kind()
-            .ok_or_else(|| Error::new("expected a circuit operator"))?;
-        match boundary(kind) {
-            [] => {}
-            [.., BoundaryStep::Sink] => edit.differentiate_sink(body, id)?,
-            _ => edit.integrate_source(body, id)?,
+    for body in bodies {
+        let members = edit.node(body)?.edges("allOperators")?;
+        let mut schedule = Vec::with_capacity(members.len());
+        for &id in &members {
+            let kind = edit
+                .node(id)?
+                .operator_kind()
+                .expect("validated body member");
+            match boundary(kind) {
+                [] => {}
+                [.., BoundaryStep::Sink] => schedule.push(edit.append_sink_derivative(body, id)?),
+                _ => edit.append_integrated_source(body, id, &mut schedule)?,
+            }
+            schedule.push(id);
+        }
+        // Install all boundaries in one permutation. Moving the tail for
+        // each constant or table individually is quadratic on large circuits.
+        if schedule.len() != members.len() {
+            edit.order_body_operators(body, &schedule)?;
         }
     }
     crate::rebuild::rebuild_input_closures(edit.finish_with_rewrites()?, next)

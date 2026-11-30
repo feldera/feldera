@@ -309,7 +309,12 @@ impl CircuitEditor {
 
     /// Consumers keep the original slot, which now supplies the integrated changes.
     /// A clock supplies snapshots, so its input to the integral must be differentiated.
-    pub fn integrate_source(&mut self, body: NodeId, site: NodeId) -> Result<(), Error> {
+    pub fn append_integrated_source(
+        &mut self,
+        body: NodeId,
+        site: NodeId,
+        schedule: &mut Vec<NodeId>,
+    ) -> Result<(), Error> {
         let mut source = self.node(site)?.clone();
         let kind = source.operator_kind();
         if !matches!(
@@ -363,11 +368,15 @@ impl CircuitEditor {
             .insert("inputs".into(), single_input(changes));
         self.circuit.nodes.insert(site, integral);
         self.changed.insert(site);
-        self.place_before(body, moved, site)
+        schedule.push(moved);
+        if changes != moved {
+            schedule.push(changes);
+        }
+        Ok(())
     }
 
     /// A public view emits changes relative to its previous contents.
-    pub fn differentiate_sink(&mut self, body: NodeId, site: NodeId) -> Result<(), Error> {
+    pub fn append_sink_derivative(&mut self, body: NodeId, site: NodeId) -> Result<NodeId, Error> {
         let sink = self.node(site)?;
         if sink.operator_kind() != Some(Op::Sink) {
             return Err(Error::new("expected a sink"));
@@ -386,7 +395,6 @@ impl CircuitEditor {
             &[port],
             [("outputType", Field::Reference(ty.into()))],
         )?;
-        self.place_before(body, delta, site)?;
         self.replace_stream_inputs(
             site,
             &[OutputPort {
@@ -395,6 +403,7 @@ impl CircuitEditor {
             }],
             ty,
         )?;
-        self.clear_annotations(site)
+        self.clear_annotations(site)?;
+        Ok(delta)
     }
 }
