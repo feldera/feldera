@@ -53,6 +53,108 @@ fn machine_code_checks_sql_overflow_and_nulls() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn native_cast_errors_identify_the_failing_sql_expression() -> Result<()> {
+    let program = build(
+        "CREATE TABLE t(a VARCHAR NOT NULL, b VARCHAR NOT NULL);\n\
+         CREATE VIEW v AS SELECT CAST(a AS INT) AS a, CAST(b AS INT) AS b FROM t;",
+    )?;
+    let kernel = program
+        .plan()
+        .operators
+        .iter()
+        .find_map(|op| match op.operation {
+            Operation::Map(k) => Some(k),
+            _ => None,
+        })
+        .unwrap();
+    let row = |a: &str, b: &str| Value::Row(vec![Value::String(a.into()), Value::String(b.into())]);
+    assert_eq!(
+        program.evaluate(kernel, &[row(" 1 ", "-2")])?,
+        Value::Row(vec![Value::Integer(1), Value::Integer(-2)])
+    );
+    let reason = feldera_sqllib::cast_to_i32_s("bad".into()).unwrap_err();
+    for (input, column) in [(row("bad", "2"), 25), (row("1", "bad"), 46)] {
+        let error = program.evaluate(kernel, &[input]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("line 2 column {column}: {reason}")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dbsp-runtime")]
+#[test]
+fn named_native_join_and_aggregate_restore_after_recompilation() -> Result<()> {
+    use dbsp::circuit::{CircuitConfig, CircuitStorageConfig, Mode, StorageConfig};
+    use dbsp::typed_batch::IndexedZSetReader;
+    use feldera_sql_native::engine;
+
+    let source = "CREATE TABLE t(k INT, v INT);
+                  CREATE TABLE groups_in(k INT);
+                  CREATE VIEW totals AS SELECT t.k, SUM(t.v) AS total
+                  FROM t JOIN groups_in g ON t.k = g.k GROUP BY t.k;";
+    let storage = tempfile::tempdir()?;
+    let config = |checkpoint| -> Result<_> {
+        let storage = CircuitStorageConfig::for_config(
+            StorageConfig {
+                path: storage.path().to_string_lossy().into_owned(),
+                cache: Default::default(),
+            },
+            Default::default(),
+        )?
+        .with_init_checkpoint(checkpoint);
+        Ok(CircuitConfig::with_workers(1)
+            .with_mode(Mode::Persistent)
+            .with_storage(Some(storage)))
+    };
+    let compile_program = || -> Result<_> {
+        let program = Engine::Classic.batch().bind_sql("restore".into(), source)?;
+        let (circuit, mut next) = feldera_sql_lower::lower_to_circuit(
+            &program,
+            feldera_sql_lower::Input::Sql(None),
+            "test",
+            "test",
+        )?
+        .into_circuit();
+        let catalog = feldera_sql_codegen::prepare_catalog_circuit(circuit, &mut next)?;
+        let dir = tempfile::tempdir()?;
+        let library = dir.path().join("totals.lib");
+        compile(catalog.circuit, next, &library)?;
+        // SAFETY: this test just compiled the library in its private directory.
+        let program = unsafe { Program::load(&library) }?;
+        assert!(program
+            .plan()
+            .operators
+            .iter()
+            .all(|op| op.persistent_id.is_some()));
+        Ok(Arc::new(program))
+    };
+    let row = |n| Value::Row(vec![Value::Integer(1), Value::Integer(n)]);
+    let (mut handle, ports) = engine::start(compile_program()?, config(None)?)?;
+    ports.inputs["groups_in"].push(Value::Row(vec![Value::Integer(1)]), 1);
+    ports.inputs["t"].push(row(3), 1);
+    handle.transaction()?;
+    let checkpoint = handle.checkpoint().run()?;
+    handle.kill().unwrap();
+    drop(ports);
+
+    let (mut handle, ports) = engine::start(compile_program()?, config(Some(checkpoint.uuid))?)?;
+    ports.inputs["t"].push(row(4), 1);
+    handle.transaction()?;
+    let updates = ports.outputs["totals"]
+        .take_from_worker(0)
+        .unwrap()
+        .consolidate();
+    assert_eq!(
+        updates.iter().collect::<Vec<_>>(),
+        [(row(3), (), -1), (row(7), (), 1)]
+    );
+    handle.kill().unwrap();
+    Ok(())
+}
+
 #[cfg(feature = "dbsp-runtime")]
 #[test]
 fn distinct_maintains_weights_across_native_transactions() -> Result<()> {

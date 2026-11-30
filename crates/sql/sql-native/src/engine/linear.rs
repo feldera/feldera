@@ -77,10 +77,17 @@ impl MulByRef<i64> for Weight {
     }
 }
 
-pub(super) fn aggregate(input: &Rows, program: Arc<Program>, map: u32, post: u32) -> Rows {
+pub(super) fn aggregate(
+    input: &Rows,
+    program: Arc<Program>,
+    map: u32,
+    post: u32,
+    id: Option<&str>,
+) -> Rows {
     let mapper = program.clone();
-    indexed(input)
-        .aggregate_linear_postprocess(
+    indexed(input, id, 0)
+        .aggregate_linear_postprocess_persistent(
+            id,
             move |value| Weight::new(evaluate(&mapper, map, std::slice::from_ref(value))),
             move |sum: Weight| evaluate(&program, post, &[sum.0]),
         )

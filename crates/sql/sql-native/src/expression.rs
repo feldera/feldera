@@ -97,6 +97,11 @@ pub enum Primitive {
     SetField(Vec<u32>),
     AppendAggregate,
     Unwrap(String),
+    WithPosition {
+        line: u32,
+        column: u32,
+        operation: Box<Primitive>,
+    },
     Binary(Binary, u8),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,6 +197,59 @@ struct Lower<'a> {
     names: Vec<&'a str>,
 }
 impl Lower<'_> {
+    fn handle_error(&self, handler: &Node) -> Result<Expr> {
+        let behavior = text(handler, "runtimeBehavior")?;
+        let safe = match behavior {
+            "ReturnNone" => true,
+            "Panic" | "PanicWithSource" => false,
+            _ => bail!("native error mode {behavior}"),
+        };
+        let source_id = handler.edge("source")?;
+        let source = node(self.circuit, source_id)?;
+        let expression = match source.inner_kind() {
+            Some(InnerKind::Expression(E::Cast)) => {
+                let input = source.edge("source")?;
+                let from = Layout::read(self.circuit, node(self.circuit, input)?.edge("type")?)?;
+                let target = Layout::read(self.circuit, handler.edge("type")?)?;
+                crate::scalar::validate_cast(&from.kind, &target.kind)?;
+                Expr::Apply(
+                    Primitive::Cast {
+                        source: from.kind,
+                        target,
+                        safe,
+                    },
+                    vec![self.expr(input)?],
+                )
+            }
+            Some(InnerKind::Expression(E::Unwrap)) if !safe => self.expr(source_id)?,
+            _ => bail!(
+                "unsupported native {behavior} error handler for {}",
+                source.class()
+            ),
+        };
+        if behavior != "PanicWithSource" {
+            return Ok(expression);
+        }
+        let range = handler
+            .field("position")
+            .context("missing SQL error position")?
+            .source_range()?;
+        ensure!(range.is_valid(), "invalid SQL error position");
+        // A Result unwrap can lower to a value whose error was already checked.
+        // For a fallible call, evaluate its operands before attributing an error to this site.
+        Ok(match expression {
+            Expr::Apply(operation, operands) => Expr::Apply(
+                Primitive::WithPosition {
+                    line: range.start_line_number.try_into()?,
+                    column: range.start_column.try_into()?,
+                    operation: Box::new(operation),
+                },
+                operands,
+            ),
+            value => value,
+        })
+    }
+
     fn expr(&self, id: NodeId) -> Result<Expr> {
         let n = node(self.circuit, id)?;
         let child = |k| self.expr(n.edge(k)?);
@@ -205,6 +263,7 @@ impl Lower<'_> {
             bail!("expected expression at {}", n.class());
         };
         Ok(match kind {
+            E::Static => child("initializer")?,
             E::Deref | E::Borrow | E::Clone | E::Some => child("expression")?,
             E::VariablePath => {
                 let name = text(n, "variable")?;
@@ -342,36 +401,7 @@ impl Lower<'_> {
                     _ => bail!("unsupported native method {method}"),
                 }
             }
-            E::HandleError => {
-                let cast = node(self.circuit, n.edge("source")?)?;
-                if matches!(cast.inner_kind(), Some(InnerKind::Expression(E::Unwrap)))
-                    && matches!(text(n, "runtimeBehavior")?, "Panic" | "PanicWithSource")
-                {
-                    return self.expr(n.edge("source")?);
-                }
-                ensure!(
-                    matches!(cast.inner_kind(), Some(InnerKind::Expression(E::Cast))),
-                    "unsupported native error handler for {}",
-                    cast.class()
-                );
-                let safe = match text(n, "runtimeBehavior")? {
-                    "Panic" | "PanicWithSource" => false,
-                    "ReturnNone" => true,
-                    s => bail!("native error mode {s}"),
-                };
-                let from = cast.edge("source")?;
-                let source = Layout::read(self.circuit, node(self.circuit, from)?.edge("type")?)?;
-                let target = Layout::read(self.circuit, n.edge("type")?)?;
-                crate::scalar::validate_cast(&source.kind, &target.kind)?;
-                Expr::Apply(
-                    Primitive::Cast {
-                        source: source.kind,
-                        target,
-                        safe,
-                    },
-                    vec![self.expr(from)?],
-                )
-            }
+            E::HandleError => self.handle_error(n)?,
             E::DecimalLiteral => match n.data("value") {
                 None => Expr::Null,
                 Some(v) => {

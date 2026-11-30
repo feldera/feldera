@@ -444,37 +444,46 @@ impl<'a> Command<'a> {
                     gen2_output::compile(lowered, Path::new(directory))?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                if let Self::CompileWorkspace(workspace, directory) = self {
+                if let Self::CompileWorkspace(_, directory) | Self::CompileNativeBundle(directory) =
+                    self
+                {
                     let (circuit, mut metadata, policy) = lowered.into_emission_parts();
                     let next = metadata["next_generated_name"]
                         .as_u64()
                         .ok_or("missing generated name counter")?;
                     let messages = metadata["diagnostics"]["messages"].take();
                     let report = dataflow::Dataflow::from_checkpoint(metadata)?;
-                    feldera_sql_codegen::compile_workspace_with_report(
-                        circuit,
-                        next,
-                        Path::new(directory),
-                        Path::new(workspace.runtime_path),
-                        workspace.crate_name,
-                        |dir, circuit, warnings| {
-                            diagnostics::write_optimized(
-                                dir,
-                                messages,
-                                &report.lines,
-                                warnings,
-                                &policy,
-                            )?;
-                            report.write(dir, &feldera_sql_opt::compact_names(circuit)?)
-                        },
-                    )?;
+                    let write_report = |dir: &Path, circuit: &feldera_sql_ir::Circuit, warnings| {
+                        diagnostics::write_optimized(
+                            dir,
+                            messages,
+                            &report.lines,
+                            warnings,
+                            &policy,
+                        )?;
+                        report.write(dir, circuit)
+                    };
+                    if let Self::CompileWorkspace(workspace, _) = self {
+                        feldera_sql_codegen::compile_workspace_with_report(
+                            circuit,
+                            next,
+                            Path::new(directory),
+                            Path::new(workspace.runtime_path),
+                            workspace.crate_name,
+                            |dir, circuit, warnings| {
+                                write_report(
+                                    dir,
+                                    &feldera_sql_opt::compact_names(circuit)?,
+                                    warnings,
+                                )
+                            },
+                        )?;
+                    } else {
+                        native_output::bundle(circuit, next, Path::new(directory), write_report)?;
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
                 let (circuit, next) = lowered.into_circuit();
-                if let Self::CompileNativeBundle(directory) = self {
-                    native_output::bundle(circuit, next, Path::new(directory))?;
-                    return Ok(ExitCode::SUCCESS);
-                }
                 if let Self::CompileNative(library) = self {
                     let mut next = next;
                     let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;

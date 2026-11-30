@@ -23,6 +23,8 @@ pub struct CircuitPlan {
 pub struct Operator {
     pub inputs: Vec<usize>,
     pub operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_id: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Aggregate {
@@ -232,7 +234,11 @@ pub(super) fn lower(
             _ => bail!("unsupported native operator {} {id:?}", n.class()),
         };
         slots.insert(id, operators.len());
-        operators.push(Operator { inputs, operation });
+        operators.push(Operator {
+            inputs,
+            operation,
+            persistent_id: n.operator_hash(true)?.map(str::to_owned),
+        });
     }
     let arities = kernels.iter().map(|k| k.parameters).collect();
     Ok((

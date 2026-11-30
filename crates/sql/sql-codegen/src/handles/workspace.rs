@@ -43,16 +43,11 @@ pub fn compile_with_report(
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(directory)?;
     let project = Packages::new(staging.path(), runtime, name)?;
-    let (circuit, mut warnings) = feldera_sql_opt::optimize_classic_workspace(circuit, &mut next)?;
-    let (circuit, initializers) =
-        feldera_sql_opt::expand_metadata_casts_with_warnings(circuit, &mut next)?;
-    warnings.extend(initializers);
-    // Closure parameters are local to their operator. Canonical names let identical
-    // bodies from separately bound views share one monomorphization.
-    let circuit = feldera_sql_opt::share_projection_expressions(circuit, &mut next)?;
-    let circuit = feldera_sql_opt::canonicalize_names(circuit, &mut next)?;
-    let circuit = crate::statics::hoist_literals(circuit)?;
-    let (circuit, facts) = crate::annotate_stream_ids(circuit, crate::HashProfile::Classic)?;
+    let crate::CatalogCircuit {
+        circuit,
+        multiplicities,
+        warnings,
+    } = crate::prepare_catalog_circuit(circuit, &mut next)?;
     let mut edit = CircuitEditor::new(circuit);
     let functions = udf::write_sql_functions(&mut edit, &mut next)?;
     let circuit = edit.finish()?;
@@ -76,7 +71,7 @@ pub fn compile_with_report(
     let dir = project.write(&project.globals, &globals, &tuples)?;
     fs::write(dir.join("stubs.rs"), udf::udf_stubs(&circuit)?)?;
     fs::write(dir.join("udf.rs"), "")?;
-    build_graph(&project, &circuit, facts)?;
+    build_graph(&project, &circuit, multiplicities)?;
     let schema = circuit
         .root()
         .data("metadata")

@@ -36,10 +36,9 @@ def measure(args, side, trial):
     if side == "java":
         project = profile.circuit_output(artifacts)
         schema = artifacts / "schema.json"
-        report = (["--dataflow", artifacts / "dataflow.json", "--errors", artifacts / "diagnostics.json"]
-                  if args.backend == "rust-workspace" else [])
         command = [args.java, *args.jvm_arg, "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
-                   *profile.flags(rust=False), "--js", schema, *report, "-o", project, args.source]
+                   *profile.flags(rust=False), "--js", schema, "--dataflow", artifacts / "dataflow.json",
+                   "--errors", artifacts / "diagnostics.json", "-o", project, args.source]
     else:
         project = artifacts / "rust"
         schema = project / "schema.json"
@@ -69,12 +68,12 @@ def observations(args, trial, side, build, schema, steps):
                   timeout=args.replay_timeout, clock=args.replay_clock, schema=schema)
 
 
-def compare_workspace_plans(trial):
+def compare_plans(trial, candidate, reports):
     java = trial / "java/dataflow.json"
-    rust = trial / "rust/rust/dataflow.json"
+    rust = reports / "dataflow.json"
     java_ids, rust_ids = Counter(), Counter()
     comparison = {"java": dataflow_counts(java, stream_ids=java_ids),
-                  "rust": dataflow_counts(rust, stream_ids=rust_ids)}
+                  candidate: dataflow_counts(rust, stream_ids=rust_ids)}
     comparison["streams_with_matching_persistent_ids"] = (java_ids & rust_ids).total()
     try:
         compare_dataflow(java, rust)
@@ -93,8 +92,6 @@ def benchmark(args):
     if args.udf_toml and not args.udf:
         raise ValueError("--udf-toml requires --udf")
     native = args.backend == "cranelift"
-    if native and args.require_matching_dataflow:
-        raise ValueError("--require-matching-dataflow requires the rust-workspace backend")
     if native and args.profile != "release":
         raise ValueError("The Cranelift replay host requires --profile release")
     candidate = "cranelift" if native else "rust"
@@ -128,10 +125,9 @@ def benchmark(args):
         for side in order:
             builds[side], schemas[side] = measure(args, side, trial)
         result = {"order": order, "builds": builds}
-        if not native:
-            result["plans"] = compare_workspace_plans(trial)
-            compare_diagnostics(trial / "java/diagnostics.json", trial / "rust/rust/diagnostics.json",
-                                replay_diagnostic)
+        reports = trial / ("cranelift/bundle" if native else "rust/rust")
+        result["plans"] = compare_plans(trial, candidate, reports)
+        compare_diagnostics(trial / "java/diagnostics.json", reports / "diagnostics.json", replay_diagnostic)
         if not native and builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
             raise ValueError(f"Runtime package versions or features differ. See {trial}")
         if schemas["java"] != schemas[candidate]:

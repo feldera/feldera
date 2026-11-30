@@ -437,6 +437,26 @@ fn native_bundle_publishes_the_library_schema_and_typed_udf_calls_together() {
         .any(|view| view["name"] == "v"));
     let bindings = fs::read_to_string(bundle.join("udf_bindings.rs")).unwrap();
     assert!(bindings.contains("crate::udf::f(<i64 as UdfValue>::decode(arg0)?)"));
+    let workspace = temp.path().join("rust");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .args(["--emit-rust-workspace", "sql_pipeline"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+        .arg(&workspace)
+        .arg(&sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for name in ["schema.json", "dataflow.json", "diagnostics.json"] {
+        assert_eq!(
+            read_json(&bundle.join(name)),
+            read_json(&workspace.join(name)),
+            "{name}"
+        );
+    }
     assert!(!compile().status.success());
     assert_eq!(
         fs::read_to_string(bundle.join("udf_bindings.rs")).unwrap(),

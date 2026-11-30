@@ -204,6 +204,17 @@ mod runtime {
             Kind::Integer(width) => {
                 let n = match from {
                     Kind::Integer(_) => v.signed()?,
+                    Kind::String { .. } => {
+                        let text = v.text()?;
+                        match width {
+                            8 => sql::cast_to_i8_s(text)?.into(),
+                            16 => sql::cast_to_i16_s(text)?.into(),
+                            32 => sql::cast_to_i32_s(text)?.into(),
+                            64 => sql::cast_to_i64_s(text)?.into(),
+                            128 => sql::cast_to_i128_s(text)?,
+                            _ => bail!("unsupported integer width {width}"),
+                        }
+                    }
                     Kind::Decimal { scale, .. } => decimal(*scale)?.trunc().significand(),
                     Kind::Double if *width == 128 => sql::cast_to_i128_d(v.float()?)?,
                     Kind::Double => i128::from(sql::cast_to_i64_d(v.float()?)?),
@@ -269,6 +280,7 @@ pub(crate) fn validate_cast(from: &Kind, to: &Kind) -> Result<()> {
     use Kind::*;
     let supported = match (from, to) {
         (Integer(_) | Double | Decimal { .. }, Integer(_) | Double)
+        | (String { .. }, Integer(_))
         | (Integer(_) | String { .. } | Decimal { .. }, Decimal { .. } | String { .. })
         | (Timestamp, Date) => true,
         (LongInterval(_), LongInterval(u)) => matches!(u.as_str(), "MONTHS" | "YEARS"),

@@ -184,9 +184,12 @@ with `--backend cranelift`. Both compilers consume the same SQL and UDF sources.
 Java generates a Cargo workspace and rustc links the catalog server. Cranelift
 emits a circuit library and rustc links the UDF replay host. The native build
 receipt records SQL-to-library and SQL-through-host-link time separately.
-The harness compares the public schemas and every output field across the
-requested transactions at the same fixed clock before recording a verified
-pair. The server uses its JSON connectors and the host drives DBSP directly.
+The harness compares diagnostics, public schemas and every output field across
+the requested transactions at the same fixed clock. Each pair records physical
+operator counts and the number of matching persistent IDs. Use
+`--require-matching-dataflow` to require equality of the complete profiler
+reports for either backend. The server uses its JSON connectors and the host
+drives DBSP directly.
 
 ```sh
 python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
@@ -210,6 +213,16 @@ at `bf8185e`. Six transactions across both driving tables produced 2, 1, 0,
 2, 1 and 2 updates respectively. The replay checked the expected worker IDs,
 the empty error stream, and cancellation of all 276 fields after retracting
 every input. Full-row comparison with the direct Java WORKER pipeline is pending.
+
+The Rust catalog and Cranelift bundle writers now consume the same optimized
+classic circuit. They produced matching schemas, diagnostics and profiler
+reports on the five-UDF fixture and the 22-operator WORKER driving-table
+slice. All 22 operators had persistent IDs. Direct Java and Cranelift also
+matched all five persistent IDs, the complete profiler report and all three
+transactions on the UDF fixture. A native restore test rebuilt
+a grouped join from SQL, restored its DBSP checkpoint and processed a new row
+against the saved join and aggregate state. This test used native libraries
+on both sides of the restore.
 
 On the same host, the standalone classic compiler emitted a catalog workspace
 of 773 crates in 950.06 seconds. Cargo used cached runtime dependencies and

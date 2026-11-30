@@ -1,4 +1,4 @@
-use super::{evaluate, indexed, Program, Rows};
+use super::{evaluate, index_id, indexed, Program, Rows};
 use crate::{circuit::Aggregate, Value};
 use dbsp::{algebra::Semigroup, operator::Fold, utils::Tup2};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ pub(super) fn extremum(
     kind: crate::circuit::Extremum,
     incremental: bool,
     post: Option<u32>,
+    id: Option<&str>,
 ) -> Rows {
     use crate::circuit::Extremum;
     use dbsp::{
@@ -22,7 +23,7 @@ pub(super) fn extremum(
         ($input:expr, $factory:expr) => {{
             let input = $input;
             if incremental {
-                input.aggregate($factory)
+                input.aggregate_persistent(id, $factory)
             } else {
                 input.stream_aggregate($factory)
             }
@@ -43,13 +44,18 @@ pub(super) fn extremum(
         }
     };
     match kind {
-        Extremum::Min => aggregate!(indexed(input), Min).map(move |(k, v)| finish(k, v.clone())),
-        Extremum::Max => aggregate!(indexed(input), Max).map(move |(k, v)| finish(k, v.clone())),
+        Extremum::Min => {
+            aggregate!(indexed(input, id, 0), Min).map(move |(k, v)| finish(k, v.clone()))
+        }
+        Extremum::Max => {
+            aggregate!(indexed(input, id, 0), Max).map(move |(k, v)| finish(k, v.clone()))
+        }
         Extremum::MinSome1 => {
             let typed = input.map_index(move |row| {
                 let (key, value) = super::pair(row);
                 (key.clone(), Tup1(some(single_field(value))))
             });
+            typed.set_persistent_id(index_id(id, 0).as_deref());
             aggregate!(typed, MinSome1)
                 .map(move |(k, v)| finish(k, Value::Row(vec![v.0.clone().unwrap_or_default()])))
         }
@@ -59,6 +65,7 @@ pub(super) fn extremum(
                 let (compared, returned) = super::pair(single_field(value));
                 (key.clone(), Tup1((some(compared), returned.clone())))
             });
+            typed.set_persistent_id(index_id(id, 0).as_deref());
             aggregate!(typed, ArgMinSome)
                 .map(move |(k, v)| finish(k, Value::Row(vec![v.0.clone()])))
         }
@@ -114,7 +121,12 @@ impl Semigroup<Accumulator> for CombineFields {
     }
 }
 
-pub(super) fn aggregate(input: &Rows, p: Arc<Program>, plan: &Aggregate) -> anyhow::Result<Rows> {
+pub(super) fn aggregate(
+    input: &Rows,
+    p: Arc<Program>,
+    plan: &Aggregate,
+    id: Option<&str>,
+) -> anyhow::Result<Rows> {
     let initial = Tup2(plan.combine.clone(), p.evaluate(plan.zero, &[])?);
     let step = plan.step;
     let finish = plan.finish;
@@ -134,9 +146,9 @@ pub(super) fn aggregate(input: &Rows, p: Arc<Program>, plan: &Aggregate) -> anyh
         },
         move |acc: Accumulator| evaluate(&p, finish, &[acc.1]),
     );
-    let input = indexed(input);
+    let input = indexed(input, id, 0);
     let output = if plan.incremental {
-        input.aggregate(fold)
+        input.aggregate_persistent(id, fold)
     } else {
         input.stream_aggregate(fold)
     };

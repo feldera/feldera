@@ -1,4 +1,4 @@
-use super::{evaluate, pair, Program, Rows};
+use super::{evaluate, index_id, pair, Program, Rows};
 use crate::{order::SortField, Value};
 use dbsp::{
     operator::CmpFunc,
@@ -43,6 +43,7 @@ pub(super) fn row_number(
     p: Arc<Program>,
     output: u32,
     limit: Option<usize>,
+    id: Option<&str>,
 ) -> Rows {
     let indexed = input.map_index(move |r| {
         let (group, v) = pair(r);
@@ -55,11 +56,14 @@ pub(super) fn row_number(
             .collect();
         (group.clone(), Tup2(sort_key, v.clone()))
     });
+    indexed.set_persistent_id(index_id(id, 0).as_deref());
     let produce =
         move |rank, row: &RankedRow| evaluate(&p, output, &[Value::Integer(rank), row.1.clone()]);
     let ranked = match limit {
-        Some(k) => indexed.topk_row_number_custom_order::<SqlOrder, _, _>(k, produce),
-        None => indexed.row_number_custom_order::<SqlOrder, _, _>(produce),
+        Some(k) => {
+            indexed.topk_row_number_custom_order_persistent::<SqlOrder, _, _>(id, k, produce)
+        }
+        None => indexed.row_number_custom_order_persistent::<SqlOrder, _, _>(id, produce),
     };
     ranked.map(|(k, v)| Value::Row(vec![k.clone(), v.clone()]))
 }

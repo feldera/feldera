@@ -9,6 +9,16 @@ use std::collections::HashMap;
 pub struct Recursion {
     pub(crate) steps: Vec<Step>,
     pub(crate) output: usize,
+    // Older libraries predate named streams. Indexes correspond to the steps above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) persistent_ids: Vec<Option<String>>,
+}
+
+#[cfg(feature = "dbsp-runtime")]
+impl Recursion {
+    pub(crate) fn stream_id(&self, step: usize) -> Option<&str> {
+        self.persistent_ids.get(step)?.as_deref()
+    }
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Step {
@@ -45,6 +55,7 @@ pub(crate) fn lower(
     let imports: Vec<_> = body.inputs().collect();
     let mut slots = HashMap::new();
     let mut steps = Vec::new();
+    let mut persistent_ids = Vec::new();
     for id in body.edges("allOperators")? {
         let n = node(c, id)?;
         let ports: Vec<_> = n.inputs().collect();
@@ -103,9 +114,11 @@ pub(crate) fn lower(
         };
         slots.insert(id, steps.len());
         steps.push(step);
+        persistent_ids.push(n.operator_hash(true)?.map(str::to_owned));
     }
     Ok(Recursion {
         steps,
+        persistent_ids,
         output: *slots
             .get(&output.operator)
             .context("missing recursive result")?,

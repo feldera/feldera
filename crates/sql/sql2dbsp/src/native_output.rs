@@ -1,8 +1,17 @@
-//! Publish the native library, its public schema and the host's typed UDF bindings together.
+//! Publish the native library and its catalog artifacts together.
 use feldera_sql_ir::Circuit;
 use std::{error::Error, fs, path::Path};
 
-pub(super) fn bundle(circuit: Circuit, mut next: u64, output: &Path) -> Result<(), Box<dyn Error>> {
+pub(super) fn bundle(
+    circuit: Circuit,
+    mut next: u64,
+    output: &Path,
+    report: impl FnOnce(
+        &Path,
+        &Circuit,
+        Vec<feldera_sql_expr::SimplifyWarning>,
+    ) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     if output.exists() {
         return Err(format!("output directory {} already exists", output.display()).into());
     }
@@ -11,7 +20,10 @@ pub(super) fn bundle(circuit: Circuit, mut next: u64, output: &Path) -> Result<(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
-    let circuit = feldera_sql_opt::lower_classic_circuit(circuit, &mut next, true)?;
+    let feldera_sql_codegen::CatalogCircuit {
+        circuit, warnings, ..
+    } = feldera_sql_codegen::prepare_catalog_circuit(circuit, &mut next)?;
+    let circuit = feldera_sql_opt::compact_names(circuit)?;
     fs::write(
         staging.path().join("udf_bindings.rs"),
         feldera_sql_codegen::native_udf_bindings(&circuit)?,
@@ -24,6 +36,7 @@ pub(super) fn bundle(circuit: Circuit, mut next: u64, output: &Path) -> Result<(
         fs::File::create_new(staging.path().join("schema.json"))?,
         schema,
     )?;
+    report(staging.path(), &circuit, warnings)?;
     let library = staging
         .path()
         .join(format!("circuit.{}", std::env::consts::DLL_EXTENSION));

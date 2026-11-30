@@ -136,18 +136,31 @@ impl Frame<'_> {
         }
     }
     fn apply(&mut self, op: u32, args: &[u32]) -> Result<u32> {
+        let operation = self
+            .program
+            .plan
+            .primitives
+            .get(op as usize)
+            .context("unknown native primitive")?;
+        self.apply_primitive(operation, args)
+    }
+
+    fn apply_primitive(&mut self, operation: &Primitive, args: &[u32]) -> Result<u32> {
         let value = |i: usize| {
             self.values
                 .get(*args.get(i).context("missing native argument")? as usize)
                 .context("invalid native argument")
         };
-        let v = match self
-            .program
-            .plan
-            .primitives
-            .get(op as usize)
-            .context("unknown native primitive")?
-        {
+        let v = match operation {
+            Primitive::WithPosition {
+                line,
+                column,
+                operation,
+            } => {
+                return self
+                    .apply_primitive(operation, args)
+                    .with_context(|| feldera_sqllib::SourcePosition::new(*line, *column));
+            }
             Primitive::Transform { kernel, filter } => {
                 let elements = match value(0)? {
                     Value::Array(elements) => elements,

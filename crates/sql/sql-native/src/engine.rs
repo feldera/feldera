@@ -58,8 +58,21 @@ fn index_pair(r: &Value) -> (Value, Value) {
     let (key, value) = pair(r);
     (key.clone(), value.clone())
 }
-fn indexed(s: &Rows) -> Stream<RootCircuit, OrdIndexedZSet<Value, Value>> {
-    s.map_index(index_pair)
+// Native rows store the key and value in one row. DBSP joins and aggregates
+// materialize traces on the indexed adapters. Each consumer owns its adapters,
+// including the two ports of a self-join.
+fn index_id(consumer: Option<&str>, port: usize) -> Option<String> {
+    consumer.map(|id| format!("{id}.native.index.{port}"))
+}
+
+fn indexed(
+    stream: &Rows,
+    consumer: Option<&str>,
+    port: usize,
+) -> Stream<RootCircuit, OrdIndexedZSet<Value, Value>> {
+    stream
+        .map_index(index_pair)
+        .set_persistent_id(index_id(consumer, port).as_deref())
 }
 fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
     use Operation::*;
@@ -79,6 +92,7 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
             _ => bail!("operator {i} requires one stream"),
         };
         let p = program.clone();
+        let id = op.persistent_id.as_deref();
         let s = match &op.operation {
             Input(name) => {
                 let (s, h) = c.add_input_zset::<Value>();
@@ -89,42 +103,59 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                 let s = unary()?;
                 ports
                     .outputs
-                    .insert(name.clone(), s.accumulate_output_persistent(None));
+                    .insert(name.clone(), s.accumulate_output_persistent(id));
                 s.clone()
             }
             Alias => unary()?.clone(),
             Map(k) | MapIndex(k) => unary()?.map(project(p, *k)),
             Recursive(plan) => {
                 use crate::recursive::Step;
-                c.recursive(|child, feedback: Rows<dbsp::circuit::NestedCircuit>| {
-                    let mut children: Vec<Rows<dbsp::circuit::NestedCircuit>> =
-                        Vec::with_capacity(plan.steps.len());
-                    for step in &plan.steps {
-                        let stream = match step {
-                            Step::Feedback => feedback.clone(),
-                            Step::Delta(i) => inputs[*i].delta0(child),
-                            Step::Alias(i) => children[*i].clone(),
-                            Step::Map(i, k) => children[*i].map(project(p.clone(), *k)),
-                            Step::Filter(i, k) => children[*i].filter(predicate(p.clone(), *k)),
-                            Step::FilterMap(i, k) => {
-                                children[*i].flat_map(optional_row(p.clone(), *k))
+                let source_id = plan.stream_id(plan.output);
+                let export =
+                    c.recursive(|child, feedback: Rows<dbsp::circuit::NestedCircuit>| {
+                        if let Some(decl) =
+                            plan.steps.iter().position(|s| matches!(s, Step::Feedback))
+                        {
+                            feedback.set_persistent_id(plan.stream_id(decl));
+                        } else if let Some(id) = source_id {
+                            feedback.set_persistent_id(Some(&format!("{id}.delay")));
+                        }
+                        let mut children: Vec<Rows<dbsp::circuit::NestedCircuit>> =
+                            Vec::with_capacity(plan.steps.len());
+                        for (index, step) in plan.steps.iter().enumerate() {
+                            let stream = match step {
+                                Step::Feedback => feedback.clone(),
+                                Step::Delta(i) => inputs[*i].delta0(child),
+                                Step::Alias(i) => children[*i].clone(),
+                                Step::Map(i, k) => children[*i].map(project(p.clone(), *k)),
+                                Step::Filter(i, k) => children[*i].filter(predicate(p.clone(), *k)),
+                                Step::FilterMap(i, k) => {
+                                    children[*i].flat_map(optional_row(p.clone(), *k))
+                                }
+                                Step::FlatMap(i, k) => {
+                                    children[*i].flat_map(row_sequence(p.clone(), *k))
+                                }
+                                Step::Distinct(i) => children[*i].distinct(),
+                                Step::Join(l, r, k) => {
+                                    let indexed = |input: usize, port| {
+                                        children[input].map_index(index_pair).set_persistent_id(
+                                            index_id(plan.stream_id(index), port).as_deref(),
+                                        )
+                                    };
+                                    indexed(*l, 0).join(&indexed(*r, 1), join_result(p.clone(), *k))
+                                }
+                                Step::Sum(terms) => {
+                                    children[terms[0]].sum(terms[1..].iter().map(|&i| &children[i]))
+                                }
+                            };
+                            if !matches!(step, Step::Feedback | Step::Alias(_)) {
+                                stream.set_persistent_id(plan.stream_id(index));
                             }
-                            Step::FlatMap(i, k) => {
-                                children[*i].flat_map(row_sequence(p.clone(), *k))
-                            }
-                            Step::Distinct(i) => children[*i].distinct(),
-                            Step::Join(l, r, k) => children[*l].map_index(index_pair).join(
-                                &children[*r].map_index(index_pair),
-                                join_result(p.clone(), *k),
-                            ),
-                            Step::Sum(terms) => {
-                                children[terms[0]].sum(terms[1..].iter().map(|&i| &children[i]))
-                            }
-                        };
-                        children.push(stream);
-                    }
-                    Ok(children[plan.output].clone())
-                })?
+                            children.push(stream);
+                        }
+                        Ok(children[plan.output].clone())
+                    })?;
+                export.set_persistent_id(source_id.map(|id| format!("{id}.export")).as_deref())
             }
             FlatMap(k) => unary()?.flat_map(row_sequence(p, *k)),
             FilterMap(k) => unary()?.flat_map(optional_row(p, *k)),
@@ -133,7 +164,7 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                 let [l, r] = inputs.as_slice() else {
                     bail!("native join requires two streams")
                 };
-                let (l, r) = (indexed(l), indexed(r));
+                let (l, r) = (indexed(l, id, 0), indexed(r, id, 1));
                 let join = join_result(p, *k);
                 match op.operation {
                     BalancedJoin(_) => l.join_balanced(&r, join),
@@ -146,11 +177,13 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                     bail!("native join requires two streams")
                 };
                 let k = *k;
-                let l = indexed(l);
-                let r = r.map_index(|row| {
-                    let (k, v) = pair(row);
-                    (k.clone(), Some(v.clone()))
-                });
+                let l = indexed(l, id, 0);
+                let r = r
+                    .map_index(|row| {
+                        let (k, v) = pair(row);
+                        (k.clone(), Some(v.clone()))
+                    })
+                    .set_persistent_id(index_id(id, 1).as_deref());
                 let join = move |key: &Value, left: &Value, right: &Option<Value>| {
                     evaluate(
                         &p,
@@ -176,25 +209,30 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                     c.add_source(ConstantGenerator::new(batch))
                 }
             }
-            Aggregate(a) => aggregate::aggregate(unary()?, p, a)?,
+            Aggregate(a) => aggregate::aggregate(unary()?, p, a, id)?,
             Extremum {
                 kind,
                 incremental,
                 post,
-            } => aggregate::extremum(unary()?, p, *kind, *incremental, *post),
-            LinearAggregate { map, post } => linear::aggregate(unary()?, p, *map, *post),
+            } => aggregate::extremum(unary()?, p, *kind, *incremental, *post, id),
+            LinearAggregate { map, post } => linear::aggregate(unary()?, p, *map, *post, id),
             StarJoin(k) => {
                 let (first, rest) = inputs.split_first().context("star join requires inputs")?;
                 let mut joined = first.map_index(|r| {
                     let (key, value) = pair(r);
                     (key.clone(), vec![value.clone()])
                 });
-                for branch in rest {
-                    joined = joined.join_index(&indexed(branch), |key, values, value| {
+                joined.set_persistent_id(index_id(id, 0).as_deref());
+                for (offset, branch) in rest.iter().enumerate() {
+                    let port = offset + 1;
+                    joined = joined.join_index(&indexed(branch, id, port), |key, values, value| {
                         let mut values = values.clone();
                         values.push(value.clone());
                         Some((key.clone(), values))
                     });
+                    joined.set_persistent_id(
+                        id.map(|id| format!("{id}.native.join.{port}")).as_deref(),
+                    );
                 }
                 let k = *k;
                 joined.map(move |(key, values)| {
@@ -215,22 +253,22 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                 let init = *init;
                 let update = *update;
                 let init_program = p.clone();
-                indexed(unary()?)
+                indexed(unary()?, id, 0)
                     .chain_aggregate_persistent(
-                        None,
+                        id,
                         move |v, w| evaluate(&init_program, init, &[v.clone(), Value::Integer(w)]),
                         move |a, v, w| evaluate(&p, update, &[a, v.clone(), Value::Integer(w)]),
                     )
                     .map(|(k, v)| Value::Row(vec![k.clone(), v.clone()]))
             }
             RowNumber { fields, output } => {
-                order::row_number(unary()?, fields.clone(), p, *output, None)
+                order::row_number(unary()?, fields.clone(), p, *output, None, id)
             }
             TopKRowNumber {
                 fields,
                 output,
                 limit,
-            } => order::row_number(unary()?, fields.clone(), p, *output, Some(*limit)),
+            } => order::row_number(unary()?, fields.clone(), p, *output, Some(*limit), id),
             Sum => {
                 let (first, others) = inputs
                     .split_first()
@@ -243,6 +281,11 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
             Distinct => unary()?.distinct(),
             StreamDistinct => unary()?.stream_distinct(),
         };
+        // Output handles and aliases keep their producer's stream. A recursive
+        // export already carries the ID derived from its inner result.
+        if !matches!(op.operation, Output(_) | Alias | Recursive(_)) {
+            s.set_persistent_id(id);
+        }
         streams.push(s);
     }
     Ok(ports)
