@@ -280,6 +280,13 @@ fn table_cardinality(
     Ok((rows, text))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Exists,
+    NotExists,
+    Projection,
+}
+
 fn bind_correlated_predicate(
     program: &mut Program,
     expr: &crate::Expr,
@@ -287,15 +294,32 @@ fn bind_correlated_predicate(
     outer: ColumnReferences<'_>,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Predicate, Failure> {
-    filter::bind_before_reduction(program, expr, local.spelling(), tokens, |expr| {
-        let reference = super::ColumnRef::parse(expr)?;
-        if local.owns(&reference) {
-            return local.bind(expr);
-        }
-        let (mut input, pretty, diagnostic) = outer.bind(expr)?;
-        input.field += local.scope.len() as u32;
-        Ok((input, pretty, diagnostic))
-    })
+    let checkpoint = crate::program::graph::BindingCheckpoint::new(program);
+    let predicate =
+        filter::bind_before_reduction(program, expr, local.spelling(), tokens, |expr| {
+            let reference = super::ColumnRef::parse(expr)?;
+            if local.owns(&reference) {
+                return local.bind(expr);
+            }
+            let (mut input, pretty, diagnostic) = outer.bind(expr)?;
+            input.field += local.scope.len() as u32;
+            Ok((input, pretty, diagnostic))
+        });
+    match predicate {
+        Err(e) if e.category == "outside_scope" => checkpoint.discard(program),
+        result => return result,
+    }
+    let width = local.scope.len();
+    let fields = (0..width)
+        .map(|i| local.scope.field(i))
+        .chain((0..outer.scope.len()).map(|i| super::scope::Field {
+            index: width + i,
+            ..outer.scope.field(i)
+        }))
+        .collect::<Vec<_>>();
+    let scope =
+        ColumnReferences::from_scope(super::scope::Scope::Correlated(&fields, width, tokens));
+    filter::bind_in_scope(program, expr, scope, tokens)
 }
 
 fn rejects_all_rows(program: &Program, predicate: &Predicate) -> bool {

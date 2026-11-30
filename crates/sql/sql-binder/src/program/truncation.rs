@@ -185,16 +185,16 @@ pub(super) fn bind(
     })
 }
 
-pub(super) fn column(
+pub(super) fn over_value(
     types: &mut feldera_sql_rel_model::TypeTable,
     function: Truncation,
     unit: &Expr,
-    input: graph::ProjectInput,
+    input: graph::ProjectValue,
     text: (String, String),
     position: Coordinates,
 ) -> Result<(graph::ProjectValue, String, String), Failure> {
     let field = field(unit)?;
-    let source = &types.types[input.ty.0 as usize];
+    let source = &types.types[input.ty().0 as usize];
     let (kind, promote_date) = signature(function, &source.kind, &field)?;
     let ty = graph::insert_type(
         types,
@@ -206,7 +206,7 @@ pub(super) fn column(
     );
     let display = spelling(function, &field, &text.0, &text.1);
     let flag = graph::TableOperand::time_unit(types, field);
-    let mut operand = graph::TableOperand::Column(input);
+    let mut operand = input.into();
     if promote_date {
         operand = graph::TableOperand::Computed(Box::new(graph::ProjectValue::Call {
             registry: crate::frel::CALCITE,

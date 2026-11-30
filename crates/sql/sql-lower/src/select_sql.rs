@@ -251,7 +251,11 @@ impl SelectSql {
         predicate: &str,
         join_input: bool,
     ) -> Result<String, Error> {
-        self.from.push_str("\nWHERE ");
+        self.from.push_str(if self.grouped {
+            "\nHAVING "
+        } else {
+            "\nWHERE "
+        });
         self.from.push_str(predicate);
         self.aliases += 1;
         if schema.columns.len() != self.expressions.len() {
@@ -263,7 +267,9 @@ impl SelectSql {
                 .iter()
                 .zip(&schema.columns)
                 .any(|(e, c)| e.qualified_column.as_ref() != Some(&c.name.name));
-        let columns = if renamed {
+        let columns = if self.grouped {
+            self.columns(schema, true)?
+        } else if renamed {
             self.expressions
                 .iter()
                 .zip(&schema.columns)

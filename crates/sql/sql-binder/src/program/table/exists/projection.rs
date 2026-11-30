@@ -13,7 +13,7 @@ pub(super) struct OuterProjection {
     pub(super) relation: u32,
     pub(super) fields: Vec<(Name, TypeId)>,
     /// SELECT expressions in the joined row's coordinate system.
-    outputs: Vec<ProjectValue>,
+    pub(super) outputs: Vec<ProjectValue>,
 }
 
 fn column(index: usize, ty: TypeId) -> ProjectValue {

@@ -291,6 +291,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_grouping_elides_only_singleton_groups() {
+        let sql = "CREATE TABLE t(k INT, j INT, v INT);
+            CREATE VIEW singleton AS SELECT k, COUNT(m) AS n FROM
+                (SELECT k, MIN(v) AS m FROM t GROUP BY k) AS g GROUP BY k;
+            CREATE VIEW coarse AS SELECT k, MAX(m) AS x FROM
+                (SELECT k,j, MIN(v) AS m FROM t GROUP BY k,j) AS g GROUP BY k;
+            CREATE VIEW global_count AS SELECT COUNT(*) FROM (SELECT COUNT(*) FROM t) AS g;";
+        let program = feldera_sql_binder::bind_sql("groups".into(), sql).unwrap();
+        let s2 = feldera_sql_lower::lower_program(
+            &program,
+            feldera_sql_lower::Input::Sql(None),
+            "test",
+            "test",
+        )
+        .unwrap();
+        let ops = s2["circuit"]["allOperators"].as_array().unwrap();
+        assert_eq!(
+            ops.iter()
+                .filter(|op| op["class"] == "DBSPStreamAggregateOperator")
+                .count(),
+            4
+        );
+        assert!(ops.iter().any(|op| op["provenance"]["relation"]["sql"]
+            .as_str()
+            .is_some_and(|sql| sql.contains("CASE WHEN MIN("))));
+    }
+
+    #[test]
     fn subscript_nullable_elements_of_a_lambda_parameter() {
         let sql = "CREATE TABLE t(a INT ARRAY ARRAY);
             CREATE VIEW v AS SELECT ARRAY_FILTER(a, xs -> xs[1] > 0) AS retained FROM t;";

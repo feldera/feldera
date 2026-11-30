@@ -387,6 +387,9 @@ impl<'a> DeclarationTokens<'a> {
     pub(super) fn literal_span(&self, expr: &Expr) -> Result<Span, Failure> {
         use sqlparser_064::ast::Spanned;
         let (inner, enclosing) = super::without_parentheses(expr);
+        if let Expr::Interval(interval) = inner {
+            return self.parenthesized_span(self.interval_span(interval)?, enclosing);
+        }
         if let Expr::TypedString(literal) = inner
             && !literal.uses_odbc_syntax
             && matches!(

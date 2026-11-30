@@ -32,8 +32,8 @@ use sqlparser_064::ast::{
 /// A base scan is emitted after the aggregate chain. A subquery or join has
 /// already produced its input relation.
 pub(super) struct AggregateInput {
-    row: TypeId,
-    width: usize,
+    pub(super) row: TypeId,
+    pub(super) width: usize,
     relation: Option<u32>,
 }
 
@@ -605,6 +605,12 @@ impl BoundAggregate {
             predicate,
             Some(filter::Predicate::Constant { value: false, .. })
         );
+        if !empty
+            && let Some(relation) = input.relation
+            && let Some(root) = self.project_singletons(program, relation, &input, projection)
+        {
+            return Ok((root, true));
+        }
         let root = program.table.relations;
         let mut inputs: Vec<_> = self
             .inputs

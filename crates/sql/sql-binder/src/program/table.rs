@@ -79,11 +79,20 @@ pub(super) struct QueryContext {
     pub(super) pruned_projects: bool,
     /// Branch nodes that set simplification can make unreachable.
     pub(super) set_branches: HashSet<u32>,
-    /// Subtrees eliminated by an empty join input.
-    pub(super) discarded_join_inputs: HashSet<u32>,
+    /// Nodes made unreachable by a cardinality-based rewrite.
+    pub(super) discarded_inputs: HashSet<u32>,
 }
 
 impl QueryContext {
+    fn discard_subtree(&mut self, program: &Program, root: u32) {
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if self.discarded_inputs.insert(id) {
+                pending.extend(&program.producers.relations[id as usize].inputs);
+            }
+        }
+    }
+
     fn derived_alias(
         &mut self,
         alias: Option<&sqlparser_064::ast::TableAlias>,
@@ -783,7 +792,12 @@ fn bind_select(
         let project = if let Some(grouping) = &mut grouping
             && !predicate.is_some_and(filter::Predicate::is_false_literal)
         {
-            Some(grouping.append(program, scan_row, view_row, columns.len(), predicate)?)
+            Some(grouping.append(
+                program,
+                aggregate::AggregateInput::table(scan_row, columns.len()),
+                view_row,
+                predicate,
+            )?)
         } else {
             append_projection(program, scan_row, view_row, columns.len(), &projection)
         };
@@ -966,14 +980,16 @@ impl<'a> ColumnReferences<'a> {
                 Some(name) => crate::resolved_name(name) == qualifier,
                 None => reference.ordinal(columns, qualifier).is_ok(),
             },
-            scope::Scope::Join(fields, _) => match reference.qualifier {
-                Some(name) => fields
-                    .iter()
-                    .any(|f| f.qualifier == crate::resolved_name(name)),
-                None => fields
-                    .iter()
-                    .any(|f| f.column.name.name == crate::resolved_name(reference.column)),
-            },
+            scope::Scope::Join(fields, _) | scope::Scope::Correlated(fields, ..) => {
+                match reference.qualifier {
+                    Some(name) => fields
+                        .iter()
+                        .any(|f| f.qualifier == crate::resolved_name(name)),
+                    None => fields
+                        .iter()
+                        .any(|f| f.column.name.name == crate::resolved_name(reference.column)),
+                }
+            }
         }
     }
 
@@ -1144,7 +1160,12 @@ fn bind_table_field(
         });
     }
     let field = match inner {
-        Expr::Array(array) if !closed::is_closed(inner) => {
+        Expr::Array(array) => {
+            if closed::is_closed(inner)
+                && let Some(bound) = closed::try_projection(program, expression, tokens)?
+            {
+                return Ok(bound.into_field(ordinal, alias));
+            }
             let position = tokens.scalar_array_position(inner, enclosing)?;
             array_constructor::bind(program, position, array, references, tokens)?
                 .into_field(ordinal, alias)

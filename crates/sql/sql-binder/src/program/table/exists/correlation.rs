@@ -177,8 +177,9 @@ impl Substitution {
         row: TypeId,
         outer_keys: &[ProjectInput],
         outer_width: usize,
-        negated: bool,
+        mode: super::Use,
     ) -> Result<JoinInput, Failure> {
+        let negated = mode == super::Use::NotExists;
         let optimize = program.context.options.language.optimization_level >= 2;
         let mut fields: Vec<_> = self
             .keys
@@ -235,9 +236,7 @@ impl Substitution {
             );
             filter.null_safe_keys
         };
-        if negated {
-            relation = mark_matches(program, relation, key_row, &mut fields);
-        }
+        relation = mark_matches(program, relation, key_row, &mut fields, mode);
         let conditions = self
             .keys
             .iter()
@@ -263,7 +262,8 @@ impl Substitution {
                     arguments: vec![
                         TableOperand::Column(*outer),
                         TableOperand::Column(ProjectInput {
-                            field: (outer_width + i) as u32,
+                            field: (outer_width + i + usize::from(mode == super::Use::Projection))
+                                as u32,
                             ty: k.inner.ty,
                         }),
                     ],
@@ -283,7 +283,11 @@ pub(super) fn mark_matches(
     relation: u32,
     key_row: TypeId,
     fields: &mut Vec<(Name, TypeId)>,
+    mode: super::Use,
 ) -> u32 {
+    if mode == super::Use::Exists {
+        return relation;
+    }
     let mut projected: Vec<_> = fields
         .iter()
         .enumerate()
@@ -294,19 +298,29 @@ pub(super) fn mark_matches(
             })
         })
         .collect();
-    let marker = (fields.len()..)
-        .map(|i| format!("$f{i}"))
-        .find(|name| fields.iter().all(|(key, _)| key.name != *name))
-        .expect("fresh indicator name");
+    let (index, marker) = if mode == super::Use::Projection {
+        (0, "i".into())
+    } else {
+        (
+            fields.len(),
+            (fields.len()..)
+                .map(|i| format!("$f{i}"))
+                .find(|name| fields.iter().all(|(key, _)| key.name != *name))
+                .expect("fresh indicator name"),
+        )
+    };
     let indicator = filter::conjunction::literal(&mut program.table.type_table, true);
-    fields.push((
-        Name {
-            name: marker,
-            quoted: true,
-        },
-        indicator.ty(),
-    ));
-    projected.push(indicator);
+    fields.insert(
+        index,
+        (
+            Name {
+                name: marker,
+                quoted: true,
+            },
+            indicator.ty(),
+        ),
+    );
+    projected.insert(index, indicator);
     let marked = projected_row(program, fields);
     append_project_on(program, relation, key_row, marked, &projected)
 }

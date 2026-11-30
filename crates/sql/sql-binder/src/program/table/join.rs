@@ -170,7 +170,7 @@ impl Input {
     }
 
     fn discard(&self, context: &mut super::QueryContext) {
-        context.discarded_join_inputs.extend(self.allocated.clone());
+        context.discarded_inputs.extend(self.allocated.clone());
     }
 
     fn sql(&self, quoted: bool) -> &str {

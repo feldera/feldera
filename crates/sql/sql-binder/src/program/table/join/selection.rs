@@ -139,13 +139,43 @@ impl JoinFilter {
         };
         // Bind against the validated output. Pushing the predicate changes
         // field reference types but preserves the result types of its calls.
-        let mut predicate = filter::bind_columns(
+        let checkpoint = crate::program::graph::BindingCheckpoint::new(program);
+        let predicate = filter::bind_columns(
             program,
             expression,
             filter::QuerySpelling::Validated,
             tokens,
             column,
-        )?;
+        );
+        let used_general_binder = matches!(&predicate, Err(e) if e.category == "outside_scope");
+        let mut predicate = match predicate {
+            Err(e) if e.category == "outside_scope" => {
+                checkpoint.discard(program);
+                let original: Vec<_> = fields
+                    .iter()
+                    .map(|field| Field {
+                        output: match clause {
+                            Clause::On(_) => field.column.ty,
+                            Clause::Where(_) => field.output,
+                        },
+                        ..*field
+                    })
+                    .collect();
+                let refs = super::super::ColumnReferences::from_scope(
+                    super::super::scope::Scope::Join(&original, tokens),
+                );
+                let mut predicate = filter::bind_in_scope(program, expression, refs, tokens)?;
+                let mut read = [false; 2];
+                if let filter::Predicate::Expression { value, .. } = &mut predicate {
+                    value.visit_columns(&mut |col| {
+                        read[usize::from(col.field as usize >= left_width)] = true
+                    });
+                }
+                uses.set(read);
+                predicate
+            }
+            result => result?,
+        };
         let both = uses.get() == [true, true];
         let push_down = program.context.options.language.optimization_level >= 2;
         if push_down
@@ -167,13 +197,16 @@ impl JoinFilter {
         let kind = match clause {
             Clause::Where(kind) | Clause::On(kind) => kind,
         };
-        let null_extended = kind == JoinKind::Full || kind == JoinKind::Left && side == 1;
+        let null_extended = kind == JoinKind::Full
+            || kind == JoinKind::Left && side == 1
+            || kind == JoinKind::Right && side == 0;
         let above = matches!(clause, Clause::Where(_))
             && null_extended
-            && matches!(
-                crate::program::without_parentheses(expression).0,
-                Expr::IsNull(_) | Expr::IsTrue(_)
-            );
+            && (used_general_binder
+                || matches!(
+                    crate::program::without_parentheses(expression).0,
+                    Expr::IsNull(_) | Expr::IsTrue(_)
+                ));
         let placement = match clause {
             Clause::On(_) if !push_down => Placement::Condition,
             Clause::Where(_) if !push_down => Placement::Output,
@@ -195,7 +228,9 @@ impl JoinFilter {
             && matches!(predicate, filter::Predicate::Expression { .. })
         {
             reduced = match (clause, side) {
-                (Clause::Where(JoinKind::Left), 1) => JoinKind::Inner,
+                (Clause::Where(JoinKind::Left), 1) | (Clause::Where(JoinKind::Right), 0) => {
+                    JoinKind::Inner
+                }
                 (Clause::Where(JoinKind::Full), 0) => JoinKind::Left,
                 (Clause::Where(JoinKind::Full), 1) => JoinKind::Right,
                 _ => kind,

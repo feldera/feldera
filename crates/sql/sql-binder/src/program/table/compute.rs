@@ -101,7 +101,12 @@ pub(super) fn projection(
         Expr::UnaryOp {
             op: sqlparser_064::ast::UnaryOperator::Minus,
             expr,
-        } if !super::closed::is_closed(expr) => {
+        } if !matches!(crate::program::without_parentheses(expr).0, Expr::Value(_)) => {
+            if super::closed::is_closed(expr)
+                && let Some(bound) = super::closed::try_projection(program, expression, tokens)?
+            {
+                return Ok(bound.into_field(ordinal, alias));
+            }
             let (input, pretty, diagnostic) =
                 super::bind_operand(program, expr, references, tokens)?.expression;
             let ty = input.ty();
@@ -149,19 +154,25 @@ pub(super) fn projection(
             data_type,
             format: None,
         } => {
-            let (input, pretty, diagnostic) = if !matches!(
-                crate::program::without_parentheses(expr).0,
-                Expr::CompoundIdentifier(_) | Expr::Identifier(_)
-            ) && !super::closed::is_closed(expr)
-                || crate::program::variant_cast::operand_of_cast(expr).is_some()
+            if super::closed::is_closed(expr)
+                && let Some(bound) = super::closed::try_projection(program, expression, tokens)?
             {
-                let field = super::bind_field(program, expr, None, references, tokens, ordinal)?;
-                (field.value, field.pretty, field.diagnostic)
-            } else {
-                let (field, pretty, diagnostic) =
-                    column(crate::program::without_parentheses(expr).0)?;
-                (ProjectValue::Column(field), pretty, diagnostic)
-            };
+                return Ok(bound.into_field(ordinal, alias));
+            }
+            let (input, pretty, diagnostic) =
+                if !matches!(
+                    crate::program::without_parentheses(expr).0,
+                    Expr::CompoundIdentifier(_) | Expr::Identifier(_)
+                ) || crate::program::variant_cast::operand_of_cast(expr).is_some()
+                {
+                    let field =
+                        super::bind_field(program, expr, None, references, tokens, ordinal)?;
+                    (field.value, field.pretty, field.diagnostic)
+                } else {
+                    let (field, pretty, diagnostic) =
+                        column(crate::program::without_parentheses(expr).0)?;
+                    (ProjectValue::Column(field), pretty, diagnostic)
+                };
             let types = &mut program.table.type_table;
             let (target, spelling) = super::null_cast_type(data_type)?;
             let source = &types.types[input.ty().0 as usize];
@@ -275,7 +286,12 @@ pub(super) fn projection(
             };
             (value, text.pretty, text.diagnostic)
         }
-        Expr::Extract { field, expr, .. } if !super::closed::is_closed(expr) => {
+        Expr::Extract { field, expr, .. } => {
+            if super::closed::is_closed(expr)
+                && let Some(bound) = super::closed::try_projection(program, expression, tokens)?
+            {
+                return Ok(bound.into_field(ordinal, alias));
+            }
             let (input, pretty, diagnostic) =
                 super::bind_operand(program, expr, references, tokens)?.expression;
             let types = &mut program.table.type_table;
@@ -358,15 +374,28 @@ pub(super) fn projection(
             } else {
                 super::filter::QuerySpelling::Validated
             };
-            let (value, text) = super::filter::bind_integer_bounds(
-                types,
+            let checkpoint = crate::program::graph::BindingCheckpoint::new(program);
+            let bounds = super::filter::bind_integer_bounds(
+                &mut program.table.type_table,
                 bounds,
                 op,
                 enclosing,
                 spelling,
                 &arithmetic,
                 &column,
-            )?;
+            );
+            let (value, text) = match bounds {
+                Err(e) if e.category == "outside_scope" => {
+                    checkpoint.discard(program);
+                    super::logic::Logic {
+                        references,
+                        tokens,
+                        reduce: fold,
+                    }
+                    .bind(program, expression)?
+                }
+                result => result?,
+            };
             (value, text.pretty, text.diagnostic)
         }
         Expr::BinaryOp {
@@ -449,17 +478,10 @@ pub(super) fn projection(
                     tokens,
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
-            } else if feldera_sql_rel_model::operators::ArrayCombination::named(&name)
-                .is_some_and(|op| op.compares_elements)
+            } else if feldera_sql_rel_model::operators::ArrayCombination::named(&name).is_some()
                 || matches!(
                     name.as_str(),
-                    "CHAR_LENGTH"
-                        | "ROUND"
-                        | "TRUNCATE"
-                        | "REPEAT"
-                        | "GREATEST"
-                        | "LEAST"
-                        | "ARRAY_CONCAT"
+                    "CHAR_LENGTH" | "ROUND" | "TRUNCATE" | "REPEAT" | "GREATEST" | "LEAST"
                 ) && arguments.iter().any(|expr| !super::closed::is_closed(expr))
             {
                 super::scalar_call::bind(
@@ -572,14 +594,10 @@ pub(super) fn projection(
                 let arg =
                     crate::program::array::unary_argument(&name, &arguments, tokens, &position)?;
                 references.check_argument_names(&arguments, tokens)?;
-                if super::closed::is_closed(arg) {
-                    return super::closed::projection(
-                        program,
-                        expression,
-                        tokens,
-                        crate::program::array::Context::Projection,
-                    )
-                    .map(|p| p.into_field(ordinal, alias));
+                if super::closed::is_closed(arg)
+                    && let Some(bound) = super::closed::try_projection(program, expression, tokens)?
+                {
+                    return Ok(bound.into_field(ordinal, alias));
                 }
                 let input = super::bind_operand(program, arg, references, tokens)?;
                 crate::program::collection_length::over_value(
@@ -625,14 +643,10 @@ pub(super) fn projection(
                 let &[arg] = arguments.as_slice() else {
                     return Err(unsupported("expected one array argument"));
                 };
-                if super::closed::is_closed(arg) {
-                    return super::closed::projection(
-                        program,
-                        expression,
-                        tokens,
-                        crate::program::array::Context::Projection,
-                    )
-                    .map(|p| p.into_field(ordinal, alias));
+                if super::closed::is_closed(arg)
+                    && let Some(bound) = super::closed::try_projection(program, expression, tokens)?
+                {
+                    return Ok(bound.into_field(ordinal, alias));
                 }
                 let (input, pretty, diagnostic) =
                     super::bind_operand(program, arg, references, tokens)?.expression;
@@ -682,9 +696,15 @@ pub(super) fn projection(
                         "expected a temporal column and truncation unit",
                     ));
                 };
-                let (input, pretty, diagnostic) = column(value)?;
-                crate::program::truncation::column(
-                    types,
+                if super::closed::is_closed(value)
+                    && let Some(bound) = super::closed::try_projection(program, expression, tokens)?
+                {
+                    return Ok(bound.into_field(ordinal, alias));
+                }
+                let (input, pretty, diagnostic) =
+                    super::bind_operand(program, value, references, tokens)?.expression;
+                crate::program::truncation::over_value(
+                    &mut program.table.type_table,
                     truncation,
                     unit,
                     input,

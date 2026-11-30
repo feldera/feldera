@@ -21,12 +21,13 @@ use feldera_sql_rel_model::{
     TypeId, catalog::Name, expression_objects::ObjectPosition, program::Program,
     relation_properties::JoinKind, types::TypeKind,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Fields = Vec<(Name, TypeId)>;
 
 pub(super) struct Domain {
     keys: Vec<ProjectInput>,
+    strict_keys: BTreeSet<u32>,
     join_terms: Vec<ProjectValue>,
     inner_filters: Vec<ProjectValue>,
 }
@@ -34,6 +35,7 @@ pub(super) struct Domain {
 impl Domain {
     pub(super) fn bind(terms: &[&ProjectValue], inner_width: u32) -> Result<Self, Failure> {
         let mut keys = BTreeMap::new();
+        let mut strict_keys = BTreeSet::new();
         let mut join_terms = Vec::new();
         let mut inner_filters = Vec::new();
         for &term in terms {
@@ -58,15 +60,24 @@ impl Domain {
                     "outer-only EXISTS predicate requires a projected domain expression",
                 ));
             }
-            if !matches!(&term, ProjectValue::Call { key, arguments, .. }
-                if matches!(*key, "SqlStdOperatorTable.EQUALS" | "SqlStdOperatorTable.NOT_EQUALS"
-                    | "SqlStdOperatorTable.LESS_THAN" | "SqlStdOperatorTable.LESS_THAN_OR_EQUAL"
-                    | "SqlStdOperatorTable.GREATER_THAN" | "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL")
-                    && matches!(arguments.as_slice(), [TableOperand::Column(_), TableOperand::Column(_)]))
+            if let ProjectValue::Call { key, arguments, .. } = &term
+                && matches!(
+                    *key,
+                    "SqlStdOperatorTable.EQUALS"
+                        | "SqlStdOperatorTable.NOT_EQUALS"
+                        | "SqlStdOperatorTable.LESS_THAN"
+                        | "SqlStdOperatorTable.LESS_THAN_OR_EQUAL"
+                        | "SqlStdOperatorTable.GREATER_THAN"
+                        | "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL"
+                )
             {
-                return Err(unsupported(
-                    "expected a strict comparison between domain and inner columns",
-                ));
+                for argument in arguments {
+                    if let TableOperand::Column(c) = argument
+                        && c.field >= inner_width
+                    {
+                        strict_keys.insert(c.field - inner_width);
+                    }
+                }
             }
             join_terms.push(term);
         }
@@ -88,6 +99,7 @@ impl Domain {
         }
         Ok(Self {
             keys,
+            strict_keys,
             join_terms,
             inner_filters,
         })
@@ -180,14 +192,30 @@ impl Domain {
         inner: u32,
         outer: &OuterProjection,
         output_keys: &[ProjectInput],
-        negated: bool,
+        mode: super::Use,
     ) -> Result<JoinInput, Failure> {
         let (domain, key_fields) = self.distinct_outer_keys(program, source, outer, output_keys)?;
-        let inner = self.filtered_inner(program, inner, negated)?;
+        let filter_after_join = matches!(mode, super::Use::Projection)
+            && program.context.options.language.optimization_level < 2
+            && self.strict_keys.len() < self.keys.len();
+        let (inner, terms) = if filter_after_join {
+            (
+                inner,
+                self.join_terms
+                    .iter()
+                    .chain(&self.inner_filters)
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            (
+                self.filtered_inner(program, inner, matches!(mode, super::Use::NotExists))?,
+                self.join_terms.clone(),
+            )
+        };
         let inner_fields = fields(program, inner)?;
-        let condition =
-            conjunction::compose(&mut program.table.type_table, self.join_terms.clone());
-        let matches = swapped_join(program, inner, domain, condition)?;
+        let condition = conjunction::compose(&mut program.table.type_table, terms);
+        let matches = swap_filtered_join(program, inner, domain, condition, filter_after_join)?;
         let matched_row = program.producers.relations[matches as usize].row;
         let mut names = OutputNames::default();
         for (name, _) in &inner_fields {
@@ -215,27 +243,40 @@ impl Domain {
             (0..self.keys.len() as u32).collect(),
             vec![],
         );
-        if negated {
-            relation = super::correlation::mark_matches(
-                program,
-                relation,
-                matched_keys,
-                &mut matched_fields,
-            );
-        }
+        relation = super::correlation::mark_matches(
+            program,
+            relation,
+            matched_keys,
+            &mut matched_fields,
+            mode,
+        );
         let terms = output_keys
             .iter()
             .enumerate()
             .map(|(i, &outer_key)| {
                 let nullable = program.table.type_table.types[outer_key.ty.0 as usize].nullable;
+                let null_safe = nullable && !self.strict_keys.contains(&self.keys[i].field);
                 ProjectValue::Call {
                     registry: CALCITE,
-                    key: "SqlStdOperatorTable.EQUALS",
+                    key: if null_safe {
+                        "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM"
+                    } else {
+                        "SqlStdOperatorTable.EQUALS"
+                    },
                     arguments: vec![
                         TableOperand::Column(outer_key),
-                        column(outer.fields.len() + i, outer_key.ty).into(),
+                        column(
+                            outer.fields.len()
+                                + i
+                                + usize::from(matches!(mode, super::Use::Projection)),
+                            outer_key.ty,
+                        )
+                        .into(),
                     ],
-                    ty: insert_type(&mut program.table.type_table, filter::boolean(nullable)),
+                    ty: insert_type(
+                        &mut program.table.type_table,
+                        filter::boolean(nullable && !null_safe),
+                    ),
                     position: ObjectPosition::Absent {},
                 }
             })
@@ -281,7 +322,17 @@ pub(super) fn swapped_join(
     program: &mut Program,
     left: u32,
     right: u32,
+    condition: ProjectValue,
+) -> Result<u32, Failure> {
+    swap_filtered_join(program, left, right, condition, false)
+}
+
+fn swap_filtered_join(
+    program: &mut Program,
+    left: u32,
+    right: u32,
     mut condition: ProjectValue,
+    filter_after_join: bool,
 ) -> Result<u32, Failure> {
     let left_fields = fields(program, left)?;
     let mut physical = fields(program, right)?;
@@ -296,7 +347,13 @@ pub(super) fn swapped_join(
         };
     });
     let row = projected_row(program, &physical);
-    let join = append_join(program, [right, left], row, JoinKind::Inner, &condition)?;
+    let join = if filter_after_join {
+        let cross = conjunction::literal(&mut program.table.type_table, true);
+        let join = append_join(program, [right, left], row, JoinKind::Inner, &cross)?;
+        append_filter_on(program, join, row, &condition)
+    } else {
+        append_join(program, [right, left], row, JoinKind::Inner, &condition)?
+    };
     let physical = fields(program, join)?;
     let order = (right_width..physical.len()).chain(0..right_width);
     let reordered = order

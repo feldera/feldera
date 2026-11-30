@@ -47,9 +47,14 @@ pub(super) fn call(program: &Program, id: ExprId) -> Result<Option<(&str, &[Expr
             registry,
             registry_version,
             key,
-        } if registry == "calcite-s1-fixture" && registry_version == "1" => {
+        } if matches!(
+            registry.as_str(),
+            "calcite-s1-fixture" | "feldera-s1-builtins"
+        ) && registry_version == "1" =>
+        {
             Ok(Some((key, arguments)))
         }
+        OperatorObject::Function { .. } => Ok(None),
         _ => Err(Error("unsupported join operator registry".into())),
     }
 }

@@ -36,6 +36,22 @@ pub(in crate::program) fn is_closed(expr: &Expr) -> bool {
     .is_continue()
 }
 
+/// A column-independent expression can still call a catalog function.
+pub(super) fn try_projection(
+    program: &mut Program,
+    expr: &Expr,
+    tokens: &DeclarationTokens,
+) -> Result<Option<ProjectionExpression>, Failure> {
+    let checkpoint = BindingCheckpoint::new(program);
+    match projection(program, expr, tokens, array::Context::Projection) {
+        Err(error) if error.category == "outside_scope" => {
+            checkpoint.discard(program);
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 pub(in crate::program) fn projection(
     program: &mut Program,
     expr: &Expr,

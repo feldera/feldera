@@ -10,7 +10,7 @@ use super::{
 };
 use crate::program::{
     OutputNames,
-    graph::{append_aggregate, append_table_project},
+    graph::{append_aggregate, append_aggregate_on, append_project_on, append_table_project},
     projected_row,
 };
 use feldera_sql_rel_model::program::Program;
@@ -173,11 +173,12 @@ impl Grouping {
     pub(super) fn append(
         &mut self,
         program: &mut Program,
-        scan_row: TypeId,
+        input: super::aggregate::AggregateInput,
         view_row: TypeId,
-        width: usize,
+
         predicate: Option<&filter::Predicate>,
     ) -> Result<u32, Failure> {
+        let (scan_row, width) = (input.row, input.width);
         let explicit = !self.clause.is_empty();
         let identity_keys = identity_projection(width, &self.keys);
         let output_identity = self.outputs.len() == self.keys.len()
@@ -223,16 +224,57 @@ impl Grouping {
             append_table_project(program, view_row, key_row, &values);
         }
         let group = (0..self.keys.len() as u32).collect();
-        append_aggregate(program, key_row, aggregate_input, group, vec![]);
+        let child = if project_keys {
+            program.table.relations + 1
+        } else {
+            input.id(program)
+        };
+        append_aggregate_on(program, child, key_row, aggregate_input, group, vec![]);
         if project_keys {
-            append_table_project(
+            append_project_on(
                 program,
-                key_row,
+                input.id(program),
                 scan_row,
+                key_row,
                 self.keys.iter().map(|p| &p.value),
             );
         }
         Ok(root)
+    }
+
+    pub(super) fn over_derived(
+        &mut self,
+        program: &mut Program,
+        mut relation: u32,
+        mut width: usize,
+        row: TypeId,
+        context: &mut super::QueryContext,
+        hints: &mut super::subquery::ProjectionHistory,
+    ) -> Result<u32, Failure> {
+        if matches!(
+            program.properties.relations[relation as usize].fields,
+            feldera_sql_rel_model::relation_properties::Properties::Project { .. }
+        ) && !identity_projection(width, &self.keys)
+        {
+            let fields = self
+                .keys
+                .iter()
+                .map(|key| (key.name.clone(), key.value.ty()))
+                .collect::<Vec<_>>();
+            let key_row = projected_row(program, &fields);
+            relation = super::subquery::merge_projection(
+                program, relation, key_row, &self.keys, context, hints,
+            )?;
+            for (i, key) in self.keys.iter_mut().enumerate() {
+                key.value = ProjectValue::Column(ProjectInput {
+                    field: i as u32,
+                    ty: key.value.ty(),
+                });
+            }
+            width = self.keys.len();
+        }
+        let input = super::aggregate::AggregateInput::relation(program, relation, width);
+        self.append(program, input, row, None)
     }
 
     pub(super) fn render(&self, text: &mut QueryText) {

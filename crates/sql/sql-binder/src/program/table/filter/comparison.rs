@@ -412,7 +412,7 @@ impl<'a> Comparison<'a> {
         let position = ObjectPosition::user(comparison_range.clone());
         let dynamic = |v: &TableOperand| {
             matches!(v, TableOperand::Column(_))
-                || matches!(v,TableOperand::Computed(v) if matches!(v.as_ref(), ProjectValue::Call { .. }))
+                || matches!(v,TableOperand::Computed(v) if matches!(v.as_ref(), ProjectValue::Call { .. } | ProjectValue::Function { .. } | ProjectValue::Constant(_)))
         };
         let has_column = dynamic(&lhs.value) || dynamic(&rhs.value);
         let has_null = matches!(lhs.value, TableOperand::Null(_))
@@ -429,7 +429,11 @@ impl<'a> Comparison<'a> {
             }
             (left, right)
                 if let Some(common) = left.common_numeric_operand(right)
-                    && (has_column || matches!(common, TypeKind::Integer { signed: true, .. })) =>
+                    && (has_column
+                        || matches!(
+                            common,
+                            TypeKind::Integer { signed: true, .. } | TypeKind::Decimal { .. }
+                        )) =>
             {
                 common.clone()
             }
@@ -437,7 +441,7 @@ impl<'a> Comparison<'a> {
                 if (has_column
                     || null_safe
                     || has_null
-                    || matches!(left, TypeKind::Boolean {}))
+                    || matches!(left, TypeKind::Boolean {} | TypeKind::Decimal { .. }))
                     && left == right
                     && left.supports_direct_comparison() =>
             {
@@ -449,9 +453,8 @@ impl<'a> Comparison<'a> {
                 other.clone()
             }
             (left, right)
-                if has_column
-                    && (matches!(left, TypeKind::Decimal { .. })
-                        || matches!(right, TypeKind::Decimal { .. }))
+                if (matches!(left, TypeKind::Decimal { .. })
+                    || matches!(right, TypeKind::Decimal { .. }))
                     && left.decimal_dimensions().is_some()
                     && right.decimal_dimensions().is_some() =>
             {
@@ -547,6 +550,22 @@ impl<'a> Comparison<'a> {
                     diagnostic,
                 });
             }
+        }
+        if arithmetic.reduce_constants
+            && let (Some(left), Some(right)) =
+                (decimal_literal(&lhs.value), decimal_literal(&rhs.value))
+            && let Some(order) = feldera_sql_rel_model::literals::compare_scalars(left, right)
+        {
+            let value = if null_safe {
+                order.is_eq() == (token == "IS NOT DISTINCT FROM")
+            } else {
+                compare(key, order).expect("comparison operator")
+            };
+            return Ok(Predicate::Constant {
+                value,
+                pretty,
+                diagnostic,
+            });
         }
         if null_safe {
             return Ok(Predicate::Expression {
@@ -687,8 +706,12 @@ pub(in crate::program) fn constant(
         return Ok(None);
     };
     if ![comparison.left, comparison.right].into_iter().all(|arg| {
-        Cell::numeric_operand(crate::program::without_parentheses(arg).0)
-            .is_ok_and(|cell| matches!(cell.kind, TypeKind::Integer { signed: true, .. }))
+        Cell::numeric_operand(crate::program::without_parentheses(arg).0).is_ok_and(|cell| {
+            matches!(
+                cell.kind,
+                TypeKind::Integer { signed: true, .. } | TypeKind::Decimal { .. }
+            )
+        })
     }) {
         return Ok(None);
     }
@@ -714,6 +737,18 @@ pub(in crate::program) fn constant(
         reduction_changed: folded,
         display: SqlDisplay::scalar(pretty, diagnostic),
     }))
+}
+
+fn decimal_literal(operand: &TableOperand) -> Option<&LiteralValue> {
+    if let TableOperand::Computed(value) = operand
+        && let ProjectValue::Literal {
+            value: value @ LiteralValue::Decimal { .. },
+            ..
+        } = value.as_ref()
+    {
+        return Some(value);
+    }
+    None
 }
 
 /// Read a Boolean literal through a cast that only changes its nullability.

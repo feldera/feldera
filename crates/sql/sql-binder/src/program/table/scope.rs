@@ -24,16 +24,14 @@ pub(super) fn resolve<'a>(
     let (qualifier, id) = match without_parentheses(expr).0 {
         Expr::Identifier(id) => (None, id),
         Expr::CompoundIdentifier(ids) => match ids.as_slice() {
-            [q, id] if q.quote_style.is_none() => (Some(q.value.to_lowercase()), id),
+            [q, id] => (Some(crate::resolved_name(q)), id),
             _ => return Err(unsupported("expected a column of a join input")),
         },
         _ => return Err(unsupported("expected a join column")),
     };
-    let name = super::name(&id.value);
+    let name = crate::resolved_name(id);
     let mut matches = fields.iter().filter(|f| {
-        id.quote_style.is_none()
-            && f.column.name == name
-            && qualifier.as_deref().is_none_or(|q| f.qualifier == q)
+        f.column.name.name == name && qualifier.as_deref().is_none_or(|q| f.qualifier == q)
     });
     let field = matches
         .next()
@@ -41,7 +39,7 @@ pub(super) fn resolve<'a>(
     if matches.next().is_some() {
         return Err(tokens.compilation_error(
             tokens.literal_position(expr)?,
-            format!("Column '{}' is ambiguous", name.name),
+            format!("Column '{}' is ambiguous", name),
         ));
     }
     Ok(field)
@@ -70,13 +68,15 @@ impl Field<'_> {
 pub(super) enum Scope<'a> {
     Table(&'a [TableColumn], &'a str),
     Join(&'a [Field<'a>], &'a DeclarationTokens<'a>),
+    /// Inner columns precede outer columns. An inner name shadows an outer name.
+    Correlated(&'a [Field<'a>], usize, &'a DeclarationTokens<'a>),
 }
 
 impl<'a> Scope<'a> {
     pub(super) fn len(self) -> usize {
         match self {
             Self::Table(cols, _) => cols.len(),
-            Self::Join(fields, _) => fields.len(),
+            Self::Join(fields, _) | Self::Correlated(fields, ..) => fields.len(),
         }
     }
 
@@ -91,7 +91,7 @@ impl<'a> Scope<'a> {
                     output: column.ty,
                 }
             }
-            Self::Join(fields, _) => fields[index],
+            Self::Join(fields, _) | Self::Correlated(fields, ..) => fields[index],
         }
     }
 
@@ -113,13 +113,26 @@ impl<'a> Scope<'a> {
                 Ok(self.field(column_ordinal(expr, columns, qualifier)?))
             }
             Self::Join(fields, tokens) => Ok(*resolve(fields, expr, tokens)?),
+            Self::Correlated(fields, width, tokens) => {
+                let reference = super::ColumnRef::parse(expr)?;
+                let (inner, outer) = fields.split_at(width);
+                let local = match reference.qualifier {
+                    Some(q) => inner.iter().any(|f| f.qualifier == crate::resolved_name(q)),
+                    None => inner
+                        .iter()
+                        .any(|f| f.column.name.name == crate::resolved_name(reference.column)),
+                };
+                Ok(*resolve(if local { inner } else { outer }, expr, tokens)?)
+            }
         }
     }
 
     pub(super) fn table(self) -> Result<(&'a [TableColumn], &'a str), Failure> {
         match self {
             Self::Table(columns, qualifier) => Ok((columns, qualifier)),
-            Self::Join(..) => Err(unsupported("expected a single relation scope")),
+            Self::Join(..) | Self::Correlated(..) => {
+                Err(unsupported("expected a single relation scope"))
+            }
         }
     }
 

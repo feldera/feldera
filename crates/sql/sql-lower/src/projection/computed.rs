@@ -1048,12 +1048,12 @@ impl Computed {
                 let source = &program.expressions.expressions[arg.0 as usize];
                 let input = &program.table.type_table.types[source.ty.0 as usize];
                 if !scalar_cast
-                    && (input.kind.decimal_dimensions().is_none()
+                    && (!input.kind.supports_column_cast_to(&result.kind)
                         && !matches!(input.kind, TypeKind::Null {})
                         || (input.nullable && !result.nullable))
                 {
                     return Err(Error(
-                        "expected an exact numeric operand for decimal CAST".into(),
+                        "invalid operand type or nullability for decimal CAST".into(),
                     ));
                 }
                 // DBSP stores a TIME or TIMESTAMP at one precision.

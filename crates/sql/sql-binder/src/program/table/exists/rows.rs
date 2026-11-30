@@ -181,6 +181,11 @@ impl ExistsJoin {
             }
         };
         let negated = self.negation.is_some();
+        let mode = if negated {
+            super::Use::NotExists
+        } else {
+            super::Use::Exists
+        };
         let (outer, input) = match &scan.correlation {
             Some(correlation) => {
                 let mut keys = correlation.outer_keys();
@@ -199,11 +204,11 @@ impl ExistsJoin {
                         scan.row,
                         &keys,
                         outer.fields.len(),
-                        negated,
+                        mode,
                     )?,
                     super::correlation::Correlation::Domain(domain) => {
                         let inner = inner_scan(program)?;
-                        domain.append(program, source, inner, &outer, &keys, negated)?
+                        domain.append(program, source, inner, &outer, &keys, mode)?
                     }
                 };
                 (outer, input)

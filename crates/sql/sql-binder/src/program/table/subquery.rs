@@ -191,11 +191,6 @@ pub(super) fn project(
     let copied_select = crate::program::literal::has_supplementary_string(select);
     let mut fields = match &mut aggregate {
         Some(aggregate) => std::mem::take(&mut aggregate.projection),
-        None if !groups.is_empty() => {
-            return Err(unsupported(
-                "grouping a derived query without aggregate calls",
-            ));
-        }
         None => bind_projection(
             program,
             &select.projection,
@@ -206,7 +201,16 @@ pub(super) fn project(
             tokens,
         )?,
     };
-    let distinct = aggregate.is_none() && matches!(select.distinct, Some(Distinct::Distinct));
+    let mut grouping = if aggregate.is_none() && !groups.is_empty() {
+        Some(super::grouping::Grouping::bind(
+            program, select, &fields, &columns, qualifier, tokens,
+        )?)
+    } else {
+        None
+    };
+    let distinct = aggregate.is_none()
+        && grouping.is_none()
+        && matches!(select.distinct, Some(Distinct::Distinct));
     let scope = super::ColumnReferences::validated(&columns, qualifier);
     let mut outer_warnings =
         crate::program::equality::comparisons(select, &program.table.type_table, tokens, |expr| {
@@ -269,6 +273,17 @@ pub(super) fn project(
             let root = aggregate.append(program, input, row, &fields, None)?.0;
             query.warnings.append(&mut aggregate.warnings);
             root
+        } else if let Some(grouping) = &mut grouping {
+            grouping.render(&mut query.text);
+            query.warnings.append(&mut grouping.warnings);
+            grouping.over_derived(
+                program,
+                filtered,
+                columns.len(),
+                row,
+                context,
+                &mut query.projection_history,
+            )?
         } else if identity {
             filtered
         } else {
@@ -283,6 +298,25 @@ pub(super) fn project(
         if distinct {
             distinct_rows(program, query);
         }
+        query.projection_history = Default::default();
+        return Ok(());
+    }
+
+    if let Some(mut grouping) = grouping {
+        let root = query.relation;
+        query.projection_history.attach(program, root);
+        apply_derived_hint(program, root, hint()?, filtered_join);
+        grouping.render(&mut query.text);
+        query.warnings.append(&mut grouping.warnings);
+        let row = crate::program::projected_row(program, &query.fields);
+        query.relation = grouping.over_derived(
+            program,
+            root,
+            columns.len(),
+            row,
+            context,
+            &mut query.projection_history,
+        )?;
         query.projection_history = Default::default();
         return Ok(());
     }

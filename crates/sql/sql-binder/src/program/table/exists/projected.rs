@@ -76,12 +76,23 @@ pub(in crate::program) fn bind(
         .map(|c| (c.name.clone(), c.ty))
         .collect();
     let mut warnings = outer.warnings.clone();
-    let mut projection = Vec::with_capacity(select.projection.len());
-    for item in &select.projection {
+    let mut projected = select
+        .projection
+        .iter()
+        .enumerate()
+        .map(|(ordinal, item)| {
+            let (expr, alias) = projection_item(item)?;
+            if matches!(without_parentheses(expr).0, Expr::Exists { .. }) {
+                Ok(None)
+            } else {
+                bind_field(program, expr, alias, scope, tokens, ordinal).map(Some)
+            }
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let single_exists = projected.iter().filter(|item| item.is_none()).count() == 1;
+    for (ordinal, item) in select.projection.iter().enumerate() {
         let (expr, alias) = projection_item(item)?;
-        let ordinal = projection.len();
         let Expr::Exists { subquery, negated } = without_parentheses(expr).0 else {
-            projection.push(bind_field(program, expr, alias, scope, tokens, ordinal)?);
             continue;
         };
         let inner_select = query_body(subquery)?
@@ -115,20 +126,51 @@ pub(in crate::program) fn bind(
             inner.sql.diagnostic
         );
         let correlation = Correlation::bind(Some(&predicate), &inner.columns)?;
-        let keys = correlation.outer_keys();
-        let Correlation::Substitution(substitution) = correlation else {
-            return Err(unsupported(
-                "projected EXISTS requires equality correlation keys",
-            ));
+        let mut keys = correlation.outer_keys();
+        let source = relation;
+        let outer_projection = if single_exists {
+            let selected: Vec<_> = projected.iter().flatten().cloned().collect();
+            let plan = super::projection::OuterProjection::push(
+                program,
+                source,
+                &outer.columns,
+                &selected,
+                &mut keys,
+            );
+            for (field, value) in projected.iter_mut().flatten().zip(&plan.outputs) {
+                field.value = value.clone();
+            }
+            fields.clone_from(&plan.fields);
+            relation = plan.relation;
+            plan
+        } else {
+            let mut plan =
+                super::projection::OuterProjection::unchanged(source, &outer.columns, &[]);
+            plan.fields.clone_from(&fields);
+            plan
         };
-        let right = substitution.append(
-            program,
-            |p| inner.scan(p, false, context),
-            inner.row,
-            &keys,
-            fields.len(),
-            true,
-        )?;
+        let right = match correlation {
+            Correlation::Substitution(substitution) => substitution.append(
+                program,
+                |p| inner.scan(p, false, context),
+                inner.row,
+                &keys,
+                fields.len(),
+                super::Use::Projection,
+            )?,
+            Correlation::Domain(domain) => {
+                let scan = inner.scan(program, false, context)?;
+                domain.append(
+                    program,
+                    source,
+                    scan,
+                    &outer_projection,
+                    &keys,
+                    super::Use::Projection,
+                )?
+            }
+        };
+        let marker_field = fields.len();
         warnings.extend(inner.warnings);
         let mut nullable = Default::default();
         for (name, ty) in right.fields {
@@ -149,9 +191,24 @@ pub(in crate::program) fn bind(
             &right.condition,
         )?;
         let marker = ProjectInput {
-            field: (fields.len() - 1) as u32,
-            ty: fields.last().expect("existence marker").1,
+            field: marker_field as u32,
+            ty: fields[marker_field].1,
         };
+        if program.context.options.language.optimization_level >= 2 {
+            fields.truncate(marker_field + 1);
+            let surviving_row = projected_row(program, &fields);
+            let columns = fields
+                .iter()
+                .enumerate()
+                .map(|(i, (_, ty))| {
+                    ProjectValue::Column(ProjectInput {
+                        field: i as u32,
+                        ty: *ty,
+                    })
+                })
+                .collect::<Vec<_>>();
+            relation = graph::append_project_on(program, relation, row, surviving_row, &columns);
+        }
         let value = ProjectValue::Call {
             registry: CALCITE,
             key: if *negated {
@@ -168,9 +225,13 @@ pub(in crate::program) fn bind(
         } else {
             (pretty, diagnostic)
         };
-        projection
-            .push(ProjectionExpression::new((value, sql.0, sql.1)).into_field(ordinal, alias));
+        projected[ordinal] =
+            Some(ProjectionExpression::new((value, sql.0, sql.1)).into_field(ordinal, alias));
     }
+    let projection: Vec<_> = projected
+        .into_iter()
+        .map(|field| field.expect("all SELECT items bound"))
+        .collect();
     let text = QueryText {
         pretty: format!(
             "SELECT {}\nFROM {}",
