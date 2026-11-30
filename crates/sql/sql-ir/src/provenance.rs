@@ -140,6 +140,65 @@ pub struct IntermediateOrigins<'a> {
 }
 
 impl IntermediateOrigins<'_> {
+    fn next_id(&mut self) -> Result<u32, Error> {
+        self.last = self
+            .last
+            .checked_add(1)
+            .filter(|&n| n <= i32::MAX as u32)
+            .ok_or_else(|| Error::new("relational origin identity exhausted"))?;
+        Ok(self.last)
+    }
+
+    /// Allocate the source-free origin once for the implicit clock operators.
+    pub fn empty_relation(&mut self) -> Result<Value, Error> {
+        let mut wire = self.table.empty_relation()?;
+        if wire.get("id").is_some() {
+            wire["id"] = self.next_id()?.into();
+        }
+        Ok(wire)
+    }
+
+    /// Copy the consuming relation and attach the SQL expression that introduced
+    /// an implicit operator. Its original readers retain their own positions.
+    pub fn with_position(
+        &mut self,
+        site: NodeId,
+        position: SourceRange,
+    ) -> Result<Option<Value>, Error> {
+        use serde_json::json;
+        let Some(id) = self.table.operator_origin(site) else {
+            return Ok(None);
+        };
+        if !position.is_valid() {
+            return Ok(Some(json!({"ref":id.0})));
+        }
+        let number = self.next_id()?;
+        let origin = &self.table.origins[&id];
+        let mut wire = match &origin.kind {
+            OriginKind::Final(rel) => json!({"kind":"LastRel", "relation":{"ref":rel.0}}),
+            OriginKind::Intermediate(rel) => {
+                json!({"kind":"IntermediateRel", "relation":{"ref":rel.0}})
+            }
+            OriginKind::Empty => json!({"kind":"PositionOnlyRel", "empty":true}),
+            OriginKind::PositionOnly { empty } => json!({"kind":"PositionOnlyRel", "empty":empty}),
+            OriginKind::Sequence(parts) | OriginKind::Intersection(parts) => {
+                let children: Vec<_> = parts.iter().map(|part| json!({"ref":part.0})).collect();
+                let kind = if matches!(origin.kind, OriginKind::Sequence(_)) {
+                    "RelSequence"
+                } else {
+                    "RelAnd"
+                };
+                json!({"kind":kind, "children":children})
+            }
+        };
+        let mut positions = origin.positions.clone();
+        positions.push(position);
+        wire["id"] = number.into();
+        wire["position"] = json!(origin.position);
+        wire["positions"] = json!(positions);
+        Ok(Some(wire))
+    }
+
     pub fn derive<const N: usize>(&mut self, site: NodeId) -> Result<Option<[Value; N]>, Error> {
         let node = self
             .circuit

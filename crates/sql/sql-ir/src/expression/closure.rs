@@ -179,6 +179,7 @@ impl CircuitEditor {
             Ty::Weight => "USER",
             Ty::RawTuple => "RAW_TUPLE",
             Ty::Bool => "BOOL",
+            Ty::Timestamp => "TIMESTAMP",
             Ty::USize => "USIZE",
             Ty::Void => "VOID",
             _ => return Err(Error::new("expected a canonical closure type")),

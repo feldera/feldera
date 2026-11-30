@@ -9,8 +9,10 @@ pub fn optimize_gen2(
     next: &mut u64,
     weight_name: &str,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Box<dyn std::error::Error>> {
-    let circuit = nested_snapshot(circuit, next, true)?;
-    let (circuit, mut warnings) = crate::propagate_constants(circuit, next)?;
+    let mut warnings = Vec::new();
+    let circuit = nested_snapshot(circuit, next, true, &mut warnings)?;
+    let (circuit, constants) = crate::propagate_constants(circuit, next)?;
+    warnings.extend(constants);
     let circuit = crate::propagate_empty_sources(circuit, next)?;
     let circuit = crate::merge_sums(circuit, next)?;
     let circuit = crate::remove_views(

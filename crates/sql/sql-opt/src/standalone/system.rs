@@ -1,8 +1,10 @@
 //! Lower the two compiler-owned relations before pruning unused inputs.
 use crate::{
     append_clock_join, apply_joined_clock, function_calls::contains_now, rebuild::input_type,
-    table_clock, ClockConsumer, ClockJoinInputs, ClockProjection, ClockRewrite,
+    table_clock, temporal_clock_sites, ClockConsumer, ClockJoinInputs, ClockProjection,
+    ClockRewrite,
 };
+use feldera_sql_expr::SimplifyWarning;
 use feldera_sql_ir::{
     Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op, OutputPort, TypeKind,
 };
@@ -26,6 +28,7 @@ pub(super) fn system_inputs(
     mut circuit: Circuit,
     next: &mut u64,
     all_tables: bool,
+    warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, Error> {
     let root = circuit.root_id();
     let mut clock = None;
@@ -53,6 +56,36 @@ pub(super) fn system_inputs(
     if error_table.is_some() {
         circuit.remove_input_schema("feldera_error_table")?;
     }
+    // A clock adapter has no SQL relation. Each implicit join copies its
+    // consumer's relation and adds the position of the last NOW call.
+    let (empty_origin, call_sites) = if consumers.is_empty() {
+        (None, Vec::new())
+    } else {
+        let mut origins = circuit.intermediate_origins()?;
+        let empty = clock
+            .and_then(|id| circuit.node(id)?.field("provenance"))
+            .map(|_| origins.empty_relation())
+            .transpose()?;
+        let mut sites = Vec::with_capacity(consumers.len());
+        for (site, function) in consumers {
+            let calls = temporal_clock_sites(&circuit, &[function])?;
+            let &(_, call) = calls.last().ok_or_else(|| Error::new("missing NOW call"))?;
+            let position = circuit
+                .node(call)
+                .expect("resolved NOW call")
+                .field("position")
+                .map(Field::source_range)
+                .transpose()?
+                .unwrap_or_default();
+            sites.push((
+                site,
+                function,
+                position,
+                origins.with_position(site, position)?,
+            ));
+        }
+        (empty, sites)
+    };
     let mut edit = CircuitEditor::new(circuit);
     let mut replacements = BTreeMap::new();
     if let Some(table) = error_table {
@@ -74,7 +107,7 @@ pub(super) fn system_inputs(
         edit.place_before(root, constant, table)?;
         replacements.insert(table, port(constant));
     }
-    if consumers.is_empty() {
+    if call_sites.is_empty() {
         let circuit = edit.finish_forwarding(&replacements)?.circuit;
         if let Some(clock) = clock.filter(|_| all_tables) {
             if !circuit
@@ -88,8 +121,7 @@ pub(super) fn system_inputs(
     }
     let table = clock.ok_or_else(|| Error::new("NOW requires the system clock table"))?;
     let table_type = input_type(&edit, port(table))?;
-    let clock_row = edit.type_id(edit.node(table_type.into())?.edge("elementType")?)?;
-    let timestamp = edit.tuple_field_type(clock_row, 0)?;
+    let timestamp = edit.standard_type(table, TypeKind::Timestamp)?;
     let weight_type = edit.standard_type(table, TypeKind::Weight)?;
     let weight = edit.variable(weight_type, next)?;
     let empty_key = edit.tuple_type(table, false, [])?;
@@ -104,6 +136,7 @@ pub(super) fn system_inputs(
         &[port(table)],
         [("outputType", Field::Reference(table_type.into()))],
     )?;
+    edit.set_intermediate_origin(changes, empty_origin)?;
     let streams = table_clock(&mut edit, root, port(changes), timestamp, weight, next)?;
     let indexed_type = input_type(&edit, port(streams.indexed))?;
     let indexed = edit.append_operator(
@@ -115,16 +148,25 @@ pub(super) fn system_inputs(
     )?;
     let mut insertions = BTreeMap::new();
     insertions.insert(table, start..body(&edit)?.len());
-    for (site, function) in consumers {
+    for (site, function, position, origin) in call_sites {
         let operator = edit.node(site)?;
         let consumer = match operator.operator_kind() {
-            Some(Op::Map) => ClockConsumer::Map,
+            Some(Op::Map) => {
+                // The projection runs again when the clock advances, even if the
+                // input row has not changed. Point at the call in the SQL.
+                warnings.push(SimplifyWarning {
+                    position,
+                    kind: "Inefficient pattern",
+                    message: "NOW() expression is used in a pattern that could require expensive computations\nSee https://docs.feldera.com/sql/datetime#now".into(),
+                });
+                ClockConsumer::Map
+            }
             Some(Op::Filter) => ClockConsumer::Filter,
             _ => {
                 return Err(Error::new(format!(
                     "NOW in {} requires clock lowering",
                     operator.class()
-                )))
+                )));
             }
         };
         let rows = operator
@@ -148,6 +190,7 @@ pub(super) fn system_inputs(
             timestamp,
             next,
         )?;
+        edit.set_intermediate_origin(join, origin)?;
         let function = edit.expression(function)?;
         let result = apply_joined_clock(
             &mut edit,

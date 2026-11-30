@@ -676,6 +676,24 @@ fn gen2_reports_the_table_clock_and_its_consumers() {
     let operators = report["mir"].as_object().unwrap();
     assert!(operators.values().any(|op| op["table"] == "now"));
     assert!(operators.values().any(|op| op["view"] == "v"));
+    let clock_index = operators.values().find(|op| {
+        op["operation"] == "map_index" && op["inputs"][0]["node"] == "s0"
+    }).unwrap();
+    assert!(clock_index["calcite"].is_null());
+    let join = operators.values().find(|op| op["operation"] == "join_balanced").unwrap();
+    assert_eq!(join["positions"], serde_json::json!([{
+        "start_line_number": 1, "start_column": 51, "end_line_number": 1, "end_column": 55
+    }]));
+    let diagnostics = read_json(&artifacts.join("diagnostics.json"));
+    let warning = &diagnostics[0];
+    assert_eq!(warning["error_type"], "Inefficient pattern");
+    assert_eq!(
+        (
+            warning["start_column"].as_u64(),
+            warning["end_column"].as_u64()
+        ),
+        (Some(51), Some(55))
+    );
 }
 
 #[test]
