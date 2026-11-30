@@ -148,8 +148,10 @@ impl Frame<'_> {
             .context("unknown native primitive")?
         {
             Primitive::Transform { kernel, filter } => {
-                let Value::Array(elements) = value(0)? else {
-                    return Ok(0);
+                let elements = match value(0)? {
+                    Value::Array(elements) => elements,
+                    Value::Null => return Ok(0),
+                    _ => bail!("array transform requires an array"),
                 };
                 let mut row = (1..args.len())
                     .map(|i| value(i).cloned())
@@ -185,8 +187,10 @@ impl Frame<'_> {
                 row
             }
             Primitive::AppendAggregate => {
-                let Value::Array(mut a) = value(0)?.clone() else {
-                    return Ok(0);
+                let mut a = match value(0)? {
+                    Value::Array(elements) => elements.clone(),
+                    Value::Null => return Ok(0),
+                    _ => bail!("ARRAY_AGG requires an array accumulator"),
                 };
                 let Value::Integer(weight) = value(2)? else {
                     bail!("array aggregate requires weight")

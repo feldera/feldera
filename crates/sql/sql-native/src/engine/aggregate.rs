@@ -31,10 +31,7 @@ impl Semigroup<Accumulator> for CombineFields {
                 2 => match (l, r) {
                     (Value::Null, v) | (v, Value::Null) => v.clone(),
                     (Value::Array(l), Value::Array(r)) => {
-                        let mut values = l.clone();
-                        values.extend_from_slice(r);
-                        values.sort();
-                        Value::Array(values)
+                        Value::Array(feldera_sqllib::ConcatSemigroup::combine(l, r))
                     }
                     _ => panic!("ARRAY_AGG requires an array accumulator"),
                 },
