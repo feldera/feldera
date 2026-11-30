@@ -155,10 +155,14 @@ impl Program {
             .graph
             .references
             .max(expression_edges.saturating_add(input_references));
+        // Reusing an expression in another relation creates a new validation
+        // state for it and its children. Count references as well as nodes
+        // when budgeting the walk of a compiler-owned graph.
         objects.states = objects
             .states
             .max(self.table.uses.len())
-            .max(graph.expressions.len());
+            .max(graph.expressions.len())
+            .max(expression_edges.saturating_add(input_references));
         objects.work = objects.work.max(objects.graph.references.saturating_mul(4));
         let mut bytes = 0;
         let mut catalog_entries =
