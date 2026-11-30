@@ -24,9 +24,10 @@ use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{
     InputEndpoint, InputReaderCommand, Resume, Watermark, parse_resume_info,
 };
+use feldera_adapterlib::utils::datafusion::{integer_lateness, lateness_millis};
 use feldera_types::config::FtModel;
-use feldera_types::coordination::InputShard;
-use feldera_types::program_schema::Relation;
+use feldera_types::coordination::{InputFloor, InputShard, OrderKey};
+use feldera_types::program_schema::{Relation, SqlType};
 use feldera_types::transport::kafka::{
     CompiledHeaderFilter, KafkaInputConfig, KafkaStartFromConfig,
 };
@@ -44,7 +45,7 @@ use rdkafka::{
 };
 use rdkafka::{Offset, TopicPartitionList};
 use serde::{Deserialize, Serialize};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 #[cfg(any(test, feature = "testing"))]
 use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -94,11 +95,6 @@ impl KafkaFtInputEndpoint {
         shard: Option<InputShard>,
     ) -> AnyResult<KafkaFtInputEndpoint> {
         config.validate()?;
-        if shard.is_some() && config.synchronize_partitions {
-            bail!(
-                "a distributed Kafka connector does not support 'synchronize_partitions', because the hosts do not synchronize their partitions with each other"
-            );
-        }
         Ok(KafkaFtInputEndpoint { config, shard })
     }
 }
@@ -295,6 +291,16 @@ impl KafkaFtHasher {
 struct KafkaFtInputReaderInner {
     kafka_consumer: Arc<BaseConsumer<KafkaFtInputContext>>,
     errors: ArrayQueue<(KafkaError, String)>,
+
+    /// With `synchronize_partitions`, the global floor: the reader stages only
+    /// the messages whose ranks it admits (see [PartitionReceiver::rank_at],
+    /// [admits_rank], and [InputReader::set_input_floor]).
+    input_floor: Mutex<InputFloor>,
+
+    /// With `synchronize_partitions`, how far past the floor, in
+    /// milliseconds, the reader may admit messages (see
+    /// [kafka_lateness_slack]).
+    slack: i64,
 }
 
 /// Error returned by [KafkaFtInputReaderInner::check_offsets].
@@ -318,6 +324,19 @@ impl OffsetError {
 }
 
 impl KafkaFtInputReaderInner {
+    /// Raises the global floor to `floor`.  Returns true if it rose.  A floor
+    /// that is not higher does nothing, because the messages that the floor
+    /// admitted stay admitted.
+    fn raise_input_floor(&self, floor: InputFloor) -> bool {
+        let mut current = self.input_floor.lock().unwrap();
+        if floor > *current {
+            *current = floor;
+            true
+        } else {
+            false
+        }
+    }
+
     fn check_offsets(
         &self,
         config: &KafkaInputConfig,
@@ -734,6 +753,10 @@ impl KafkaFtInputReaderInner {
             amt: BufferSize,
             hash: Option<u64>,
             offsets: Vec<Range<i64>>,
+            /// With synchronized partitions, the rank of the first message of
+            /// each partition in the buffer, if any (see
+            /// [PartitionReceiver::rank_at]).
+            first_ranks: Vec<Option<i64>>,
         }
         struct Stager {
             buffers: VecDeque<StagedBuffer>,
@@ -745,6 +768,9 @@ impl KafkaFtInputReaderInner {
             inputs: Vec<Box<dyn InputBuffer>>,
             amt: BufferSize,
             timestamp: Option<DateTime<Utc>>,
+            /// The `first_ranks` of the buffer being staged (see
+            /// [StagedBuffer::first_ranks]).
+            first_ranks: Vec<Option<i64>>,
         }
         impl Stager {
             fn new(
@@ -768,6 +794,7 @@ impl KafkaFtInputReaderInner {
                     inputs: Vec::new(),
                     amt: BufferSize::default(),
                     timestamp: None,
+                    first_ranks: vec![None; receivers.len()],
                 }
             }
             fn take_offsets(&mut self) -> Vec<Range<i64>> {
@@ -784,7 +811,21 @@ impl KafkaFtInputReaderInner {
                     amt: std::mem::take(&mut self.amt),
                     hash: self.hasher.as_mut().map(KafkaFtHasher::take),
                     offsets: self.take_offsets(),
+                    first_ranks: std::mem::replace(
+                        &mut self.first_ranks,
+                        vec![None; self.offsets.len()],
+                    ),
                 }
+            }
+            /// Returns the rank of the oldest message of the partition with
+            /// `index` that is staged but not flushed yet, if any.  The
+            /// buffers flush in order, so it is the first one found.
+            fn unflushed_rank(&self, index: usize) -> Option<i64> {
+                self.buffers
+                    .iter()
+                    .map(|buffer| &buffer.first_ranks)
+                    .chain(std::iter::once(&self.first_ranks))
+                    .find_map(|first_ranks| first_ranks[index])
             }
             fn pop_staged_buffer(&mut self, parser: &dyn Parser) -> StagedBuffer {
                 self.buffers
@@ -798,7 +839,11 @@ impl KafkaFtInputReaderInner {
                 offset: i64,
                 msg: Option<Box<dyn InputBuffer>>,
                 index: usize,
+                rank: Option<i64>,
             ) {
+                if self.first_ranks[index].is_none() {
+                    self.first_ranks[index] = rank;
+                }
                 // Set the time when we start getting new data to be staged as ingestion timestamp.
                 if self.timestamp.is_none() {
                     self.timestamp = Some(Utc::now());
@@ -839,6 +884,7 @@ impl KafkaFtInputReaderInner {
         // that the coordinator can join the hosts' offsets.
         let shard_partitions = shard.map(|_| receivers.keys().copied().collect::<Vec<_>>());
         let mut eoi = false;
+        let mut last_reported_floor = None;
 
         loop {
             let was_running = running;
@@ -898,51 +944,26 @@ impl KafkaFtInputReaderInner {
 
             let mut n_read = 0;
             if running && !eoi {
-                if config.synchronize_partitions {
-                    /// Returns the index(es) of the partition(s) in `receivers`
-                    /// with the earliest timestamp(s), or `None` if any of the
-                    /// receivers are out of received items.
-                    fn find_earliest(
-                        receivers: &BTreeMap<i32, Arc<PartitionReceiver>>,
-                    ) -> Option<SmallVec<[usize; 1]>> {
-                        let mut iter = receivers.values().enumerate().map(|(index, receiver)| {
-                            receiver.peek().map(|timestamp| (index, timestamp))
-                        });
-                        let (index, mut best_timestamp) = iter.next()??;
-                        let mut best_indexes = smallvec![index];
-                        for item in iter {
-                            let (index, timestamp) = item?;
-                            if timestamp < best_timestamp {
-                                best_indexes.clear();
-                                best_indexes.push(index);
-                                best_timestamp = timestamp;
-                            } else if timestamp == best_timestamp {
-                                best_indexes.push(index);
-                            }
-                        }
-                        Some(best_indexes)
+                // With synchronized partitions, stage only the messages that
+                // the floor admits.  They stay admitted, so they can wait for
+                // a later step.
+                let floor = config
+                    .synchronize_partitions
+                    .then(|| self.input_floor.lock().unwrap().clone());
+                for (index, (partition, receiver)) in receivers.iter().enumerate() {
+                    let message = match &floor {
+                        Some(floor) => receiver
+                            .read_admitted(floor, self.slack)
+                            .map(|(offset, message, rank)| (offset, message, Some(rank))),
+                        None => receiver
+                            .read(i64::MAX)
+                            .map(|(offset, message)| (offset, message, None)),
+                    };
+                    if let Some((offset, (msg, _timestamp), rank)) = message {
+                        stager.push_record(&**consumer, partition, offset, msg, index, rank);
+                        n_read += 1;
                     }
-
-                    while n_read < partitions.len()
-                        && let Some(indexes) = find_earliest(&receivers)
-                    {
-                        n_read += indexes.len();
-                        for index in indexes {
-                            let partition = partitions[index];
-                            let (offset, (msg, _timestamp)) =
-                                receivers[&partition].read(i64::MAX).unwrap();
-                            stager.push_record(&**consumer, &partition, offset, msg, index);
-                        }
-                    }
-                } else {
-                    for (index, (partition, receiver)) in receivers.iter().enumerate() {
-                        if let Some((offset, (msg, _timestamp))) = receiver.read(i64::MAX) {
-                            stager.push_record(&**consumer, partition, offset, msg, index);
-                            n_read += 1;
-                        }
-                    }
-                };
-
+                }
                 stager.maybe_stage(&**consumer, &*parser);
             }
 
@@ -978,19 +999,50 @@ impl KafkaFtInputReaderInner {
             if receivers.values().any(|r| r.fatal_error()) {
                 return Ok(());
             }
+            // Report this host's floors, and take the global floor right away
+            // if this host decides it alone.  A partition's oldest message that
+            // is staged but not flushed yet holds its floor down until a step
+            // flushes it (see [InputConsumer::report_input_floor]).
+            let mut floor_changed = false;
+            if config.synchronize_partitions {
+                let unadmitted = receivers
+                    .values()
+                    .map(|receiver| receiver.floor())
+                    .collect::<Vec<_>>();
+                let unflushed =
+                    synchronized_floor(unadmitted.iter().enumerate().map(|(index, floor)| {
+                        unflushed_floor(stager.unflushed_rank(index), floor)
+                    }));
+                let floors = (unflushed, synchronized_floor(unadmitted));
+                if last_reported_floor.as_ref() != Some(&floors) {
+                    if let Some(floor) =
+                        consumer.report_input_floor(floors.0.clone(), floors.1.clone())
+                    {
+                        floor_changed = self.raise_input_floor(floor);
+                    }
+                    last_reported_floor = Some(floors);
+                }
+            }
+
             // A host with no partitions ends its input once it runs, so
             // that it does not hold back the connector's merged frontier.
             //
             // The reader keeps running after it ends its input, because the
             // controller removes an endpoint whose reader exits, and a
             // distributed connector must stay on every host.
-            if !eoi && receivers.values().all(|r| r.eof()) && (running || !receivers.is_empty()) {
+            //
+            // A partition can reach its end while messages that it received
+            // still wait to be staged, so wait for those too.
+            if !eoi
+                && receivers.values().all(|r| r.eof() && r.is_empty())
+                && (running || !receivers.is_empty())
+            {
                 tracing::info!("reached end of all partitions (`enable.partition.eof` configured)");
                 consumer.eoi();
                 eoi = true;
             }
 
-            if n_read == 0 {
+            if n_read == 0 && !floor_changed {
                 thread::park_timeout(Duration::from_secs(1));
             }
         }
@@ -1087,6 +1139,7 @@ impl KafkaFtInputReader {
         shard: Option<&InputShard>,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
+        schema: &Relation,
         resume_info: Option<serde_json::Value>,
     ) -> AnyResult<Self> {
         let resume_info = if let Some(resume_info) = resume_info {
@@ -1139,6 +1192,12 @@ impl KafkaFtInputReader {
         let inner = Arc::new(KafkaFtInputReaderInner {
             kafka_consumer: Arc::new(kafka_consumer),
             errors: ArrayQueue::new(ERROR_BUFFER_SIZE),
+            input_floor: Mutex::new(InputFloor::NotReady),
+            slack: if config.synchronize_partitions {
+                kafka_lateness_slack(&config.topic, schema, config.lateness_unit_ms)
+            } else {
+                0
+            },
         });
         *inner.kafka_consumer.context().endpoint.lock().unwrap() = Arc::downgrade(&inner);
 
@@ -1203,7 +1262,7 @@ impl TransportInputEndpoint for KafkaFtInputEndpoint {
         &self,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
-        _schema: Relation,
+        schema: Relation,
         resume_info: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
         Ok(Box::new(KafkaFtInputReader::new(
@@ -1211,6 +1270,7 @@ impl TransportInputEndpoint for KafkaFtInputEndpoint {
             self.shard.as_ref(),
             consumer,
             parser,
+            &schema,
             resume_info,
         )?))
     }
@@ -1224,6 +1284,11 @@ impl InputReader for KafkaFtInputReader {
     fn request(&self, command: InputReaderCommand) {
         let _ = self.command_sender.send(command);
         self.poller_thread.unpark();
+    }
+    fn set_input_floor(&self, floor: InputFloor) {
+        if self.inner.raise_input_floor(floor) {
+            self.poller_thread.unpark();
+        }
     }
     fn is_closed(&self) -> bool {
         self.command_sender.is_closed()
@@ -1364,6 +1429,158 @@ fn update_backpressure(topic: &str, partition: i32, has_backpressure: bool) {
 #[cfg(not(any(test, feature = "testing")))]
 fn update_backpressure(_topic: &str, _partition: i32, _has_backpressure: bool) {}
 
+/// Returns this host's floor `f_h` for a Kafka connector with
+/// `synchronize_partitions` (see the `feldera_types::coordination` module),
+/// given the floor of each of its partitions (see [PartitionReceiver::floor]):
+/// the lowest of them, or [InputFloor::Done] if the host has no partitions.
+pub(super) fn synchronized_floor(partitions: impl IntoIterator<Item = InputFloor>) -> InputFloor {
+    partitions
+        .into_iter()
+        .fold(InputFloor::Done, InputFloor::min)
+}
+
+/// Returns the rank of the message at `offset` with `timestamp` (see
+/// [PartitionReceiver::rank_at]), given the highest timestamp read from its
+/// partition so far, `read_max`, and the timestamps of the messages that the
+/// header filter skipped, by offset.  A skipped message counts only for the
+/// messages after it.
+pub(super) fn rank(
+    read_max: i64,
+    skipped: &BTreeMap<i64, i64>,
+    offset: i64,
+    timestamp: i64,
+) -> i64 {
+    skipped
+        .range(..offset)
+        .map(|(_, timestamp)| *timestamp)
+        .fold(read_max.max(timestamp), i64::max)
+}
+
+/// Records in `skipped` that the header filter skipped the message at
+/// `offset` with `timestamp`, while the last queued message of its partition
+/// is at `last_queued`.  All of the skipped messages after `last_queued` count
+/// for the same messages, the ones after them, so they share one entry, at the
+/// first of their offsets, with the highest of their timestamps.  Thus,
+/// `skipped` has at most one entry for each queued message.
+pub(super) fn record_skipped(
+    skipped: &mut BTreeMap<i64, i64>,
+    last_queued: i64,
+    offset: i64,
+    timestamp: i64,
+) {
+    match skipped.last_entry() {
+        Some(mut last) if *last.key() > last_queued => {
+            let max = (*last.get()).max(timestamp);
+            *last.get_mut() = max;
+        }
+        _ => {
+            skipped.insert(offset, timestamp);
+        }
+    }
+}
+
+/// Returns the floor of the messages of a partition that are not flushed yet,
+/// given the rank of its oldest staged message that is not flushed yet, if
+/// any, and the partition's floor `unadmitted` (see
+/// [PartitionReceiver::floor]).
+pub(super) fn unflushed_floor(staged_rank: Option<i64>, unadmitted: &InputFloor) -> InputFloor {
+    match staged_rank {
+        Some(rank) => InputFloor::Key(OrderKey::from_i64(rank)).min(unadmitted.clone()),
+        None => unadmitted.clone(),
+    }
+}
+
+/// Returns true if the global floor `floor` admits a message with `rank`
+/// (see [PartitionReceiver::rank_at]), given `slack` (see
+/// [kafka_lateness_slack]): if `rank` is at most `floor + slack - 1`, or at
+/// most `floor` if `slack` is 0.
+///
+/// Every message that no host has flushed yet has a rank of at least `floor`.
+/// An admitted message has a rank below `floor + slack`, so it moves the
+/// waterline to below `floor`, if the Kafka timestamps follow the `LATENESS`
+/// column.  Thus, it makes none of the others late.
+pub(super) fn admits_rank(floor: &InputFloor, rank: i64, slack: i64) -> bool {
+    match floor {
+        InputFloor::NotReady => false,
+        InputFloor::Key(OrderKey::U64(floor)) => {
+            // `OrderKey::from_i64` adds 2**63, so adding to the key adds to
+            // the timestamp.
+            let limit = floor.saturating_add(slack.saturating_sub(1).max(0) as u64);
+            OrderKey::from_i64(rank) <= OrderKey::U64(limit)
+        }
+        InputFloor::Done => true,
+    }
+}
+
+/// Returns how far past the global floor, in milliseconds, a Kafka connector
+/// with `synchronize_partitions` on topic `topic` that feeds table `schema`
+/// may admit messages: the shortest `LATENESS` of the table's `TIMESTAMP`
+/// and `DATE` columns, and, if `lateness_unit_ms` gives the milliseconds in
+/// one unit of its integer columns, of those too (see [admits_rank]).
+///
+/// The slack lets each rise of the floor admit up to a `LATENESS` of input.
+/// Without it, a distributed connector would admit about one timestamp per
+/// round trip to the coordinator.  Returns 0, the safe value, if the table
+/// has no such column, or if a `LATENESS` cannot be evaluated, which it also
+/// warns about.
+pub(super) fn kafka_lateness_slack(
+    topic: &str,
+    schema: &Relation,
+    lateness_unit_ms: Option<u64>,
+) -> i64 {
+    schema
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let lateness = field.lateness.as_ref()?;
+            let millis = match field.columntype.typ {
+                SqlType::Timestamp | SqlType::Date => lateness_millis(lateness),
+                _ if field.columntype.is_integral_type() => {
+                    let unit = i64::try_from(lateness_unit_ms?).unwrap_or(i64::MAX);
+                    integer_lateness(lateness)
+                        .map(|lateness| lateness.saturating_mul(unit))
+                }
+                _ => return None,
+            };
+            match millis {
+                Ok(millis) => Some(millis.max(0)),
+                Err(error) => {
+                    warn!(
+                        "Kafka topic {topic}: column {} has LATENESS {lateness}, which cannot be evaluated ({error}), so 'synchronize_partitions' admits input one timestamp at a time, which can be slow",
+                        field.name.sql_name()
+                    );
+                    Some(0)
+                }
+            }
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Returns the floor of a partition (see [PartitionReceiver::floor]).
+///
+/// - `read_max` is the highest timestamp read from the partition so far.
+///
+/// - `next` is the timestamp of the next message to read, if one is queued.
+///
+/// - `latest` is the highest timestamp received, or `None` if the partition
+///   has received nothing.
+///
+/// - `eof` is true if the partition will receive nothing more.
+pub(super) fn partition_floor(
+    read_max: i64,
+    next: Option<i64>,
+    latest: Option<i64>,
+    eof: bool,
+) -> InputFloor {
+    match (next, latest) {
+        (Some(next), _) => InputFloor::Key(OrderKey::from_i64(read_max.max(next))),
+        (None, _) if eof => InputFloor::Done,
+        (None, Some(latest)) => InputFloor::Key(OrderKey::from_i64(latest)),
+        (None, None) => InputFloor::NotReady,
+    }
+}
+
 /// Returns true if a partition queue that holds `n_bytes` should pause for
 /// backpressure.
 fn needs_backpressure(n_bytes: usize) -> bool {
@@ -1414,6 +1631,27 @@ struct PartitionReceiver {
 
     eof: AtomicBool,
     fatal_error: AtomicBool,
+
+    /// The latest timestamp of a message received in this partition, or
+    /// `i64::MIN` if none has been received or none had a timestamp.  With
+    /// `synchronize_partitions`, the messages that the partition receives
+    /// later should not have earlier timestamps.
+    latest_timestamp: AtomicI64,
+
+    /// Whether this partition has received a message.
+    received: AtomicBool,
+
+    /// The highest timestamp of a message read from this partition, or
+    /// skipped by the header filter before the next message to read, or
+    /// `i64::MIN` if none.
+    read_max: AtomicI64,
+
+    /// The timestamps of the messages that the header filter skipped while
+    /// earlier messages still waited to be read, one entry for each run of
+    /// skipped messages between queued messages (see [record_skipped]).  They
+    /// count toward `read_max` once the reader reads past them, so that they
+    /// do not raise the rank of the messages before them.
+    skipped: Mutex<BTreeMap<i64, i64>>,
 }
 
 impl PartitionReceiver {
@@ -1437,6 +1675,10 @@ impl PartitionReceiver {
             n_bytes: AtomicUsize::new(0),
             eof: AtomicBool::new(false),
             fatal_error: AtomicBool::new(false),
+            latest_timestamp: AtomicI64::new(i64::MIN),
+            received: AtomicBool::new(false),
+            read_max: AtomicI64::new(i64::MIN),
+            skipped: Mutex::new(BTreeMap::new()),
             config: config.clone(),
             metadata_requested,
             header_filter,
@@ -1446,6 +1688,16 @@ impl PartitionReceiver {
 
     #[allow(clippy::type_complexity)]
     pub fn read(&self, max: i64) -> Option<(i64, (Option<Box<dyn InputBuffer>>, i64))> {
+        self.read_ranked(max)
+            .map(|(offset, message, _rank)| (offset, message))
+    }
+
+    /// Like [Self::read], and also returns the message's rank (see
+    /// [Self::rank_at]).  It computes the rank under the same lock as the
+    /// read, because a message that the header filter skips can raise the
+    /// partition's read maximum as soon as the queue is empty.
+    #[allow(clippy::type_complexity)]
+    fn read_ranked(&self, max: i64) -> Option<(i64, (Option<Box<dyn InputBuffer>>, i64), i64)> {
         let mut messages = self.messages.lock().unwrap();
         match messages.first_key_value() {
             Some((offset, _)) if *offset <= max => {
@@ -1460,19 +1712,103 @@ impl PartitionReceiver {
                 if needs_backpressure(old_nbytes) && !needs_backpressure(new_bytes) {
                     self.unparker.unpark();
                 }
+                let rank = self.rank_at(offset, timestamp);
+                self.read_max.fetch_max(rank, Ordering::Relaxed);
+                // The skipped messages before this one now count in the read
+                // maximum.
+                let mut skipped = self.skipped.lock().unwrap();
+                *skipped = skipped.split_off(&(offset + 1));
 
-                Some((offset, (buffer, timestamp)))
+                Some((offset, (buffer, timestamp), rank))
             }
             _ => None,
         }
     }
 
-    pub fn peek(&self) -> Option<i64> {
-        self.messages
+    /// Returns the rank of the message at `offset` with `timestamp`, if it is
+    /// the next one to read: the highest timestamp of the messages before it
+    /// in the partition, including the ones that the header filter skipped,
+    /// or `timestamp`, whichever is higher.
+    ///
+    /// The reader reads each partition in order, so a message can be staged
+    /// only after every message before it.  The timestamps in a partition
+    /// should not go backward, but they can, for example when the clocks of
+    /// producers or brokers differ.  Ranking a message by its own timestamp
+    /// would then admit it before a message ahead of it, which the reader
+    /// cannot stage yet.
+    fn rank_at(&self, offset: i64, timestamp: i64) -> i64 {
+        rank(
+            self.read_max.load(Ordering::Relaxed),
+            &self.skipped.lock().unwrap(),
+            offset,
+            timestamp,
+        )
+    }
+
+    /// Returns the highest timestamp read from this partition so far, which
+    /// is the rank of the message read last.
+    pub fn read_max(&self) -> i64 {
+        self.read_max.load(Ordering::Relaxed)
+    }
+
+    /// Reads the next message, if `floor` with `slack` admits its rank (see
+    /// [Self::rank_at] and [admits_rank]).  Returns the message's rank too,
+    /// as [Self::read_ranked] does.
+    #[allow(clippy::type_complexity)]
+    pub fn read_admitted(
+        &self,
+        floor: &InputFloor,
+        slack: i64,
+    ) -> Option<(i64, (Option<Box<dyn InputBuffer>>, i64), i64)> {
+        let next = self
+            .messages
             .lock()
             .unwrap()
-            .first_entry()
-            .map(|entry| entry.get().1)
+            .first_key_value()
+            .map(|(offset, (_, timestamp))| (*offset, *timestamp));
+        match next {
+            Some((offset, timestamp))
+                if admits_rank(floor, self.rank_at(offset, timestamp), slack) =>
+            {
+                self.read_ranked(offset)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns this partition's floor: the lowest rank (see [Self::rank_at]) of a
+    /// message that the reader has not read yet, whether received or not (see
+    /// [partition_floor]).  The messages that the partition receives later
+    /// have ranks of at least the latest timestamp received.
+    pub fn floor(&self) -> InputFloor {
+        let next = self
+            .messages
+            .lock()
+            .unwrap()
+            .first_key_value()
+            .map(|(offset, (_, timestamp))| (*offset, *timestamp));
+        partition_floor(
+            next.map_or(self.read_max(), |(offset, _)| {
+                self.rank_at(offset, i64::MIN)
+            }),
+            next.map(|(_, timestamp)| timestamp),
+            self.latest_timestamp(),
+            self.eof(),
+        )
+    }
+
+    /// Returns the latest timestamp received in this partition, or `None` if it
+    /// has received no message.  A message without a timestamp counts as
+    /// `i64::MIN`, as it does in the queue.
+    pub fn latest_timestamp(&self) -> Option<i64> {
+        self.received
+            .load(Ordering::Acquire)
+            .then(|| self.latest_timestamp.load(Ordering::Acquire))
+    }
+
+    /// Returns true if every message received has been read.
+    pub fn is_empty(&self) -> bool {
+        self.messages.lock().unwrap().is_empty()
     }
 
     pub fn fatal_error(&self) -> bool {
@@ -1608,12 +1944,32 @@ impl PartitionReceiver {
                 let offset = message.offset();
                 let next_offset = self.next_offset();
                 if offset >= next_offset {
+                    if let Some(timestamp) = message.timestamp().to_millis() {
+                        self.latest_timestamp.fetch_max(timestamp, Ordering::AcqRel);
+                    }
+                    self.received.store(true, Ordering::Release);
                     // Drop messages rejected by the header filter before parsing,
                     // so they never enter the offset ranges or the step hash.
                     // The consume position still moves forward, and replay
                     // applies the filter in the same way, keeping ranges and
                     // hashes deterministic.
-                    if self.header_filter_admits(&message) {
+                    if !self.header_filter_admits(&message) {
+                        // A skipped message still counts toward the ranks of
+                        // the messages after it (see [Self::rank_at]).
+                        let timestamp = message.timestamp().to_millis().unwrap_or(i64::MIN);
+                        let messages = self.messages.lock().unwrap();
+                        match messages.last_key_value() {
+                            None => {
+                                self.read_max.fetch_max(timestamp, Ordering::Relaxed);
+                            }
+                            Some((last_queued, _)) => record_skipped(
+                                &mut self.skipped.lock().unwrap(),
+                                *last_queued,
+                                offset,
+                                timestamp,
+                            ),
+                        }
+                    } else {
                         let timestamp = message.timestamp().to_millis().unwrap_or(i64::MIN);
                         let (buffer, errors) = match message.payload() {
                             Some(payload) => parser.parse(payload, self.create_metadata(&message)),

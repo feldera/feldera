@@ -243,8 +243,9 @@ fn test_synchronization() {
     reader.extend();
 
     // This is the number of records we expect to read when we produce
-    // `N_MESSAGES` records, since we can read all the records except that we
-    // end up blocked when one of the partitions is exhausted.
+    // `N_MESSAGES` records.  The floor admits the earliest of the partitions'
+    // latest timestamps, which is that of the sentinel at the end of
+    // partition 0, so the records up to and including that sentinel are read.
     let n = N_MESSAGES - N_PARTITIONS + 1;
 
     // Produce N_MESSAGES messages into random partitions[*], with timestamps
@@ -344,7 +345,8 @@ fn test_synchronization_backpressure() {
     produce_record(&producer, TOPIC, 1, 5000, now + 2000);
 
     // 2002 messages should get buffered (partition 0 ids 0..=2000, partition 1
-    // record id 5000).
+    // record id 5000).  The floor admits the timestamp of partition 1's
+    // record, which partition 0's record 2000 shares.
     let expect = 2002;
     println!("waiting for connector to buffer {expect} messages.");
     receiver.expect_buffering(expect);
@@ -389,7 +391,8 @@ fn test_synchronization_backpressure() {
     // partition 0.
     produce_record(&producer, TOPIC, 1, 5000, now + 5000);
 
-    // 1499 messages should get buffered (partition 0 ids 2001..3500).
+    // 1499 messages should get buffered (partition 0 ids 2001..3500).  The
+    // floor admits the timestamp of partition 0's last record.
     let expect = 1499;
     println!("waiting for connector to buffer {expect} messages.");
     receiver.expect_buffering(expect);
@@ -1054,6 +1057,14 @@ struct DummyInputReceiverInner {
     drop_buffered: AtomicBool,
     calls: Mutex<Vec<ConsumerCall>>,
     flushed: Mutex<Vec<String>>,
+
+    /// See [DummyInputReceiver::set_coordinated].
+    max_batch_size: AtomicUsize,
+    coordinated: AtomicBool,
+
+    /// The `unflushed` floors that the reader reported, as a coordinator
+    /// sees them.
+    floors: Mutex<Vec<feldera_types::coordination::InputFloor>>,
 }
 
 impl DummyInputReceiver {
@@ -1068,9 +1079,28 @@ impl DummyInputReceiver {
                 drop_buffered: AtomicBool::new(false),
                 calls: Mutex::new(Vec::new()),
                 flushed: Mutex::new(Vec::new()),
+                max_batch_size: AtomicUsize::new(usize::MAX),
+                coordinated: AtomicBool::new(false),
+                floors: Mutex::new(Vec::new()),
             }),
             parker,
         }
+    }
+
+    /// Makes the consumer act like one whose input floor a coordinator sets,
+    /// with a batch size of `max_batch_size`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_coordinated(&self, max_batch_size: usize) {
+        self.inner
+            .max_batch_size
+            .store(max_batch_size, Ordering::Release);
+        self.inner.coordinated.store(true, Ordering::Release);
+    }
+
+    /// Returns the last `unflushed` floor that the reader reported, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn last_floor(&self) -> Option<feldera_types::coordination::InputFloor> {
+        self.inner.floors.lock().unwrap().last().cloned()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1186,7 +1216,16 @@ impl DummyInputConsumer {
 
 impl InputConsumer for DummyInputConsumer {
     fn max_batch_size(&self) -> usize {
-        usize::MAX
+        self.0.max_batch_size.load(Ordering::Acquire)
+    }
+
+    fn report_input_floor(
+        &self,
+        unflushed: feldera_types::coordination::InputFloor,
+        unadmitted: feldera_types::coordination::InputFloor,
+    ) -> Option<feldera_types::coordination::InputFloor> {
+        self.0.floors.lock().unwrap().push(unflushed);
+        (!self.0.coordinated.load(Ordering::Acquire)).then_some(unadmitted)
     }
 
     fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
@@ -3595,8 +3634,11 @@ mod distributed {
 
     use super::*;
     use crate::transport::kafka::KafkaFtInputEndpoint;
-    use crate::transport::kafka::ft::input::select_partitions;
-    use feldera_types::coordination::{InputDistribution, InputShard};
+    use crate::transport::kafka::ft::input::{
+        admits_rank, kafka_lateness_slack, partition_floor, rank, record_skipped,
+        select_partitions, synchronized_floor, unflushed_floor,
+    };
+    use feldera_types::coordination::{InputDistribution, InputFloor, InputShard, OrderKey};
     use rdkafka::producer::Producer;
 
     fn shard(host: usize, n_hosts: usize, home: usize) -> InputShard {
@@ -3685,11 +3727,170 @@ mod distributed {
         assert!(select_partitions(config, 3, &shard(0, 2, 0)).is_err());
     }
 
+    /// The coordinator synchronizes the hosts, so a distributed connector
+    /// accepts `synchronize_partitions`.
     #[test]
-    fn synchronize_partitions_is_rejected() {
+    fn synchronize_partitions_is_accepted() {
         let sync = config(json!({"synchronize_partitions": true}));
-        assert!(KafkaFtInputEndpoint::new(sync.clone(), Some(InputShard::ALL)).is_err());
+        assert!(KafkaFtInputEndpoint::new(sync.clone(), Some(shard(0, 2, 0))).is_ok());
         assert!(KafkaFtInputEndpoint::new(sync, None).is_ok());
+    }
+
+    fn key(timestamp: i64) -> InputFloor {
+        InputFloor::Key(OrderKey::from_i64(timestamp))
+    }
+
+    /// A message ranks with the highest timestamp before it in its partition,
+    /// including messages that the header filter skipped, but a skipped
+    /// message does not raise the rank of the messages before it.
+    #[test]
+    fn skipped_messages_rank_the_messages_after_them() {
+        let skipped = BTreeMap::from([(5, 100)]);
+        assert_eq!(rank(10, &skipped, 4, 20), 20);
+        assert_eq!(rank(10, &skipped, 6, 20), 100);
+        assert_eq!(rank(30, &BTreeMap::new(), 6, 20), 30);
+    }
+
+    /// The skipped messages between two queued messages share one entry,
+    /// with the highest of their timestamps, so that the entries are no more
+    /// than the queued messages.
+    #[test]
+    fn skipped_messages_share_an_entry_per_gap() {
+        let mut skipped = BTreeMap::new();
+        // Messages 1 and 2 are queued, and 3 to 5 are skipped.
+        record_skipped(&mut skipped, 2, 3, 30);
+        record_skipped(&mut skipped, 2, 4, 50);
+        record_skipped(&mut skipped, 2, 5, 40);
+        assert_eq!(skipped, BTreeMap::from([(3, 50)]));
+        // Message 6 is queued, and 7 is skipped.
+        record_skipped(&mut skipped, 6, 7, 10);
+        assert_eq!(skipped, BTreeMap::from([(3, 50), (7, 10)]));
+        // Message 6 ranks with the first run, and a message after 7 with
+        // both.
+        assert_eq!(rank(0, &skipped, 6, 20), 50);
+        assert_eq!(rank(0, &skipped, 8, 20), 50);
+        assert_eq!(rank(0, &skipped, 2, 20), 20);
+    }
+
+    /// A partition's oldest staged message that is not flushed yet holds its
+    /// floor down.
+    #[test]
+    fn staged_messages_hold_the_floor() {
+        assert_eq!(unflushed_floor(Some(5), &key(9)), key(5));
+        assert_eq!(unflushed_floor(None, &key(9)), key(9));
+        assert_eq!(unflushed_floor(Some(5), &InputFloor::Done), key(5));
+        assert_eq!(
+            unflushed_floor(Some(5), &InputFloor::NotReady),
+            InputFloor::NotReady
+        );
+    }
+
+    /// A floor admits ranks up to one millisecond short of the slack past it,
+    /// or up to itself without slack.
+    #[test]
+    fn floor_admits_ranks_within_the_slack() {
+        let floor = key(100);
+        assert!(admits_rank(&floor, 100, 0));
+        assert!(!admits_rank(&floor, 101, 0));
+        assert!(admits_rank(&floor, 109, 10));
+        assert!(!admits_rank(&floor, 110, 10));
+        assert!(!admits_rank(&InputFloor::NotReady, i64::MIN, 10));
+        assert!(admits_rank(&InputFloor::Done, i64::MAX, 0));
+        assert!(admits_rank(&key(i64::MAX), i64::MAX, 10));
+    }
+
+    /// The slack is the shortest `LATENESS` of the table's `TIMESTAMP` and
+    /// `DATE` columns, and of its integer columns if `lateness_unit_ms` gives
+    /// their units, or 0 if it has none or one cannot be evaluated.
+    #[test]
+    fn slack_is_the_shortest_time_lateness() {
+        use feldera_types::program_schema::{ColumnType, Field, Relation, SqlIdentifier};
+
+        let table = |fields: Vec<Field>| {
+            Relation::new(
+                SqlIdentifier::new("t", false),
+                fields,
+                false,
+                BTreeMap::new(),
+            )
+        };
+        let ts = |name: &str, lateness: &str| {
+            Field::new(name.into(), ColumnType::timestamp(false)).with_lateness(lateness)
+        };
+        let table1 = table(vec![
+            ts("a", "INTERVAL '1' HOUR"),
+            Field::new("d".into(), ColumnType::date(false)).with_lateness("INTERVAL '1' DAY"),
+            // An integer's LATENESS is in the column's units, so it counts
+            // only with `lateness_unit_ms`.
+            Field::new("i".into(), ColumnType::bigint(false)).with_lateness("5"),
+        ]);
+        assert_eq!(kafka_lateness_slack("t", &table1, None), 3_600_000);
+        assert_eq!(kafka_lateness_slack("t", &table1, Some(1000)), 5_000);
+        let integers = table(vec![
+            Field::new("i".into(), ColumnType::bigint(false)).with_lateness("60000"),
+        ]);
+        assert_eq!(kafka_lateness_slack("t", &integers, None), 0);
+        assert_eq!(kafka_lateness_slack("t", &integers, Some(1)), 60_000);
+        assert_eq!(
+            kafka_lateness_slack("t", &integers, Some(u64::MAX)),
+            i64::MAX
+        );
+        let no_lateness = table(vec![Field::new("a".into(), ColumnType::timestamp(false))]);
+        assert_eq!(kafka_lateness_slack("t", &no_lateness, Some(1)), 0);
+        let unsupported = table(vec![
+            ts("a", "INTERVAL '1' HOUR"),
+            ts("b", "INTERVAL '5 10:10' DAY TO MINUTE"),
+        ]);
+        assert_eq!(kafka_lateness_slack("t", &unsupported, None), 0);
+    }
+
+    /// A host's floor is the lowest of its partitions' floors.
+    #[test]
+    fn floor_is_the_lowest_partition_floor() {
+        assert_eq!(synchronized_floor([key(30), key(10), key(20)]), key(10));
+        // A partition that has received nothing holds back everything.
+        assert_eq!(
+            synchronized_floor([key(30), InputFloor::NotReady]),
+            InputFloor::NotReady
+        );
+        // A partition that has ended holds back nothing, nor does a host
+        // without partitions.
+        assert_eq!(synchronized_floor([key(30), InputFloor::Done]), key(30));
+        assert_eq!(synchronized_floor([]), InputFloor::Done);
+    }
+
+    /// A partition's floor is the rank of its next message, or the latest
+    /// timestamp that it received if it has none queued.
+    #[test]
+    fn partition_floor_is_the_next_rank() {
+        // The next message's timestamp, if it is the highest so far.
+        assert_eq!(partition_floor(5, Some(7), Some(9), false), key(7));
+        // The latest timestamp, if no message is queued, because the
+        // messages that arrive later have ranks of at least that.
+        assert_eq!(partition_floor(9, None, Some(9), false), key(9));
+        // Nothing, if the partition has received nothing.
+        assert_eq!(
+            partition_floor(i64::MIN, None, None, false),
+            InputFloor::NotReady
+        );
+        // Messages without timestamps count as `i64::MIN`.
+        assert_eq!(
+            partition_floor(i64::MIN, Some(i64::MIN), Some(i64::MIN), false),
+            key(i64::MIN)
+        );
+        // A partition that has ended holds back nothing once it is empty.
+        assert_eq!(partition_floor(9, None, Some(9), true), InputFloor::Done);
+        assert_eq!(partition_floor(5, Some(7), Some(9), true), key(7));
+    }
+
+    /// When the timestamps in a partition go backward, the messages after the
+    /// backward step rank with the higher timestamp before them, because the
+    /// reader can stage them only after it.
+    #[test]
+    fn partition_floor_ranks_past_backward_timestamps() {
+        // The partition read a message stamped 50, and the next one is
+        // stamped 1.
+        assert_eq!(partition_floor(50, Some(1), Some(50), false), key(50));
     }
 
     fn create_reader(
@@ -4056,6 +4257,20 @@ mod unsorted_partitions {
         DummyInputReceiver,
         Box<dyn InputReader>,
     ) {
+        create_reader_for(topic, extra_config, Relation::empty(), resume_info)
+    }
+
+    /// Like [create_reader], for a table with schema `schema`.
+    fn create_reader_for(
+        topic: &str,
+        extra_config: JsonValue,
+        schema: Relation,
+        resume_info: Option<JsonValue>,
+    ) -> (
+        Box<dyn TransportInputEndpoint>,
+        DummyInputReceiver,
+        Box<dyn InputReader>,
+    ) {
         let mut inner_config = json!({
             "topic": topic,
             "log_level": "debug",
@@ -4079,7 +4294,7 @@ mod unsorted_partitions {
             .open(
                 receiver.consumer(),
                 Box::new(DummyParser::new(&receiver)),
-                Relation::empty(),
+                schema,
                 resume_info,
             )
             .unwrap();
@@ -4122,8 +4337,8 @@ mod unsorted_partitions {
         let _kafka_resources = KafkaResources::create_topics(&[(TOPIC, 3)]);
 
         // Partition `p` gets records `10 * p` and `10 * p + 1`, so partition 0
-        // has the earliest records.  After it reads both of them, partition 0
-        // is empty, so synchronization stops.
+        // has the earliest records.  The floor rises to the timestamp of record
+        // 1, the latest in partition 0, so records 0 and 1 are read.
         let producer = TestProducer::new();
         let base = Timestamp::now().to_millis().unwrap();
         for partition in 0..3 {
@@ -4149,6 +4364,109 @@ mod unsorted_partitions {
             metadata: serde_json::to_value(&metadata).unwrap(),
         }]);
         assert_eq!(flushed_ids(&receiver), [0, 1]);
+    }
+
+    /// The reader stages the messages that the coordinator's floor admits, at
+    /// or below it, and they stay admitted, so they flush over as many steps as
+    /// the batch size requires.  Until a step flushes a message, it holds the
+    /// host's floor down.
+    #[test]
+    fn admitted_messages_flush_at_the_batch_size() {
+        use feldera_types::coordination::{InputFloor, OrderKey};
+
+        init_test_logger();
+        const TOPIC: &str = "unsorted_partitions_admitted_messages";
+        let _kafka_resources = KafkaResources::create_topics(&[(TOPIC, 2)]);
+        let producer = TestProducer::new();
+        let base = Timestamp::now().to_millis().unwrap();
+        produce(&producer, TOPIC, 0, base, 0..6);
+        produce(&producer, TOPIC, 1, base, 100..101);
+
+        let (_endpoint, receiver, reader) =
+            create_reader(TOPIC, json!({"synchronize_partitions": true}), None);
+        receiver.set_coordinated(2);
+        let floor = |id| InputFloor::Key(OrderKey::from_i64(base + id));
+        reader.set_input_floor(floor(1));
+        reader.extend();
+        receiver.expect_buffering(2);
+        reader.set_input_floor(floor(4));
+        receiver.expect_buffering(3);
+        // The host's floor stays at the oldest message that it has not
+        // flushed, even though the floor admitted it, so that the other hosts
+        // do not get ahead of it.  Message 5 is the first one not admitted.
+        let wait_for_floor = |id| {
+            let start = Instant::now();
+            while receiver.last_floor() != Some(floor(id)) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "floor is {:?}, expected {:?}",
+                    receiver.last_floor(),
+                    floor(id)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for_floor(0);
+        for (offsets, num_records, next_floor) in [(0..2, 2, 2), (2..4, 2, 4), (4..5, 1, 5)] {
+            reader.queue(false);
+            let metadata = Metadata {
+                offsets: vec![offsets, 0..0],
+                shard: None,
+                partitions: None,
+            };
+            receiver.expect(vec![ConsumerCall::Extended {
+                num_records,
+                metadata: serde_json::to_value(&metadata).unwrap(),
+            }]);
+            wait_for_floor(next_floor);
+        }
+        assert_eq!(flushed_ids(&receiver), [0, 1, 2, 3, 4]);
+    }
+
+    /// With the slack of a table's `LATENESS`, one floor admits a whole window
+    /// of messages, not only those at the floor's timestamp, so that a
+    /// distributed connector does not wait for the coordinator after each
+    /// timestamp.
+    #[test]
+    fn floor_admits_a_lateness_window() {
+        use feldera_types::coordination::{InputFloor, OrderKey};
+        use feldera_types::program_schema::{ColumnType, Field, SqlIdentifier};
+
+        init_test_logger();
+        const TOPIC: &str = "unsorted_partitions_lateness_window";
+        let _kafka_resources = KafkaResources::create_topics(&[(TOPIC, 2)]);
+        let producer = TestProducer::new();
+        let base = Timestamp::now().to_millis().unwrap();
+        produce(&producer, TOPIC, 0, base, 0..20);
+        produce(&producer, TOPIC, 1, base, 100..101);
+
+        let schema = Relation::new(
+            SqlIdentifier::new("t", false),
+            vec![
+                Field::new("ts".into(), ColumnType::timestamp(false))
+                    .with_lateness("interval '10 milliseconds'"),
+            ],
+            false,
+            BTreeMap::new(),
+        );
+        let (_endpoint, receiver, reader) =
+            create_reader_for(TOPIC, json!({"synchronize_partitions": true}), schema, None);
+        receiver.set_coordinated(100);
+        reader.set_input_floor(InputFloor::Key(OrderKey::from_i64(base)));
+        reader.extend();
+        // Records 0 to 9 are within 10 ms of the floor.
+        receiver.expect_buffering(10);
+        reader.queue(false);
+        let metadata = Metadata {
+            offsets: vec![0..10, 0..0],
+            shard: None,
+            partitions: None,
+        };
+        receiver.expect(vec![ConsumerCall::Extended {
+            num_records: 10,
+            metadata: serde_json::to_value(&metadata).unwrap(),
+        }]);
+        assert_eq!(flushed_ids(&receiver), (0..10).collect::<Vec<_>>());
     }
 
     /// Resuming from a checkpoint must give each partition its own offset.

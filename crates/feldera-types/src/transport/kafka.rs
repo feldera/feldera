@@ -167,7 +167,12 @@ pub struct KafkaInputConfig {
     ///
     /// Setting this option to `true` addresses the issue by synchronizing
     /// ingestion across partitions, ingesting records in order of their Kafka
-    /// event timestamps.
+    /// event timestamps.  The connector ingests only the records whose
+    /// timestamps are no later than the earliest of its partitions' latest
+    /// timestamps, plus the table's `LATENESS`.  A distributed
+    /// connector does the same across all of its hosts, through the multihost
+    /// coordinator.  Synchronized input can be slower, because the slowest
+    /// partition sets the pace for all of them.
     ///
     /// Pitfalls of this solution include:
     ///
@@ -190,12 +195,26 @@ pub struct KafkaInputConfig {
     ///   processed at all, because there is no way to know the timestamp for
     ///   the first event that will be added to that partition.
     ///
-    /// - In a topic with `N` nonempty partitions, at least `N - 1` events will
-    ///   always be left unprocessed (one in each of `N - 1` partitions), because
-    ///   there is no way to know the timestamp for the next event to be added to
-    ///   the partition whose events have been completely processed.
+    /// - A partition that stops receiving events holds back the events of the
+    ///   other partitions that are later than its latest event.
     #[serde(default)]
     pub synchronize_partitions: bool,
+
+    /// With `synchronize_partitions`, the number of milliseconds in one unit
+    /// of an integer column with `LATENESS` in the table, if the column's
+    /// values follow the Kafka event timestamps in those units.  For example,
+    /// set it to 1 for a column of milliseconds, or 1000 for a column of
+    /// seconds.
+    ///
+    /// The connector ingests records up to the table's `LATENESS` past the
+    /// earliest timestamp that it may still receive.  A `TIMESTAMP` or `DATE`
+    /// column's `LATENESS` is an interval, so the connector knows its length
+    /// in milliseconds, but an integer column's `LATENESS` is in the column's
+    /// own units.  Without this option, the connector does not use an integer
+    /// column's `LATENESS`, which is always safe but can make a distributed
+    /// connector ingest one timestamp at a time.
+    #[serde(default)]
+    pub lateness_unit_ms: Option<u64>,
 
     /// Drop incoming messages whose Kafka headers do not satisfy this filter.
     ///
@@ -233,6 +252,7 @@ impl KafkaInputConfig {
             include_offset: None,
             include_topic: None,
             synchronize_partitions: false,
+            lateness_unit_ms: None,
             header_filter: None,
         }
     }
@@ -1026,6 +1046,8 @@ mod compat {
         include_topic: Option<bool>,
         #[serde(default)]
         synchronize_partitions: bool,
+        #[serde(default)]
+        lateness_unit_ms: Option<u64>,
         #[serde(default, with = "crate::serde_via_value")]
         header_filter: Option<super::HeaderFilter>,
     }
@@ -1108,6 +1130,7 @@ mod compat {
                 include_offset: compat.include_offset,
                 include_topic: compat.include_topic,
                 synchronize_partitions: compat.synchronize_partitions,
+                lateness_unit_ms: compat.lateness_unit_ms,
                 header_filter: compat.header_filter,
             })
         }
@@ -1141,6 +1164,7 @@ impl std::fmt::Debug for KafkaInputConfig {
             include_offset,
             include_topic,
             synchronize_partitions,
+            lateness_unit_ms,
             header_filter,
         } = self;
         f.debug_struct("KafkaInputConfig")
@@ -1163,6 +1187,7 @@ impl std::fmt::Debug for KafkaInputConfig {
             .field("include_offset", include_offset)
             .field("include_topic", include_topic)
             .field("synchronize_partitions", synchronize_partitions)
+            .field("lateness_unit_ms", lateness_unit_ms)
             .field("header_filter", header_filter)
             .finish()
     }

@@ -3563,6 +3563,22 @@ export type KafkaInputConfig = {
    * See <https://docs.feldera.com/connectors/sources/kafka#metadata> for details.
    */
   include_topic?: boolean | null
+  /**
+   * With `synchronize_partitions`, the number of milliseconds in one unit
+   * of an integer column with `LATENESS` in the table, if the column's
+   * values follow the Kafka event timestamps in those units.  For example,
+   * set it to 1 for a column of milliseconds, or 1000 for a column of
+   * seconds.
+   *
+   * The connector ingests records up to the table's `LATENESS` past the
+   * earliest timestamp that it may still receive.  A `TIMESTAMP` or `DATE`
+   * column's `LATENESS` is an interval, so the connector knows its length
+   * in milliseconds, but an integer column's `LATENESS` is in the column's
+   * own units.  Without this option, the connector does not use an integer
+   * column's `LATENESS`, which is always safe but can make a distributed
+   * connector ingest one timestamp at a time.
+   */
+  lateness_unit_ms?: number | null
   log_level?: KafkaLogLevel | null
   oauth_provider?: KafkaOauthProvider | null
   /**
@@ -3624,7 +3640,12 @@ export type KafkaInputConfig = {
    *
    * Setting this option to `true` addresses the issue by synchronizing
    * ingestion across partitions, ingesting records in order of their Kafka
-   * event timestamps.
+   * event timestamps.  The connector ingests only the records whose
+   * timestamps are no later than the earliest of its partitions' latest
+   * timestamps, plus the table's `LATENESS`.  A distributed
+   * connector does the same across all of its hosts, through the multihost
+   * coordinator.  Synchronized input can be slower, because the slowest
+   * partition sets the pace for all of them.
    *
    * Pitfalls of this solution include:
    *
@@ -3647,10 +3668,8 @@ export type KafkaInputConfig = {
    * processed at all, because there is no way to know the timestamp for
    * the first event that will be added to that partition.
    *
-   * - In a topic with `N` nonempty partitions, at least `N - 1` events will
-   * always be left unprocessed (one in each of `N - 1` partitions), because
-   * there is no way to know the timestamp for the next event to be added to
-   * the partition whose events have been completely processed.
+   * - A partition that stops receiving events holds back the events of the
+   * other partitions that are later than its latest event.
    */
   synchronize_partitions?: boolean
   /**
@@ -3672,6 +3691,8 @@ export type KafkaInputConfig = {
     | boolean
     | null
     | boolean
+    | null
+    | number
     | null
     | KafkaLogLevel
     | null

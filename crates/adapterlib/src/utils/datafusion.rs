@@ -559,6 +559,56 @@ pub fn timestamp_order_key(timestamp_column: &Field, raw: &str) -> Result<OrderK
     }
 }
 
+/// Returns the length, in milliseconds, of `lateness`, the `LATENESS` of a
+/// `TIMESTAMP` or `DATE` column as the program schema gives it, such as
+/// `INTERVAL '1' HOUR`.
+///
+/// DataFusion evaluates the expression, on a thread of its own, so that this
+/// works whether or not the caller runs in an async runtime.
+///
+/// An interval in months or years has no one length, so this returns the
+/// shortest that the waterline can subtract.  It counts the months from
+/// 2097-02-01: a run of months that starts in February is no longer than any
+/// other run of as many months, and the next February 29 is in 2104, because
+/// 2100 is not a leap year.  No run of months goes longer without a leap day,
+/// so the run has as few leap days as any run of that length can have.
+pub fn lateness_millis(lateness: &str) -> Result<i64, AnyError> {
+    const BASE: &str = "timestamp '2097-02-01 00:00:00'";
+    evaluate_lateness(
+        lateness,
+        &format!(
+            "select cast((cast({BASE} + {lateness} as bigint) - cast({BASE} as bigint)) / 1000000 as string)"
+        ),
+    )
+}
+
+/// Returns the value of `lateness`, the `LATENESS` of an integer column as the
+/// program schema gives it, such as `60000`.  It is in the column's own units.
+pub fn integer_lateness(lateness: &str) -> Result<i64, AnyError> {
+    evaluate_lateness(
+        lateness,
+        &format!("select cast(cast(({lateness}) as bigint) as string)"),
+    )
+}
+
+/// Runs `query`, which evaluates `lateness` to an integer, on a thread of its
+/// own, so that this works whether or not the caller runs in an async
+/// runtime.
+fn evaluate_lateness(lateness: &str, query: &str) -> Result<i64, AnyError> {
+    let raw = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()?
+                    .block_on(execute_singleton_query(&SessionContext::new(), query))
+            })
+            .join()
+            .map_err(|_| anyhow!("evaluating LATENESS {lateness} panicked"))?
+    })?;
+    raw.parse()
+        .map_err(|_| anyhow!("cannot read '{raw}' as the value of LATENESS {lateness}"))
+}
+
 /// Check that the `timestamp` field has one of supported types.
 pub fn validate_timestamp_type(
     endpoint_name: &str,
@@ -669,6 +719,69 @@ mod tests {
         .await
         .unwrap();
         timestamp_order_key(&ts_column(column_type), &raw).unwrap()
+    }
+
+    /// The length of a `LATENESS` is in milliseconds, for the interval forms
+    /// that the SQL compiler writes.  It works inside an async runtime too.
+    #[tokio::test]
+    async fn lateness_has_a_length_in_milliseconds() {
+        for (lateness, millis) in [
+            ("INTERVAL '1' HOUR", 3_600_000),
+            ("INTERVAL '10' SECOND", 10_000),
+            ("interval '10 days'", 864_000_000),
+            ("INTERVAL '1' MONTH", 28 * 86_400_000),
+            ("INTERVAL '1' YEAR", 365 * 86_400_000),
+        ] {
+            assert_eq!(
+                super::lateness_millis(lateness).unwrap(),
+                millis,
+                "{lateness}"
+            );
+        }
+        assert!(super::lateness_millis("not an interval").is_err());
+        assert_eq!(super::integer_lateness("60000").unwrap(), 60_000);
+        assert!(super::integer_lateness("INTERVAL '1' HOUR").is_err());
+    }
+
+    /// For intervals in months and years, the length is the shortest that
+    /// the interval can have anywhere in the calendar: the brute-force
+    /// minimum over every day from 1960 to 2120, which includes 2100, a year
+    /// that is not a leap year, counting both forward and backward, as the
+    /// waterline subtracts the interval from a timestamp.
+    #[tokio::test]
+    async fn lateness_in_months_is_the_shortest_length() {
+        use chrono::{Months, NaiveDate};
+
+        let days = |months: u32| {
+            let mut min = i64::MAX;
+            let mut date = NaiveDate::from_ymd_opt(1960, 1, 1).unwrap();
+            let end = NaiveDate::from_ymd_opt(2120, 1, 1).unwrap();
+            while date < end {
+                let forward = date.checked_add_months(Months::new(months)).unwrap();
+                let backward = date.checked_sub_months(Months::new(months)).unwrap();
+                min = min
+                    .min((forward - date).num_days())
+                    .min((date - backward).num_days());
+                date = date.succ_opt().unwrap();
+            }
+            min
+        };
+        for months in 1..=120 {
+            let expected = days(months) * 86_400_000;
+            assert_eq!(
+                super::lateness_millis(&format!("INTERVAL '{months}' MONTH")).unwrap(),
+                expected,
+                "{months} months"
+            );
+            if months % 12 == 0 {
+                assert_eq!(
+                    super::lateness_millis(&format!("INTERVAL '{}' YEAR", months / 12)).unwrap(),
+                    expected,
+                    "{} years",
+                    months / 12
+                );
+            }
+        }
     }
 
     /// Range ends map to keys that are the values in the documented units.
