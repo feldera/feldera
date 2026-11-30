@@ -523,6 +523,14 @@ fn scalar_projection_stream_ids_match_the_reference() {
     // Each ID comes from the map closure in the direct incremental Java circuit.
     let cases = [
         (
+            "CREATE FUNCTION f(n BIGINT) RETURNS TIMESTAMP(3) AS (TIMESTAMPADD(MILLISECOND,n,TIMESTAMP '1970-01-01 00:00:00')); CREATE TABLE t(i BIGINT); CREATE VIEW v AS SELECT f(i) AS ts FROM t;",
+            "ccd7d0f96c4c915e758a9a85dccbe8fe02255e96d7a9fce67bfc132a4e0c78c7",
+        ),
+        (
+            "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i, CAST(0 AS DECIMAL(4,2)) AS z, -12.300 AS d, 1000.00 AS k, 0.0000001 AS e FROM t;",
+            "a32cd57c084569097df9c4c67f60c0ac0720a0e81c2dab063beabcdfdcff258f",
+        ),
+        (
             "CREATE TABLE t(s VARCHAR, i BIGINT NOT NULL, v DECIMAL(7,3), d DATE);
              CREATE VIEW vv AS SELECT CAST(s AS INTEGER) AS c1, CAST(i AS VARCHAR(9)) AS c2,
              CAST(v AS DECIMAL(4,2)) AS c3, CAST(d AS VARCHAR) AS c4 FROM t;",

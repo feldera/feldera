@@ -1,6 +1,7 @@
 //! The deployed compiler hashes the exact whitespace of its Rust expression printer.
 mod control;
 mod scalar;
+mod temporal;
 
 use crate::{expression::Printer, text, types::rust_type};
 use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, Node, NodeId, TypeKind};
@@ -228,6 +229,9 @@ pub(super) fn render(
                 out.push_str(aggregation);
             }
         }
+        Expr::TimeAddSub | Expr::TimestampLiteral | Expr::ShortIntervalLiteral => {
+            return temporal::render(edit, node, kind, depth, out);
+        }
         Expr::Binary
         | Expr::Unary
         | Expr::Cast
@@ -273,7 +277,13 @@ pub(super) fn render(
                 }
             }
         }
-        Expr::Apply => {
+        Expr::Apply | Expr::ApplyMethod => {
+            if kind == Expr::ApplyMethod {
+                if !child("self", depth, out)? {
+                    return Ok(false);
+                }
+                out.push('.');
+            }
             if !child("function", depth, out)? {
                 return Ok(false);
             }
@@ -341,6 +351,7 @@ pub(super) fn render(
         | Expr::I32Literal
         | Expr::I64Literal
         | Expr::I128Literal
+        | Expr::DecimalLiteral
         | Expr::USizeLiteral
         | Expr::StringLiteral => {
             out.push_str(&Printer::new(edit.circuit()).expression(id)?);

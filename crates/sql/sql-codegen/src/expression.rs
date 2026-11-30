@@ -36,6 +36,44 @@ fn argument_suffix(ty: &Node) -> Result<&'static str, Error> {
     Ok(if nullable(ty)? { "N" } else { "_" })
 }
 
+fn decimal_literal(node: &Node, ty: &Node) -> Result<String, Error> {
+    let parameter = |field| {
+        ty.data(field)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::new(format!("missing decimal {field}")))
+    };
+    let precision = parameter("precision")?;
+    let scale = parameter("scale")?;
+    let (digits, input_scale) = feldera_sql_expr::decimal_literal_parts(node)?;
+    // BigDecimal.stripTrailingZeros() canonicalizes zero to scale 0.
+    let (digits, exponent) = if digits == "0" {
+        ("0", 0)
+    } else {
+        let trimmed = digits.trim_end_matches('0');
+        let zeros = (digits.len() - trimmed.len()) as i64;
+        let exponent = input_scale
+            .checked_sub(zeros)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| Error::new("decimal literal scale out of range"))?;
+        (trimmed, exponent)
+    };
+    let value = feldera_sql_ir::numeric_text::decimal_text(digits, i64::from(exponent));
+    Ok(format!(
+        "SqlDecimal::<{precision}, {scale}>::new({digits}i128, {exponent}).expect(\"Could not convert {value} to DECIMAL({precision}, {scale})\")"
+    ))
+}
+
+pub(super) fn literal_micros(node: &Node) -> Result<Option<i64>, Error> {
+    node.data("runtimeMicros")
+        .or_else(|| node.data("value"))
+        .map(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.parse().ok())
+                .ok_or_else(|| Error::new("invalid microsecond literal"))
+        })
+        .transpose()
+}
+
 fn runtime_name(circuit: &Circuit, id: NodeId) -> Result<String, Error> {
     let ty = node(circuit, id)?;
     Ok(format!("{}{}", runtime_base(ty)?, suffix(ty)?))
@@ -236,13 +274,9 @@ impl Printer<'_> {
                 None => self.null_literal(ty_id),
             },
             Expr::TimestampLiteral | Expr::ShortIntervalLiteral => {
-                let Some(v) = n.data("runtimeMicros").or_else(|| n.data("value")) else {
+                let Some(micros) = literal_micros(n)? else {
                     return self.null_literal(ty_id);
                 };
-                let micros = v
-                    .as_i64()
-                    .or_else(|| v.as_str()?.parse::<i64>().ok())
-                    .ok_or_else(|| Error::new("invalid microsecond literal"))?;
                 let name = if kind == Expr::TimestampLiteral {
                     "Timestamp"
                 } else {
@@ -267,17 +301,7 @@ impl Printer<'_> {
                         quoted_literal(text(n, "value")?)
                     ),
                     Expr::StrLiteral => format!("{:?}", text(n, "value")?),
-                    Expr::DecimalLiteral => {
-                        let precision = ty
-                            .data("precision")
-                            .and_then(|n| n.as_u64())
-                            .ok_or_else(|| Error::new("missing decimal precision"))?;
-                        let scale = ty
-                            .data("scale")
-                            .and_then(|n| n.as_u64())
-                            .ok_or_else(|| Error::new("missing decimal scale"))?;
-                        format!("{:?}.parse::<SqlDecimal<{precision}, {scale}>>().expect(\"decimal literal\")", text(n,"value")?)
-                    }
+                    Expr::DecimalLiteral => decimal_literal(n, ty)?,
                     _ => {
                         let v = value
                             .as_i64()

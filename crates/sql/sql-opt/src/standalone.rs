@@ -84,6 +84,7 @@ pub fn lower_classic_circuit(
 }
 
 fn nested_snapshot(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<Circuit, Error> {
+    let circuit = crate::inline_udfs(circuit, next)?;
     let circuit = system::system_inputs(circuit, next, all_tables)?;
     let circuit = match resolve_view_references(&circuit)? {
         ViewResolution::Valid(plan) => plan.apply(circuit, next)?,

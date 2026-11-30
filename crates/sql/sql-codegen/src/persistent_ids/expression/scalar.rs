@@ -31,6 +31,7 @@ pub(super) fn render(
                     | "ADD"
                     | "SUB"
                     | "MUL"
+                    | "MUL_INTERVAL"
                     | "DIV"
                     | "MOD"
             ) || edit.type_kind(input_type("left")?)? == TypeKind::Tuple

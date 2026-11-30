@@ -9,6 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+chrono = { workspace = true, features = ["alloc"] }
 feldera-sql-opt = { path = "../sql-opt" }
 feldera-sql-expr = { path = "../sql-expr" }
 feldera-sql-ir = { path = "../sql-ir" }
