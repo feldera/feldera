@@ -11,7 +11,24 @@ from urllib.request import Request, urlopen
 import uuid
 
 
-def replay(executable, fixture, directory, timeout=120):
+DEFAULT_REPLAY_CLOCK = "2024-07-16T00:00:00Z"
+
+
+def checked_rows(rows, columns):
+    if columns is not None:
+        if not isinstance(columns, list) or not columns or not all(isinstance(c, str) for c in columns):
+            raise ValueError("expected_columns must list one or more column names for each selected view")
+        projected = []
+        for update in rows:
+            [(operation, record)] = update.items()
+            projected.append({operation: {column: record[column] for column in columns}})
+        rows = projected
+    return sorted(rows, key=lambda row: json.dumps(row, sort_keys=True))
+
+
+def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLOCK):
+    if timeout <= 0:
+        raise ValueError("Pipeline replay timeout must be positive")
     directory.mkdir()
     steps = json.loads(fixture.read_bytes())
     if not steps or not any(rows for step in steps for rows in step["expected"].values()):
@@ -24,7 +41,8 @@ def replay(executable, fixture, directory, timeout=120):
         for i, (name, path) in enumerate(paths.items())
     }
     config = directory / "config.json"
-    config.write_text(json.dumps({"workers": 1, "clock_resolution_usecs": None, "outputs": outputs}))
+    config.write_text(json.dumps({"workers": 1, "dev_tweaks": {"now_offset": clock, "now_http_driven": True},
+                                 "outputs": outputs}))
     transcript = []
     with ExitStack() as stack:
         log = stack.enter_context((directory / "server.log").open("xb"))
@@ -67,13 +85,18 @@ def replay(executable, fixture, directory, timeout=120):
                 token = request(f"/ingress/{table}?format=json&array=true&update_format=insert_delete", body)["token"]
                 status = "/completion_status?" + urlencode({"token": token})
                 wait_for(lambda: request(status)["status"] == "complete")
-                rows = {name: sorted((json.loads(line) for line in stream),
-                                     key=lambda row: json.dumps(row, sort_keys=True)) for name, stream in files.items()}
-                expected = {name: sorted(step["expected"].get(name, []), key=lambda row: json.dumps(row, sort_keys=True))
-                            for name in names}
+                rows = {name: checked_rows([json.loads(line) for line in stream], None)
+                        for name, stream in files.items()}
                 transcript.append(rows)
-                if rows != expected:
-                    raise ValueError(f"Replay step {index} produced {rows}, expected {expected}")
+                (directory / "transcript.json").write_text(json.dumps(transcript, indent=2) + "\n")
+                columns = step.get("expected_columns", {})
+                if set(columns) - step["expected"].keys():
+                    raise ValueError(f"Replay step {index} selects columns for a view without expected updates")
+                for name in names:
+                    actual = checked_rows(rows[name], columns[name]) if name in columns else rows[name]
+                    expected = checked_rows(step["expected"].get(name, []), None)
+                    if actual != expected:
+                        raise ValueError(f"Replay step {index} for {name} produced {actual}, expected {expected}")
         finally:
             proc.terminate()
             try:
@@ -81,5 +104,4 @@ def replay(executable, fixture, directory, timeout=120):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-    (directory / "transcript.json").write_text(json.dumps(transcript, indent=2) + "\n")
     return transcript

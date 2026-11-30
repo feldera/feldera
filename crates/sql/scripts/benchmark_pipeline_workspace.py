@@ -11,7 +11,7 @@ import time
 
 from benchmark_classic_build import build
 from compile_bound_gen2 import CompilationProfile
-from replay_pipeline import replay
+from replay_pipeline import DEFAULT_REPLAY_CLOCK, replay
 from run_determinism import classpath_digest, file_digest
 
 
@@ -48,6 +48,8 @@ def measure(args, side, trial):
 def benchmark(args):
     if args.pairs < 1:
         raise ValueError("--pairs must be positive")
+    if args.replay_timeout <= 0:
+        raise ValueError("--replay-timeout must be positive")
     if args.udf_toml and not args.udf:
         raise ValueError("--udf-toml requires --udf")
     args.output.mkdir()
@@ -60,6 +62,8 @@ def benchmark(args):
         "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
         "java": subprocess.run([args.java, "-version"], capture_output=True, text=True, check=True).stderr,
         "host": platform.platform(), "cargo_profile": args.profile, "pairs": args.pairs,
+        "replay_timeout_seconds": args.replay_timeout,
+        "replay_clock": args.replay_clock,
         "shared_build_dir": str(args.build_target.resolve()),
         "optimizer": {"java": "classic", "rust": "standalone physical lowering"},
         "scope": "incremental SQL through code generation and linking of every pipeline crate",
@@ -73,12 +77,13 @@ def benchmark(args):
         order = ["java", "rust"] if index % 2 == 0 else ["rust", "java"]
         for side in order:
             builds[side], schemas[side] = measure(args, side, trial)
-        if schemas["java"] != schemas["rust"]:
-            raise ValueError(f"Public schemas differ. See {trial}")
         if builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
             raise ValueError(f"Runtime package versions or features differ. See {trial}")
-        transcripts = [replay(Path(builds[side]["executable"]), args.replay, trial / side / "replay")
+        transcripts = [replay(Path(builds[side]["executable"]), args.replay, trial / side / "replay",
+                              timeout=args.replay_timeout, clock=args.replay_clock)
                        for side in order]
+        if schemas["java"] != schemas["rust"]:
+            raise ValueError(f"Public schemas differ. See {trial}")
         if transcripts[0] != transcripts[1]:
             raise ValueError(f"Runtime output differs. See {trial}")
         records.append({"order": order, "builds": builds})
@@ -97,6 +102,10 @@ if __name__ == "__main__":
     parser.add_argument("--udf", type=Path, help="implementations installed in both generated workspaces")
     parser.add_argument("--udf-toml", type=Path, help="pipeline manager UDF dependency declarations")
     parser.add_argument("--replay", type=Path, required=True, help="JSON transactions and expected connector updates")
+    parser.add_argument("--replay-timeout", type=int, default=120, metavar="SECONDS",
+                        help="deadline for pipeline startup or an individual transaction (default 120 seconds)")
+    parser.add_argument("--replay-clock", default=DEFAULT_REPLAY_CLOCK, metavar="TIMESTAMP",
+                        help="fixed RFC 3339 value of NOW() during both runtime replays")
     parser.add_argument("--build-target", type=Path, required=True, help="shared Cargo build cache for runtime crates")
     parser.add_argument("--pairs", type=int, default=1)
     parser.add_argument("--profile", choices=["dev", "release", "optimized", "unoptimized", "optimized_symbols"],
