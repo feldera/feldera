@@ -4,6 +4,39 @@ These experiments compare direct Java compilation with compiler stages split
 across Java and Rust. P3 requires hybrid p95 latency of at most 1.2× direct
 Java p95 on representative workloads.
 
+## Standalone classic Rust code generation
+
+Build the compiler and emit a DBSP circuit with typed input and output handles.
+The single `sql2dbsp` process parses and binds the SQL, lowers its relational
+plan, optimizes the in-memory circuit and writes Rust source to standard output.
+
+```sh
+cargo build --locked --release -p sql2dbsp
+target/release/sql2dbsp --emit-rust-handles ../WORKER.sql > circuit.rs
+```
+
+To time that process, give the benchmark an unused output directory. It keeps
+each generated source file, compiler log, artifact digest and elapsed time.
+For a first run of a large program use one sample to check the artifact size
+before choosing a repetition count.
+
+```sh
+python3 crates/sql/scripts/benchmark_rust_handles.py ../WORKER.sql \
+    .bench-results/worker-source --warmups 0 --samples 1
+```
+
+Add `--classpath "$CLASSPATH"` to measure the Java compiler's `--handles`
+mode on the same input. Add `--build-target /path/to/cargo-cache` to warm the
+shared runtime dependencies and link a fresh release executable for each
+sample. SQL-defined functions are part of the generated source. Supply
+`--udf /path/to/udf.rs` when linking a program that declares external
+functions. Their required signatures are available with
+`sql2dbsp --emit-udf-stubs FILE`.
+
+The source and linked-cycle measurements cover the classic typed-handle API.
+The executable constructs a circuit when run. The timer ends when the linker
+finishes. The hybrid and Gen-2 comparisons below use separate compiler paths.
+
 ## Repeated Nexmark queries, 2026-11-29
 
 Each copy declares three independent input tables and runs Q1, Q2, Q3, Q4,

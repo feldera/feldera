@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Measure fresh SQL-to-DBSP Rust source generation and optionally link the circuit."""
+
+import argparse
+import json
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import time
+
+from benchmark_java_baseline import latency
+from run_determinism import classpath_digest
+from run_p2_runtime import create_test_project, file_hash
+
+
+def timed(command, log, *, stdout=None):
+    start = time.perf_counter_ns()
+    subprocess.run(command, stdout=log if stdout is None else stdout, stderr=log, check=True)
+    return time.perf_counter_ns() - start
+
+
+def warm_dependencies(target, directory):
+    directory.mkdir()
+    create_test_project(directory, "handles_dependencies")
+    (directory / "src" / "lib.rs").touch()
+    with (directory / "cargo.log").open("xb") as log:
+        subprocess.run(["cargo", "build", "--release", "--offline", "--locked", "--lib",
+                        "--manifest-path", directory / "Cargo.toml", "--target-dir", target],
+                       stdout=log, stderr=log, check=True)
+
+
+def link(directory, package, target):
+    manifest = (directory / "Cargo.toml").resolve()
+    messages = directory / "cargo.jsonl"
+    with messages.open("xb") as records, (directory / "cargo.log").open("xb") as log:
+        elapsed = timed(["cargo", "build", "--release", "--offline", "--locked", "--bin", package,
+                         "--manifest-path", manifest, "--target-dir", target,
+                         "--message-format=json-render-diagnostics"], log, stdout=records)
+    built = set()
+    dependencies = 0
+    executable = None
+    with messages.open() as records:
+        for line in records:
+            record = json.loads(line)
+            if record["reason"] != "compiler-artifact":
+                continue
+            if Path(record["manifest_path"]) == manifest:
+                if record["fresh"]:
+                    raise ValueError(f"Cargo reused the generated {record['target']['kind']}")
+                built.update(record["target"]["kind"])
+                if record["executable"]:
+                    executable = Path(record["executable"])
+            elif not record["fresh"]:
+                dependencies += 1
+    if built != {"lib", "bin"} or executable is None or not executable.is_file():
+        raise ValueError(f"Incomplete build of {package}")
+    return {"link_cycle_ns": elapsed, "rebuilt_dependencies": dependencies,
+            "executable": str(executable), "lock_sha256": file_hash(directory / "Cargo.lock")}
+
+
+def trial(args, mode, directory, package):
+    directory.mkdir()
+    if args.build_target:
+        create_test_project(directory, package)
+        src = directory / "src"
+        if args.udf:
+            shutil.copyfile(args.udf, src / "udf.rs")
+        else:
+            (src / "udf.rs").touch()
+        (src / "main.rs").write_text(
+            f"fn main() {{ let _ = {package}::circuit(1usize.into()).unwrap(); }}\n"
+        )
+    else:
+        src = directory
+    rust = src / "lib.rs"
+    with (directory / "compiler.log").open("xb") as log:
+        if mode == "rust":
+            with rust.open("xb") as output:
+                elapsed = timed([args.driver, "--emit-rust-handles", args.source], log, stdout=output)
+        else:
+            elapsed = timed(["java", "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
+                             "--handles", "-o", rust, args.source], log)
+    size = rust.stat().st_size
+    if not size:
+        raise ValueError(f"{mode} produced an empty {rust}")
+    record = {"mode": mode, "source_ns": elapsed, "rust_bytes": size,
+              "rust_sha256": file_hash(rust)}
+    if args.build_target:
+        record.update(link(directory, package, args.build_target))
+        record["total_ns"] = elapsed + record["link_cycle_ns"]
+    return record
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path, help="new directory for samples and generated code")
+    parser.add_argument("--driver", type=Path, default=Path("target/release/sql2dbsp"))
+    parser.add_argument("--classpath", help="also measure direct Java --handles on the same SQL")
+    parser.add_argument("--build-target", type=Path, help="link fresh executables using this Cargo cache")
+    parser.add_argument("--udf", type=Path, help="external function implementations to compile as udf.rs")
+    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--warmups", type=int, default=1)
+    args = parser.parse_args()
+    if args.samples < 1 or args.warmups < 0:
+        parser.error("specify positive samples and nonnegative warmups")
+    if args.udf and not args.build_target:
+        parser.error("--udf is used with --build-target")
+    args.output.mkdir(parents=True, exist_ok=False)
+    profile = {"source_sha256": file_hash(args.source), "driver_sha256": file_hash(args.driver),
+               "platform": platform.platform(), "revision": subprocess.check_output(
+                   ["git", "rev-parse", "HEAD"], text=True).strip(),
+               "warmups": args.warmups, "samples": args.samples, "engine": "classic typed handles"}
+    if args.build_target:
+        profile["rustc"] = subprocess.check_output(["rustc", "-Vv"], text=True).strip()
+        profile["cargo_cache"] = str(args.build_target.resolve())
+        warm_dependencies(args.build_target, args.output / "dependencies")
+        if args.udf:
+            profile["udf_sha256"] = file_hash(args.udf)
+    modes = ["rust"]
+    if args.classpath:
+        profile["classpath"] = classpath_digest(args.classpath)
+        profile["java_version"] = subprocess.check_output(
+            ["java", "-version"], stderr=subprocess.STDOUT, text=True).strip()
+        modes.append("java")
+    (args.output / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
+    measured = []
+    with (args.output / "samples.jsonl").open("x") as samples:
+        for index in range(args.samples + args.warmups):
+            for mode in modes if index % 2 == 0 else reversed(modes):
+                name = f"{mode}_{index:03d}"
+                record = trial(args, mode, args.output / name, f"handles_{name}")
+                record.update(sample=index, warmup=index < args.warmups)
+                print(json.dumps(record), file=samples, flush=True)
+                if not record["warmup"]:
+                    measured.append(record)
+    summary = {
+        mode: {metric: latency([r[metric] / 1e9 for r in measured if r["mode"] == mode])
+               for metric in (["source_ns", "total_ns"] if args.build_target else ["source_ns"])}
+        for mode in modes
+    }
+    (args.output / "complete.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
