@@ -44,6 +44,26 @@ at compiler launch and stops when Cargo exits after linking. The benchmark
 hashes the generated source after that interval. The hybrid and Gen-2
 comparisons below use separate compiler paths.
 
+## Standalone Cranelift compilation
+
+The release driver lowers the SQL in memory, emits native row kernels with
+Cranelift, and invokes the host linker to publish a shared library. The
+library contains the physical DBSP graph, SQL function signatures, and
+machine code. The host loads it with `feldera_sql_native::runtime::Program::load`.
+Functions declared without SQL bodies are imports. Bind their implementations
+with `Program::bind_external` before running data that calls them.
+
+```sh
+cargo build --locked --release -p sql2dbsp
+python3 crates/sql/scripts/benchmark_rust_handles.py ../WORKER.sql \
+    .bench-results/worker-native --backend cranelift --warmups 0 --samples 1
+```
+
+Each sample measures compiler launch through publication of the linked library.
+The benchmark records elapsed time, peak compiler RSS, and the library path,
+size, and SHA-256. Loading the library and starting DBSP are separate operations.
+For direct compilation, run `sql2dbsp --emit-native LIBRARY FILE`.
+
 ## Repeated Nexmark queries, 2026-11-29
 
 Each copy declares three independent input tables and runs Q1, Q2, Q3, Q4,

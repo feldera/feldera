@@ -34,12 +34,19 @@ Path prefixes used in this document:
 | What does Calcite supply that must be replaced? | Parser, validator (name resolution, overloads, implicit casts, type derivation), SqlToRel, the plan builder and Rex utilities, sub-query removal and decorrelation, 63 stock rewrite rules, metadata queries, RexSimplify, constant folding, and three serializers (types, plans, Rex to SQL text). Feldera code holds only copies of the convertlet table and of 3 rule classes (4.5k lines). |
 | Is DataFusion the right base? | The plan uses A, a Feldera-owned binder on sqlparser-rs. Spike D1 tested H, which used DataFusion `SqlToRel` with Feldera relational IR, and stopped with incomplete coverage. Section 3. |
 | How to migrate? | Strangler pattern on the circuit IR JSON that exists today. Three parallel tracks: a mechanical port of the mid-end (structural oracle per pass), a new front end (oracle: verdict, schema, type probes, run-time results), and a new native back end with Cranelift (oracle: run-time results). |
-| What does the back end generate? | Track N targets native code through Cranelift for a prebuilt pipeline binary (section 4.2). For classic compilation benchmarks, the standalone Rust compiler generates a DBSP circuit with typed handles for Cargo and rustc. Existing production pipelines use the Java back end. |
+| What does the back end generate? | Track N targets native code through Cranelift for a prebuilt pipeline binary (section 4.2). For classic compilation benchmarks, the standalone Rust compiler can link a Cranelift shared library or generate Rust source with typed DBSP handles for Cargo and rustc. Existing production pipelines use the Java back end. |
 | Source scope | The compiler has about 118k lines of main Java outside the back end. The rewrite also replaces the Calcite behavior Feldera uses and adds the native back end and its engine parts. |
 | First step | Phase 0 in two parts. P0a: test corpus export, seam flags in the Java compiler, spikes 0, 1, 2, 3, 10, N1, N2, then a go or no-go review for the mid-end track and for the native back end. P0b, in parallel: spikes 4, 5, 5b, 6, 7, 9, 11, D1, then a go or no-go review for the front end. Spike 8 follows in P1. Phase 0 has value even if the project stops. |
 | Largest risks | Type-derivation parity with Calcite (1), decorrelation coverage (2), the completeness of the JSON seam (5), persistent IDs and state at the switch (7), Rust architecture (14), the native state format (21), and the causes that removed the earlier JIT (23). See section 11. |
 
 ### Implementation progress
+
+- 2026-11-30. The standalone Cranelift backend linked the full WORKER benchmark.
+  Its library contains 3,957 machine-code kernels and a graph covering all
+  523,049 physical operators, including the four recursive circuits. The 217
+  SQL-defined functions matched classic results on the saved inputs. Five
+  functions are host imports.
+  [Benchmark commands](crates/sql/BENCHMARKS.md#standalone-cranelift-compilation)
 
 - 2026-11-30. The standalone compiler parses, binds, optimizes, and emits
   classic DBSP Rust in one process.
