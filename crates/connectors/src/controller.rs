@@ -6391,6 +6391,7 @@ impl StepTrigger {
         let next_checkpoint = if let Some(checkpoint_interval) = self.checkpoint_interval
             && coordination_request.is_none()
             && !concurrent_active
+            && !checkpoint_requested
         {
             Some(last_checkpoint.timestamp + checkpoint_interval)
         } else {
@@ -6434,7 +6435,7 @@ impl StepTrigger {
             || concurrent_active
         {
             Some(Action::Step)
-        } else if timer_expired(next_checkpoint, now) && !checkpoint_requested {
+        } else if timer_expired(next_checkpoint, now) {
             Some(Action::Checkpoint)
         } else if let Some(push) = timed_push
             && now >= push.at
