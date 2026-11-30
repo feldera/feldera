@@ -1,6 +1,7 @@
 //! Local compiler entry points for SQL source and versioned circuit checkpoints.
 
 mod checkpoint;
+mod dataflow;
 mod gen2_output;
 mod native_output;
 use sql2dbsp::diagnostics;
@@ -443,19 +444,25 @@ impl<'a> Command<'a> {
                     gen2_output::compile(lowered, Path::new(directory))?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                let (circuit, next) = lowered.into_circuit();
-                if let Self::CompileNativeBundle(directory) = self {
-                    native_output::bundle(circuit, next, Path::new(directory))?;
-                    return Ok(ExitCode::SUCCESS);
-                }
                 if let Self::CompileWorkspace(workspace, directory) = self {
-                    feldera_sql_codegen::compile_workspace(
+                    let (circuit, metadata) = lowered.into_parts();
+                    let next = metadata["next_generated_name"]
+                        .as_u64()
+                        .ok_or("missing generated name counter")?;
+                    let report = dataflow::Dataflow::from_checkpoint(metadata)?;
+                    feldera_sql_codegen::compile_workspace_with_report(
                         circuit,
                         next,
                         Path::new(directory),
                         Path::new(workspace.runtime_path),
                         workspace.crate_name,
+                        |dir, circuit| report.write(dir, &feldera_sql_opt::compact_names(circuit)?),
                     )?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let (circuit, next) = lowered.into_circuit();
+                if let Self::CompileNativeBundle(directory) = self {
+                    native_output::bundle(circuit, next, Path::new(directory))?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 if let Self::CompileNative(library) = self {

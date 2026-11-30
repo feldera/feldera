@@ -10,6 +10,7 @@ import shutil
 import subprocess
 
 from benchmark_classic_build import build
+from benchmark_json import compare_dataflow, dataflow_counts, DataflowDifference
 from benchmark_native_pipeline import build_native, replay_native
 from benchmark_rust_handles import timed
 from compile_bound_gen2 import CompilationProfile
@@ -33,8 +34,9 @@ def measure(args, side, trial):
     if side == "java":
         project = profile.circuit_output(artifacts)
         schema = artifacts / "schema.json"
+        report = ["--dataflow", artifacts / "dataflow.json"] if args.backend == "rust-workspace" else []
         command = [args.java, *args.jvm_arg, "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
-                   *profile.flags(rust=False), "--js", schema, "-o", project, args.source]
+                   *profile.flags(rust=False), "--js", schema, *report, "-o", project, args.source]
     else:
         project = artifacts / "rust"
         schema = project / "schema.json"
@@ -64,6 +66,19 @@ def observations(args, trial, side, build, schema, steps):
                   timeout=args.replay_timeout, clock=args.replay_clock, schema=schema)
 
 
+def compare_workspace_plans(trial):
+    java = trial / "java/dataflow.json"
+    rust = trial / "rust/rust/dataflow.json"
+    comparison = {"java": dataflow_counts(java), "rust": dataflow_counts(rust)}
+    try:
+        compare_dataflow(java, rust)
+        comparison["dataflow_equal"] = True
+    except DataflowDifference as difference:
+        comparison.update(dataflow_equal=False, first_difference=str(difference))
+    write_record(trial / "plan-comparison.json", comparison)
+    return comparison
+
+
 def benchmark(args):
     if args.pairs < 1:
         raise ValueError("--pairs must be positive")
@@ -72,6 +87,8 @@ def benchmark(args):
     if args.udf_toml and not args.udf:
         raise ValueError("--udf-toml requires --udf")
     native = args.backend == "cranelift"
+    if native and args.require_matching_dataflow:
+        raise ValueError("--require-matching-dataflow requires the rust-workspace backend")
     if native and args.profile != "release":
         raise ValueError("The Cranelift replay host requires --profile release")
     candidate = "cranelift" if native else "rust"
@@ -90,6 +107,7 @@ def benchmark(args):
         "replay_timeout_seconds": args.replay_timeout,
         "replay_clock": args.replay_clock,
         "shared_build_dir": str(args.build_target.resolve()),
+        "require_matching_dataflow": args.require_matching_dataflow,
         "optimizer": {"java": "classic", candidate: "standalone physical lowering"},
         "scope": ("incremental SQL through linking the Java-generated catalog server and the Cranelift UDF replay host"
                   if native else "incremental SQL through code generation and linking of every pipeline crate"),
@@ -103,6 +121,9 @@ def benchmark(args):
         order = ["java", candidate] if index % 2 == 0 else [candidate, "java"]
         for side in order:
             builds[side], schemas[side] = measure(args, side, trial)
+        result = {"order": order, "builds": builds}
+        if not native:
+            result["plans"] = compare_workspace_plans(trial)
         if not native and builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
             raise ValueError(f"Runtime package versions or features differ. See {trial}")
         if schemas["java"] != schemas[candidate]:
@@ -110,7 +131,9 @@ def benchmark(args):
         transcripts = [observations(args, trial, side, builds[side], schemas[side], steps) for side in order]
         if record_json(transcripts[0]) != record_json(transcripts[1]):
             raise ValueError(f"Runtime output differs. See {trial}")
-        records.append({"order": order, "builds": builds})
+        if args.require_matching_dataflow and not result["plans"]["dataflow_equal"]:
+            raise ValueError(f"Profiler graphs differ. See {trial / 'plan-comparison.json'}")
+        records.append(result)
         write_record(trial / "verified.json", records[-1])
     write_record(args.output / "complete.json", records)
 
@@ -136,6 +159,8 @@ if __name__ == "__main__":
     parser.add_argument("--bin-rustc-arg", action="append", default=[], metavar="ARG",
                         help="pass ARG to rustc when linking each generated server (repeatable)")
     parser.add_argument("--pairs", type=int, default=1)
+    parser.add_argument("--require-matching-dataflow", action="store_true",
+                        help="require identical Java and Rust classic profiler reports for a verified pair")
     parser.add_argument("--profile", choices=["dev", "release", "optimized", "unoptimized", "optimized_symbols"],
                         default="release")
     benchmark(parser.parse_args())

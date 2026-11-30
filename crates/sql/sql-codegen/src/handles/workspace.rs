@@ -16,10 +16,23 @@ const MAIN: &str = include_str!("workspace/main.rs.in");
 
 pub fn compile(
     circuit: Circuit,
+    next: u64,
+    output: &Path,
+    runtime: &Path,
+    name: &str,
+) -> Result<()> {
+    compile_with_report(circuit, next, output, runtime, name, |_, _| Ok(()))
+}
+
+/// Give the profiler the exact physical graph used to generate the crates.
+/// Publish the report and workspace together after both writers finish.
+pub fn compile_with_report(
+    circuit: Circuit,
     mut next: u64,
     output: &Path,
     runtime: &Path,
     name: &str,
+    report: impl FnOnce(&Path, Circuit) -> Result<()>,
 ) -> Result<()> {
     if output.exists() {
         return Err(format!("workspace output {} already exists", output.display()).into());
@@ -67,6 +80,7 @@ pub fn compile(
         .ok_or("missing public schema")?;
     let file = fs::File::create(staging.path().join("schema.json"))?;
     serde_json::to_writer(file, schema)?;
+    report(staging.path(), circuit)?;
     // Reserve the destination after the build succeeds, including for concurrent writers.
     fs::create_dir(output)?;
     fs::rename(staging.path(), output)?;

@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from benchmark_bound_gen2 import replay_diagnostic
-from benchmark_json import DiagnosticStream, compare_dataflow, compare_diagnostics
+from benchmark_json import DiagnosticStream, compare_dataflow, compare_diagnostics, dataflow_counts
 
 
 class BenchmarkReports(unittest.TestCase):
@@ -18,6 +18,21 @@ class BenchmarkReports(unittest.TestCase):
         self.reference.write_text(r'{"plans":{"v":{"x":["\"\\}["],"n":1e3}},"lines":["","𐀀"]}')
         self.candidate.write_text(r'{"lines":["","\ud800\udc00"],"plans":{"v":{"n":1e3,"x":["\"\\}["]}}}')
         compare_dataflow(self.reference, self.candidate)
+
+    def test_workload_counts_include_recursive_bodies_and_missing_ids(self):
+        self.reference.write_text('{"mir":{"s0":{"operation":"map","persistent_id":"a"},'
+                                  '"s1":{"operation":"nested","outputs":[null],'
+                                  '"s2":{"operation":"map"},"s3":{"operation":"sum","persistent_id":"b"}}}}')
+        self.assertEqual(dataflow_counts(self.reference), {
+            "operators": 3, "operations": {"map": 2, "sum": 1},
+            "operators_without_persistent_id": 1, "nested_circuits": 1,
+        })
+        self.reference.write_text('{"mir":{}}')
+        self.assertEqual(dataflow_counts(self.reference)["operators"], 0)
+        for text in ('{}', '{"mir":[]}', '{"mir":{},"mir":{}}'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.reference.write_text(text)
+                dataflow_counts(self.reference)
 
     def test_report_rejects_changed_types_duplicates_missing_entries_and_trailing_bytes(self):
         self.reference.write_text('{"mir":{"r":[0.00,false]},"lines":[]}')

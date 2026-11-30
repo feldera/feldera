@@ -305,6 +305,13 @@ fn classic_workspace_preserves_deployed_aggregate_and_array_ids() {
             wire = &wire[8 * sites..];
         }
         assert!(ids.contains(&expected), "{case}: {ids:?}");
+        let dataflow = read_json(&project.join("dataflow.json"));
+        assert_eq!(dataflow["sources"][0], query);
+        let mir = dataflow["mir"].as_object().unwrap();
+        assert_eq!(mir.len(), ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(mir[&format!("s{i}")]["persistent_id"], *id, "{case}");
+        }
     }
 }
 

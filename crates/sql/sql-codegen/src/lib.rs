@@ -5,7 +5,10 @@ mod declarations;
 mod expression;
 mod handles;
 mod native_udf;
-pub use handles::{rust_handles, workspace::compile as compile_workspace};
+pub use handles::{
+    rust_handles,
+    workspace::{compile as compile_workspace, compile_with_report as compile_workspace_with_report},
+};
 pub use native_udf::native_udf_bindings;
 mod persistent_ids;
 pub use persistent_ids::{annotate_stream_ids, HashProfile};

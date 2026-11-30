@@ -1,4 +1,4 @@
-use crate::{diagnostics, write_json};
+use crate::{dataflow::Dataflow, diagnostics, write_json};
 use feldera_sql_ir::Circuit;
 use serde_json::{json, Value};
 use std::{
@@ -13,7 +13,7 @@ use std::{
 pub(super) fn write(
     directory: &Path,
     graph: &Circuit,
-    mut metadata: Value,
+    metadata: Value,
 ) -> Result<(), Box<dyn Error>> {
     let save = |name: &str, value: &Value| -> std::io::Result<()> {
         let mut writer = BufWriter::new(File::create_new(directory.join(name))?);
@@ -31,27 +31,7 @@ pub(super) fn write(
             .data("metadata")
             .ok_or("missing public schema")?,
     )?;
-    let plan = metadata["calcite_plan"].take();
-    let lines = metadata["sources"]["lines"].take();
-    drop(metadata);
-    if !plan.is_object()
-        || !lines
-            .as_array()
-            .is_some_and(|v| v.iter().all(Value::is_string))
-    {
-        return Err("Gen-2 dataflow requires a relational plan and source lines".into());
-    }
-    let mut writer = BufWriter::new(File::create_new(directory.join("dataflow.json"))?);
-    writer.write_all(b"{\"calcite_plan\":")?;
-    serde_json::to_writer(&mut writer, &plan)?;
-    drop(plan);
-    writer.write_all(b",\"sources\":")?;
-    serde_json::to_writer(&mut writer, &lines)?;
-    drop(lines);
-    writer.write_all(b",\"mir\":")?;
-    graph.write_mir_json(&mut writer)?;
-    writer.write_all(b"}\n")?;
-    Ok(writer.flush()?)
+    Dataflow::from_checkpoint(metadata)?.write(directory, graph)
 }
 
 pub(super) fn compile(

@@ -87,6 +87,13 @@ starting Cargo. `cargo-timing.json` records each completed Cargo invocation,
 including its exit status. With separate final-link flags, its two entries
 cover the workspace libraries and the server binary respectively.
 
+For a classic pair, `plan-comparison.json` records both physical operator
+histograms, recursive circuit counts, missing persistent IDs and the first
+difference between the profiler reports. Add `--require-matching-dataflow`
+when the experiment requires identical plans, stream IDs and SQL origins.
+The build receipts also give the generated crate counts and executable sizes.
+Different code generators can give rustc different work even for identical plans.
+
 On the 64 GB Apple Silicon host, Apple's linker crashed while placing branch
 islands in the 982-crate WORKER build. LLVM's Mach-O linker linked the same
 rustc objects. Stripping local symbols and hiding Rust's mangled symbols kept

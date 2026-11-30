@@ -1,5 +1,6 @@
 """Compare compiler reports one relation, MIR node, source line or diagnostic at a time."""
 
+from collections import Counter
 from contextlib import contextmanager
 from itertools import zip_longest
 import json
@@ -152,6 +153,43 @@ def open_json(path):
                 yield JsonFile(data)
 
 
+class DataflowDifference(ValueError):
+    """Two profiler reports describe different programs or physical graphs."""
+
+
+def dataflow_counts(path):
+    operations = Counter()
+    nested = missing_ids = 0
+    names = set()
+    found_mir = False
+    with open_json(path) as report:
+        for (section, name), span in report.sections():
+            if section != "mir":
+                continue
+            if name is None:
+                if found_mir or span != b"{":
+                    raise ValueError(f"{path}: expected one MIR object")
+                found_mir = True
+                continue
+            if name in names:
+                raise ValueError(f"{path}: duplicate MIR entry {name}")
+            names.add(name)
+            pending = [artifact_json(report.data[span])]
+            while pending:
+                entry = pending.pop()
+                operation = entry["operation"]
+                if operation == "nested":
+                    nested += 1
+                    pending.extend(value for key, value in entry.items() if key not in ("operation", "outputs"))
+                else:
+                    operations[operation] += 1
+                    missing_ids += int(not entry.get("persistent_id"))
+    if not found_mir:
+        raise ValueError(f"{path}: missing MIR section")
+    return {"operators": sum(operations.values()), "operations": dict(sorted(operations.items())),
+            "operators_without_persistent_id": missing_ids, "nested_circuits": nested}
+
+
 def compare_dataflow(expected, actual):
     with open_json(expected) as left, open_json(actual) as right:
         offsets = {}
@@ -166,9 +204,9 @@ def compare_dataflow(expected, actual):
                     continue
             elif span == original:
                 continue
-            raise ValueError(f"{actual}: dataflow entry {key} differs from {expected}")
+            raise DataflowDifference(f"{actual}: dataflow entry {key} differs from {expected}")
         if offsets:
-            raise ValueError(f"{actual}: missing dataflow entry {next(iter(offsets))}")
+            raise DataflowDifference(f"{actual}: missing dataflow entry {next(iter(offsets))}")
 
 
 def compare_diagnostics(expected, actual, normalize):
