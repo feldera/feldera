@@ -108,6 +108,52 @@ fn gen2_reports_the_table_clock_and_its_consumers() {
 }
 
 #[test]
+fn gen2_prunes_unused_columns_on_both_sides_of_union_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("union.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE a(id BIGINT NOT NULL, vals BIGINT ARRAY, label VARCHAR);
+         CREATE TABLE b(id BIGINT NOT NULL, vals BIGINT ARRAY, label VARCHAR);
+         CREATE LOCAL VIEW combined AS
+         SELECT id, CASE WHEN CARDINALITY(vals) = 0 THEN NULL ELSE vals END AS vals, COALESCE(label, '') AS label FROM a
+         UNION ALL
+         SELECT id, CASE WHEN CARDINALITY(vals) = 0 THEN NULL ELSE vals END AS vals, COALESCE(label, '') AS label FROM b;
+         CREATE VIEW result AS SELECT id FROM combined;",
+    )
+    .unwrap();
+    let artifacts = temp.path().join("output");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let schema = read_json(&artifacts.join("schema.json"));
+    for table in schema["inputs"].as_array().unwrap() {
+        let unused: Vec<_> = table["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["unused"].as_bool().unwrap())
+            .collect();
+        assert_eq!(unused, [false, true, true]);
+    }
+    // Direct Java and the standalone compiler retain the same projected sum.
+    let report = read_json(&artifacts.join("dataflow.json"));
+    assert_eq!(report["mir"]["s4"]["operation"], "sum");
+    assert_eq!(
+        report["mir"]["s4"]["persistent_id"],
+        "bbba777a67979dbe068314c27863e467ac13fb6b589c2b9565bdd60e24a99440"
+    );
+}
+
+#[test]
 fn gen2_groups_extrema_on_projected_rows_and_restores_the_result_column_order() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("extrema.sql");

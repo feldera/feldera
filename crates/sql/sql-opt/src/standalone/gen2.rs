@@ -25,6 +25,8 @@ pub fn optimize_gen2(
     // creating separate incremental traces for their readers.
     let circuit = crate::remove_dead_operators(circuit, next)?;
     let circuit = crate::cse::share_for_emission(circuit, next)?;
+    let circuit = super::map_inputs::project_sums(circuit, next)?;
+    let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     let circuit = super::aggregate_inputs::narrow(circuit, next, &mut warnings)?;
     let weight_id = circuit
         .last_inner_id()

@@ -337,6 +337,20 @@ fn initial(
     Ok((source, singleton))
 }
 
+/// Whether the target integer type can represent every value of the source.
+pub(super) fn integer_range_contains(target: &Node, source: &Node) -> Result<bool, Error> {
+    let width = |n: &Node| {
+        n.data("width")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::new("missing integer width"))
+    };
+    let (from, to) = (width(source)?, width(target)?);
+    Ok(
+        (target.data("signed") == source.data("signed") && to >= from)
+            || (target.data("signed").and_then(|v| v.as_bool()) == Some(true) && to > from),
+    )
+}
+
 fn preserves_cast(edit: &CircuitEditor, node: &Node, lossless_casts: bool) -> Result<bool, Error> {
     let from = edit.expression_type(edit.expression(node.edge("source")?)?)?;
     let to = edit.type_id(node.edge("type")?)?;
@@ -344,16 +358,8 @@ fn preserves_cast(edit: &CircuitEditor, node: &Node, lossless_casts: bool) -> Re
     match (edit.type_kind(from)?, edit.type_kind(to)?) {
         (Ty::Integer, Ty::Integer) if lossless_casts => {
             let safe = matches!(text(node, "safe")?, "SqlSafe" | "UnwrapResultSafe");
-            let width = |n: &Node| {
-                n.data("width")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| Error::new("missing integer width"))
-            };
-            let (source, target) = (width(a)?, width(b)?);
-            if !safe
-                || (a.data("signed") == b.data("signed") && target >= source)
-                || (b.data("signed").and_then(|v| v.as_bool()) == Some(true) && target > source)
-            {
+            let contains = integer_range_contains(b, a)?;
+            if !safe || contains {
                 return Ok(true);
             }
         }

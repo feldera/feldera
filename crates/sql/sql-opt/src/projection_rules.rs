@@ -139,6 +139,35 @@ pub struct ProjectionPushdown {
 }
 
 impl ProjectionPushdown {
+    pub(super) fn project_inputs(
+        &self,
+        edit: &mut CircuitEditor,
+        body: NodeId,
+        site: NodeId,
+        kind: OperatorKind,
+        inputs: &[OutputPort],
+    ) -> Result<Vec<OutputPort>, Error> {
+        let output = Field::Reference(self.output.into());
+        let mut projected = Vec::with_capacity(inputs.len());
+        for &input in inputs {
+            let operator = edit.append_operator(
+                body,
+                site,
+                kind,
+                &[input],
+                [
+                    ("function", Field::Reference(self.reader.into())),
+                    ("outputType", output.clone()),
+                ],
+            )?;
+            projected.push(OutputPort {
+                operator,
+                number: 0,
+            });
+        }
+        Ok(projected)
+    }
+
     pub fn append(
         self,
         edit: &mut CircuitEditor,
@@ -167,24 +196,7 @@ impl ProjectionPushdown {
         ) {
             return Err(Error::new("operator does not admit a pushed projection"));
         }
-        let output = Field::Reference(self.output.into());
-        let mut projected = Vec::with_capacity(inputs.len());
-        for &input in inputs {
-            let operator = edit.append_operator(
-                body,
-                body,
-                map,
-                &[input],
-                [
-                    ("function", Field::Reference(self.reader.into())),
-                    ("outputType", output.clone()),
-                ],
-            )?;
-            projected.push(OutputPort {
-                operator,
-                number: 0,
-            });
-        }
+        let projected = self.project_inputs(edit, body, body, map, inputs)?;
         let (output, function) = match self.producer {
             Op::Noop => (
                 self.output,

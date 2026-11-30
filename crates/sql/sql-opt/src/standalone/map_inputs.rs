@@ -1,10 +1,14 @@
 //! Inline row projections before their single reader so that source column
 //! analysis can see through aliases and intermediate tuples.
-use crate::{compose_projection, stream_rewrites::body_members, CompositionError};
+use crate::{
+    compose_projection, is_map_projection,
+    stream_rewrites::{body_members, place_insertions},
+    CompositionError, ProjectionMode, ProjectionPushdown,
+};
 use feldera_sql_expr::{lexical_scope::push_expression_children, SimplifyWarning};
 use feldera_sql_ir::{
     Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, InnerKind, Node, NodeId,
-    OperatorKind as Op, OutputPort,
+    OperatorKind as Op, OutputPort, TypeKind,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -30,7 +34,7 @@ fn has_fallback(edit: &CircuitEditor, value: NodeId) -> Result<bool, Error> {
     ) {
         let source = edit.expression(fallback.edge("source")?)?;
         let ty = edit.expression_type(source)?;
-        // The traversal below checks that this cast changes only nullability.
+        // The traversal below also checks that this cast is lossless.
         return Ok(!edit.nullable(ty)?);
     }
     Ok(
@@ -71,6 +75,7 @@ pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<boo
             | Expr::Clone
             | Expr::Tuple
             | Expr::RawTuple
+            | Expr::Array
             | Expr::Field
             | Expr::Some
             | Expr::IsNull
@@ -79,12 +84,21 @@ pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<boo
             | Expr::StringLiteral => true,
             Expr::Unary => matches!(opcode(node), Some("NOT" | "WRAP_BOOL")),
             Expr::Binary => matches!(opcode(node), Some("COALESCE" | "EQ" | "NEQ" | "AND" | "OR")),
-            Expr::Cast => {
-                let target = edit.type_id(node.edge("type")?)?;
-                let source = edit.expression_type(edit.expression(node.edge("source")?)?)?;
-                (!edit.nullable(source)? || edit.nullable(target)?)
-                    && edit.same_type_ignoring_nullability(source, target)?
+            Expr::Apply => {
+                let name = crate::function_calls::function_name(edit.circuit(), node)?;
+                if !matches!(
+                    name.as_deref(),
+                    Some(
+                        "cardinalityVec" | "cardinalityVecN" | "cardinalityMap" | "cardinalityMapN"
+                    )
+                ) {
+                    return Ok(false);
+                }
+                // Only the argument of a collection length can fail.
+                pending.extend(node.edges("arguments")?);
+                continue;
             }
+            Expr::Cast => infallible_cast(edit, node)?,
             Expr::Unwrap => has_fallback(edit, node.edge("expression")?)?,
             kind => kind.is_numeric_literal(),
         };
@@ -94,6 +108,95 @@ pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<boo
         push_expression_children(node, &mut pending);
     }
     Ok(true)
+}
+
+fn infallible_cast(edit: &CircuitEditor, cast: &Node) -> Result<bool, Error> {
+    let source = edit.expression_type(edit.expression(cast.edge("source")?)?)?;
+    let target = edit.type_id(cast.edge("type")?)?;
+    if edit.nullable(source)? && !edit.nullable(target)? {
+        return Ok(false);
+    }
+    if edit.same_type_ignoring_nullability(source, target)? {
+        return Ok(true);
+    }
+    let from = edit.node(source.into())?;
+    let to = edit.node(target.into())?;
+    match (edit.type_kind(source)?, edit.type_kind(target)?) {
+        (TypeKind::Integer, TypeKind::Integer) => crate::lineage::integer_range_contains(to, from),
+        (TypeKind::String, TypeKind::String) => Ok(to.data("fixed").and_then(|v| v.as_bool())
+            == Some(false)
+            && to.data("precision").and_then(|v| v.as_i64()) == Some(-1)),
+        _ => Ok(false),
+    }
+}
+
+/// Project each branch of a bag sum before combining its rows. This exposes
+/// the requested columns to the branch producers. A cast that can fail must
+/// stay after the sum because equal rows with opposite weights can cancel.
+pub(super) fn project_sums(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    let members = body_members(&circuit)?;
+    let mut edit = CircuitEditor::new(circuit);
+    let mut insertions = BTreeMap::new();
+    let mut replacements = BTreeMap::new();
+    for &(body, reader) in &members {
+        let op = edit.node(reader)?;
+        if op.operator_kind() != Some(Op::Map) {
+            continue;
+        }
+        let port = op
+            .inputs()
+            .next()
+            .ok_or_else(|| Error::new("missing map input"))?;
+        let sum = edit.node(port.operator)?;
+        let Some(kind @ (Op::Sum | Op::AtomicSum | Op::Subtract)) = sum.operator_kind() else {
+            continue;
+        };
+        let inputs: Vec<_> = sum.inputs().collect();
+        let function = op.edge("function")?;
+        let output = edit.type_id(op.edge("outputType")?)?;
+        if !is_map_projection(&edit, function, ProjectionMode::Strict)?
+            || !total_projection(&edit, function)?
+        {
+            continue;
+        }
+        let pushdown = ProjectionPushdown {
+            producer: kind,
+            producer_function: None,
+            reader: edit.expression(function)?,
+            output,
+        };
+        let projected = pushdown.project_inputs(&mut edit, body, reader, Op::Map, &inputs)?;
+        let mut inserted = Vec::with_capacity(projected.len() + 1);
+        for port in &projected {
+            edit.copy_annotations(reader, port.operator)?;
+            inserted.push(port.operator);
+        }
+        // Other consumers, including recursive outputs, keep reading the original sum.
+        let summed = edit.append_operator(
+            body,
+            port.operator,
+            kind,
+            &projected,
+            [("outputType", Field::Reference(output.into()))],
+        )?;
+        edit.copy_annotations(port.operator, summed)?;
+        inserted.push(summed);
+        insertions.insert(reader, inserted);
+        replacements.insert(
+            reader,
+            OutputPort {
+                operator: summed,
+                number: 0,
+            },
+        );
+    }
+    if replacements.is_empty() {
+        return edit.finish();
+    }
+    place_insertions(&mut edit, &members, |id| {
+        insertions.get(&id).into_iter().flatten().copied()
+    })?;
+    crate::remove_dead_operators(edit.finish_forwarding(&replacements)?.circuit, next)
 }
 
 pub(super) fn fuse(
