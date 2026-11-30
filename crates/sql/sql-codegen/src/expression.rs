@@ -19,7 +19,11 @@ fn argument_suffix(ty: &Node) -> Result<&'static str, Error> {
 
 fn runtime_name(circuit: &Circuit, id: NodeId) -> Result<String, Error> {
     let ty = node(circuit, id)?;
-    let base = match ty.inner_kind() {
+    Ok(format!("{}{}", runtime_base(ty)?, suffix(ty)?))
+}
+
+fn runtime_base(ty: &Node) -> Result<String, Error> {
+    Ok(match ty.inner_kind() {
         Some(InnerKind::Type(TypeKind::Integer)) => {
             let width = ty
                 .data("width")
@@ -49,8 +53,24 @@ fn runtime_name(circuit: &Circuit, id: NodeId) -> Result<String, Error> {
                 ty.class()
             )))
         }
-    };
-    Ok(format!("{base}{}", suffix(ty)?))
+    })
+}
+
+fn cast_operand_name(ty: &Node, include_interval_units: bool) -> Result<String, Error> {
+    let mut name = runtime_base(ty)?;
+    if include_interval_units
+        && matches!(
+            ty.inner_kind(),
+            Some(InnerKind::Type(
+                TypeKind::ShortInterval | TypeKind::LongInterval
+            ))
+        )
+    {
+        name.push('_');
+        name.push_str(&identifier(text(ty, "units")?)?);
+    }
+    name.push_str(suffix(ty)?);
+    Ok(name)
 }
 
 pub(super) struct Printer<'a>(pub &'a Circuit);
@@ -329,10 +349,11 @@ impl Printer<'_> {
                 match text(n, "opcode")? {
                     "NOT" if !nullable(ty)? => Ok(format!("(!{source})")),
                     "NOT" => Ok(format!("({source}).map(|value| !value)")),
-                    "NEG" => Ok(format!(
-                        "neg_{}_({source})",
-                        runtime_name(self.0, node(self.0, n.edge("source")?)?.edge("type")?)?
-                    )),
+                    op @ ("NEG" | "IS_TRUE" | "IS_FALSE" | "IS_NOT_TRUE" | "IS_NOT_FALSE") => {
+                        let operand =
+                            runtime_name(self.0, node(self.0, n.edge("source")?)?.edge("type")?)?;
+                        Ok(format!("{}_{operand}_({source})", op.to_ascii_lowercase()))
+                    }
                     "WRAP_BOOL" => Ok(format!("wrap_bool({source})")),
                     op => Err(Error::new(format!("unsupported Rust unary opcode {op}"))),
                 }
@@ -464,9 +485,9 @@ impl Printer<'_> {
             }
             Expr::Cast => {
                 let target = only_argument(ty)?;
-                let source = node(self.0, n.edge("source")?)?.edge("type")?;
+                let source = node(self.0, node(self.0, n.edge("source")?)?.edge("type")?)?;
                 let dest = node(self.0, target)?;
-                let dims = decimal_args([dest, node(self.0, source)?])?;
+                let dims = decimal_args([dest, source])?;
                 let extra = if dest.inner_kind().is_some_and(|k| {
                     matches!(k, InnerKind::Type(TypeKind::String | TypeKind::Binary))
                 }) {
@@ -484,8 +505,9 @@ impl Printer<'_> {
                 };
                 Ok(format!(
                     "cast_to_{}_{}{dims}({}{extra})",
-                    runtime_name(self.0, target)?,
-                    runtime_name(self.0, source)?,
+                    cast_operand_name(dest, true)?,
+                    // Casting within one interval family truncates by the destination unit.
+                    cast_operand_name(source, source.class() != dest.class())?,
                     child("source")?
                 ))
             }

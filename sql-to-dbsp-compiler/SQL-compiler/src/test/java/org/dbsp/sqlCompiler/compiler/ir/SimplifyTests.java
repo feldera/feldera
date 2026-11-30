@@ -6,6 +6,9 @@ import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Simplify;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
+import org.dbsp.sqlCompiler.ir.expression.DBSPUnaryExpression;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPDecimalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPDoubleLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPIntLiteral;
@@ -14,6 +17,7 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPRealLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDecimal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDouble;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeISize;
@@ -65,6 +69,20 @@ public class SimplifyTests extends BaseSQLTests {
         DBSPExpression cast = new DBSPCastExpression(
                 CalciteObject.EMPTY, source, type, DBSPCastExpression.CastType.SqlUnsafe);
         return new Simplify(compiler).apply(cast).to(DBSPExpression.class);
+    }
+
+    @Test
+    public void testNegatedTruthPredicates() {
+        var compiler = this.testCompiler();
+        for (Boolean value : new Boolean[]{true, false, null}) {
+            for (var op : List.of(DBSPOpcode.IS_NOT_TRUE, DBSPOpcode.IS_NOT_FALSE)) {
+                var expr = new DBSPUnaryExpression(CalciteObject.EMPTY, DBSPTypeBool.INSTANCE,
+                        op, new DBSPBoolLiteral(value, true));
+                var folded = new Simplify(compiler).apply(expr).to(DBSPBoolLiteral.class);
+                boolean excluded = op == DBSPOpcode.IS_NOT_TRUE;
+                Assert.assertEquals(!Boolean.valueOf(excluded).equals(value), folded.value);
+            }
+        }
     }
 
     @Test

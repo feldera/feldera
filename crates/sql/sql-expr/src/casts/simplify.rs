@@ -88,7 +88,7 @@ impl SimplifyDefault<'_> {
             let input = match source_type {
                 Ty::String if editor.expr_kind(source)? == Expr::StringLiteral => {
                     let trimmed = text.trim_matches(|c: char| c <= ' ');
-                    use feldera_sql_source::decimal_cast::{Rounding, cast as decimal_cast};
+                    use feldera_sql_source::decimal_cast::{cast as decimal_cast, Rounding};
                     if let Err(error) = decimal_cast(trimmed, precision, scale, Rounding::HalfEven)
                     {
                         let (kind, message) = error.string_diagnostic(text, precision, scale);
@@ -241,8 +241,8 @@ fn simplify_unary(editor: &mut CircuitEditor, id: NodeId) -> Result<NodeId, Erro
                 },
                 "WRAP_BOOL" | "IS_TRUE" => value == Some(true),
                 "IS_FALSE" => value == Some(false),
-                "IS_NOT_TRUE" => value.unwrap_or(true),
-                "IS_NOT_FALSE" => !value.unwrap_or(false),
+                "IS_NOT_TRUE" => value != Some(true),
+                "IS_NOT_FALSE" => value != Some(false),
                 _ => return Ok(id),
             };
             editor.make_expr(
@@ -386,6 +386,43 @@ mod tests {
     use super::*;
     use feldera_sql_ir::Circuit;
     use serde_json::json;
+
+    #[test]
+    fn negated_truth_predicates_fold_all_three_values() -> Result<(), Error> {
+        let graph = Circuit::from_json(json!({
+            "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[]
+        }))?;
+        let root = graph.root_id();
+        let mut editor = CircuitEditor::new(graph);
+        let input = editor.bool_type(root, true)?;
+        let output = editor.bool_type(root, false)?;
+        for (value, not_true, not_false) in [
+            (Some(true), false, true),
+            (Some(false), true, false),
+            (None, true, true),
+        ] {
+            let source = editor.make_expr(
+                root,
+                Expr::BoolLiteral,
+                input,
+                value.into_iter().map(|v| ("value", Field::Data(v.into()))),
+            )?;
+            for (opcode, expected) in [("IS_NOT_TRUE", not_true), ("IS_NOT_FALSE", not_false)] {
+                let unary = editor.make_expr(
+                    root,
+                    Expr::Unary,
+                    output,
+                    [
+                        ("opcode", Field::Data(opcode.into())),
+                        ("source", Field::Reference(source.into())),
+                    ],
+                )?;
+                let result = simplify_unary(&mut editor, unary.into())?;
+                assert_eq!(editor.node(result)?.data("value"), Some(&json!(expected)));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn decimal_text_casts() -> Result<(), Error> {

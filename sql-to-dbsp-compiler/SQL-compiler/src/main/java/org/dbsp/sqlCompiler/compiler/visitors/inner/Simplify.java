@@ -648,11 +648,7 @@ public class Simplify extends ExpressionTranslator {
         } else if (expression.opcode == DBSPOpcode.IS_NOT_FALSE) {
             if (source.is(DBSPBoolLiteral.class)) {
                 DBSPBoolLiteral b = source.to(DBSPBoolLiteral.class);
-                boolean r;
-                if (b.value == null)
-                    r = true;
-                else
-                    r = !b.value;
+                boolean r = !Boolean.FALSE.equals(b.value);
                 result = new DBSPBoolLiteral(expression.getNode(), expression.getType(), r);
             } else {
                 result = this.pushIntoConditional(source, expression, result);
@@ -660,11 +656,7 @@ public class Simplify extends ExpressionTranslator {
         } else if (expression.opcode == DBSPOpcode.IS_NOT_TRUE) {
             if (source.is(DBSPBoolLiteral.class)) {
                 DBSPBoolLiteral b = source.to(DBSPBoolLiteral.class);
-                boolean r;
-                if (b.value == null)
-                    r = true;
-                else
-                    r = b.value;
+                boolean r = !Boolean.TRUE.equals(b.value);
                 result = new DBSPBoolLiteral(expression.getNode(), expression.getType(), r);
             } else {
                 result = this.pushIntoConditional(source, expression, result);

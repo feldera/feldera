@@ -56,6 +56,29 @@ fn emits_a_batch_circuit_with_sql_and_external_functions() {
 }
 
 #[test]
+fn interval_arithmetic_selects_unit_qualified_casts() {
+    let output = invoke(
+        "--emit-rust-handles",
+        "CREATE TABLE t(ts TIMESTAMP, ts2 TIMESTAMP, x INT NOT NULL, f DOUBLE NOT NULL);
+         CREATE VIEW v AS SELECT ts + INTERVAL '1' DAY * f AS d,
+             ts + INTERVAL '1' YEAR * x AS y, TIMESTAMPDIFF(DAY, ts, ts2) AS diff FROM t;",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rust = String::from_utf8(output.stdout).unwrap();
+    for function in [
+        "cast_to_ShortInterval_DAYS_ShortInterval",
+        "cast_to_LongInterval_YEARS_LongInterval",
+        "cast_to_i32N_ShortInterval_DAYSN",
+    ] {
+        assert!(rust.contains(function), "missing {function}");
+    }
+}
+
+#[test]
 fn recursive_edges_consume_deltas_inside_the_fixed_point() {
     let output = invoke("--emit-rust-handles",
         "CREATE TABLE edge(src INT NOT NULL, dst INT NOT NULL);
