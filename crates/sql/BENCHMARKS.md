@@ -81,6 +81,29 @@ python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
 For WORKER, use `udf.rs` and `udf.toml` from the same workload revision as the SQL.
 The QA workload declares two time-zone conversions and three decimal operations.
 
+On the 64 GB Apple Silicon host, Apple's linker crashed while placing branch
+islands in the 982-crate WORKER build. LLVM's Mach-O linker linked the same
+rustc objects. Stripping local symbols and hiding Rust's mangled symbols kept
+the executable within Mach-O's 32-bit file offsets. The signed executable was
+3,292,648,064 bytes. This was a recovery of the final link and does not supply
+a fresh SQL-to-executable timing.
+
+To use that linker in a fresh paired run, export an SDK that the selected LLVM
+version can read. Rust 1.99's linker worked with the installed macOS 26.5 SDK.
+Both sides build every library and use these flags for the final server binary.
+
+```sh
+export SDKROOT="$(xcrun --sdk macosx26.5 --show-sdk-path)"
+RUST_LLD="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
+python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
+    --driver target/release/sql2dbsp --classpath "$CLASSPATH" \
+    --udf "$UDF_DIR/udf.rs" --udf-toml "$UDF_DIR/udf.toml" \
+    --build-target "$CARGO_CACHE" --replay "$REPLAY" \
+    --bin-rustc-arg=-Clinker-flavor=ld64.lld \
+    --bin-rustc-arg="-Clinker=$RUST_LLD" \
+    --bin-rustc-arg='-Clink-args=-S -x -unexported_symbol __R*'
+```
+
 For a standalone Gen-2 comparison of a program that calls external functions,
 build its UDF library with the target Forge SDK. Build
 `scripts/check_forge_udf_output.rs` as an example in Forge's `udf-native`

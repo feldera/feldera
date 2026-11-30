@@ -45,7 +45,8 @@ def install_udf(src, udf, udf_toml):
         add_udf_dependencies(src.parent / "Cargo.toml", udf_toml)
 
 
-def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None, udf=None, udf_toml=None):
+def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None, udf=None, udf_toml=None,
+          bin_rustc_args=()):
     start = time.perf_counter_ns()
     work_dir = artifacts if work_dir is None else work_dir
     project = work_dir / "package"
@@ -54,7 +55,13 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         shutil.copyfile(TEMPLATE.parents[1] / "Cargo.lock", project / "Cargo.lock")
         # The manager seeds a fresh workspace with the runtime lock. Cargo adds
         # the generated, query-specific packages when resolving the workspace.
-        flags = ["--workspace"]
+        commands = [("build", ["--workspace"], [])]
+        if bin_rustc_args:
+            # Build every generated library, including any not referenced by main.
+            # Apply linker options only to the server, keeping dependency builds identical.
+            main = "feldera_pipe_sql_pipeline_main"
+            commands = [("build", ["--workspace", "--lib"], []),
+                        ("rustc", ["--locked", "-p", main, "--bin", main], ["--", *bin_rustc_args])]
         generated = {p.resolve() for p in project.glob("crates/*/Cargo.toml")}
         install_udf(project / "crates" / "feldera_pipe_sql_pipeline_globals" / "src", udf, udf_toml)
     else:
@@ -62,16 +69,21 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         for output, source in (("circuit.rs", "lib.rs"), ("stubs.rs", "stubs.rs")):
             shutil.copyfile(artifacts / output, project / "src" / source)
         flags = ["--locked", "--features", "catalog", "--bin", "sql_pipeline"]
+        commands = [("rustc", flags, ["--", *bin_rustc_args])] if bin_rustc_args else [("build", flags, [])]
         generated = {(project / "Cargo.toml").resolve()}
         if udf:
             shutil.copyfile(udf, project / "src" / "udf.rs")
     manifest = (project / "Cargo.toml").resolve()
     log = work_dir / "cargo.jsonl"
-    with log.open("xb") as stream:
-        subprocess.run(["cargo", "build", "--offline", *flags, "--profile", profile, "--manifest-path", manifest,
-                        "--target-dir", target_dir, "--message-format=json-render-diagnostics"], check=True,
-                       env={**os.environ, "CARGO_INCREMENTAL": "0",
-                            "CARGO_BUILD_BUILD_DIR": str(shared_build_dir.resolve())}, stdout=stream)
+    diagnostics = work_dir / "cargo.stderr"
+    with log.open("xb") as stream, diagnostics.open("xb") as errors:
+        for subcommand, flags, extra in commands:
+            command = ["cargo", subcommand, "--offline", *flags, "--profile", profile, "--manifest-path", manifest,
+                       "--target-dir", target_dir, "--message-format=json-render-diagnostics", *extra]
+            result = subprocess.run(command, env={**os.environ, "CARGO_INCREMENTAL": "0",
+                                    "CARGO_BUILD_BUILD_DIR": str(shared_build_dir.resolve())}, stdout=stream, stderr=errors)
+            if result.returncode:
+                raise RuntimeError(f"cargo {subcommand} exited with {result.returncode}. See {diagnostics}")
     finished = time.perf_counter_ns()
     built = set()
     executables = []
@@ -85,6 +97,9 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
                 continue
             package = Path(record["manifest_path"]).resolve()
             if package in generated:
+                if record["fresh"] and package in built:
+                    # The server consumes the libraries built by the first invocation.
+                    continue
                 if record["fresh"]:
                     raise ValueError(f"Cargo reused the measured pipeline target: {record['target']['name']}")
                 built.add(package)

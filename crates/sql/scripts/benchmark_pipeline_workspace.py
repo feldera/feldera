@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -38,8 +39,11 @@ def measure(args, side, trial):
         started = time.perf_counter_ns()
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
         compiled = time.perf_counter_ns()
-    finished, receipt = build(None, artifacts, args.build_target, trial / "linked" / side, args.profile,
-                              udf=args.udf, udf_toml=args.udf_toml)
+    try:
+        finished, receipt = build(None, artifacts, args.build_target, trial / "linked" / side, args.profile,
+                                  udf=args.udf, udf_toml=args.udf_toml, bin_rustc_args=args.bin_rustc_arg)
+    finally:
+        write_record(artifacts / "sql-timing.json", {"sql_ns": compiled - started})
     receipt.update(sql_ns=compiled - started, end_to_end_ns=finished - started, schema_sha256=file_digest(schema))
     write_record(artifacts / "build.json", receipt)
     return receipt, json.loads(schema.read_bytes())
@@ -62,6 +66,7 @@ def benchmark(args):
         "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
         "java": subprocess.run([args.java, "-version"], capture_output=True, text=True, check=True).stderr,
         "host": platform.platform(), "cargo_profile": args.profile, "pairs": args.pairs,
+        "bin_rustc_args": args.bin_rustc_arg, "sdkroot": os.environ.get("SDKROOT"),
         "replay_timeout_seconds": args.replay_timeout,
         "replay_clock": args.replay_clock,
         "shared_build_dir": str(args.build_target.resolve()),
@@ -107,6 +112,8 @@ if __name__ == "__main__":
     parser.add_argument("--replay-clock", default=DEFAULT_REPLAY_CLOCK, metavar="TIMESTAMP",
                         help="fixed RFC 3339 value of NOW() during both runtime replays")
     parser.add_argument("--build-target", type=Path, required=True, help="shared Cargo build cache for runtime crates")
+    parser.add_argument("--bin-rustc-arg", action="append", default=[], metavar="ARG",
+                        help="pass ARG to rustc when linking each generated server (repeatable)")
     parser.add_argument("--pairs", type=int, default=1)
     parser.add_argument("--profile", choices=["dev", "release", "optimized", "unoptimized", "optimized_symbols"],
                         default="release")
