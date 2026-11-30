@@ -8,8 +8,8 @@ mod type_declaration;
 
 use super::Error;
 pub(super) use column_layout::ColumnLayout;
-use column_layout::{field, field_hash, structure, Repr};
-use feldera_sql_ir::{build::CollectionType, TypeKind as CircuitType};
+use column_layout::{Repr, field, field_hash, structure};
+use feldera_sql_ir::{TypeKind as CircuitType, build::CollectionType};
 use feldera_sql_rel_model::{
     catalog::{CatalogSchema, Name},
     operators::DiagnosticSource,
@@ -17,7 +17,7 @@ use feldera_sql_rel_model::{
     statements::StatementSource,
     types::{Precision, TimeZone, TypeKind, TypeTable},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 pub(super) use type_declaration::declare_record;
 
 pub(super) struct Ids {
@@ -26,6 +26,7 @@ pub(super) struct Ids {
     operator: u64,
     relations: Vec<usize>,
     origin: u64,
+    pub(super) next_correlation: usize,
     plan: std::collections::HashMap<u32, usize>,
     singletons: std::collections::HashMap<(CircuitType, bool), u64>,
 }
@@ -64,6 +65,7 @@ impl Ids {
         Self {
             operators: Default::default(),
             inner: next(graph),
+            next_correlation: 0,
             plan,
             relations: relation_ids(program),
             singletons,
@@ -215,12 +217,19 @@ pub(super) fn name(identifier: &Name) -> Value {
 /// DBSP retains the SQL field names as well as the positional tuple layout.
 pub(super) struct RowLayout<'a> {
     schema: &'a CatalogSchema,
-    columns: Vec<(ColumnLayout, Value)>,
+    columns: Vec<PhysicalColumn<'a>>,
+}
+
+struct PhysicalColumn<'a> {
+    name: std::borrow::Cow<'a, Name>,
+    layout: ColumnLayout,
+    descriptor: Value,
 }
 
 impl<'a> RowLayout<'a> {
     pub(super) fn new(schema: &'a CatalogSchema, types: &TypeTable) -> Result<Self, Error> {
         let mut columns = Vec::with_capacity(schema.columns.len());
+        let mut used = std::collections::HashSet::new();
         for col in &schema.columns {
             let ty = types
                 .column_type(col.ty)
@@ -229,7 +238,19 @@ impl<'a> RowLayout<'a> {
                 .descriptor()
                 .ok_or_else(|| Error("unsupported column schema".into()))?;
             let layout = ColumnLayout::lower(&ty)?;
-            columns.push((layout, descriptor));
+            // Calcite rows can contain duplicate names after a lateral join.
+            // DBSP assigns a distinct struct field in encounter order.
+            let mut name = std::borrow::Cow::Borrowed(&col.name);
+            let mut suffix = 0;
+            while !used.insert(name.name.clone()) {
+                name.to_mut().name = format!("{}_{suffix}", col.name.name);
+                suffix += 1;
+            }
+            columns.push(PhysicalColumn {
+                name,
+                layout,
+                descriptor,
+            });
         }
         Ok(Self { schema, columns })
     }
@@ -238,7 +259,7 @@ impl<'a> RowLayout<'a> {
         let fields = self
             .columns
             .iter()
-            .map(|(ty, _)| ty.display(Repr::Tuple))
+            .map(|col| col.layout.display(Repr::Tuple))
             .collect::<Vec<_>>();
         format!("Tup{}<{}>", fields.len(), fields.join(", "))
     }
@@ -259,11 +280,9 @@ impl<'a> RowLayout<'a> {
         let repr = if anonymous { Repr::Tuple } else { Repr::Struct };
         let hash = field_hash(
             &row_name.name,
-            self.schema
-                .columns
+            self.columns
                 .iter()
-                .zip(&self.columns)
-                .map(|(col, (layout, _))| (col.name.name.as_str(), layout)),
+                .map(|col| (col.name.name.as_str(), &col.layout)),
             repr,
         );
         let fields: Vec<_> = self
@@ -271,14 +290,14 @@ impl<'a> RowLayout<'a> {
             .columns
             .iter()
             .zip(&self.columns)
-            .map(|(col, (layout, _))| {
+            .map(|(col, physical)| {
                 let field_position = if anonymous {
                     position.clone()
                 } else {
                     location(&col.diagnostic.origin)
                 };
-                let ty = layout.emit(ids, repr);
-                field(ids, &field_position, &col.name, col.index, ty)
+                let ty = physical.layout.emit(ids, repr);
+                field(ids, &field_position, &physical.name, col.index, ty)
             })
             .collect();
         structure(ids, position, &row_name, fields, hash, false)
@@ -300,24 +319,24 @@ impl<'a> RowLayout<'a> {
     pub(super) fn column_types(&self, ids: &mut Ids) -> Vec<Value> {
         self.columns
             .iter()
-            .map(|(layout, _)| layout.node(ids))
+            .map(|col| col.layout.node(ids))
             .collect()
     }
 
     pub(super) fn column_layout(&self, index: usize) -> &ColumnLayout {
-        &self.columns[index].0
+        &self.columns[index].layout
     }
 
     pub(super) fn column_type(&self, ids: &mut Ids, index: usize) -> Value {
-        self.columns[index].0.node(ids)
+        self.columns[index].layout.node(ids)
     }
 
     pub(super) fn matches_scalar(&self, index: usize, ty: &ColumnLayout) -> bool {
-        self.columns[index].0.same_scalar_type(ty)
+        self.columns[index].layout.same_scalar_type(ty)
     }
 
     pub(super) fn descriptors(&self) -> impl Iterator<Item = &Value> {
-        self.columns.iter().map(|(_, descriptor)| descriptor)
+        self.columns.iter().map(|col| &col.descriptor)
     }
 }
 
@@ -414,7 +433,8 @@ pub(super) fn lower(
     }
     let mut fields = Vec::new();
     let mut columns = Vec::new();
-    for (col, (ty, descriptor)) in schema.columns.iter().zip(&layout.columns) {
+    for (col, physical) in schema.columns.iter().zip(&layout.columns) {
+        let (ty, descriptor) = (&physical.layout, &physical.descriptor);
         let mut field = json!({
             "name": col.name.name,
             "case_sensitive": col.name.quoted,

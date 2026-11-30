@@ -1,8 +1,8 @@
 //! Lower view definitions and attach sinks for public outputs.
 
 use super::{
-    source_table::{name, statement_position, Ids, RowLayout},
     Error,
+    source_table::{Ids, RowLayout, name, statement_position},
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
@@ -11,7 +11,7 @@ use feldera_sql_rel_model::{
     statements::{RelRoot, StatementSource, ViewKind},
     types::{Field, TypeKind},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashMap, rc::Rc};
 
 /// An inner definition and an earlier use both identify the same arena node.
@@ -196,6 +196,7 @@ impl Scan<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Stream {
     pub select: Option<super::select_sql::SelectSql>,
     /// Full relational record for composing the parent operator's provenance.
@@ -387,8 +388,9 @@ pub(super) fn lower(
         return Err(Error("view input requires a row type".into()));
     };
     let query_schema = stream_schema(schema, fields)?;
-    let stream =
-        Query::new(program, source).build(checkpoint, ids, &query_schema, root.relation, false)?;
+    let mut query = Query::new(program, source, ids.next_correlation);
+    let stream = query.build(checkpoint, ids, &query_schema, root.relation, false)?;
+    ids.next_correlation = query.next_correlation.get();
     let Stream {
         operator: source_id,
         output_type,
@@ -470,6 +472,8 @@ pub(super) fn lower(
 /// One relational DAG per view. Each reference to a shared input uses its first
 /// circuit operator and provenance, including across the two sides of a join.
 pub(super) struct Query<'a> {
+    // The reference printer allocates a new correlation ID on each traversal.
+    pub(super) next_correlation: std::cell::Cell<usize>,
     pub(super) program: &'a Program,
     source: &'a StatementSource,
     streams: HashMap<u32, Rc<Stream>>,
@@ -484,11 +488,12 @@ impl<'a> Query<'a> {
             .ok_or_else(|| Error(format!("missing lowered input {relation}")))
     }
 
-    fn new(program: &'a Program, source: &'a StatementSource) -> Self {
+    fn new(program: &'a Program, source: &'a StatementSource, next_correlation: usize) -> Self {
         Self {
             program,
             source,
             streams: HashMap::new(),
+            next_correlation: std::cell::Cell::new(next_correlation),
             nested_set_sql: HashMap::new(),
         }
     }
@@ -521,11 +526,17 @@ impl<'a> Query<'a> {
         root: u32,
         set_operand: bool,
     ) -> Result<Rc<Stream>, Error> {
-        if let Some(stream) = self.streams.get(&root) {
-            return Ok(Rc::clone(stream));
+        let mut stream = match self.streams.get(&root) {
+            Some(stream) => Rc::clone(stream),
+            None => {
+                let stream = Rc::new(self.build(checkpoint, ids, schema, root, set_operand)?);
+                self.streams.insert(root, Rc::clone(&stream));
+                stream
+            }
+        };
+        if stream.select.as_ref().is_some_and(|s| s.has_lateral) {
+            Rc::make_mut(&mut stream).select = Some(self.select_in_scope(root, schema, 0)?);
         }
-        let stream = Rc::new(self.build(checkpoint, ids, schema, root, set_operand)?);
-        self.streams.insert(root, Rc::clone(&stream));
         Ok(stream)
     }
 

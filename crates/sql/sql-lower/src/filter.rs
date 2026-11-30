@@ -3,13 +3,13 @@
 mod boolean;
 
 use super::{
-    closure::RowParameter,
-    projection::{quote, Computed},
-    select_sql::SelectSql,
-    source_table::{range, Ids, RowLayout},
-    view::reference,
-    view::Stream,
     Error,
+    closure::RowParameter,
+    projection::{Computed, quote},
+    select_sql::SelectSql,
+    source_table::{Ids, RowLayout, range},
+    view::Stream,
+    view::reference,
 };
 use crate::closure::ExpressionInputs;
 use boolean::BooleanField;
@@ -22,14 +22,14 @@ use feldera_sql_rel_model::{
     relation_properties::Properties,
     types::TypeKind,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn over_relation(program: &Program, id: u32) -> bool {
     matches!(
         program.properties.relations[id as usize].fields,
         Properties::Filter { .. }
     ) && matches!(program.producers.relations[id as usize].inputs.as_slice(), &[child]
-            if matches!(program.properties.relations[child as usize].fields, Properties::Join { .. } | Properties::Project { .. } | Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Window { .. }))
+            if matches!(program.properties.relations[child as usize].fields, Properties::Join { .. } | Properties::Project { .. } | Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Window { .. } | Properties::Uncollect { .. }))
 }
 
 fn field_name(schema: &CatalogSchema, index: usize) -> Result<String, Error> {

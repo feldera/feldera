@@ -14,17 +14,17 @@ mod split;
 mod temporal;
 mod text_function;
 pub(super) use computed::{Computed, Operand};
-pub(super) use field::{aliased, quote, Field};
+pub(super) use field::{Field, aliased, quote};
 
 use super::{
-    source_table::{stream_type, Ids, RowLayout},
-    view::reference,
     Error,
+    source_table::{Ids, RowLayout, stream_type},
+    view::reference,
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, program::Program, relation_properties::Properties,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn line_suffix(range: &Value) -> String {
     let start = range["start_line_number"].as_u64().unwrap_or(0);
@@ -210,7 +210,7 @@ pub(super) fn projected_fields(
 pub(super) fn has_relational_input(program: &Program, root: u32) -> bool {
     matches!(program.producers.relations[root as usize].inputs.as_slice(), &[input]
         if matches!(program.properties.relations[input as usize].fields,
-            Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Join { .. } | Properties::Project { .. } | Properties::Window { .. }) || super::filter::over_relation(program, input))
+            Properties::Values { .. } | Properties::Aggregate { .. } | Properties::Join { .. } | Properties::Project { .. } | Properties::Window { .. } | Properties::Uncollect { .. }) || super::filter::over_relation(program, input))
 }
 
 pub(super) fn over_input(

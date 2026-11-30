@@ -9,7 +9,7 @@ use feldera_sql_rel_model::{
     statements::Statement,
     types::TypeKind,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 /// Write the profiler's query plan for supported bound relational operators.
@@ -95,9 +95,15 @@ fn describe(program: &Program, id: u32) -> Result<Value, Error> {
         Properties::Filter { variables } if variables.is_empty() => {}
         Properties::Uncollect {
             ordinality,
+            passthrough,
+            collections,
             outer: false,
             ..
         } => {
+            if !passthrough.is_empty() {
+                node["passthrough"] = json!(passthrough);
+                node["collectionFields"] = json!(collections);
+            }
             if *ordinality {
                 node["withOrdinality"] = true.into();
             }

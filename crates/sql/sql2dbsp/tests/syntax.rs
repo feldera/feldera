@@ -4389,3 +4389,23 @@ fn row_number_lowers_partition_order_and_rank_into_the_circuit() {
     let index = &operators[i - 2]["function"]["body"]["fields"][0]["fields"];
     assert_eq!(index[0]["fieldNo"], 0);
 }
+
+#[test]
+fn lateral_unnest_reads_its_collection_and_retains_the_left_row() {
+    let sql = "CREATE TABLE t(k INT, items BIGINT ARRAY);
+        CREATE VIEW v AS SELECT t.k,e.item FROM t CROSS JOIN UNNEST(t.items) e(item);";
+    let result = invoke_with_args(&["--emit-s2", "test", "abi", "-"], sql);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let checkpoint: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let operators = checkpoint["circuit"]["allOperators"].as_array().unwrap();
+    let op = operators.iter().find(|op| op["class"] == "DBSPFlatMapOperator").unwrap();
+    let flatmap=&op["function"];
+    assert_eq!(flatmap["passthroughIndexes"],serde_json::json!([0,1]));
+    assert_eq!(flatmap["collectionExpression"]["body"]["fieldNo"],1);
+    assert_eq!(flatmap["shuffle"]["inputLength"],3);
+    let fields = &op["outputType"]["elementType"]["originalStruct"]["fields"];
+    assert_eq!(fields[2]["name"]["name"],"items_0");
+    let projected = operators.iter().find(|op|op["class"]=="DBSPMapOperator").unwrap();
+    let sql=projected["provenance"]["relation"]["sql"].as_str().unwrap();
+    assert!(sql.starts_with("SELECT `$cor1`.`k`, `t10`.`items` AS `item`"));
+}

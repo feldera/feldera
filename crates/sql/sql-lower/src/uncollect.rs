@@ -1,18 +1,20 @@
-//! Expand a single ARRAY or MAP from a constant relational input.
+//! Expand an ARRAY or MAP, retaining the requested fields of its input row.
+mod lateral;
 use crate::closure::ExpressionInputs;
 use crate::{
+    Error,
     closure::RowParameter,
     projection::input_schema,
-    source_table::{range, stream_type, ColumnLayout, Ids, RowLayout},
-    view::{reference, Query, Stream},
-    Error,
+    source_table::{ColumnLayout, Ids, RowLayout, range, stream_type},
+    view::{Query, Stream, reference},
 };
 use feldera_sql_rel_model::{
     catalog::CatalogSchema,
     relation_properties::Properties,
     types::{IntegerWidth, SqlType, TypeKind},
 };
-use serde_json::{json, Value};
+pub(super) use lateral::select as lateral_select;
+use serde_json::{Value, json};
 
 pub(super) fn lower(
     checkpoint: &mut Value,
@@ -36,12 +38,7 @@ pub(super) fn lower(
             "unsupported UNNEST field mapping or modifiers".into(),
         ));
     };
-    if !aliases.is_empty()
-        || !passthrough.is_empty()
-        || collections != &[0]
-        || !rel.metadata.hints.is_empty()
-        || !rel.metadata.traits.is_empty()
-    {
+    if !aliases.is_empty() || !rel.metadata.hints.is_empty() || !rel.metadata.traits.is_empty() {
         return Err(Error(
             "unsupported UNNEST field mapping or modifiers".into(),
         ));
@@ -51,9 +48,23 @@ pub(super) fn lower(
     };
     let types = &program.table.type_table;
     let input_schema = input_schema(program, input, schema)?;
-    let [column] = input_schema.columns.as_slice() else {
-        return Err(Error("expected a single UNNEST collection".into()));
+    let &[collection] = collections.as_slice() else {
+        return Err(Error("expected one UNNEST collection".into()));
     };
+    let column = input_schema
+        .columns
+        .get(collection as usize)
+        .ok_or_else(|| Error("UNNEST collection outside input".into()))?;
+    let retained = passthrough
+        .iter()
+        .map(|&i| {
+            input_schema
+                .columns
+                .get(i as usize)
+                .map(|c| c.ty)
+                .ok_or_else(|| Error("UNNEST passthrough outside input".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let (components, aliases) = match types.types[column.ty.0 as usize].kind {
         TypeKind::Array { element, .. }
             if !matches!(types.types[element.0 as usize].kind, TypeKind::Row { .. }) =>
@@ -85,23 +96,17 @@ pub(super) fn lower(
     if !value_columns
         .iter()
         .map(|field| &types.types[field.ty.0 as usize])
-        .eq(components.iter().map(|id| &types.types[id.0 as usize]))
+        .eq(retained
+            .iter()
+            .chain(&components)
+            .map(|id| &types.types[id.0 as usize]))
     {
         return Err(Error(
             "UNNEST output differs from its collection components".into(),
         ));
     }
-    let input_kind = &program.properties.relations[input as usize].fields;
-    let input_name = match input_kind {
-        Properties::Project { .. }
-            if matches!(program.producers.relations[input as usize].inputs.as_slice(),
-            &[child] if matches!(program.properties.relations[child as usize].fields, Properties::Values { .. })) =>
-        {
-            "LogicalProject"
-        }
-        Properties::Values { tuples: 1 } => "LogicalValues",
-        _ => return Err(Error("unsupported input relation for UNNEST".into())),
-    };
+    let input_form = program.producers.relations[input as usize].form;
+    let input_name = format!("{input_form:?}");
     let child = query.input(checkpoint, ids, &input_schema, input)?;
     let child_text = child.origin["text"]
         .as_str()
@@ -116,19 +121,44 @@ pub(super) fn lower(
     } else {
         ("", "", "", "")
     };
-    let text = format!(
-        "Uncollect{modifier}\n  {}",
-        child_text.replace('\n', "\n  ")
-    );
-    // Calcite's relational SQL printer falls back to the plan text for a
-    // VALUES input containing a typed NULL collection.
-    let sql = if input_name == "LogicalValues" {
-        text.clone()
+    let (text, sql, select, digest_modifier) = if !passthrough.is_empty() {
+        let indices = passthrough
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let attributes =
+            format!("passthrough=[{{{indices}}}], collectionFields=[{{{collection}}}]");
+        let ordinal = if *ordinality {
+            ", withOrdinality=[true]"
+        } else {
+            ""
+        };
+        let text = format!(
+            "Uncollect({attributes}{ordinal})\n  {}",
+            child_text.replace('\n', "\n  ")
+        );
+        let (select, sql) = lateral_select(query, root, schema, 0)?;
+        let digest = format!(
+            ",passthrough={{{indices}}},collectionFields={{{collection}}}{digest_modifier}"
+        );
+        (text, sql, Some(select), digest)
     } else {
-        let sql = child.origin["sql"]
-            .as_str()
-            .ok_or_else(|| Error("missing UNNEST input SQL".into()))?;
-        format!("SELECT *\nFROM UNNEST(({sql})){sql_modifier} AS `t0` ({aliases}{ordinal_column})")
+        let text = format!(
+            "Uncollect{modifier}\n  {}",
+            child_text.replace('\n', "\n  ")
+        );
+        let sql = if input_name == "LogicalValues" {
+            text.clone()
+        } else {
+            let sql = child.origin["sql"]
+                .as_str()
+                .ok_or_else(|| Error("missing UNNEST input SQL".into()))?;
+            format!(
+                "SELECT *\nFROM UNNEST(({sql})){sql_modifier} AS `t0` ({aliases}{ordinal_column})"
+            )
+        };
+        (text, sql, None, digest_modifier.into())
     };
     let id = ids.relation(root);
     let origin = json!({"id":id,"relId":id,"planId":ids.plan(root)?,"tableScan":false,
@@ -140,13 +170,21 @@ pub(super) fn lower(
         .ok_or_else(|| Error("missing generated name counter".into()))?;
     let output = RowLayout::new(schema, types)?.tuple(ids, &position, true);
     let row = RowLayout::new(&input_schema, types)?;
-    let function = flatmap(ids, &row, next, &position, ordinal_layout.as_ref())?;
+    let function = flatmap(
+        ids,
+        &row,
+        collection,
+        passthrough,
+        next,
+        &position,
+        ordinal_layout.as_ref(),
+    )?;
     let output_type = stream_type(ids, output, &position)?;
     let result = Stream {
         operator: ids.next_operator().into(),
         relation: json!({"ref":id}),
         origin,
-        select: None,
+        select,
         output_type: reference(&output_type)?,
     };
     let operator = json!({"class":"DBSPFlatMapOperator","id":result.operator,"annotations":[],
@@ -163,20 +201,28 @@ pub(super) fn lower(
 fn flatmap(
     ids: &mut Ids,
     row: &RowLayout,
+    field: u32,
+    passthrough: &[u32],
     ordinal: u64,
     position: &Value,
     ordinal_layout: Option<&ColumnLayout>,
 ) -> Result<Value, Error> {
     let mut parameter = RowParameter::new(ids, row, ordinal)?;
     let tuple = parameter.take_tuple();
-    let collection = &tuple["tupFields"][0];
-    let mut fields = collection["typeArgs"]
+    let tuple_fields = &tuple["tupFields"];
+    let collection = &tuple_fields[field as usize];
+    let elements = collection["typeArgs"]
         .as_array()
         .ok_or_else(|| Error("missing collection component types".into()))?
         .iter()
         .map(reference)
         .collect::<Result<Vec<_>, _>>()?;
-    let body = parameter.read(ids, 0)?;
+    let mut fields = passthrough
+        .iter()
+        .map(|&i| reference(&tuple_fields[i as usize]))
+        .collect::<Result<Vec<_>, _>>()?;
+    fields.extend(elements);
+    let body = parameter.read(ids, field as usize)?;
     let closure = parameter.close(ids, reference(collection)?, body, None)?;
     let index = ordinal_layout.map(|layout| layout.node(ids));
     if let Some(index) = &index {
@@ -204,7 +250,7 @@ fn flatmap(
         flatmap["ordinalityIndexType"] = index;
     }
     flatmap["type"] = signature;
-    flatmap["passthroughIndexes"] = json!([]);
+    flatmap["passthroughIndexes"] = json!(passthrough);
     flatmap["shuffle"] = json!({"class":"IdShuffle","inputLength":width});
     Ok(flatmap)
 }

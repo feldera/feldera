@@ -1,8 +1,8 @@
 //! Render SQL provenance for a chain of scans, filters, projections and groups.
 
 use super::{
-    projection::{self, Field, Projection},
     Error,
+    projection::{self, Field, Projection},
 };
 use feldera_sql_rel_model::catalog::CatalogSchema;
 use serde_json::Value;
@@ -19,6 +19,7 @@ pub(super) struct SelectSql {
     aliases: usize,
     offset: usize,
     has_join: bool,
+    pub(super) has_lateral: bool,
 }
 
 /// A wrapped SELECT gets its alias from the enclosing SQL printer. Keep the
@@ -89,6 +90,7 @@ impl SelectSql {
             grouped: false,
             joined: false,
             has_join: false,
+            has_lateral: false,
             offset: 0,
             aliases: usize::from(filtered),
         })
@@ -116,9 +118,36 @@ impl SelectSql {
             grouped: false,
             joined: true,
             has_join: true,
+            has_lateral: false,
             offset,
             // A join exposes its input aliases. It introduces no alias of its own.
             aliases: aliases - 1,
+        }
+    }
+
+    pub(super) fn lateral(
+        from: String,
+        columns: Vec<(&str, &str)>,
+        aliases: usize,
+        offset: usize,
+    ) -> Self {
+        let expressions = columns
+            .into_iter()
+            .map(|(alias, name)| SqlExpression {
+                text: format!("{}.{}", projection::quote(alias), projection::quote(name)),
+                precedence: u8::MAX,
+                qualified_column: Some(name.into()),
+            })
+            .collect();
+        Self {
+            expressions,
+            from: FromClause::Sql(from),
+            grouped: false,
+            joined: true,
+            has_join: true,
+            has_lateral: true,
+            offset,
+            aliases,
         }
     }
 
@@ -129,6 +158,7 @@ impl SelectSql {
             grouped: false,
             joined: false,
             has_join: false,
+            has_lateral: false,
             offset: 0,
             aliases: 1,
         }
@@ -414,13 +444,16 @@ impl super::view::Query<'_> {
             .select
             .as_ref()
             .ok_or_else(|| Error("missing SELECT for join input".into()))?;
-        if offset == 0 || !original.has_join {
+        if !original.has_lateral && (offset == 0 || !original.has_join) {
             let mut select = original.clone();
             select.offset = offset;
             return Ok(select);
         }
         let program = self.program;
         let properties = &program.properties.relations[root as usize].fields;
+        if let Properties::Uncollect { .. } = properties {
+            return Ok(super::uncollect::lateral_select(self, root, schema, offset)?.0);
+        }
         if let Properties::Join { join_kind, .. } = properties {
             return super::join::select_in_scope(self, root, schema, *join_kind, offset);
         }
