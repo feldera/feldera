@@ -25,7 +25,7 @@ def prepare_template(directory):
                     "--depth", "0", "--features", "catalog"], stdout=subprocess.DEVNULL, check=True)
 
 
-def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None):
+def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None, udf=None):
     start = time.perf_counter_ns()
     work_dir = artifacts if work_dir is None else work_dir
     project = work_dir / "package"
@@ -36,12 +36,16 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         # the generated, query-specific packages when resolving the workspace.
         flags = ["--workspace"]
         generated = {p.resolve() for p in project.glob("crates/*/Cargo.toml")}
+        udf_path = project / "crates" / "feldera_pipe_sql_pipeline_globals" / "src" / "udf.rs"
     else:
         shutil.copytree(template, project)
         for output, source in (("circuit.rs", "lib.rs"), ("stubs.rs", "stubs.rs")):
             shutil.copyfile(artifacts / output, project / "src" / source)
         flags = ["--locked", "--features", "catalog", "--bin", "sql_pipeline"]
         generated = {(project / "Cargo.toml").resolve()}
+        udf_path = project / "src" / "udf.rs"
+    if udf is not None:
+        shutil.copyfile(udf, udf_path)
     manifest = (project / "Cargo.toml").resolve()
     log = work_dir / "cargo.jsonl"
     with log.open("xb") as stream:

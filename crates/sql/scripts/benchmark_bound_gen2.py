@@ -106,7 +106,7 @@ def compile_supervised(source, trial, args, profile):
         "sql": str(source.resolve()), "java_classpath": args.classpath, "engine": profile.engine,
         "frontend": "rust", "rust_optimizer_passes": args.rust_optimizer_passes,
         "producer_commit": args.revision, "runtime_abi": args.revision,
-        "slots": str((args.output / "slots").resolve()), "deadline_ms": 300_000,
+        "slots": str((args.output / "slots").resolve()), "deadline_ms": args.deadline_seconds * 1000,
     }
     if profile.workspace:
         request["workspace"] = {"crate_name": "sql_pipeline",
@@ -131,6 +131,10 @@ def benchmark(args):
         raise ValueError("Expected at least one sample and a nonnegative warmup count")
     if args.classic_build_target and args.engine != "classic":
         raise ValueError("--classic-build-target requires --engine classic")
+    if args.udf and not args.classic_build_target:
+        raise ValueError("--udf requires --classic-build-target")
+    if args.deadline_seconds <= 0:
+        raise ValueError("--deadline-seconds must be positive")
     if args.supervised:
         if args.incremental:
             raise ValueError("--supervised uses the pipeline profile. Omit the standalone -i flag")
@@ -161,7 +165,7 @@ def benchmark(args):
     if args.rust_lowering:
         profile["frontend_transport"] = "In-process Rust binding and lowering through S2"
     if args.supervised:
-        profile.update(driver_mode="supervised", java_assertions=False,
+        profile.update(driver_mode="supervised", java_assertions=False, deadline_seconds=args.deadline_seconds,
                        scope="Fresh supervised SQL process through artifact publication")
     if args.single_process:
         profile.update(driver_mode="single_process", java_assertions=True,
@@ -188,6 +192,8 @@ def benchmark(args):
                 "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
             },
         )
+        if args.udf:
+            profile["cargo_build"]["udf_sha256"] = file_digest(args.udf)
     if args.rust_optimizer_passes or args.single_process:
         library = optimizer_library(args.driver)
         profile["optimizer_library"] = {"path": str(library), "sha256": file_digest(library)}
@@ -229,7 +235,7 @@ def benchmark(args):
                     artifacts = reference if mode == "direct_java" else candidate_artifacts
                     finished, builds[mode] = benchmark_classic_build.build(
                         template, artifacts, args.classic_build_target, args.output / "linked" / mode,
-                        args.cargo_profile, work_dir=reference if mode == "direct_java" else candidate,
+                        args.cargo_profile, work_dir=reference if mode == "direct_java" else candidate, udf=args.udf,
                     )
                     builds[mode]["sql_compilation_ns"] = elapsed[mode]
                     elapsed[mode] = finished - start
@@ -263,16 +269,28 @@ if __name__ == "__main__":
     parser.add_argument("--engine", choices=("gen2", "classic"), default="gen2")
     parser.add_argument("--classic-build-target", type=Path,
                         help="include Cargo linking, using this target directory for shared dependencies")
+    parser.add_argument("--udf", type=Path, help="compile the same external Rust function implementations on both sides")
     parser.add_argument("--cargo-profile", choices=("dev", "release", "optimized", "unoptimized", "optimized_symbols"), default="release",
                         help="Cargo profile for the linked classic binary (default: release)")
-    parser.add_argument("--warmups", type=int, default=3)
+    parser.add_argument("--warmups", type=int, help="warmup pairs (default 3, or 0 with --single-pair)")
     parser.add_argument("--rust-lowering", action="store_true", help="time Rust lowering through S2")
     host = parser.add_mutually_exclusive_group()
     host.add_argument("--supervised", action="store_true",
                         help="time the pipeline-profile Rust front end through supervised artifact publication")
+    parser.add_argument("--deadline-seconds", type=int, default=300,
+                        help="compiler deadline per supervised attempt (default: 300 seconds)")
     host.add_argument("--single-process", action="store_true",
                       help="run the Rust front end and the optimizer in one JVM without checkpoint files")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="benchmark the Java optimizer with the Rust JNI passes enabled")
-    parser.add_argument("--samples", type=int, default=20)
-    benchmark(parser.parse_args())
+    parser.add_argument("--samples", type=int, help="measured pairs (default 20, or 1 with --single-pair)")
+    parser.add_argument("--single-pair", action="store_true",
+                        help="run one measured pair without warmups for expensive workloads")
+    args = parser.parse_args()
+    if args.single_pair and (args.samples is not None or args.warmups is not None):
+        parser.error("--single-pair already sets --samples 1 and --warmups 0")
+    if args.samples is None:
+        args.samples = 1 if args.single_pair else 20
+    if args.warmups is None:
+        args.warmups = 0 if args.single_pair else 3
+    benchmark(args)

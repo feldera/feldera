@@ -104,19 +104,22 @@ def trial(args, mode, directory, package):
             shutil.copyfile(args.udf, src / "udf.rs")
         else:
             (src / "udf.rs").touch()
-        (src / "main.rs").write_text(
-            f"fn main() {{ let _ = {package}::circuit(1usize.into()).unwrap(); }}\n"
-        )
+        if args.replay:
+            shutil.copyfile(args.replay, src / "replay.rs")
+            main = f'extern crate {package} as sql_pipeline;\ninclude!("replay.rs");\n'
+        else:
+            main = f"fn main() {{ let _ = {package}::circuit(1usize.into()).unwrap(); }}\n"
+        (src / "main.rs").write_text(main)
     else:
         src = directory
     rust = src / "lib.rs"
     with (directory / "compiler.log").open("xb") as log:
         if mode == "rust":
             with rust.open("xb") as output:
-                timing = timed([args.driver, "--emit-rust-handles", args.source], log, stdout=output)
+                timing = timed([args.driver, "-i", "--emit-rust-handles", args.source], log, stdout=output)
         else:
             timing = timed(["java", "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
-                             "--handles", "-o", rust, args.source], log)
+                             "-i", "--handles", "-o", rust, args.source], log)
     size = rust.stat().st_size
     if not size:
         raise ValueError(f"{mode} produced an empty {rust}")
@@ -124,6 +127,13 @@ def trial(args, mode, directory, package):
               "source_peak_rss_bytes": timing.peak_rss_bytes, "rust_bytes": size}
     if args.build_target:
         record.update(link(directory, package, args.build_target, timing.start_ns))
+        if args.replay:
+            capture = directory / "replay.out"
+            with capture.open("xb") as output, (directory / "replay.log").open("xb") as log:
+                subprocess.run([record["executable"]], stdout=output, stderr=log, check=True)
+            if not capture.stat().st_size:
+                raise ValueError(f"{mode} replay emitted no observations")
+            record["replay_sha256"] = file_hash(capture)
     record["rust_sha256"] = file_hash(rust)
     return record
 
@@ -138,6 +148,8 @@ def main():
     parser.add_argument("--classpath", help="also measure direct Java --handles on the same SQL")
     parser.add_argument("--build-target", type=Path, help="link fresh executables using this Cargo cache")
     parser.add_argument("--udf", type=Path, help="external function implementations to compile as udf.rs")
+    parser.add_argument("--replay", type=Path,
+                        help="Rust main using sql_pipeline::circuit; compare its stdout after each linked pair")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
     args = parser.parse_args()
@@ -145,6 +157,8 @@ def main():
         parser.error("specify positive samples and nonnegative warmups")
     if args.udf and not args.build_target:
         parser.error("--udf is used with --build-target")
+    if args.replay and not (args.classpath and args.build_target and args.backend == "rust-handles"):
+        parser.error("--replay requires --classpath, --build-target and the rust-handles backend")
     if args.backend == "cranelift" and args.build_target and not args.classpath:
         parser.error("--build-target with Cranelift is only used to link a Java baseline")
     args.output.mkdir(parents=True, exist_ok=False)
@@ -158,6 +172,11 @@ def main():
         warm_dependencies(args.build_target, args.output / "dependencies")
         if args.udf:
             profile["udf_sha256"] = file_hash(args.udf)
+    if args.backend == "rust-handles":
+        profile.update(incremental=True, output_mode="typed handles",
+                       rust_optimizer="standalone physical lowering", java_optimizer="classic")
+    if args.replay:
+        profile["replay_sha256"] = file_hash(args.replay)
     modes = ["cranelift" if args.backend == "cranelift" else "rust"]
     if args.classpath:
         profile["classpath"] = classpath_digest(args.classpath)
@@ -168,6 +187,7 @@ def main():
     measured = []
     with (args.output / "samples.jsonl").open("x") as samples:
         for index in range(args.samples + args.warmups):
+            observations = {}
             for mode in modes if index % 2 == 0 else reversed(modes):
                 name = f"{mode}_{index:03d}"
                 record = trial(args, mode, args.output / name, f"handles_{name}")
@@ -175,6 +195,10 @@ def main():
                 print(json.dumps(record), file=samples, flush=True)
                 if not record["warmup"]:
                     measured.append(record)
+                if args.replay:
+                    observations[mode] = record["replay_sha256"]
+            if args.replay and observations["java"] != observations["rust"]:
+                raise ValueError(f"Java and Rust replay outputs differ in sample {index}")
     summary = {
         mode: {metric: latency([r[metric] / 1e9 for r in measured if r["mode"] == mode])
                for metric in ("source_ns", "total_ns")

@@ -26,8 +26,9 @@ python3 crates/sql/scripts/benchmark_rust_handles.py ../WORKER.sql \
     .bench-results/worker-source --warmups 0 --samples 1
 ```
 
-Add `--classpath "$CLASSPATH"` to measure the Java compiler's `--handles`
-mode on the same input. Add `--build-target /path/to/cargo-cache` to warm the
+The harness requests incremental circuits from both compilers. Add
+`--classpath "$CLASSPATH"` to include direct Java. Add
+`--build-target /path/to/cargo-cache` to warm the
 shared runtime dependencies and link a fresh release executable for each
 sample. SQL-defined functions are part of the generated source. Supply
 `--udf /path/to/udf.rs` when linking a program that declares external
@@ -43,6 +44,25 @@ The executable constructs a circuit when run. The linked-cycle timer starts
 at compiler launch and stops when Cargo exits after linking. The benchmark
 hashes the generated source after that interval. The hybrid and Gen-2
 comparisons below use separate compiler paths.
+
+To verify a linked pair, supply a Rust main that uses `sql_pipeline::circuit`
+and prints deterministic observations. The harness executes both binaries
+outside the timed interval, retains their stdout and stderr, and fails on a
+nonzero exit, empty stdout or differing outputs. The grouped-sum fixture
+checks every signed output row and the error stream across four transactions.
+
+```sh
+python3 crates/sql/scripts/benchmark_rust_handles.py \
+    crates/sql/sql2dbsp/tests/replay/grouped_sum.sql /tmp/grouped-sum-trial \
+    --replay crates/sql/sql2dbsp/tests/replay/grouped_sum.rs \
+    --classpath "$CLASSPATH" --build-target /path/to/cargo-cache --samples 1 --warmups 0
+```
+
+For an expensive input, `benchmark_bound_gen2.py --single-pair` runs one
+measured pair with no warmups. Use `--deadline-seconds` to set the supervisor
+deadline for `--supervised`. The classic `--pipeline-profile` build accepts
+`--udf FILE` with `--classic-build-target` and installs it in both workspaces'
+globals crates before invoking Cargo.
 
 ## Standalone Cranelift compilation
 

@@ -21,7 +21,8 @@ const USAGE: &str =
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions | --preview | --schema) FILE
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --emit-native LIBRARY FILE
-       sql2dbsp (--emit-rust-handles | --emit-udf-stubs | --emit-sql-functions) FILE
+       sql2dbsp [-i] --emit-rust-handles FILE
+       sql2dbsp (--emit-udf-stubs | --emit-sql-functions) FILE
        sql2dbsp --lower-submissions PRODUCER RUNTIME_ABI REQUEST.json
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
@@ -79,7 +80,7 @@ enum Command<'a> {
     Bind(CompilationMode<'a>),
     Submissions(CompilationMode<'a>),
     Plan,
-    CompileRust,
+    CompileRust(bool),
     CompileNative(&'a OsStr),
     UdfStubs,
     SqlFunctions,
@@ -94,6 +95,11 @@ enum Command<'a> {
 
 impl<'a> Command<'a> {
     fn parse(args: &'a [OsString]) -> Option<(Self, &'a OsStr)> {
+        if let [flag, mode, file] = args {
+            if flag == "-i" && mode == "--emit-rust-handles" {
+                return Some((Self::CompileRust(true), file));
+            }
+        }
         let mut remaining = args;
         let mut engine = None;
         let mut optimization_level = None;
@@ -216,7 +222,7 @@ impl<'a> Command<'a> {
                     "--bind-submissions" => Self::Submissions(compilation),
                     "--emit-s1" => Self::Bind(compilation),
                     "--emit-plan" => Self::Plan,
-                    "--emit-rust-handles" => Self::CompileRust,
+                    "--emit-rust-handles" => Self::CompileRust(false),
                     "--emit-udf-stubs" => Self::UdfStubs,
                     "--emit-sql-functions" => Self::SqlFunctions,
                     "--s3-to-rust-handles" => Self::RustHandles,
@@ -373,8 +379,12 @@ impl<'a> Command<'a> {
                     feldera_sql_codegen::rust_handles(&graph, incremental)?.as_bytes(),
                 )?;
             }
-            Self::CompileNative(_) | Self::CompileRust | Self::UdfStubs | Self::SqlFunctions => {
-                let program = Engine::Classic.batch().bind_sql(name(), source)?;
+            Self::CompileNative(_) | Self::CompileRust(_) | Self::UdfStubs | Self::SqlFunctions => {
+                let mut mode = Engine::Classic.batch();
+                if matches!(self, Self::CompileRust(true)) {
+                    mode.profile = SqlProfile::Incremental;
+                }
+                let program = mode.bind_sql(name(), source)?;
                 let lowered = feldera_sql_lower::lower_to_circuit(
                     &program,
                     feldera_sql_lower::Input::Sql(None),
@@ -389,8 +399,8 @@ impl<'a> Command<'a> {
                     feldera_sql_native::compile(circuit, next, Path::new(library)).map_err(|e|format!("{e:#}"))?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                let rendered = if matches!(self, Self::CompileRust) {
-                    feldera_sql_codegen::compile_rust_handles(circuit, next)?
+                let rendered = if let Self::CompileRust(incremental) = self {
+                    feldera_sql_codegen::compile_rust_handles_with_profile(circuit, next, incremental)?
                 } else if matches!(self, Self::SqlFunctions) {
                     feldera_sql_codegen::sql_functions(circuit, next)?
                 } else {

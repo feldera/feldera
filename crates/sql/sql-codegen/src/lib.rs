@@ -96,9 +96,18 @@ fn identifier(name: &str) -> Result<String, Error> {
 }
 
 /// Emit a typed DBSP circuit from the front end's snapshot graph in memory.
-pub fn compile_rust_handles(circuit: Circuit, mut next: u64) -> Result<String, Error> {
+pub fn compile_rust_handles(circuit: Circuit, next: u64) -> Result<String, Error> {
+    compile_rust_handles_with_profile(circuit, next, false)
+}
+
+/// The incremental profile preserves the caller's configured transaction step size.
+pub fn compile_rust_handles_with_profile(
+    circuit: Circuit,
+    mut next: u64,
+    incremental: bool,
+) -> Result<String, Error> {
     let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
     let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
     let declarations = udf::write_sql_functions(&mut editor, &mut next)?;
-    handles::emit_handles(editor.circuit(), Some(&declarations), false)
+    handles::emit_handles(editor.circuit(), Some(&declarations), incremental)
 }
