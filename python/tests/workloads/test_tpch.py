@@ -253,6 +253,9 @@ def aws_access(s3_skip_signature: bool) -> str:
 def delta_input_connector(
     s3_path: str, region: str, table: str, s3_skip_signature: bool
 ) -> str:
+    # The test starts and commits transactions through the API, and the
+    # 'stream' mode must use none.  Thus the connector must not start
+    # transactions of its own, which it does by default.
     return f"""{{
         "transport": {{
             "name": "delta_table_input",
@@ -260,7 +263,8 @@ def delta_input_connector(
                 "uri": "{s3_path}/{table}",
 {aws_access(s3_skip_signature)}\
                 "aws_region": "{region}",
-                "mode": "snapshot"
+                "mode": "snapshot",
+                "transaction_mode": "none"
             }}
         }}
     }}"""

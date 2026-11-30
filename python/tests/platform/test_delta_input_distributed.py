@@ -105,8 +105,9 @@ def _run(pipeline_name: str, mode: str, extra_config: dict[str, object]) -> dict
 
 
 def test_delta_input_distributed_snapshot(pipeline_name):
-    """The hosts together read every record of the snapshot exactly once."""
-    counts = _run(pipeline_name, "snapshot", {})
+    """The hosts together read every record of the snapshot exactly once,
+    when they read it without a transaction."""
+    counts = _run(pipeline_name, "snapshot", {"transaction_mode": "none"})
     assert counts == {"n": N_ROWS, "n_distinct": N_ROWS}
 
 
