@@ -1,14 +1,18 @@
 //! Narrow the indexed rows held by snapshot aggregates before building their traces.
 use crate::{
     aggregate_groups::row_parameters,
-    aggregate_input::{aggregate_input_mask, project_aggregate_input, AggregateInput},
+    aggregate_input::{
+        aggregate_binding_issue, aggregate_input_mask, project_aggregate_input, AggregateInput,
+    },
     compose_indexed_projection,
     input_fields::ParameterPaths,
     stream_rewrites::body_members,
-    FieldRewriteError,
 };
-use feldera_sql_expr::{live_field_dependencies, SimplifyWarning};
-use feldera_sql_ir::{Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op};
+use feldera_sql_expr::{copy_expression, live_field_dependencies, SimplifyWarning};
+use feldera_sql_ir::{
+    Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, InnerKind, NodeId,
+    OperatorKind as Op,
+};
 use std::collections::BTreeSet;
 
 fn component_reads(circuit: &Circuit, parts: &[NodeId]) -> Result<Option<ParameterPaths>, Error> {
@@ -65,15 +69,29 @@ pub(super) fn narrow(
         };
         let variable = list.edge("rowVar")?;
         let row = edit.type_id(edit.node(variable)?.edge("type")?)?;
-        let parts = list.edges("aggregates")?;
+        let mut parts = list.edges("aggregates")?;
         let Some(reads) = component_reads(edit.circuit(), &parts)? else {
             continue;
         };
-        let used = match aggregate_input_mask(edit.circuit(), row, &parts, reads) {
-            Ok(Some(used)) => used,
-            Ok(None) | Err(FieldRewriteError::Binding(_)) => continue,
-            Err(FieldRewriteError::InvalidIr(error)) => return Err(error),
+        let Some(used) = aggregate_input_mask(edit.circuit(), row, reads)? else {
+            continue;
         };
+        // MIN/MAX uses the selected value in two closures with different row
+        // parameters. Isolate the increment's uses before rebinding their fields.
+        for part in &mut parts {
+            let component = edit.node(*part)?;
+            if matches!(
+                component.inner_kind(),
+                Some(InnerKind::Expression(Expr::MinMaxAggregate))
+            ) {
+                let increment = component.edge("increment")?;
+                let increment = copy_expression(&mut edit, increment)?;
+                *part = edit.derive_inner(*part, [("increment", Field::Reference(increment))])?;
+            }
+        }
+        if aggregate_binding_issue(edit.circuit(), &parts)?.is_some() {
+            continue;
+        }
         let pair = super::borrowed_pair(&mut edit, stream)?;
         let plan = project_aggregate_input(
             &mut edit,

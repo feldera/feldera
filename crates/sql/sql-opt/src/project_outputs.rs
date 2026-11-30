@@ -3,7 +3,7 @@ use crate::{
     projection::{projection, simple_tuple, Projection},
     projection_composition::{inline_projection, CompositionError},
     rebuild::ProjectionNames,
-    stream_rewrites::{body_members, reader_counts},
+    stream_rewrites::{body_members, place_replacements, reader_counts},
 };
 use feldera_sql_expr::constant_rows::{self as rows, multiset};
 use feldera_sql_expr::{
@@ -341,9 +341,23 @@ pub fn project_outputs(
     circuit: Circuit,
     next: &mut u64,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), CompositionError> {
+    project_outputs_with(circuit, next, OutputProjection::apply)
+}
+
+pub(super) fn project_outputs_with(
+    circuit: Circuit,
+    next: &mut u64,
+    compose: impl Fn(
+        &OutputProjection,
+        &mut CircuitEditor,
+        ExpressionId,
+        NodeId,
+        &mut Vec<SimplifyWarning>,
+    ) -> Result<Option<ProjectedOutput>, CompositionError>,
+) -> Result<(Circuit, Vec<SimplifyWarning>), CompositionError> {
     let members = body_members(&circuit)?;
     let readers = reader_counts(&circuit, &members);
-    let bodies: HashMap<_, _> = members.into_iter().map(|(body, id)| (id, body)).collect();
+    let bodies: HashMap<_, _> = members.iter().map(|&(body, id)| (id, body)).collect();
     let order = circuit.operator_order(BodyOrder::Postorder)?;
     let original = circuit.clone();
     let mut provenance = None;
@@ -385,7 +399,8 @@ pub fn project_outputs(
             continue;
         }
         let before = edit.expression(producer.edge("function")?)?;
-        let Some(projected) = projection.apply(&mut edit, before, function, &mut warnings)? else {
+        let Some(projected) = compose(&projection, &mut edit, before, function, &mut warnings)?
+        else {
             continue;
         };
         let producer = edit.node(source)?;
@@ -408,21 +423,20 @@ pub fn project_outputs(
         } else {
             source
         };
-        let new = projected.append(&mut edit, bodies[&id], site, &inputs, properties)?;
-        if site == source {
-            edit.copy_annotations(source, new)?;
-        }
         let origins = match &mut provenance {
             Some(origins) => origins,
             None => provenance.insert(original.provenance()?),
         };
+        let new = projected.append(&mut edit, bodies[&id], site, &inputs, properties)?;
+        if site == source {
+            edit.copy_annotations(source, new)?;
+        }
         if indexed && projected_join(projected.kind, indexed).is_some() {
             let origin = origins.fuse_origins(new, source, id)?;
             edit.set_intermediate_origin(new, origin)?;
         } else {
             origins.inherit_origin(new, site);
         }
-        edit.place_before(bodies[&id], new, id)?;
         replacements.insert(
             id,
             OutputPort {
@@ -432,6 +446,7 @@ pub fn project_outputs(
         );
         projections.replaced(id);
     }
+    place_replacements(&mut edit, &members, &replacements)?;
     let result = projections.finish(edit.finish_forwarding(&replacements)?)?;
     *next = names;
     Ok((result, warnings))

@@ -32,33 +32,39 @@ pub fn trim_aggregate_input<'a>(
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Option<ProjectedAggregateInput>, FieldRewriteError<'a>> {
-    let Some(used) = aggregate_input_mask(original, input.row, input.components, reads)? else {
+    if reads.len() != input.components.len() {
+        return Err(Error::new("expected field reads for each aggregate component").into());
+    }
+    let Some(used) = aggregate_input_mask(original, input.row, reads)? else {
         return Ok(None);
     };
+    if let Some(issue) = aggregate_binding_issue(original, input.components)? {
+        return Err(FieldRewriteError::Binding(issue));
+    }
     Ok(Some(project_aggregate_input(
         edit, input, used, next, warnings,
     )?))
 }
 
-pub(super) fn aggregate_input_mask<'a>(
-    original: &'a Circuit,
+pub(super) fn aggregate_input_mask(
+    original: &Circuit,
     row: TypeId,
-    components: &[NodeId],
     reads: Vec<BTreeSet<Vec<usize>>>,
-) -> Result<Option<Vec<bool>>, FieldRewriteError<'a>> {
-    if reads.len() != components.len() {
-        return Err(Error::new("expected field reads for each aggregate component").into());
-    }
+) -> Result<Option<Vec<bool>>, Error> {
     let paths = reads.into_iter().flatten().collect();
-    let Some(used) = RowFields::new(original).projection_mask(row.into(), &paths)? else {
-        return Ok(None);
-    };
+    RowFields::new(original).projection_mask(row.into(), &paths)
+}
+
+pub(super) fn aggregate_binding_issue<'a>(
+    circuit: &'a Circuit,
+    components: &[NodeId],
+) -> Result<Option<crate::BindingDiagnostic<'a>>, Error> {
     for &part in components {
-        if let Some(issue) = inspect_references(original, part, false)?.diagnostic {
-            return Err(FieldRewriteError::Binding(issue));
+        if let Some(issue) = inspect_references(circuit, part, false)?.diagnostic {
+            return Ok(Some(issue));
         }
     }
-    Ok(Some(used))
+    Ok(None)
 }
 
 pub(super) fn project_aggregate_input(

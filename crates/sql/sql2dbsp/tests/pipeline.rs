@@ -108,6 +108,52 @@ fn gen2_reports_the_table_clock_and_its_consumers() {
 }
 
 #[test]
+fn gen2_groups_extrema_on_projected_rows_and_restores_the_result_column_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("extrema.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(k INTEGER NOT NULL, unused BIGINT, x BIGINT);\n\
+         CREATE VIEW v AS SELECT k, COUNT(*) AS n, MIN(x) AS lo, MAX(x) AS hi FROM t GROUP BY k;\n",
+    )
+    .unwrap();
+    let output = temp.path().join("output");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&output)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = read_json(&output.join("dataflow.json"));
+    let mir = &report["mir"];
+    // Direct Java hashes cover the narrowed index, the join closure that
+    // restores SELECT order, and the public output that consumes that join.
+    assert_eq!(mir.as_object().unwrap().len(), 9);
+    assert_eq!(mir["s5"]["operation"], "inner_star_join");
+    for (name, expected) in [
+        (
+            "s1",
+            "743b3676346237651c1adc793268c131ea9fe4381d3f5be9475e5a7f5a8cf490",
+        ),
+        (
+            "s5",
+            "c5ac61fb150b5c82ba87fc029f8c8fecd0e0bed753b740d7e718759c6556b361",
+        ),
+        (
+            "s6",
+            "37d612535171f59589f3da02559a09dec9b3a7e7089e1aaff5ec1a20cbe44a04",
+        ),
+    ] {
+        assert_eq!(mir[name]["persistent_id"], expected);
+    }
+}
+
+#[test]
 fn repeated_timestamp_arguments_match_the_deployed_map_id() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("format.sql");

@@ -113,6 +113,7 @@ pub fn optimize_gen2(
         let circuit = crate::optimize_chains(circuit, next)?;
         crate::implement_chains(circuit, next)?
     };
+    let circuit = super::join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)?;
     let circuit = lower_functions(circuit, next, true, &mut warnings)?;
     let (circuit, initializers) = crate::expand_metadata_casts_with_warnings(circuit, next)?;
     warnings.extend(initializers);

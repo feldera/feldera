@@ -17,6 +17,40 @@ fn plain_join(kind: Option<Op>) -> bool {
     matches!(kind, Some(Op::Join | Op::StreamJoin | Op::StarJoin))
 }
 
+/// Fuse the key/value permutation that follows grouped aggregates into the
+/// indexed join. A fallible map must still run after the join consolidates rows.
+pub(super) fn fold_indexed_outputs(
+    circuit: Circuit,
+    next: &mut u64,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, CompositionError> {
+    let indexed = |kind| matches!(kind, Op::JoinIndex | Op::LeftJoinIndex | Op::StarJoinIndex);
+    if !circuit
+        .operators()
+        .any(|(_, op)| op.operator_kind().is_some_and(indexed))
+    {
+        return Ok(circuit);
+    }
+    let (circuit, fused) = crate::project_outputs::project_outputs_with(
+        circuit,
+        next,
+        |projection, edit, before, after, warnings| {
+            if indexed(projection.producer)
+                && total_projection(edit, before.into())?
+                && total_projection(edit, after)?
+                && crate::projection_composition::should_inline(edit, after, before.into())?
+            {
+                return projection
+                    .compose_join(edit, before, after, warnings)
+                    .map(Some);
+            }
+            Ok(None)
+        },
+    )?;
+    warnings.extend(fused);
+    Ok(crate::remove_dead_operators(circuit, next)?)
+}
+
 pub(super) fn narrow(
     circuit: Circuit,
     next: &mut u64,
