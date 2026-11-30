@@ -239,10 +239,8 @@ fn collapse(
 
 pub fn implement_chains(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
     let order = circuit.operator_order(BodyOrder::Postorder)?;
-    let owners: HashMap<_, _> = body_members(&circuit)?
-        .into_iter()
-        .map(|(body, id)| (id, body))
-        .collect();
+    let members = body_members(&circuit)?;
+    let owners: HashMap<_, _> = members.iter().map(|&(body, id)| (id, body)).collect();
     let mut edit = CircuitEditor::new(circuit);
     let mut projections = ProjectionNames::default();
     let mut replacements = BTreeMap::new();
@@ -277,7 +275,6 @@ pub fn implement_chains(circuit: Circuit, next: &mut u64) -> Result<Circuit, Err
                 ("function", Field::Reference(closure.into())),
             ],
         )?;
-        edit.place_before(body, replacement, id)?;
         replacements.insert(
             id,
             OutputPort {
@@ -287,5 +284,6 @@ pub fn implement_chains(circuit: Circuit, next: &mut u64) -> Result<Circuit, Err
         );
         projections.replaced(id);
     }
+    crate::stream_rewrites::place_replacements(&mut edit, &members, &replacements)?;
     projections.finish(edit.finish_forwarding(&replacements)?)
 }

@@ -98,17 +98,7 @@ pub(super) fn narrow(
     for (index, origin) in updates {
         edit.set_intermediate_origin(index, origin)?;
     }
-    let mut orders = BTreeMap::<NodeId, Vec<NodeId>>::new();
-    for &(body, source) in &members {
-        let order = orders.entry(body).or_default();
-        if let Some(new) = replacements.get(&source) {
-            order.push(new.operator);
-        }
-        order.push(source);
-    }
-    for (body, order) in orders {
-        edit.order_body_operators(body, &order)?;
-    }
+    crate::stream_rewrites::place_replacements(&mut edit, &members, &replacements)?;
     Ok(edit.finish_forwarding(&replacements)?.circuit)
 }
 

@@ -1,5 +1,5 @@
 //! Push row projections into a join and narrow the values stored in its indexes.
-use super::map_inputs::total_projection;
+use super::map_inputs::{total_expression, total_projection};
 use crate::{
     compose_indexed_projection, compose_projection,
     join_input::{project_join_values, JoinInputRewrite},
@@ -8,7 +8,8 @@ use crate::{
 };
 use feldera_sql_expr::{live_parameter_field_paths, SimplifyWarning};
 use feldera_sql_ir::{
-    Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op, OutputPort,
+    Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, NodeId, OperatorKind as Op,
+    OutputPort,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -84,6 +85,22 @@ fn fold_readers(
     Ok(forwarded)
 }
 
+fn can_narrow_index(edit: &CircuitEditor, closure: NodeId) -> Result<bool, Error> {
+    // The projection copies every key field once in its original order. Only
+    // the value can lose fields, so a fallible expression in a constructed key
+    // still runs even when the join stores an empty value.
+    let body = edit.expression(edit.node(closure)?.edge("body")?)?;
+    if edit.expr_kind(body)? == Expr::RawTuple {
+        let fields = edit.node(body.into())?.edges("fields")?;
+        if let [key, value] = fields.as_slice() {
+            if edit.expr_kind(edit.expression(*key)?)? == Expr::Tuple {
+                return total_expression(edit, *value);
+            }
+        }
+    }
+    total_projection(edit, closure)
+}
+
 /// A shared index retains its original layout for its other readers. Install
 /// the narrowed index functions together with their rebound join closure.
 fn narrow_indexes(
@@ -107,7 +124,7 @@ fn narrow_indexes(
             return Ok(());
         }
         let closure = index.edge("function")?;
-        if !total_projection(edit, closure)? {
+        if !can_narrow_index(edit, closure)? {
             return Ok(());
         }
         functions.push(closure);

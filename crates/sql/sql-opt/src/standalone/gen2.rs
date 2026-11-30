@@ -21,6 +21,10 @@ pub fn optimize_gen2(
         },
         next,
     )?;
+    // Share repeated view definitions before expanding their aggregates and
+    // creating separate incremental traces for their readers.
+    let circuit = crate::remove_dead_operators(circuit, next)?;
+    let circuit = crate::cse::share_for_emission(circuit, next)?;
     let circuit = super::aggregate_inputs::narrow(circuit, next, &mut warnings)?;
     let weight_id = circuit
         .last_inner_id()
@@ -51,6 +55,7 @@ pub fn optimize_gen2(
     let circuit = super::input_usage::mark_unused(circuit, &mut warnings)?;
     let circuit = crate::remove_constant_filters(circuit, next)?;
     let circuit = crate::propagate_empty_sources(circuit, next)?;
+    let circuit = crate::ensure_expression_trees(circuit, next)?;
     // The public schema already identifies keyed tables. Avoid a full
     // expression traversal for large append-only or unkeyed workloads.
     let has_keys = circuit
@@ -75,6 +80,13 @@ pub fn optimize_gen2(
     };
     let circuit = crate::remove_deindex_operators(circuit, next)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
+    let circuit = crate::balance_joins(circuit, next)?;
+    let circuit = if crate::chain_readers(&circuit)?.is_empty() {
+        circuit
+    } else {
+        let circuit = crate::optimize_chains(circuit, next)?;
+        crate::implement_chains(circuit, next)?
+    };
     let circuit = lower_functions(circuit, next, true, &mut warnings)?;
     let (circuit, initializers) = crate::expand_metadata_casts_with_warnings(circuit, next)?;
     warnings.extend(initializers);

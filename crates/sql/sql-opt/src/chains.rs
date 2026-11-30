@@ -148,12 +148,10 @@ fn unary_input(op: &Node) -> Result<OutputPort, Error> {
 fn fuse_once(circuit: Circuit, next: &mut u64) -> Result<(Circuit, bool), Error> {
     let members = body_members(&circuit)?;
     let readers = reader_counts(&circuit, &members);
-    let original = circuit.clone();
-    // Many programs have no chains. Read provenance only at the first fusion.
-    let mut origins = None;
+    let mut fusions = Vec::new();
     let mut edit = CircuitEditor::new(circuit);
     let mut replacements = BTreeMap::<NodeId, OutputPort>::new();
-    for (body, id) in members {
+    for &(body, id) in &members {
         let node = edit.node(id)?;
         if barrier(node) {
             continue;
@@ -209,13 +207,7 @@ fn fuse_once(circuit: Circuit, next: &mut u64) -> Result<(Circuit, bool), Error>
                 ),
             ],
         )?;
-        let table = match &mut origins {
-            Some(table) => table,
-            None => origins.insert(original.provenance()?),
-        };
-        let origin = table.fuse_origins(new, prior.operator, id)?;
-        edit.set_intermediate_origin(new, origin)?;
-        edit.place_before(body, new, id)?;
+        fusions.push((new, prior.operator, id));
         replacements.insert(
             id,
             OutputPort {
@@ -224,9 +216,22 @@ fn fuse_once(circuit: Circuit, next: &mut u64) -> Result<(Circuit, bool), Error>
             },
         );
     }
-    let changed = !replacements.is_empty();
+    if replacements.is_empty() {
+        return Ok((edit.finish()?, false));
+    }
+    // The original operators still own their provenance definitions. Resolve
+    // fusions in producer order so a chain can inherit a preceding fusion.
+    let mut origins = edit.circuit().provenance()?;
+    let updates = fusions
+        .into_iter()
+        .map(|(new, earlier, later)| Ok((new, origins.fuse_origins(new, earlier, later)?)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    for (id, origin) in updates {
+        edit.set_intermediate_origin(id, origin)?;
+    }
+    crate::stream_rewrites::place_replacements(&mut edit, &members, &replacements)?;
     let result = rebuild_input_closures(edit.finish_forwarding(&replacements)?, next)?;
-    Ok((result, changed))
+    Ok((result, true))
 }
 
 pub fn fuse_chains(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {

@@ -4,7 +4,7 @@ use feldera_sql_ir::{
     BodyOrder, Circuit, CircuitEditor, Error, ExpressionId, Field, NodeId, OperatorKind as Op,
     OutputPort, TypeId,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Original body slots in constructor order. Graph edits can append new operators.
 pub(super) fn body_members(circuit: &Circuit) -> Result<Vec<(NodeId, NodeId)>, Error> {
@@ -18,6 +18,30 @@ pub(super) fn body_members(circuit: &Circuit) -> Result<Vec<(NodeId, NodeId)>, E
         }
     }
     Ok(members)
+}
+
+/// Place each appended replacement immediately before its original operator.
+/// Group by body so a long pipeline needs only one permutation per body.
+pub(super) fn place_replacements(
+    edit: &mut CircuitEditor,
+    members: &[(NodeId, NodeId)],
+    replacements: &BTreeMap<NodeId, OutputPort>,
+) -> Result<(), Error> {
+    for group in members.chunk_by(|a, b| a.0 == b.0) {
+        if !group.iter().any(|(_, id)| replacements.contains_key(id)) {
+            continue;
+        }
+        let body = group[0].0;
+        let mut order = Vec::with_capacity(edit.node(body)?.array_fields("allOperators")?.len());
+        for &(_, id) in group {
+            if let Some(port) = replacements.get(&id) {
+                order.push(port.operator);
+            }
+            order.push(id);
+        }
+        edit.order_body_operators(body, &order)?;
+    }
+    Ok(())
 }
 
 /// Append a projection whose closure result determines its output stream type.

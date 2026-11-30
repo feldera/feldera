@@ -108,6 +108,43 @@ fn gen2_reports_the_table_clock_and_its_consumers() {
 }
 
 #[test]
+fn repeated_timestamp_arguments_match_the_deployed_map_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("format.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(ts TIMESTAMP NOT NULL);\n\
+         CREATE VIEW v AS SELECT ts, FORMAT_TIMESTAMP('%Y', ts) AS yr, FORMAT_TIMESTAMP('%m', ts) AS mon FROM t;\n",
+    )
+    .unwrap();
+    let output = temp.path().join("output");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&output)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = read_json(&output.join("dataflow.json"));
+    let map = report["mir"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|op| op["operation"] == "map")
+        .unwrap();
+    // Recorded with direct Java --gen2 -i --alltables.
+    assert_eq!(
+        map["persistent_id"],
+        "5287fab6913d8aa6cd94721daee4647fe95fdf6071d78c94dd7d6e52be92f6c1"
+    );
+    assert_eq!(map["positions"], serde_json::json!([]));
+}
+
+#[test]
 fn pipeline_artifacts_expose_unused_tables_and_omit_internal_sources() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("input.sql");
@@ -171,7 +208,7 @@ fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
         CREATE TABLE y(a INT, b INT, c INT);
         CREATE TABLE z(a INT);
         CREATE TABLE l(k INT NOT NULL, a INT, extra_l INT);
-        CREATE TABLE r(k INT NOT NULL, b INT, extra_r INT);
+        CREATE TABLE r(k INT, b INT, extra_r INT);
         CREATE VIEW j AS SELECT l.a, r.b FROM l JOIN r ON l.k = r.k;
         CREATE VIEW v AS SELECT b FROM "Input";
         CREATE VIEW m AS SELECT a FROM u WHERE b > 1;

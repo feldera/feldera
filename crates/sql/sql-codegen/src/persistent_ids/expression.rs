@@ -109,6 +109,54 @@ pub(super) fn render(
         Expr::Closure => return closure(edit, id, depth, out),
         Expr::Tuple | Expr::RawTuple => return tuple(edit, id, kind == Expr::RawTuple, depth, out),
         Expr::VariablePath => out.push_str(text(node, "variable")?),
+        Expr::Path => {
+            let path = edit.node(node.edge("path")?)?;
+            for (i, segment) in path.edges("components")?.into_iter().enumerate() {
+                let segment = edit.node(segment)?;
+                if segment.class() != "DBSPSimplePathSegment" {
+                    return Ok(false);
+                }
+                if i > 0 {
+                    out.push_str("::");
+                }
+                out.push_str(text(segment, "identifier")?);
+                let args = segment.edges("genericArgs")?;
+                if !args.is_empty() {
+                    out.push_str("::<");
+                    for (i, arg) in args.into_iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let Ok(ty) = rust_type(edit.circuit(), arg) else {
+                            return Ok(false);
+                        };
+                        out.push_str(&ty);
+                    }
+                    out.push('>');
+                }
+            }
+        }
+        Expr::Apply => {
+            if !child("function", depth, out)? {
+                return Ok(false);
+            }
+            out.push('(');
+            let args = node.edges("arguments")?;
+            let multiline = args.len() > 1;
+            let inner = depth + usize::from(multiline);
+            for (i, arg) in args.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if multiline {
+                    newline(out, inner);
+                }
+                if !render(edit, arg, inner, out)? {
+                    return Ok(false);
+                }
+            }
+            out.push(')');
+        }
         Expr::Field => {
             let source = node.edge("expression")?;
             if edit.nullable(edit.expression_type(edit.expression(source)?)?)? {

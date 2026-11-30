@@ -50,7 +50,11 @@ pub(super) fn total_projection(edit: &CircuitEditor, function: NodeId) -> Result
     ) {
         return Ok(false);
     }
-    let mut pending = vec![closure.edge("body")?];
+    total_expression(edit, closure.edge("body")?)
+}
+
+pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<bool, Error> {
+    let mut pending = vec![root];
     let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
