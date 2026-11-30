@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use dyn_clone::DynClone;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
-use feldera_types::coordination::{Completion, InputShard};
+use feldera_types::coordination::{Completion, InputFloor, InputShard};
 use feldera_types::program_schema::Relation;
 use feldera_types::transaction::TransactionId;
 use rmpv::{Value as RmpValue, ext::Error as RmpDecodeError};
@@ -946,6 +946,16 @@ pub trait InputReader: Send + Sync {
     fn startup_choice(&self) -> Option<JsonValue> {
         None
     }
+
+    /// For a synchronized input connector (see
+    /// `TransportConfig::synchronizes_input`), raises the global floor `F` to
+    /// the one that the coordinator computed: the reader may admit the records
+    /// that `floor` allows (see the `feldera_types::coordination` module).  A
+    /// floor that is not higher than the reader's does nothing.
+    ///
+    /// A reader that synchronizes its input starts with
+    /// [InputFloor::NotReady].  The default implementation does nothing.
+    fn set_input_floor(&self, _floor: InputFloor) {}
 }
 
 /// Position in an input stream, including the timestamp when the data was ingested
@@ -1142,6 +1152,44 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// input alone, such as the host that follows a table's log after the
     /// snapshot, reports `(1, 1)`.  The default implementation does nothing.
     fn set_input_share(&self, _mine: usize, _total: usize) {}
+
+    /// For a synchronized input connector (see
+    /// `TransportConfig::synchronizes_input`), reports this host's floors:
+    ///
+    /// - `unflushed`, the host's floor `f_h`: every record that the reader has
+    ///   not flushed to the circuit yet, including the ones that it has not
+    ///   read yet, has a key of at least `unflushed` (see the
+    ///   `feldera_types::coordination` module).
+    ///
+    /// - `unadmitted`: every record that the reader has not admitted yet has a
+    ///   key of at least `unadmitted`.
+    ///
+    /// Returns the global floor to use from now on, if this host decides it
+    /// alone, because it reads all of the connector's input.  Otherwise,
+    /// returns `None`, and the global floor arrives later through
+    /// [InputReader::set_input_floor].  A host that decides alone flushes its
+    /// records in the order that it admits them, so it may use `unadmitted`.
+    /// Hosts that the coordinator synchronizes flush at their own pace, so
+    /// they report `unflushed`.
+    ///
+    /// The default implementation returns `Some(unadmitted)`, as for a
+    /// connector on a single host.
+    fn report_input_floor(
+        &self,
+        _unflushed: InputFloor,
+        unadmitted: InputFloor,
+    ) -> Option<InputFloor> {
+        Some(unadmitted)
+    }
+
+    /// For a synchronized input connector, reports the size of the records
+    /// that the reader has queued but not admitted yet, because the floor
+    /// holds them back.  They count toward the connector's queue limits, so
+    /// that a host that reads ahead of the others pauses, but not toward the
+    /// records that trigger a step, because a step cannot take them yet.
+    ///
+    /// The default implementation does nothing.
+    fn set_held(&self, _held: BufferSize) {}
 
     /// Returns a watch receiver that fires each time pipeline step processing
     /// completes.  The value is the count of fully-processed steps

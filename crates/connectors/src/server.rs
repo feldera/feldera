@@ -1663,6 +1663,7 @@ fn do_bootstrap(
                     builder = builder.with_input_distribution(
                         take(&mut ca.input_distribution),
                         take(&mut ca.input_choices),
+                        take(&mut ca.synchronized_inputs),
                     );
                     *state.desired_status.lock().unwrap() = ca.desired_status;
                     match ca.checkpoint {
@@ -1872,6 +1873,7 @@ fn coordination_services(cfg: &mut web::ServiceConfig) {
         .service(coordination_checkpoint_pull_status)
         .service(coordination_checkpoint_push)
         .service(coordination_transaction_status)
+        .service(coordination_input_floors)
         .service(coordination_completion_status)
         .service(coordination_adhoc_catalog)
         .service(coordination_adhoc_lease)
@@ -3282,6 +3284,7 @@ pub mod test_http_helpers {
                 input_choices: BTreeMap::new(),
                 host_urls,
                 distributed_outputs: self.send_distributed_outputs.then_some(distributed),
+                synchronized_inputs: Default::default(),
             };
             let response = self.servers[host]
                 .post("/coordination/activate")
@@ -5877,6 +5880,19 @@ async fn coordination_transaction_status(
 ) -> Result<HttpResponse, PipelineError> {
     Ok(HttpResponseBuilder::new(StatusCode::OK).streaming(
         WatchStream::new(state.controller()?.transaction_watcher()).map(|value| {
+            Ok::<_, Infallible>(Bytes::from(serde_json::to_string(&value).unwrap() + "\n"))
+        }),
+    ))
+}
+
+/// Streams this host's floor for each of its synchronized input connectors
+/// (see [feldera_types::coordination::InputFloors]).
+#[get("/coordination/input/floors")]
+async fn coordination_input_floors(
+    state: WebData<ServerState>,
+) -> Result<HttpResponse, PipelineError> {
+    Ok(HttpResponseBuilder::new(StatusCode::OK).streaming(
+        WatchStream::new(state.controller()?.input_floors_watcher()).map(|value| {
             Ok::<_, Infallible>(Bytes::from(serde_json::to_string(&value).unwrap() + "\n"))
         }),
     ))
