@@ -108,12 +108,17 @@ fn lower_functions(
             }
             let adjusted = feldera_sql_expr::adjust_index_root(&mut edit, root)?;
             let expr = edit.expression(adjusted)?;
-            let prepared = feldera_sql_expr::prepare_column_default_with_warnings(
-                &mut edit,
-                expr,
-                next,
-                Some(warnings),
-            )?;
+            let prepared = if keep_aggregate_lists {
+                // Gen-2 assigns error indices after its final expression rewrites.
+                feldera_sql_expr::simplify_and_expand_casts(&mut edit, expr, next, Some(warnings))?
+            } else {
+                feldera_sql_expr::prepare_column_default_with_warnings(
+                    &mut edit,
+                    expr,
+                    next,
+                    Some(warnings),
+                )?
+            };
             if NodeId::from(prepared) != root {
                 edit.set_operator_field(id, field, Field::Reference(prepared.into()))?;
             }

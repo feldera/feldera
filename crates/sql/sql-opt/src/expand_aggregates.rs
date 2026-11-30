@@ -313,6 +313,8 @@ pub fn expand_stream_aggregates(
     let mut counter = *next;
     let mut warnings = Vec::new();
     let mut replacements = BTreeMap::new();
+    let mut insertions = HashMap::new();
+    let mut original_lengths = BTreeMap::new();
     for id in order {
         let n = edit.node(id)?;
         names.visit(id, n, &mut counter)?;
@@ -328,7 +330,8 @@ pub fn expand_stream_aggregates(
             .ok_or_else(|| Error::new("stream aggregate requires an input"))?;
         let input = *replacements.get(&original.operator).unwrap_or(&original);
         let body = bodies[&id];
-        let before = edit.node(body)?.edges("allOperators")?.len();
+        let before = edit.node(body)?.array_fields("allOperators")?.len();
+        original_lengths.entry(body).or_insert(before);
         let aggregate = StreamAggregate {
             input,
             input_type: input_type(&edit, input)?,
@@ -339,15 +342,28 @@ pub fn expand_stream_aggregates(
             weight,
         };
         let result = aggregate.expand(&mut edit, body, id, &mut counter, &mut warnings)?;
-        let first = edit.node(body)?.edges("allOperators")?[before];
-        // The next expansion can refer to this relational origin before finish_forwarding.
-        let origin = edit.node(id)?.data("provenance").cloned();
-        let reference = edit.node(first)?.data("provenance").cloned();
-        edit.set_intermediate_origin(first, origin)?;
-        edit.set_intermediate_origin(id, reference)?;
-        edit.place_before(body, first, id)?;
+        let after = edit.node(body)?.array_fields("allOperators")?.len();
+        insertions.insert(id, before..after);
         names.replaced(id);
         replacements.insert(id, port(result));
+    }
+    // Keep generated operators and their provenance definitions at the original
+    // scheduling point. Rebuild each body once, including nested bodies.
+    for (body, original_len) in original_lengths {
+        let members = edit.node(body)?.edges("allOperators")?;
+        let mut schedule = Vec::with_capacity(members.len());
+        for &id in &members[..original_len] {
+            if let Some(range) = insertions.remove(&id) {
+                let added = &members[range];
+                let first = *added
+                    .first()
+                    .ok_or_else(|| Error::new("empty aggregate expansion"))?;
+                edit.move_origin_definition(id, first)?;
+                schedule.extend_from_slice(added);
+            }
+            schedule.push(id);
+        }
+        edit.order_body_operators(body, &schedule)?;
     }
     let circuit = names.finish(edit.finish_forwarding(&replacements)?)?;
     *next = counter;

@@ -81,6 +81,15 @@ python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
 For WORKER, use `udf.rs` and `udf.toml` from the same workload revision as the SQL.
 The QA workload declares two time-zone conversions and three decimal operations.
 
+For a standalone Gen-2 comparison of a program that calls external functions,
+build its UDF library with the target Forge SDK. Build
+`scripts/check_forge_udf_output.rs` as an example in Forge's `udf-native`
+crate. Pass the resulting executable to `benchmark_bound_gen2.py --standalone`
+with `--forge-reader` and the library with `--forge-udf-library`. Forge binds
+both compilers' function signatures against that library before the benchmark
+compares the artifacts. Each side's elapsed time is saved when the compiler
+finishes. A pair enters `samples.jsonl` only after its comparisons pass.
+
 ## Standalone Cranelift compilation
 
 The release driver lowers the SQL in memory, emits native row kernels with

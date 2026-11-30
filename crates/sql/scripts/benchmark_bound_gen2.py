@@ -135,6 +135,8 @@ def benchmark(args):
         raise ValueError("--udf requires --classic-build-target")
     if args.udf_toml and not args.udf:
         raise ValueError("--udf-toml requires --udf")
+    if args.forge_udf_library and not args.standalone:
+        raise ValueError("--forge-udf-library requires --standalone")
     if args.deadline_seconds <= 0:
         raise ValueError("--deadline-seconds must be positive")
     if args.standalone:
@@ -190,6 +192,8 @@ def benchmark(args):
                        forge_reader_sha256=file_digest(args.forge_reader),
                        stages={"parse_and_bind": "Rust", "lower": "Rust", "optimize": "standalone Rust",
                                "public_artifacts": "Rust"})
+        if args.forge_udf_library:
+            profile["forge_udf_library_sha256"] = file_digest(args.forge_udf_library)
     if args.classic_build_target:
         if compilation.workspace:
             template = None
@@ -263,11 +267,17 @@ def benchmark(args):
                     )
                     builds[mode]["sql_compilation_ns"] = elapsed[mode]
                     elapsed[mode] = finished - start
+                # Preserve each expensive invocation even if the other compiler or
+                # a later comparison fails. samples.jsonl contains verified pairs.
+                (trial / f"{mode}-timing.json").write_text(json.dumps({"elapsed_ns": elapsed[mode]}) + "\n")
             if args.standalone:
                 (trial / "elapsed_ns.json").write_text(json.dumps(elapsed, indent=2) + "\n")
                 for directory in (reference, candidate_artifacts):
                     with (directory / "forge.log").open("xb") as log:
-                        subprocess.run([args.forge_reader, directory], stdout=log, stderr=log, check=True)
+                        command = [args.forge_reader, directory]
+                        if args.forge_udf_library:
+                            command.append(args.forge_udf_library)
+                        subprocess.run(command, stdout=log, stderr=log, check=True)
             compare(reference, candidate_artifacts, args.comparator, args.engine, compilation.workspace,
                     supervised=args.supervised, single_process=args.single_process or args.standalone)
             if builds and builds["direct_java"]["lock_sha256"] != builds["mixed"]["lock_sha256"]:
@@ -315,6 +325,8 @@ if __name__ == "__main__":
                       help="run the Rust SQL compiler through optimized Gen-2 emission (one pair by default)")
     parser.add_argument("--forge-reader", type=Path,
                         help="Forge check_forge_output executable for the standalone Gen-2 comparison")
+    parser.add_argument("--forge-udf-library", type=Path,
+                        help="load this Gen-2 UDF library when checking both standalone artifacts")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="benchmark the Java optimizer with the Rust JNI passes enabled")
     parser.add_argument("--samples", type=int, help="measured pairs (default 20, or 1 with --single-pair)")

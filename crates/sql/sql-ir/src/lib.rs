@@ -234,7 +234,7 @@ impl Node {
             .ok_or_else(|| Error(format!("{}.{} requires a node", self.class(), name)))
     }
 
-    pub fn edges(&self, name: &str) -> Result<Vec<NodeId>, Error> {
+    pub fn array_fields(&self, name: &str) -> Result<&[Field], Error> {
         let Some(Field::Array(fields)) = self.field(name) else {
             return Err(Error(format!(
                 "{}.{} requires a node list",
@@ -242,7 +242,11 @@ impl Node {
                 name
             )));
         };
-        fields
+        Ok(fields)
+    }
+
+    pub fn edges(&self, name: &str) -> Result<Vec<NodeId>, Error> {
+        self.array_fields(name)?
             .iter()
             .map(|f| {
                 f.node_id()

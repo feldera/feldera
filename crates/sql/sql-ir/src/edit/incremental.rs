@@ -30,6 +30,7 @@ impl CircuitEditor {
             .filter(|node| node.operator_kind().is_some())
             .ok_or_else(|| Error::new("intermediate origin requires an operator"))?;
         node.fields.insert("provenance".into(), Field::Data(origin));
+        self.expression_locations.clear();
         Ok(())
     }
 
@@ -142,6 +143,7 @@ impl CircuitEditor {
         }
         let join = self.append_operator(body, site, kind, &differences, fields)?;
         if let Some(origins) = origins {
+            self.expression_locations.clear();
             for (id, origin) in [differences[0].operator, differences[1].operator, join]
                 .into_iter()
                 .zip(origins)

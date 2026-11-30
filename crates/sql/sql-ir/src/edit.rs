@@ -16,6 +16,7 @@ pub struct CircuitEditor {
     rewired: BTreeSet<NodeId>,
     implicit_outputs: BTreeMap<crate::OutputPort, NodeId>,
     source_positions: BTreeMap<NodeId, feldera_sql_source::SourceRange>,
+    expression_locations: BTreeMap<NodeId, (bool, feldera_sql_source::SourceRange)>,
     singletons: HashMap<(crate::TypeKind, bool), NodeId>,
 }
 
@@ -52,6 +53,7 @@ impl CircuitEditor {
             rewired: BTreeSet::new(),
             implicit_outputs: BTreeMap::new(),
             source_positions: BTreeMap::new(),
+            expression_locations: BTreeMap::new(),
         }
     }
 
@@ -250,21 +252,17 @@ impl CircuitEditor {
             .filter_map(|name| source.field(name).cloned().map(|value| (name, value)))
             .collect::<Vec<_>>();
         if matches!(origin, NodeId::Outer(_)) && source.field("provenance").is_some() {
-            use crate::provenance::OriginKind;
-            let table = self.circuit.provenance()?;
-            let entry = table
-                .operator_origin(origin)
-                .and_then(|id| table.origin(id))
+            if !self.expression_locations.contains_key(&origin) {
+                self.expression_locations = self.circuit.provenance()?.expression_locations();
+            }
+            let &(empty, position) = self
+                .expression_locations
+                .get(&origin)
                 .ok_or_else(|| Error::new("missing source for expression created at operator"))?;
-            let empty = match entry.kind {
-                OriginKind::Empty => true,
-                OriginKind::PositionOnly { empty } => empty,
-                _ => false,
-            };
             location.clear();
             location.push(("sourceEmpty", Field::Data(empty.into())));
-            if entry.position.is_valid() || !empty {
-                location.push(("position", entry.position.into()));
+            if position.is_valid() || !empty {
+                location.push(("position", position.into()));
             }
         }
         if location.is_empty() {

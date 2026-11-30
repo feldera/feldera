@@ -63,11 +63,12 @@ impl CircuitEditor {
                 .map(|_| *only)
                 .ok_or_else(|| Error::new("expected an aggregate operator"));
         }
-        let members = self.node(body)?.edges("allOperators")?;
+        let members = self.node(body)?.array_fields("allOperators")?;
         let mut collections = Vec::with_capacity(aggregates.len());
         let mut rows = Vec::with_capacity(aggregates.len());
         for &aggregate in aggregates {
-            if !members.contains(&aggregate) {
+            // Expansion appends the component aggregates at the end of the body.
+            if !members.iter().rev().any(|f| f.node_id() == Some(aggregate)) {
                 return Err(Error::new("aggregate input is outside its circuit body"));
             }
             let collection = self.type_id(self.node(aggregate)?.edge("outputType")?)?;

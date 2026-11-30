@@ -6,6 +6,45 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn gen2_indexes_cast_errors_within_their_operator() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("casts.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(a VARCHAR NOT NULL, b VARCHAR NOT NULL);\n\
+                     CREATE VIEW v AS SELECT CAST(a AS INT) AS a, CAST(b AS INT) AS b FROM t;",
+    )
+    .unwrap();
+    let artifacts = temp.path().join("artifacts");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let graph = read_json(&artifacts.join("circuit.json"));
+    let map = graph["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["class"] == "DBSPMapOperator")
+        .unwrap();
+    let fields = map["function"]["body"]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 2);
+    for (index, field) in fields.iter().enumerate() {
+        assert_eq!(field["runtimeBehavior"], "PanicWithSource");
+        assert_eq!(field["hasSourcePosition"], true);
+        assert_eq!(field["index"], index);
+        assert_eq!(field["position"]["start_line_number"], 2);
+    }
+}
+
+#[test]
 fn gen2_reports_the_table_clock_and_its_consumers() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("clock.sql");

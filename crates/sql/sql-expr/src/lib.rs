@@ -36,8 +36,8 @@ mod sql_index;
 pub use casts::{
     compare_literal_values, compare_timestamp_literals, decimal_literal_parts, expand_sql_casts,
     literal_is_positive, numeric_value_is_positive, prepare_column_default,
-    prepare_column_default_with_warnings, same_literal_value, CastSafety, SimplifyWarning,
-    TimestampComparison, ValueComparisonError,
+    prepare_column_default_with_warnings, same_literal_value, simplify_and_expand_casts,
+    CastSafety, SimplifyWarning, TimestampComparison, ValueComparisonError,
 };
 pub use sql_index::{adjust_index_root, adjust_sql_index};
 

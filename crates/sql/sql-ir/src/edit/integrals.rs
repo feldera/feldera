@@ -187,6 +187,7 @@ impl CircuitEditor {
             .expect("incremental operator");
         node.class = NodeClass::Operator(kind);
         if let Some(Field::Data(origin)) = origin {
+            self.expression_locations.remove(&id);
             let identity = origin
                 .get("id")
                 .or_else(|| origin.get("ref"))

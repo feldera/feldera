@@ -41,7 +41,22 @@ pub fn prepare_column_default_with_warnings(
     next_name: &mut u64,
     warnings: Option<&mut Vec<SimplifyWarning>>,
 ) -> Result<ExpressionId, Error> {
-    let mut root = crate::simplify_closure_with_warnings(editor, default.into(), warnings)?;
+    let mut name = *next_name;
+    let expanded = simplify_and_expand_casts(editor, default, &mut name, warnings)?;
+    let wrapped = crate::ErrorSites::default().wrap(editor, expanded.into())?;
+    let result = editor.expression(wrapped)?;
+    *next_name = name;
+    Ok(result)
+}
+
+/// Leave result unwraps for the caller to associate with their operator's error sites.
+pub fn simplify_and_expand_casts(
+    editor: &mut CircuitEditor,
+    expression: ExpressionId,
+    next_name: &mut u64,
+    warnings: Option<&mut Vec<SimplifyWarning>>,
+) -> Result<ExpressionId, Error> {
+    let mut root = crate::simplify_closure_with_warnings(editor, expression.into(), warnings)?;
     let mut name = *next_name;
     // Java allocates converter parameters for all safe casts before visiting unsafe casts.
     for safety in [CastSafety::Safe, CastSafety::Unsafe] {
@@ -55,13 +70,10 @@ pub fn prepare_column_default_with_warnings(
             root = result;
         }
         if !converged {
-            return Err(Error::new(
-                "column initializer cast expansion did not converge",
-            ));
+            return Err(Error::new("SQL cast expansion did not converge"));
         }
     }
-    let wrapped = crate::ErrorSites::default().wrap(editor, root)?;
-    let result = editor.expression(wrapped)?;
+    let result = editor.expression(root)?;
     *next_name = name;
     Ok(result)
 }

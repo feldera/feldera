@@ -170,6 +170,20 @@ impl IntermediateOrigins<'_> {
 }
 
 impl<'a> Provenance<'a> {
+    pub(crate) fn expression_locations(&self) -> BTreeMap<NodeId, (bool, SourceRange)> {
+        self.operators
+            .iter()
+            .map(|(&op, origin)| {
+                let entry = &self.origins[origin];
+                let empty = matches!(
+                    entry.kind,
+                    OriginKind::Empty | OriginKind::PositionOnly { empty: true }
+                );
+                (op, (empty, entry.position))
+            })
+            .collect()
+    }
+
     /// Allocate origins beyond the original checkpoint's identity range.
     pub(crate) fn last_origin_number(&self) -> u32 {
         self.origins.last_key_value().map_or(0, |(id, _)| id.0)
