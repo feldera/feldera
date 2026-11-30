@@ -464,6 +464,15 @@ impl<'a> DeclarationTokens<'a> {
         if let Expr::Function(call) = inner
             && matches!(call.args, sqlparser_064::ast::FunctionArguments::List(_))
         {
+            if call.filter.is_some() {
+                let args = self.call_span(call.name.span(), 0)?;
+                let next = self.tokens.partition_point(|t| t.span.start < args.end);
+                let filter = self.tokens.get(next).filter(
+                    |t| matches!(&t.token, Token::Word(word) if word.keyword == Keyword::FILTER),
+                ).ok_or_else(|| unsupported("missing aggregate FILTER clause"))?;
+                let clause = self.call_span(filter.span, 0)?;
+                return self.parenthesized_span(args.union(&clause), enclosing);
+            }
             return self.call_span(call.name.span(), enclosing);
         }
         if let Expr::Cast {

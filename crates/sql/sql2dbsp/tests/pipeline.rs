@@ -53,6 +53,50 @@ fn conditional_extrema_share_their_predicate_and_keep_separate_aggregate_inputs(
 }
 
 #[test]
+fn having_reports_the_complete_aggregate_call_at_each_use() {
+    for predicate in [
+        "NOT BOOL_OR(active)",
+        "NOT BOOL_OR(active AND (k > 0))",
+        "NOT BOOL_OR(active) FILTER (WHERE k > 0)",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let sql = temp.path().join("having.sql");
+        let view = format!("CREATE VIEW v AS SELECT k FROM t GROUP BY k HAVING {predicate}");
+        fs::write(
+            &sql,
+            format!("CREATE TABLE t(k INT, active BOOLEAN);\n{view};"),
+        )
+        .unwrap();
+        let dir = temp.path().join("gen2");
+        let output = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&dir)
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let graph = read_json(&dir.join("dataflow.json"));
+        let filter = graph["mir"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|node| node["operation"] == "flat_map")
+            .unwrap();
+        assert_eq!(
+            filter["positions"],
+            serde_json::json!([{
+                "start_line_number": 2, "start_column": view.find(predicate).unwrap() + 1,
+                "end_line_number": 2, "end_column": view.len()
+            }])
+        );
+    }
+}
+
+#[test]
 fn grouped_residual_join_keeps_the_generated_projection_site_and_width() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("grouped.sql");

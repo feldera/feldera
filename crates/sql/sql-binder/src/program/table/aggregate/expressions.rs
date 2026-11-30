@@ -7,7 +7,7 @@ use crate::program::table::{
     scope::Scope,
 };
 use crate::{
-    Expr, Failure, Select, SelectItem, Spanned,
+    Expr, Failure, Select, SelectItem,
     program::{graph, projected_row},
     unsupported,
 };
@@ -48,14 +48,15 @@ struct Slot {
     anonymous: bool,
 }
 
-struct ExtractCalls<'a> {
+struct ExtractCalls<'a, 'sql> {
     slots: Vec<Slot>,
     base_names: &'a [TableColumn],
+    tokens: &'a DeclarationTokens<'sql>,
     groups: usize,
     alias: Option<Ident>,
 }
 
-impl VisitorMut for ExtractCalls<'_> {
+impl VisitorMut for ExtractCalls<'_, '_> {
     type Break = Failure;
 
     fn pre_visit_query(&mut self, _: &mut crate::Query) -> ControlFlow<Failure> {
@@ -77,7 +78,12 @@ impl VisitorMut for ExtractCalls<'_> {
         if nested {
             return ControlFlow::Break(unsupported("nested aggregate call"));
         }
-        let position = expr.span();
+        // The replacement reference covers the SQL call, including its closing
+        // parenthesis and any FILTER clause, even when two uses share a slot.
+        let position = match self.tokens.literal_span(expr) {
+            Ok(position) => position,
+            Err(error) => return ControlFlow::Break(error),
+        };
         let index = self
             .slots
             .iter()
@@ -172,6 +178,7 @@ pub(in crate::program::table) fn bind(
     let mut extract = ExtractCalls {
         slots: Vec::new(),
         base_names: &columns,
+        tokens,
         groups: groups.len(),
         alias: None,
     };
