@@ -1,8 +1,6 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
-import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapIndexOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPHopOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
@@ -13,6 +11,8 @@ import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Map;
 
 public class Regression3Tests extends SqlIoTest {
     @Test
@@ -1470,5 +1470,40 @@ public class Regression3Tests extends SqlIoTest {
                     WHERE COALESCE(ARRAY_CONTAINS(t.arr, e.x), FALSE))) AS b
                 FROM t;""",
                 "Not yet implemented: It looks like the compiler could not decorrelate this query.");
+    }
+
+    /** Set operations over a nullable ROW column whose fields are NOT NULL.
+     * Validated on Postgres */
+    @Test
+    public void issue8128() {
+        var ccs = this.getCCS("""
+                CREATE TABLE r(id INT, p ROW(x INT, y VARCHAR));
+                CREATE TABLE s(id INT, p ROW(x INT, y VARCHAR));
+                CREATE VIEW v AS SELECT p FROM r UNION ALL SELECT p FROM s;
+                CREATE VIEW w AS SELECT p FROM r EXCEPT SELECT p FROM s;
+                CREATE VIEW z AS SELECT p FROM r INTERSECT SELECT p FROM s;""");
+        ccs.stepMultiView("""
+                INSERT INTO r VALUES (1, ROW(1, 'a')), (2, ROW(3, 'b')), (3, NULL);
+                INSERT INTO s VALUES (1, ROW(1, 'a')), (2, ROW(5, 'c'));""", Map.of(
+                "v", """
+                 p      | weight
+                -----------------
+                 {1, a} | 2
+                 {3, b} | 1
+                 {5, c} | 1
+                NULL    | 1""",
+                "w", """
+                 p      | weight
+                -----------------
+                 {3, b} | 1
+                NULL    | 1""",
+                "z", """
+                 p      | weight
+                -----------------
+                 {1, a} | 1"""));
+        // A NOT NULL ROW field inside the nullable ROW
+        this.getCCS("""
+                CREATE TABLE r(p ROW(x INT, q ROW(a VARCHAR, b INT NULL)));
+                CREATE VIEW v AS SELECT p FROM r UNION ALL SELECT p FROM r;""");
     }
 }
