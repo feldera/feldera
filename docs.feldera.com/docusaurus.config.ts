@@ -5,7 +5,8 @@ import type * as Redocusaurus from "redocusaurus";
 import kebabCase from "lodash/kebabCase";
 import openapi from "../openapi.json";
 
-// Old docusaurus-plugin-openapi pages (/api/<kebab summary>) now are anchors on the Redoc page.
+// Redirects the per-endpoint pages of docusaurus-plugin-openapi (/api/<summary in kebab case>)
+// to the endpoint anchors on the Redoc page.
 const apiRedirects = Object.values(openapi.paths)
   .flatMap((ops) => Object.values(ops) as { operationId?: string; summary?: string }[])
   .filter((op) => op.operationId)
@@ -154,11 +155,15 @@ const config: Config = {
     [
       "redocusaurus",
       {
-        specs: [{ id: "feldera-api", spec: "../openapi.json", route: "/api/" }],
+        specs: [{ id: "feldera-api", spec: "openapi/openapi.json", route: "/api/" }],
         theme: {
-          // Change with your site colors
+          // The site primary color (--ifm-color-primary in custom.css).
           primaryColor: "#624EB3",
           customCss: "./src/css/custom.css",
+          options: {
+            // The request body schema and the code samples already show the payload.
+            hideRequestPayloadSample: true,
+          },
         },
       },
     ] satisfies Redocusaurus.PresetEntry,
