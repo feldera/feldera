@@ -133,6 +133,13 @@ impl SharedProjection {
         edit.annotate(id, json!({"class":"IsProjection","outputSize":self.width}))
     }
 
+    pub(super) fn install_reader(&self, edit: &mut CircuitEditor, id: NodeId) -> Result<(), Error> {
+        edit.set_operator_field(id, "function", Field::Reference(self.function))?;
+        edit.set_operator_field(id, "outputType", Field::Reference(self.output.into()))?;
+        edit.clear_annotations(id)?;
+        self.annotate(edit, id)
+    }
+
     pub fn append(
         &self,
         edit: &mut CircuitEditor,
@@ -182,10 +189,7 @@ impl Replacements {
             return Ok(false);
         }
         let projection = SharedProjection::new(edit, kind, function, ty, &mut self.widths)?;
-        edit.set_operator_field(id, "function", Field::Reference(function))?;
-        edit.set_operator_field(id, "outputType", Field::Reference(projection.output.into()))?;
-        edit.clear_annotations(id)?;
-        projection.annotate(edit, id)?;
+        projection.install_reader(edit, id)?;
         Ok(true)
     }
 

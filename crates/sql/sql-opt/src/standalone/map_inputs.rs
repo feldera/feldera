@@ -10,7 +10,7 @@ use feldera_sql_ir::{
     Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, InnerKind, Node, NodeId,
     OperatorKind as Op, OutputPort, TypeKind,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn opcode(node: &Node) -> Option<&str> {
     node.data("opcode")?.as_str()
@@ -199,6 +199,87 @@ pub(super) fn project_sums(circuit: Circuit, next: &mut u64) -> Result<Circuit, 
     crate::remove_dead_operators(edit.finish_forwarding(&replacements)?.circuit, next)
 }
 
+/// Narrow a shared map once, keeping every column used by any of its readers.
+/// A recursive output or a reader with an unknown layout needs the original row.
+fn narrow_shared_maps(
+    edit: &mut CircuitEditor,
+    members: &[(NodeId, NodeId)],
+    readers: &HashMap<NodeId, usize>,
+    next: &mut u64,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<(), Error> {
+    let mut groups = BTreeMap::<NodeId, Vec<NodeId>>::new();
+    for &(_, reader) in members {
+        let op = edit.node(reader)?;
+        if !matches!(op.operator_kind(), Some(Op::Map | Op::MapIndex)) {
+            continue;
+        }
+        let producer = op
+            .inputs()
+            .next()
+            .ok_or_else(|| Error::new("missing map input"))?
+            .operator;
+        if readers.get(&producer).is_some_and(|&n| n > 1)
+            && edit.node(producer)?.operator_kind() == Some(Op::Map)
+        {
+            groups.entry(producer).or_default().push(reader);
+        }
+    }
+
+    'group: for (producer, group) in groups {
+        if readers[&producer] != group.len() {
+            continue;
+        }
+        let before = edit.node(producer)?.edge("function")?;
+        if !total_projection(edit, before)? {
+            continue;
+        }
+        let mut paths = BTreeSet::new();
+        for &reader in &group {
+            let function = edit.node(reader)?.edge("function")?;
+            if !is_map_projection(edit, function, ProjectionMode::Strict)?
+                || !total_projection(edit, function)?
+            {
+                continue 'group;
+            }
+            paths.extend(feldera_sql_expr::input_field_paths(
+                edit.circuit(),
+                function,
+            )?);
+        }
+        let first = edit.node(group[0])?.edge("function")?;
+        let layout = crate::row_projection::RowProjection::new(edit, first, &paths)?;
+        if !layout.has_unused_fields() {
+            continue;
+        }
+        let project = layout.project(edit, next, !paths.is_empty())?;
+        let fused = match compose_projection(edit, before, project.into(), true, warnings) {
+            Ok(Some(fused)) => fused,
+            Ok(None) | Err(CompositionError::BindingConflict { .. }) => continue,
+            Err(CompositionError::Ir(error)) => return Err(error),
+        };
+        let output = crate::replace_projections::projected_type(edit, fused.into(), Op::Map)?;
+        edit.set_operator_field(producer, "function", Field::Reference(fused.into()))?;
+        edit.set_operator_field(producer, "outputType", Field::Reference(output.into()))?;
+        let mut widths = BTreeMap::new();
+        for reader in group {
+            let op = edit.node(reader)?;
+            let kind = op.operator_kind().expect("map reader");
+            let function = op.edge("function")?;
+            let rebound = layout.rebind(edit, function)?;
+            let map = crate::replace_projections::SharedProjection::new(
+                edit,
+                kind,
+                rebound.into(),
+                output,
+                &mut widths,
+            )?;
+            map.install_reader(edit, reader)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn fuse(
     circuit: Circuit,
     next: &mut u64,
@@ -208,6 +289,7 @@ pub(super) fn fuse(
     let members = body_members(&circuit)?;
     let readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
+    narrow_shared_maps(&mut edit, &members, &readers, next, warnings)?;
     let mut changed = false;
     let mut forwarded = BTreeMap::<NodeId, OutputPort>::new();
     let mut indexes = BTreeMap::new();
