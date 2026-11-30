@@ -580,13 +580,6 @@ It contains the following fields:
         feldera_cloud1_client::license::DisplaySchedule,
         feldera_cloud1_client::license::LicenseInformation,
     ),),
-    tags(
-        (name = "Pipeline management", description = "Create, retrieve, update, delete and deploy pipelines."),
-        (name = "Pipeline interaction", description = "Interact with deployed pipelines."),
-        (name = "Configuration", description = "Retrieve configuration."),
-        (name = "API keys", description = "Create, retrieve and delete API keys."),
-        (name = "Metrics", description = "Retrieve metrics across pipelines."),
-    ),
 )]
 pub struct ApiDoc;
 
