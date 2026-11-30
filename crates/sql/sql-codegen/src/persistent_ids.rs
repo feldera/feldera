@@ -174,6 +174,8 @@ impl Encoder<'_> {
             }
             Op::Aggregate | Op::StreamAggregate => &["aggregate", "outputType", "function"],
             Op::AggregateLinearPostprocess => &["outputType", "function", "postProcess"],
+            Op::ChainAggregate => &["outputType", "function", "init"],
+            Op::RowNumber => &["outputType", "function", "outputProducer"],
             Op::IndexedTopK => &[
                 "outputType",
                 "function",

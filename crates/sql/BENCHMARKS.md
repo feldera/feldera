@@ -191,6 +191,23 @@ at `bf8185e`. Six transactions across both driving tables produced 2, 1, 0,
 the empty error stream, and cancellation of all 276 fields after retracting
 every input. Full-row comparison with the direct Java WORKER pipeline is pending.
 
+On the same host, the standalone classic compiler emitted a catalog workspace
+of 773 crates in 950.06 seconds. Cargo used cached runtime dependencies and
+linked the full server in a further 4,797.76 seconds, for 5,747.81 seconds
+from SQL to executable. The first generated server needed a wiring correction
+to replay the workload. On the two driving tables alone, the corrected native
+and Java artifacts agreed on both public schemas, including 80 unused input
+columns, and on all six transactions.
+
+Direct Java generated the full incremental classic workspace in 1,077.86
+seconds. All 16,291 files matched the separately emitted workspace submitted
+to Cargo. In Gen-2 mode Java took 1,014.26 seconds with 16.66 GiB peak RSS.
+It emitted 495,730,200 bytes of optimized circuit JSON, 121,554,488 bytes of
+dataflow, 3,923,914 bytes of schema, and 4,193,430,875 bytes of diagnostics.
+Forge loaded all 54,722 operators with the workload UDF library. These times
+come from individual runs under concurrent load. A paired result requires the
+full output checks described above.
+
 ## Repeated Nexmark queries, 2026-11-29
 
 Each copy declares three independent input tables and runs Q1, Q2, Q3, Q4,

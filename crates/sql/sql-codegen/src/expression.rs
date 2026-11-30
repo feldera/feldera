@@ -107,8 +107,8 @@ fn runtime_base(ty: &Node) -> Result<String, Error> {
         Some(InnerKind::Type(TypeKind::Real)) => "f".into(),
         Some(InnerKind::Type(TypeKind::Decimal)) => "SqlDecimal".into(),
         Some(InnerKind::Type(TypeKind::Null)) => "null".into(),
-        Some(InnerKind::Type(TypeKind::ISize)) => "isize".into(),
-        Some(InnerKind::Type(TypeKind::USize)) => "usize".into(),
+        Some(InnerKind::Type(TypeKind::ISize)) => "i".into(),
+        Some(InnerKind::Type(TypeKind::USize)) => "u".into(),
         Some(InnerKind::Type(TypeKind::ShortInterval)) => "ShortInterval".into(),
         Some(InnerKind::Type(TypeKind::LongInterval)) => "LongInterval".into(),
         Some(InnerKind::Type(TypeKind::Timestamp)) => "Timestamp".into(),
@@ -272,8 +272,12 @@ impl Printer<'_> {
                     raw.parse::<u128>().map(|v| v.to_string())
                 }
                 .map_err(|_| Error::new("invalid integer literal"))?;
-                let name = runtime_name(self.circuit, ty_id)?;
-                wrap(format!("{literal}{}", name.trim_end_matches('N')))
+                let suffix = if kind == Expr::USizeLiteral {
+                    "usize".into()
+                } else {
+                    runtime_base(ty)?
+                };
+                wrap(format!("{literal}{suffix}"))
             }
             Expr::BoolLiteral => match n.data("value") {
                 Some(v) => wrap(

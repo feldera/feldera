@@ -8,10 +8,8 @@ impl Printer<'_> {
         let ty_id = n.edge("type")?;
         let ty = node(self.circuit, ty_id)?;
         let left_type_id = node(self.circuit, n.edge("left")?)?.edge("type")?;
-        let right_type_id = node(self.circuit, n.edge("right")?)?.edge("type")?;
         let opcode = text(n, "opcode")?;
         let left_ty = node(self.circuit, left_type_id)?;
-        let right_ty = node(self.circuit, right_type_id)?;
         let left = self.expression(n.edge("left")?)?;
         let right = self.expression(n.edge("right")?)?;
         match opcode {
@@ -38,12 +36,9 @@ impl Printer<'_> {
                 ))
             }
             "RUST_INDEX" | "SAFE_RUST_INDEX" => {
-                let element = node(self.circuit, only_argument(left_ty)?)?;
                 return Ok(format!(
-                    "index{}{}{}(&{left}, {right})",
-                    argument_suffix(left_ty)?,
-                    argument_suffix(element)?,
-                    argument_suffix(right_ty)?
+                    "{}(&{left}, {right})",
+                    self.binary_function(n, kind)?
                 ));
             }
             "AGG_MIN" | "AGG_MAX" => {
@@ -75,6 +70,12 @@ impl Printer<'_> {
         let right_ty = node(self.circuit, right_type_id)?;
         let opcode = text(n, "opcode")?;
         Ok(match opcode {
+            "RUST_INDEX" | "SAFE_RUST_INDEX" => format!(
+                "index{}{}{}",
+                argument_suffix(left_ty)?,
+                argument_suffix(node(self.circuit, only_argument(left_ty)?)?)?,
+                argument_suffix(right_ty)?
+            ),
             "AND" | "OR" => format!(
                 "{}_{}_{}",
                 opcode.to_ascii_lowercase(),

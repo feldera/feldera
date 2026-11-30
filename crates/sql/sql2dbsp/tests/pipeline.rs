@@ -247,6 +247,63 @@ fn grouped_counts_share_state_after_their_unused_input_columns_are_removed() {
 }
 
 #[test]
+fn classic_workspace_preserves_deployed_aggregate_and_array_ids() {
+    fn word(bytes: &mut &[u8]) -> usize {
+        let (word, rest) = bytes.split_first_chunk::<4>().unwrap();
+        *bytes = rest;
+        u32::from_le_bytes(*word) as usize
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("query.sql");
+    // Each final ID depends on every upstream stream. Compare the IDs carried
+    // into the runtime by the generated workspace with the direct Java graph.
+    for (case, query, expected) in [
+        (
+            "aggregate",
+            "CREATE TABLE t(k INT, v INT); CREATE VIEW vv AS SELECT k, ARRAY_AGG(v) AS a FROM t GROUP BY k;",
+            "48925cd87834b7cb62dff0f541d8998daf915c2d1f8e6ae96801fefa57a27b3f",
+        ),
+        (
+            "array",
+            "CREATE TABLE t(a INT ARRAY); CREATE VIEW v AS SELECT a[2] AS x FROM t;",
+            "116460602511c9d24d67d822dab02da8d59a2532decc91cb7410343121be5991",
+        ),
+        (
+            "subscript",
+            "CREATE TABLE t(a INT ARRAY NOT NULL, i INT NOT NULL); CREATE VIEW v AS SELECT a[i] AS x FROM t;",
+            "829be53b3b8baf71ef8ac14f1d336d640ab08bf098079c30bc8604d054692443",
+        ),
+    ] {
+        fs::write(&sql, query).unwrap();
+        let project = temp.path().join(case);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .args(["--emit-rust-workspace", "sql_pipeline"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .arg(&project)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let bytes = fs::read(project.join("crates/feldera_pipe_sql_pipeline_main/src/wiring.bin")).unwrap();
+        let mut wire = bytes.as_slice();
+        let mut ids = Vec::new();
+        while !wire.is_empty() {
+            wire = &wire[8..]; // factory group and index
+            let inputs = word(&mut wire);
+            wire = &wire[4 * inputs..];
+            let size = word(&mut wire);
+            let (id, rest) = wire.split_at(size);
+            assert_eq!(id.len(), 64, "{case}");
+            ids.push(std::str::from_utf8(id).unwrap());
+            wire = rest;
+            let sites = word(&mut wire);
+            wire = &wire[8 * sites..];
+        }
+        assert!(ids.contains(&expected), "{case}: {ids:?}");
+    }
+}
+
+#[test]
 fn native_bundle_publishes_the_library_schema_and_typed_udf_calls_together() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("external.sql");

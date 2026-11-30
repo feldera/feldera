@@ -1,8 +1,67 @@
 //! Exact spelling of scalar expressions inside persistent-ID closures.
-use super::{newline, text, Printer};
+use super::{field, newline, render as expression, text, FieldUse, Printer};
 use crate::expression::{quoted_literal, runtime_name, scalar_cast};
 use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, Node, TypeKind};
 use std::fmt::Write;
+
+/// The reference printer borrows an indexed array, including when a nullable
+/// enclosing row must first be projected into an optional array.
+fn indexed_array(
+    edit: &CircuitEditor,
+    node: &Node,
+    depth: usize,
+    out: &mut String,
+) -> Result<bool, Error> {
+    let left = node.edge("left")?;
+    let array = edit.expression(left)?;
+    let is_field = edit.expr_kind(array)? == Expr::Field;
+    let field_node = edit.node(left)?;
+    if is_field && edit.nullable(edit.expression_type(array)?)? {
+        let tuple = field_node.edge("expression")?;
+        let tuple_ty = edit.expression_type(edit.expression(tuple)?)?;
+        if edit.nullable(tuple_ty)? {
+            let index = field_node
+                .data("fieldNo")
+                .and_then(|n| n.as_u64())
+                .ok_or_else(|| Error::new("missing tuple field index"))?;
+            let column = edit
+                .node(tuple_ty.into())?
+                .edges("tupFields")?
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| Error::new("array field outside nullable tuple"))?;
+            out.push_str("&match &");
+            let rendered = if edit.expr_kind(edit.expression(tuple)?)? == Expr::Field {
+                field(edit, edit.node(tuple)?, depth, FieldUse::Borrowed, out)?
+            } else {
+                expression(edit, tuple, depth, out)?
+            };
+            if !rendered {
+                return Ok(false);
+            }
+            out.push_str(" {");
+            newline(out, depth + 1);
+            out.push_str("None => None,");
+            newline(out, depth + 1);
+            if edit.nullable(edit.type_id(column)?)? {
+                write!(out, "Some(x) => x.{index}.clone()").unwrap();
+            } else {
+                write!(out, "Some(x) => Some(x.{index}.clone())").unwrap();
+            }
+            newline(out, depth);
+            out.push('}');
+            return Ok(true);
+        }
+    }
+    out.push_str("&(");
+    let rendered = if is_field {
+        field(edit, field_node, depth, FieldUse::Borrowed, out)?
+    } else {
+        expression(edit, left, depth, out)?
+    };
+    out.push(')');
+    Ok(rendered)
+}
 
 pub(super) fn render(
     edit: &CircuitEditor,
@@ -41,6 +100,37 @@ pub(super) fn render(
         }
         Expr::Binary => {
             let opcode = text(node, "opcode")?;
+            if matches!(opcode, "RUST_INDEX" | "SAFE_RUST_INDEX") {
+                out.push_str(&Printer::new(edit.circuit()).binary_function(node, kind)?);
+                out.push('(');
+                if !indexed_array(edit, node, depth, out)? {
+                    return Ok(false);
+                }
+                out.push_str(", ");
+                if !child("right", depth, out)? {
+                    return Ok(false);
+                }
+                out.push(')');
+                return Ok(true);
+            }
+            let method = match opcode {
+                "MUL_WEIGHT" => Some("mul_by_ref"),
+                "ADD" if edit.type_kind(input_type("left")?)? == TypeKind::Tuple => {
+                    Some("add_by_ref")
+                }
+                _ => None,
+            };
+            if let Some(method) = method {
+                if !child("left", depth, out)? {
+                    return Ok(false);
+                }
+                write!(out, ".{method}(&").unwrap();
+                if !child("right", depth, out)? {
+                    return Ok(false);
+                }
+                out.push(')');
+                return Ok(true);
+            }
             let lazy = matches!(opcode, "AND" | "OR");
             if !matches!(
                 opcode,
@@ -59,8 +149,7 @@ pub(super) fn render(
                     | "MUL_INTERVAL"
                     | "DIV"
                     | "MOD"
-            ) || edit.type_kind(input_type("left")?)? == TypeKind::Tuple
-            {
+            ) {
                 return Ok(false);
             }
             let Ok(function) = Printer::new(edit.circuit()).binary_function(node, kind) else {

@@ -94,11 +94,39 @@ fn tuple(
     Ok(true)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FieldUse {
+    Value,
+    Borrowed,
+    Assignment,
+}
+
+fn assignment_target(
+    edit: &CircuitEditor,
+    id: NodeId,
+    depth: usize,
+    out: &mut String,
+) -> Result<bool, Error> {
+    let node = edit.node(id)?;
+    match edit.expr_kind(edit.expression(id)?)? {
+        Expr::Field => field(edit, node, depth, FieldUse::Assignment, out),
+        Expr::Deref => {
+            out.push_str("(*");
+            if !assignment_target(edit, node.edge("expression")?, depth, out)? {
+                return Ok(false);
+            }
+            out.push(')');
+            Ok(true)
+        }
+        _ => render(edit, id, depth, out),
+    }
+}
+
 fn field(
     edit: &CircuitEditor,
     node: &Node,
     depth: usize,
-    borrowed: bool,
+    usage: FieldUse,
     out: &mut String,
 ) -> Result<bool, Error> {
     let source = node.edge("expression")?;
@@ -108,12 +136,17 @@ fn field(
         .and_then(|n| n.as_u64())
         .ok_or_else(|| Error::new("missing tuple field index"))?;
     let ty = edit.type_id(node.edge("type")?)?;
-    if !render(edit, source, depth, out)? {
+    let written = if usage == FieldUse::Assignment {
+        assignment_target(edit, source, depth, out)?
+    } else {
+        render(edit, source, depth, out)?
+    };
+    if !written {
         return Ok(false);
     }
     if !edit.nullable(source_ty)? {
         write!(out, ".{index}").unwrap();
-        if !borrowed && edit.nullable(ty)? {
+        if usage == FieldUse::Value && edit.nullable(ty)? {
             out.push_str(".as_ref()");
             if !edit.requires_clone(ty)? {
                 out.push_str(".cloned()");
@@ -135,7 +168,7 @@ fn field(
     newline(out, depth + 1);
     if edit.nullable(edit.type_id(column)?)? {
         write!(out, ".and_then(|x| x.{index}").unwrap();
-        out.push_str(if edit.requires_clone(ty)? && !borrowed {
+        out.push_str(if edit.requires_clone(ty)? && usage != FieldUse::Borrowed {
             ".as_ref()"
         } else {
             ".clone()"
@@ -217,6 +250,30 @@ pub(super) fn render(
         Expr::Array => return array(edit, id, depth, out),
         Expr::Block => return control::block(edit, node, depth, out),
         Expr::If => return control::conditional(edit, node, depth, out),
+        Expr::Fold => {
+            let Ok(semigroup) = rust_type(edit.circuit(), node.edge("semigroup")?) else {
+                return Ok(false);
+            };
+            write!(out, "Fold::<_, _, {semigroup}, _, _>::with_output(").unwrap();
+            for (i, field) in ["zero", "increment", "postProcess"].into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                newline(out, depth + 1);
+                if !child(field, depth + 1, out)? {
+                    return Ok(false);
+                }
+            }
+            newline(out, depth);
+            out.push(')');
+        }
+        Expr::Assignment => {
+            if !assignment_target(edit, node.edge("left")?, depth, out)? {
+                return Ok(false);
+            }
+            out.push_str(" = ");
+            return child("right", depth, out);
+        }
         Expr::MinMax => {
             let aggregation = text(node, "aggregation")?;
             if let Some(post) = node.field("postProcessing").and_then(|f| f.node_id()) {
@@ -326,7 +383,7 @@ pub(super) fn render(
             }
             out.push(')');
         }
-        Expr::Field => return field(edit, node, depth, false, out),
+        Expr::Field => return field(edit, node, depth, FieldUse::Value, out),
         Expr::Borrow => {
             out.push('&');
             if node.data("mut").and_then(|v| v.as_bool()) == Some(true) {
@@ -334,7 +391,7 @@ pub(super) fn render(
             }
             let value = node.edge("expression")?;
             if edit.expr_kind(edit.expression(value)?)? == Expr::Field {
-                return field(edit, edit.node(value)?, depth, true, out);
+                return field(edit, edit.node(value)?, depth, FieldUse::Borrowed, out);
             }
             return render(edit, value, depth, out);
         }
@@ -393,6 +450,7 @@ pub(super) fn render(
         | Expr::I64Literal
         | Expr::I128Literal
         | Expr::DecimalLiteral
+        | Expr::ISizeLiteral
         | Expr::USizeLiteral
         | Expr::StringLiteral => {
             out.push_str(&Printer::new(edit.circuit()).expression(id)?);
