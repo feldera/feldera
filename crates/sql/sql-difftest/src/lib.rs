@@ -457,7 +457,11 @@ impl Canonicalizer<'_, '_> {
 }
 
 impl Graph<'_> {
-    fn canonicalize(&self, root_id: NodeId) -> Result<CanonicalValue> {
+    fn for_each_node(
+        &self,
+        root_id: NodeId,
+        mut visit: impl FnMut(Namespace, &str, CanonicalValue) -> Result<()>,
+    ) -> Result<()> {
         let mut canonical = Canonicalizer {
             graph: self,
             ids: HashMap::new(),
@@ -466,8 +470,6 @@ impl Graph<'_> {
             outer_count: 0,
         };
         canonical.reference(root_id);
-        let mut inner = Vec::new();
-        let mut outer = Vec::new();
         while let Some(id) = canonical.pending.pop_front() {
             let node = canonical.graph.definitions[&id];
             let path = format!(
@@ -485,16 +487,44 @@ impl Graph<'_> {
                 true,
                 id == root_id,
             )?;
-            match id.namespace {
-                Namespace::Inner => inner.push(normalized),
-                Namespace::Outer => outer.push(normalized),
-            }
+            visit(id.namespace, &path, normalized)?;
         }
+        Ok(())
+    }
+
+    fn canonicalize(&self, root_id: NodeId) -> Result<CanonicalValue> {
+        let mut inner = Vec::new();
+        let mut outer = Vec::new();
+        self.for_each_node(root_id, |namespace, _, node| {
+            match namespace {
+                Namespace::Inner => inner.push(node),
+                Namespace::Outer => outer.push(node),
+            }
+            Ok(())
+        })?;
         Ok(CanonicalValue::Object(BTreeMap::from([
             ("inner".into(), CanonicalValue::Array(inner)),
             ("outer".into(), CanonicalValue::Array(outer)),
         ])))
     }
+}
+
+/// Visit a validated circuit in canonical breadth-first order. One record
+/// names a node in its inner or outer namespace and encodes its normalized
+/// fields. The file comparator can release one input before reading the next.
+pub fn visit_canonical_records(
+    circuit: &Value,
+    mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let graph = Graph::read(circuit, Namespace::Outer)?;
+    let root = node_id(circuit, Namespace::Outer, "")?.expect("validated circuit root");
+    let mut bytes = Vec::new();
+    graph.for_each_node(root, |_, path, node| {
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &(path, node))
+            .map_err(|error| ComparisonError::new(path, error.to_string()))?;
+        visit(path, &bytes)
+    })
 }
 
 /// Compare raw Java DBSPCircuit JSON, preserving sharing in both namespaces.

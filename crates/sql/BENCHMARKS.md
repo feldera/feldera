@@ -114,7 +114,10 @@ build its UDF library with the target Forge SDK. Build
 crate. Pass the resulting executable to `benchmark_bound_gen2.py --standalone`
 with `--forge-reader` and the library with `--forge-udf-library`. Forge binds
 both compilers' function signatures against that library before the benchmark
-compares the artifacts. Each side's elapsed time is saved when the compiler
+compares the artifacts. The standalone benchmark validates each circuit in turn
+and compares the canonical node records byte for byte using a temporary file.
+Set `TMPDIR` to a volume with room for the canonical reference graph.
+Each side's elapsed time is saved when the compiler
 finishes. A pair enters `samples.jsonl` only after its comparisons pass.
 
 ## Standalone Cranelift compilation
@@ -163,6 +166,12 @@ an earlier independent build of the native circuit. These are single
 feasibility measurements with a Java compiler and a rustc build running
 concurrently. A separate program that calls each of the five UDFs produced
 identical updates on the Java-generated and Rust-generated classic pipelines.
+
+A second replay used the same WORKER library and the five UDFs from QA PR 494
+at `bf8185e`. Six transactions across both driving tables produced 2, 1, 0,
+2, 1 and 2 updates respectively. The replay checked the expected worker IDs,
+the empty error stream, and cancellation of all 276 fields after retracting
+every input. Full-row comparison with the direct Java WORKER pipeline is pending.
 
 ## Repeated Nexmark queries, 2026-11-29
 

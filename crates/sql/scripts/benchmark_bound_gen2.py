@@ -55,9 +55,10 @@ def replay_diagnostic(diagnostic):
     return diagnostic
 
 
-def compare_circuit(reference, candidate, comparator, engine, workspace=False):
+def compare_circuit(reference, candidate, comparator, engine, workspace=False, *, sequential=False):
     if engine == "gen2":
-        subprocess.run([comparator, reference / "circuit.json", candidate / "circuit.json"], check=True)
+        flags = ["--sequential-circuits"] if sequential else []
+        subprocess.run([comparator, *flags, reference / "circuit.json", candidate / "circuit.json"], check=True)
     elif workspace:
         def files(root):
             return {p.relative_to(root): file_digest(p) for p in root.rglob("*") if p.is_file()}
@@ -76,8 +77,8 @@ def compare_circuit(reference, candidate, comparator, engine, workspace=False):
 
 
 def compare(reference, candidate, comparator, engine="gen2", workspace=False, *, supervised=False,
-            single_process=False):
-    compare_circuit(reference, candidate, comparator, engine, workspace)
+            single_process=False, sequential=False):
+    compare_circuit(reference, candidate, comparator, engine, workspace, sequential=sequential)
     metadata = candidate if supervised or single_process else candidate / "lowered"
     for name in ("schema.json", "dataflow.json"):
         expected = artifact_json((reference / name).read_bytes())
@@ -279,7 +280,8 @@ def benchmark(args):
                             command.append(args.forge_udf_library)
                         subprocess.run(command, stdout=log, stderr=log, check=True)
             compare(reference, candidate_artifacts, args.comparator, args.engine, compilation.workspace,
-                    supervised=args.supervised, single_process=args.single_process or args.standalone)
+                    supervised=args.supervised, single_process=args.single_process or args.standalone,
+                    sequential=args.standalone)
             if builds and builds["direct_java"]["lock_sha256"] != builds["mixed"]["lock_sha256"]:
                 raise ValueError("Cargo selected different dependencies for the two builds")
             warmup = index < args.warmups

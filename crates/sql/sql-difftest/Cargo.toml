@@ -13,6 +13,7 @@ default-run = "sql-difftest"
 feldera-sql-ir = { path = "../sql-ir" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+tempfile.workspace = true
 
 [[bin]]
 name = "sql-difftest"
@@ -21,4 +22,3 @@ path = "src/main.rs"
 [dev-dependencies]
 feldera-sql-expr = { path = "../sql-expr" }
 feldera-sql-opt = { path = "../sql-opt" }
-tempfile = { workspace = true }

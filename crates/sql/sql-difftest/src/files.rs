@@ -1,7 +1,8 @@
 //! File handling for the CLI; graph comparison remains independent of the filesystem.
 
-use feldera_sql_difftest::{compare_dumps, parse_json};
+use feldera_sql_difftest::{compare_dumps, parse_json, visit_canonical_records, ComparisonError};
 use serde_json::Value;
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::{collections::BTreeSet, ffi::OsString, fmt, fs, path::Path};
 
 #[derive(Debug)]
@@ -25,6 +26,51 @@ pub fn read(path: &Path) -> Result<Value, Error> {
 /// The graph comparator checks structure and identity independently of the production IR reader.
 pub fn read_circuit(path: &Path) -> Result<Value, Error> {
     read_with(path, feldera_sql_ir::parse_circuit_json)
+}
+
+/// Spool the reference's canonical records to a private temporary file. Both
+/// inputs receive the same graph validation as an in-memory comparison.
+pub fn compare_sequentially(expected: &Path, actual: &Path) -> Result<(), Error> {
+    let io_error = |error: std::io::Error| Error::Input(error.to_string());
+    let mut file = tempfile::tempfile().map_err(io_error)?;
+    let record_error = |path: &str, error: std::io::Error| ComparisonError {
+        path: path.into(),
+        message: error.to_string(),
+    };
+    {
+        let mut writer = BufWriter::new(&mut file);
+        visit_canonical_records(&read_circuit(expected)?, |path, bytes| {
+            writer
+                .write_all(bytes)
+                .and_then(|()| writer.write_all(b"\n"))
+                .map_err(|error| record_error(path, error))
+        })
+        .map_err(|error| Error::Difference(format!("reference circuit {error}")))?;
+        writer.flush().map_err(io_error)?;
+    }
+    file.rewind().map_err(io_error)?;
+    let mut reader = BufReader::new(file);
+    let mut record = Vec::new();
+    visit_canonical_records(&read_circuit(actual)?, |path, bytes| {
+        record.clear();
+        reader
+            .read_until(b'\n', &mut record)
+            .map_err(|error| record_error(path, error))?;
+        if record.strip_suffix(b"\n") != Some(bytes) {
+            return Err(ComparisonError {
+                path: path.into(),
+                message: "canonical nodes differ".into(),
+            });
+        }
+        Ok(())
+    })
+    .map_err(|error| Error::Difference(format!("candidate circuit {error}")))?;
+    if !reader.fill_buf().map_err(io_error)?.is_empty() {
+        return Err(Error::Difference(
+            "candidate circuit has fewer nodes".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn read_with(

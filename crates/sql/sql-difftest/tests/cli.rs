@@ -2,6 +2,40 @@ use serde_json::json;
 use std::{fs, process::Command};
 
 #[test]
+fn sequential_comparison_preserves_forward_references_and_node_sharing() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.json");
+    let right = dir.path().join("right.json");
+    let circuit = |first, second| {
+        json!({
+            "class":"DBSPCircuit","id":1,"allOperators":[],"declarations":[],
+            "data":[first, second]
+        })
+    };
+    let definition = |id| json!({"class":"DBSPTypeInteger","id":id,"width":32});
+    fs::write(&left, circuit(definition(1), json!({"node":1})).to_string()).unwrap();
+    for (a, b, equal) in [
+        (json!({"node":42}), definition(42), true),
+        (definition(11), definition(12), false),
+        (json!({"node":99}), definition(42), false),
+    ] {
+        fs::write(&right, circuit(a, b).to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_sql-difftest"))
+            .arg("--sequential-circuits")
+            .arg(&left)
+            .arg(&right)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!equal)),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn streaming_canonicalization_preserves_boundaries_and_rejects_bad_records() {
     use std::io::Write;
     use std::process::Stdio;
