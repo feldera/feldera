@@ -122,6 +122,13 @@ Set `TMPDIR` to a volume with room for the canonical reference graph.
 Each side's elapsed time is saved when the compiler
 finishes. A pair enters `samples.jsonl` only after its comparisons pass.
 
+To execute both Gen-2 graphs, also pass `--forge-server` with Forge's
+`pipeline` executable and `--replay` with the transaction fixture. For
+programs with UDFs, pass the library's source checksum with
+`--forge-udf-source-checksum`. The server checks the library file's SHA-256.
+The harness compares every output field after each transaction and keeps
+replay outside the SQL compilation timer.
+
 ## Standalone Cranelift compilation
 
 The release driver lowers the SQL in memory, emits native row kernels with
@@ -199,6 +206,11 @@ to replay the workload. On the two driving tables alone, the corrected native
 and Java artifacts agreed on both public schemas, including 80 unused input
 columns, and on all six transactions.
 
+Revision `36c4e` emitted and linked the full 691-crate Rust catalog server.
+SQL compilation took 2,712.03 seconds and Cargo took 5,958.35 seconds while
+other compiler jobs ran. The 2,471,681,312-byte executable and the Cranelift
+pipeline returned identical full rows and error streams for all six transactions.
+
 Direct Java generated the full incremental classic workspace in 1,077.86
 seconds. All 16,291 files matched the separately emitted workspace submitted
 to Cargo. In Gen-2 mode Java took 1,014.26 seconds with 16.66 GiB peak RSS.
@@ -207,6 +219,14 @@ dataflow, 3,923,914 bytes of schema, and 4,193,430,875 bytes of diagnostics.
 Forge loaded all 54,722 operators with the workload UDF library. These times
 come from individual runs under concurrent load. A paired result requires the
 full output checks described above.
+
+The Forge server ran a separate five-UDF insert/retract fixture on both
+compilers' Gen-2 outputs. Their circuits, schemas, diagnostics, dataflow
+reports, and transactions matched. On the WORKER driving-table slice the
+servers agreed on all six transactions and all 22 persistent IDs.
+Operator order and six operators' SQL origins differed. On the full Java
+graph the Forge server reached runtime construction and rejected the first
+`DBSPNestedOperator`. The full-workload Forge result above covers IR loading.
 
 ## Repeated Nexmark queries, 2026-11-29
 

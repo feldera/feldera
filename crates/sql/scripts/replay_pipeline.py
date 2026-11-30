@@ -68,7 +68,8 @@ def check_step(index, step, rows, names):
             raise ValueError(f"Replay step {index} for {name} produced {actual}, expected {expected}")
 
 
-def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLOCK, *, schema=None):
+def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLOCK, *, schema=None,
+           configure=None, engine_args=()):
     if timeout <= 0:
         raise ValueError("Pipeline replay timeout must be positive")
     directory.mkdir()
@@ -90,13 +91,17 @@ def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLO
         for i, (name, path) in enumerate(paths.items())
     }
     config = directory / "config.json"
-    config.write_text(json.dumps({"workers": 1, "dev_tweaks": {"now_offset": clock, "now_http_driven": True},
-                                 "outputs": outputs}))
+    settings = {"workers": 1, "dev_tweaks": {"now_offset": clock, "now_http_driven": True}, "outputs": outputs}
+    if configure is None:
+        config.write_text(json.dumps(settings))
+    else:
+        configure(config, settings)
     transcript = []
     with ExitStack() as stack:
         log = stack.enter_context((directory / "server.log").open("xb"))
         proc = subprocess.Popen([executable.resolve(), "--config-file", config.resolve(), "--initial", "running",
-                                 "--deployment-id", str(uuid.uuid4())], cwd=directory, stdout=log, stderr=log)
+                                 "--deployment-id", str(uuid.uuid4()), *engine_args],
+                                cwd=directory, stdout=log, stderr=log)
         try:
             def wait_for(test):
                 deadline = time.monotonic() + timeout

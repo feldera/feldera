@@ -15,6 +15,8 @@ from benchmark_json import compare_dataflow, compare_diagnostics
 from benchmark_live_optimizer import JsonNumber, artifact_json
 from compile_bound_gen2 import CompilationProfile, add_profile_options, compile_program, optimizer_library, stages
 from run_determinism import classpath_digest, file_digest
+from replay_gen2 import replay_gen2
+from replay_pipeline import record_json
 
 
 def direct(source, output, classpath, engine="gen2", incremental=False, pipeline_profile=False, *,
@@ -145,6 +147,12 @@ def benchmark(args):
         raise ValueError("--udf-toml requires --udf")
     if args.forge_udf_library and not args.standalone:
         raise ValueError("--forge-udf-library requires --standalone")
+    if bool(args.forge_server) != bool(args.replay) or args.forge_server and not args.standalone:
+        raise ValueError("Use --forge-server and --replay together with --standalone")
+    if bool(args.forge_udf_source_checksum) != bool(args.forge_server and args.forge_udf_library):
+        raise ValueError("Replaying a Forge UDF library requires --forge-udf-source-checksum")
+    if args.replay_timeout <= 0:
+        raise ValueError("--replay-timeout must be positive")
     if args.deadline_seconds <= 0:
         raise ValueError("--deadline-seconds must be positive")
     if args.standalone:
@@ -202,6 +210,9 @@ def benchmark(args):
                                "public_artifacts": "Rust"})
         if args.forge_udf_library:
             profile["forge_udf_library_sha256"] = file_digest(args.forge_udf_library)
+        if args.forge_server:
+            profile.update(forge_server_sha256=file_digest(args.forge_server), replay_sha256=file_digest(args.replay),
+                           forge_udf_source_checksum=args.forge_udf_source_checksum, replay_timeout=args.replay_timeout)
     if args.classic_build_target:
         if compilation.workspace:
             template = None
@@ -280,12 +291,20 @@ def benchmark(args):
                 (trial / f"{mode}-timing.json").write_text(json.dumps({"elapsed_ns": elapsed[mode]}) + "\n")
             if args.standalone:
                 (trial / "elapsed_ns.json").write_text(json.dumps(elapsed, indent=2) + "\n")
+                transcripts = []
                 for directory in (reference, candidate_artifacts):
                     with (directory / "forge.log").open("xb") as log:
                         command = [args.forge_reader, directory]
                         if args.forge_udf_library:
                             command.append(args.forge_udf_library)
                         subprocess.run(command, stdout=log, stderr=log, check=True)
+                    if args.forge_server:
+                        rows = replay_gen2(args.forge_server, directory, args.replay, directory / "replay",
+                                           timeout=args.replay_timeout, udf_library=args.forge_udf_library,
+                                           udf_source_checksum=args.forge_udf_source_checksum)
+                        transcripts.append(record_json(rows))
+                if transcripts and transcripts[0] != transcripts[1]:
+                    raise ValueError(f"Forge runtime output differs. See {trial}")
             compare(reference, candidate_artifacts, args.comparator, args.engine, compilation.workspace,
                     supervised=args.supervised, single_process=args.single_process or args.standalone,
                     sequential=args.standalone)
@@ -336,6 +355,10 @@ if __name__ == "__main__":
                         help="Forge check_forge_output executable for the standalone Gen-2 comparison")
     parser.add_argument("--forge-udf-library", type=Path,
                         help="load this Gen-2 UDF library when checking both standalone artifacts")
+    parser.add_argument("--forge-server", type=Path, help="Forge pipeline executable for replaying both Gen-2 circuits")
+    parser.add_argument("--replay", type=Path, help="JSON transactions and expected changes for the Forge server")
+    parser.add_argument("--replay-timeout", type=int, default=120, help="startup or transaction deadline in seconds")
+    parser.add_argument("--forge-udf-source-checksum", help="source checksum for the replayed Gen-2 UDF library")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="benchmark the Java optimizer with the Rust JNI passes enabled")
     parser.add_argument("--samples", type=int, help="measured pairs (default 20, or 1 with --single-pair)")
