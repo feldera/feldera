@@ -1,5 +1,6 @@
 //! Construct a DBSP circuit from a compiled native library.
 mod aggregate;
+mod linear;
 mod order;
 use crate::{expression::ArchivedValue, runtime::Program, Operation, Value};
 use anyhow::{bail, Context, Result};
@@ -128,33 +129,39 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                 })
             }
             Filter(k) => unary()?.filter(predicate(p, *k)),
-            Join(k) => {
+            Join(k) | BalancedJoin(k) | StreamJoin(k) => {
                 let [l, r] = inputs.as_slice() else {
                     bail!("native join requires two streams")
                 };
-                indexed(l).join(&indexed(r), join_result(p, *k))
+                let (l, r) = (indexed(l), indexed(r));
+                let join = join_result(p, *k);
+                match op.operation {
+                    BalancedJoin(_) => l.join_balanced(&r, join),
+                    StreamJoin(_) => l.stream_join(&r, join),
+                    _ => l.join(&r, join),
+                }
             }
-            StreamJoin(k) | LeftJoin(k) => {
+            LeftJoin(k) | BalancedLeftJoin(k) => {
                 let [l, r] = inputs.as_slice() else {
                     bail!("native join requires two streams")
                 };
                 let k = *k;
                 let l = indexed(l);
-                if matches!(op.operation, LeftJoin(_)) {
-                    let r = r.map_index(|row| {
-                        let (k, v) = pair(row);
-                        (k.clone(), Some(v.clone()))
-                    });
-                    l.left_join(&r, move |k0, a, b| {
-                        evaluate(
-                            &p,
-                            k,
-                            &[k0.clone(), a.clone(), b.clone().unwrap_or_default()],
-                        )
-                    })
+                let r = r.map_index(|row| {
+                    let (k, v) = pair(row);
+                    (k.clone(), Some(v.clone()))
+                });
+                let join = move |key: &Value, left: &Value, right: &Option<Value>| {
+                    evaluate(
+                        &p,
+                        k,
+                        &[key.clone(), left.clone(), right.clone().unwrap_or_default()],
+                    )
+                };
+                if matches!(op.operation, BalancedLeftJoin(_)) {
+                    l.left_join_balanced(&r, join)
                 } else {
-                    let r = indexed(r);
-                    l.stream_join(&r, join_result(p, k))
+                    l.left_join(&r, join)
                 }
             }
             Constant { incremental, rows } => {
@@ -170,6 +177,33 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                 }
             }
             Aggregate(a) => aggregate::aggregate(unary()?, p, a)?,
+            Extremum {
+                kind,
+                incremental,
+                post,
+            } => aggregate::extremum(unary()?, p, *kind, *incremental, *post),
+            LinearAggregate { map, post } => linear::aggregate(unary()?, p, *map, *post),
+            StarJoin(k) => {
+                let (first, rest) = inputs.split_first().context("star join requires inputs")?;
+                let mut joined = first.map_index(|r| {
+                    let (key, value) = pair(r);
+                    (key.clone(), vec![value.clone()])
+                });
+                for branch in rest {
+                    joined = joined.join_index(&indexed(branch), |key, values, value| {
+                        let mut values = values.clone();
+                        values.push(value.clone());
+                        Some((key.clone(), values))
+                    });
+                }
+                let k = *k;
+                joined.map(move |(key, values)| {
+                    let mut args = Vec::with_capacity(values.len() + 1);
+                    args.push(key.clone());
+                    args.extend_from_slice(values);
+                    evaluate(&p, k, &args)
+                })
+            }
             AtomicSum => {
                 let branches = inputs
                     .into_iter()

@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use feldera_sql_ir::{Circuit, Node, NodeId};
 use std::{fs, path::Path, process::Command};
 
-pub use circuit::{CircuitPlan, Operation, Operator};
+pub use circuit::{CircuitPlan, Extremum, Operation, Operator};
 pub use expression::{Binary, Primitive, Value};
 
 fn node(c: &Circuit, id: NodeId) -> Result<&Node> {

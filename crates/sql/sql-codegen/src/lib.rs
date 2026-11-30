@@ -113,6 +113,7 @@ pub fn compile_rust_handles_with_profile(
     incremental: bool,
 ) -> Result<String, Error> {
     let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
+    let circuit = feldera_sql_opt::share_projection_expressions(circuit, &mut next)?;
     let circuit = feldera_sql_opt::canonicalize_names(circuit, &mut next)?;
     let (circuit, facts) = annotate_stream_ids(circuit, HashProfile::Classic)?;
     let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);

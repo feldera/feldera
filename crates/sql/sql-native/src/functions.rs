@@ -56,7 +56,7 @@ impl Layout {
                     ensure!(boolean("signed")?, "unsigned native integer");
                     let width = number("width")?;
                     ensure!(
-                        matches!(width, 8 | 16 | 32 | 64),
+                        matches!(width, 8 | 16 | 32 | 64 | 128),
                         "native integer width {width}"
                     );
                     Kind::Integer(width as u8)

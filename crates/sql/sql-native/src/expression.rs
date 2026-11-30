@@ -41,6 +41,8 @@ pub enum Value {
     Double(u64),
     Array(#[cfg_attr(feature = "dbsp-runtime", omit_bounds)] Vec<Value>),
     Row(#[cfg_attr(feature = "dbsp-runtime", omit_bounds)] Vec<Value>),
+    /// The internal accumulator for SUM over BIGINT.
+    WideInteger(i128),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -396,6 +398,17 @@ impl Lower<'_> {
                 .and_then(|v| v.as_bool())
                 .map_or(Expr::Null, Expr::Bool),
             E::NullLiteral => Expr::Null,
+            E::I128Literal => match n.data("value") {
+                None => Expr::Null,
+                Some(v) => {
+                    let wide = if let Some(s) = v.as_str() {
+                        s.parse()?
+                    } else {
+                        v.to_string().parse()?
+                    };
+                    Expr::Apply(Primitive::Literal(Value::WideInteger(wide)), vec![])
+                }
+            },
             E::ISizeLiteral
             | E::I8Literal
             | E::I16Literal
@@ -711,7 +724,7 @@ impl Lower<'_> {
                         .and_then(|x| x.as_u64())
                         .context("missing integer width")?;
                     ensure!(
-                        matches!(width, 8 | 16 | 32 | 64),
+                        matches!(width, 8 | 16 | 32 | 64 | 128),
                         "unsupported native integer width {width}"
                     );
                     width as u8
@@ -743,6 +756,7 @@ fn zero(layout: &Layout) -> Result<Value> {
     }
     Ok(match &layout.kind {
         Kind::Decimal { .. } => Value::Decimal(0),
+        Kind::Integer(128) => Value::WideInteger(0),
         Kind::Integer(_) => Value::Integer(0),
         Kind::Double => crate::numeric::double(0.0),
         Kind::Row(fields) => Value::Row(fields.iter().map(zero).collect::<Result<_>>()?),

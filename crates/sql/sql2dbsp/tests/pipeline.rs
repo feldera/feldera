@@ -241,7 +241,12 @@ fn grouped_counts_share_state_after_their_unused_input_columns_are_removed() {
     );
     let circuit = String::from_utf8(result.stdout).unwrap();
     assert_eq!(circuit.matches(".map_index(").count(), 1);
-    assert_eq!(circuit.matches(".aggregate_persistent(").count(), 1);
+    assert_eq!(
+        circuit
+            .matches(".aggregate_linear_postprocess_persistent(")
+            .count(),
+        1
+    );
     // Both public views and the system error view still have independent handles.
     assert_eq!(circuit.matches(".accumulate_output_persistent(").count(), 3);
 }

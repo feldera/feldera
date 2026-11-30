@@ -249,16 +249,37 @@ impl CircuitWriter<'_> {
                         format!("{first}.sum([{}])", terms.join(", "))
                     }
                     Op::Negate => format!("{}.neg()", unary()?),
-                    Op::StreamJoin | Op::LeftJoin | Op::Join => {
+                    Op::StreamJoin
+                    | Op::LeftJoin
+                    | Op::Join
+                    | Op::StreamJoinIndex
+                    | Op::LeftJoinIndex
+                    | Op::JoinIndex => {
                         let [left, right] = ports else {
                             return Err(Error::new("join requires two inputs"));
                         };
                         let method = match kind {
                             Op::StreamJoin => "stream_join",
                             Op::LeftJoin => "left_join",
+                            Op::StreamJoinIndex => "stream_join_index",
+                            Op::LeftJoinIndex => "left_join_index",
+                            Op::JoinIndex => "join_index",
                             _ => "join",
                         };
-                        format!("{left}.{method}(&{right}, {})", function()?)
+                        let suffix = if kind.supports_balanced_join()
+                            && op.data("balanced").and_then(|v| v.as_bool()) == Some(true)
+                        {
+                            "_balanced"
+                        } else {
+                            ""
+                        };
+                        let indexed = matches!(
+                            kind,
+                            Op::StreamJoinIndex | Op::LeftJoinIndex | Op::JoinIndex
+                        );
+                        let closure =
+                            printer.closure(node(circuit, op.edge("function")?)?, indexed)?;
+                        format!("{left}.{method}{suffix}(&{right}, {closure})")
                     }
                     Op::ChainAggregate => format!(
                         "{}.chain_aggregate_persistent({hash}, {}, {})",
@@ -266,6 +287,30 @@ impl CircuitWriter<'_> {
                         printer.expression(op.edge("init")?)?,
                         function()?
                     ),
+                    Op::AggregateLinearPostprocess => format!(
+                        "{}.aggregate_linear_postprocess_persistent({hash}, {}, {})",
+                        unary()?,
+                        function()?,
+                        printer.expression(op.edge("postProcess")?)?
+                    ),
+                    Op::StarJoin | Op::StarJoinIndex => {
+                        let count = ports.len();
+                        let nested = if scope == "RootCircuit" {
+                            ""
+                        } else {
+                            "_nested"
+                        };
+                        let inputs = ports
+                            .iter()
+                            .map(|s| format!("&{s}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let indexed = kind == Op::StarJoinIndex;
+                        let suffix = if indexed { "_index" } else { "" };
+                        let closure =
+                            printer.closure(node(circuit, op.edge("function")?)?, indexed)?;
+                        format!("inner_star_join{suffix}{count}{nested}({inputs}, {closure})")
+                    }
                     Op::RowNumber | Op::IndexedTopK => {
                         let cmp =
                             crate::declarations::comparator_name(circuit, op.edge("function")?)?;

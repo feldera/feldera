@@ -4,7 +4,7 @@ use crate::{
     node,
 };
 use anyhow::{bail, ensure, Context, Result};
-use feldera_sql_ir::{Circuit, Field, OperatorKind as Op};
+use feldera_sql_ir::{Circuit, ExpressionKind, Field, InnerKind, Node, NodeId, OperatorKind as Op};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -32,10 +32,27 @@ pub struct Aggregate {
     pub(crate) finish: u32,
     pub(crate) combine: Vec<u8>,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum Extremum {
+    Min,
+    Max,
+    MinSome1,
+    ArgMinSome,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Operation {
     Recursive(crate::recursive::Recursion),
     Aggregate(Aggregate),
+    Extremum {
+        kind: Extremum,
+        incremental: bool,
+        post: Option<u32>,
+    },
+    LinearAggregate {
+        map: u32,
+        post: u32,
+    },
+    StarJoin(u32),
     Input(String),
     Output(String),
     Alias,
@@ -44,8 +61,10 @@ pub enum Operation {
     Filter(u32),
     FlatMap(u32),
     Join(u32),
+    BalancedJoin(u32),
     StreamJoin(u32),
     LeftJoin(u32),
+    BalancedLeftJoin(u32),
     ChainAggregate {
         init: u32,
         update: u32,
@@ -111,6 +130,7 @@ pub(super) fn lower(
             .collect::<Result<Vec<_>>>()?;
         let mut function =
             || kernel(n.edge("function")?).with_context(|| format!("lower {} {id:?}", n.class()));
+        let balanced = n.data("balanced").and_then(|v| v.as_bool()) == Some(true);
         let operation = match n.operator_kind().context("expected a physical operator")? {
             Op::Nested => Operation::Recursive(crate::recursive::lower(c, n, &mut kernel)?),
             Op::SourceMultiset => Operation::Input(n.relation_name("tableName")?.into()),
@@ -120,38 +140,29 @@ pub(super) fn lower(
             Op::MapIndex => Operation::MapIndex(function()?),
             Op::FlatMap => Operation::FlatMap(function()?),
             Op::Filter => Operation::Filter(function()?),
-            Op::Join => Operation::Join(function()?),
-            Op::StreamJoin => Operation::StreamJoin(function()?),
-            Op::LeftJoin => Operation::LeftJoin(function()?),
-            kind @ (Op::Aggregate | Op::StreamAggregate) => {
-                let fold = node(c, n.edge("function")?)?;
-                let group = node(c, fold.edge("semigroup")?)?;
-                let args = group.edges("typeArgs")?;
-                let (_, rules) = args.split_at(args.len() / 2);
-                ensure!(
-                    rules.len() * 2 == args.len(),
-                    "native aggregate semigroup arity"
-                );
-                let combine = rules
-                    .iter()
-                    .map(|id| {
-                        Ok(match crate::text(node(c, *id)?, "name")? {
-                            "MinSemigroup" => 0,
-                            "MaxSemigroup" => 1,
-                            "ConcatSemigroup" => 2,
-                            "DefaultSemigroup" => 3,
-                            name => bail!("unsupported native semigroup {name}"),
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                Operation::Aggregate(Aggregate {
-                    incremental: kind == Op::Aggregate,
-                    zero: kernel(fold.edge("zero")?)?,
-                    step: kernel(fold.edge("increment")?)?,
-                    finish: kernel(fold.edge("postProcess")?)?,
-                    combine,
-                })
+            Op::Join | Op::JoinIndex if balanced => Operation::BalancedJoin(function()?),
+            Op::Join | Op::JoinIndex => Operation::Join(function()?),
+            Op::StreamJoin | Op::StreamJoinIndex => Operation::StreamJoin(function()?),
+            Op::StarJoin | Op::StarJoinIndex => Operation::StarJoin(function()?),
+            Op::LeftJoin | Op::LeftJoinIndex if balanced => {
+                Operation::BalancedLeftJoin(function()?)
             }
+            Op::LeftJoin | Op::LeftJoinIndex => Operation::LeftJoin(function()?),
+            Op::AggregateLinearPostprocess => {
+                let map = n.edge("function")?;
+                let body = node(c, map)?.edge("body")?;
+                check_linear_weight(c, node(c, body)?.edge("type")?)?;
+                Operation::LinearAggregate {
+                    map: kernel(map)?,
+                    post: kernel(n.edge("postProcess")?)?,
+                }
+            }
+            kind @ (Op::Aggregate | Op::StreamAggregate) => lower_aggregate(
+                c,
+                node(c, n.edge("function")?)?,
+                kind == Op::Aggregate,
+                &mut kernel,
+            )?,
             Op::Sum => Operation::Sum,
             Op::AtomicSum => Operation::AtomicSum,
             Op::ChainAggregate => Operation::ChainAggregate {
@@ -227,4 +238,81 @@ pub(super) fn lower(
         },
         kernels,
     ))
+}
+
+fn lower_aggregate(
+    c: &Circuit,
+    fold: &Node,
+    incremental: bool,
+    kernel: &mut impl FnMut(NodeId) -> Result<u32>,
+) -> Result<Operation> {
+    if matches!(
+        fold.inner_kind(),
+        Some(InnerKind::Expression(ExpressionKind::MinMax))
+    ) {
+        return Ok(Operation::Extremum {
+            kind: match crate::text(fold, "aggregation")? {
+                "Min" => Extremum::Min,
+                "Max" => Extremum::Max,
+                "MinSome1" => Extremum::MinSome1,
+                "ArgMinSome" => Extremum::ArgMinSome,
+                name => bail!("unsupported native extremum {name}"),
+            },
+            incremental,
+            post: fold
+                .field("postProcessing")
+                .and_then(Field::node_id)
+                .map(kernel)
+                .transpose()?,
+        });
+    }
+    let group = node(c, fold.edge("semigroup")?)?;
+    let args = group.edges("typeArgs")?;
+    let (_, rules) = args.split_at(args.len() / 2);
+    ensure!(
+        rules.len() * 2 == args.len(),
+        "native aggregate semigroup arity"
+    );
+    let combine = rules
+        .iter()
+        .map(|id| {
+            Ok(match crate::text(node(c, *id)?, "name")? {
+                "MinSemigroup" => 0,
+                "MaxSemigroup" => 1,
+                "ConcatSemigroup" => 2,
+                "DefaultSemigroup" => 3,
+                name => bail!("unsupported native semigroup {name}"),
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Operation::Aggregate(Aggregate {
+        incremental,
+        zero: kernel(fold.edge("zero")?)?,
+        step: kernel(fold.edge("increment")?)?,
+        finish: kernel(fold.edge("postProcess")?)?,
+        combine,
+    }))
+}
+
+/// DBSP tests linear weights for additive zero. SQL nullability is encoded
+/// separately by the aggregate's count fields before the map returns.
+fn check_linear_weight(c: &Circuit, ty: NodeId) -> Result<()> {
+    use feldera_sql_ir::TypeKind;
+    let ty = node(c, ty)?;
+    ensure!(
+        ty.data("mayBeNull").and_then(|n| n.as_bool()) == Some(false),
+        "native linear accumulator must be non-null"
+    );
+    match ty.inner_kind() {
+        Some(InnerKind::Type(TypeKind::Tuple | TypeKind::RawTuple)) => {
+            for field in ty.edges("tupFields")? {
+                check_linear_weight(c, field)?;
+            }
+        }
+        Some(InnerKind::Type(
+            TypeKind::Integer | TypeKind::Decimal | TypeKind::Double | TypeKind::Weight,
+        )) => (),
+        _ => bail!("unsupported native linear accumulator {}", ty.class()),
+    }
+    Ok(())
 }

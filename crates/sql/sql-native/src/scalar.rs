@@ -203,22 +203,17 @@ mod runtime {
         Ok(match &to.kind {
             Kind::Integer(width) => {
                 let n = match from {
-                    Kind::Integer(_) => v.int()?,
-                    Kind::Decimal { scale, .. } => {
-                        decimal(*scale)?.trunc().significand().try_into()?
-                    }
-                    Kind::Double => sql::cast_to_i64_d(v.float()?)?,
-                    Kind::ShortInterval(unit) if unit == "DAYS" => v.interval()?.days(),
+                    Kind::Integer(_) => v.signed()?,
+                    Kind::Decimal { scale, .. } => decimal(*scale)?.trunc().significand(),
+                    Kind::Double if *width == 128 => sql::cast_to_i128_d(v.float()?)?,
+                    Kind::Double => i128::from(sql::cast_to_i64_d(v.float()?)?),
+                    Kind::ShortInterval(unit) if unit == "DAYS" => v.interval()?.days().into(),
                     _ => bail!("invalid integer cast from {from:?}"),
                 };
-                ensure!(
-                    crate::runtime::fits(n, *width),
-                    "cast to signed {width}-bit integer out of range"
-                );
-                Value::Integer(n)
+                Value::from_signed(n, *width)?
             }
             Kind::Double => double(match from {
-                Kind::Integer(_) => v.int()? as f64,
+                Kind::Integer(_) => v.signed()? as f64,
                 Kind::Decimal { scale, .. } => decimal(*scale)?.to_string().parse()?,
                 Kind::Double => v.float()?.into_inner(),
                 _ => bail!("invalid double cast from {from:?}"),
@@ -226,7 +221,7 @@ mod runtime {
             Kind::Decimal { .. } => {
                 let t = DecimalType::from_kind(&to.kind)?;
                 match from {
-                    Kind::Integer(_) => t.convert(v.int()?.into(), 0)?,
+                    Kind::Integer(_) => t.convert(v.signed()?, 0)?,
                     Kind::Decimal { scale, .. } => t.convert(v.decimal()?, *scale)?,
                     Kind::String { .. } => t.parse(v.text()?.str())?,
                     _ => bail!("invalid decimal cast from {from:?}"),
@@ -235,7 +230,7 @@ mod runtime {
             Kind::String { length, fixed } => {
                 let s = match from {
                     Kind::String { .. } => v.text()?,
-                    Kind::Integer(_) => v.int()?.to_string().as_str().into(),
+                    Kind::Integer(_) => v.signed()?.to_string().as_str().into(),
                     Kind::Decimal { scale, .. } => decimal(*scale)?.to_string().as_str().into(),
                     _ => bail!("invalid string cast from {from:?}"),
                 };

@@ -1,7 +1,7 @@
 //! Declarations shared by DBSP streams and scalar expressions.
 use crate::{expression::nullable, identifier, node, text, types::rust_type};
 use feldera_sql_ir::{
-    BodyOrder, Circuit, Error, ExpressionKind as Expr, InnerKind, NodeId, TypeKind,
+    BodyOrder, Circuit, Error, ExpressionKind as Expr, InnerKind, NodeId, OperatorKind, TypeKind,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -20,12 +20,22 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
     let mut seen = HashSet::new();
     let mut tuples = BTreeSet::new();
     let mut groups = BTreeSet::new();
+    let mut star_joins = BTreeSet::new();
     let mut comparators = BTreeMap::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
         }
         let n = node(c, id)?;
+        if matches!(
+            n.operator_kind(),
+            Some(OperatorKind::StarJoin | OperatorKind::StarJoinIndex)
+        ) {
+            star_joins.insert((
+                n.inputs().count(),
+                n.operator_kind() == Some(OperatorKind::StarJoinIndex),
+            ));
+        }
         match n.inner_kind() {
             Some(InnerKind::Type(TypeKind::Tuple)) => {
                 tuples.insert(n.edges("tupFields")?.len());
@@ -48,6 +58,10 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
         }
     }
     let mut out = String::new();
+    for (arity, indexed) in star_joins {
+        let suffix = if indexed { "_index" } else { "" };
+        writeln!(out, "dbsp::define_inner_star_join{suffix}!({arity});").unwrap();
+    }
     let mut tuple_definitions = BTreeMap::new();
     for width in tuples.into_iter().filter(|&n| n > 10) {
         tuple_definitions.insert(width, declare_tuple(width));

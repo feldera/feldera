@@ -492,7 +492,7 @@ impl BoundAggregate {
         // FILTER wraps nullable predicates in IS TRUE. Its nonnullable result
         // needs a separate field when the same predicate is also a grouping key.
         if let Some(index) = self.inputs.iter().position(|input| {
-            (input.sql.as_deref() == Some(&sql) && input.value.ty() == value.ty())
+            (input.sql.as_deref() == Some(sql.as_str()) && input.value.ty() == value.ty())
                 || matches!(value, ProjectValue::Call { .. })
                     && filter::conjunction::same_value(&input.value, &value)
         }) {

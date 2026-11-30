@@ -224,7 +224,7 @@ mod shared_indexes;
 mod standalone;
 mod state_bounds;
 mod statistics;
-pub use standalone::{lower_classic_circuit, lower_for_rust_handles, optimize_gen2};
+pub use standalone::{lower_classic_circuit, lower_for_rust_handles, optimize_gen2, share_projection_expressions};
 mod stream_rewrites;
 mod sums;
 mod temporal_comparisons;

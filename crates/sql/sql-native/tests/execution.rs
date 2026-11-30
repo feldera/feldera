@@ -118,6 +118,64 @@ fn aggregate_updates_and_retracts_a_group() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "dbsp-runtime")]
+#[test]
+fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
+    use dbsp::typed_batch::IndexedZSetReader;
+    let program = build(
+        "CREATE TABLE t(k INT NOT NULL, v BIGINT);
+         CREATE VIEW v AS SELECT k, MIN(v) AS lo, MAX(v) AS hi, SUM(v) AS total,
+         COUNT(*) AS n FROM t GROUP BY k;",
+    )?;
+    assert!(program
+        .plan()
+        .operators
+        .iter()
+        .any(|op| matches!(op.operation, Operation::LinearAggregate { .. })));
+    let (mut circuit, ports) = feldera_sql_native::engine::start(program, 2usize.into())?;
+    let input = &ports.inputs["t"];
+    let row = |v| Value::Row(vec![Value::Integer(1), v]);
+    let expected =
+        |lo, hi, total, n| Value::Row(vec![Value::Integer(1), lo, hi, total, Value::Integer(n)]);
+    let output = || {
+        ports.outputs["v"]
+            .concat()
+            .consolidate()
+            .iter()
+            .map(|(v, (), w)| (v, w))
+            .collect::<Vec<_>>()
+    };
+    let nulls = expected(Value::Null, Value::Null, Value::Null, 1);
+    let balanced = expected(Value::Integer(-3), Value::Integer(3), Value::Integer(0), 3);
+    input.push(row(Value::Null), 1);
+    circuit.transaction()?;
+    assert_eq!(output(), [(nulls.clone(), 1)]);
+    for v in [-3, 3] {
+        input.push(row(Value::Integer(v)), 1);
+    }
+    circuit.transaction()?;
+    let mut changes = vec![(balanced.clone(), 1), (nulls.clone(), -1)];
+    changes.sort();
+    assert_eq!(output(), changes);
+    for v in [-3, 3] {
+        input.push(row(Value::Integer(v)), -1);
+    }
+    circuit.transaction()?;
+    let mut changes = vec![(balanced, -1), (nulls.clone(), 1)];
+    changes.sort();
+    assert_eq!(output(), changes);
+    input.push(row(Value::Null), -1);
+    circuit.transaction()?;
+    assert_eq!(output(), [(nulls, -1)]);
+    // The weighted contribution exceeds BIGINT before the final sum fits.
+    input.push(row(Value::Integer(i64::MAX)), 2);
+    input.push(row(Value::Integer(i64::MIN)), 1);
+    circuit.transaction()?;
+    assert_eq!(output(), [(expected(Value::Integer(i64::MIN), Value::Integer(i64::MAX),
+        Value::Integer(i64::MAX - 1), 3), 1)]);
+    Ok(())
+}
+
 #[test]
 fn external_calls_propagate_nullable_results_and_errors() -> Result<()> {
     let p = build(

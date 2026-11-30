@@ -188,6 +188,23 @@ impl<'a> Printer<'a> {
 }
 
 impl Printer<'_> {
+    /// Indexed joins yield zero or more pairs. A lowered SQL join closure
+    /// contributes exactly one pair for each matching input combination.
+    pub(super) fn closure(&self, n: &Node, single_pair: bool) -> Result<String, Error> {
+        let params = n
+            .edges("parameters")?
+            .into_iter()
+            .map(|id| parameter(self.circuit, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let body = self.expression(n.edge("body")?)?;
+        let body = if single_pair {
+            format!("Some({body})")
+        } else {
+            body
+        };
+        Ok(format!("move |{}| {{ {body} }}", params.join(", ")))
+    }
+
     pub(crate) fn null_literal(&self, ty: NodeId) -> Result<String, Error> {
         let ty = rust_type(self.circuit, ty)?;
         let value = ty
@@ -488,6 +505,20 @@ impl Printer<'_> {
                 child("increment")?,
                 child("postProcess")?
             )),
+            Expr::MinMax => {
+                let name = match text(n, "aggregation")? {
+                    kind @ ("Min" | "Max" | "MinSome1" | "ArgMinSome") => kind,
+                    kind => return Err(Error::new(format!("unknown extremum aggregator {kind}"))),
+                };
+                let factory = format!("dbsp::operator::dynamic::aggregate::{name}");
+                Ok(match n.field("postProcessing").and_then(|f| f.node_id()) {
+                    Some(post) => format!(
+                        "dbsp::operator::Postprocess::new({factory}, {})",
+                        self.expression(post)?
+                    ),
+                    None => factory,
+                })
+            }
             Expr::IsNull => {
                 let inner = node(self.circuit, n.edge("expression")?)?;
                 if nullable(node(self.circuit, inner.edge("type")?)?)? {
@@ -551,18 +582,7 @@ impl Printer<'_> {
                     None => format!("(if {condition} {{ {yes} }})"),
                 })
             }
-            Expr::Closure => {
-                let params = n
-                    .edges("parameters")?
-                    .into_iter()
-                    .map(|id| parameter(self.circuit, id))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(format!(
-                    "move |{}| {{ {} }}",
-                    params.join(", "),
-                    child("body")?
-                ))
-            }
+            Expr::Closure => self.closure(n, false),
             Expr::Let => Ok(format!(
                 "{{ let {} = {}; {} }}",
                 child("variable")?,

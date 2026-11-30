@@ -93,6 +93,7 @@ pub fn lower_classic_circuit(
     let circuit = crate::sums::forward_unary_sums(circuit)?;
     let circuit = crate::cse::share_for_emission(circuit, next)?;
     let circuit = narrow_snapshot_inputs(circuit, next, all_tables, &mut Vec::new())?;
+    let circuit = expand_aggregates(circuit, next, "t_0")?.circuit;
     let circuit = delta_streams(circuit, next, all_tables)?;
     let circuit = map_inputs::fuse(circuit, next, all_tables, &mut Vec::new())?;
     let circuit = input_usage::trim_filters_after(circuit, next, &[Op::Join, Op::StarJoin])?;
@@ -100,11 +101,55 @@ pub fn lower_classic_circuit(
     let circuit = topk::narrow(circuit, next, &mut Vec::new())?;
     let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
+    let circuit = join_inputs::fold_indexed_outputs(circuit, next, &mut Vec::new())
+        .map_err(|e| Error::new(e.to_string()))?;
+    let circuit = crate::balance_joins(circuit, next)?;
     let circuit = lower_functions(circuit, next, false, &mut Vec::new())?;
     let circuit = crate::remove_views(circuit, crate::ViewRemoval::All, next)?;
     // Field pruning and scalar lowering can turn distinct maps into the same
     // operation on the same stream. Share them before assigning checkpoint IDs.
     crate::cse::share_for_emission(circuit, next)
+}
+
+fn expand_aggregates(
+    circuit: Circuit,
+    next: &mut u64,
+    weight_name: &str,
+) -> Result<crate::ExpandedAggregates, Error> {
+    let weight_id = circuit
+        .last_inner_id()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| Error::new("inner node IDs exhausted"))?;
+    let append_only_inputs = crate::append_only_streams(&circuit)?
+        .into_iter()
+        .filter_map(|id| match id {
+            NodeId::Outer(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    crate::expand_stream_aggregates(
+        circuit,
+        &crate::AggregateContext {
+            weight_id,
+            weight_name: weight_name.to_owned(),
+            append_only_inputs,
+        },
+        next,
+    )
+}
+
+/// Materialize common scalar computations in the closures published as Rust
+/// source or Gen-2 IR. Stable names are assigned after introducing the bindings.
+pub fn share_projection_expressions(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    crate::expression_visitor::rewrite_expressions(circuit, next, |edit, root, context, next| {
+        if let crate::expression_visitor::Context::Operator(id) = context {
+            if matches!(edit.node(id)?.operator_kind(), Some(Op::Map | Op::MapIndex)) {
+                return crate::value_numbering::share_projection_values(edit, root, next);
+            }
+        }
+        Ok(root)
+    })
 }
 
 fn nested_snapshot(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<Circuit, Error> {

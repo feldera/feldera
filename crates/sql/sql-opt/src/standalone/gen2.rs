@@ -1,8 +1,8 @@
 //! Gen-2 consumes aggregate lists and scalar closures directly from the circuit.
 use super::{delta_streams, lower_functions, nested_snapshot};
-use crate::{AggregateContext, ViewRemoval};
+use crate::ViewRemoval;
 use feldera_sql_expr::SimplifyWarning;
-use feldera_sql_ir::{Circuit, Error, NodeId, OperatorKind as Op};
+use feldera_sql_ir::{Circuit, OperatorKind as Op};
 
 pub fn optimize_gen2(
     circuit: Circuit,
@@ -26,27 +26,7 @@ pub fn optimize_gen2(
     let circuit = crate::remove_dead_operators(circuit, next)?;
     let circuit = crate::cse::share_before_field_pruning(circuit, next)?;
     let circuit = super::narrow_snapshot_inputs(circuit, next, true, &mut warnings)?;
-    let weight_id = circuit
-        .last_inner_id()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| Error::new("inner node IDs exhausted"))?;
-    let append_only_inputs = crate::append_only_streams(&circuit)?
-        .into_iter()
-        .filter_map(|id| match id {
-            NodeId::Outer(id) => Some(id),
-            _ => None,
-        })
-        .collect();
-    let aggregates = crate::expand_stream_aggregates(
-        circuit,
-        &AggregateContext {
-            weight_id,
-            weight_name: weight_name.to_owned(),
-            append_only_inputs,
-        },
-        next,
-    )?;
+    let aggregates = super::expand_aggregates(circuit, next, weight_name)?;
     warnings.extend(aggregates.warnings);
     let circuit = delta_streams(aggregates.circuit, next, true)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
@@ -125,18 +105,7 @@ pub fn optimize_gen2(
     let circuit = crate::cse::share_for_emission(circuit, next)?;
     let (circuit, simplified) = crate::simplify_expressions(circuit, next)?;
     warnings.extend(simplified);
-    let circuit = crate::expression_visitor::rewrite_expressions(
-        circuit,
-        next,
-        |edit, root, context, next| {
-            if let crate::expression_visitor::Context::Operator(id) = context {
-                if matches!(edit.node(id)?.operator_kind(), Some(Op::Map | Op::MapIndex)) {
-                    return crate::value_numbering::share_projection_values(edit, root, next);
-                }
-            }
-            Ok(root)
-        },
-    )?;
+    let circuit = super::share_projection_expressions(circuit, next)?;
     let circuit = crate::create_runtime_error_wrappers(circuit, next)?;
     let circuit = crate::canonicalize_names(circuit, next)?;
     let sinks = crate::constant_views(&circuit, "error_view")?;

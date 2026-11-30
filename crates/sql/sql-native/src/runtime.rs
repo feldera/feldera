@@ -327,6 +327,24 @@ pub(crate) fn fits(n: i64, width: u8) -> bool {
     }
 }
 
+impl Value {
+    pub(crate) fn signed(&self) -> Result<i128> {
+        match self {
+            Self::Integer(n) => Ok(i128::from(*n)),
+            Self::WideInteger(n) => Ok(*n),
+            _ => bail!("native arithmetic requires an integer"),
+        }
+    }
+    pub(crate) fn from_signed(n: i128, width: u8) -> Result<Self> {
+        if width == 128 {
+            return Ok(Self::WideInteger(n));
+        }
+        let n = i64::try_from(n).with_context(|| format!("{width}-bit integer overflow"))?;
+        ensure!(fits(n, width), "{width}-bit integer overflow");
+        Ok(Self::Integer(n))
+    }
+}
+
 fn binary(op: Binary, width: u8, l: &Value, r: &Value) -> Result<Value> {
     use Binary::*;
     if op == Distinct {
@@ -363,21 +381,18 @@ fn binary(op: Binary, width: u8, l: &Value, r: &Value) -> Result<Value> {
                 };
                 return Ok(crate::numeric::double(f));
             }
-            let (Value::Integer(l), Value::Integer(r)) = (l, r) else {
-                bail!("native arithmetic requires integers")
-            };
+            let (l, r) = (l.signed()?, r.signed()?);
             let n = match op {
-                Add => l.checked_add(*r),
-                Subtract => l.checked_sub(*r),
-                Multiply => l.checked_mul(*r),
-                Divide => l.checked_div(*r),
-                Remainder if *r == -1 => Some(0),
-                Remainder => l.checked_rem(*r),
+                Add => l.checked_add(r),
+                Subtract => l.checked_sub(r),
+                Multiply => l.checked_mul(r),
+                Divide => l.checked_div(r),
+                Remainder if r == -1 => Some(0),
+                Remainder => l.checked_rem(r),
                 _ => unreachable!(),
             }
             .with_context(|| format!("invalid {width}-bit integer operation {l} {op:?} {r}"))?;
-            ensure!(fits(n, width), "{width}-bit integer overflow");
-            return Ok(Value::Integer(n));
+            return Value::from_signed(n, width);
         }
     }))
 }
@@ -387,6 +402,9 @@ pub(crate) fn add_fields(l: &Value, r: &Value) -> Result<Value> {
         (Value::Null, v) | (v, Value::Null) => v.clone(),
         (Value::Integer(l), Value::Integer(r)) => {
             Value::Integer(l.checked_add(*r).context("integer sum overflow")?)
+        }
+        (Value::WideInteger(l), Value::WideInteger(r)) => {
+            Value::WideInteger(l.checked_add(*r).context("wide integer sum overflow")?)
         }
         (Value::Decimal(l), Value::Decimal(r)) => {
             Value::Decimal(l.checked_add(*r).context("decimal sum overflow")?)
@@ -403,10 +421,14 @@ pub(crate) fn add_fields(l: &Value, r: &Value) -> Result<Value> {
         _ => bail!("invalid additive accumulator"),
     })
 }
-fn scale_fields(v: &Value, w: i64) -> Result<Value> {
+pub(crate) fn scale_fields(v: &Value, w: i64) -> Result<Value> {
     Ok(match v {
         Value::Null => Value::Null,
         Value::Integer(i) => Value::Integer(i.checked_mul(w).context("weighted integer overflow")?),
+        Value::WideInteger(i) => Value::WideInteger(
+            i.checked_mul(i128::from(w))
+                .context("weighted wide integer overflow")?,
+        ),
         Value::Decimal(i) => Value::Decimal(
             i.checked_mul(w.into())
                 .context("weighted decimal overflow")?,

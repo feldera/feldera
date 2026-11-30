@@ -34,6 +34,7 @@ pub fn compile(
     let circuit = feldera_sql_opt::expand_metadata_casts(circuit, &mut next)?;
     // Closure parameters are local to their operator. Canonical names let identical
     // bodies from separately bound views share one monomorphization.
+    let circuit = feldera_sql_opt::share_projection_expressions(circuit, &mut next)?;
     let circuit = feldera_sql_opt::canonicalize_names(circuit, &mut next)?;
     let (circuit, facts) = crate::annotate_stream_ids(circuit, crate::HashProfile::Classic)?;
     let mut edit = CircuitEditor::new(circuit);
