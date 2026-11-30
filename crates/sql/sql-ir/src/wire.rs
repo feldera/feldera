@@ -411,33 +411,89 @@ struct OpenInnerNode {
     depth: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Visit {
+    #[default]
+    Unseen,
+    Open,
+    Closed(u16),
+}
+
+/// Compiler-allocated inner IDs are usually consecutive. A compact depth per
+/// ID avoids a hash lookup per edge during whole-circuit validation. Imported
+/// checkpoints may number nodes sparsely, even at the extremes of u64.
+enum InnerVisits {
+    Dense { first: u64, visits: Vec<Visit> },
+    Sparse(HashMap<u64, Visit>),
+}
+
+impl InnerVisits {
+    fn new(batch: &Arena) -> Self {
+        let mut ids = batch.range(NodeId::Inner(0)..=NodeId::Inner(u64::MAX));
+        if let Some((first, _)) = ids.next() {
+            let last = ids.next_back().map_or(first, |(id, _)| id);
+            let span = last.number() - first.number();
+            if span < batch.len().saturating_mul(2) as u64 {
+                return Self::Dense {
+                    first: first.number(),
+                    visits: vec![Visit::Unseen; span as usize + 1],
+                };
+            }
+        }
+        Self::Sparse(HashMap::new())
+    }
+
+    fn get(&self, id: NodeId) -> Visit {
+        match self {
+            Self::Dense { first, visits } => id
+                .number()
+                .checked_sub(*first)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| visits.get(offset))
+                .copied(),
+            Self::Sparse(visits) => visits.get(&id.number()).copied(),
+        }
+        .unwrap_or_default()
+    }
+
+    fn set(&mut self, id: NodeId, visit: Visit) {
+        match self {
+            Self::Dense { first, visits } => visits[(id.number() - *first) as usize] = visit,
+            Self::Sparse(visits) => {
+                visits.insert(id.number(), visit);
+            }
+        }
+    }
+}
+
 /// Reject inner cycles and chains that are too deep for a recursive pass.
 /// An edge that leaves `batch` ends at a node that an earlier call checked.
 fn validate_inner_graph(batch: &Arena) -> Result<(), Error> {
-    // `None` marks a node on the current path.
-    let mut depths: HashMap<NodeId, Option<usize>> = HashMap::new();
+    let mut depths = InnerVisits::new(batch);
     let mut path: Vec<OpenInnerNode> = Vec::new();
     let mut edges = Vec::new();
     for (&start, node) in batch.range(NodeId::Inner(0)..=NodeId::Inner(u64::MAX)) {
-        if depths.contains_key(&start) {
+        if !matches!(depths.get(start), Visit::Unseen) {
             continue;
         }
         open_inner_node(start, node, &mut depths, &mut path, &mut edges);
         while let Some(open) = path.last_mut() {
             if edges.len() > open.first_edge {
                 let child = edges.pop().expect("an edge of the open node");
-                match (depths.get(&child), batch.get(&child)) {
-                    (Some(Some(depth)), _) => open.depth = open.depth.max(depth + 1),
-                    (Some(None), _) => {
+                match depths.get(child) {
+                    Visit::Closed(depth) => open.depth = open.depth.max(usize::from(depth) + 1),
+                    Visit::Open => {
                         return Err(Error(format!(
                             "inner node {} contains itself. Write expressions and types as an acyclic graph.",
                             child.number()
                         )));
                     }
-                    (None, Some(node)) => {
-                        open_inner_node(child, node, &mut depths, &mut path, &mut edges)
-                    }
-                    (None, None) => open.depth = open.depth.max(1),
+                    Visit::Unseen => match batch.get(&child) {
+                        Some(node) => {
+                            open_inner_node(child, node, &mut depths, &mut path, &mut edges)
+                        }
+                        None => open.depth = open.depth.max(1),
+                    },
                 }
                 continue;
             }
@@ -449,7 +505,7 @@ fn validate_inner_graph(batch: &Arena) -> Result<(), Error> {
                     closed.id.number()
                 )));
             }
-            depths.insert(closed.id, Some(closed.depth));
+            depths.set(closed.id, Visit::Closed(closed.depth as u16));
             if let Some(parent) = path.last_mut() {
                 parent.depth = parent.depth.max(closed.depth + 1);
             }
@@ -461,11 +517,11 @@ fn validate_inner_graph(batch: &Arena) -> Result<(), Error> {
 fn open_inner_node(
     id: NodeId,
     node: &Node,
-    depths: &mut HashMap<NodeId, Option<usize>>,
+    depths: &mut InnerVisits,
     path: &mut Vec<OpenInnerNode>,
     edges: &mut Vec<NodeId>,
 ) {
-    depths.insert(id, None);
+    depths.set(id, Visit::Open);
     let first_edge = edges.len();
     for field in node.fields.values() {
         field.collect_inner_edges(edges);
