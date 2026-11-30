@@ -83,7 +83,7 @@ def benchmark(args):
         if builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
             raise ValueError(f"Runtime package versions or features differ. See {trial}")
         transcripts = [replay(Path(builds[side]["executable"]), args.replay, trial / side / "replay",
-                              timeout=args.replay_timeout, clock=args.replay_clock)
+                              timeout=args.replay_timeout, clock=args.replay_clock, schema=schemas[side])
                        for side in order]
         if schemas["java"] != schemas["rust"]:
             raise ValueError(f"Public schemas differ. See {trial}")

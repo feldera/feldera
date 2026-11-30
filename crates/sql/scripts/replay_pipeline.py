@@ -61,7 +61,7 @@ def check_step(index, step, rows, names):
             raise ValueError(f"Replay step {index} for {name} produced {actual}, expected {expected}")
 
 
-def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLOCK):
+def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLOCK, *, schema=None):
     if timeout <= 0:
         raise ValueError("Pipeline replay timeout must be positive")
     directory.mkdir()
@@ -69,9 +69,18 @@ def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLO
     if not steps or not any(rows for step in steps for rows in step["expected"].values()):
         raise ValueError("A replay must exercise at least one observable output change")
     names = sorted({name for step in steps for name in step["expected"]})
+    # The fixture uses public schema names. The connector API accepts SQL names,
+    # including the surrounding quotes for case-sensitive relations.
+    def stream_names(direction):
+        return {r["name"]: f'"{r["name"]}"' for r in (schema or {}).get(direction, [])
+                if r["case_sensitive"]}
+
+    input_names = stream_names("inputs")
+    output_names = stream_names("outputs")
     paths = {name: directory / f"output-{i}.jsonl" for i, name in enumerate(names)}
     outputs = {
-        f"out-{i}": {"stream": name, "transport": {"name": "file_output", "config": {"path": str(path.resolve())}},
+        f"out-{i}": {"stream": output_names.get(name, name),
+                     "transport": {"name": "file_output", "config": {"path": str(path.resolve())}},
                      "format": {"name": "json", "config": {"update_format": "insert_delete", "array": False}}}
         for i, (name, path) in enumerate(paths.items())
     }
@@ -115,7 +124,7 @@ def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLO
             wait_for(ready)
             files = {name: stack.enter_context(path.open()) for name, path in paths.items()}
             for index, step in enumerate(steps):
-                table = quote(step["table"], safe="")
+                table = quote(input_names.get(step["table"], step["table"]), safe="")
                 body = record_json(step["changes"]).encode()
                 token = request(f"/ingress/{table}?format=json&array=true&update_format=insert_delete", body)["token"]
                 status = "/completion_status?" + urlencode({"token": token})

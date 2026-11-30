@@ -78,8 +78,10 @@ python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
     --build-target "$CARGO_CACHE" --replay "$REPLAY"
 ```
 
-For WORKER, use `udf.rs` and `udf.toml` from the same workload revision as the SQL.
-The QA workload declares two time-zone conversions and three decimal operations.
+Set `UDF_DIR` to the directory containing the workload's `udf.rs` and
+`udf.toml` from the same revision as the SQL. The benchmark records the
+SHA-256 of each input in the local run's `profile.json`.
+
 Each side saves compiler wall time and peak RSS in `sql-timing.json` before
 starting Cargo. `cargo-timing.json` records each completed Cargo invocation,
 including its exit status. With separate final-link flags, its two entries
