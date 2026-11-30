@@ -309,10 +309,14 @@ pub(super) fn fuse(
             .copied()
             .unwrap_or(original_input);
         let map = edit.node(port.operator)?;
-        if map.operator_kind() != Some(Op::Map) || readers.get(&original_input.operator) != Some(&1)
-        {
+        if readers.get(&original_input.operator) != Some(&1) {
             continue;
         }
+        let indexed_input = match (map.operator_kind(), kind) {
+            (Some(Op::Map), _) => false,
+            (Some(Op::MapIndex), Op::MapIndex) => true,
+            _ => continue,
+        };
         let before = map.edge("function")?;
         let input = map
             .inputs()
@@ -322,7 +326,13 @@ pub(super) fn fuse(
         if !total_projection(&edit, before)? || !total_projection(&edit, after)? {
             continue;
         }
-        match compose_projection(&mut edit, before, after, true, warnings) {
+        let composed = if indexed_input {
+            crate::compose_indexed_projection(&mut edit, before, after, true, next, warnings)
+                .map_err(CompositionError::Ir)
+        } else {
+            compose_projection(&mut edit, before, after, true, warnings)
+        };
+        match composed {
             Ok(Some(fused)) => {
                 if kind == Op::Map {
                     // Map composition keeps the producer's relational origin.
@@ -366,9 +376,12 @@ pub(super) fn fuse(
     }
     if !indexes.is_empty() {
         let mut origins = edit.circuit().provenance()?;
-        let updates = indexes
+        // A chain can use an index fused earlier in this traversal. Compose
+        // its origin first, even if the operator IDs are out of body order.
+        let updates = members
             .iter()
-            .map(|(&reader, &(source, index))| {
+            .filter_map(|&(_, reader)| Some((reader, *indexes.get(&reader)?)))
+            .map(|(reader, (source, index))| {
                 Ok((index, origins.fuse_origins(index, source, reader)?))
             })
             .collect::<Result<Vec<_>, Error>>()?;

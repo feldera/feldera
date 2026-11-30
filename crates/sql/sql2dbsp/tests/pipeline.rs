@@ -229,6 +229,28 @@ fn aggregate_projections_keep_filter_dependencies_and_empty_group_values() {
         assert_eq!(aggs.len(), 1);
         assert_eq!(aggs[0]["operation"], kind);
         assert_eq!(aggs[0]["persistent_id"], expected_id);
+        if kind == "aggregate" {
+            use feldera_sql_ir::{Circuit, OperatorKind};
+            let graph = Circuit::from_json(read_json(&output.join("circuit.json"))).unwrap();
+            let aggregate = graph
+                .operators()
+                .map(|(_, op)| op)
+                .find(|op| op.operator_kind() == Some(OperatorKind::Aggregate))
+                .unwrap();
+            let index = graph
+                .node(aggregate.inputs().next().unwrap().operator)
+                .unwrap();
+            assert_eq!(index.operator_kind(), Some(OperatorKind::MapIndex));
+            let node = |id| graph.node(id).unwrap();
+            let key = node(index.edge("outputType").unwrap())
+                .edge("keyType")
+                .unwrap();
+            let result = node(aggregate.edge("outputType").unwrap());
+            let function = node(aggregate.edge("function").unwrap());
+            let signature = node(function.edge("type").unwrap());
+            assert_eq!(result.edge("keyType").unwrap(), key);
+            assert_eq!(signature.edges("parameterTypes").unwrap(), [key]);
+        }
     }
 }
 
