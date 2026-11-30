@@ -4,42 +4,10 @@ use super::{
     append_project_on, insert_row_fields, unsupported,
 };
 use feldera_sql_rel_model::{
-    expression_objects::{ObjectKind, ObjectPosition},
+    expression_objects::ObjectPosition,
     relation_properties::{OptionalField, Properties},
     types::TypeKind,
 };
-use std::collections::BTreeSet;
-
-/// A projection preserves a grouping column if it passes the column through.
-/// Filters can remove groups but cannot duplicate any of them.
-fn groups_are_unique(program: &Program, mut relation: u32, mut keys: BTreeSet<u32>) -> bool {
-    loop {
-        let i = relation as usize;
-        match &program.properties.relations[i].fields {
-            Properties::Aggregate { group, .. } => {
-                return (0..group.len() as u32).all(|field| keys.contains(&field));
-            }
-            Properties::Project { .. } => {
-                let roots = &program.expressions.relation_uses[i].roots;
-                keys = keys
-                    .into_iter()
-                    .filter_map(|field| {
-                        let root = roots[field as usize];
-                        match program.expressions.expressions[root.0 as usize].kind {
-                            ObjectKind::InputRef { object } => {
-                                Some(program.table.objects[object.0 as usize].field)
-                            }
-                            _ => None,
-                        }
-                    })
-                    .collect();
-            }
-            Properties::Filter { .. } => {}
-            _ => return false,
-        }
-        relation = program.producers.relations[i].inputs[0];
-    }
-}
 
 impl BoundAggregate {
     /// On singleton groups, extrema select their argument and COUNT tests
@@ -59,7 +27,7 @@ impl BoundAggregate {
             .iter()
             .filter_map(|input| input.column().map(|i| i as u32))
             .collect();
-        if !groups_are_unique(program, relation, keys) {
+        if !crate::program::graph::groups_are_unique(program, relation, keys) {
             return None;
         }
         let mut slots: Vec<_> = groups.iter().map(|input| input.value.clone()).collect();

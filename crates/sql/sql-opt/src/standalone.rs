@@ -135,8 +135,8 @@ fn optimize_classic(
     if report_warnings {
         warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
     }
-    let circuit = crate::remove_identity_operators(circuit, next)?;
     let circuit = project_filtered_inputs(circuit, next, all_tables, &mut warnings)?;
+    let circuit = crate::remove_identity_operators(circuit, next)?;
     let circuit = join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)
         .map_err(|e| Error::new(e.to_string()))?;
     let circuit = crate::balance_joins(circuit, next)?;
@@ -286,6 +286,9 @@ fn delta_streams(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<C
         .map(|(_, id)| id)
         .collect();
     let circuit = expand_aggregate_zero(circuit, next, &hoists)?;
+    // Move join-key filters below snapshot DISTINCT before incrementalization
+    // turns them into separate stateful traces.
+    let circuit = crate::optimize_distinct(circuit, next)?;
     let circuit = incrementalize(circuit, next)?;
     // In particular, a recursive fixed point must consume changes at each
     // inner tick. A snapshot integral kept alive in the loop never quiesces.

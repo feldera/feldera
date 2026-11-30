@@ -793,6 +793,37 @@ fn gen2_prunes_unused_columns_on_both_sides_of_union_all() {
 }
 
 #[test]
+fn membership_filters_null_keys_before_allocating_the_distinct_trace() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("membership.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE a(k INT, x INT); CREATE TABLE b(k INT);
+         CREATE VIEW v AS SELECT x FROM a WHERE k IN (SELECT k FROM b);",
+    )
+    .unwrap();
+    let artifacts = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = read_json(&artifacts.join("dataflow.json"));
+    let ops = report["mir"].as_object().unwrap();
+    let distinct = ops.values().find(|op| op["operation"] == "distinct").unwrap();
+    let filter = &ops[distinct["inputs"][0]["node"].as_str().unwrap()];
+    assert_eq!(filter["operation"], "filter");
+    let source = &ops[filter["inputs"][0]["node"].as_str().unwrap()];
+    assert_eq!(source["table"], "b");
+}
+
+#[test]
 fn shared_join_indexes_retain_fields_used_by_either_branch() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("shared-join.sql");

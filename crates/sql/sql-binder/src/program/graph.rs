@@ -24,6 +24,7 @@ use feldera_sql_rel_model::{
     source::{Identifier, Origin},
     types::{Field, IntegerWidth, SqlType, StructKind, TypeKind},
 };
+use std::collections::BTreeSet;
 
 /// Arena lengths before binding operands that constant reduction may replace.
 pub(super) struct ExpressionCheckpoint {
@@ -595,6 +596,43 @@ pub(super) fn filter_window_columns(
         properties.metadata.hints,
     );
     Some(result)
+}
+
+/// A projection preserves a grouping column if it passes the column through.
+/// Filters can remove groups but cannot duplicate any of them.
+pub(super) fn groups_are_unique(
+    program: &Program,
+    mut relation: u32,
+    mut keys: BTreeSet<u32>,
+) -> bool {
+    loop {
+        let i = relation as usize;
+        match &program.properties.relations[i].fields {
+            Properties::Aggregate { group, groups, .. } => {
+                // Distinct grouping sets can produce the same row of null keys.
+                return groups.len() == 1
+                    && (0..group.len() as u32).all(|field| keys.contains(&field));
+            }
+            Properties::Project { .. } => {
+                let roots = &program.expressions.relation_uses[i].roots;
+                keys = keys
+                    .into_iter()
+                    .filter_map(|field| {
+                        let root = roots[field as usize];
+                        match program.expressions.expressions[root.0 as usize].kind {
+                            ObjectKind::InputRef { object } => {
+                                Some(program.table.objects[object.0 as usize].field)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect();
+            }
+            Properties::Filter { .. } => {}
+            _ => return false,
+        }
+        relation = program.producers.relations[i].inputs[0];
+    }
 }
 
 pub(super) fn append_aggregate(

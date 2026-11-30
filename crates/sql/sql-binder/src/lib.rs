@@ -1416,6 +1416,33 @@ mod tests {
     }
 
     #[test]
+    fn membership_deduplicates_only_when_the_subquery_can_repeat_a_value() {
+        use feldera_sql_rel_model::relation_properties::Properties;
+
+        for (right, aggregates) in [
+            ("SELECT MAX(n) FROM allowed", 1),
+            ("SELECT n FROM allowed GROUP BY n", 1),
+            ("SELECT MAX(n) FROM allowed GROUP BY g", 2),
+        ] {
+            let query = format!(
+                "CREATE TABLE items(n INT); CREATE TABLE allowed(n INT, g INT);
+                 CREATE VIEW v AS SELECT n FROM items WHERE n IN ({right});"
+            );
+            let program = bind_sql("membership".into(), &query).unwrap();
+            assert_eq!(
+                program
+                    .properties
+                    .relations
+                    .iter()
+                    .filter(|r| matches!(r.fields, Properties::Aggregate { .. }))
+                    .count(),
+                aggregates,
+                "{right}"
+            );
+        }
+    }
+
+    #[test]
     fn lateral_unnest_keeps_left_fields_and_expands_the_selected_collection() {
         use feldera_sql_rel_model::relation_properties::Properties;
         let sql = "CREATE TABLE orders(id INT, tags VARCHAR ARRAY);

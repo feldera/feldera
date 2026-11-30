@@ -121,14 +121,18 @@ pub(super) fn bind(
             return Err(unsupported("IN subquery requires one column"));
         };
         let right_row = program.producers.relations[right.relation as usize].row;
-        let right = graph::append_aggregate_on(
-            program,
-            right.relation,
-            right_row,
-            right_row,
-            vec![0],
-            vec![],
-        );
+        let right = if graph::groups_are_unique(program, right.relation, [0].into()) {
+            right.relation
+        } else {
+            graph::append_aggregate_on(
+                program,
+                right.relation,
+                right_row,
+                right_row,
+                vec![0],
+                vec![],
+            )
+        };
         let types = &mut program.table.type_table;
         if types.types[key.ty.0 as usize].kind != types.types[right_type.0 as usize].kind {
             return Err(unsupported(
