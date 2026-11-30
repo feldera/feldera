@@ -1,0 +1,155 @@
+//! Lower the two compiler-owned relations before pruning unused inputs.
+use crate::{
+    append_clock_join, apply_joined_clock, function_calls::contains_now, rebuild::input_type,
+    table_clock, ClockConsumer, ClockJoinInputs, ClockProjection, ClockRewrite,
+};
+use feldera_sql_ir::{
+    Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op, OutputPort, StreamKind,
+    TypeKind,
+};
+use std::collections::BTreeMap;
+
+fn port(operator: NodeId) -> OutputPort {
+    OutputPort {
+        operator,
+        number: 0,
+    }
+}
+
+fn body(edit: &CircuitEditor) -> Result<&[Field], Error> {
+    match edit.circuit().root().field("allOperators") {
+        Some(Field::Array(ops)) => Ok(ops),
+        _ => Err(Error::new("missing root circuit body")),
+    }
+}
+
+pub(super) fn system_inputs(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    let root = circuit.root_id();
+    let mut clock = None;
+    let mut error_table = None;
+    let mut consumers = Vec::new();
+    for (id, node) in circuit.operators() {
+        if node.operator_kind() == Some(Op::SourceMultiset) {
+            match node.relation_name("tableName")? {
+                "now" => clock = Some(id),
+                "feldera_error_table" => error_table = Some(id),
+                _ => {}
+            }
+        }
+        if let Some(function) = node.field("function").and_then(Field::node_id) {
+            if contains_now(&circuit, &[function])? {
+                consumers.push((id, function));
+            }
+        }
+    }
+    let mut edit = CircuitEditor::new(circuit);
+    if let Some(table) = error_table {
+        edit.replace_with_empty_stream(table, StreamKind::Collection)?;
+    }
+    if consumers.is_empty() {
+        return edit.finish();
+    }
+    let table = clock.ok_or_else(|| Error::new("NOW requires the system clock table"))?;
+    let table_type = input_type(&edit, port(table))?;
+    let clock_row = edit.type_id(edit.node(table_type.into())?.edge("elementType")?)?;
+    let timestamp = edit.tuple_field_type(clock_row, 0)?;
+    let weight_type = edit.standard_type(table, TypeKind::Weight)?;
+    let weight = edit.variable(weight_type, next)?;
+    let empty_key = edit.tuple_type(table, false, [])?;
+    let original = edit.circuit().root().edges("allOperators")?;
+    let start = body(&edit)?.len();
+    // CLOCK is a snapshot here. The chain aggregate consumes changes and the
+    // snapshot joins below read its integral, including on data-only updates.
+    let changes = edit.append_operator(
+        root,
+        table,
+        Op::Differentiate,
+        &[port(table)],
+        [("outputType", Field::Reference(table_type.into()))],
+    )?;
+    let streams = table_clock(&mut edit, root, port(changes), timestamp, weight, next)?;
+    let indexed_type = input_type(&edit, port(streams.indexed))?;
+    let indexed = edit.append_operator(
+        root,
+        table,
+        Op::Integrate,
+        &[port(streams.indexed)],
+        [("outputType", Field::Reference(indexed_type.into()))],
+    )?;
+    let mut insertions = BTreeMap::new();
+    insertions.insert(table, start..body(&edit)?.len());
+    let mut replacements = BTreeMap::new();
+    for (site, function) in consumers {
+        let operator = edit.node(site)?;
+        let consumer = match operator.operator_kind() {
+            Some(Op::Map) => ClockConsumer::Map,
+            Some(Op::Filter) => ClockConsumer::Filter,
+            _ => {
+                return Err(Error::new(format!(
+                    "NOW in {} requires clock lowering",
+                    operator.class()
+                )))
+            }
+        };
+        let rows = operator
+            .inputs()
+            .next()
+            .ok_or_else(|| Error::new("clock reader requires a row input"))?;
+        let output = edit.type_id(operator.edge("outputType")?)?;
+        let rows_type = input_type(&edit, rows)?;
+        let row_type = edit.type_id(edit.node(rows_type.into())?.edge("elementType")?)?;
+        let start = body(&edit)?.len();
+        let join = append_clock_join(
+            &mut edit,
+            root,
+            site,
+            ClockJoinInputs {
+                rows,
+                row_type,
+                indexed_clock: port(indexed),
+            },
+            empty_key,
+            timestamp,
+            next,
+        )?;
+        let function = edit.expression(function)?;
+        let result = apply_joined_clock(
+            &mut edit,
+            root,
+            join,
+            ClockProjection {
+                consumer,
+                function,
+                output,
+            },
+            timestamp,
+            next,
+        )?;
+        let ClockRewrite::Rewritten(result) = result else {
+            return Err(Error::new(
+                "NOW in a nested closure requires clock lowering",
+            ));
+        };
+        insertions.insert(site, start..body(&edit)?.len());
+        replacements.insert(site, port(result));
+    }
+    let members = body(&edit)?;
+    let mut order = Vec::with_capacity(members.len());
+    for id in original {
+        if id == table {
+            order.push(id);
+        }
+        if let Some(range) = insertions.remove(&id) {
+            order.extend(
+                members[range]
+                    .iter()
+                    .map(|field| field.node_id().expect("appended operator")),
+            );
+        }
+        if id != table {
+            order.push(id);
+        }
+    }
+    edit.order_root_operators(&order)?;
+    Ok(edit.finish_forwarding(&replacements)?.circuit)
+}

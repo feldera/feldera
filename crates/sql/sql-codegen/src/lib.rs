@@ -1,0 +1,104 @@
+//! Classic DBSP Rust code generation.
+#![forbid(unsafe_code)]
+
+mod declarations;
+mod expression;
+mod handles;
+pub use handles::rust_handles;
+mod types;
+mod udf;
+
+pub use udf::{sql_functions, udf_stubs};
+
+use feldera_sql_ir::{Circuit, Error, Node, NodeId};
+
+fn node(circuit: &Circuit, id: NodeId) -> Result<&Node, Error> {
+    circuit
+        .node(id)
+        .ok_or_else(|| Error::new(format!("missing circuit node {id:?}")))
+}
+
+fn text<'a>(node: &'a Node, name: &str) -> Result<&'a str, Error> {
+    node.data(name)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::new(format!("{} requires a string in {name}", node.class())))
+}
+
+fn identifier(name: &str) -> Result<String, Error> {
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|c| c == '_' || unicode_ident::is_xid_start(c))
+        || !chars.all(unicode_ident::is_xid_continue)
+        || matches!(name, "_" | "crate" | "self" | "Self" | "super")
+    {
+        return Err(Error::new(format!(
+            "cannot emit {name:?} as a Rust identifier"
+        )));
+    }
+    // Raw identifiers preserve the external symbol when SQL uses a Rust keyword.
+    Ok(
+        if matches!(
+            name,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "static"
+                | "struct"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+                | "abstract"
+                | "become"
+                | "box"
+                | "do"
+                | "final"
+                | "gen"
+                | "macro"
+                | "override"
+                | "priv"
+                | "try"
+                | "typeof"
+                | "unsized"
+                | "virtual"
+                | "yield"
+        ) {
+            format!("r#{name}")
+        } else {
+            name.to_owned()
+        },
+    )
+}
+
+/// Emit a typed DBSP circuit from the front end's snapshot graph in memory.
+pub fn compile_rust_handles(circuit: Circuit, mut next: u64) -> Result<String, Error> {
+    let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
+    let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
+    let declarations = udf::write_sql_functions(&mut editor, &mut next)?;
+    handles::emit_handles(editor.circuit(), Some(&declarations), false)
+}

@@ -21,6 +21,9 @@ struct Component {
 impl Component {
     fn read(edit: &mut CircuitEditor, id: NodeId, next: &mut u64) -> Result<Self, Error> {
         let agg = edit.node(id)?;
+        if agg.class() == "LinearAggregate" {
+            return Self::linear(edit, id, next);
+        }
         let zero = edit.expression(agg.edge("zero")?)?;
         let increment = agg.edge("increment")?;
         let post = agg.field("postProcess").and_then(Field::node_id);
@@ -41,6 +44,76 @@ impl Component {
                 edit.closure_from_variables(arg, &[arg])?.into()
             }
         };
+        Ok(Self {
+            accumulator,
+            weight,
+            zero,
+            increment,
+            post,
+            semigroup,
+        })
+    }
+    // In a snapshot fold, a linear aggregate adds map(row) times the row weight.
+    // Its postprocessor consumes the additive accumulator just as in the delta operator.
+    fn linear(edit: &mut CircuitEditor, site: NodeId, next: &mut u64) -> Result<Self, Error> {
+        let part = edit.node(site)?;
+        let map = edit.expression(part.edge("map")?)?;
+        let post = part.edge("postProcess")?;
+        let map_node = edit.node(map.into())?;
+        let accumulator = edit.expression_type(edit.expression(map_node.edge("body")?)?)?;
+        let [row_param] = map_node
+            .edges("parameters")?
+            .try_into()
+            .map_err(|_| Error::new("linear aggregate requires one input row"))?;
+        let row_ty = edit.type_id(edit.node(row_param)?.edge("type")?)?;
+        let row = edit.variable(row_ty, next)?;
+        let acc = edit.variable(accumulator, next)?;
+        let weight = edit.standard_type(site, Ty::Weight)?;
+        let count = edit.variable(weight, next)?;
+        let value = edit.call_closure(map, &[row])?;
+        let weighted = edit.make_expr(
+            site,
+            Expr::Binary,
+            accumulator,
+            [
+                ("left", link(value)),
+                ("right", link(count)),
+                ("opcode", Field::Data("MUL_WEIGHT".into())),
+            ],
+        )?;
+        let add = edit.function_path(site, "AddByRef::add_by_ref")?;
+        let lhs = edit.borrow_value(acc)?;
+        let rhs = edit.borrow_value(weighted)?;
+        let sum = edit.make_expr(
+            site,
+            Expr::Apply,
+            accumulator,
+            [
+                ("function", link(add)),
+                ("arguments", Field::Array(vec![link(lhs), link(rhs)])),
+            ],
+        )?;
+        let increment = edit.closure_from_variables(sum, &[acc, row, count])?.into();
+        let name = edit.function_path(site, "HasZero::zero")?;
+        let zero = edit.make_expr(
+            site,
+            Expr::Apply,
+            accumulator,
+            [
+                ("function", link(name)),
+                ("arguments", Field::Array(Vec::new())),
+            ],
+        )?;
+        let semigroup = edit.inner_at(
+            site,
+            InnerKind::Type(Ty::User),
+            [
+                ("typeArgs", Field::Array(vec![link(accumulator)])),
+                ("name", Field::Data("DefaultSemigroup".into())),
+                ("code", Field::Data("USER".into())),
+                ("mayBeNull", Field::Data(false.into())),
+            ],
+        )?;
         Ok(Self {
             accumulator,
             weight,

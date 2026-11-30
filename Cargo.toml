@@ -26,6 +26,7 @@ members = [
   "crates/sqllib",
   "crates/sql/sql-binder",
   "crates/sql/sql-catalog",
+  "crates/sql/sql-codegen",
   "crates/sql/sql-difftest",
   "crates/sql/sql-functions",
   "crates/sql/sql-ir",

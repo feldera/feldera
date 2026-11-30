@@ -25,6 +25,37 @@ fn invoke_with_args(args: &[&str], source: &str) -> Output {
 }
 
 #[test]
+fn emits_a_batch_circuit_with_sql_and_external_functions() {
+    let sql = "CREATE FUNCTION bump(x INT) RETURNS INT AS x + 1;
+               CREATE FUNCTION adjust(x INT) RETURNS INT;
+               CREATE TABLE t(k INT NOT NULL, v INT);
+               CREATE MATERIALIZED VIEW totals AS
+                 SELECT k, SUM(bump(adjust(v))) AS total FROM t GROUP BY k;";
+    let output = invoke("--emit-rust-handles", sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rust = String::from_utf8(output.stdout).unwrap();
+    for required in [
+        "pub fn circuit(",
+        "with_step_size(StepSize::FullSteps)",
+        "pub fn bump(",
+        "pub mod udf;",
+        ".stream_aggregate(",
+        ".accumulate_output_persistent(",
+    ] {
+        assert!(rust.contains(required), "missing {required}");
+    }
+    let stubs = invoke("--emit-udf-stubs", sql);
+    assert!(stubs.status.success());
+    let stubs = String::from_utf8(stubs.stdout).unwrap();
+    assert!(stubs.contains("pub fn adjust("));
+    assert!(!stubs.contains("pub fn bump("));
+}
+
+#[test]
 fn engine_selection_survives_detached_lowering() {
     let sql = "CREATE VIEW v AS SELECT 1 AS value;";
     let run = |args: &[&str], input: &str| {

@@ -1,0 +1,335 @@
+//! Emit the classic DBSP circuit factory with typed input and output handles.
+use crate::{expression::Printer, node, types::rust_type};
+use feldera_sql_ir::{Circuit, Error, NodeId, OperatorKind as Op, OutputPort};
+use std::fmt::Write;
+
+fn stream(c: &Circuit, port: OutputPort) -> Result<String, Error> {
+    let NodeId::Outer(id) = port.operator else {
+        return Err(Error::new("expected operator input"));
+    };
+    if c.node(port.operator).and_then(|n| n.operator_kind()) == Some(Op::Nested) {
+        return Ok(format!("s{id}_{}", port.number));
+    }
+    if port.number != 0 {
+        return Err(Error::new("expected a single-output stream"));
+    }
+    Ok(format!("s{id}"))
+}
+
+fn tuple(items: &[String]) -> String {
+    if items.is_empty() {
+        "()".into()
+    } else {
+        format!("({},)", items.join(", "))
+    }
+}
+
+pub fn rust_handles(circuit: &Circuit, incremental: bool) -> Result<String, Error> {
+    emit_handles(circuit, None, incremental)
+}
+
+pub(super) fn emit_handles(
+    circuit: &Circuit,
+    declarations: Option<&str>,
+    incremental: bool,
+) -> Result<String, Error> {
+    let mut out = String::from("use dbsp::{DBSPHandle, Error, OutputHandle, Runtime, ZSetHandle, circuit::{Circuit as _, CircuitConfig, RootCircuit, StepSize, Stream}, algebra::{Semigroup, DefaultSemigroup, UnimplementedSemigroup, MulByRef, AddByRef, HasZero}, operator::{ConstantGenerator, IncrementalConstantGenerator, MinSemigroup, MaxSemigroup}, typed_batch::SpineSnapshot, utils::*, zset};\nuse feldera_sqllib::*;\n\n");
+    out.push_str(&crate::declarations::shared_types(circuit)?);
+    let mut writer = CircuitWriter {
+        circuit,
+        facts: feldera_sql_opt::stream_multiplicities(circuit)?,
+        body: String::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+    };
+    for (id, _) in circuit.operators() {
+        writer.operator(id, "RootCircuit")?;
+    }
+    if let Some(declarations) = declarations {
+        out.push_str(declarations);
+        if circuit
+            .root()
+            .edges("declarations")?
+            .iter()
+            .filter_map(|&d| {
+                let function = circuit.node(d)?.edge("item").ok()?;
+                let function = circuit.node(function)?.edge("function").ok()?;
+                Some(circuit.node(function)?.field("body").is_none())
+            })
+            .any(|external| external)
+        {
+            out.push_str("pub mod udf;\npub use udf::*;\n");
+        }
+    } else if !circuit.root().edges("declarations")?.is_empty() {
+        return Err(Error::new(
+            "circuit declarations require a shared Rust module",
+        ));
+    }
+    writer.inputs.extend(writer.outputs);
+    let (types, handles): (Vec<_>, Vec<_>) = writer.inputs.into_iter().unzip();
+    writeln!(
+        out,
+        "pub fn circuit(cconf: CircuitConfig) -> Result<(DBSPHandle, {}), Error> {{",
+        tuple(&types)
+    )
+    .unwrap();
+    if !incremental {
+        out.push_str("    let cconf = cconf.with_step_size(StepSize::FullSteps);\n");
+    }
+    writeln!(
+        out,
+        "    Runtime::init_circuit(cconf, |circuit| {{\n{}        Ok({})\n    }})\n}}",
+        writer.body,
+        tuple(&handles)
+    )
+    .unwrap();
+    Ok(out)
+}
+
+struct CircuitWriter<'a> {
+    circuit: &'a Circuit,
+    facts: feldera_sql_opt::Multiplicities,
+    body: String,
+    inputs: Vec<(String, String)>,
+    outputs: Vec<(String, String)>,
+}
+
+impl CircuitWriter<'_> {
+    fn operator(&mut self, id: NodeId, scope: &str) -> Result<(), Error> {
+        let circuit = self.circuit;
+        let printer = Printer(circuit);
+        let facts = &self.facts;
+        let op = node(circuit, id)?;
+        let NodeId::Outer(number) = id else {
+            return Err(Error::new("expected operator identity"));
+        };
+        let kind = op.operator_kind().expect("body operator");
+        let persistent_id = op.operator_hash(true)?;
+        let hash = persistent_id.map_or_else(|| "None".into(), |s| format!("Some({s:?})"));
+        if kind == Op::Nested {
+            return self.nested(id);
+        }
+        if kind == Op::ViewDeclaration {
+            return Ok(());
+        }
+        let ports = op
+            .inputs()
+            .map(|p| stream(circuit, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let unary = || match ports.as_slice() {
+            [input] => Ok(input.as_str()),
+            _ => Err(Error::new(format!("{} requires one input", op.class()))),
+        };
+        let function = || printer.expression(op.edge("function")?);
+        let output_id = op.edge("outputType")?;
+        let output = rust_type(circuit, output_id)?;
+        let distinct = if facts.get(&OutputPort {
+            operator: id,
+            number: 0,
+        }) == Some(&false)
+        {
+            ".mark_distinct()"
+        } else {
+            ""
+        };
+        match kind {
+            Op::SourceMultiset => {
+                let row = rust_type(circuit, node(circuit, output_id)?.edge("elementType")?)?;
+                writeln!(
+                    self.body,
+                    "        let (s{number}, h{number}) = circuit.add_input_zset::<{row}>();"
+                )
+                .unwrap();
+                self.inputs
+                    .push((format!("ZSetHandle<{row}>"), format!("h{number}")));
+            }
+            Op::Sink => {
+                let input = unary()?;
+                writeln!(
+                    self.body,
+                    "        let h{number} = {input}.accumulate_output_persistent({hash});"
+                )
+                .unwrap();
+                self.outputs.push((
+                    format!("OutputHandle<SpineSnapshot<{output}>>"),
+                    format!("h{number}"),
+                ));
+                return Ok(());
+            }
+            _ => {
+                let rhs = match kind {
+                    Op::Delta => format!("{}.delta0(circuit)", unary()?),
+                    Op::View | Op::Noop => format!("{}.clone()", unary()?),
+                    Op::AtomicSum => {
+                        let streams = ports
+                            .iter()
+                            .map(|p| format!("({p}.clone(), true)"))
+                            .collect::<Vec<_>>();
+                        format!(
+                            "circuit.accumulate_concat_zsets(&[{}]).shard()",
+                            streams.join(", ")
+                        )
+                    }
+                    Op::Sum => {
+                        let (first, rest) = ports
+                            .split_first()
+                            .ok_or_else(|| Error::new("sum requires an input"))?;
+                        let terms: Vec<_> = rest.iter().map(|term| format!("&{term}")).collect();
+                        format!("{first}.sum([{}])", terms.join(", "))
+                    }
+                    Op::Negate => format!("{}.neg()", unary()?),
+                    Op::StreamJoin | Op::LeftJoin | Op::Join => {
+                        let [left, right] = ports.as_slice() else {
+                            return Err(Error::new("join requires two inputs"));
+                        };
+                        let method = match kind {
+                            Op::StreamJoin => "stream_join",
+                            Op::LeftJoin => "left_join",
+                            _ => "join",
+                        };
+                        format!("{left}.{method}(&{right}, {})", function()?)
+                    }
+                    Op::ChainAggregate => format!(
+                        "{}.chain_aggregate_persistent({hash}, {}, {})",
+                        unary()?,
+                        printer.expression(op.edge("init")?)?,
+                        function()?
+                    ),
+                    Op::RowNumber => {
+                        let cmp =
+                            crate::declarations::comparator_name(circuit, op.edge("function")?)?;
+                        let produce = printer.expression(op.edge("outputProducer")?)?;
+                        format!("{}.row_number_custom_order_persistent::<{cmp}, _, _>({hash}, {produce})",unary()?)
+                    }
+                    Op::Deindex => format!("{}.map({})", unary()?, function()?),
+                    Op::StreamAggregate => {
+                        format!("{}.stream_aggregate({})", unary()?, function()?)
+                    }
+                    Op::Map | Op::MapIndex | Op::Filter | Op::FlatMap => {
+                        let method = match kind {
+                            Op::Map => "map",
+                            Op::MapIndex => "map_index",
+                            Op::Filter => "filter",
+                            _ => "flat_map",
+                        };
+                        format!("{}.{method}({})", unary()?, function()?)
+                    }
+                    Op::Constant | Op::IncrementalConstant => {
+                        let generator = if kind == Op::Constant {
+                            "ConstantGenerator"
+                        } else {
+                            "IncrementalConstantGenerator"
+                        };
+                        format!("circuit.add_source({generator}::new({}))", function()?)
+                    }
+                    Op::Differentiate | Op::Integrate | Op::StreamDistinct | Op::Distinct => {
+                        let method = match kind {
+                            Op::Differentiate => "differentiate",
+                            Op::Integrate => "integrate",
+                            Op::StreamDistinct => "stream_distinct",
+                            _ => "distinct",
+                        };
+                        format!("{}.{method}()", unary()?)
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "unsupported classic Rust operator {}",
+                            op.class()
+                        )))
+                    }
+                };
+                writeln!(
+                    self.body,
+                    "        let s{number}: Stream<{scope}, {output}> = {rhs}{distinct};"
+                )
+                .unwrap();
+            }
+        }
+        if persistent_id.is_some() {
+            writeln!(self.body, "        s{number}.set_persistent_id({hash});").unwrap();
+        }
+
+        Ok(())
+    }
+
+    fn nested(&mut self, id: NodeId) -> Result<(), Error> {
+        let c = self.circuit;
+        let op = node(c, id)?;
+        let children = op.edges("allOperators")?;
+        let mut declarations = std::collections::BTreeMap::new();
+        for &child in &children {
+            let n = node(c, child)?;
+            if n.operator_kind() == Some(Op::ViewDeclaration) {
+                let name = n.relation_name("tableName")?;
+                declarations.insert(name.strip_suffix("-decl").unwrap_or(name), child);
+            }
+        }
+        let (Some(feldera_sql_ir::Field::Array(ports)), Some(feldera_sql_ir::Field::Array(names))) =
+            (op.field("internalOutputs"), op.field("outputViews"))
+        else {
+            return Err(Error::new("missing recursive outputs"));
+        };
+        if names.len() != ports.len() {
+            return Err(Error::new(
+                "recursive outputs have different names and ports",
+            ));
+        }
+        let mut published = Vec::new();
+        let mut feedback = Vec::new();
+        let mut types = Vec::new();
+        let mut results = Vec::new();
+        for (index, (port, name)) in ports.iter().zip(names).enumerate() {
+            let Some(source) = OutputPort::from_field(port) else {
+                if !matches!(port,feldera_sql_ir::Field::Data(v) if v.is_null()) {
+                    return Err(Error::new("invalid recursive output"));
+                }
+                published.push("_".to_owned());
+                feedback.push("_".to_owned());
+                types.push("()".into());
+                results.push("()".into());
+                continue;
+            };
+            let feldera_sql_ir::Field::Object(fields) = name else {
+                return Err(Error::new("invalid recursive output name"));
+            };
+            let Some(feldera_sql_ir::Field::Data(name)) = fields.get("name") else {
+                return Err(Error::new("unnamed recursive output"));
+            };
+            let name = name
+                .as_str()
+                .ok_or_else(|| Error::new("invalid recursive output name"))?;
+            let ty = node(c, source.operator)?.edge("outputType")?;
+            let NodeId::Outer(number) = id else {
+                return Err(Error::new("missing recursive operator id"));
+            };
+            published.push(format!("s{number}_{index}"));
+            results.push(stream(c, source)?);
+            types.push(format!(
+                "Stream<dbsp::circuit::NestedCircuit, {}>",
+                rust_type(c, ty)?
+            ));
+            feedback.push(match declarations.get(name) {
+                Some(NodeId::Outer(decl)) => format!("s{decl}"),
+                _ => "_".to_owned(),
+            });
+        }
+        writeln!(
+            self.body,
+            "        let {} = circuit.recursive(|circuit, {}: {}| {{",
+            tuple(&published),
+            tuple(&feedback),
+            tuple(&types)
+        )
+        .unwrap();
+        for child in children {
+            self.operator(child, "dbsp::circuit::NestedCircuit")?;
+        }
+        writeln!(
+            self.body,
+            "            Ok({})\n        }})?;",
+            tuple(&results)
+        )
+        .unwrap();
+        Ok(())
+    }
+}

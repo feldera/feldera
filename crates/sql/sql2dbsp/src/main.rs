@@ -20,9 +20,11 @@ const USAGE: &str =
     "Usage: sql2dbsp (--check-syntax | --syntax-diagnostics | --format | --emit-plan) FILE
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions | --preview | --schema) FILE
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
+       sql2dbsp (--emit-rust-handles | --emit-udf-stubs | --emit-sql-functions) FILE
        sql2dbsp --lower-submissions PRODUCER RUNTIME_ABI REQUEST.json
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --hybrid REQUEST.json NEW_ATTEMPT_DIR
+       sql2dbsp --s3-to-rust-handles FILE
        sql2dbsp --s3-worker PRODUCER RUNTIME_ABI CHECKPOINT NEW_ATTEMPT_DIR
        sql2dbsp (--incrementalize | --propagate-empty-sources | --remove-constant-filters | --merge-sums | --remove-i-after-d | --remove-deindex | --remove-noops | --optimize-noops | --fuse-array-agg | --cse) NEXT_GENERATED_NAME CIRCUIT.json
        sql2dbsp --insert-limiters STATE.json CIRCUIT.json
@@ -76,6 +78,10 @@ enum Command<'a> {
     Bind(CompilationMode<'a>),
     Submissions(CompilationMode<'a>),
     Plan,
+    CompileRust,
+    UdfStubs,
+    SqlFunctions,
+    RustHandles,
     Lower {
         input: LowerInput<'a>,
         producer: &'a str,
@@ -205,6 +211,10 @@ impl<'a> Command<'a> {
                     "--bind-submissions" => Self::Submissions(compilation),
                     "--emit-s1" => Self::Bind(compilation),
                     "--emit-plan" => Self::Plan,
+                    "--emit-rust-handles" => Self::CompileRust,
+                    "--emit-udf-stubs" => Self::UdfStubs,
+                    "--emit-sql-functions" => Self::SqlFunctions,
+                    "--s3-to-rust-handles" => Self::RustHandles,
                     _ => Self::Checkpoint(checkpoint::Output::from_flag(mode)?),
                 };
                 Some((command, file))
@@ -342,6 +352,41 @@ impl<'a> Command<'a> {
                 }
             }
             Self::Schema(mode) => write_json(&mut output, &mode.preview_schema(source)?)?,
+            Self::RustHandles => {
+                let mut input = feldera_sql_ir::parse_circuit_envelope(source.as_bytes())?;
+                if input["stage"] != "S3-subset"
+                    || input["schema_version"] != 4
+                    || input["options"]["ioOptions"]["gen2"] != false
+                {
+                    return Err("expected a version 4 classic S3 checkpoint".into());
+                }
+                let incremental = input["options"]["languageOptions"]["incrementalize"]
+                    .as_bool()
+                    .ok_or("missing S3 incrementalize option")?;
+                let graph = feldera_sql_ir::Circuit::from_checkpoint_json(input["circuit"].take())?;
+                output.write_all(
+                    feldera_sql_codegen::rust_handles(&graph, incremental)?.as_bytes(),
+                )?;
+            }
+            Self::CompileRust | Self::UdfStubs | Self::SqlFunctions => {
+                let program = Engine::Classic.batch().bind_sql(name(), source)?;
+                let lowered = feldera_sql_lower::lower_to_circuit(
+                    &program,
+                    feldera_sql_lower::Input::Sql(None),
+                    "local",
+                    "local",
+                )?;
+                drop(program);
+                let (circuit, next) = lowered.into_circuit();
+                let rendered = if matches!(self, Self::CompileRust) {
+                    feldera_sql_codegen::compile_rust_handles(circuit, next)?
+                } else if matches!(self, Self::SqlFunctions) {
+                    feldera_sql_codegen::sql_functions(circuit, next)?
+                } else {
+                    feldera_sql_codegen::udf_stubs(&circuit)?
+                };
+                output.write_all(rendered.as_bytes())?;
+            }
             Self::Plan => {
                 let program = feldera_sql_binder::bind_sql(name(), source)?;
                 write_json(&mut output, &feldera_sql_lower::query_plan(&program)?)?;

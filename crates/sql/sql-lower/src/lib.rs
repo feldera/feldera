@@ -75,6 +75,15 @@ pub struct LoweredProgram {
 }
 
 impl LoweredProgram {
+    /// Pass the circuit and fresh-name counter to an in-process optimizer.
+    /// The checkpoint metadata can be released before that optimizer starts.
+    pub fn into_circuit(self) -> (Circuit, u64) {
+        let next = self.envelope["next_generated_name"]
+            .as_u64()
+            .expect("lowered name counter");
+        (self.circuit, next)
+    }
+
     fn into_checkpoint(mut self) -> Value {
         self.envelope["circuit"] = self.circuit.to_json();
         self.envelope
