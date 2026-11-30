@@ -58,7 +58,8 @@ use crossbeam::{
 };
 use datafusion::prelude::*;
 use distribution::{
-    ActivationInput, input_shard, output_is_distributed, resume_distribution, validate_lateness,
+    ActivationInput, FloorSync, floor_sync, input_shard, output_is_distributed,
+    resume_distribution, validate_lateness,
 };
 use feldera_adapterlib::bootstrap::{BootstrapInfo, ConcurrentRestoreOutcome};
 use feldera_adapterlib::format::BufferSize;
@@ -91,7 +92,8 @@ use feldera_types::circuit::Layout;
 use feldera_types::config::dev_tweaks::ViewIntegralsLayout;
 use feldera_types::coordination::{
     self, AdHocCatalog, AdHocTableType, CheckpointCoordination, Completion, InputDistribution,
-    StepAction, StepInputs, StepRequest, StepStatus, TransactionCoordination,
+    InputFloor, InputFloors, StepAction, StepInputs, StepRequest, StepStatus,
+    TransactionCoordination,
 };
 use feldera_types::format::json::JsonLines;
 use feldera_types::memory_pressure::MemoryPressure;
@@ -270,6 +272,10 @@ pub struct ControllerBuilder {
     /// [coordination::CoordinationActivate::input_choices]).
     input_choices: BTreeMap<String, JsonValue>,
 
+    /// The distributed input connectors that the coordinator synchronizes (see
+    /// [coordination::CoordinationActivate::synchronized_inputs]).
+    synchronized_inputs: BTreeSet<String>,
+
     /// The base URL of each host of a multihost pipeline, in host order (see
     /// [coordination::CoordinationActivate::host_urls]).  This is empty without a coordinator,
     /// or with a coordinator that predates it.
@@ -350,6 +356,7 @@ impl ControllerBuilder {
             layout: None,
             input_distribution: BTreeMap::new(),
             input_choices: BTreeMap::new(),
+            synchronized_inputs: BTreeSet::new(),
             host_urls: Vec::new(),
             distributed_outputs: None,
             peer_root_certificate: None,
@@ -466,10 +473,12 @@ impl ControllerBuilder {
         self,
         input_distribution: BTreeMap<String, InputDistribution>,
         input_choices: BTreeMap<String, JsonValue>,
+        synchronized_inputs: BTreeSet<String>,
     ) -> Self {
         Self {
             input_distribution,
             input_choices,
+            synchronized_inputs,
             ..self
         }
     }
@@ -561,14 +570,18 @@ impl ControllerBuilder {
     /// Passes the settings of this builder that `init` does not have yet to
     /// `init`.  Every `open_*` method calls this, so that they cannot differ.
     fn finish(self, init: ControllerInit) -> ControllerInit {
-        init.with_input_distribution(self.input_distribution, self.input_choices)
-            .with_output_assignment(self.output_assignment)
-            .with_distributed_output_streams(self.distributed_output_streams)
-            .with_exchange_tls(self.exchange_tls)
-            .with_exchange_uuid(self.exchange_uuid)
-            .with_host_urls(self.host_urls)
-            .with_distributed_outputs(self.distributed_outputs)
-            .with_peer_root_certificate(self.peer_root_certificate)
+        init.with_input_distribution(
+            self.input_distribution,
+            self.input_choices,
+            self.synchronized_inputs,
+        )
+        .with_output_assignment(self.output_assignment)
+        .with_distributed_output_streams(self.distributed_output_streams)
+        .with_exchange_tls(self.exchange_tls)
+        .with_exchange_uuid(self.exchange_uuid)
+        .with_host_urls(self.host_urls)
+        .with_distributed_outputs(self.distributed_outputs)
+        .with_peer_root_certificate(self.peer_root_certificate)
     }
 
     pub(crate) fn storage(&self) -> Option<Arc<dyn PipelineStorage>> {
@@ -1467,6 +1480,12 @@ impl Controller {
     /// Returns an object for monitoring progress of transactions.
     pub fn transaction_watcher(&self) -> tokio::sync::watch::Receiver<TransactionCoordination> {
         self.inner.transaction_receiver.clone()
+    }
+
+    /// Returns a receiver for this host's floors for its synchronized input
+    /// connectors (see `/coordination/input/floors`).
+    pub fn input_floors_watcher(&self) -> tokio::sync::watch::Receiver<InputFloors> {
+        self.inner.input_floors.subscribe()
     }
 
     /// Returns an object for monitoring progress of input completion.
@@ -2641,6 +2660,8 @@ impl Controller {
             .lock()
             .unwrap()
             .set_coordinator_transaction(&coordination_request);
+        self.inner
+            .set_input_floors(&coordination_request.input_floors);
         *self.inner.coordination_request.lock().unwrap() = Some(coordination_request);
         self.inner.unpark_circuit();
     }
@@ -3379,6 +3400,7 @@ impl CircuitThread {
             checkpointed_input_distribution: _,
             checkpointed_output_assignment: _,
             input_choices,
+            synchronized_inputs,
             host_urls,
             distributed_outputs,
             peer_root_certificate,
@@ -3630,6 +3652,7 @@ impl CircuitThread {
             input_distribution,
             view_integrals,
             input_choices,
+            synchronized_inputs,
             peer_client,
             distributed_outputs,
             output_assignment,
@@ -6665,6 +6688,9 @@ pub struct ControllerInit {
     /// See [ControllerBuilder::input_choices].
     input_choices: BTreeMap<String, JsonValue>,
 
+    /// See [ControllerBuilder::synchronized_inputs].
+    synchronized_inputs: BTreeSet<String>,
+
     /// See [ControllerBuilder::host_urls].
     host_urls: Vec<String>,
 
@@ -6687,6 +6713,7 @@ impl ControllerInit {
         self,
         input_distribution: BTreeMap<String, InputDistribution>,
         input_choices: BTreeMap<String, JsonValue>,
+        synchronized_inputs: BTreeSet<String>,
     ) -> Self {
         Self {
             input_distribution: resume_distribution(
@@ -6694,6 +6721,7 @@ impl ControllerInit {
                 &self.checkpointed_input_distribution,
             ),
             input_choices,
+            synchronized_inputs,
             ..self
         }
     }
@@ -6759,6 +6787,7 @@ impl ControllerInit {
             checkpointed_input_distribution: BTreeMap::new(),
             checkpointed_output_assignment: None,
             input_choices: BTreeMap::new(),
+            synchronized_inputs: BTreeSet::new(),
             host_urls: Vec::new(),
             distributed_outputs: None,
             peer_root_certificate: None,
@@ -7030,6 +7059,7 @@ impl ControllerInit {
             checkpointed_input_distribution,
             checkpointed_output_assignment,
             input_choices: BTreeMap::new(),
+            synchronized_inputs: BTreeSet::new(),
             host_urls: Vec::new(),
             distributed_outputs: None,
             peer_root_certificate: None,
@@ -8640,6 +8670,10 @@ pub struct ControllerInner {
     step_receiver: tokio::sync::watch::Receiver<StepStatus>,
     checkpoint_receiver: tokio::sync::watch::Receiver<Option<CheckpointCoordination>>,
     transaction_receiver: tokio::sync::watch::Receiver<TransactionCoordination>,
+
+    /// This host's floor for each of its synchronized input connectors that
+    /// the coordinator synchronizes (see [coordination::InputFloors]).
+    input_floors: tokio::sync::watch::Sender<InputFloors>,
     coordination_request: Mutex<Option<StepRequest>>,
     /// The latest [StepRequest] that had a [StepRequest::seq], to log a
     /// sequence number that does not increase.
@@ -8815,6 +8849,7 @@ impl ControllerInner {
         input_distribution: BTreeMap<String, InputDistribution>,
         view_integrals: ViewIntegrals,
         input_choices: BTreeMap<String, JsonValue>,
+        synchronized_inputs: BTreeSet<String>,
         peer_client: Option<PeerClient>,
         distributed_outputs: Option<BTreeSet<String>>,
         output_assignment: BTreeMap<String, usize>,
@@ -8879,6 +8914,7 @@ impl ControllerInner {
                 step_receiver,
                 checkpoint_receiver,
                 transaction_receiver,
+                input_floors: tokio::sync::watch::Sender::new(InputFloors::default()),
                 coordination_request: Mutex::new(is_multihost.then_some(StepRequest::new_idle(0))),
                 last_numbered_step_request: Mutex::new(None),
                 coordination_prepare_checkpoint: AtomicBool::new(false),
@@ -8924,6 +8960,7 @@ impl ControllerInner {
                             .map(|distribution| ActivationInput {
                                 distribution: *distribution,
                                 choice: input_choices.get(&*input_name).cloned(),
+                                synchronized: synchronized_inputs.contains(&*input_name),
                             });
 
                     (
@@ -9145,12 +9182,18 @@ impl ControllerInner {
             &self.layout,
             activation.map(|activation| &activation.distribution),
         )?;
+        let sync = floor_sync(
+            endpoint_name,
+            &endpoint_config.connector_config,
+            shard.as_ref(),
+            activation.is_some_and(|activation| activation.synchronized),
+        )?;
         // An unknown table is reported when the endpoint is added.
         if let Some(table) = self
             .catalog
             .input_collection_handle(&SqlIdentifier::from(&endpoint_config.stream))
         {
-            validate_lateness(endpoint_name, shard.as_ref(), &table.schema)?;
+            validate_lateness(endpoint_name, shard.as_ref(), sync, &table.schema)?;
         }
         let mut transport_config = endpoint_config.connector_config.transport.clone();
         if let Some(metadata) = transport_config.transport_metadata_mut()
@@ -9180,7 +9223,23 @@ impl ControllerInner {
             endpoint,
             resume_info,
             distributed,
+            sync,
         )
+    }
+
+    /// Passes the coordinator's global floor for each synchronized input
+    /// connector to its reader (see [coordination::StepRequest::input_floors]).
+    fn set_input_floors(&self, floors: &BTreeMap<String, InputFloor>) {
+        if floors.is_empty() {
+            return;
+        }
+        for endpoint in self.status.input_status().values() {
+            if let Some(floor) = floors.get(&endpoint.endpoint_name)
+                && let Some(reader) = endpoint.reader.as_ref()
+            {
+                reader.set_input_floor(floor.clone());
+            }
+        }
     }
 
     /// Returns the values that this host's distributed input connectors chose
@@ -9280,7 +9339,22 @@ impl ControllerInner {
         endpoint: Option<Box<dyn TransportInputEndpoint>>,
         resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
     ) -> Result<EndpointId, ControllerError> {
-        self.add_input_endpoint_inner(endpoint_name, endpoint_config, endpoint, resume_info, None)
+        // A connector added at runtime is not distributed, so it decides its
+        // floor alone.
+        let sync = floor_sync(
+            endpoint_name,
+            &endpoint_config.connector_config,
+            None,
+            false,
+        )?;
+        self.add_input_endpoint_inner(
+            endpoint_name,
+            endpoint_config,
+            endpoint,
+            resume_info,
+            None,
+            sync,
+        )
     }
 
     /// Like [Self::add_input_endpoint], with `distributed` passed to an
@@ -9292,6 +9366,7 @@ impl ControllerInner {
         endpoint: Option<Box<dyn TransportInputEndpoint>>,
         resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
         distributed: Option<DistributedInput>,
+        sync: Option<FloorSync>,
     ) -> Result<EndpointId, ControllerError> {
         let (seek, initial_statistics) = resume_info.unzip();
 
@@ -9388,6 +9463,7 @@ impl ControllerInner {
             endpoint_id,
             endpoint_name,
             &endpoint_config.connector_config,
+            sync,
             self.clone(),
         ));
         // Refuses resume info that requires a feature that the endpoint does
@@ -11247,6 +11323,9 @@ struct InputProbe {
     controller: Arc<ControllerInner>,
     max_batch_size: usize,
     transaction_in_progress: AtomicBool,
+
+    /// How the endpoint synchronizes its input, if it does.
+    sync: Option<FloorSync>,
 }
 
 impl Clone for InputProbe {
@@ -11257,6 +11336,7 @@ impl Clone for InputProbe {
             controller: self.controller.clone(),
             max_batch_size: self.max_batch_size,
             transaction_in_progress: AtomicBool::new(false),
+            sync: self.sync,
         }
     }
 }
@@ -11266,6 +11346,7 @@ impl InputProbe {
         endpoint_id: EndpointId,
         endpoint_name: &str,
         connector_config: &ConnectorConfig,
+        sync: Option<FloorSync>,
         controller: Arc<ControllerInner>,
     ) -> Self {
         let max_batch_size = controller.max_connector_batch_size(connector_config);
@@ -11276,6 +11357,7 @@ impl InputProbe {
             controller,
             max_batch_size,
             transaction_in_progress: AtomicBool::new(false),
+            sync,
         }
     }
 }
@@ -11480,6 +11562,42 @@ impl InputConsumer for InputProbe {
             .set_input_share(self.endpoint_id, mine, total);
         // A larger share can unblock an endpoint that backpressure paused.
         self.controller.unpark_backpressure();
+    }
+
+    fn report_input_floor(
+        &self,
+        unflushed: InputFloor,
+        unadmitted: InputFloor,
+    ) -> Option<InputFloor> {
+        match self.sync {
+            // The reader does not synchronize, as far as the controller
+            // knows, so let it go ahead alone.
+            None | Some(FloorSync::Local) => Some(unadmitted),
+            Some(FloorSync::Coordinated) => {
+                // A host's floor never goes down, so keep the highest one.
+                // Otherwise, a report that the reader computed before a
+                // higher one, but that arrives after it, would lower the
+                // floor, and nothing might report it again.
+                self.controller.input_floors.send_if_modified(|floors| {
+                    match floors.floors.get(&self.endpoint_name) {
+                        Some(current) if *current >= unflushed => false,
+                        _ => {
+                            floors.floors.insert(self.endpoint_name.clone(), unflushed);
+                            true
+                        }
+                    }
+                });
+                None
+            }
+        }
+    }
+
+    fn set_held(&self, held: BufferSize) {
+        self.controller.status.set_held(
+            self.endpoint_id,
+            held,
+            &self.controller.backpressure_thread_unparker,
+        );
     }
 
     fn update_connector_health(&self, health: ConnectorHealth) {

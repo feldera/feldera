@@ -13431,6 +13431,7 @@ pub fn a_reader_is_told_the_step_being_fed_not_the_one_the_outputs_finished(
         controller: controller.inner.clone(),
         max_batch_size: 1024,
         transaction_in_progress: AtomicBool::new(false),
+        sync: None,
     };
 
     assert_eq!(
@@ -13477,8 +13478,239 @@ fn controller_with_probe(
         controller: controller.inner.clone(),
         max_batch_size: 1024,
         transaction_in_progress: AtomicBool::new(false),
+        sync: None,
     };
     (controller, probe)
+}
+
+/// A reader that records the input floors that the controller sets.
+struct FloorRecorder(std::sync::Mutex<Vec<feldera_types::coordination::InputFloor>>);
+
+impl feldera_adapterlib::transport::InputReader for FloorRecorder {
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+    fn request(&self, _command: feldera_adapterlib::transport::InputReaderCommand) {}
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn set_input_floor(&self, floor: feldera_types::coordination::InputFloor) {
+        self.0.lock().unwrap().push(floor);
+    }
+}
+
+/// A connector that synchronizes its input alone uses its own floor at once.
+/// One that the coordinator synchronizes publishes its floor for the
+/// coordinator, and its reader gets the coordinator's floor from the step
+/// request.
+#[engine_test]
+pub fn input_floors_flow_through_the_coordinator(engine: &dyn PipelineTestEngine) {
+    use feldera_adapterlib::transport::InputConsumer;
+    use feldera_types::coordination::{InputFloor, OrderKey, StepRequest};
+    use std::collections::BTreeMap;
+
+    let (controller, mut probe) = controller_with_probe(
+        engine,
+        json!({
+            "name": "test",
+            "workers": 1,
+            "inputs": {},
+            "outputs": {},
+            "multihost": {"hosts": 1},
+        }),
+    );
+    let reader = Arc::new(FloorRecorder(std::sync::Mutex::new(Vec::new())));
+    controller
+        .inner
+        .status
+        .inputs
+        .write()
+        .get_mut(&0)
+        .unwrap()
+        .reader = Some(reader.clone());
+    let key = |k| InputFloor::Key(OrderKey::U64(k));
+    let mut watcher = controller.input_floors_watcher();
+
+    // A host that decides alone flushes in the order that it admits, so it
+    // uses the floor of the records that it has not admitted.
+    probe.sync = Some(super::FloorSync::Local);
+    assert_eq!(probe.report_input_floor(key(3), key(5)), Some(key(5)));
+    assert!(!watcher.has_changed().unwrap());
+
+    // A host that the coordinator synchronizes publishes the floor of the
+    // records that it has not flushed.
+    probe.sync = Some(super::FloorSync::Coordinated);
+    assert_eq!(probe.report_input_floor(key(7), key(9)), None);
+    assert!(watcher.has_changed().unwrap());
+    assert_eq!(
+        watcher.borrow_and_update().floors,
+        BTreeMap::from([("test_input".to_string(), key(7))])
+    );
+    // The same floor again is not an update, and neither is a lower one that
+    // arrives late.
+    assert_eq!(probe.report_input_floor(key(7), key(9)), None);
+    assert_eq!(probe.report_input_floor(key(6), key(9)), None);
+    assert!(!watcher.has_changed().unwrap());
+    assert_eq!(probe.report_input_floor(key(8), key(9)), None);
+    assert_eq!(
+        watcher.borrow_and_update().floors,
+        BTreeMap::from([("test_input".to_string(), key(8))])
+    );
+
+    // The reader gets its own connector's floor, and only that.
+    controller.set_coordination_request(StepRequest::new_idle(0).with_input_floors(
+        BTreeMap::from([
+            ("test_input".to_string(), key(6)),
+            ("other".to_string(), key(9)),
+        ]),
+    ));
+    assert_eq!(*reader.0.lock().unwrap(), [key(6)]);
+    controller.stop().unwrap();
+}
+
+/// The records that a synchronized connector holds back count toward its
+/// queue limits, so that a host that reads ahead of the others pauses, but
+/// not toward the records buffered for a step, which could not take them.
+#[engine_test]
+pub fn held_records_fill_the_queue(engine: &dyn PipelineTestEngine) {
+    use feldera_adapterlib::format::BufferSize;
+    use feldera_adapterlib::transport::InputConsumer;
+
+    let (controller, probe) = controller_with_probe(
+        engine,
+        json!({"name": "test", "workers": 1, "inputs": {}, "outputs": {}}),
+    );
+    let status = || controller.status().input_status();
+    let max_queued = status().get(&0).unwrap().max_queued();
+    assert!(!status().get(&0).unwrap().is_full());
+    probe.set_held(max_queued);
+    assert!(status().get(&0).unwrap().is_full());
+    assert_eq!(controller.status().num_buffered_input_records(), 0);
+    probe.set_held(BufferSize::empty());
+    assert!(!status().get(&0).unwrap().is_full());
+    controller.stop().unwrap();
+}
+
+/// A reader whose input is a synchronized [InputQueue], as a connector that
+/// reads ranges of keys has.  It records the commands that change whether it
+/// runs, and flushes its queue when the circuit asks for input.
+struct SynchronizedReader {
+    queue: Arc<feldera_adapterlib::transport::InputQueue>,
+    commands: std::sync::Mutex<Vec<&'static str>>,
+}
+
+impl feldera_adapterlib::transport::InputReader for SynchronizedReader {
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+    fn request(&self, command: feldera_adapterlib::transport::InputReaderCommand) {
+        use feldera_adapterlib::transport::InputReaderCommand;
+        match command {
+            InputReaderCommand::Extend => self.commands.lock().unwrap().push("extend"),
+            InputReaderCommand::Pause => self.commands.lock().unwrap().push("pause"),
+            InputReaderCommand::Queue { .. } => {
+                let (amt, _, _) = self.queue.flush_with_aux();
+                self.queue.consumer.extended(amt, None, Vec::new());
+            }
+            _ => (),
+        }
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn set_input_floor(&self, floor: feldera_types::coordination::InputFloor) {
+        self.queue.set_input_floor(floor);
+    }
+}
+
+/// Records that only count, for a [SynchronizedReader].
+struct CountedRecords(usize);
+
+impl feldera_adapterlib::format::InputBuffer for CountedRecords {
+    fn flush(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn len(&self) -> feldera_adapterlib::format::BufferSize {
+        feldera_adapterlib::format::BufferSize {
+            records: self.0,
+            bytes: self.0,
+        }
+    }
+    fn hash(&self, _hasher: &mut dyn std::hash::Hasher) {}
+    fn take_some(&mut self, _n: usize) -> Option<Box<dyn feldera_adapterlib::format::InputBuffer>> {
+        unreachable!()
+    }
+}
+
+/// A synchronized reader that the floor holds back pauses once the records
+/// that it holds reach its queue limits, without taking a step for them.
+/// When the coordinator's floor admits them, the circuit takes them in its
+/// steps, and the reader resumes.
+#[engine_test]
+pub fn a_synchronized_reader_pauses_on_held_records_and_resumes(engine: &dyn PipelineTestEngine) {
+    use feldera_adapterlib::transport::{InputQueue, InputQueueEntry};
+    use feldera_types::coordination::{InputFloor, OrderKey};
+
+    let (controller, mut probe) = controller_with_probe(
+        engine,
+        json!({"name": "test", "workers": 1, "inputs": {}, "outputs": {}}),
+    );
+    // Replace the probe's endpoint with one whose queue holds 10 records.
+    let input_config = serde_json::from_value(json!({
+        "stream": "test_input1",
+        "transport": {"name": "datagen", "config": {}},
+        "max_queued_records": 10,
+    }))
+    .unwrap();
+    controller.inner.status.inputs.write().insert(
+        0,
+        super::stats::InputEndpointStatus::new("test_input", input_config, None, None, None),
+    );
+    probe.sync = Some(super::FloorSync::Coordinated);
+    let queue = Arc::new(InputQueue::new(Box::new(probe)).synchronized());
+    let reader = Arc::new(SynchronizedReader {
+        queue: queue.clone(),
+        commands: std::sync::Mutex::new(Vec::new()),
+    });
+    controller
+        .inner
+        .status
+        .inputs
+        .write()
+        .get_mut(&0)
+        .unwrap()
+        .reader = Some(reader.clone());
+    controller.start();
+    let commands = || reader.commands.lock().unwrap().clone();
+    wait(|| commands() == ["extend"], 10_000).expect("the reader should start");
+
+    // A range of 20 records that starts at key 0, which the floor does not
+    // admit yet.
+    queue.set_push_lower(Some(OrderKey::U64(0)));
+    for _ in 0..20 {
+        queue.push_entry(
+            InputQueueEntry::new_with_aux(chrono::Utc::now(), ())
+                .with_buffer(Some(Box::new(CountedRecords(1)))),
+            Vec::new(),
+        );
+    }
+    queue.set_push_lower(None);
+    wait(|| commands() == ["extend", "pause"], 10_000)
+        .expect("held records should pause the reader");
+    assert_eq!(controller.status().num_buffered_input_records(), 0);
+    assert_eq!(controller.status().num_total_processed_records(), 0);
+
+    // The coordinator's floor admits the range, the circuit takes it, and the
+    // reader resumes.
+    reader.set_input_floor(InputFloor::Key(OrderKey::U64(0)));
+    wait(
+        || controller.status().num_total_processed_records() == 20,
+        10_000,
+    )
+    .expect("the circuit should take the admitted records");
+    wait(|| commands() == ["extend", "pause", "extend"], 10_000)
+        .expect("the reader should resume once its records flush");
+    controller.stop().unwrap();
 }
 
 /// True if `controller`'s open transaction waits for a connector to commit.

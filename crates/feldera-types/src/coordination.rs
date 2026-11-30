@@ -144,6 +144,59 @@
 //!
 //! After a request to commit, the connector waits until the transaction is no
 //! longer open.
+//!
+//! # Synchronized inputs
+//!
+//! A table with `LATENESS` drops input that arrives too late.  Each host of a
+//! distributed input connector reads its own part of the input at its own
+//! pace, so without help, a host that gets ahead would make the input of the
+//! other hosts late.  A synchronized input connector (see
+//! `TransportConfig::synchronizes_input`) avoids that.  It gives each record an
+//! [OrderKey], and the hosts admit their records to steps in key order, as
+//! follows:
+//!
+//! ```text
+//!  host h                                 coordinator
+//!    |                                         |
+//!    | InputFloors: f_h for each connector     |
+//!    |---------------------------------------->|
+//!    |                                         | F = min over hosts of f_h,
+//!    |                                         |     never lower than before
+//!    | StepRequest                             |
+//!    |   input_floors: F for each connector    |
+//!    |<----------------------------------------|
+//!    | admits the records that F allows        |
+//! ```
+//!
+//! Each host's floor `f_h` ([InputFloor]) promises that every record that the
+//! host has not flushed to the circuit yet, including the ones that it has
+//! admitted but not flushed and the ones that it has not read yet, has a key
+//! of at least `f_h`.  The coordinator never lowers the global floor `F`, so
+//! every record that no host has flushed yet has a key of at least `F`.
+//!
+//! A host admits a record when no record that is not flushed yet can be late
+//! after it:
+//!
+//! | Connector | Admits | Why no record becomes late |
+//! |---|---|---|
+//! | Delta Lake, Iceberg | A range of keys that starts at or below `F` | A range is no wider than the table's `LATENESS`, so the waterline stays below `F` |
+//! | Kafka | A record whose key is below `F` plus the table's `LATENESS` | The waterline stays below `F`, if the Kafka timestamps follow the `LATENESS` column |
+//!
+//! An admitted record stays admitted, so a host may flush it in any later
+//! step, at the pace of the batch size.  Until it does, the record holds the
+//! host's floor down, so that the other hosts do not flush records that
+//! would make it late.  The steps do not need to agree on anything but `F`.
+//! The coordinator only compares floors, so it does not need to know what the
+//! keys mean.
+//!
+//! A host that reads all of a connector's input decides its floor alone, and
+//! flushes its records in the order that it admits them, so it does not need
+//! to wait for them to flush (see `InputConsumer::report_input_floor`).
+//!
+//! The coordinator lists the connectors that it synchronizes in
+//! [CoordinationActivate::synchronized_inputs].  A pipeline refuses to start a
+//! synchronized distributed connector that is not in that list, because it
+//! would never receive a floor for it.
 
 use std::{
     borrow::Cow,
@@ -249,6 +302,15 @@ pub struct CoordinationCapabilities {
     /// The pipeline obeys [CoordinationStatusQuery::heartbeat_ms].
     #[serde(default)]
     pub status_heartbeat: bool,
+
+    /// The pipeline reports [InputFloors] at `/coordination/input/floors`,
+    /// obeys [StepRequest::input_floors], and honors
+    /// [CoordinationActivate::synchronized_inputs].
+    ///
+    /// A pipeline without this capability reads a synchronized distributed
+    /// connector without regard for the other hosts.
+    #[serde(default)]
+    pub synchronized_inputs: bool,
 }
 
 impl CoordinationCapabilities {
@@ -261,6 +323,7 @@ impl CoordinationCapabilities {
             has_checkpoint_output_assignment: true,
             accepts_paused_step_inputs: true,
             status_heartbeat: true,
+            synchronized_inputs: true,
         }
     }
 }
@@ -336,6 +399,15 @@ pub struct CoordinationActivate {
     /// the pipeline distributes the same ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distributed_outputs: Option<BTreeSet<String>>,
+
+    /// The distributed input connectors that the coordinator synchronizes
+    /// across the hosts (see the module documentation), by name.
+    ///
+    /// A coordinator that predates this field sends none.  Then the pipeline
+    /// refuses to start a synchronized distributed connector, because the
+    /// coordinator would never send it a floor.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub synchronized_inputs: BTreeSet<String>,
 }
 
 /// Returns true if a coordinator that predates
@@ -654,6 +726,15 @@ pub struct StepRequest {
     /// `None` means that the coordinator predates this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+
+    /// The global floor `F` of each synchronized input connector (see the
+    /// module documentation).  The pipeline admits only the records of such a
+    /// connector that its floor allows.  A synchronized connector that is not
+    /// in this map keeps the floor that it had, which starts as
+    /// [InputFloor::NotReady].  A floor that is lower than the one that the
+    /// connector has does not lower it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_floors: BTreeMap<String, InputFloor>,
 }
 
 impl StepRequest {
@@ -665,6 +746,15 @@ impl StepRequest {
             transaction_members: None,
             transaction_id: None,
             seq: None,
+            input_floors: BTreeMap::new(),
+        }
+    }
+
+    /// Returns this request with `input_floors` set to `floors`.
+    pub fn with_input_floors(self, floors: BTreeMap<String, InputFloor>) -> Self {
+        Self {
+            input_floors: floors,
+            ..self
         }
     }
 
@@ -719,6 +809,77 @@ pub enum StepInputs {
     ///
     /// This is for committing a transaction.
     None,
+}
+
+/// The ordering key of a record of a synchronized input connector.
+///
+/// A connector maps the value that orders its input, such as a timestamp, to
+/// a key.  The map must be monotone: if one value is not greater than another,
+/// then its key is not greater either.  It does not have to be exact: values
+/// that map to the same key are admitted together.
+///
+/// The coordinator only compares keys.  All the hosts of a connector map keys
+/// the same way, because they run the same program with the same connector
+/// configuration.  Later versions can add variants, such as a byte string,
+/// behind a new capability.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderKey {
+    /// An unsigned integer key, such as a timestamp in microseconds.  A
+    /// signed value maps to this with its sign bit flipped (see
+    /// [OrderKey::from_i64]).
+    U64(u64),
+}
+
+impl OrderKey {
+    /// Returns the key for signed value `value`, ordered as `value` is.
+    pub fn from_i64(value: i64) -> Self {
+        Self::U64((value as u64) ^ (1 << 63))
+    }
+}
+
+/// A floor on the keys of a synchronized input connector (see the module
+/// documentation).
+///
+/// The variants are in increasing order.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InputFloor {
+    /// Below every key.  A host reports this until it knows a floor, for
+    /// example while one of its Kafka partitions has no records yet.
+    #[default]
+    NotReady,
+
+    /// At this key.
+    Key(OrderKey),
+
+    /// Above every key.  A host reports this when it has no more input to
+    /// admit, so that it does not hold back the others.
+    Done,
+}
+
+impl InputFloor {
+    /// Returns true if `key` is at or below this floor.
+    pub fn admits(&self, key: &OrderKey) -> bool {
+        match self {
+            Self::NotReady => false,
+            Self::Key(floor) => key <= floor,
+            Self::Done => true,
+        }
+    }
+}
+
+/// `/coordination/input/floors` update, streamed by pipeline to coordinator.
+///
+/// Maps from the name of each synchronized input connector on this host to
+/// the host's floor `f_h` for it (see the module documentation).  The
+/// pipeline sends an update when a floor changes.  A connector that is not in
+/// the map has floor [InputFloor::NotReady].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InputFloors {
+    pub floors: BTreeMap<String, InputFloor>,
 }
 
 /// `/coordination/checkpoint/status`, streamed by pipeline to coordinator.
@@ -911,8 +1072,148 @@ mod tests {
 
     use super::{
         CoordinationActivate, CoordinationCapabilities, CoordinationStatus, InputDistribution,
-        InputShard, StepAction, StepRequest, StepStatus,
+        InputFloor, InputFloors, InputShard, OrderKey, StepAction, StepRequest, StepStatus,
     };
+    use crate::config::TransportConfig;
+    use serde_json::json;
+
+    proptest! {
+        /// The map from signed values to keys keeps their order.
+        #[test]
+        fn signed_keys_keep_their_order(a: i64, b: i64) {
+            prop_assert_eq!(OrderKey::from_i64(a).cmp(&OrderKey::from_i64(b)), a.cmp(&b));
+        }
+
+        /// A floor admits exactly the keys at or below it.
+        #[test]
+        fn floors_admit_keys_at_or_below_them(key: u64, floor: u64) {
+            let key = OrderKey::U64(key);
+            prop_assert!(!InputFloor::NotReady.admits(&key));
+            prop_assert!(InputFloor::Done.admits(&key));
+            prop_assert!(InputFloor::Key(key.clone()).admits(&key));
+            let floor = InputFloor::Key(OrderKey::U64(floor));
+            prop_assert_eq!(floor.admits(&key), InputFloor::Key(key) <= floor);
+        }
+    }
+
+    /// The coordinator takes the minimum of the hosts' floors, so the order of
+    /// the variants is part of the protocol.
+    #[test]
+    fn floors_are_ordered() {
+        let key = |k| InputFloor::Key(OrderKey::U64(k));
+        let ordered = [
+            InputFloor::NotReady,
+            key(0),
+            key(5),
+            key(u64::MAX),
+            InputFloor::Done,
+        ];
+        assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            [InputFloor::Done, key(7), key(3)].into_iter().min(),
+            Some(key(3))
+        );
+        assert_eq!(
+            [key(3), InputFloor::NotReady].into_iter().min(),
+            Some(InputFloor::NotReady)
+        );
+    }
+
+    /// The JSON form of floors is part of the protocol.
+    #[test]
+    fn floors_serialize_as_tagged_enums() {
+        let floors = InputFloors {
+            floors: BTreeMap::from([
+                ("a".to_string(), InputFloor::NotReady),
+                ("b".to_string(), InputFloor::Key(OrderKey::U64(5))),
+                ("c".to_string(), InputFloor::Done),
+            ]),
+        };
+        let expected = json!({"floors": {"a": "not_ready", "b": {"key": {"u64": 5}}, "c": "done"}});
+        assert_eq!(serde_json::to_value(&floors).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<InputFloors>(expected).unwrap(),
+            floors
+        );
+
+        let request = StepRequest::new_idle(5).with_input_floors(floors.floors.clone());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["input_floors"]["b"], json!({"key": {"u64": 5}}));
+        assert_eq!(
+            serde_json::from_value::<StepRequest>(json).unwrap(),
+            request
+        );
+    }
+
+    /// A coordinator or pipeline that predates synchronized inputs must still
+    /// interoperate: the missing fields mean "nothing is synchronized", and a
+    /// new peer sends no new fields when nothing is synchronized.
+    #[test]
+    fn old_messages_have_no_synchronized_inputs() {
+        let request: StepRequest = serde_json::from_value(json!({
+            "action": "trigger",
+            "step": 5,
+            "inputs": "All",
+        }))
+        .unwrap();
+        assert!(request.input_floors.is_empty());
+        let request = serde_json::to_value(StepRequest::new_idle(5)).unwrap();
+        assert!(request.get("input_floors").is_none(), "{request}");
+
+        let activate: CoordinationActivate = serde_json::from_value(json!({
+            "exchanges": [],
+            "local_address": "127.0.0.1:1",
+            "desired_status": "Paused",
+            "checkpoint": null,
+            "inputs": {},
+            "output_assignment": {},
+        }))
+        .unwrap();
+        assert!(activate.synchronized_inputs.is_empty());
+        let activate = serde_json::to_value(&activate).unwrap();
+        assert!(activate.get("synchronized_inputs").is_none(), "{activate}");
+
+        let capabilities: CoordinationCapabilities = serde_json::from_value(json!({})).unwrap();
+        assert!(!capabilities.synchronized_inputs);
+    }
+
+    #[test]
+    fn synchronizing_transports() {
+        let kafka = |sync: bool| {
+            TransportConfig::KafkaInput(
+                serde_json::from_value(json!({
+                    "topic": "t",
+                    "bootstrap.servers": "localhost:9092",
+                    "synchronize_partitions": sync,
+                }))
+                .unwrap(),
+            )
+        };
+        let delta = |extra: serde_json::Value| {
+            let mut config = json!({"uri": "memory://", "mode": "snapshot"});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            TransportConfig::DeltaTableInput(serde_json::from_value(config).unwrap())
+        };
+        let iceberg = |extra: serde_json::Value| {
+            let mut config = json!({"mode": "snapshot"});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            TransportConfig::IcebergInput(serde_json::from_value(config).unwrap())
+        };
+
+        assert!(kafka(true).synchronizes_input());
+        assert!(!kafka(false).synchronizes_input());
+        assert!(delta(json!({"timestamp_column": "ts"})).synchronizes_input());
+        assert!(!delta(json!({})).synchronizes_input());
+        assert!(iceberg(json!({"timestamp_column": "ts"})).synchronizes_input());
+        assert!(!iceberg(json!({})).synchronizes_input());
+        assert!(!TransportConfig::EmptyInput.synchronizes_input());
+    }
 
     fn shards(n_hosts: usize, home: usize) -> Vec<InputShard> {
         (0..n_hosts)

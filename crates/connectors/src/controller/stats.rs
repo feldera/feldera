@@ -1396,6 +1396,21 @@ impl ControllerStatus {
         circuit_thread_unparker.unpark();
     }
 
+    /// Sets the size of the records that input endpoint `endpoint_id` holds
+    /// back (see `InputConsumer::set_held`), and wakes up the backpressure
+    /// thread, because that can fill or empty the endpoint.
+    pub(super) fn set_held(
+        &self,
+        endpoint_id: EndpointId,
+        held: BufferSize,
+        backpressure_thread_unparker: &Unparker,
+    ) {
+        if let Some(endpoint_stats) = self.input_status().get(&endpoint_id) {
+            *endpoint_stats.held.lock().unwrap() = held;
+            backpressure_thread_unparker.unpark();
+        }
+    }
+
     /// Update counters after receiving a new input batch.
     ///
     /// # Arguments
@@ -2637,6 +2652,12 @@ pub struct InputEndpointStatus {
     /// endpoint or endpoints advance beyond the barriers.
     pub barrier: AtomicBool,
 
+    /// The size of the records that a synchronized connector holds back,
+    /// because its floor does not admit them yet (see
+    /// `InputConsumer::set_held`).  They count toward the queue limits, but
+    /// not toward the records buffered for a step.
+    held: Mutex<BufferSize>,
+
     /// The endpoint has been disconnected and waits for the circuit thread to
     /// remove it, which it does between steps once it has collected the
     /// endpoint's last input.  See `ControllerInner::disconnect_input`.
@@ -2759,6 +2780,7 @@ impl InputEndpointStatus {
             progress: Mutex::new(None),
             paused: AtomicBool::new(paused_by_user),
             barrier: AtomicBool::new(false),
+            held: Mutex::new(BufferSize::empty()),
             removal_requested: AtomicBool::new(false),
             reader: None,
             fault_tolerance,
@@ -2898,12 +2920,14 @@ impl InputEndpointStatus {
 
     fn is_full_of_records(&self) -> bool {
         let buffered_records = self.metrics.buffered_records.load(Ordering::Acquire);
-        buffered_records >= self.max_queued.records as u64
+        let held_records = self.held.lock().unwrap().records as u64;
+        buffered_records + held_records >= self.max_queued.records as u64
     }
 
     fn is_full_of_bytes(&self) -> bool {
         let buffered_bytes = self.metrics.buffered_bytes.load(Ordering::Acquire);
-        buffered_bytes >= self.max_queued.bytes as u64
+        let held_bytes = self.held.lock().unwrap().bytes as u64;
+        buffered_bytes + held_bytes >= self.max_queued.bytes as u64
     }
 
     /// True if the number of records or bytes buffered by the endpoint exceeds
