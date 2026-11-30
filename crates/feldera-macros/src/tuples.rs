@@ -97,13 +97,15 @@ pub(super) fn declare_tuple_impl(tuple: TupleDef) -> TokenStream2 {
     };
 
     // get_x and get_x_mut methods
-    let mut getter_setter = quote! {};
-    for (i, (self_idx, typ)) in self_indexes.iter().zip(generics.iter()).enumerate() {
-        let getter_name = format_ident!("get_{}", i);
-        let getter_mut_name = format_ident!("get_{}_mut", i);
+    let accessors = self_indexes
+        .iter()
+        .zip(&generics)
+        .enumerate()
+        .map(|(i, (self_idx, typ))| {
+            let getter_name = format_ident!("get_{}", i);
+            let getter_mut_name = format_ident!("get_{}_mut", i);
 
-        getter_setter.extend(quote! {
-            impl<#(#generics),*> #name<#(#generics),*> {
+            quote! {
                 #[inline]
                 pub fn #getter_name(&self) -> &#typ {
                     &self.#self_idx
@@ -115,7 +117,6 @@ pub(super) fn declare_tuple_impl(tuple: TupleDef) -> TokenStream2 {
                 }
             }
         });
-    }
 
     let num_elements_const = quote! {
         impl<#(#generics),*> #name<#(#generics),*> {
@@ -1117,7 +1118,9 @@ pub(super) fn declare_tuple_impl(tuple: TupleDef) -> TokenStream2 {
         #struct_def
         #decoded_hash_repr_impl
         #constructor
-        #getter_setter
+        impl<#(#generics),*> #name<#(#generics),*> {
+            #(#accessors)*
+        }
         #num_elements_const
         #rkyv_blocks
         #algebra_traits
