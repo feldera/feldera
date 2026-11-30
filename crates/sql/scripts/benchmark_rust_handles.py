@@ -8,17 +8,35 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import time
+from typing import NamedTuple
 
 from benchmark_java_baseline import latency
 from run_determinism import classpath_digest
 from run_p2_runtime import create_test_project, file_hash
 
 
+class Timing(NamedTuple):
+    start_ns: int
+    end_ns: int
+    peak_rss_bytes: int
+
+    @property
+    def elapsed_ns(self):
+        return self.end_ns - self.start_ns
+
+
 def timed(command, log, *, stdout=None, env=None):
     start = time.perf_counter_ns()
-    subprocess.run(command, stdout=log if stdout is None else stdout, stderr=log, env=env, check=True)
-    return time.perf_counter_ns() - start
+    with subprocess.Popen(command, stdout=log if stdout is None else stdout, stderr=log, env=env) as child:
+        _, status, usage = os.wait4(child.pid, 0)
+        end = time.perf_counter_ns()
+        child.returncode = os.waitstatus_to_exitcode(status)
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, command)
+    # Darwin reports bytes. Linux reports KiB.
+    return Timing(start, end, usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
 
 
 def build_environment(cache):
@@ -35,12 +53,12 @@ def warm_dependencies(cache, directory):
                        stdout=log, stderr=log, env=build_environment(cache), check=True)
 
 
-def link(directory, package, cache):
+def link(directory, package, cache, source_start_ns):
     manifest = (directory / "Cargo.toml").resolve()
     target = (directory / "target").resolve()
     messages = directory / "cargo.jsonl"
     with messages.open("xb") as records, (directory / "cargo.log").open("xb") as log:
-        elapsed = timed(["cargo", "build", "--release", "--offline", "--locked", "--bin", package,
+        timing = timed(["cargo", "build", "--release", "--offline", "--locked", "--bin", package,
                          "--manifest-path", manifest, "--target-dir", target,
                          "--message-format=json-render-diagnostics"], log, stdout=records,
                         env=build_environment(cache))
@@ -63,7 +81,8 @@ def link(directory, package, cache):
     if (built != {"lib", "bin"} or executable is None or not executable.is_file()
             or not executable.is_relative_to(target)):
         raise ValueError(f"Incomplete build of {package}")
-    return {"link_cycle_ns": elapsed, "rebuilt_dependencies": dependencies,
+    return {"link_cycle_ns": timing.elapsed_ns, "total_ns": timing.end_ns - source_start_ns,
+            "rebuilt_dependencies": dependencies,
             "executable": str(executable), "lock_sha256": file_hash(directory / "Cargo.lock")}
 
 
@@ -85,18 +104,18 @@ def trial(args, mode, directory, package):
     with (directory / "compiler.log").open("xb") as log:
         if mode == "rust":
             with rust.open("xb") as output:
-                elapsed = timed([args.driver, "--emit-rust-handles", args.source], log, stdout=output)
+                timing = timed([args.driver, "--emit-rust-handles", args.source], log, stdout=output)
         else:
-            elapsed = timed(["java", "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
+            timing = timed(["java", "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
                              "--handles", "-o", rust, args.source], log)
     size = rust.stat().st_size
     if not size:
         raise ValueError(f"{mode} produced an empty {rust}")
-    record = {"mode": mode, "source_ns": elapsed, "rust_bytes": size,
-              "rust_sha256": file_hash(rust)}
+    record = {"mode": mode, "source_ns": timing.elapsed_ns,
+              "source_peak_rss_bytes": timing.peak_rss_bytes, "rust_bytes": size}
     if args.build_target:
-        record.update(link(directory, package, args.build_target))
-        record["total_ns"] = elapsed + record["link_cycle_ns"]
+        record.update(link(directory, package, args.build_target, timing.start_ns))
+    record["rust_sha256"] = file_hash(rust)
     return record
 
 

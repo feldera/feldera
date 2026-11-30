@@ -16,7 +16,8 @@ target/release/sql2dbsp --emit-rust-handles ../WORKER.sql > circuit.rs
 ```
 
 To time that process, give the benchmark an unused output directory. It keeps
-each generated source file, compiler log, artifact digest and elapsed time.
+each generated source file, compiler log, artifact digest, elapsed time and
+peak compiler-process RSS in bytes.
 For a first run of a large program use one sample to check the artifact size
 before choosing a repetition count.
 
@@ -34,8 +35,10 @@ functions. Their required signatures are available with
 `sql2dbsp --emit-udf-stubs FILE`.
 
 The source and linked-cycle measurements cover the classic typed-handle API.
-The executable constructs a circuit when run. The timer ends when the linker
-finishes. The hybrid and Gen-2 comparisons below use separate compiler paths.
+The executable constructs a circuit when run. The linked-cycle timer starts
+at compiler launch and stops when Cargo exits after linking. The benchmark
+hashes the generated source after that interval. The hybrid and Gen-2
+comparisons below use separate compiler paths.
 
 ## Repeated Nexmark queries, 2026-11-29
 
