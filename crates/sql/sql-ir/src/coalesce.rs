@@ -196,7 +196,8 @@ impl CircuitEditor {
             aliases,
             inherited_types,
             emitted: HashSet::with_capacity(self.circuit().nodes.len()),
-            nodes: BTreeMap::new(),
+            changes: Vec::new(),
+            inline_nodes: BTreeMap::new(),
             origins: OriginDefinitions::default(),
         };
         for node in self.circuit().nodes.values() {
@@ -205,9 +206,29 @@ impl CircuitEditor {
             }
         }
         writer.node(self.circuit().root, 0)?;
-        let mut circuit = wire::validated(self.circuit().root, writer.nodes)?;
-        circuit.live_relations = self.circuit().live_relations;
-        circuit.physical_settings = self.circuit().physical_settings;
+        let Writer {
+            emitted,
+            changes,
+            inline_nodes,
+            ..
+        } = writer;
+        if let Some(id) = inline_nodes.keys().find(|id| emitted.contains(id)) {
+            return Err(Error(format!("duplicate circuit node {id:?}")));
+        }
+        // Edges were visited in wire order. Keep reachable nodes in their
+        // original arena and replace only nodes whose definition sites moved.
+        let original = self.circuit;
+        let mut nodes = std::sync::Arc::unwrap_or_clone(original.nodes.0);
+        if emitted.len() != nodes.len() {
+            nodes.retain(|id, _| emitted.contains(id));
+        }
+        for (id, replacement) in changes {
+            *nodes.get_mut(&id).expect("visited arena node") = replacement;
+        }
+        nodes.extend(inline_nodes);
+        let mut circuit = wire::validated(original.root, nodes)?;
+        circuit.live_relations = original.live_relations;
+        circuit.physical_settings = original.physical_settings;
         Ok(CircuitRewrite {
             circuit,
             rebuilt_inputs,
@@ -437,7 +458,8 @@ struct Writer<'a> {
     aliases: &'a BTreeMap<NodeId, Replacement>,
     inherited_types: BTreeMap<NodeId, NodeId>,
     emitted: HashSet<NodeId>,
-    nodes: BTreeMap<NodeId, Node>,
+    changes: Vec<(NodeId, Node)>,
+    inline_nodes: BTreeMap<NodeId, Node>,
     origins: OriginDefinitions<'a>,
 }
 
@@ -462,15 +484,20 @@ impl Writer<'_> {
         if matches!(id, NodeId::Inner(_)) {
             // Most expressions survive unchanged. Traverse their edges to place
             // definitions, but copy the field map only when an edge moves.
-            let mut rebuilt = node.clone();
+            let mut rebuilt = None;
             for (name, field) in node.fields.iter() {
                 if name != "annotations" {
                     if let Some(value) = self.relocated(field, depth + 1, &mut Self::node)? {
-                        rebuilt.fields.insert(name.clone(), value);
+                        rebuilt
+                            .get_or_insert_with(|| node.clone())
+                            .fields
+                            .insert(name.clone(), value);
                     }
                 }
             }
-            wire::insert_node(&mut self.nodes, id, rebuilt)?;
+            if let Some(node) = rebuilt {
+                self.changes.push((id, node));
+            }
             return Ok(Field::Definition(id));
         }
         let mut fields = IndexMap::with_capacity(node.fields.len());
@@ -522,7 +549,8 @@ impl Writer<'_> {
             };
             fields.insert(name.clone(), value);
         }
-        wire::insert_node(&mut self.nodes, id, Node::new(node.class.clone(), fields))?;
+        self.changes
+            .push((id, Node::new(node.class.clone(), fields)));
         Ok(Field::Definition(id))
     }
 
@@ -555,7 +583,7 @@ impl Writer<'_> {
                 }
                 Step::Rebuild(id, start) => {
                     let node = self.circuit.node(id).expect("visited inner node");
-                    let mut rebuilt = node.clone();
+                    let mut rebuilt = None;
                     let mut children = placements.drain(start..);
                     for (name, field) in node.fields().filter(|(name, _)| *name != "annotations") {
                         let mut placement = |_: &mut Self, id, _| {
@@ -564,12 +592,17 @@ impl Writer<'_> {
                             Ok(child)
                         };
                         if let Some(value) = self.relocated(field, 0, &mut placement)? {
-                            rebuilt.fields.insert(name.to_owned(), value);
+                            rebuilt
+                                .get_or_insert_with(|| node.clone())
+                                .fields
+                                .insert(name.to_owned(), value);
                         }
                     }
                     debug_assert_eq!(children.len(), 0);
                     drop(children);
-                    wire::insert_node(&mut self.nodes, id, rebuilt)?;
+                    if let Some(node) = rebuilt {
+                        self.changes.push((id, node));
+                    }
                     placements.push(Field::Definition(id));
                 }
             }
@@ -644,7 +677,7 @@ impl Writer<'_> {
             // Builders can supply structured data such as source ranges and column indexes.
             // Normalize these fields exactly as the decoder does on a wire round trip.
             Field::Data(value @ (Value::Array(_) | Value::Object(_))) => {
-                wire::read(value.clone(), false, &mut self.nodes, depth)?
+                wire::read(value.clone(), false, &mut self.inline_nodes, depth)?
             }
             Field::Data(value) => Field::Data(value.clone()),
         })
