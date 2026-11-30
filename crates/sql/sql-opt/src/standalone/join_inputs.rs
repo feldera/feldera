@@ -1,0 +1,154 @@
+//! Push row projections into a join and narrow the values stored in its indexes.
+use super::map_inputs::total_projection;
+use crate::{
+    compose_indexed_projection, compose_projection,
+    join_input::{project_join_values, JoinInputRewrite},
+    stream_rewrites::body_members,
+    CompositionError,
+};
+use feldera_sql_expr::{live_parameter_field_paths, SimplifyWarning};
+use feldera_sql_ir::{
+    Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op, OutputPort,
+};
+use std::collections::{BTreeMap, HashMap};
+
+fn plain_join(kind: Option<Op>) -> bool {
+    matches!(kind, Some(Op::Join | Op::StreamJoin | Op::StarJoin))
+}
+
+pub(super) fn narrow(
+    circuit: Circuit,
+    next: &mut u64,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    let members = body_members(&circuit)?;
+    let readers = super::projection_readers(&circuit, &members)?;
+    let mut edit = CircuitEditor::new(circuit);
+    let forwarded = fold_readers(&mut edit, &members, &readers, warnings)?;
+    for (_, id) in members {
+        if plain_join(edit.node(id)?.operator_kind()) {
+            narrow_indexes(&mut edit, id, &readers, next, warnings)?;
+        }
+    }
+    Ok(edit.finish_forwarding(&forwarded)?.circuit)
+}
+
+fn fold_readers(
+    edit: &mut CircuitEditor,
+    members: &[(NodeId, NodeId)],
+    readers: &HashMap<NodeId, usize>,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<BTreeMap<NodeId, OutputPort>, Error> {
+    let mut forwarded = BTreeMap::<NodeId, OutputPort>::new();
+    for &(_, reader) in members {
+        let map = edit.node(reader)?;
+        if map.operator_kind() != Some(Op::Map) {
+            continue;
+        }
+        let port = map
+            .inputs()
+            .next()
+            .ok_or_else(|| Error::new("missing map input"))?;
+        if readers.get(&port.operator) != Some(&1) {
+            continue;
+        }
+        let join_port = forwarded.get(&port.operator).copied().unwrap_or(port);
+        let join = edit.node(join_port.operator)?;
+        if !plain_join(join.operator_kind()) {
+            continue;
+        }
+        let before = join.edge("function")?;
+        let after = map.edge("function")?;
+        let output = map.edge("outputType")?;
+        if !total_projection(edit, before)? || !total_projection(edit, after)? {
+            continue;
+        }
+        match compose_projection(edit, before, after, true, warnings) {
+            Ok(Some(function)) => {
+                edit.set_operator_field(
+                    join_port.operator,
+                    "function",
+                    Field::Reference(function.into()),
+                )?;
+                edit.set_operator_field(
+                    join_port.operator,
+                    "outputType",
+                    Field::Reference(output),
+                )?;
+                forwarded.insert(reader, join_port);
+            }
+            Ok(None) | Err(CompositionError::BindingConflict { .. }) => {}
+            Err(CompositionError::Ir(error)) => return Err(error),
+        }
+    }
+    Ok(forwarded)
+}
+
+/// A shared index retains its original layout for its other readers. Install
+/// the narrowed index functions together with their rebound join closure.
+fn narrow_indexes(
+    edit: &mut CircuitEditor,
+    id: NodeId,
+    readers: &HashMap<NodeId, usize>,
+    next: &mut u64,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<(), Error> {
+    let join = edit.node(id)?;
+    let function = join.edge("function")?;
+    let inputs: Vec<_> = join.inputs().collect();
+    let Some(paths) = live_parameter_field_paths(edit.circuit(), function)? else {
+        return Ok(());
+    };
+    let mut pairs = Vec::with_capacity(inputs.len());
+    let mut functions = Vec::with_capacity(inputs.len());
+    for input in &inputs {
+        let index = edit.node(input.operator)?;
+        if index.operator_kind() != Some(Op::MapIndex) || readers.get(&input.operator) != Some(&1) {
+            return Ok(());
+        }
+        let closure = index.edge("function")?;
+        if !total_projection(edit, closure)? {
+            return Ok(());
+        }
+        functions.push(closure);
+        let stream = index.edge("outputType")?;
+        let key = edit.type_id(edit.node(stream)?.edge("keyType")?)?;
+        if edit.type_kind(key)? != feldera_sql_ir::TypeKind::Tuple {
+            return Ok(());
+        }
+        let value = edit.type_id(edit.node(stream)?.edge("elementType")?)?;
+        let refs = [edit.reference_type(key)?, edit.reference_type(value)?];
+        pairs.push(
+            edit.tuple_type(stream, true, refs.map(NodeId::from))?
+                .into(),
+        );
+    }
+    let JoinInputRewrite::Narrowed {
+        inputs: projections,
+        reader,
+        ..
+    } = project_join_values(edit, function, &pairs, None, paths, next, || Ok(None))?
+    else {
+        return Ok(());
+    };
+    let mut replacements = Vec::new();
+    for ((port, before), projection) in inputs.iter().zip(functions).zip(projections) {
+        let Some(projection) = projection else {
+            continue;
+        };
+        let Some(projected) =
+            compose_indexed_projection(edit, before, projection.into(), true, next, warnings)?
+        else {
+            return Ok(());
+        };
+        let body = edit.expression(edit.node(projected.into())?.edge("body")?)?;
+        let output = edit.indexed_zset_from_pair(edit.expression_type(body)?)?;
+        replacements.push((port.operator, projected, output));
+    }
+    for (index, projected, output) in replacements {
+        edit.set_operator_field(index, "function", Field::Reference(projected.into()))?;
+        edit.set_operator_field(index, "outputType", Field::Reference(output.into()))?;
+    }
+    edit.set_operator_field(id, "function", Field::Reference(reader.into()))?;
+    Ok(())
+}

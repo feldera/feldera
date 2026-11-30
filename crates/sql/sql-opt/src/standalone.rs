@@ -2,6 +2,8 @@
 mod aggregate_inputs;
 mod gen2;
 mod input_usage;
+mod join_inputs;
+mod map_inputs;
 mod system;
 pub use gen2::optimize_gen2;
 
@@ -10,8 +12,31 @@ use crate::{
     remove_redundant_integrates, resolve_view_references, ViewResolution,
 };
 use feldera_sql_ir::{
-    BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, OperatorKind as Op, TypeKind,
+    BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, NodeId, OperatorKind as Op,
+    OutputPort, TypeKind,
 };
+
+/// An internal recursive output is a reader even when its producer also feeds
+/// another operator in the same body. Its element layout must stay intact.
+fn projection_readers(
+    circuit: &Circuit,
+    members: &[(NodeId, NodeId)],
+) -> Result<std::collections::HashMap<NodeId, usize>, Error> {
+    let mut readers = crate::stream_rewrites::reader_counts(circuit, members);
+    for &(_, id) in members {
+        let op = circuit.node(id).expect("body member");
+        if op.operator_kind() == Some(Op::Nested) {
+            for port in op
+                .array_fields("internalOutputs")?
+                .iter()
+                .filter_map(OutputPort::from_field)
+            {
+                *readers.entry(port.operator).or_default() += 1;
+            }
+        }
+    }
+    Ok(readers)
+}
 
 pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
     lower_classic_circuit(circuit, next, false)
@@ -34,10 +59,13 @@ pub fn lower_classic_circuit(
         },
         next,
     )?;
+    let circuit = crate::sums::forward_unary_sums(circuit)?;
     let circuit = crate::cse::share_for_emission(circuit, next)?;
     let circuit = aggregate_inputs::narrow(circuit, next, &mut Vec::new())?;
-    let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
     let circuit = delta_streams(circuit, next, all_tables)?;
+    let circuit = map_inputs::fuse(circuit, next, all_tables, &mut Vec::new())?;
+    let circuit = join_inputs::narrow(circuit, next, &mut Vec::new())?;
+    let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
     lower_functions(circuit, next, false, &mut Vec::new())
 }
 

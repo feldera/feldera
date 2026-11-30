@@ -22,7 +22,6 @@ pub fn optimize_gen2(
         next,
     )?;
     let circuit = super::aggregate_inputs::narrow(circuit, next, &mut warnings)?;
-    let circuit = super::input_usage::mark_unused(circuit, &mut warnings)?;
     let weight_id = circuit
         .last_inner_id()
         .unwrap_or(0)
@@ -46,6 +45,9 @@ pub fn optimize_gen2(
     )?;
     warnings.extend(aggregates.warnings);
     let circuit = delta_streams(aggregates.circuit, next, true)?;
+    let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
+    let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = super::input_usage::mark_unused(circuit, &mut warnings)?;
     let circuit = crate::remove_constant_filters(circuit, next)?;
     let circuit = crate::propagate_empty_sources(circuit, next)?;
     // The public schema already identifies keyed tables. Avoid a full

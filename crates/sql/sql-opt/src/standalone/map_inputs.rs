@@ -1,0 +1,145 @@
+//! Inline row projections before their single reader so that source column
+//! analysis can see through aliases and intermediate tuples.
+use crate::{compose_projection, stream_rewrites::body_members, CompositionError};
+use feldera_sql_expr::{lexical_scope::push_expression_children, SimplifyWarning};
+use feldera_sql_ir::{
+    Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, InnerKind, Node, NodeId,
+    OperatorKind as Op,
+};
+use std::collections::HashSet;
+
+fn opcode(node: &Node) -> Option<&str> {
+    node.data("opcode")?.as_str()
+}
+
+// A COALESCE with a non-null literal fallback always produces a present value,
+// even when the validated expression still carries a nullable type.
+fn has_fallback(edit: &CircuitEditor, value: NodeId) -> Result<bool, Error> {
+    let node = edit.node(value)?;
+    if opcode(node) != Some("COALESCE") {
+        return Ok(false);
+    }
+    let fallback = edit.node(node.edge("right")?)?;
+    let ty = edit.type_id(fallback.edge("type")?)?;
+    if !edit.nullable(ty)? {
+        return Ok(true);
+    }
+    if matches!(
+        fallback.inner_kind(),
+        Some(InnerKind::Expression(Expr::Cast))
+    ) {
+        let source = edit.expression(fallback.edge("source")?)?;
+        let ty = edit.expression_type(source)?;
+        // The traversal below checks that this cast changes only nullability.
+        return Ok(!edit.nullable(ty)?);
+    }
+    Ok(
+        matches!(fallback.inner_kind(), Some(InnerKind::Expression(kind))
+        if kind.is_numeric_literal() || matches!(kind, Expr::StringLiteral | Expr::BoolLiteral))
+            && fallback.data("value").is_some_and(|v| !v.is_null()),
+    )
+}
+
+/// A projection can lose a column at the next map, or its result can be read
+/// several times. Only move expressions whose evaluation can be omitted or repeated.
+pub(super) fn total_projection(edit: &CircuitEditor, function: NodeId) -> Result<bool, Error> {
+    let closure = edit.node(function)?;
+    if !matches!(
+        closure.inner_kind(),
+        Some(InnerKind::Expression(Expr::Closure))
+    ) {
+        return Ok(false);
+    }
+    let mut pending = vec![closure.edge("body")?];
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let node = edit.node(id)?;
+        let Some(InnerKind::Expression(kind)) = node.inner_kind() else {
+            return Ok(false);
+        };
+        let total = match kind {
+            Expr::VariablePath
+            | Expr::Deref
+            | Expr::Borrow
+            | Expr::Clone
+            | Expr::Tuple
+            | Expr::RawTuple
+            | Expr::Field
+            | Expr::Some
+            | Expr::IsNull
+            | Expr::If
+            | Expr::BoolLiteral
+            | Expr::StringLiteral => true,
+            Expr::Unary => matches!(opcode(node), Some("NOT" | "WRAP_BOOL")),
+            Expr::Binary => matches!(opcode(node), Some("COALESCE" | "EQ" | "NEQ" | "AND" | "OR")),
+            Expr::Cast => {
+                let target = edit.type_id(node.edge("type")?)?;
+                let source = edit.expression_type(edit.expression(node.edge("source")?)?)?;
+                (!edit.nullable(source)? || edit.nullable(target)?)
+                    && edit.same_type_ignoring_nullability(source, target)?
+            }
+            Expr::Unwrap => has_fallback(edit, node.edge("expression")?)?,
+            kind => kind.is_numeric_literal(),
+        };
+        if !total {
+            return Ok(false);
+        }
+        push_expression_children(node, &mut pending);
+    }
+    Ok(true)
+}
+
+pub(super) fn fuse(
+    circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    let members = body_members(&circuit)?;
+    let readers = super::projection_readers(&circuit, &members)?;
+    let mut edit = CircuitEditor::new(circuit);
+    let mut changed = false;
+    for (_, reader) in members {
+        let op = edit.node(reader)?;
+        if !matches!(op.operator_kind(), Some(Op::Map | Op::MapIndex)) {
+            continue;
+        }
+        let after = op.edge("function")?;
+        let producer = op
+            .inputs()
+            .next()
+            .ok_or_else(|| Error::new("map has no input"))?
+            .operator;
+        let map = edit.node(producer)?;
+        if map.operator_kind() != Some(Op::Map) || readers.get(&producer) != Some(&1) {
+            continue;
+        }
+        let before = map.edge("function")?;
+        let input = map
+            .inputs()
+            .next()
+            .ok_or_else(|| Error::new("projection has no input"))?;
+        // The intermediate stream can consolidate rows before the reader runs.
+        if !total_projection(&edit, before)? || !total_projection(&edit, after)? {
+            continue;
+        }
+        match compose_projection(&mut edit, before, after, true, warnings) {
+            Ok(Some(fused)) => {
+                edit.set_operator_field(reader, "function", Field::Reference(fused.into()))?;
+                edit.rewire_inputs(reader, &[input])?;
+                changed = true;
+            }
+            Ok(None) | Err(CompositionError::BindingConflict { .. }) => (),
+            Err(CompositionError::Ir(error)) => return Err(error),
+        }
+    }
+    let circuit = edit.finish()?;
+    if changed {
+        Ok(crate::eliminate_dead_code(circuit, next, all_tables)?.circuit)
+    } else {
+        Ok(circuit)
+    }
+}

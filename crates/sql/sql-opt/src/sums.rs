@@ -40,6 +40,27 @@ fn cancel_terms(
     positive
 }
 
+/// A UNION with one remaining branch has the same stream as its input.
+pub(crate) fn forward_unary_sums(circuit: Circuit) -> Result<Circuit, Error> {
+    let mut replacements = BTreeMap::new();
+    for id in circuit.operator_order(BodyOrder::Postorder)? {
+        let op = circuit.node(id).expect("body member");
+        if op.operator_kind() == Some(Op::Sum) {
+            let mut inputs = op.inputs();
+            if let (Some(input), None) = (inputs.next(), inputs.next()) {
+                let input = replacements.get(&input.operator).copied().unwrap_or(input);
+                replacements.insert(id, input);
+            }
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(circuit);
+    }
+    Ok(CircuitEditor::new(circuit)
+        .finish_forwarding(&replacements)?
+        .circuit)
+}
+
 pub fn merge_sums(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
     merge_sums_with_limit(circuit, next, 1_000_000)
 }

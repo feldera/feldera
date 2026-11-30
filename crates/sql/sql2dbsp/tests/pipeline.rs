@@ -170,6 +170,9 @@ fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
         CREATE TABLE u(a INT, b INT, c INT);
         CREATE TABLE y(a INT, b INT, c INT);
         CREATE TABLE z(a INT);
+        CREATE TABLE l(k INT NOT NULL, a INT, extra_l INT);
+        CREATE TABLE r(k INT NOT NULL, b INT, extra_r INT);
+        CREATE VIEW j AS SELECT l.a, r.b FROM l JOIN r ON l.k = r.k;
         CREATE VIEW v AS SELECT b FROM "Input";
         CREATE VIEW m AS SELECT a FROM u WHERE b > 1;
         CREATE VIEW n AS SELECT b FROM u;
@@ -216,7 +219,9 @@ fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
                 ("Input", vec!["c"]),
                 ("u", vec!["c"]),
                 ("y", vec!["a", "b", "c"]),
-                ("z", vec![])
+                ("z", vec![]),
+                ("l", vec!["extra_l"]),
+                ("r", vec!["extra_r"]),
             ],
             "{mode}"
         );

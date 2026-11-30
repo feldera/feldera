@@ -4,7 +4,7 @@ use crate::{
     aggregate_input::{aggregate_input_mask, project_aggregate_input, AggregateInput},
     compose_indexed_projection,
     input_fields::ParameterPaths,
-    stream_rewrites::{body_members, reader_counts},
+    stream_rewrites::body_members,
     FieldRewriteError,
 };
 use feldera_sql_expr::{live_field_dependencies, SimplifyWarning};
@@ -37,7 +37,7 @@ pub(super) fn narrow(
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, Error> {
     let members = body_members(&circuit)?;
-    let readers = reader_counts(&circuit, &members);
+    let readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
     for (_, aggregate) in members {
         let op = edit.node(aggregate)?;
@@ -55,6 +55,9 @@ pub(super) fn narrow(
             continue;
         }
         let function = index.edge("function")?;
+        if !super::map_inputs::total_projection(&edit, function)? {
+            continue;
+        }
         let stream = index.edge("outputType")?;
         let list = edit.node(list)?;
         let Some(empty) = list.field("cachedEmptySetResult").and_then(Field::node_id) else {

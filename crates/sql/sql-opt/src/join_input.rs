@@ -37,11 +37,10 @@ pub fn narrow_join_inputs<'a>(
     edit: &mut CircuitEditor,
     reader: NodeId,
     input_pairs: &[NodeId],
-    mut timestamps: Option<[usize; 2]>,
+    timestamps: Option<[usize; 2]>,
     checked_paths: Option<Vec<BTreeSet<Vec<usize>>>>,
     next: &mut u64,
 ) -> Result<JoinInputRewrite<'a>, Error> {
-    let site = original.root_id();
     if timestamps.is_some() {
         if input_pairs.len() != 2 {
             return Err(Error::new(
@@ -55,13 +54,34 @@ pub fn narrow_join_inputs<'a>(
         }
     }
     let checked = checked_paths.is_some();
-    let mut paths = match checked_paths {
+    let paths = match checked_paths {
         Some(paths) => paths,
         None => match feldera_sql_expr::live_parameter_field_paths(original, reader)? {
             Some(paths) => paths,
             None => return Ok(JoinInputRewrite::InspectReader),
         },
     };
+    project_join_values(edit, reader, input_pairs, timestamps, paths, next, || {
+        if checked {
+            Ok(inspect_references(original, reader, false)?.diagnostic)
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+/// With detached field observations the original bindings can fail after the
+/// projections have reserved names. In-process callers inspect the live closure.
+pub(super) fn project_join_values<'a>(
+    edit: &mut CircuitEditor,
+    reader: NodeId,
+    input_pairs: &[NodeId],
+    mut timestamps: Option<[usize; 2]>,
+    mut paths: Vec<BTreeSet<Vec<usize>>>,
+    next: &mut u64,
+    binding: impl FnOnce() -> Result<Option<BindingDiagnostic<'a>>, Error>,
+) -> Result<JoinInputRewrite<'a>, Error> {
+    let site = edit.circuit().root_id();
     let parameters = edit.node(reader)?.edges("parameters")?;
     if parameters.len() != input_pairs.len() + 1 || parameters.len() != paths.len() {
         return Err(Error::new(
@@ -153,10 +173,8 @@ pub fn narrow_join_inputs<'a>(
     }
     // Field uses may belong to a copied tree. Rebinding the original reader
     // happens after allocating every input projection.
-    if checked {
-        if let Some(issue) = inspect_references(original, reader, false)?.diagnostic {
-            return Ok(JoinInputRewrite::Binding(issue));
-        }
+    if let Some(issue) = binding()? {
+        return Ok(JoinInputRewrite::Binding(issue));
     }
     let projected = replacements
         .into_iter()
