@@ -7,7 +7,10 @@ use crate::{
     source_table::{range, Ids, RowLayout},
     Error,
 };
-use feldera_sql_ir::{CircuitEditor, ExpressionId, NodeId, OperatorKind as Op, OutputPort, TypeId};
+use feldera_sql_ir::{
+    CircuitEditor, ExpressionId, ExpressionKind as Expr, Field, NodeId, OperatorKind as Op,
+    OutputPort, TypeId, TypeKind,
+};
 use serde_json::{json, Value};
 
 fn partition(
@@ -46,6 +49,7 @@ fn append_rank(
     edit: &mut CircuitEditor,
     input: TypeId,
     rank: TypeId,
+    partition_keys: &[u32],
     next: &mut u64,
 ) -> Result<(ExpressionId, TypeId), Error> {
     let rank = edit.variable(rank, next)?;
@@ -55,6 +59,9 @@ fn append_rank(
     let width = edit.node(input.into())?.edges("tupFields")?.len();
     let mut fields = Vec::with_capacity(width + 1);
     for i in 0..width {
+        if partition_keys.contains(&(i as u32)) {
+            continue;
+        }
         let field = edit.tuple_field(row, i)?;
         fields.push(edit.clone_if_needed(field)?);
     }
@@ -84,10 +91,46 @@ fn deindex(
     located(edit, closure, position)
 }
 
+/// Restore partition fields from the key and the remaining ranked fields from the value.
+fn reassemble(
+    edit: &mut CircuitEditor,
+    key: TypeId,
+    ranked: TypeId,
+    keys: &[u32],
+    next: &mut u64,
+) -> Result<(ExpressionId, TypeId), Error> {
+    let width = edit.node(ranked.into())?.edges("tupFields")?.len() + keys.len();
+    let refs = [edit.reference_type(key)?, edit.reference_type(ranked)?];
+    let pair = edit.tuple_type(key.into(), true, refs.map(NodeId::from))?;
+    let var = edit.variable(pair, next)?;
+    let mut fields = Vec::with_capacity(width);
+    let mut value_column = 0;
+    for column in 0..width {
+        let (side, index) = match keys.iter().position(|&k| k as usize == column) {
+            Some(i) => (0, i),
+            None => {
+                let i = value_column;
+                value_column += 1;
+                (1, i)
+            }
+        };
+        let component = edit.tuple_field(var, side)?;
+        let row = edit.dereference(component)?;
+        let field = edit.tuple_field(row, index)?;
+        fields.push(edit.clone_if_needed(field)?);
+    }
+    let body = edit.tuple_expr(key.into(), false, &fields)?;
+    Ok((
+        edit.closure_from_variables(body, &[var])?,
+        edit.expression_type(body)?,
+    ))
+}
+
 pub(super) fn build(
     checkpoint: &mut Value,
     ids: &mut Ids,
     rank: &Rank<'_>,
+    limit: Option<u32>,
     source: u64,
     row: &RowLayout<'_>,
     origin: &Value,
@@ -98,9 +141,14 @@ pub(super) fn build(
     rank_type["signed"] = true.into();
     rank_type["code"] = "INT64".into();
     rank_type["mayBeNull"] = false.into();
+    let mut roots = vec![rank_type];
+    if limit.is_some() {
+        roots.push(ids.singleton(TypeKind::USize, "USIZE", false));
+        roots.push(ids.singleton(TypeKind::Any, "ANY", false));
+    }
     let mut fragment = ids
         .operators
-        .fragment(&checkpoint["circuit"], &[source], [rank_type])?;
+        .fragment(&checkpoint["circuit"], &[source], roots)?;
     let edit = &mut fragment.editor;
     let rank_type = edit.type_id(fragment.roots[0])?;
     let source = NodeId::Outer(source);
@@ -124,24 +172,56 @@ pub(super) fn build(
             s.nulls_first,
         )?;
     }
-    let (produce, ranked) = append_rank(edit, input, rank_type, &mut next)?;
+    let (produce, ranked) = append_rank(
+        edit,
+        input,
+        rank_type,
+        if limit.is_some() { rank.keys } else { &[] },
+        &mut next,
+    )?;
     let ranked_stream = edit.indexed_zset_type(key.into(), key, ranked)?;
-    // The rank constructor also creates an input variable for the order keys.
-    CircuitEditor::next_variable_name(&mut next)?;
-    let flatten = deindex(edit, key, ranked, &mut next, &rank.position)?;
-    let output = edit.zset_type(ranked)?;
+    let mut rank_fields = vec![("function", edge(cmp)), ("outputProducer", edge(produce))];
+    let (rank_kind, map_kind, flatten, result) = if let Some(limit) = limit {
+        let size = edit.type_id(fragment.roots[1])?;
+        let any = edit.type_id(fragment.roots[2])?;
+        let limit = edit.make_expr(
+            size.into(),
+            Expr::USizeLiteral,
+            size,
+            [("value", Field::Data(limit.to_string().into()))],
+        )?;
+        let equality = edit.make_expr(
+            rank_type.into(),
+            Expr::EqualityComparator,
+            any,
+            [("comparator", edge(cmp))],
+        )?;
+        rank_fields.extend([
+            ("numbering", Field::Data("ROW_NUMBER".into())),
+            ("limit", edge(limit)),
+            ("equalityComparator", edge(equality)),
+        ]);
+        let (flatten, result) = reassemble(edit, key, ranked, rank.keys, &mut next)?;
+        (Op::IndexedTopK, Op::Map, flatten, result)
+    } else {
+        // The unbounded rank constructor creates an input variable for its order keys.
+        CircuitEditor::next_variable_name(&mut next)?;
+        (
+            Op::RowNumber,
+            Op::Deindex,
+            deindex(edit, key, ranked, &mut next, &rank.position)?,
+            ranked,
+        )
+    };
+    let output = edit.zset_type(result)?;
     let mut prev = source;
     let mut operators = Vec::new();
     for (kind, ty, mut fields) in [
         (Op::MapIndex, index_stream, vec![("function", edge(index))]),
         (Op::Differentiate, index_stream, vec![]),
-        (
-            Op::RowNumber,
-            ranked_stream,
-            vec![("function", edge(cmp)), ("outputProducer", edge(produce))],
-        ),
+        (rank_kind, ranked_stream, rank_fields),
         (Op::Integrate, ranked_stream, vec![]),
-        (Op::Deindex, output, vec![("function", edge(flatten))]),
+        (map_kind, output, vec![("function", edge(flatten))]),
     ] {
         fields.push(("outputType", edge(ty)));
         prev = edit.append_operator(

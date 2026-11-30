@@ -1,5 +1,7 @@
 //! Lower a ROW_NUMBER window against its partition and ordered input.
+mod limit;
 mod operators;
+pub(super) use limit::RankBounds;
 
 use crate::{
     projection::input_schema,
@@ -213,7 +215,15 @@ pub(super) fn lower(
         .operator
         .as_u64()
         .ok_or_else(|| Error("expected window input operator id".into()))?;
-    let (operator, ty) = operators::build(checkpoint, ids, &rank, input, &row, &origin)?;
+    let (operator, ty) = operators::build(
+        checkpoint,
+        ids,
+        &rank,
+        query.rank_bounds.windows.get(&root).copied(),
+        input,
+        &row,
+        &origin,
+    )?;
     Ok(Stream {
         select: Some(select),
         origin,

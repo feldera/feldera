@@ -174,6 +174,7 @@ impl Printer<'_> {
             | Expr::I32Literal
             | Expr::I64Literal
             | Expr::I128Literal
+            | Expr::USizeLiteral
             | Expr::U8Literal
             | Expr::U16Literal
             | Expr::U32Literal

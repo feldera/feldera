@@ -259,11 +259,19 @@ impl CircuitWriter<'_> {
                         printer.expression(op.edge("init")?)?,
                         function()?
                     ),
-                    Op::RowNumber => {
+                    Op::RowNumber | Op::IndexedTopK => {
                         let cmp =
                             crate::declarations::comparator_name(circuit, op.edge("function")?)?;
                         let produce = printer.expression(op.edge("outputProducer")?)?;
-                        format!("{}.row_number_custom_order_persistent::<{cmp}, _, _>({hash}, {produce})",unary()?)
+                        if kind == Op::IndexedTopK {
+                            if crate::text(op, "numbering")? != "ROW_NUMBER" {
+                                return Err(Error::new("unsupported TopK numbering"));
+                            }
+                            let limit = printer.expression(op.edge("limit")?)?;
+                            format!("{}.topk_row_number_custom_order_persistent::<{cmp}, _, _>({hash}, {limit}, {produce})", unary()?)
+                        } else {
+                            format!("{}.row_number_custom_order_persistent::<{cmp}, _, _>({hash}, {produce})",unary()?)
+                        }
                     }
                     Op::Deindex => format!("{}.map({})", unary()?, function()?),
                     Op::StreamAggregate | Op::Aggregate => {

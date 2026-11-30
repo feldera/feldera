@@ -211,3 +211,77 @@ fn native_kernels_retain_decimal_precision_and_nullable_array_elements() -> Resu
     );
     Ok(())
 }
+
+#[cfg(feature = "dbsp-runtime")]
+#[test]
+fn bounded_row_number_promotes_the_next_row_on_retraction() -> Result<()> {
+    use dbsp::typed_batch::IndexedZSetReader;
+    let program = build(
+        "CREATE TABLE t(val INT NOT NULL, k INT NOT NULL);
+         CREATE VIEW v AS SELECT k, val, rn FROM
+           (SELECT k, val, ROW_NUMBER() OVER (PARTITION BY k ORDER BY val DESC) AS rn FROM t)
+           WHERE 2 >= rn;",
+    )?;
+    assert!(program
+        .plan()
+        .operators
+        .iter()
+        .any(|op| matches!(op.operation, Operation::TopKRowNumber { limit: 2, .. })));
+    let (mut circuit, ports) = feldera_sql_native::engine::start(program, 1usize.into())?;
+    let input = &ports.inputs["t"];
+    let record = |fields: &[i64]| Value::Row(fields.iter().copied().map(Value::Integer).collect());
+    let read = || {
+        ports.outputs["v"]
+            .take_from_worker(0)
+            .unwrap()
+            .consolidate()
+            .iter()
+            .map(|(row, (), weight)| (row, weight))
+            .collect::<Vec<_>>()
+    };
+    for row in [[10, 1], [20, 1], [30, 1], [7, 2]] {
+        input.push(record(&row), 1);
+    }
+    circuit.transaction()?;
+    assert_eq!(
+        read(),
+        [
+            (record(&[1, 20, 2]), 1),
+            (record(&[1, 30, 1]), 1),
+            (record(&[2, 7, 1]), 1)
+        ]
+    );
+    input.push(record(&[30, 1]), -1);
+    circuit.transaction()?;
+    assert_eq!(
+        read(),
+        [
+            (record(&[1, 10, 2]), 1),
+            (record(&[1, 20, 1]), 1),
+            (record(&[1, 20, 2]), -1),
+            (record(&[1, 30, 1]), -1)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rank_bound_applies_only_to_its_own_reader() -> Result<()> {
+    let program = build(
+        "CREATE TABLE t(k INT NOT NULL, x INT NOT NULL);
+         CREATE LOCAL VIEW ranks AS SELECT k, ROW_NUMBER() OVER (ORDER BY x) AS rn FROM t;
+         CREATE VIEW first_row AS SELECT k FROM ranks WHERE rn = 1;
+         CREATE VIEW later_rows AS SELECT k FROM ranks WHERE rn > 1;",
+    )?;
+    assert!(program
+        .plan()
+        .operators
+        .iter()
+        .any(|op| matches!(op.operation, Operation::RowNumber { .. })));
+    assert!(!program
+        .plan()
+        .operators
+        .iter()
+        .any(|op| matches!(op.operation, Operation::TopKRowNumber { .. })));
+    Ok(())
+}

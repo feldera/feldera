@@ -433,6 +433,7 @@ pub(super) fn share_for_emission(circuit: Circuit, next: &mut u64) -> Result<Cir
                     | Op::ChainAggregate
                     | Op::AggregateLinearPostprocess
                     | Op::RowNumber
+                    | Op::IndexedTopK
             )
         )
     });

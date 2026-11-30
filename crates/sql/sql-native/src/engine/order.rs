@@ -42,21 +42,24 @@ pub(super) fn row_number(
     fields: Vec<SortField>,
     p: Arc<Program>,
     output: u32,
+    limit: Option<usize>,
 ) -> Rows {
-    input
-        .map_index(move |r| {
-            let (group, v) = pair(r);
-            let Value::Row(row) = v else {
-                panic!("ROW_NUMBER requires a row")
-            };
-            let sort_key = fields
-                .iter()
-                .map(|f| Tup3(f.ascending, f.nulls_first, row[f.field as usize].clone()))
-                .collect();
-            (group.clone(), Tup2(sort_key, v.clone()))
-        })
-        .row_number_custom_order::<SqlOrder, _, _>(move |rank, row| {
-            evaluate(&p, output, &[Value::Integer(rank), row.1.clone()])
-        })
-        .map(|(k, v)| Value::Row(vec![k.clone(), v.clone()]))
+    let indexed = input.map_index(move |r| {
+        let (group, v) = pair(r);
+        let Value::Row(row) = v else {
+            panic!("ROW_NUMBER requires a row")
+        };
+        let sort_key = fields
+            .iter()
+            .map(|f| Tup3(f.ascending, f.nulls_first, row[f.field as usize].clone()))
+            .collect();
+        (group.clone(), Tup2(sort_key, v.clone()))
+    });
+    let produce =
+        move |rank, row: &RankedRow| evaluate(&p, output, &[Value::Integer(rank), row.1.clone()]);
+    let ranked = match limit {
+        Some(k) => indexed.topk_row_number_custom_order::<SqlOrder, _, _>(k, produce),
+        None => indexed.row_number_custom_order::<SqlOrder, _, _>(produce),
+    };
+    ranked.map(|(k, v)| Value::Row(vec![k.clone(), v.clone()]))
 }

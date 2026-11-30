@@ -41,6 +41,7 @@ fn field_name(schema: &CatalogSchema, index: usize) -> Result<String, Error> {
 }
 
 pub(super) fn lower_over_input(
+    bounded_by_window: bool,
     checkpoint: &mut Value,
     program: &Program,
     ids: &mut Ids,
@@ -54,11 +55,57 @@ pub(super) fn lower_over_input(
     ) -> Result<std::rc::Rc<Stream>, Error>,
 ) -> Result<Stream, Error> {
     let (child, predicate) = Predicate::resolve(program, root)?;
-    let input = super::projection::input_schema(program, child, output)?;
-    let stream = lower_input(checkpoint, ids, &input, child)?;
-    predicate
-        .expect("resolved filter")
-        .over_relation(checkpoint, program, ids, &input, root, &stream)
+    let predicate = predicate.expect("resolved filter");
+    let input_schema = super::projection::input_schema(program, child, output)?;
+    let stream = lower_input(checkpoint, ids, &input_schema, child)?;
+    let fields = &program.properties.relations[child as usize].fields;
+    let mut select = if matches!(fields, Properties::Values { .. }) {
+        SelectSql::filtered_values(&stream.origin, &input_schema)?
+    } else {
+        stream
+            .select
+            .clone()
+            .ok_or_else(|| Error("missing SELECT for filter input".into()))?
+    };
+    let (condition, sql) = predicate.select_sql(
+        &mut select,
+        &input_schema,
+        program.producers.relations[child as usize].form,
+    )?;
+    let id = ids.relation(root);
+    let origin = Predicate::origin(&stream.origin, id, ids.plan(root)?, &condition, sql)?;
+    if bounded_by_window {
+        return Ok(Stream {
+            select: Some(select),
+            operator: stream.operator.clone(),
+            output_type: stream.output_type.clone(),
+            relation: origin.clone(),
+            origin,
+        });
+    }
+    let generated = checkpoint["next_generated_name"]
+        .as_u64()
+        .ok_or_else(|| Error("missing generated name counter".into()))?;
+    let layout = RowLayout::new(&input_schema, &program.table.type_table)?;
+    let closure = predicate.closure(ids, &layout, generated)?;
+    let op = Predicate::append_operator(
+        checkpoint["circuit"]["allOperators"]
+            .as_array_mut()
+            .expect("system operators"),
+        ids,
+        &stream.operator,
+        &stream.output_type,
+        &origin,
+        closure,
+    );
+    checkpoint["next_generated_name"] = (generated + 1).into();
+    Ok(Stream {
+        select: Some(select),
+        operator: op.into(),
+        output_type: stream.output_type.clone(),
+        origin,
+        relation: json!({"ref":id}),
+    })
 }
 
 pub(super) struct Predicate {
@@ -245,57 +292,6 @@ impl Predicate {
             condition,
             select.filter(schema, &predicate, form == RelationForm::LogicalJoin)?,
         ))
-    }
-
-    fn over_relation(
-        &self,
-        checkpoint: &mut Value,
-        program: &Program,
-        ids: &mut Ids,
-        schema: &CatalogSchema,
-        root: u32,
-        stream: &Stream,
-    ) -> Result<Stream, Error> {
-        let input = program.producers.relations[root as usize].inputs[0];
-        let fields = &program.properties.relations[input as usize].fields;
-        let mut select = if matches!(fields, Properties::Values { .. }) {
-            SelectSql::filtered_values(&stream.origin, schema)?
-        } else {
-            stream
-                .select
-                .clone()
-                .ok_or_else(|| Error("missing SELECT for filter input".into()))?
-        };
-        let (condition, sql) = self.select_sql(
-            &mut select,
-            schema,
-            program.producers.relations[input as usize].form,
-        )?;
-        let id = ids.relation(root);
-        let origin = Self::origin(&stream.origin, id, ids.plan(root)?, &condition, sql)?;
-        let generated = checkpoint["next_generated_name"]
-            .as_u64()
-            .ok_or_else(|| Error("missing generated name counter".into()))?;
-        let layout = RowLayout::new(schema, &program.table.type_table)?;
-        let closure = self.closure(ids, &layout, generated)?;
-        let op = Self::append_operator(
-            checkpoint["circuit"]["allOperators"]
-                .as_array_mut()
-                .expect("system operators"),
-            ids,
-            &stream.operator,
-            &stream.output_type,
-            &origin,
-            closure,
-        );
-        checkpoint["next_generated_name"] = (generated + 1).into();
-        Ok(Stream {
-            select: Some(select),
-            operator: op.into(),
-            output_type: stream.output_type.clone(),
-            origin,
-            relation: json!({"ref":id}),
-        })
     }
 
     pub(super) fn append_operator(

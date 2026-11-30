@@ -189,7 +189,14 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                     )
                     .map(|(k, v)| Value::Row(vec![k.clone(), v.clone()]))
             }
-            RowNumber { fields, output } => order::row_number(unary()?, fields.clone(), p, *output),
+            RowNumber { fields, output } => {
+                order::row_number(unary()?, fields.clone(), p, *output, None)
+            }
+            TopKRowNumber {
+                fields,
+                output,
+                limit,
+            } => order::row_number(unary()?, fields.clone(), p, *output, Some(*limit)),
             Sum => {
                 let (first, others) = inputs
                     .split_first()

@@ -54,6 +54,11 @@ pub enum Operation {
         fields: Vec<crate::order::SortField>,
         output: u32,
     },
+    TopKRowNumber {
+        limit: usize,
+        fields: Vec<crate::order::SortField>,
+        output: u32,
+    },
     AtomicSum,
     Constant {
         incremental: bool,
@@ -153,10 +158,24 @@ pub(super) fn lower(
                 init: kernel(n.edge("init")?)?,
                 update: kernel(n.edge("function")?)?,
             },
-            Op::RowNumber => Operation::RowNumber {
-                fields: crate::order::fields(c, n.edge("function")?)?,
-                output: kernel(n.edge("outputProducer")?)?,
-            },
+            Op::RowNumber | Op::IndexedTopK => {
+                let fields = crate::order::fields(c, n.edge("function")?)?;
+                let output = kernel(n.edge("outputProducer")?)?;
+                if n.operator_kind() == Some(Op::IndexedTopK) {
+                    ensure!(
+                        crate::text(n, "numbering")? == "ROW_NUMBER",
+                        "unsupported native TopK numbering"
+                    );
+                    let limit = crate::text(node(c, n.edge("limit")?)?, "value")?.parse()?;
+                    Operation::TopKRowNumber {
+                        fields,
+                        output,
+                        limit,
+                    }
+                } else {
+                    Operation::RowNumber { fields, output }
+                }
+            }
             Op::Negate => Operation::Negate,
             Op::Distinct => Operation::Distinct,
             Op::StreamDistinct => Operation::StreamDistinct,

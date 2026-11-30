@@ -387,7 +387,7 @@ pub(super) fn lower(
         return Err(Error("view input requires a row type".into()));
     };
     let query_schema = stream_schema(schema, fields)?;
-    let mut query = Query::new(program, source, ids.next_correlation);
+    let mut query = Query::new(program, source, ids.next_correlation, root.relation)?;
     let mut stream = query.build(checkpoint, ids, &query_schema, root.relation, false)?;
     ids.next_correlation = query.next_correlation.get();
     let layout = RowLayout::new(schema, &program.table.type_table)?;
@@ -490,6 +490,7 @@ pub(super) struct Query<'a> {
     // The reference printer allocates a new correlation ID on each traversal.
     pub(super) next_correlation: std::cell::Cell<usize>,
     pub(super) program: &'a Program,
+    pub(super) rank_bounds: super::window::RankBounds,
     source: &'a StatementSource,
     streams: HashMap<u32, Rc<Stream>>,
     pub(super) nested_set_sql: HashMap<u32, String>,
@@ -503,14 +504,20 @@ impl<'a> Query<'a> {
             .ok_or_else(|| Error(format!("missing lowered input {relation}")))
     }
 
-    fn new(program: &'a Program, source: &'a StatementSource, next_correlation: usize) -> Self {
-        Self {
+    fn new(
+        program: &'a Program,
+        source: &'a StatementSource,
+        next_correlation: usize,
+        root: u32,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            rank_bounds: super::window::RankBounds::find(program, root)?,
             program,
             source,
             streams: HashMap::new(),
             next_correlation: std::cell::Cell::new(next_correlation),
             nested_set_sql: HashMap::new(),
-        }
+        })
     }
 
     pub(super) fn input(
@@ -593,6 +600,7 @@ impl<'a> Query<'a> {
                 if set_operand || super::filter::over_relation(program, root) =>
             {
                 super::filter::lower_over_input(
+                    self.rank_bounds.filters.contains(&root),
                     checkpoint,
                     program,
                     ids,
