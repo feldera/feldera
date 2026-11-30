@@ -66,7 +66,12 @@ mod unix {
         let original_mode = permissions.mode();
         permissions.set_mode(0);
         fs::set_permissions(&unreadable_dir, permissions).unwrap();
-        assert!(fs::read_dir(&unreadable_dir).is_err());
+        if fs::read_dir(&unreadable_dir).is_ok() {
+            // Root (CAP_DAC_OVERRIDE) can read a mode-0 directory, so this test
+            // cannot make a read error.
+            println!("skipping: mode 0 does not make the directory unreadable (running as root?)");
+            return;
+        }
 
         let restart = circuit_with_storage(&storage);
         let mut permissions = fs::metadata(&unreadable_dir).unwrap().permissions();
