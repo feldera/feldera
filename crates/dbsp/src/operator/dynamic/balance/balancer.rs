@@ -1365,6 +1365,12 @@ impl Balancer {
     ///   determine the clusters and layers.
     fn compute_clusters(&self, circuit: &dyn CircuitBase) {
         let mut inner = self.inner.borrow_mut();
+        if inner.integrals.is_empty() {
+            // Single-worker joins, for example, register no streams. There are
+            // no clusters to build or transitive dependencies to compute.
+            debug_assert!(inner.joins.is_empty());
+            return;
+        }
         let layouts = clustering::compute_clusters(
             circuit.num_nodes(),
             circuit.edges().iter().map(|edge| (edge.from, edge.to)),
