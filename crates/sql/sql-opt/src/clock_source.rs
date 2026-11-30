@@ -89,7 +89,7 @@ fn index_clock(
 ) -> Result<NodeId, Error> {
     edit.append_operator(
         body,
-        body,
+        input.operator,
         OperatorKind::MapIndex,
         &[input],
         [
@@ -165,7 +165,7 @@ pub fn table_clock(
     let [initial, update] = clock_aggregate(edit, timestamp, weight, next)?;
     let indexed = edit.append_operator(
         body,
-        body,
+        source.operator,
         OperatorKind::ChainAggregate,
         &[port(index)],
         [
@@ -179,7 +179,7 @@ pub fn table_clock(
     let ty = edit.zset_type(row)?;
     let collection = edit.append_operator(
         body,
-        body,
+        source.operator,
         OperatorKind::Deindex,
         &[port(indexed)],
         [

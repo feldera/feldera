@@ -6,6 +6,33 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn gen2_reports_the_table_clock_and_its_consumers() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("clock.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i, NOW() AS ts FROM t;",
+    )
+    .unwrap();
+    let artifacts = temp.path().join("artifacts");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = read_json(&artifacts.join("dataflow.json"));
+    let operators = report["mir"].as_object().unwrap();
+    assert!(operators.values().any(|op| op["table"] == "now"));
+    assert!(operators.values().any(|op| op["view"] == "v"));
+}
+
+#[test]
 fn pipeline_artifacts_expose_unused_tables_and_omit_internal_sources() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("input.sql");
