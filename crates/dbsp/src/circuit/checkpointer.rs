@@ -280,7 +280,11 @@ impl Checkpointer {
                 }
                 match file_type {
                     StorageFileType::File { size } => usage += size,
-                    StorageFileType::Directory => {
+                    // Only checkpoint (UUID-named) directories hold files
+                    // written through the backend, so only they count.
+                    StorageFileType::Directory
+                        if name.filename().is_some_and(|name| Uuid::parse_str(name).is_ok()) =>
+                    {
                         match Self::measure_storage_path_use(&*self.backend, &name, &mut n_errors, 0) {
                             Ok(size) => usage += size,
                             Err(error) => {
@@ -1005,7 +1009,7 @@ mod test {
 
     use feldera_storage::{DirEntry, StorageBackend, StoragePath};
     use feldera_types::config::{FileBackendConfig, StorageCacheConfig};
-    use feldera_types::constants::CHECKPOINT_FILE_NAME;
+    use feldera_types::constants::{CHECKPOINT_FILE_NAME, DATAFUSION_TEMP_DIR};
     use itertools::Itertools;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1291,6 +1295,46 @@ mod test {
             usage >= nested_payload.len() as i64,
             "startup usage {usage} does not include {} bytes in checkpoint directory {uuid}",
             nested_payload.len(),
+        );
+    }
+
+    /// Startup usage must not count files in non-checkpoint directories, such
+    /// as DataFusion spill files, because they are deleted outside the backend
+    /// and the usage counter would never go down again.
+    #[test]
+    fn startup_usage_excludes_non_checkpoint_directories() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_backend = || -> Arc<dyn StorageBackend> {
+            Arc::new(PosixBackend::new(
+                tempdir.path(),
+                StorageCacheConfig::default(),
+                &FileBackendConfig::default(),
+            ))
+        };
+
+        let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
+        checkpointer
+            .commit_and_publish(uuid::Uuid::now_v7(), 0, None, Some(0), Some(0))
+            .unwrap();
+        drop(checkpointer);
+
+        let backend = make_backend();
+        let _restarted = Checkpointer::new(backend.clone()).unwrap();
+        let baseline = backend.usage().load(Ordering::Relaxed);
+
+        let spill_dir = tempdir
+            .path()
+            .join(DATAFUSION_TEMP_DIR)
+            .join("datafusion-leftover");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        std::fs::write(spill_dir.join("spill.arrow"), vec![1; 1024 * 1024]).unwrap();
+
+        let backend = make_backend();
+        let _restarted = Checkpointer::new(backend.clone()).unwrap();
+        assert_eq!(
+            backend.usage().load(Ordering::Relaxed),
+            baseline,
+            "startup usage should not include files under {DATAFUSION_TEMP_DIR}"
         );
     }
 
