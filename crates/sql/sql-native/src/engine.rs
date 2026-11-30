@@ -1,4 +1,5 @@
 //! Construct a DBSP circuit from a compiled native library.
+mod aggregate;
 mod order;
 use crate::{expression::ArchivedValue, runtime::Program, Operation, Value};
 use anyhow::{bail, Context, Result};
@@ -32,7 +33,7 @@ pub struct Ports {
     pub outputs: BTreeMap<String, OutputHandle<SpineSnapshot<OrdZSet<Value>>>>,
 }
 
-type Rows = Stream<RootCircuit, OrdZSet<Value>>;
+type Rows<C = RootCircuit> = Stream<C, OrdZSet<Value>>;
 
 pub fn start(program: Arc<Program>, config: CircuitConfig) -> Result<(DBSPHandle, Ports)> {
     Ok(Runtime::init_circuit(
@@ -52,11 +53,12 @@ fn pair(row: &Value) -> (&Value, &Value) {
     }
     panic!("native indexed stream requires a key/value pair")
 }
+fn index_pair(r: &Value) -> (Value, Value) {
+    let (key, value) = pair(r);
+    (key.clone(), value.clone())
+}
 fn indexed(s: &Rows) -> Stream<RootCircuit, OrdIndexedZSet<Value, Value>> {
-    s.map_index(|r| {
-        let (k, v) = pair(r);
-        (k.clone(), v.clone())
-    })
+    s.map_index(index_pair)
 }
 fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
     use Operation::*;
@@ -90,17 +92,49 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                 s.clone()
             }
             Alias => unary()?.clone(),
-            Map(k) | MapIndex(k) => {
-                let k = *k;
-                unary()?.map(move |row| evaluate(&p, k, std::slice::from_ref(row)))
+            Map(k) | MapIndex(k) => unary()?.map(project(p, *k)),
+            Recursive(plan) => {
+                use crate::recursive::Step;
+                c.recursive(|child, feedback: Rows<dbsp::circuit::NestedCircuit>| {
+                    let mut children: Vec<Rows<dbsp::circuit::NestedCircuit>> =
+                        Vec::with_capacity(plan.steps.len());
+                    for step in &plan.steps {
+                        let stream = match step {
+                            Step::Feedback => feedback.clone(),
+                            Step::Delta(i) => inputs[*i].delta0(child),
+                            Step::Alias(i) => children[*i].clone(),
+                            Step::Map(i, k) => children[*i].map(project(p.clone(), *k)),
+                            Step::Filter(i, k) => children[*i].filter(predicate(p.clone(), *k)),
+                            Step::Distinct(i) => children[*i].distinct(),
+                            Step::Join(l, r, k) => children[*l].map_index(index_pair).join(
+                                &children[*r].map_index(index_pair),
+                                join_result(p.clone(), *k),
+                            ),
+                            Step::Sum(terms) => {
+                                children[terms[0]].sum(terms[1..].iter().map(|&i| &children[i]))
+                            }
+                        };
+                        children.push(stream);
+                    }
+                    Ok(children[plan.output].clone())
+                })?
             }
-            Filter(k) => {
+            FlatMap(k) => {
                 let k = *k;
-                unary()?.filter(move |row| {
-                    evaluate(&p, k, std::slice::from_ref(row)) == Value::Bool(true)
+                unary()?.flat_map(move |v| match evaluate(&p, k, std::slice::from_ref(v)) {
+                    Value::Array(items) => items,
+                    Value::Null => Vec::new(),
+                    _ => panic!("native flat-map returned a scalar"),
                 })
             }
-            Join(k) | StreamJoin(k) | LeftJoin(k) => {
+            Filter(k) => unary()?.filter(predicate(p, *k)),
+            Join(k) => {
+                let [l, r] = inputs.as_slice() else {
+                    bail!("native join requires two streams")
+                };
+                indexed(l).join(&indexed(r), join_result(p, *k))
+            }
+            StreamJoin(k) | LeftJoin(k) => {
                 let [l, r] = inputs.as_slice() else {
                     bail!("native join requires two streams")
                 };
@@ -120,14 +154,7 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                     })
                 } else {
                     let r = indexed(r);
-                    let f = move |key: &Value, l: &Value, r: &Value| {
-                        evaluate(&p, k, &[key.clone(), l.clone(), r.clone()])
-                    };
-                    if matches!(op.operation, Join(_)) {
-                        l.join(&r, f)
-                    } else {
-                        l.stream_join(&r, f)
-                    }
+                    l.stream_join(&r, join_result(p, k))
                 }
             }
             Constant { incremental, rows } => {
@@ -142,6 +169,7 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                     c.add_source(ConstantGenerator::new(batch))
                 }
             }
+            Aggregate(a) => aggregate::aggregate(unary()?, p, a)?,
             AtomicSum => {
                 let branches = inputs
                     .into_iter()
@@ -177,4 +205,14 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
         streams.push(s);
     }
     Ok(ports)
+}
+
+fn project(p: Arc<Program>, k: u32) -> impl Fn(&Value) -> Value + Clone {
+    move |row| evaluate(&p, k, std::slice::from_ref(row))
+}
+fn predicate(p: Arc<Program>, k: u32) -> impl Fn(&Value) -> bool + Clone {
+    move |row| evaluate(&p, k, std::slice::from_ref(row)) == Value::Bool(true)
+}
+fn join_result(p: Arc<Program>, k: u32) -> impl Fn(&Value, &Value, &Value) -> Value + Clone {
+    move |key, l, r| evaluate(&p, k, &[key.clone(), l.clone(), r.clone()])
 }

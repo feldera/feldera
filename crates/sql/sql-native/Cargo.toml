@@ -21,10 +21,16 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
-libloading = "0.8"
+libloading = { version = "0.8", optional = true }
+feldera-sqllib = { workspace = true, optional = true }
+feldera-fxp.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
 
 [features]
-dbsp-runtime = ["dep:dbsp", "dep:rkyv", "dep:size-of", "dep:feldera-macros"]
+default = ["runtime"]
+runtime = ["dep:libloading", "dep:feldera-sqllib"]
+dbsp-runtime = ["runtime", "dep:dbsp", "dep:rkyv", "dep:size-of", "dep:feldera-macros"]
 
 [dependencies.dbsp]
 workspace = true
@@ -46,3 +52,7 @@ optional = true
 feldera-sql-binder = { path = "../sql-binder" }
 feldera-sql-lower = { path = "../sql-lower" }
 feldera-sql-opt = { path = "../sql-opt" }
+
+[[test]]
+name = "execution"
+required-features = ["runtime"]

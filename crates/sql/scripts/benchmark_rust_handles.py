@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure fresh SQL-to-DBSP Rust source generation and optionally link the circuit."""
+"""Measure SQL-to-DBSP compilation through Rust source or a Cranelift circuit library."""
 
 import argparse
 import json
@@ -88,6 +88,15 @@ def link(directory, package, cache, source_start_ns):
 
 def trial(args, mode, directory, package):
     directory.mkdir()
+    if mode == "cranelift":
+        library = directory / ("circuit.dylib" if sys.platform == "darwin" else "circuit.so")
+        with (directory / "compiler.log").open("xb") as log:
+            timing = timed([args.driver, "--emit-native", library, args.source], log)
+        size = library.stat().st_size
+        if not size:
+            raise ValueError(f"Cranelift produced an empty {library}")
+        return {"mode": mode, "total_ns": timing.elapsed_ns, "peak_rss_bytes": timing.peak_rss_bytes,
+                "library": str(library), "library_bytes": size, "library_sha256": file_hash(library)}
     if args.build_target:
         create_test_project(directory, package)
         src = directory / "src"
@@ -124,6 +133,8 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path, help="new directory for samples and generated code")
     parser.add_argument("--driver", type=Path, default=Path("target/release/sql2dbsp"))
+    parser.add_argument("--backend", choices=("rust-handles", "cranelift"), default="rust-handles",
+                        help="publish Rust source or link a native DBSP library directly")
     parser.add_argument("--classpath", help="also measure direct Java --handles on the same SQL")
     parser.add_argument("--build-target", type=Path, help="link fresh executables using this Cargo cache")
     parser.add_argument("--udf", type=Path, help="external function implementations to compile as udf.rs")
@@ -134,18 +145,20 @@ def main():
         parser.error("specify positive samples and nonnegative warmups")
     if args.udf and not args.build_target:
         parser.error("--udf is used with --build-target")
+    if args.backend == "cranelift" and args.build_target and not args.classpath:
+        parser.error("--build-target with Cranelift is only used to link a Java baseline")
     args.output.mkdir(parents=True, exist_ok=False)
     profile = {"source_sha256": file_hash(args.source), "driver_sha256": file_hash(args.driver),
                "platform": platform.platform(), "revision": subprocess.check_output(
                    ["git", "rev-parse", "HEAD"], text=True).strip(),
-               "warmups": args.warmups, "samples": args.samples, "engine": "classic typed handles"}
+               "warmups": args.warmups, "samples": args.samples, "engine": "classic typed handles" if args.backend == "rust-handles" else "Cranelift native library"}
     if args.build_target:
         profile["rustc"] = subprocess.check_output(["rustc", "-Vv"], text=True).strip()
         profile["cargo_cache"] = str(args.build_target.resolve())
         warm_dependencies(args.build_target, args.output / "dependencies")
         if args.udf:
             profile["udf_sha256"] = file_hash(args.udf)
-    modes = ["rust"]
+    modes = ["cranelift" if args.backend == "cranelift" else "rust"]
     if args.classpath:
         profile["classpath"] = classpath_digest(args.classpath)
         profile["java_version"] = subprocess.check_output(
@@ -164,7 +177,8 @@ def main():
                     measured.append(record)
     summary = {
         mode: {metric: latency([r[metric] / 1e9 for r in measured if r["mode"] == mode])
-               for metric in (["source_ns", "total_ns"] if args.build_target else ["source_ns"])}
+               for metric in ("source_ns", "total_ns")
+               if any(r["mode"] == mode and metric in r for r in measured)}
         for mode in modes
     }
     (args.output / "complete.json").write_text(json.dumps(summary, indent=2) + "\n")

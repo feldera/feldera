@@ -15,7 +15,7 @@ use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 
-pub(super) fn emit(mut plan: CircuitPlan, kernels: &[Kernel]) -> Result<Vec<u8>> {
+pub(super) fn emit(mut plan: CircuitPlan, kernels: Vec<Kernel>) -> Result<Vec<u8>> {
     let mut flags = settings::builder();
     flags.set("is_pic", "true")?;
     let isa = cranelift_native::builder()
@@ -38,7 +38,12 @@ pub(super) fn emit(mut plan: CircuitPlan, kernels: &[Kernel]) -> Result<Vec<u8>>
     let mut context = module.make_context();
     let mut frontend = FunctionBuilderContext::new();
     let mut primitives = HashMap::new();
-    for (i, kernel) in kernels.iter().enumerate() {
+    let mut pending = std::collections::VecDeque::from(kernels);
+    let mut nested = HashMap::new();
+    let mut index = 0;
+    while let Some(kernel) = pending.pop_front() {
+        let i = index;
+        index += 1;
         let function = module.declare_function(
             &format!("feldera_native_k{i}"),
             Linkage::Export,
@@ -53,15 +58,30 @@ pub(super) fn emit(mut plan: CircuitPlan, kernels: &[Kernel]) -> Result<Vec<u8>>
         let (host, apply, parameters) = (args[0], args[1], args[2]);
         let callback = f.import_signature(callback.clone());
         let error = f.create_block();
+        let mut variables = Vec::new();
+        for index in 0..kernel.parameters {
+            let variable = f.declare_var(types::I32);
+            let v = f.ins().load(
+                types::I32,
+                MemFlags::new(),
+                parameters,
+                i32::try_from(u64::from(index) * 4)?,
+            );
+            f.def_var(variable, v);
+            variables.push(variable);
+        }
         let mut emit = Emitter {
             f: &mut f,
             host,
             apply,
-            parameters,
+            variables,
             callback,
             error,
             pointer,
             primitives: &mut primitives,
+            pending: &mut pending,
+            nested: &mut nested,
+            arities: &mut plan.arities,
         };
         let value = emit.expr(&kernel.body)?;
         f.ins().return_(&[value]);
@@ -94,11 +114,14 @@ struct Emitter<'a, 'b> {
     f: &'a mut FunctionBuilder<'b>,
     host: Value,
     apply: Value,
-    parameters: Value,
+    variables: Vec<cranelift_frontend::Variable>,
     callback: SigRef,
     error: Block,
     pointer: Type,
     primitives: &'a mut HashMap<Primitive, u32>,
+    pending: &'a mut std::collections::VecDeque<Kernel>,
+    nested: &'a mut HashMap<Kernel, u32>,
+    arities: &'a mut Vec<u32>,
 }
 impl Emitter<'_, '_> {
     fn constant(&mut self, v: i64) -> Value {
@@ -107,52 +130,61 @@ impl Emitter<'_, '_> {
 
     fn expr(&mut self, expr: &Expr) -> Result<Value> {
         Ok(match expr {
-            Expr::Parameter(i) => self.f.ins().load(
-                types::I32,
-                MemFlags::new(),
-                self.parameters,
-                i32::try_from(u64::from(*i) * 4)?,
-            ),
+            Expr::Variable(i) => self.f.use_var(self.variables[*i as usize]),
+            Expr::Let(init, body) => {
+                let value = self.expr(init)?;
+                let local = self.f.declare_var(types::I32);
+                self.f.def_var(local, value);
+                self.variables.push(local);
+                let result = self.expr(body)?;
+                self.variables.pop();
+                result
+            }
+            Expr::Assign(i, expr) => {
+                let value = self.expr(expr)?;
+                self.f.def_var(self.variables[*i as usize], value);
+                self.constant(0)
+            }
+            Expr::Sequence(first, second) => {
+                self.expr(first)?;
+                self.expr(second)?
+            }
             Expr::Null => self.constant(0),
             Expr::Bool(b) => self.constant(if *b { 2 } else { 1 }),
             Expr::Apply(op, args) => {
-                let id = self.primitives.len().try_into()?;
-                let id = *self.primitives.entry(op.clone()).or_insert(id);
                 let args = args
                     .iter()
                     .map(|e| self.expr(e))
                     .collect::<Result<Vec<_>>>()?;
-                let size = u32::try_from(
-                    args.len()
-                        .checked_mul(4)
-                        .context("native argument list too large")?,
-                )?;
-                let address = if args.is_empty() {
-                    self.f.ins().iconst(self.pointer, 0)
+                self.apply(op, &args)?
+            }
+            Expr::Transform {
+                input,
+                function,
+                captures,
+                filter,
+            } => {
+                let key = function.as_ref();
+                let kernel = if let Some(&id) = self.nested.get(key) {
+                    id
                 } else {
-                    let slot = self.f.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        size,
-                        2,
-                    ));
-                    for (i, &v) in args.iter().enumerate() {
-                        self.f.ins().stack_store(v, slot, i32::try_from(i * 4)?);
-                    }
-                    self.f.ins().stack_addr(self.pointer, slot, 0)
+                    let id = u32::try_from(self.arities.len())?;
+                    self.nested.insert(key.clone(), id);
+                    self.arities.push(key.parameters);
+                    self.pending.push_back(key.clone());
+                    id
                 };
-                let count = self.constant(i64::try_from(args.len())?);
-                let op = self.constant(i64::from(id));
-                let call = self.f.ins().call_indirect(
-                    self.callback,
-                    self.apply,
-                    &[self.host, op, address, count],
-                );
-                let result = self.f.inst_results(call)[0];
-                let failed = self.f.ins().icmp_imm(IntCC::Equal, result, -1);
-                let ok = self.f.create_block();
-                self.f.ins().brif(failed, self.error, &[], ok, &[]);
-                self.f.switch_to_block(ok);
-                result
+                let mut args = vec![self.expr(input)?];
+                for &v in &self.variables[..*captures as usize] {
+                    args.push(self.f.use_var(v));
+                }
+                self.apply(
+                    &Primitive::Transform {
+                        kernel,
+                        filter: *filter,
+                    },
+                    &args,
+                )?
             }
             Expr::Unary(op, input) => {
                 let a = self.expr(input)?;
@@ -211,6 +243,41 @@ impl Emitter<'_, '_> {
                 self.f.block_params(end)[0]
             }
         })
+    }
+
+    fn apply(&mut self, op: &Primitive, args: &[Value]) -> Result<Value> {
+        let id = self.primitives.len().try_into()?;
+        let id = *self.primitives.entry(op.clone()).or_insert(id);
+        let size = u32::try_from(
+            args.len()
+                .checked_mul(4)
+                .context("native argument list too large")?,
+        )?;
+        let address = if args.is_empty() {
+            self.f.ins().iconst(self.pointer, 0)
+        } else {
+            let slot = self.f.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                size,
+                2,
+            ));
+            for (i, &v) in args.iter().enumerate() {
+                self.f.ins().stack_store(v, slot, i32::try_from(i * 4)?);
+            }
+            self.f.ins().stack_addr(self.pointer, slot, 0)
+        };
+        let count = self.constant(i64::try_from(args.len())?);
+        let op = self.constant(i64::from(id));
+        let call =
+            self.f
+                .ins()
+                .call_indirect(self.callback, self.apply, &[self.host, op, address, count]);
+        let result = self.f.inst_results(call)[0];
+        let failed = self.f.ins().icmp_imm(IntCC::Equal, result, -1);
+        let ok = self.f.create_block();
+        self.f.ins().brif(failed, self.error, &[], ok, &[]);
+        self.f.switch_to_block(ok);
+        Ok(result)
     }
 
     fn merge_block(&mut self) -> Block {

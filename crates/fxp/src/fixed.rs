@@ -9,7 +9,8 @@ use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedSub, One, Zero};
 
 use crate::{
     Halfway, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, display_decimal,
-    div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10, round_inner, u256::I256,
+    div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, parse_fixed_coefficient, pow10,
+    round_inner, u256::I256,
 };
 
 /// Decimal real number with fixed precision and scale.
@@ -1349,8 +1350,7 @@ impl<const P: usize, const S: usize> FromStr for Fixed<P, S> {
     /// out-of-range values.  Rounds overprecise values to the nearest
     /// representable value, rounding halfway values to even.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (value, exponent) = parse_decimal(s, S as i32)?;
-        Self::try_new_with_exponent_round_even(value, exponent).ok_or(ParseDecimalError::OutOfRange)
+        Self::try_new(parse_fixed_coefficient(s, S as u8)?).ok_or(ParseDecimalError::OutOfRange)
     }
 }
 

@@ -14,6 +14,7 @@ pub struct Layout {
 pub enum Kind {
     Null,
     Bool,
+    Double,
     Integer(u8),
     String { length: i64, fixed: bool },
     Decimal { precision: u8, scale: u8 },
@@ -39,6 +40,8 @@ impl Layout {
         };
         let kind = match ty.inner_kind() {
             Some(InnerKind::Type(t)) => match t {
+                T::Double => Kind::Double,
+                T::ISize => Kind::Integer(isize::BITS as u8),
                 T::Null => Kind::Null,
                 T::Bool => Kind::Bool,
                 T::Date => Kind::Date,

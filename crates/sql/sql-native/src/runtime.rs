@@ -147,6 +147,62 @@ impl Frame<'_> {
             .get(op as usize)
             .context("unknown native primitive")?
         {
+            Primitive::Transform { kernel, filter } => {
+                let Value::Array(elements) = value(0)? else {
+                    return Ok(0);
+                };
+                let mut row = (1..args.len())
+                    .map(|i| value(i).cloned())
+                    .collect::<Result<Vec<_>>>()?;
+                row.push(Value::Null);
+                let mut output = Vec::with_capacity(elements.len());
+                for element in elements {
+                    *row.last_mut().expect("element slot") = element.clone();
+                    let result = self.program.evaluate(*kernel, &row)?;
+                    if !filter {
+                        output.push(result);
+                    } else if result == Value::Bool(true) {
+                        output.push(element.clone());
+                    }
+                }
+                Value::Array(output)
+            }
+            Primitive::Builtin(b) => {
+                b.apply(&(0..args.len()).map(value).collect::<Result<Vec<_>>>()?)?
+            }
+            Primitive::SetField(path) => {
+                let mut row = value(0)?.clone();
+                let mut field = &mut row;
+                for &part in path {
+                    let Value::Row(children) = field else {
+                        bail!("assignment expects a row")
+                    };
+                    field = children
+                        .get_mut(part as usize)
+                        .context("assignment outside row")?;
+                }
+                *field = value(1)?.clone();
+                row
+            }
+            Primitive::AppendAggregate => {
+                let Value::Array(mut a) = value(0)?.clone() else {
+                    return Ok(0);
+                };
+                let Value::Integer(weight) = value(2)? else {
+                    bail!("array aggregate requires weight")
+                };
+                let n = usize::try_from(*weight).context("negative ARRAY_AGG weight")?;
+                if n > 0 && value(4)? == &Value::Bool(true) {
+                    let n = if value(3)? == &Value::Bool(true) {
+                        1
+                    } else {
+                        n
+                    };
+                    a.try_reserve(n)?;
+                    a.extend(std::iter::repeat_n(value(1)?.clone(), n));
+                }
+                Value::Array(a)
+            }
             Primitive::Literal(v) => v.clone(),
             Primitive::Function(name) => self.program.call(
                 name,
@@ -160,6 +216,43 @@ impl Frame<'_> {
                 Value::Integer(_) if *safe => Value::Null,
                 _ => bail!("cast to signed {width}-bit integer out of range"),
             },
+            Primitive::Cast {
+                source,
+                target,
+                safe,
+            } => match crate::scalar::cast(value(0)?, source, target) {
+                Err(_) if *safe => Value::Null,
+                result => result?,
+            },
+            Primitive::Scalar(s) => {
+                s.apply(&(0..args.len()).map(value).collect::<Result<Vec<_>>>()?)?
+            }
+            Primitive::DecimalBinary {
+                op,
+                left_scale,
+                right_scale,
+                result,
+            } => match (value(0)?, value(1)?) {
+                (Value::Null, _) | (_, Value::Null) => Value::Null,
+                (Value::Decimal(l), Value::Decimal(r)) => {
+                    result.calculate(*op, *l, *left_scale, *r, *right_scale)?
+                }
+                _ => bail!("expected decimal operands"),
+            },
+            Primitive::MaxNullWins => {
+                if value(0)? == &Value::Null || value(1)? == &Value::Null {
+                    Value::Null
+                } else {
+                    value(0)?.max(value(1)?).clone()
+                }
+            }
+            Primitive::AddFields => add_fields(value(0)?, value(1)?)?,
+            Primitive::ScaleFields => {
+                let Value::Integer(w) = value(1)? else {
+                    bail!("expected row weight")
+                };
+                scale_fields(value(0)?, *w)?
+            }
             Primitive::Array => Value::Array(
                 (0..args.len())
                     .map(|i| value(i).cloned())
@@ -219,7 +312,7 @@ extern "C" fn apply(frame: *mut c_void, op: u32, ptr: *const u32, count: u32) ->
     }
 }
 
-fn fits(n: i64, width: u8) -> bool {
+pub(crate) fn fits(n: i64, width: u8) -> bool {
     match width {
         8 => i8::try_from(n).is_ok(),
         16 => i16::try_from(n).is_ok(),
@@ -253,6 +346,18 @@ fn binary(op: Binary, width: u8, l: &Value, r: &Value) -> Result<Value> {
         Less => l < r,
         LessEqual => l <= r,
         _ => {
+            if let (Value::Double(l), Value::Double(r)) = (l, r) {
+                let (l, r) = (crate::numeric::as_float(*l), crate::numeric::as_float(*r));
+                let f = match op {
+                    Add => l + r,
+                    Subtract => l - r,
+                    Multiply => l * r,
+                    Divide => l / r,
+                    Remainder => l % r,
+                    _ => unreachable!(),
+                };
+                return Ok(crate::numeric::double(f));
+            }
             let (Value::Integer(l), Value::Integer(r)) = (l, r) else {
                 bail!("native arithmetic requires integers")
             };
@@ -270,4 +375,44 @@ fn binary(op: Binary, width: u8, l: &Value, r: &Value) -> Result<Value> {
             return Ok(Value::Integer(n));
         }
     }))
+}
+
+pub(crate) fn add_fields(l: &Value, r: &Value) -> Result<Value> {
+    Ok(match (l, r) {
+        (Value::Null, v) | (v, Value::Null) => v.clone(),
+        (Value::Integer(l), Value::Integer(r)) => {
+            Value::Integer(l.checked_add(*r).context("integer sum overflow")?)
+        }
+        (Value::Decimal(l), Value::Decimal(r)) => {
+            Value::Decimal(l.checked_add(*r).context("decimal sum overflow")?)
+        }
+        (Value::Double(l), Value::Double(r)) => {
+            crate::numeric::double(crate::numeric::as_float(*l) + crate::numeric::as_float(*r))
+        }
+        (Value::Row(l), Value::Row(r)) if l.len() == r.len() => Value::Row(
+            l.iter()
+                .zip(r)
+                .map(|(l, r)| add_fields(l, r))
+                .collect::<Result<_>>()?,
+        ),
+        _ => bail!("invalid additive accumulator"),
+    })
+}
+fn scale_fields(v: &Value, w: i64) -> Result<Value> {
+    Ok(match v {
+        Value::Null => Value::Null,
+        Value::Integer(i) => Value::Integer(i.checked_mul(w).context("weighted integer overflow")?),
+        Value::Decimal(i) => Value::Decimal(
+            i.checked_mul(w.into())
+                .context("weighted decimal overflow")?,
+        ),
+        Value::Double(d) => crate::numeric::double(crate::numeric::as_float(*d) * w as f64),
+        Value::Row(fields) => Value::Row(
+            fields
+                .iter()
+                .map(|v| scale_fields(v, w))
+                .collect::<Result<_>>()?,
+        ),
+        _ => bail!("invalid weighted accumulator"),
+    })
 }

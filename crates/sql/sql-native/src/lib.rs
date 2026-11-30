@@ -1,13 +1,18 @@
 //! Ahead-of-time compilation of physical DBSP operators and their row kernels.
 //! The shared object owns both the native functions and their circuit manifest.
+mod builtin;
 mod circuit;
 #[cfg(feature = "dbsp-runtime")]
 pub mod engine;
 mod expression;
 mod functions;
+mod numeric;
 mod object;
 mod order;
+mod recursive;
+mod scalar;
 pub use functions::{Function, Kind, Layout};
+#[cfg(feature = "runtime")]
 pub mod runtime;
 
 use anyhow::{bail, Context, Result};
@@ -38,7 +43,8 @@ pub fn compile(circuit: Circuit, mut next: u64, library: &Path) -> Result<()> {
     let mut edit = feldera_sql_ir::CircuitEditor::new(circuit);
     let definitions = functions::prepare(&mut edit, &mut next)?;
     let (plan, kernels) = circuit::lower(edit.circuit(), &definitions)?;
-    let bytes = object::emit(plan, &kernels)?;
+    drop(edit);
+    let bytes = object::emit(plan, kernels)?;
     let object = dir.path().join("circuit.o");
     fs::write(&object, bytes)?;
     let output = dir.path().join("circuit.lib");

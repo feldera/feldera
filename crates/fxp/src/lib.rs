@@ -156,6 +156,13 @@ fn display_decimal(value: i128, s: usize, f: &mut std::fmt::Formatter) -> std::f
     f.pad_integral(value >= 0, "", unsafe { str::from_utf8_unchecked(&buf) })
 }
 
+/// Parse a fixed-point literal at a runtime-selected scale. Returns its unscaled
+/// coefficient, rounding halfway cases to even just like `Fixed::from_str`.
+pub fn parse_fixed_coefficient(s: &str, scale: u8) -> Result<i128, ParseDecimalError> {
+    let (value, exponent) = parse_decimal(s, i32::from(scale))?;
+    i128_mul_pow10_round_even(value, exponent).ok_or(ParseDecimalError::OutOfRange)
+}
+
 /// Parses decimal string `s` into `(sig,exp)`, representing `sig * 10**exp`.
 ///
 /// Adds `scale` to the returned exponent, which is just a convenience.

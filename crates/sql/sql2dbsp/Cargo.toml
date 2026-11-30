@@ -9,7 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-feldera-sql-native = { path = "../sql-native" }
+feldera-sql-native = { path = "../sql-native", default-features = false }
 feldera-sql-codegen = { path = "../sql-codegen" }
 feldera-sql-rel-model = { path = "../sql-rel-model" }
 feldera-sql-source = { path = "../sql-source" }

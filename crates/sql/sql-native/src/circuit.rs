@@ -25,13 +25,24 @@ pub struct Operator {
     pub operation: Operation,
 }
 #[derive(Debug, Serialize, Deserialize)]
+pub struct Aggregate {
+    pub(crate) incremental: bool,
+    pub(crate) zero: u32,
+    pub(crate) step: u32,
+    pub(crate) finish: u32,
+    pub(crate) combine: Vec<u8>,
+}
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Operation {
+    Recursive(crate::recursive::Recursion),
+    Aggregate(Aggregate),
     Input(String),
     Output(String),
     Alias,
     Map(u32),
     MapIndex(u32),
     Filter(u32),
+    FlatMap(u32),
     Join(u32),
     StreamJoin(u32),
     LeftJoin(u32),
@@ -96,15 +107,46 @@ pub(super) fn lower(
         let mut function =
             || kernel(n.edge("function")?).with_context(|| format!("lower {} {id:?}", n.class()));
         let operation = match n.operator_kind().context("expected a physical operator")? {
+            Op::Nested => Operation::Recursive(crate::recursive::lower(c, n, &mut kernel)?),
             Op::SourceMultiset => Operation::Input(n.relation_name("tableName")?.into()),
             Op::Sink => Operation::Output(n.relation_name("viewName")?.into()),
             Op::View | Op::Noop => Operation::Alias,
             Op::Map | Op::Deindex => Operation::Map(function()?),
             Op::MapIndex => Operation::MapIndex(function()?),
+            Op::FlatMap => Operation::FlatMap(function()?),
             Op::Filter => Operation::Filter(function()?),
             Op::Join => Operation::Join(function()?),
             Op::StreamJoin => Operation::StreamJoin(function()?),
             Op::LeftJoin => Operation::LeftJoin(function()?),
+            kind @ (Op::Aggregate | Op::StreamAggregate) => {
+                let fold = node(c, n.edge("function")?)?;
+                let group = node(c, fold.edge("semigroup")?)?;
+                let args = group.edges("typeArgs")?;
+                let (_, rules) = args.split_at(args.len() / 2);
+                ensure!(
+                    rules.len() * 2 == args.len(),
+                    "native aggregate semigroup arity"
+                );
+                let combine = rules
+                    .iter()
+                    .map(|id| {
+                        Ok(match crate::text(node(c, *id)?, "name")? {
+                            "MinSemigroup" => 0,
+                            "MaxSemigroup" => 1,
+                            "ConcatSemigroup" => 2,
+                            "DefaultSemigroup" => 3,
+                            name => bail!("unsupported native semigroup {name}"),
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Operation::Aggregate(Aggregate {
+                    incremental: kind == Op::Aggregate,
+                    zero: kernel(fold.edge("zero")?)?,
+                    step: kernel(fold.edge("increment")?)?,
+                    finish: kernel(fold.edge("postProcess")?)?,
+                    combine,
+                })
+            }
             Op::Sum => Operation::Sum,
             Op::AtomicSum => Operation::AtomicSum,
             Op::ChainAggregate => Operation::ChainAggregate {
