@@ -1,3 +1,4 @@
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,10 +24,12 @@ class BenchmarkReports(unittest.TestCase):
         self.reference.write_text('{"mir":{"s0":{"operation":"map","persistent_id":"a"},'
                                   '"s1":{"operation":"nested","outputs":[null],'
                                   '"s2":{"operation":"map"},"s3":{"operation":"sum","persistent_id":"b"}}}}')
-        self.assertEqual(dataflow_counts(self.reference), {
+        stream_ids = Counter()
+        self.assertEqual(dataflow_counts(self.reference, stream_ids=stream_ids), {
             "operators": 3, "operations": {"map": 2, "sum": 1},
             "operators_without_persistent_id": 1, "nested_circuits": 1,
         })
+        self.assertEqual(stream_ids, {("map", "a"): 1, ("sum", "b"): 1})
         self.reference.write_text('{"mir":{}}')
         self.assertEqual(dataflow_counts(self.reference)["operators"], 0)
         for text in ('{}', '{"mir":[]}', '{"mir":{},"mir":{}}'):

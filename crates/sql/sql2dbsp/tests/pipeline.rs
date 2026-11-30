@@ -178,41 +178,44 @@ fn independent_filters_share_a_narrow_source_and_preserve_their_reference_origin
         CREATE VIEW vb AS SELECT k, MIN(b) AS m FROM t WHERE allowed GROUP BY k;",
     )
     .unwrap();
-    let output = temp.path().join("gen2");
-    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
-        .arg("--emit-gen2")
-        .arg(&output)
-        .arg(sql)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let report = read_json(&output.join("dataflow.json"));
-    let mir = &report["mir"];
-    let shared = &mir["s1"];
-    assert_eq!(shared["operation"], "map");
-    assert_eq!(shared["inputs"][0]["node"], "s0");
-    assert_eq!(
-        shared["persistent_id"],
-        "23c2eed38f90e105b1d63e16c9d5230026821bbe53a1ab4d4f967187a9113f48"
-    );
-    for (stream, origins) in [
-        (
-            "s2",
-            serde_json::json!([{"final":2},{"final":3},{"partial":4}]),
-        ),
-        (
-            "s6",
-            serde_json::json!([{"final":2},{"final":6},{"final":7},{"partial":8}]),
-        ),
-    ] {
-        let index = &mir[stream];
-        assert_eq!(index["operation"], "flat_map_index");
-        assert_eq!(index["inputs"][0]["node"], "s1");
-        assert_eq!(index["calcite"]["seq"], origins);
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for mode in ["--emit-gen2", "--emit-rust-workspace"] {
+        let output = temp.path().join(mode);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"));
+        command.arg(mode);
+        if mode == "--emit-rust-workspace" {
+            command.arg("pipeline").arg(&runtime);
+        }
+        let result = command.arg(&output).arg(&sql).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report = read_json(&output.join("dataflow.json"));
+        let mir = &report["mir"];
+        let shared = &mir["s1"];
+        assert_eq!(shared["operation"], "map");
+        assert_eq!(shared["inputs"][0]["node"], "s0");
+        assert_eq!(
+            shared["persistent_id"],
+            "23c2eed38f90e105b1d63e16c9d5230026821bbe53a1ab4d4f967187a9113f48"
+        );
+        for (stream, origins) in [
+            (
+                "s2",
+                serde_json::json!([{"final":2},{"final":3},{"partial":4}]),
+            ),
+            (
+                "s6",
+                serde_json::json!([{"final":2},{"final":6},{"final":7},{"partial":8}]),
+            ),
+        ] {
+            let index = &mir[stream];
+            assert_eq!(index["operation"], "flat_map_index");
+            assert_eq!(index["inputs"][0]["node"], "s1");
+            assert_eq!(index["calcite"]["seq"], origins);
+        }
     }
 }
 

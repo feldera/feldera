@@ -110,7 +110,7 @@ fn optimize_classic(
         next,
     )?;
     let circuit = crate::sums::forward_unary_sums(circuit)?;
-    let circuit = crate::cse::share_for_emission(circuit, next)?;
+    let circuit = crate::cse::share_before_field_pruning(circuit, next)?;
     let circuit = narrow_snapshot_inputs(circuit, next, all_tables, &mut warnings)?;
     let expanded = expand_aggregates(circuit, next, "t_0")?;
     warnings.extend(expanded.warnings);
@@ -125,13 +125,11 @@ fn optimize_classic(
         warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
     }
     let circuit = crate::remove_identity_operators(circuit, next)?;
-    let (circuit, pulled) =
-        crate::pull_filters::optimize_filters(circuit, next, map_inputs::total_projection)?;
-    warnings.extend(pulled);
-    let circuit = map_inputs::fuse(circuit, next, all_tables, &mut warnings)?;
+    let circuit = project_filtered_inputs(circuit, next, all_tables, &mut warnings)?;
     let circuit = join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)
         .map_err(|e| Error::new(e.to_string()))?;
     let circuit = crate::balance_joins(circuit, next)?;
+    let circuit = crate::cse::share_for_emission(circuit, next)?;
     let circuit = fuse_unary_chains(circuit, next)?;
     let circuit = lower_functions(circuit, next, false, &mut warnings)?;
     let circuit = crate::remove_views(circuit, crate::ViewRemoval::All, next)?;
@@ -145,7 +143,24 @@ fn optimize_classic(
     Ok((circuit, warnings))
 }
 
+fn project_filtered_inputs(
+    circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    let circuit = input_usage::trim_filters_after(circuit, next, &[Op::SourceMultiset])?;
+    let circuit = crate::replace_projections::share_source_columns(circuit, next)?;
+    // Predicate pushdown can repeat a projection. Preserve errors in projections
+    // evaluated on rows that the pushed predicate would discard.
+    let (circuit, messages) =
+        crate::pull_filters::optimize_filters(circuit, next, map_inputs::total_projection)?;
+    warnings.extend(messages);
+    map_inputs::fuse(circuit, next, all_tables, warnings)
+}
+
 fn fuse_unary_chains(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    let circuit = crate::fanout::clone_total_filters(circuit, next, map_inputs::total_projection)?;
     if crate::chain_readers(&circuit)?.is_empty() {
         return Ok(circuit);
     }

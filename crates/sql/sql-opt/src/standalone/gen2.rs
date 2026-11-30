@@ -63,14 +63,7 @@ pub fn optimize_gen2(
     warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
     let circuit = crate::remove_deindex_operators(circuit, next)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
-    let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::SourceMultiset])?;
-    let circuit = crate::replace_projections::share_source_columns(circuit, next)?;
-    // A projected row is evaluated again after a pushed filter. Preserve
-    // evaluation of fallible expressions on rows rejected by the predicate.
-    let (circuit, pulled) =
-        crate::pull_filters::optimize_filters(circuit, next, super::map_inputs::total_projection)?;
-    warnings.extend(pulled);
-    let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
+    let circuit = super::project_filtered_inputs(circuit, next, true, &mut warnings)?;
     let filtered_join = circuit.operators().any(|(_, op)| {
         op.operator_kind() == Some(Op::Filter)
             && op.inputs().any(|port| {
@@ -88,8 +81,6 @@ pub fn optimize_gen2(
     };
     let circuit = crate::balance_joins(circuit, next)?;
     let circuit = crate::cse::share_for_emission(circuit, next)?;
-    let circuit =
-        crate::fanout::clone_total_filters(circuit, next, super::map_inputs::total_projection)?;
     let circuit = super::fuse_unary_chains(circuit, next)?;
     let circuit = super::join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)?;
     let circuit = lower_functions(circuit, next, true, &mut warnings)?;

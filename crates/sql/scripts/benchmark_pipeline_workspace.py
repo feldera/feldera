@@ -2,6 +2,7 @@
 """Compare direct Java with a linked standalone Rust workspace or Cranelift bundle."""
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,10 @@ def observations(args, trial, side, build, schema, steps):
 def compare_workspace_plans(trial):
     java = trial / "java/dataflow.json"
     rust = trial / "rust/rust/dataflow.json"
-    comparison = {"java": dataflow_counts(java), "rust": dataflow_counts(rust)}
+    java_ids, rust_ids = Counter(), Counter()
+    comparison = {"java": dataflow_counts(java, stream_ids=java_ids),
+                  "rust": dataflow_counts(rust, stream_ids=rust_ids)}
+    comparison["streams_with_matching_persistent_ids"] = (java_ids & rust_ids).total()
     try:
         compare_dataflow(java, rust)
         comparison["dataflow_equal"] = True

@@ -93,7 +93,9 @@ and snippets, after the builds finish.
 
 For a classic pair, `plan-comparison.json` records both physical operator
 histograms, recursive circuit counts, missing persistent IDs and the first
-difference between the profiler reports. Add `--require-matching-dataflow`
+difference between the profiler reports. It also counts streams with matching
+operator kinds and persistent IDs across both graphs, including recursive
+bodies. This count is independent of stream numbering. Add `--require-matching-dataflow`
 when the experiment requires identical plans, stream IDs and SQL origins.
 The build receipts also give the generated crate counts and executable sizes.
 Different code generators can give rustc different work even for identical plans.

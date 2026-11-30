@@ -157,7 +157,7 @@ class DataflowDifference(ValueError):
     """Two profiler reports describe different programs or physical graphs."""
 
 
-def dataflow_counts(path):
+def dataflow_counts(path, *, stream_ids=None):
     operations = Counter()
     nested = missing_ids = 0
     names = set()
@@ -183,7 +183,11 @@ def dataflow_counts(path):
                     pending.extend(value for key, value in entry.items() if key not in ("operation", "outputs"))
                 else:
                     operations[operation] += 1
-                    missing_ids += int(not entry.get("persistent_id"))
+                    stream_id = entry.get("persistent_id")
+                    if not stream_id:
+                        missing_ids += 1
+                    elif stream_ids is not None:
+                        stream_ids[operation, stream_id] += 1
     if not found_mir:
         raise ValueError(f"{path}: missing MIR section")
     return {"operators": sum(operations.values()), "operations": dict(sorted(operations.items())),
