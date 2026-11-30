@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -14,29 +15,35 @@ from run_determinism import classpath_digest
 from run_p2_runtime import create_test_project, file_hash
 
 
-def timed(command, log, *, stdout=None):
+def timed(command, log, *, stdout=None, env=None):
     start = time.perf_counter_ns()
-    subprocess.run(command, stdout=log if stdout is None else stdout, stderr=log, check=True)
+    subprocess.run(command, stdout=log if stdout is None else stdout, stderr=log, env=env, check=True)
     return time.perf_counter_ns() - start
 
 
-def warm_dependencies(target, directory):
+def build_environment(cache):
+    return {**os.environ, "CARGO_BUILD_BUILD_DIR": str(cache.resolve()), "CARGO_INCREMENTAL": "0"}
+
+
+def warm_dependencies(cache, directory):
     directory.mkdir()
     create_test_project(directory, "handles_dependencies")
     (directory / "src" / "lib.rs").touch()
     with (directory / "cargo.log").open("xb") as log:
         subprocess.run(["cargo", "build", "--release", "--offline", "--locked", "--lib",
-                        "--manifest-path", directory / "Cargo.toml", "--target-dir", target],
-                       stdout=log, stderr=log, check=True)
+                        "--manifest-path", directory / "Cargo.toml", "--target-dir", directory / "target"],
+                       stdout=log, stderr=log, env=build_environment(cache), check=True)
 
 
-def link(directory, package, target):
+def link(directory, package, cache):
     manifest = (directory / "Cargo.toml").resolve()
+    target = (directory / "target").resolve()
     messages = directory / "cargo.jsonl"
     with messages.open("xb") as records, (directory / "cargo.log").open("xb") as log:
         elapsed = timed(["cargo", "build", "--release", "--offline", "--locked", "--bin", package,
                          "--manifest-path", manifest, "--target-dir", target,
-                         "--message-format=json-render-diagnostics"], log, stdout=records)
+                         "--message-format=json-render-diagnostics"], log, stdout=records,
+                        env=build_environment(cache))
     built = set()
     dependencies = 0
     executable = None
@@ -53,7 +60,8 @@ def link(directory, package, target):
                     executable = Path(record["executable"])
             elif not record["fresh"]:
                 dependencies += 1
-    if built != {"lib", "bin"} or executable is None or not executable.is_file():
+    if (built != {"lib", "bin"} or executable is None or not executable.is_file()
+            or not executable.is_relative_to(target)):
         raise ValueError(f"Incomplete build of {package}")
     return {"link_cycle_ns": elapsed, "rebuilt_dependencies": dependencies,
             "executable": str(executable), "lock_sha256": file_hash(directory / "Cargo.lock")}
