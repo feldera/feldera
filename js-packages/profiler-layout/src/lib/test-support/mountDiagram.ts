@@ -159,15 +159,35 @@ let mountedCy: any
  *  and until it makes the layer textures, cytoscape draws from the element textures. No timer
  *  requests a redraw when the 250 ms end, so the canvas can keep either picture. When `getLayers`
  *  returns null, cytoscape draws from the element textures, as it does at a high zoom. The names are
- *  from cytoscape 3.35. */
+ *  from cytoscape 3.35.
+ *
+ *  So the pixel tests do not cover the layer textures, which the application draws from below zoom
+ *  3.99. A bug that shows only in the layer textures does not fail these tests. */
 // biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
 const adoptCy = (cy: any) => {
-  const layerCache = cy.renderer().data.lyrTxrCache
-  if (typeof layerCache.getLayers !== 'function') {
-    throw new Error('cytoscape has no `getLayers` to override: update `adoptCy` for this version')
-  }
-  layerCache.getLayers = () => null
+  checkRendererInternals(cy)
+  cy.renderer().data.lyrTxrCache.getLayers = () => null
   mountedCy = cy
+}
+
+/** Throw an error that names each internal that `adoptCy` or `settle` uses and that the renderer of
+ *  `cy` lacks. A cytoscape upgrade can rename these internals. Without this check, a missing one
+ *  gives a `TypeError` or a flaky test. */
+// biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
+const checkRendererInternals = (cy: any) => {
+  const data = cy.renderer().data
+  const required: Array<[string, unknown]> = [['lyrTxrCache.getLayers', data.lyrTxrCache?.getLayers]]
+  for (const name of ['eleTxrCache', 'lblTxrCache', 'slbTxrCache', 'tlbTxrCache']) {
+    for (const method of ['onDequeue', 'offDequeue', 'getElementQueue']) {
+      required.push([`${name}.${method}`, data[name]?.[method]])
+    }
+  }
+  const missing = required.filter(([, value]) => typeof value !== 'function').map(([name]) => name)
+  if (missing.length > 0) {
+    throw new Error(
+      `the cytoscape renderer has no ${missing.join(', ')}: update the test harness in mountDiagram.ts`
+    )
+  }
 }
 
 /** When an element has no texture at the right resolution, cytoscape can draw it from a texture at
@@ -181,6 +201,11 @@ const adoptCy = (cy: any) => {
  *  redraws time to start, for example the redraw after a background image loads. */
 const QUIET_FRAMES = 2
 const QUIET_FRAME_INTERVAL_MS = 120
+/** How long `settle` waits while each frame draws or waits for a requested redraw. Shorter than the
+ *  15 s that vitest gives a browser test, so that a `settle` that never ends fails with its own
+ *  error. If a slow machine hits this deadline, increasing it does not make the tests less
+ *  reliable. */
+const SETTLE_DEADLINE_MS = 8_000
 
 const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve))
 
@@ -203,8 +228,12 @@ const boxesIntersect = (a: Box, b: Box) =>
 
 /** Wait until the diagram has reacted to the test and cytoscape has drawn the result with its final
  *  textures. Cytoscape draws on animation frames. A busy machine can delay a frame past any fixed
- *  timeout, and a pixel probe then reads the previous frame. */
-export const settle = async () => {
+ *  timeout, and a pixel probe then reads the previous frame.
+ *
+ *  Throws when each frame for `deadlineMs` draws or waits for a requested redraw, for example when
+ *  a test leaves an animation running. A frame that waits only for queued textures starts this time
+ *  again, because on a busy machine cytoscape can leave textures in the queue for many seconds. */
+export const settle = async (deadlineMs = SETTLE_DEADLINE_MS) => {
   if (!mountedCy) {
     await new Promise((resolve) => setTimeout(resolve, 150))
     return
@@ -237,6 +266,7 @@ export const settle = async () => {
   try {
     // Cytoscape requests its frame callback during the previous frame, so its callback runs before
     // this one. A draw thus emits `render` before this frame callback runs.
+    let hangStart = performance.now()
     let quietFrames = 0
     let lastQuietFrame = Number.NEGATIVE_INFINITY
     while (quietFrames < QUIET_FRAMES) {
@@ -244,6 +274,13 @@ export const settle = async () => {
       await nextFrame()
       const now = performance.now()
       const isQueued = caches.some((cache) => cache.getElementQueue().size() > 0)
+      if (!(hasDrawn || isRedrawPending)) {
+        hangStart = now
+      } else if (now - hangStart > deadlineMs) {
+        throw new Error(
+          `settle: cytoscape did not settle in ${deadlineMs} ms (hasDrawn=${hasDrawn}, isRedrawPending=${isRedrawPending}, isQueued=${isQueued})`
+        )
+      }
       if (hasDrawn || isRedrawPending || isQueued) {
         quietFrames = 0
         lastQuietFrame = Number.NEGATIVE_INFINITY
