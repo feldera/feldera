@@ -1,6 +1,7 @@
 """Exercise a linked pipeline through its HTTP input and file output connectors."""
 
 from contextlib import ExitStack
+from decimal import Decimal
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,27 @@ import uuid
 DEFAULT_REPLAY_CLOCK = "2024-07-16T00:00:00Z"
 
 
+def read_records(text):
+    return json.loads(text, parse_float=Decimal)
+
+
+def record_json(value):
+    """Keep decimal digits and JSON types intact in inputs, transcripts and comparisons."""
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k) + ":" + record_json(value[k]) for k in sorted(value)) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(record_json, value)) + "]"
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Non-finite JSON decimal")
+        if value.is_zero():
+            return "0"
+        # Avoid Decimal.normalize(), which rounds to the current context's precision.
+        number = format(value, "f")
+        return (number.rstrip("0").rstrip(".") or "0") if "." in number else number
+    return json.dumps(value, allow_nan=False)
+
+
 def checked_rows(rows, columns):
     if columns is not None:
         if not isinstance(columns, list) or not columns or not all(isinstance(c, str) for c in columns):
@@ -23,14 +45,27 @@ def checked_rows(rows, columns):
             [(operation, record)] = update.items()
             projected.append({operation: {column: record[column] for column in columns}})
         rows = projected
-    return sorted(rows, key=lambda row: json.dumps(row, sort_keys=True))
+    return sorted(rows, key=record_json)
+
+
+def check_step(index, step, rows, names):
+    columns = step.get("expected_columns", {})
+    if set(columns) - step["expected"].keys():
+        raise ValueError(f"Replay step {index} selects columns for a view without expected updates")
+    if set(rows) != set(names):
+        raise ValueError(f"Replay step {index} produced different output views")
+    for name in names:
+        actual = checked_rows(rows[name], columns.get(name))
+        expected = checked_rows(step["expected"].get(name, []), None)
+        if record_json(actual) != record_json(expected):
+            raise ValueError(f"Replay step {index} for {name} produced {actual}, expected {expected}")
 
 
 def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLOCK):
     if timeout <= 0:
         raise ValueError("Pipeline replay timeout must be positive")
     directory.mkdir()
-    steps = json.loads(fixture.read_bytes())
+    steps = read_records(fixture.read_bytes())
     if not steps or not any(rows for step in steps for rows in step["expected"].values()):
         raise ValueError("A replay must exercise at least one observable output change")
     names = sorted({name for step in steps for name in step["expected"]})
@@ -81,22 +116,15 @@ def replay(executable, fixture, directory, timeout=120, clock=DEFAULT_REPLAY_CLO
             files = {name: stack.enter_context(path.open()) for name, path in paths.items()}
             for index, step in enumerate(steps):
                 table = quote(step["table"], safe="")
-                body = json.dumps(step["changes"]).encode()
+                body = record_json(step["changes"]).encode()
                 token = request(f"/ingress/{table}?format=json&array=true&update_format=insert_delete", body)["token"]
                 status = "/completion_status?" + urlencode({"token": token})
                 wait_for(lambda: request(status)["status"] == "complete")
-                rows = {name: checked_rows([json.loads(line) for line in stream], None)
+                rows = {name: checked_rows([read_records(line) for line in stream], None)
                         for name, stream in files.items()}
                 transcript.append(rows)
-                (directory / "transcript.json").write_text(json.dumps(transcript, indent=2) + "\n")
-                columns = step.get("expected_columns", {})
-                if set(columns) - step["expected"].keys():
-                    raise ValueError(f"Replay step {index} selects columns for a view without expected updates")
-                for name in names:
-                    actual = checked_rows(rows[name], columns[name]) if name in columns else rows[name]
-                    expected = checked_rows(step["expected"].get(name, []), None)
-                    if actual != expected:
-                        raise ValueError(f"Replay step {index} for {name} produced {actual}, expected {expected}")
+                (directory / "transcript.json").write_text(record_json(transcript) + "\n")
+                check_step(index, step, rows, names)
         finally:
             proc.terminate()
             try:

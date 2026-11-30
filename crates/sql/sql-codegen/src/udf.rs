@@ -1,21 +1,28 @@
 //! Forward external SQL functions to the implementation in the pipeline's udf module.
 use crate::{identifier, node, text, types::rust_type};
-use feldera_sql_ir::{Circuit, Error};
+use feldera_sql_ir::{Circuit, Error, Node};
 use std::fmt::Write;
 
 const HEADER: &str = include_str!("stubs-header.txt");
 
-pub fn udf_stubs(circuit: &Circuit) -> Result<String, Error> {
-    let mut out = HEADER.to_owned();
+pub(super) fn external_functions(circuit: &Circuit) -> Result<Vec<&Node>, Error> {
+    let mut functions = Vec::new();
     for id in circuit.root().edges("declarations")? {
         let item = node(circuit, node(circuit, id)?.edge("item")?)?;
         if item.class() != "DBSPFunctionItem" {
             continue;
         }
         let function = node(circuit, item.edge("function")?)?;
-        if function.field("body").is_some() {
-            continue;
+        if function.field("body").is_none() {
+            functions.push(function);
         }
+    }
+    Ok(functions)
+}
+
+pub fn udf_stubs(circuit: &Circuit) -> Result<String, Error> {
+    let mut out = HEADER.to_owned();
+    for function in external_functions(circuit)? {
         let name = identifier(text(function, "name")?)?;
         let mut args = Vec::new();
         let mut params = Vec::new();

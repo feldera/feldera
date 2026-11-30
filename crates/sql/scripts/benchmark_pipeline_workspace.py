@@ -11,7 +11,7 @@ import time
 
 from benchmark_classic_build import build
 from compile_bound_gen2 import CompilationProfile
-from replay_pipeline import DEFAULT_REPLAY_CLOCK, replay
+from replay_pipeline import DEFAULT_REPLAY_CLOCK, record_json, replay
 from run_determinism import classpath_digest, file_digest
 
 
@@ -84,7 +84,7 @@ def benchmark(args):
                        for side in order]
         if schemas["java"] != schemas["rust"]:
             raise ValueError(f"Public schemas differ. See {trial}")
-        if transcripts[0] != transcripts[1]:
+        if record_json(transcripts[0]) != record_json(transcripts[1]):
             raise ValueError(f"Runtime output differs. See {trial}")
         records.append({"order": order, "builds": builds})
         write_record(trial / "verified.json", records[-1])

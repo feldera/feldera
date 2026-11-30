@@ -110,6 +110,23 @@ The benchmark records elapsed time, peak compiler RSS, and the library path,
 size, and SHA-256. Loading the library and starting DBSP are separate operations.
 For direct compilation, run `sql2dbsp --emit-native LIBRARY FILE`.
 
+To compile SQL, link its external Rust functions, and run the same transactions
+as the multi-crate pipeline benchmark, provide the workload's UDF source
+and Cargo dependencies. The replay holds `NOW()` at the same instant on both
+sides. Use the Java pipeline's replay transcript to compare all output fields,
+including fields omitted from a fixture's projected expectations.
+
+```sh
+python3 crates/sql/scripts/benchmark_native_pipeline.py --source "$SQL" "$RESULTS" \
+    --driver target/release/sql2dbsp --udf "$UDF_DIR/udf.rs" --udf-toml "$UDF_DIR/udf.toml" \
+    --build-target "$CARGO_CACHE" --replay "$REPLAY" --reference-transcript "$JAVA_TRANSCRIPT"
+```
+
+`build.json` records SQL-to-library and SQL-through-host-link times. A successful
+replay writes `verified.json` and the complete row changes in `transcript.json`.
+To rerun transactions against the same compiled circuit, replace `--source "$SQL"`
+with `--bundle "$RESULTS/bundle"` and choose a fresh output directory.
+
 ## Repeated Nexmark queries, 2026-11-29
 
 Each copy declares three independent input tables and runs Q1, Q2, Q3, Q4,

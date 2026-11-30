@@ -4,6 +4,8 @@
 mod declarations;
 mod expression;
 mod handles;
+mod native_udf;
+pub use native_udf::native_udf_bindings;
 pub use handles::{rust_handles, workspace::compile as compile_workspace};
 mod table_ids;
 pub use table_ids::annotate_table_ids;

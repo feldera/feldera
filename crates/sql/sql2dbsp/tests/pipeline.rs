@@ -6,6 +6,42 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn native_bundle_publishes_the_library_schema_and_typed_udf_calls_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("external.sql");
+    fs::write(&sql, "CREATE FUNCTION f(x BIGINT NOT NULL) RETURNS INT NOT NULL; CREATE TABLE t(i BIGINT NOT NULL); CREATE VIEW v AS SELECT f(i) AS n FROM t;").unwrap();
+    let bundle = temp.path().join("bundle");
+    let compile = || {
+        Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-native-bundle")
+            .arg(&bundle)
+            .arg(&sql)
+            .output()
+            .unwrap()
+    };
+    let result = compile();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let library = bundle.join(format!("circuit.{}", std::env::consts::DLL_EXTENSION));
+    assert!(library.metadata().unwrap().len() > 0);
+    assert!(read_json(&bundle.join("schema.json"))["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|view| view["name"] == "v"));
+    let bindings = fs::read_to_string(bundle.join("udf_bindings.rs")).unwrap();
+    assert!(bindings.contains("crate::udf::f(<i64 as UdfValue>::decode(arg0)?)"));
+    assert!(!compile().status.success());
+    assert_eq!(
+        fs::read_to_string(bundle.join("udf_bindings.rs")).unwrap(),
+        bindings
+    );
+}
+
+#[test]
 fn gen2_indexes_cast_errors_within_their_operator() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("casts.sql");

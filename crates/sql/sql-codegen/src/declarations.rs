@@ -50,14 +50,7 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
     let mut out = String::new();
     let mut tuple_definitions = BTreeMap::new();
     for width in tuples.into_iter().filter(|&n| n > 10) {
-        let params = parameters("T", width);
-        tuple_definitions.insert(
-            width,
-            format!(
-                "feldera_macros::declare_tuple! {{ Tup{width}<{}> }}\n",
-                params.join(", ")
-            ),
-        );
+        tuple_definitions.insert(width, declare_tuple(width));
     }
     for width in groups {
         semigroup(&mut out, width);
@@ -69,6 +62,13 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
         source: out,
         tuples: tuple_definitions,
     })
+}
+
+pub(super) fn declare_tuple(width: usize) -> String {
+    format!(
+        "feldera_macros::declare_tuple! {{ Tup{width}<{}> }}\n",
+        parameters("T", width).join(", ")
+    )
 }
 
 fn parameters(prefix: &str, width: usize) -> Vec<String> {

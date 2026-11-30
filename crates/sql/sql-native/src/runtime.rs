@@ -1,4 +1,5 @@
 //! Load the machine code and retain ownership of its library throughout execution.
+pub mod udf;
 use crate::{circuit::ABI, Binary, CircuitPlan, Primitive, Value};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use libloading::Library;

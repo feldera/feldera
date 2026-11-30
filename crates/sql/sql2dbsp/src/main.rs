@@ -2,6 +2,7 @@
 
 mod checkpoint;
 mod gen2_output;
+mod native_output;
 use sql2dbsp::diagnostics;
 #[cfg(unix)]
 mod hybrid;
@@ -22,6 +23,7 @@ const USAGE: &str =
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] (--emit-s1 | --bind-submissions | --preview | --schema) FILE
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --emit-native LIBRARY FILE
+       sql2dbsp --emit-native-bundle NEW_DIR FILE
        sql2dbsp [-i] --emit-rust-handles FILE
        sql2dbsp --emit-rust-workspace CRATE RUNTIME_PATH NEW_DIR FILE
        sql2dbsp --emit-gen2 NEW_DIR FILE
@@ -87,6 +89,7 @@ enum Command<'a> {
     CompileWorkspace(WorkspaceOutput<'a>, &'a OsStr),
     CompileGen2(&'a OsStr),
     CompileNative(&'a OsStr),
+    CompileNativeBundle(&'a OsStr),
     UdfStubs,
     SqlFunctions,
     RustHandles,
@@ -185,6 +188,9 @@ impl<'a> Command<'a> {
             )),
             [mode, library, file] if mode == "--emit-native" => {
                 Some((Self::CompileNative(library), file))
+            }
+            [mode, directory, file] if mode == "--emit-native-bundle" => {
+                Some((Self::CompileNativeBundle(directory), file))
             }
             [mode, state, file] if mode == "--insert-limiters" => {
                 Some((Self::Limiters(state), file))
@@ -399,6 +405,7 @@ impl<'a> Command<'a> {
                 )?;
             }
             Self::CompileNative(_)
+            | Self::CompileNativeBundle(_)
             | Self::CompileRust(_)
             | Self::CompileWorkspace(..)
             | Self::CompileGen2(_)
@@ -411,6 +418,9 @@ impl<'a> Command<'a> {
                 }
                 if matches!(self, Self::CompileRust(true)) {
                     mode.profile = SqlProfile::Incremental;
+                }
+                if matches!(self, Self::CompileNativeBundle(_)) {
+                    mode.profile = SqlProfile::Pipeline;
                 }
                 if let Self::CompileWorkspace(workspace, _) = self {
                     mode.profile = SqlProfile::Pipeline;
@@ -429,6 +439,10 @@ impl<'a> Command<'a> {
                     return Ok(ExitCode::SUCCESS);
                 }
                 let (circuit, next) = lowered.into_circuit();
+                if let Self::CompileNativeBundle(directory) = self {
+                    native_output::bundle(circuit, next, Path::new(directory))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 if let Self::CompileWorkspace(workspace, directory) = self {
                     feldera_sql_codegen::compile_workspace(
                         circuit,
