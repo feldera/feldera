@@ -57,20 +57,15 @@ pub(super) fn expressions(
     program: &Program,
     root: u32,
 ) -> Result<&[feldera_sql_rel_model::expressions::ExprId], Error> {
-    let mut uses = program
-        .expressions
-        .relation_uses
-        .iter()
-        .filter(|u| u.relation == root);
-    let usage = uses
-        .next()
-        .ok_or_else(|| Error("missing relation expressions".into()))?;
-    if uses.any(|u| u.roots != usage.roots) {
-        return Err(Error(
-            "relation has differing expressions across environments".into(),
-        ));
-    }
-    Ok(&usage.roots)
+    // Binding numbers and sorts relation uses by relation ID. A detached
+    // checkpoint may use a different order or several evaluation environments.
+    // Program validation checks that all uses of a relation have the same roots.
+    let uses = &program.expressions.relation_uses;
+    uses.get(root as usize)
+        .filter(|site| site.relation == root)
+        .or_else(|| uses.iter().find(|site| site.relation == root))
+        .map(|site| site.roots.as_slice())
+        .ok_or_else(|| Error("missing relation expressions".into()))
 }
 
 /// Java compiles a view's relational inputs before its outer projection.
@@ -284,7 +279,19 @@ pub(super) fn input_schema(
     else {
         return Err(Error("expected a relational row type".into()));
     };
+    // Intermediate rows use the view's source position for field layout.
+    // The SQL text already belongs to the view and is never emitted for these rows.
+    let diagnostic = feldera_sql_rel_model::operators::DiagnosticSource {
+        origin: output.diagnostic.origin.clone(),
+        text: String::new(),
+        internal_text: String::new(),
+        empty: output.diagnostic.empty,
+    };
     Ok(CatalogSchema {
+        source: output.source,
+        name: output.name.clone(),
+        properties: output.properties.clone(),
+        values: output.values,
         columns: columns
             .iter()
             .enumerate()
@@ -295,7 +302,7 @@ pub(super) fn input_schema(
                 },
                 index: i as u32,
                 ty: field.ty,
-                diagnostic: output.diagnostic.clone(),
+                diagnostic: diagnostic.clone(),
                 primary_key: false,
                 unused: false,
                 lateness: None,
@@ -303,7 +310,7 @@ pub(super) fn input_schema(
                 default_position: None,
             })
             .collect(),
-        ..output.clone()
+        diagnostic,
     })
 }
 

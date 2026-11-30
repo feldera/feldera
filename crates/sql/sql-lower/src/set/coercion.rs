@@ -23,8 +23,15 @@ struct InputCast {
     position: Option<Value>,
     tuple: Value,
     fields: Vec<ParameterField>,
-    changed: Vec<bool>,
+    casts: Vec<FieldCast>,
     requires_nonnull: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldCast {
+    Identity,
+    Scalar,
+    Array,
 }
 
 impl SetCoercions {
@@ -96,10 +103,13 @@ impl SetCoercions {
         // Tuple-cast reduction allocates one parameter for each component caster.
         *name += 1 + input.fields.len() as u64;
         let mut fields = Vec::with_capacity(input.fields.len());
-        for (i, changed) in input.changed.iter().enumerate() {
+        for (i, cast_kind) in input.casts.iter().enumerate() {
             let mut field = parameter.read_cast_field(ids, i)?;
-            if *changed {
-                let mut cast = ids.node("DBSPCastExpression", &position);
+            if let Some(mut cast) = match cast_kind {
+                FieldCast::Identity => None,
+                FieldCast::Array => Some(ids.generated("DBSPCastExpression")),
+                FieldCast::Scalar => Some(ids.node("DBSPCastExpression", &position)),
+            } {
                 cast["type"] = self.target_fields[i].clone();
                 cast["source"] = field;
                 cast["safe"] = "SqlUnsafe".into();
@@ -171,28 +181,31 @@ impl InputCast {
         stream: &Stream,
         graph: &Circuit,
     ) -> Result<Option<Self>, Error> {
-        let mut changed = Vec::with_capacity(schema.columns.len());
+        let mut casts = Vec::with_capacity(schema.columns.len());
         let mut requires_nonnull = Vec::new();
         for (i, (input, output)) in schema.columns.iter().zip(&target.columns).enumerate() {
             let a = &types.types[input.ty.0 as usize];
             let b = &types.types[output.ty.0 as usize];
             if a.kind != b.kind
                 || a.nullable != b.nullable
-                    && matches!(
-                        a.kind,
-                        TypeKind::Array { .. } | TypeKind::Map { .. } | TypeKind::Row { .. }
-                    )
+                    && matches!(a.kind, TypeKind::Map { .. } | TypeKind::Row { .. })
             {
                 return Err(Error(
                     "set operand requires a structural or scalar type conversion".into(),
                 ));
             }
-            changed.push(a.nullable != b.nullable);
+            casts.push(if a.nullable == b.nullable {
+                FieldCast::Identity
+            } else if matches!(a.kind, TypeKind::Array { .. }) {
+                FieldCast::Array
+            } else {
+                FieldCast::Scalar
+            });
             if a.nullable && !b.nullable {
                 requires_nonnull.push(i);
             }
         }
-        if !changed.contains(&true) {
+        if casts.iter().all(|cast| *cast == FieldCast::Identity) {
             return Ok(None);
         }
         let layout = RowLayout::new(schema, types)?;
@@ -210,7 +223,7 @@ impl InputCast {
             _ => Err(Error("expected an inner type node".into())),
         };
         let columns = node(element)?.edges("tupFields")?;
-        if columns.len() != changed.len() {
+        if columns.len() != casts.len() {
             return Err(Error("set input tuple differs from its schema".into()));
         }
         let fields = columns
@@ -237,7 +250,7 @@ impl InputCast {
             position,
             tuple: inner(element)?,
             fields,
-            changed,
+            casts,
             requires_nonnull,
         }))
     }

@@ -109,11 +109,8 @@ pub(super) fn lower(
             .map(|c| c.ty)
             .ne(schema.columns.iter().map(|c| c.ty))
     });
-    let graph = (distinct_inputs || needs_cast)
-        .then(|| Circuit::from_json(checkpoint["circuit"].clone()))
-        .transpose()?;
     let multiplicities = if distinct_inputs {
-        stream_multiplicities(graph.as_ref().expect("distinct inputs require a circuit"))?
+        stream_multiplicities(&Circuit::from_json(checkpoint["circuit"].clone())?)?
     } else {
         Multiplicities::new()
     };
@@ -121,13 +118,23 @@ pub(super) fn lower(
         .as_u64()
         .ok_or_else(|| Error("missing generated name counter".into()))?;
     let coercions = if needs_cast {
+        let ports = inputs
+            .iter()
+            .map(|input| {
+                input
+                    .operator
+                    .as_u64()
+                    .ok_or_else(|| Error("missing set input operator".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fragment = ids.operators.fragment(&checkpoint["circuit"], &ports, [])?;
         Some(SetCoercions::new(
             program,
             ids,
             schema,
             &schemas,
             &inputs,
-            graph.as_ref().expect("coercions require a circuit"),
+            fragment.editor.circuit(),
         )?)
     } else {
         None

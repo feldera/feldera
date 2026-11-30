@@ -378,7 +378,9 @@ impl<'a> Command<'a> {
                         (request.bind()?, feldera_sql_lower::Input::Checkpoint)
                     }
                 };
-                let circuit = feldera_sql_lower::lower_program(&program, input, producer, runtime)?;
+                let circuit =
+                    feldera_sql_lower::lower_to_circuit(&program, input, producer, runtime)?;
+                drop(program);
                 write_json(&mut output, &circuit)?;
             }
             Self::Checkpoint(kind) => write_json(&mut output, &kind.emit(source)?)?,

@@ -36,6 +36,54 @@ mod tests {
     use feldera_sql_rel_model::operators::{FunctionBody, OperatorObject};
 
     #[test]
+    fn computed_timestamps_and_array_set_coercions_stream_their_casts() {
+        for (sql, operand, generated) in [
+            (
+                "CREATE TABLE t(a TIMESTAMP, b TIMESTAMP, f BOOLEAN);
+              CREATE VIEW v AS SELECT CAST(CASE WHEN f THEN a ELSE b END AS DATE) AS d FROM t;",
+                "DBSPIfExpression",
+                false,
+            ),
+            (
+                "CREATE TABLE t(a INT ARRAY NOT NULL, b INT ARRAY);
+              CREATE VIEW v AS SELECT a FROM t UNION ALL SELECT b FROM t;",
+                "DBSPCloneExpression",
+                true,
+            ),
+            (
+                "CREATE TABLE t(a INT ARRAY ARRAY NOT NULL, b INT ARRAY ARRAY);
+              CREATE VIEW v AS SELECT a FROM t UNION ALL SELECT b FROM t;",
+                "DBSPCloneExpression",
+                true,
+            ),
+        ] {
+            let program = feldera_sql_binder::bind_sql("casts".into(), sql).unwrap();
+            let lowered = feldera_sql_lower::lower_to_circuit(
+                &program,
+                feldera_sql_lower::Input::Sql(None),
+                "test",
+                "test",
+            )
+            .unwrap();
+            let checkpoint = serde_json::to_value(&lowered).unwrap();
+            let circuit = &checkpoint["circuit"];
+            assert_eq!(circuit, &lowered.circuit.to_json());
+            let operators = circuit["allOperators"].as_array().unwrap();
+            assert!(
+                operators
+                    .iter()
+                    .filter(|op| op["class"] == "DBSPMapOperator")
+                    .any(|op| {
+                        let cast = &op["function"]["body"]["fields"][0];
+                        cast["class"] == "DBSPCastExpression"
+                            && cast["source"]["class"] == operand
+                            && (cast["sourceEmpty"] == true) == generated
+                    })
+            );
+        }
+    }
+
+    #[test]
     fn datetime_intervals_preserve_their_qualifier_and_quoted_view_name() {
         use feldera_sql_rel_model::{
             expression_objects::ObjectKind,

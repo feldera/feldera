@@ -3,7 +3,7 @@
 //! compilation's singleton types, even when earlier views are unrelated.
 
 use crate::{
-    edit::singleton_entry, wire, Circuit, CircuitEditor, Error, Field, Node, NodeClass, NodeId,
+    Circuit, CircuitEditor, Error, Field, Node, NodeClass, NodeId, edit::singleton_entry, wire,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -13,8 +13,28 @@ use std::collections::HashMap;
 pub struct AppendIndex {
     declarations: usize,
     operators: usize,
-    nodes: wire::Arena,
+    owners: HashMap<NodeId, Member>,
+    last_outer: u64,
+    last_inner: Option<u64>,
+    singleton_nodes: wire::Arena,
     singletons: HashMap<(crate::TypeKind, bool), NodeId>,
+}
+
+/// Inline definitions belong to one top-level wire member. Fragments usually
+/// read only a few members, even when the circuit has millions of definitions.
+#[derive(Clone, Copy)]
+enum Member {
+    Declaration(usize),
+    Operator(usize),
+}
+
+impl Member {
+    fn get(self, circuit: &Value) -> &Value {
+        match self {
+            Self::Declaration(i) => &circuit["declarations"][i],
+            Self::Operator(i) => &circuit["allOperators"][i],
+        }
+    }
 }
 
 /// The base identifies definitions already owned by the enclosing circuit.
@@ -46,23 +66,58 @@ impl AppendIndex {
         };
         let declarations = suffix("declarations", self.declarations)?;
         let operators = suffix("allOperators", self.operators)?;
-        let mut added = wire::Arena::new();
-        for member in declarations.iter().chain(operators) {
+        let members = (self.declarations..)
+            .zip(declarations)
+            .map(|(i, value)| (Member::Declaration(i), value))
+            .chain(
+                (self.operators..)
+                    .zip(operators)
+                    .map(|(i, value)| (Member::Operator(i), value)),
+            );
+        for (owner, member) in members {
+            let mut added = wire::Arena::new();
             wire::read(member.clone(), true, &mut added, 2)?;
+            for (id, node) in added {
+                if self.owners.insert(id, owner).is_some() {
+                    return Err(Error::new(format!("duplicate circuit node {id:?}")));
+                }
+                match id {
+                    NodeId::Outer(n) => self.last_outer = self.last_outer.max(n),
+                    NodeId::Inner(n) => self.last_inner = Some(n.max(self.last_inner.unwrap_or(0))),
+                }
+                if let Some((key, _)) = singleton_entry((&id, &node)) {
+                    self.singletons
+                        .entry(key)
+                        .and_modify(|old| *old = (*old).max(id))
+                        .or_insert(id);
+                    self.singleton_nodes.insert(id, node);
+                }
+            }
         }
-        if let Some(id) = added.keys().find(|id| self.nodes.contains_key(id)) {
-            return Err(Error::new(format!("duplicate circuit node {id:?}")));
-        }
-        for (key, id) in added.iter().filter_map(singleton_entry) {
-            self.singletons
-                .entry(key)
-                .and_modify(|old| *old = (*old).max(id))
-                .or_insert(id);
-        }
-        self.nodes.extend(added);
         self.declarations += declarations.len();
         self.operators += operators.len();
         Ok(())
+    }
+
+    fn load<'a>(
+        &'a self,
+        circuit: &Value,
+        id: NodeId,
+        members: &'a mut wire::Arena,
+    ) -> Result<&'a Node, Error> {
+        if let Some(node) = self.singleton_nodes.get(&id) {
+            return Ok(node);
+        }
+        if !members.contains_key(&id) {
+            let owner = self
+                .owners
+                .get(&id)
+                .ok_or_else(|| Error::new(format!("missing circuit definition {id:?}")))?;
+            wire::read(owner.get(circuit).clone(), true, members, 2)?;
+        }
+        members
+            .get(&id)
+            .ok_or_else(|| Error::new(format!("definition {id:?} moved after indexing")))
     }
 
     /// Build a fragment over the numbered input operators, importing any fresh
@@ -81,7 +136,7 @@ impl AppendIndex {
                 .ok_or_else(|| Error::new("missing circuit id"))?,
         );
         let (extra, roots) = Circuit::read_inner_roots(types)?;
-        if let Some(id) = extra.keys().find(|id| self.nodes.contains_key(id)) {
+        if let Some(id) = extra.keys().find(|id| self.owners.contains_key(id)) {
             return Err(Error::new(format!(
                 "additional type reuses circuit node {id:?}"
             )));
@@ -94,16 +149,14 @@ impl AppendIndex {
             }
         }
         let mut nodes = wire::Arena::new();
+        let mut members = wire::Arena::new();
         let mut ports = Vec::new();
         for &input in inputs {
             let id = NodeId::Outer(input);
             if nodes.contains_key(&id) {
                 continue;
             }
-            let operator = self
-                .nodes
-                .get(&id)
-                .ok_or_else(|| Error::new("unknown input operator"))?;
+            let operator = self.load(circuit, id, &mut members)?;
             let kind = operator
                 .operator_kind()
                 .ok_or_else(|| Error::new("expected an input operator"))?;
@@ -124,10 +177,7 @@ impl AppendIndex {
             if nodes.contains_key(&id) || extra.contains_key(&id) {
                 continue;
             }
-            let node = self
-                .nodes
-                .get(&id)
-                .ok_or_else(|| Error::new(format!("missing input type dependency {id:?}")))?;
+            let node = self.load(circuit, id, &mut members)?;
             for (_, field) in node.fields() {
                 field.collect_inner_edges(&mut pending);
             }
@@ -147,19 +197,13 @@ impl AppendIndex {
         let base = wire::validated(root, nodes)?;
         let mut graph = base.clone();
         graph.attach_inner_roots(extra, &roots)?;
-        let last_outer = self
-            .nodes
-            .range(..=NodeId::Outer(u64::MAX))
-            .next_back()
-            .map_or(root.number(), |(id, _)| root.number().max(id.number()));
-        let last_inner = self
-            .nodes
-            .range(NodeId::Inner(0)..)
-            .next_back()
-            .map(|(id, _)| id.number());
         Ok(OperatorFragment {
             base,
-            editor: CircuitEditor::for_append(graph, last_outer, last_inner),
+            editor: CircuitEditor::for_append(
+                graph,
+                self.last_outer.max(root.number()),
+                self.last_inner,
+            ),
             roots,
         })
     }

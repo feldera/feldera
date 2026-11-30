@@ -36,7 +36,7 @@ pub(super) fn compile(
     )))
 }
 
-fn checkpoint(request: &Request) -> Result<serde_json::Value, Failure> {
+fn checkpoint(request: &Request) -> Result<feldera_sql_lower::LoweredProgram, Failure> {
     let sql = fs::read_to_string(&request.sql).at("read SQL", &request.sql)?;
     let workspace = match &request.workspace {
         Some(ws) => Some(WorkspaceOutput {
@@ -71,7 +71,7 @@ fn checkpoint(request: &Request) -> Result<serde_json::Value, Failure> {
     };
     // This option selects the classic printer's crate dependencies.
     program.context.options.io.enterprise = request.enterprise;
-    feldera_sql_lower::lower_program(
+    feldera_sql_lower::lower_to_circuit(
         &program,
         feldera_sql_lower::Input::Sql(Some(&filename)),
         &request.producer_commit,

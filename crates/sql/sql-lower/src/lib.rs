@@ -29,6 +29,7 @@ use feldera_sql_ir::Circuit;
 use feldera_sql_rel_model::{
     diagnostics::DiagnosticBoundary, program::Program, statements::Statement,
 };
+use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use std::fmt;
 
@@ -63,6 +64,44 @@ pub fn lower_program(
     producer: &str,
     runtime: &str,
 ) -> Result<Value, Error> {
+    Ok(lower_to_circuit(program, input, producer, runtime)?.into_checkpoint())
+}
+
+/// The optimizer consumes the arena directly. Checkpoint consumers can serialize
+/// the same graph while retaining the original field order and definition sites.
+pub struct LoweredProgram {
+    pub circuit: Circuit,
+    envelope: Value,
+}
+
+impl LoweredProgram {
+    fn into_checkpoint(mut self) -> Value {
+        self.envelope["circuit"] = self.circuit.to_json();
+        self.envelope
+    }
+}
+
+impl Serialize for LoweredProgram {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = self.envelope.as_object().expect("system checkpoint");
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (name, value) in fields {
+            if name == "circuit" {
+                map.serialize_entry(name, &self.circuit)?;
+            } else {
+                map.serialize_entry(name, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+pub fn lower_to_circuit(
+    program: &Program,
+    input: Input<'_>,
+    producer: &str,
+    runtime: &str,
+) -> Result<LoweredProgram, Error> {
     if producer.trim().is_empty() || runtime.trim().is_empty() {
         return Err(Error("S2 requires compiler and runtime identities".into()));
     }
@@ -443,8 +482,10 @@ pub fn lower_program(
     origin_order::assign(graph)?;
     let circuit = Circuit::from_json(graph.take()).map_err(|e| Error(e.to_string()))?;
     circuit.provenance().map_err(|e| Error(e.to_string()))?;
-    *graph = circuit.to_json();
-    Ok(checkpoint)
+    Ok(LoweredProgram {
+        circuit,
+        envelope: checkpoint,
+    })
 }
 
 fn apply_boundary(diagnostics: &mut Value, boundary: &DiagnosticBoundary) {

@@ -97,6 +97,7 @@ struct Scan<'a> {
 
 fn resolve_scan<'a>(
     program: &'a Program,
+    ids: &Ids,
     root: u32,
     schema: &CatalogSchema,
 ) -> Result<Scan<'a>, Error> {
@@ -129,17 +130,8 @@ fn resolve_scan<'a>(
     {
         return Err(Error("unsupported scan or view metadata".into()));
     }
-    let physical_id = program
-        .table_scan_order
-        .iter()
-        .position(|id| *id == scan_id)
-        .ok_or_else(|| Error("missing table scan allocation".into()))?;
-    let input = program
-        .catalog
-        .schemas
-        .iter()
-        .find(|s| s.name.name == *table_name)
-        .ok_or_else(|| Error(format!("missing source table {table_name}")))?;
+    let physical_id = ids.relation(scan_id);
+    let input = &program.catalog.schemas[ids.scan_schema(scan_id)?];
     if schema.columns.len() != fields.as_ref().map_or(input.columns.len(), Vec::len)
         || schema.columns.iter().enumerate().any(|(i, output)| {
             let index = match fields.as_ref().map(|fields| &fields[i]) {
@@ -212,7 +204,7 @@ pub(super) fn scan_stream(
     root: u32,
     source: &StatementSource,
 ) -> Result<Stream, Error> {
-    let scan = resolve_scan(program, root, schema)?;
+    let scan = resolve_scan(program, ids, root, schema)?;
     let user_plan_id = ids.plan(root)?;
     let mut generated = checkpoint["next_generated_name"]
         .as_u64()
@@ -223,16 +215,8 @@ pub(super) fn scan_stream(
         .as_array_mut()
         .expect("system operators");
     let table_name = scan.table;
-    let input = operators
-        .iter_mut()
-        .find(|op| match op["class"].as_str() {
-            Some("DBSPSourceMultisetOperator" | "DBSPViewDeclarationOperator") => {
-                op["tableName"]["name"] == table_name
-            }
-            Some("DBSPViewOperator") => op["viewName"]["name"] == table_name,
-            _ => false,
-        })
-        .ok_or_else(|| Error(format!("missing input relation {table_name}")))?;
+    let input_index = ids.named_operator(operators, table_name)?;
+    let input = &mut operators[input_index];
     let position = statement_position(source);
     let mut input_origin = scan.relation(schema, &position, scan_plan_id);
     let mut relation = if input["class"] != "DBSPViewOperator" {

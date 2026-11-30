@@ -25,6 +25,9 @@ pub(super) struct Ids {
     inner: u64,
     operator: u64,
     relations: Vec<usize>,
+    scan_schemas: std::collections::HashMap<u32, u32>,
+    named_operators: std::collections::HashMap<String, usize>,
+    indexed_operators: usize,
     origin: u64,
     pub(super) next_correlation: usize,
     plan: std::collections::HashMap<u32, usize>,
@@ -64,6 +67,19 @@ impl Ids {
             .collect();
         Self {
             operators: Default::default(),
+            scan_schemas: program
+                .catalog
+                .scans
+                .iter()
+                .map(|scan| {
+                    (
+                        scan.relation,
+                        program.catalog.tables[scan.table as usize].schema,
+                    )
+                })
+                .collect(),
+            named_operators: Default::default(),
+            indexed_operators: 0,
             inner: next(graph),
             next_correlation: 0,
             plan,
@@ -92,6 +108,40 @@ impl Ids {
 
     pub(super) fn relation(&self, id: u32) -> usize {
         self.relations[id as usize]
+    }
+
+    pub(super) fn scan_schema(&self, relation: u32) -> Result<usize, Error> {
+        self.scan_schemas
+            .get(&relation)
+            .map(|&id| id as usize)
+            .ok_or_else(|| Error(format!("missing catalog schema for scan {relation}")))
+    }
+
+    /// Tables and views are appended to the body in declaration order.
+    pub(super) fn named_operator(
+        &mut self,
+        operators: &[Value],
+        table: &str,
+    ) -> Result<usize, Error> {
+        for (offset, op) in operators[self.indexed_operators..].iter().enumerate() {
+            let name = match op["class"].as_str() {
+                Some("DBSPSourceMultisetOperator" | "DBSPViewDeclarationOperator") => {
+                    &op["tableName"]
+                }
+                Some("DBSPViewOperator") => &op["viewName"],
+                _ => continue,
+            };
+            if let Some(name) = name["name"].as_str() {
+                self.named_operators
+                    .entry(name.to_owned())
+                    .or_insert(self.indexed_operators + offset);
+            }
+        }
+        self.indexed_operators = operators.len();
+        self.named_operators
+            .get(table)
+            .copied()
+            .ok_or_else(|| Error(format!("missing input relation {table}")))
     }
 
     /// Resume wire allocation after a subgraph built in the typed IR arena.

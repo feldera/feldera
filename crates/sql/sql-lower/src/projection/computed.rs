@@ -564,19 +564,6 @@ impl Computed {
                             (&input.kind, &result.kind),
                             (TypeKind::Binary { .. }, TypeKind::Binary { .. })
                         ));
-                let numeric_call = matches!(source.kind, ObjectKind::Call { .. })
-                    && matches!(
-                        input.kind,
-                        TypeKind::Integer { .. }
-                            | TypeKind::Float { .. }
-                            | TypeKind::Decimal { .. }
-                    )
-                    && matches!(
-                        result.kind,
-                        TypeKind::Integer { .. }
-                            | TypeKind::Float { .. }
-                            | TypeKind::Decimal { .. }
-                    );
                 let collection_cast =
                     matches!(result.kind, TypeKind::Array { .. } | TypeKind::Map { .. })
                         && super::array::widens_collection_nullability(
@@ -595,7 +582,7 @@ impl Computed {
                 (source.ty == expr.ty
                     || widens_nullability
                     || widens_integer
-                    || numeric_call
+                    || matches!(source.kind, ObjectKind::Call { .. })
                     || collection_cast
                     || matches!(source.kind, ObjectKind::InputRef { .. })
                     || input.kind.is_scalar_variant_cast_to(&result.kind)
@@ -1208,9 +1195,30 @@ impl Computed {
             {
                 Call::DatetimeCast(Box::new(Datetime::resolve(program, id)?))
             }
-            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", [_]) => Call::IntervalCount(
-                Box::new(IntervalCount::resolve(program, id, budget, child_depth)?),
-            ),
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg])
+                if matches!(
+                    program.table.type_table.types
+                        [program.expressions.expressions[arg.0 as usize].ty.0 as usize]
+                        .kind,
+                    TypeKind::Interval { .. }
+                ) && matches!(result.kind, TypeKind::Integer { signed: true, .. }) =>
+            {
+                Call::IntervalCount(Box::new(IntervalCount::resolve(
+                    program,
+                    id,
+                    budget,
+                    child_depth,
+                )?))
+            }
+            ("calcite-s1-fixture", "SqlStdOperatorTable.CAST", &[arg]) => {
+                let source = &program.expressions.expressions[arg.0 as usize];
+                let types = &program.table.type_table;
+                return Err(Error(format!(
+                    "unsupported projection CAST from {} to {}",
+                    crate::values::type_name::render(types, source.ty)?,
+                    crate::values::type_name::render(types, expr.ty)?
+                )));
+            }
             (
                 "calcite-s1-fixture",
                 key @ ("SqlStdOperatorTable.IS_NULL" | "SqlStdOperatorTable.IS_NOT_NULL"),

@@ -47,7 +47,7 @@ impl<'a> Rank<'a> {
         {
             return Err(Error("unsupported ranking window frame".into()));
         }
-        let [id] = program.expressions.relation_uses[i].roots.as_slice() else {
+        let [id] = super::projection::expressions(program, root)? else {
             return Err(Error("expected one ranking call".into()));
         };
         let expr = &program.expressions.expressions[id.0 as usize];
