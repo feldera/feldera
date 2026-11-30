@@ -153,42 +153,43 @@ impl AggregateProjection {
     /// Keep the retained aggregate implementations and the row variable by identity.
     /// The filler and the aggregate share the type of the cached empty row.
     pub fn narrow_list(&self, edit: &mut CircuitEditor, list: NodeId) -> Result<NodeId, Error> {
-        let components = edit.node(list)?.edges("aggregates")?;
-        let retained = self
-            .retained
-            .iter()
-            .map(|&i| {
-                components
-                    .get(i)
-                    .copied()
-                    .map(Field::Reference)
-                    .ok_or_else(|| Error::new("retained column exceeds aggregate list"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        edit.derive_inner(
-            list,
-            [
-                ("aggregates", Field::Array(retained)),
-                (
-                    "cachedEmptySetResult",
-                    Field::Reference(self.empty_row.into()),
-                ),
-            ],
-        )
+        narrow_aggregate_list(edit, list, &self.retained, self.empty_row)
     }
 }
 
-/// Each aggregate contributes one column. Reuse its empty-set expression to
-/// fill discarded positions, which the unchanged reader can never observe.
-pub fn trim_aggregate_projection(
+pub(super) fn narrow_aggregate_list(
     edit: &mut CircuitEditor,
-    reader: NodeId,
+    list: NodeId,
+    retained: &[usize],
+    empty_row: ExpressionId,
+) -> Result<NodeId, Error> {
+    let components = edit.node(list)?.edges("aggregates")?;
+    let retained = retained
+        .iter()
+        .map(|&i| {
+            components
+                .get(i)
+                .copied()
+                .map(Field::Reference)
+                .ok_or_else(|| Error::new("retained column exceeds aggregate list"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    edit.derive_inner(
+        list,
+        [
+            ("aggregates", Field::Array(retained)),
+            ("cachedEmptySetResult", Field::Reference(empty_row.into())),
+        ],
+    )
+}
+
+/// Select components and their defaults in the same order so the output row
+/// has the same layout for populated and empty groups.
+pub(super) fn select_aggregate_fields(
+    edit: &mut CircuitEditor,
     empty_row: NodeId,
-    key: NodeId,
-    next: &mut u64,
-) -> Result<Option<AggregateProjection>, Error> {
-    let projection = RowProjection::preserving_key(edit, reader)?;
-    let used = projection.used_value_fields()?;
+    used: &[bool],
+) -> Result<Option<(Vec<usize>, ExpressionId)>, Error> {
     let empty_fields = edit.node(empty_row)?.edges("fields")?;
     if empty_fields.len() != used.len() {
         return Err(Error::new(
@@ -215,6 +216,25 @@ pub fn trim_aggregate_projection(
         .collect::<Result<Vec<_>, _>>()?;
     let narrow_empty = edit.tuple_with_type_at(empty_row, value_type, &kept_defaults)?;
 
+    Ok(Some((retained, narrow_empty)))
+}
+
+/// Each aggregate contributes one column. Reuse its empty-set expression to
+/// fill discarded positions, which the unchanged reader can never observe.
+pub fn trim_aggregate_projection(
+    edit: &mut CircuitEditor,
+    reader: NodeId,
+    empty_row: NodeId,
+    key: NodeId,
+    next: &mut u64,
+) -> Result<Option<AggregateProjection>, Error> {
+    let projection = RowProjection::preserving_key(edit, reader)?;
+    let used = projection.used_value_fields()?;
+    let Some((retained, narrow_empty)) = select_aggregate_fields(edit, empty_row, used)? else {
+        return Ok(None);
+    };
+    let value_type = edit.expression_type(narrow_empty)?;
+    let empty_fields = edit.node(empty_row)?.edges("fields")?;
     let key_ref = edit.reference_type(edit.type_id(key)?)?;
     let value_ref = edit.reference_type(value_type)?;
     let pair_type = edit.tuple_type(reader, true, [key_ref.into(), value_ref.into()])?;

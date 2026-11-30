@@ -171,6 +171,68 @@ fn gen2_prunes_unused_columns_on_both_sides_of_union_all() {
 }
 
 #[test]
+fn aggregate_projections_keep_filter_dependencies_and_empty_group_values() {
+    // With only the key in the output, the aggregate still tracks the existence
+    // of each group. A filter on MIN keeps its own accumulator and its input.
+    for (tail, kind, expected_id, unused) in [
+        (
+            "WHERE lo > 0",
+            "aggregate",
+            "e00309847635df2f3af0b624acf6be70485d26a2a305d1c934b2c3634a8ff6f2",
+            [false, false, true],
+        ),
+        (
+            "",
+            "aggregate_linear_postprocess",
+            "f453c9e734df6a9bc78d782d112e971d3c8137a8f3a728ac3db0395683482b95",
+            [false, true, true],
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let sql = temp.path().join("groups.sql");
+        fs::write(
+            &sql,
+            format!(
+                "CREATE TABLE t(k INT NOT NULL, x INT, y INT);
+             CREATE LOCAL VIEW stats AS SELECT k, MIN(x) AS lo, MAX(y) AS hi FROM t GROUP BY k;
+             CREATE VIEW v AS SELECT k FROM stats {tail};"
+            ),
+        )
+        .unwrap();
+        let output = temp.path().join("out");
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&output)
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let schema = read_json(&output.join("schema.json"));
+        let columns: Vec<_> = schema["inputs"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["unused"].as_bool().unwrap())
+            .collect();
+        assert_eq!(columns, unused);
+        let report = read_json(&output.join("dataflow.json"));
+        let aggs: Vec<_> = report["mir"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|op| op["operation"].as_str().unwrap().starts_with("aggregate"))
+            .collect();
+        assert_eq!(aggs.len(), 1);
+        assert_eq!(aggs[0]["operation"], kind);
+        assert_eq!(aggs[0]["persistent_id"], expected_id);
+    }
+}
+
+#[test]
 fn gen2_groups_extrema_on_projected_rows_and_restores_the_result_column_order() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("extrema.sql");

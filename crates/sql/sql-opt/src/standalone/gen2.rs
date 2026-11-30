@@ -27,6 +27,9 @@ pub fn optimize_gen2(
     let circuit = crate::cse::share_for_emission(circuit, next)?;
     let circuit = super::map_inputs::project_sums(circuit, next)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
+    let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::Map])?;
+    let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     let circuit = super::aggregate_inputs::narrow(circuit, next, &mut warnings)?;
     let weight_id = circuit
         .last_inner_id()
