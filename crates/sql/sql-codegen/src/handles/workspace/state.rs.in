@@ -1,0 +1,18 @@
+pub struct BuildState {
+    pub catalog: static_connectors::Catalog,
+    streams: Vec<Box<dyn std::any::Any>>,
+}
+
+impl BuildState {
+    pub fn new() -> Self {
+        Self { catalog: static_connectors::Catalog::new(), streams: Vec::new() }
+    }
+    pub fn push<T: 'static>(&mut self, stream: T) {
+        self.streams.push(Box::new(stream));
+    }
+    pub fn stream<T: Clone + 'static>(&self, slot: u32) -> T {
+        self.streams[slot as usize].downcast_ref::<T>().expect("generated stream type").clone()
+    }
+}
+
+pub type Factory = fn(&mut RootCircuit, &mut BuildState, &[u32]) -> anyhow::Result<()>;

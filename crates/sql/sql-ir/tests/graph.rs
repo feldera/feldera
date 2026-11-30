@@ -198,6 +198,9 @@ fn gen2_writer_moves_a_shared_definition_to_its_first_public_use() {
     });
     let circuit = Circuit::from_json(raw.clone()).unwrap();
     let public = circuit.to_gen2_json().unwrap();
+    let mut bytes = Vec::new();
+    circuit.write_gen2_json(&mut bytes).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&public).unwrap());
     let ty = &public["allOperators"][0]["outputType"];
     assert!(ty.get("originalStruct").is_none());
     assert_eq!(ty["tupFields"][0]["class"], "DBSPTypeInteger");

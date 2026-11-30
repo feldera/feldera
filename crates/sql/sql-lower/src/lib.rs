@@ -75,6 +75,11 @@ pub struct LoweredProgram {
 }
 
 impl LoweredProgram {
+    /// Keep the SQL plan, source lines and diagnostics for public artifact emission.
+    pub fn into_parts(self) -> (Circuit, Value) {
+        (self.circuit, self.envelope)
+    }
+
     /// Pass the circuit and fresh-name counter to an in-process optimizer.
     /// The checkpoint metadata can be released before that optimizer starts.
     pub fn into_circuit(self) -> (Circuit, u64) {

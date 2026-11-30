@@ -13,3 +13,6 @@ feldera-sql-opt = { path = "../sql-opt" }
 feldera-sql-expr = { path = "../sql-expr" }
 feldera-sql-ir = { path = "../sql-ir" }
 unicode-ident = "1"
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true

@@ -98,25 +98,8 @@ pub(super) fn deindex_function(
     edit.expression(id)
 }
 
-pub(super) fn resolve_output(
-    edit: &CircuitEditor,
-    mut port: OutputPort,
-) -> Result<OutputPort, Error> {
-    let mut seen = std::collections::BTreeSet::new();
-    while seen.insert(port) {
-        let node = edit.node(port.operator)?;
-        if node.operator_kind() != Some(Op::Nested) {
-            return Ok(port);
-        }
-        let Some(Field::Array(outputs)) = node.field("internalOutputs") else {
-            return Err(Error::new("nested input has no output list"));
-        };
-        port = outputs
-            .get(port.number)
-            .and_then(OutputPort::from_field)
-            .ok_or_else(|| Error::new("missing nested output"))?;
-    }
-    Err(Error::new("cyclic nested output"))
+pub(super) fn resolve_output(edit: &CircuitEditor, port: OutputPort) -> Result<OutputPort, Error> {
+    edit.circuit().resolve_output(port)
 }
 
 pub(super) fn input_type(edit: &CircuitEditor, port: OutputPort) -> Result<TypeId, Error> {

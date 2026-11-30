@@ -23,7 +23,11 @@ fn body(edit: &CircuitEditor) -> Result<&[Field], Error> {
     }
 }
 
-pub(super) fn system_inputs(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+pub(super) fn system_inputs(
+    mut circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+) -> Result<Circuit, Error> {
     let root = circuit.root_id();
     let mut clock = None;
     let mut error_table = None;
@@ -42,12 +46,24 @@ pub(super) fn system_inputs(circuit: Circuit, next: &mut u64) -> Result<Circuit,
             }
         }
     }
+    if error_table.is_some() {
+        circuit.remove_input_schema("feldera_error_table")?;
+    }
     let mut edit = CircuitEditor::new(circuit);
     if let Some(table) = error_table {
         edit.replace_with_empty_stream(table, StreamKind::Collection)?;
     }
     if consumers.is_empty() {
-        return edit.finish();
+        let circuit = edit.finish()?;
+        if let Some(clock) = clock.filter(|_| all_tables) {
+            if !circuit
+                .operators()
+                .any(|(_, op)| op.inputs().any(|port| port.operator == clock))
+            {
+                return Ok(crate::remove_table(circuit, "now", next)?.circuit);
+            }
+        }
+        return Ok(circuit);
     }
     let table = clock.ok_or_else(|| Error::new("NOW requires the system clock table"))?;
     let table_type = input_type(&edit, port(table))?;

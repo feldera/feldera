@@ -6,18 +6,65 @@ use super::{Circuit, Error, Field, NodeId};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
+enum Step<'a> {
+    Node(NodeId, usize),
+    Field(&'a Field, usize),
+    Array(usize),
+    Object(Vec<&'a str>),
+    Definition(NodeId, Vec<&'a str>),
+}
+
 impl Circuit {
     pub fn to_gen2_json(&self) -> Result<Value, Error> {
-        enum Step<'a> {
-            Node(NodeId, usize),
-            Field(&'a Field, usize),
-            Array(usize),
-            Object(Vec<&'a str>),
-            Definition(NodeId, Vec<&'a str>),
-        }
+        self.gen2_value(Step::Node(self.root, 0), &mut BTreeSet::new())
+    }
 
+    /// Write the public circuit one top-level operator at a time. The shared-node
+    /// set spans declarations and operators, just as it does for a single JSON tree.
+    pub fn write_gen2_json(
+        &self,
+        mut output: impl std::io::Write,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut inner = BTreeSet::new();
-        let mut pending = vec![Step::Node(self.root, 0)];
+        let root = self.root();
+        write!(
+            output,
+            "{{\"class\":\"DBSPCircuit\",\"id\":{}",
+            self.root.number()
+        )?;
+        for (key, field) in root
+            .fields()
+            .filter(|(key, field)| public_field(self.root, key, field))
+        {
+            output.write_all(b",")?;
+            serde_json::to_writer(&mut output, key)?;
+            output.write_all(b":")?;
+            if let ("declarations" | "allOperators", Field::Array(items)) = (key, field) {
+                output.write_all(b"[")?;
+                for (index, item) in items.iter().enumerate() {
+                    if index != 0 {
+                        output.write_all(b",")?;
+                    }
+                    let value = self.gen2_value(Step::Field(item, 0), &mut inner)?;
+                    serde_json::to_writer(&mut output, &value)?;
+                }
+                output.write_all(b"]")?;
+            } else {
+                let mut value = self.gen2_value(Step::Field(field, 0), &mut inner)?;
+                self.public_value(self.root, key, &mut value)?;
+                serde_json::to_writer(&mut output, &value)?;
+            }
+        }
+        output.write_all(b"}")?;
+        Ok(())
+    }
+
+    fn gen2_value<'a>(
+        &'a self,
+        start: Step<'a>,
+        inner: &mut BTreeSet<NodeId>,
+    ) -> Result<Value, Error> {
+        let mut pending = vec![start];
         let mut values = Vec::new();
         while let Some(step) = pending.pop() {
             let value = match step {
@@ -71,24 +118,7 @@ impl Circuit {
                     object.insert("id".into(), id.number().into());
                     let fields = values.drain(values.len() - keys.len()..);
                     for (key, mut value) in keys.into_iter().zip(fields) {
-                        match key {
-                            "annotations" if matches!(id, NodeId::Outer(_)) => {
-                                if let Some(list) = value.as_array_mut() {
-                                    for entry in list {
-                                        if entry.get("class").and_then(Value::as_str)
-                                            == Some("JoinStrategy")
-                                        {
-                                            entry.as_object_mut().unwrap().shift_remove("position");
-                                        }
-                                    }
-                                }
-                            }
-                            "metadata" if node.operator_kind().is_some() => {
-                                public_operator_metadata(&mut value)?
-                            }
-                            "metadata" if id == self.root => stringify_schema_nulls(&mut value),
-                            _ => (),
-                        }
+                        self.public_value(id, key, &mut value)?;
                         object.insert(key.into(), value);
                     }
                     Value::Object(object)
@@ -97,6 +127,25 @@ impl Circuit {
             values.push(value);
         }
         Ok(values.pop().expect("encoded circuit root"))
+    }
+    fn public_value(&self, id: NodeId, key: &str, value: &mut Value) -> Result<(), Error> {
+        match key {
+            "annotations" if matches!(id, NodeId::Outer(_)) => {
+                if let Some(list) = value.as_array_mut() {
+                    for entry in list {
+                        if entry.get("class").and_then(Value::as_str) == Some("JoinStrategy") {
+                            entry.as_object_mut().unwrap().shift_remove("position");
+                        }
+                    }
+                }
+            }
+            "metadata" if id == self.root => stringify_schema_nulls(value),
+            "metadata" if self.nodes[&id].operator_kind().is_some() => {
+                public_operator_metadata(value)?
+            }
+            _ => (),
+        }
+        Ok(())
     }
 }
 

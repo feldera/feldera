@@ -2,7 +2,14 @@
 
 use feldera_sql_ir::{Circuit, Field};
 use serde_json::{json, Value};
-use std::{error::Error, ffi::OsStr};
+use std::{error::Error, ffi::OsStr, io::Write};
+
+pub(super) fn check_version(checkpoint: &Value) -> Result<(), Box<dyn Error>> {
+    if checkpoint["stage"] != "S3-subset" || checkpoint["schema_version"] != 4 {
+        return Err("expected a version 4 S3 checkpoint".into());
+    }
+    Ok(())
+}
 
 pub enum Output {
     Circuit,
@@ -22,14 +29,28 @@ impl Output {
         }
     }
 
-    pub fn emit(&self, input: &str) -> Result<Value, Box<dyn Error>> {
-        self.emit_checkpoint(feldera_sql_ir::parse_circuit_envelope(input.as_bytes())?)
+    pub fn write(&self, input: &str, mut output: impl Write) -> Result<(), Box<dyn Error>> {
+        let mut checkpoint = feldera_sql_ir::parse_circuit_envelope(input.as_bytes())?;
+        if matches!(self, Self::Circuit) {
+            check_version(&checkpoint)?;
+            let gen2 = checkpoint["options"]["ioOptions"]["gen2"]
+                .as_bool()
+                .ok_or("missing S3 engine mode")?;
+            if !gen2 {
+                return Err("expected Gen-2 compiler options in the S3 checkpoint".into());
+            }
+            let graph = Circuit::from_checkpoint_json(checkpoint["circuit"].take())?;
+            drop(checkpoint);
+            graph.write_gen2_json(&mut output)?;
+            writeln!(output)?;
+        } else {
+            crate::write_json(output, &self.emit_checkpoint(checkpoint)?)?;
+        }
+        Ok(())
     }
 
     pub(super) fn emit_checkpoint(&self, mut checkpoint: Value) -> Result<Value, Box<dyn Error>> {
-        if checkpoint["stage"] != "S3-subset" || checkpoint["schema_version"] != 4 {
-            return Err("expected a version 4 S3 checkpoint".into());
-        }
+        check_version(&checkpoint)?;
         if matches!(self, Self::Diagnostics) {
             return crate::diagnostics::render(
                 &checkpoint["diagnostics"]["messages"],
@@ -39,13 +60,7 @@ impl Output {
         let gen2 = checkpoint["options"]["ioOptions"]["gen2"]
             .as_bool()
             .ok_or("missing S3 engine mode")?;
-        if matches!(self, Self::Circuit) && !gen2 {
-            return Err("expected Gen-2 compiler options in the S3 checkpoint".into());
-        }
         let graph = Circuit::from_checkpoint_json(checkpoint["circuit"].take())?;
-        if matches!(self, Self::Circuit) {
-            return Ok(graph.to_gen2_json()?);
-        }
 
         if !checkpoint["calcite_plan"].is_object()
             || !checkpoint["sources"]["lines"]

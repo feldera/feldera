@@ -1,6 +1,7 @@
-//! Physical lowering for the classic typed-handle back end. The input is the
-//! bound snapshot circuit. Its physical sources and sinks exchange deltas.
+//! Physical lowering from the bound snapshot circuit to incremental streams.
+mod gen2;
 mod system;
+pub use gen2::optimize_gen2;
 
 use crate::{
     build_nested_operators, eliminate_dead_code, expand_aggregate_zero, incrementalize,
@@ -12,7 +13,22 @@ use feldera_sql_ir::{
 };
 
 pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
-    let circuit = system::system_inputs(circuit, next)?;
+    lower_classic_circuit(circuit, next, false)
+}
+
+/// Physical sources and sinks exchange changes. The manager also exposes unused input tables.
+pub fn lower_classic_circuit(
+    circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+) -> Result<Circuit, Error> {
+    let circuit = nested_snapshot(circuit, next, all_tables)?;
+    let circuit = delta_streams(circuit, next, all_tables)?;
+    lower_functions(circuit, next, false, &mut Vec::new())
+}
+
+fn nested_snapshot(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<Circuit, Error> {
+    let circuit = system::system_inputs(circuit, next, all_tables)?;
     let circuit = match resolve_view_references(&circuit)? {
         ViewResolution::Valid(plan) => plan.apply(circuit, next)?,
         ViewResolution::UndeclaredRecursion { message, .. } => return Err(Error::new(message)),
@@ -21,7 +37,10 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
     if nested.diagnostics.late_column.is_some() {
         return Err(Error::new("LATENESS on a recursive view"));
     }
-    let circuit = eliminate_dead_code(nested.circuit, next, false)?.circuit;
+    Ok(eliminate_dead_code(nested.circuit, next, all_tables)?.circuit)
+}
+
+fn delta_streams(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<Circuit, Error> {
     let hoists: Vec<_> = crate::stream_rewrites::body_members(&circuit)?
         .into_iter()
         .filter(|&(body, id)| {
@@ -36,10 +55,17 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
     // inner tick. A snapshot integral kept alive in the loop never quiesces.
     let circuit = crate::push_integrals(circuit, next)?;
     let circuit = remove_redundant_integrates(circuit, next)?;
-    let circuit = eliminate_dead_code(circuit, next, false)?.circuit;
+    Ok(eliminate_dead_code(circuit, next, all_tables)?.circuit)
+}
+
+fn lower_functions(
+    circuit: Circuit,
+    next: &mut u64,
+    keep_aggregate_lists: bool,
+    warnings: &mut Vec<feldera_sql_expr::SimplifyWarning>,
+) -> Result<Circuit, Error> {
     let order = circuit.operator_order(BodyOrder::Postorder)?;
     let mut edit = CircuitEditor::new(circuit);
-    let mut warnings = Vec::new();
     for id in order {
         let op = edit.node(id)?;
         let kind = op.operator_kind();
@@ -54,11 +80,11 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
                     (TypeKind::Map, [key, value]) => edit.tuple_type(ty, false, [*key, *value])?,
                     _ => return Err(Error::new("UNNEST expects an array or map")),
                 };
-                let function =
-                    crate::lower_flatmap(&mut edit, function, element, next, &mut warnings)?;
+                let function = crate::lower_flatmap(&mut edit, function, element, next, warnings)?;
                 edit.install_lowered_function(id, function)?;
             }
-        } else if matches!(kind, Some(Op::StreamAggregate | Op::Aggregate)) {
+        } else if !keep_aggregate_lists && matches!(kind, Some(Op::StreamAggregate | Op::Aggregate))
+        {
             if let Some(list) = op
                 .field("aggregate")
                 .or_else(|| op.field("aggregateList"))
@@ -66,7 +92,7 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
             {
                 let empty = edit.tuple_type(list, false, [])?;
                 let fold =
-                    crate::lower_aggregate_fold(&mut edit, list, Some(empty), next, &mut warnings)?;
+                    crate::lower_aggregate_fold(&mut edit, list, Some(empty), next, warnings)?;
                 edit.install_lowered_function(id, fold)?;
             }
         }
@@ -86,7 +112,7 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
                 &mut edit,
                 expr,
                 next,
-                Some(&mut warnings),
+                Some(warnings),
             )?;
             if NodeId::from(prepared) != root {
                 edit.set_operator_field(id, field, Field::Reference(prepared.into()))?;

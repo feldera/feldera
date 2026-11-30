@@ -10,7 +10,7 @@ use std::{
 
 pub(super) struct Declarations {
     pub source: String,
-    pub max_tuple_width: usize,
+    pub tuples: BTreeMap<usize, String>,
 }
 
 pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
@@ -48,15 +48,16 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
         }
     }
     let mut out = String::new();
-    let max_tuple_width = tuples.last().copied().unwrap_or(0);
+    let mut tuple_definitions = BTreeMap::new();
     for width in tuples.into_iter().filter(|&n| n > 10) {
         let params = parameters("T", width);
-        writeln!(
-            out,
-            "feldera_macros::declare_tuple! {{ Tup{width}<{}> }}",
-            params.join(", ")
-        )
-        .unwrap();
+        tuple_definitions.insert(
+            width,
+            format!(
+                "feldera_macros::declare_tuple! {{ Tup{width}<{}> }}\n",
+                params.join(", ")
+            ),
+        );
     }
     for width in groups {
         semigroup(&mut out, width);
@@ -66,7 +67,7 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
     }
     Ok(Declarations {
         source: out,
-        max_tuple_width,
+        tuples: tuple_definitions,
     })
 }
 

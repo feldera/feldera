@@ -1,6 +1,7 @@
 //! Local compiler entry points for SQL source and versioned circuit checkpoints.
 
 mod checkpoint;
+mod gen2_output;
 use sql2dbsp::diagnostics;
 #[cfg(unix)]
 mod hybrid;
@@ -22,6 +23,8 @@ const USAGE: &str =
        sql2dbsp [--engine classic|gen2] [-O 0|1|2] [--lenient] [-i | --pipeline-profile] [--workspace CRATE RUNTIME_PATH] --emit-s2 PRODUCER RUNTIME_ABI FILE
        sql2dbsp --emit-native LIBRARY FILE
        sql2dbsp [-i] --emit-rust-handles FILE
+       sql2dbsp --emit-rust-workspace CRATE RUNTIME_PATH NEW_DIR FILE
+       sql2dbsp --emit-gen2 NEW_DIR FILE
        sql2dbsp (--emit-udf-stubs | --emit-sql-functions) FILE
        sql2dbsp --lower-submissions PRODUCER RUNTIME_ABI REQUEST.json
        sql2dbsp --lower-s1 PRODUCER RUNTIME_ABI FILE
@@ -81,6 +84,8 @@ enum Command<'a> {
     Submissions(CompilationMode<'a>),
     Plan,
     CompileRust(bool),
+    CompileWorkspace(WorkspaceOutput<'a>, &'a OsStr),
+    CompileGen2(&'a OsStr),
     CompileNative(&'a OsStr),
     UdfStubs,
     SqlFunctions,
@@ -165,6 +170,19 @@ impl<'a> Command<'a> {
             workspace,
         };
         match remaining {
+            [mode, directory, file] if mode == "--emit-gen2" => {
+                Some((Self::CompileGen2(directory), file))
+            }
+            [mode, name, runtime, directory, file] if mode == "--emit-rust-workspace" => Some((
+                Self::CompileWorkspace(
+                    WorkspaceOutput {
+                        crate_name: name.to_str()?,
+                        runtime_path: runtime.to_str()?,
+                    },
+                    directory,
+                ),
+                file,
+            )),
             [mode, library, file] if mode == "--emit-native" => {
                 Some((Self::CompileNative(library), file))
             }
@@ -379,10 +397,23 @@ impl<'a> Command<'a> {
                     feldera_sql_codegen::rust_handles(&graph, incremental)?.as_bytes(),
                 )?;
             }
-            Self::CompileNative(_) | Self::CompileRust(_) | Self::UdfStubs | Self::SqlFunctions => {
+            Self::CompileNative(_)
+            | Self::CompileRust(_)
+            | Self::CompileWorkspace(..)
+            | Self::CompileGen2(_)
+            | Self::UdfStubs
+            | Self::SqlFunctions => {
                 let mut mode = Engine::Classic.batch();
+                if matches!(self, Self::CompileGen2(_)) {
+                    mode = Engine::Gen2.batch();
+                    mode.profile = SqlProfile::Pipeline;
+                }
                 if matches!(self, Self::CompileRust(true)) {
                     mode.profile = SqlProfile::Incremental;
+                }
+                if let Self::CompileWorkspace(workspace, _) = self {
+                    mode.profile = SqlProfile::Pipeline;
+                    mode.workspace = Some(workspace);
                 }
                 let program = mode.bind_sql(name(), source)?;
                 let lowered = feldera_sql_lower::lower_to_circuit(
@@ -392,15 +423,34 @@ impl<'a> Command<'a> {
                     "local",
                 )?;
                 drop(program);
+                if let Self::CompileGen2(directory) = self {
+                    gen2_output::compile(lowered, Path::new(directory))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 let (circuit, next) = lowered.into_circuit();
+                if let Self::CompileWorkspace(workspace, directory) = self {
+                    feldera_sql_codegen::compile_workspace(
+                        circuit,
+                        next,
+                        Path::new(directory),
+                        Path::new(workspace.runtime_path),
+                        workspace.crate_name,
+                    )?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 if let Self::CompileNative(library) = self {
                     let mut next = next;
                     let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
-                    feldera_sql_native::compile(circuit, next, Path::new(library)).map_err(|e|format!("{e:#}"))?;
+                    feldera_sql_native::compile(circuit, next, Path::new(library))
+                        .map_err(|e| format!("{e:#}"))?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 let rendered = if let Self::CompileRust(incremental) = self {
-                    feldera_sql_codegen::compile_rust_handles_with_profile(circuit, next, incremental)?
+                    feldera_sql_codegen::compile_rust_handles_with_profile(
+                        circuit,
+                        next,
+                        incremental,
+                    )?
                 } else if matches!(self, Self::SqlFunctions) {
                     feldera_sql_codegen::sql_functions(circuit, next)?
                 } else {
@@ -449,7 +499,7 @@ impl<'a> Command<'a> {
                 drop(program);
                 write_json(&mut output, &circuit)?;
             }
-            Self::Checkpoint(kind) => write_json(&mut output, &kind.emit(source)?)?,
+            Self::Checkpoint(kind) => kind.write(source, &mut output)?,
         }
         output.flush()?;
         Ok(status)

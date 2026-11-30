@@ -397,6 +397,29 @@ impl Circuit {
         self.nodes.get(&id)
     }
 
+    /// Follow published ports through recursive components to their defining operators.
+    pub fn resolve_output(&self, mut port: OutputPort) -> Result<OutputPort, Error> {
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let node = self
+                .node(port.operator)
+                .ok_or_else(|| Error::new("missing stream producer"))?;
+            if node.operator_kind() != Some(OperatorKind::Nested) {
+                return Ok(port);
+            }
+            if !seen.insert(port) {
+                return Err(Error::new("cyclic nested output"));
+            }
+            let Some(Field::Array(outputs)) = node.field("internalOutputs") else {
+                return Err(Error::new("nested input has no output list"));
+            };
+            port = outputs
+                .get(port.number)
+                .and_then(OutputPort::from_field)
+                .ok_or_else(|| Error::new("missing nested output"))?;
+        }
+    }
+
     /// Operators in storage order within each circuit. Only body containment
     /// determines the traversal, independent of input edges and allocation IDs.
     pub fn operator_order(&self, order: BodyOrder) -> Result<Vec<NodeId>, Error> {

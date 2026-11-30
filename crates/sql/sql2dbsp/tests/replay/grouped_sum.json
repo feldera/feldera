@@ -1,0 +1,10 @@
+[
+  {"table": "readings", "changes": [{"insert": {"station": 7, "value": 10}}],
+   "expected": {"totals": [{"insert": {"station": 7, "total": 10}}], "error_view": []}},
+  {"table": "readings", "changes": [{"insert": {"station": 7, "value": 15}}],
+   "expected": {"totals": [{"delete": {"station": 7, "total": 10}}, {"insert": {"station": 7, "total": 25}}]}},
+  {"table": "readings", "changes": [{"delete": {"station": 7, "value": 10}}],
+   "expected": {"totals": [{"delete": {"station": 7, "total": 25}}, {"insert": {"station": 7, "total": 15}}]}},
+  {"table": "readings", "changes": [{"delete": {"station": 7, "value": 15}}],
+   "expected": {"totals": [{"delete": {"station": 7, "total": 15}}]}}
+]

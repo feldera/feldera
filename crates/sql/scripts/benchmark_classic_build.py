@@ -1,6 +1,7 @@
 """Build each measured classic circuit in a fresh package with a shared dependency cache."""
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -58,6 +59,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
     executables = []
     libraries = 0
     rebuilt_dependencies = 0
+    dependencies = set()
     with log.open() as stream:
         for line in stream:
             record = json.loads(line)
@@ -72,8 +74,9 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
                     executables.append(Path(record["executable"]))
                 elif "lib" in record["target"]["kind"]:
                     libraries += 1
-            elif not record["fresh"]:
-                rebuilt_dependencies += 1
+            else:
+                dependencies.add((record["package_id"], record["target"]["name"], tuple(sorted(record["features"]))))
+                rebuilt_dependencies += int(not record["fresh"])
     if built != generated or libraries == 0 or len(executables) != 1:
         raise ValueError(f"Incomplete pipeline build: missing crates {generated - built}, binaries {executables}")
     executable = executables[0]
@@ -81,4 +84,5 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         raise ValueError(f"Missing pipeline executable at {executable}")
     return finished, {"cargo_build_ns": finished - start, "rebuilt_dependency_artifacts": rebuilt_dependencies,
                       "generated_crates": len(built), "lock_sha256": file_hash(project / "Cargo.lock"),
+                      "runtime_dependencies_sha256": hashlib.sha256(json.dumps(sorted(dependencies)).encode()).hexdigest(),
                       "executable": str(executable)}

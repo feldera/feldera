@@ -1,4 +1,6 @@
 //! Emit the classic DBSP circuit factory with typed input and output handles.
+mod chunks;
+pub(super) mod workspace;
 use crate::{expression::Printer, node, types::rust_type};
 use feldera_sql_ir::{Circuit, Error, NodeId, OperatorKind as Op, OutputPort};
 use std::fmt::Write;
@@ -46,15 +48,14 @@ pub(super) fn emit_handles(
     let mut out = String::from("#![allow(non_snake_case, non_camel_case_types, unused_imports, unused_variables, unused_parens, unused_mut)]\n");
     let shared = crate::declarations::shared_types(circuit)?;
     // Wide tuple derives can exceed rustc's default macro expansion depth.
-    if shared.max_tuple_width > 120 {
-        writeln!(
-            out,
-            "#![recursion_limit = \"{}\"]",
-            shared.max_tuple_width * 2
-        )
-        .unwrap();
+    let width = shared.tuples.keys().next_back().copied().unwrap_or(0);
+    if width > 120 {
+        writeln!(out, "#![recursion_limit = \"{}\"]", width * 2).unwrap();
     }
     out.push_str(IMPORTS);
+    for definition in shared.tuples.values() {
+        out.push_str(definition);
+    }
     out.push_str(&shared.source);
     let mut writer = CircuitWriter {
         circuit,
@@ -63,9 +64,6 @@ pub(super) fn emit_handles(
         inputs: Vec::new(),
         outputs: Vec::new(),
     };
-    for (id, _) in circuit.operators() {
-        writer.operator(id, "RootCircuit")?;
-    }
     if let Some(declarations) = declarations {
         out.push_str(declarations);
         if circuit
@@ -86,12 +84,32 @@ pub(super) fn emit_handles(
             "circuit declarations require a shared Rust module",
         ));
     }
+    let helpers = if circuit
+        .operators()
+        .nth(chunks::OPERATORS_PER_FUNCTION)
+        .is_some()
+    {
+        Some(chunks::emit(&mut writer)?)
+    } else {
+        for (id, _) in circuit.operators() {
+            writer.operator(id, "RootCircuit")?;
+        }
+        None
+    };
     writer.inputs.extend(writer.outputs);
     let (types, handles): (Vec<_>, Vec<_>) = writer.inputs.into_iter().unzip();
+    // Put one handle per line in large signatures and return expressions.
+    let handle_tuple = |items: &[String]| {
+        if helpers.is_some() && !items.is_empty() {
+            format!("(\n{},\n)", items.join(",\n"))
+        } else {
+            tuple(items)
+        }
+    };
     writeln!(
         out,
         "pub fn circuit(cconf: CircuitConfig) -> Result<(DBSPHandle, {}), Error> {{",
-        tuple(&types)
+        handle_tuple(&types)
     )
     .unwrap();
     if !incremental {
@@ -101,9 +119,12 @@ pub(super) fn emit_handles(
         out,
         "    Runtime::init_circuit(cconf, |circuit| {{\n{}        Ok({})\n    }})\n}}",
         writer.body,
-        tuple(&handles)
+        handle_tuple(&handles)
     )
     .unwrap();
+    if let Some(helpers) = helpers {
+        out.push_str(&helpers);
+    }
     Ok(out)
 }
 
@@ -118,15 +139,11 @@ struct CircuitWriter<'a> {
 impl CircuitWriter<'_> {
     fn operator(&mut self, id: NodeId, scope: &str) -> Result<(), Error> {
         let circuit = self.circuit;
-        let printer = Printer(circuit);
-        let facts = &self.facts;
         let op = node(circuit, id)?;
         let NodeId::Outer(number) = id else {
             return Err(Error::new("expected operator identity"));
         };
         let kind = op.operator_kind().expect("body operator");
-        let persistent_id = op.operator_hash(true)?;
-        let hash = persistent_id.map_or_else(|| "None".into(), |s| format!("Some({s:?})"));
         if kind == Op::Nested {
             return self.nested(id);
         }
@@ -137,7 +154,24 @@ impl CircuitWriter<'_> {
             .inputs()
             .map(|p| stream(circuit, p))
             .collect::<Result<Vec<_>, _>>()?;
-        let unary = || match ports.as_slice() {
+        self.simple(id, number, scope, &ports)
+    }
+
+    fn simple(
+        &mut self,
+        id: NodeId,
+        number: u64,
+        scope: &str,
+        ports: &[String],
+    ) -> Result<(), Error> {
+        let circuit = self.circuit;
+        let op = node(circuit, id)?;
+        let kind = op.operator_kind().expect("body operator");
+        let printer = Printer(circuit);
+        let facts = &self.facts;
+        let persistent_id = op.operator_hash(true)?;
+        let hash = persistent_id.map_or_else(|| "None".into(), |s| format!("Some({s:?})"));
+        let unary = || match ports {
             [input] => Ok(input.as_str()),
             _ => Err(Error::new(format!("{} requires one input", op.class()))),
         };
@@ -200,7 +234,7 @@ impl CircuitWriter<'_> {
                     }
                     Op::Negate => format!("{}.neg()", unary()?),
                     Op::StreamJoin | Op::LeftJoin | Op::Join => {
-                        let [left, right] = ports.as_slice() else {
+                        let [left, right] = ports else {
                             return Err(Error::new("join requires two inputs"));
                         };
                         let method = match kind {

@@ -1,0 +1,64 @@
+//! Gen-2 consumes aggregate lists and scalar closures directly from the circuit.
+use super::{delta_streams, lower_functions, nested_snapshot};
+use crate::{AggregateContext, ViewRemoval};
+use feldera_sql_expr::SimplifyWarning;
+use feldera_sql_ir::{Circuit, Error, NodeId};
+
+pub fn optimize_gen2(
+    circuit: Circuit,
+    next: &mut u64,
+    weight_name: &str,
+) -> Result<(Circuit, Vec<SimplifyWarning>), Box<dyn std::error::Error>> {
+    let circuit = crate::error_consumers(&circuit, "feldera_error_table")?.apply(circuit)?;
+    let circuit = nested_snapshot(circuit, next, true)?;
+    let (circuit, mut warnings) = crate::propagate_constants(circuit, next)?;
+    let circuit = crate::propagate_empty_sources(circuit, next)?;
+    let circuit = crate::merge_sums(circuit, next)?;
+    let circuit = crate::remove_views(
+        circuit,
+        ViewRemoval::Ordinary {
+            error_view: "error_view",
+        },
+        next,
+    )?;
+    let weight_id = circuit
+        .last_inner_id()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| Error::new("inner node IDs exhausted"))?;
+    let append_only_inputs = crate::append_only_streams(&circuit)?
+        .into_iter()
+        .filter_map(|id| match id {
+            NodeId::Outer(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let aggregates = crate::expand_stream_aggregates(
+        circuit,
+        &AggregateContext {
+            weight_id,
+            weight_name: weight_name.to_owned(),
+            append_only_inputs,
+        },
+        next,
+    )?;
+    warnings.extend(aggregates.warnings);
+    let circuit = delta_streams(aggregates.circuit, next, true)?;
+    let circuit = crate::remove_constant_filters(circuit, next)?;
+    let circuit = crate::propagate_empty_sources(circuit, next)?;
+    let circuit = crate::remove_deindex_operators(circuit, next)?;
+    let circuit = crate::remove_identity_operators(circuit, next)?;
+    let circuit = lower_functions(circuit, next, true, &mut warnings)?;
+    let (circuit, initializers) = crate::expand_metadata_casts_with_warnings(circuit, next)?;
+    warnings.extend(initializers);
+    let circuit = crate::remove_views(circuit, ViewRemoval::All, next)?;
+    let circuit = crate::common_subexpressions_with_names(circuit, next)?;
+    let (circuit, simplified) = crate::simplify_expressions(circuit, next)?;
+    warnings.extend(simplified);
+    let circuit = crate::create_runtime_error_wrappers(circuit, next)?;
+    let circuit = crate::canonicalize_names(circuit, next)?;
+    let circuit = crate::declare_comparators(circuit)?;
+    let circuit = crate::gen2_passes(circuit)?;
+    let circuit = crate::compact_names(circuit)?;
+    Ok((crate::tag_regions(circuit)?, warnings))
+}

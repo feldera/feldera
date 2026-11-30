@@ -4,7 +4,7 @@
 mod declarations;
 mod expression;
 mod handles;
-pub use handles::rust_handles;
+pub use handles::{rust_handles, workspace::compile as compile_workspace};
 mod types;
 mod udf;
 

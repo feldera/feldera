@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Compare direct Java and standalone Rust from SQL through a linked catalog server."""
+
+import argparse
+import json
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import time
+
+from benchmark_classic_build import build
+from compile_bound_gen2 import CompilationProfile
+from replay_pipeline import replay
+from run_determinism import classpath_digest, file_digest
+
+
+def write_record(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def measure(args, side, trial):
+    artifacts = trial / side
+    artifacts.mkdir()
+    profile = CompilationProfile("classic", pipeline=True)
+    if side == "java":
+        project = profile.circuit_output(artifacts)
+        schema = artifacts / "schema.json"
+        command = [args.java, *args.jvm_arg, "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
+                   *profile.flags(rust=False), "--js", schema, "-o", project, args.source]
+    else:
+        project = artifacts / "rust"
+        schema = project / "schema.json"
+        command = [args.driver, "--emit-rust-workspace", "sql_pipeline", Path(__file__).resolve().parents[3],
+                   project, args.source]
+    write_record(artifacts / "command.json", [str(arg) for arg in command])
+    with (artifacts / "compiler.log").open("xb") as log:
+        started = time.perf_counter_ns()
+        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+        compiled = time.perf_counter_ns()
+    finished, receipt = build(None, artifacts, args.build_target, trial / "linked" / side, args.profile, udf=args.udf)
+    receipt.update(sql_ns=compiled - started, end_to_end_ns=finished - started, schema_sha256=file_digest(schema))
+    write_record(artifacts / "build.json", receipt)
+    return receipt, json.loads(schema.read_bytes())
+
+
+def benchmark(args):
+    if args.pairs < 1:
+        raise ValueError("--pairs must be positive")
+    args.output.mkdir()
+    write_record(args.output / "profile.json", {
+        "source_sha256": file_digest(args.source), "udf_sha256": file_digest(args.udf) if args.udf else None,
+        "replay_sha256": file_digest(args.replay), "driver_sha256": file_digest(args.driver),
+        "classpath": classpath_digest(args.classpath), "jvm_args": args.jvm_arg,
+        "rustc": subprocess.check_output(["rustc", "-Vv"], text=True),
+        "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
+        "java": subprocess.run([args.java, "-version"], capture_output=True, text=True, check=True).stderr,
+        "host": platform.platform(), "cargo_profile": args.profile, "pairs": args.pairs,
+        "shared_build_dir": str(args.build_target.resolve()),
+        "optimizer": {"java": "classic", "rust": "standalone physical lowering"},
+        "scope": "incremental SQL through code generation and linking of every pipeline crate",
+    })
+    records = []
+    for index in range(args.pairs):
+        trial = args.output / f"pair-{index:03}"
+        trial.mkdir()
+        builds = {}
+        schemas = {}
+        order = ["java", "rust"] if index % 2 == 0 else ["rust", "java"]
+        for side in order:
+            builds[side], schemas[side] = measure(args, side, trial)
+        if schemas["java"] != schemas["rust"]:
+            raise ValueError(f"Public schemas differ. See {trial}")
+        if builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
+            raise ValueError(f"Runtime package versions or features differ. See {trial}")
+        transcripts = [replay(Path(builds[side]["executable"]), args.replay, trial / side / "replay")
+                       for side in order]
+        if transcripts[0] != transcripts[1]:
+            raise ValueError(f"Runtime output differs. See {trial}")
+        records.append({"order": order, "builds": builds})
+        write_record(trial / "verified.json", records[-1])
+    write_record(args.output / "complete.json", records)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path, help="new directory for raw artifacts and build receipts")
+    parser.add_argument("--driver", required=True, type=Path)
+    parser.add_argument("--classpath", required=True)
+    parser.add_argument("--java", default=shutil.which("java"))
+    parser.add_argument("--jvm-arg", action="append", default=[])
+    parser.add_argument("--udf", type=Path, help="implementations installed in both generated workspaces")
+    parser.add_argument("--replay", type=Path, required=True, help="JSON transactions and expected connector updates")
+    parser.add_argument("--build-target", type=Path, required=True, help="shared Cargo build cache for runtime crates")
+    parser.add_argument("--pairs", type=int, default=1)
+    parser.add_argument("--profile", choices=["dev", "release", "optimized", "unoptimized", "optimized_symbols"],
+                        default="release")
+    benchmark(parser.parse_args())

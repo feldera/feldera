@@ -135,6 +135,13 @@ def benchmark(args):
         raise ValueError("--udf requires --classic-build-target")
     if args.deadline_seconds <= 0:
         raise ValueError("--deadline-seconds must be positive")
+    if args.standalone:
+        if args.engine != "gen2" or args.rust_optimizer_passes or args.incremental:
+            raise ValueError("--standalone uses the incremental Gen-2 pipeline profile")
+        if not args.forge_reader:
+            raise ValueError("--standalone requires --forge-reader to check both public artifacts")
+        args.rust_lowering = True
+        args.pipeline_profile = True
     if args.supervised:
         if args.incremental:
             raise ValueError("--supervised uses the pipeline profile. Omit the standalone -i flag")
@@ -174,6 +181,13 @@ def benchmark(args):
                        frontend_transport="Rust binding and lowering, in-memory S2 transfer to the JVM")
         profile["stages"].pop("s3_serialization", None)
         profile["stages"]["schema_dataflow_diagnostics"] = "Java"
+    if args.standalone:
+        profile.update(driver_mode="standalone", java_assertions=False, tail="Rust streaming Gen-2 writer",
+                       scope="Fresh SQL process through public Gen-2 artifact emission",
+                       frontend_transport="In-process Rust arena",
+                       forge_reader_sha256=file_digest(args.forge_reader),
+                       stages={"parse_and_bind": "Rust", "lower": "Rust", "optimize": "standalone Rust",
+                               "public_artifacts": "Rust"})
     if args.classic_build_target:
         if compilation.workspace:
             template = None
@@ -198,13 +212,14 @@ def benchmark(args):
         library = optimizer_library(args.driver)
         profile["optimizer_library"] = {"path": str(library), "sha256": file_digest(library)}
     (args.output / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
-    observations = {"direct_java": [], "mixed": []}
+    candidate_name = "standalone_rust" if args.standalone else "mixed"
+    observations = {"direct_java": [], candidate_name: []}
     with (args.output / "samples.jsonl").open("x") as records:
         for index in range(args.warmups + args.samples):
             trial = args.output / f"pair-{index:03}"
             trial.mkdir()
             reference = trial / "direct"
-            candidate = trial / "mixed"
+            candidate = trial / candidate_name
             candidate_artifacts = candidate
             order = list(observations)
             if index % 2:
@@ -215,7 +230,11 @@ def benchmark(args):
                 start = time.perf_counter_ns()
                 if mode == "direct_java":
                     elapsed[mode] = direct(source, reference, args.classpath, args.engine, args.incremental,
-                                           args.pipeline_profile, assertions=not args.supervised)
+                                           args.pipeline_profile, assertions=not (args.supervised or args.standalone))
+                elif args.standalone:
+                    subprocess.run([args.driver, "--emit-gen2", candidate, source], check=True)
+                    elapsed[mode] = time.perf_counter_ns() - start
+                    candidate_times = {"end_to_end": elapsed[mode]}
                 elif args.supervised:
                     candidate_artifacts, candidate_times = compile_supervised(source, candidate, args, compilation)
                     elapsed[mode] = candidate_times["end_to_end"]
@@ -239,13 +258,18 @@ def benchmark(args):
                     )
                     builds[mode]["sql_compilation_ns"] = elapsed[mode]
                     elapsed[mode] = finished - start
+            if args.standalone:
+                (trial / "elapsed_ns.json").write_text(json.dumps(elapsed, indent=2) + "\n")
+                for directory in (reference, candidate_artifacts):
+                    with (directory / "forge.log").open("xb") as log:
+                        subprocess.run([args.forge_reader, directory], stdout=log, stderr=log, check=True)
             compare(reference, candidate_artifacts, args.comparator, args.engine, compilation.workspace,
-                    supervised=args.supervised, single_process=args.single_process)
+                    supervised=args.supervised, single_process=args.single_process or args.standalone)
             if builds and builds["direct_java"]["lock_sha256"] != builds["mixed"]["lock_sha256"]:
                 raise ValueError("Cargo selected different dependencies for the two builds")
             warmup = index < args.warmups
             record = {"pair": index, "warmup": warmup, "order": order, "elapsed_ns": elapsed}
-            record["mixed_stage_ns"] = {k: v for k, v in candidate_times.items() if k != "end_to_end"}
+            record[f"{candidate_name}_stage_ns"] = {k: v for k, v in candidate_times.items() if k != "end_to_end"}
             if builds:
                 record["classic_builds"] = builds
             print(json.dumps(record), file=records, flush=True)
@@ -281,6 +305,10 @@ if __name__ == "__main__":
                         help="compiler deadline per supervised attempt (default: 300 seconds)")
     host.add_argument("--single-process", action="store_true",
                       help="run the Rust front end and the optimizer in one JVM without checkpoint files")
+    host.add_argument("--standalone", action="store_true",
+                      help="run the Rust SQL compiler through optimized Gen-2 emission (one pair by default)")
+    parser.add_argument("--forge-reader", type=Path,
+                        help="Forge check_forge_output executable for the standalone Gen-2 comparison")
     parser.add_argument("--rust-optimizer-passes", action="store_true",
                         help="benchmark the Java optimizer with the Rust JNI passes enabled")
     parser.add_argument("--samples", type=int, help="measured pairs (default 20, or 1 with --single-pair)")
@@ -290,7 +318,7 @@ if __name__ == "__main__":
     if args.single_pair and (args.samples is not None or args.warmups is not None):
         parser.error("--single-pair already sets --samples 1 and --warmups 0")
     if args.samples is None:
-        args.samples = 1 if args.single_pair else 20
+        args.samples = 1 if args.single_pair or args.standalone else 20
     if args.warmups is None:
-        args.warmups = 0 if args.single_pair else 3
+        args.warmups = 0 if args.single_pair or args.standalone else 3
     benchmark(args)

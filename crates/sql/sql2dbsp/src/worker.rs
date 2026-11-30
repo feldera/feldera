@@ -1,6 +1,9 @@
 //! Emit the SQL compiler tail of a completed compiler attempt. The supervisor reads
 //! only the published result directory. A killed worker leaves no ready result.
-use crate::{checkpoint::Output, write_json};
+use crate::{
+    checkpoint::{check_version, Output},
+    diagnostics, gen2_output, write_json,
+};
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -71,9 +74,16 @@ fn write_file(dir: &Path, name: &str, document: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-fn emit(input: &Path, producer: &str, runtime: &str) -> Result<Value, Box<dyn Error>> {
+fn emit(
+    input: &Path,
+    directory: &Path,
+    producer: &str,
+    runtime: &str,
+) -> Result<Value, Box<dyn Error>> {
     let input = fs::read(input)?;
-    let checkpoint = feldera_sql_ir::parse_circuit_envelope(&input)?;
+    let mut checkpoint = feldera_sql_ir::parse_circuit_envelope(&input)?;
+    drop(input);
+    check_version(&checkpoint)?;
     if producer.is_empty()
         || runtime.is_empty()
         || checkpoint["producer_commit"] != producer
@@ -81,7 +91,28 @@ fn emit(input: &Path, producer: &str, runtime: &str) -> Result<Value, Box<dyn Er
     {
         return Err("S3 producer or runtime ABI differs from the requested identity".into());
     }
-    Output::Artifacts.emit_checkpoint(checkpoint)
+    let messages = diagnostics::render(
+        &checkpoint["diagnostics"]["messages"],
+        &checkpoint["sources"]["lines"],
+    )?;
+    if Failure::check_messages(&messages).is_ok() {
+        if checkpoint["options"]["ioOptions"]["gen2"] == true {
+            let graph =
+                feldera_sql_ir::Circuit::from_checkpoint_json(checkpoint["circuit"].take())?;
+            gen2_output::write(directory, &graph, checkpoint, &messages)?;
+        } else {
+            let artifacts = Output::Artifacts.emit_checkpoint(checkpoint)?;
+            for (field, filename) in [
+                ("checkpoint", "s3.json"),
+                ("schema", "schema.json"),
+                ("dataflow", "dataflow.json"),
+                ("diagnostics", "diagnostics.json"),
+            ] {
+                write_file(directory, filename, &artifacts[field])?;
+            }
+        }
+    }
+    Ok(messages)
 }
 
 /// The caller assigns a fresh attempt directory to each invocation. Owning it
@@ -94,41 +125,30 @@ pub(super) fn run(
     runtime: &str,
 ) -> io::Result<ExitCode> {
     fs::create_dir(attempt)?;
-    let staging = tempfile::tempdir_in(attempt)?;
+    let mut staging = tempfile::tempdir_in(attempt)?;
     let mut result = json!({"schema_version":1,"compiler":"sql2dbsp","worker_version":env!("CARGO_PKG_VERSION"),
         "producer_commit":producer,"runtime_abi":runtime,"messages":[]});
-    let status = match emit(input, producer, runtime) {
-        Ok(mut artifacts) => {
-            result["messages"] = artifacts["diagnostics"].take();
-            if let Err(failure) = Failure::check_messages(&result["messages"]) {
-                let (status, reason, messages) = failure.fields();
-                result["status"] = status.into();
-                result["messages"] = messages;
-                if !reason.is_null() {
-                    result["reason"] = reason;
-                }
-                ExitCode::FAILURE
-            } else {
-                let executable_input = if artifacts.get("checkpoint").is_some() {
-                    ("checkpoint", "s3.json")
-                } else {
-                    ("circuit", "circuit.json")
-                };
-                for (artifact, filename) in [
-                    executable_input,
-                    ("schema", "schema.json"),
-                    ("dataflow", "dataflow.json"),
-                ] {
-                    write_file(staging.path(), filename, &artifacts[artifact])?;
-                }
-                write_file(staging.path(), "diagnostics.json", &result["messages"])?;
-                result["status"] = "ok".into();
-                ExitCode::SUCCESS
-            }
+    let outcome = emit(input, staging.path(), producer, runtime)
+        .map_err(|error| Failure::Internal(error.to_string()))
+        .and_then(|messages| {
+            Failure::check_messages(&messages)?;
+            Ok(messages)
+        });
+    let status = match outcome {
+        Ok(messages) => {
+            result["messages"] = messages;
+            result["status"] = "ok".into();
+            ExitCode::SUCCESS
         }
-        Err(error) => {
-            result["status"] = "internal_error".into();
-            result["reason"] = error.to_string().into();
+        Err(failure) => {
+            // A late write or graph error may leave a partial artifact in staging.
+            staging = tempfile::tempdir_in(attempt)?;
+            let (status, reason, messages) = failure.fields();
+            result["status"] = status.into();
+            result["messages"] = messages;
+            if !reason.is_null() {
+                result["reason"] = reason;
+            }
             ExitCode::FAILURE
         }
     };
