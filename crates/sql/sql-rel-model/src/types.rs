@@ -32,6 +32,9 @@ pub struct SqlType {
     pub kind: TypeKind,
 }
 
+/// Maximum bounded character precision supported by Calcite.
+pub const MAX_STRING_PRECISION: u32 = 65_536;
+
 impl SqlType {
     pub fn signed_integer(width: IntegerWidth, nullable: bool) -> Self {
         Self {

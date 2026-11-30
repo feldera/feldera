@@ -1,9 +1,9 @@
 //! Lower Feldera's three-argument ARRAY_SLICE with the runtime's signed 32-bit offsets.
 use super::{array::ArrayArgument, computed::function_path, interval_count::cast};
 use crate::{
-    closure::ExpressionInputs,
-    source_table::{expression_range, ColumnLayout, Ids},
     Error,
+    closure::ExpressionInputs,
+    source_table::{ColumnLayout, Ids, expression_range},
 };
 use feldera_sql_rel_model::{
     expression_objects::ExpressionObject, expressions::ExprId, operators::array_slice_result,
@@ -24,6 +24,8 @@ impl ArraySlice {
         program: &Program,
         expr: &ExpressionObject,
         args: &[ExprId],
+        budget: &mut usize,
+        depth: usize,
     ) -> Result<Self, Error> {
         let &[array, start, len] = args else {
             return Err(Error("expected three arguments to ARRAY_SLICE".into()));
@@ -46,16 +48,20 @@ impl ArraySlice {
                 '_'
             });
         }
-        let index = |id| {
+        let array = ArrayArgument::resolve_child(program, array, budget, depth)?;
+        let mut index = |id| {
             let input = &types.types[source_type(id).0 as usize];
             let target = crate::integer::runtime_i32_cast(input)?;
-            Ok::<_, Error>((ArrayArgument::resolve(program, id)?, target))
+            Ok::<_, Error>((
+                ArrayArgument::resolve_child(program, id, budget, depth)?,
+                target,
+            ))
         };
         let result = types
             .column_type(expr.ty)
             .ok_or_else(|| Error("unsupported ARRAY_SLICE result".into()))?;
         Ok(Self {
-            array: ArrayArgument::resolve(program, array)?,
+            array,
             indices: [index(start)?, index(len)?],
             function,
             result: ColumnLayout::lower(&result)?,

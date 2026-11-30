@@ -198,7 +198,17 @@ impl Arithmetic<'_, '_> {
         enclosing: usize,
     ) -> Result<ProjectionExpression, Failure> {
         let position = self.infix_position(operands, op, enclosing)?;
-        let symbol = op.to_string();
+        self.bind_in_scope(program, operands, &op.to_string(), references, position)
+    }
+
+    pub(super) fn bind_in_scope(
+        &self,
+        program: &mut Program,
+        operands: [&Expr; 2],
+        symbol: &str,
+        references: super::ColumnReferences<'_>,
+        position: ObjectPosition,
+    ) -> Result<ProjectionExpression, Failure> {
         let mut bind = |arg, preceding| match self.operand(
             &mut program.table.type_table,
             arg,
@@ -217,7 +227,8 @@ impl Arithmetic<'_, '_> {
             result => result.map(|value| (value, None, false)),
         };
         let (left, before_left, failed_left) = bind(operands[0], None)?;
-        let (right, before_right, failed_right) = bind(operands[1], Some(operands[0]))?;
+        let (right, before_right, failed_right) =
+            bind(operands[1], (symbol != "MOD").then_some(operands[0]))?;
         let types = &mut program.table.type_table;
         let before = if before_left.is_some() || before_right.is_some() {
             let mut lhs = left.clone();
@@ -234,14 +245,14 @@ impl Arithmetic<'_, '_> {
             };
             Some(
                 original
-                    .bind_values(types, operands, [lhs, rhs], &symbol, position.clone())?
+                    .bind_values(types, operands, [lhs, rhs], symbol, position.clone())?
                     .expression
                     .0,
             )
         } else {
             None
         };
-        let mut result = self.bind_values(types, operands, [left, right], &symbol, position)?;
+        let mut result = self.bind_values(types, operands, [left, right], symbol, position)?;
         if before.is_some() {
             result.reduced = true;
             result.before_evaluation = before;

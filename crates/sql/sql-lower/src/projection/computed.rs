@@ -11,6 +11,7 @@ mod array_sort;
 mod arrays_overlap;
 mod binary_text;
 mod case;
+mod concat;
 mod div_null;
 mod float_math;
 mod float_predicate;
@@ -20,6 +21,7 @@ mod logic;
 mod map;
 mod map_lookup;
 mod null_functions;
+mod variadic;
 pub(super) use map_lookup::warn as warn_map_lookup;
 mod pattern;
 mod remainder;
@@ -87,6 +89,7 @@ pub(crate) enum Operand {
     Integer(SignedInteger),
     Literal(Box<super::literal::ProjectedLiteral>),
     Array(Box<ArrayConstructor>),
+    ArrayTransform(Box<super::array_transform::ArrayCall>),
     EmptyArray(Box<EmptyArrayCast>),
     Call(Box<Computed>),
 }
@@ -127,6 +130,16 @@ impl Operand {
             ObjectKind::Literal { .. } => super::literal::ProjectedLiteral::resolve(program, id)
                 .map(Box::new)
                 .map(Self::Literal),
+            ObjectKind::Call { .. }
+                if let Some(transform) = super::array_transform::ArrayCall::resolve_child(
+                    program,
+                    &program.expressions.expressions[id.0 as usize],
+                    budget,
+                    depth,
+                )? =>
+            {
+                Ok(Self::ArrayTransform(Box::new(transform)))
+            }
             ObjectKind::Call { .. } if let Some(cast) = EmptyArrayCast::resolve(program, id)? => {
                 Ok(Self::EmptyArray(Box::new(cast)))
             }
@@ -155,6 +168,7 @@ impl Operand {
             Self::Integer(integer) => integer.digest(),
             Self::Literal(value) => value.digest.clone(),
             Self::Array(array) => array.digest.clone(),
+            Self::ArrayTransform(call) => call.digest(),
             Self::EmptyArray(array) => array.digest.clone(),
             Self::Call(call) => call.digest(),
         }
@@ -195,8 +209,13 @@ impl Operand {
                     argument,
                     ..
                 } => argument.is_null_literal(),
-                Call::Comparison { left, right, .. } => {
-                    left.comparison_null() || right.comparison_null()
+                Call::Comparison {
+                    left,
+                    right,
+                    opcode,
+                    ..
+                } => {
+                    *opcode != "IS_DISTINCT" && (left.comparison_null() || right.comparison_null())
                 }
                 Call::DivNull(call) => call.is_null_literal(),
                 Call::Remainder(call) => call.returns_null_literal(),
@@ -234,6 +253,7 @@ impl Operand {
             Self::LambdaParameter(_)
             | Self::Column(_)
             | Self::Call(_)
+            | Self::ArrayTransform(_)
             | Self::Array(_)
             | Self::EmptyArray(_) => true,
             Self::Integer(integer) => {
@@ -265,6 +285,7 @@ impl Operand {
             Self::Literal(value) if min_precedence > 0 && value.has_wrapper() => Ok(value.sql()),
             Self::Literal(value) => Ok(value.value.sql.clone()),
             Self::Array(array) => array.sql(field),
+            Self::ArrayTransform(call) => call.sql(|i| field(i, 0)),
             Self::EmptyArray(array) => Ok(array.sql.clone()),
             Self::Call(call) => {
                 let sql = call.sql(field)?;
@@ -288,6 +309,7 @@ impl Operand {
             Self::Integer(integer) => Ok(integer.lower(ids)),
             Self::Literal(value) => value.lower(ids),
             Self::Array(array) => array.lower(ids, parameter),
+            Self::ArrayTransform(call) => call.lower(ids, parameter),
             Self::EmptyArray(array) => Ok(array.lower(ids)),
             Self::Call(call) => call.lower(ids, parameter),
         }
@@ -326,6 +348,9 @@ enum Call {
     Now,
     ArrayFilter(Box<array_filter::ArrayFilter>),
     UserFunction(user_function::UserFunction),
+    ArraySlice(Box<super::array_slice::ArraySlice>),
+    Concat(concat::Concat),
+    Variadic(variadic::VariadicFold),
     Search(search::IntegerRange),
     Pattern(Box<pattern::Pattern>),
     TextPoints(Box<text_points::TextPoints>),
@@ -788,6 +813,42 @@ impl Computed {
                 budget,
                 child_depth,
             )?)),
+            ("calcite-s1-fixture", "SqlLibraryOperators.REPEAT", args) => {
+                Call::StringSlice(Box::new(string_slice::SliceCall::repeat(
+                    program,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?))
+            }
+            (
+                "calcite-s1-fixture",
+                key @ ("SqlLibraryOperators.GREATEST"
+                | "SqlLibraryOperators.LEAST"
+                | "SqlLibraryOperators.ARRAY_CONCAT"),
+                args,
+            ) => Call::Variadic(variadic::VariadicFold::resolve(
+                program,
+                key,
+                args,
+                result,
+                budget,
+                child_depth,
+            )?),
+            ("calcite-s1-fixture", key, args)
+                if let Some(op) =
+                    feldera_sql_rel_model::operators::Concatenation::from_key(key) =>
+            {
+                Call::Concat(concat::Concat::resolve(
+                    op,
+                    program,
+                    args,
+                    result,
+                    budget,
+                    child_depth,
+                )?)
+            }
             ("calcite-s1-fixture", "SqlStdOperatorTable.CASE", args) => {
                 Call::SearchedCase(Box::new(case::SearchedCase::resolve(
                     program,
@@ -1172,16 +1233,22 @@ impl Computed {
             ("calcite-s1-fixture", op, &[left, right])
                 if matches!(result.kind, TypeKind::Boolean {}) =>
             {
-                let (symbol, opcode) = crate::integer::comparison(op)
-                    .ok_or_else(|| Error("unsupported Boolean binary projection".into()))?;
+                let (symbol, opcode) = match op {
+                    "SqlStdOperatorTable.IS_DISTINCT_FROM" => ("IS DISTINCT FROM", "IS_DISTINCT"),
+                    "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM" => {
+                        ("IS NOT DISTINCT FROM", "IS_DISTINCT")
+                    }
+                    _ => crate::integer::comparison(op)
+                        .ok_or_else(|| Error("unsupported Boolean binary projection".into()))?,
+                };
                 let ty = |id: ExprId| {
                     &program.table.type_table.types
                         [program.expressions.expressions[id.0 as usize].ty.0 as usize]
                 };
                 let lhs = ty(left);
                 let rhs = ty(right);
-                operation_nullable = lhs.nullable || rhs.nullable;
-                let text_ordering = !matches!(opcode, "EQ" | "NEQ")
+                operation_nullable = opcode != "IS_DISTINCT" && (lhs.nullable || rhs.nullable);
+                let text_ordering = !matches!(opcode, "EQ" | "NEQ" | "IS_DISTINCT")
                     && matches!(
                         (&lhs.kind, &rhs.kind),
                         (TypeKind::Character { .. }, TypeKind::Character { .. })
@@ -1510,9 +1577,20 @@ impl Computed {
             {
                 Call::Now
             }
+            ("feldera-s1-builtins", feldera_sql_rel_model::operators::ARRAY_SLICE_KEY, args) => {
+                Call::ArraySlice(Box::new(super::array_slice::ArraySlice::resolve(
+                    program,
+                    expr,
+                    args,
+                    budget,
+                    child_depth,
+                )?))
+            }
             ("feldera-s1-builtins", key, args) if key != ABS_KEY => {
                 let function = feldera_sql_rel_model::operators::TextFunction::from_key(key)
-                    .ok_or_else(|| Error("unsupported Feldera projection function".into()))?;
+                    .ok_or_else(|| {
+                        Error(format!("unsupported Feldera projection function {key}"))
+                    })?;
                 Call::TextFunction(Box::new(TextCall::resolve(
                     program,
                     function,
@@ -1581,6 +1659,9 @@ impl Computed {
             Call::Now => "now()".into(),
             Call::ArrayFilter(ref fun) => fun.digest(),
             Call::UserFunction(ref fun) => fun.digest(),
+            Call::ArraySlice(ref call) => call.digest(),
+            Call::Concat(ref fun) => fun.digest(),
+            Call::Variadic(ref fun) => fun.digest(),
             Call::Search(ref range) => range.digest(),
             Call::Pattern(ref pattern) => pattern.digest(),
             Call::TextPoints(ref points) => points.digest(),
@@ -1698,6 +1779,7 @@ impl Computed {
 
     pub(crate) fn precedence(&self) -> u8 {
         match self.call {
+            Call::Concat(ref concat) => concat.precedence(),
             Call::Arithmetic {
                 opcode: BinaryOp::Add | BinaryOp::Sub,
                 ..
@@ -1726,6 +1808,9 @@ impl Computed {
             Call::Now => "NOW()".into(),
             Call::ArrayFilter(ref fun) => fun.sql(column)?,
             Call::UserFunction(ref fun) => fun.sql(column)?,
+            Call::ArraySlice(ref call) => call.sql(|i| column(i, 0))?,
+            Call::Concat(ref fun) => fun.sql(column)?,
+            Call::Variadic(ref fun) => fun.sql(column)?,
             Call::Search(ref range) => range.sql(column)?,
             Call::Pattern(ref pattern) => pattern.sql(column, false)?,
             Call::TextPoints(ref points) => points.sql(column)?,
@@ -1877,14 +1962,18 @@ impl Computed {
             Call::Now => self.apply(ids, "now", vec![]),
             Call::ArrayFilter(ref fun) => fun.lower(ids, self, parameter)?,
             Call::UserFunction(ref fun) => fun.lower(ids, self, parameter)?,
+            Call::ArraySlice(ref call) => call.lower(ids, parameter)?,
+            Call::Concat(ref fun) => fun.lower(ids, self, parameter)?,
+            Call::Variadic(ref fun) => fun.lower(ids, self, parameter)?,
             Call::Search(ref range) => range.lower(ids, parameter, &self.position)?,
             Call::Pattern(ref pattern) => pattern.lower(ids, parameter, self)?,
             Call::TextPoints(ref points) => points.lower(ids, parameter, &self.position)?,
             Call::Comparison {
                 ref left,
                 ref right,
+                opcode,
                 ..
-            } if left.comparison_null() || right.comparison_null() => {
+            } if opcode != "IS_DISTINCT" && (left.comparison_null() || right.comparison_null()) => {
                 let mut value = ids.generated("DBSPBoolLiteral");
                 value["type"] = self.result.type_node_with_origin(ids, true);
                 value
@@ -1902,6 +1991,7 @@ impl Computed {
                 ref left,
                 ref right,
                 opcode,
+                symbol,
                 operand_nullability,
                 ref widen,
                 ..
@@ -1912,8 +2002,9 @@ impl Computed {
                     Operand::Column(i) => parameter.field_nullable(*i),
                     _ => Ok(declared),
                 };
-                let nullable = nullable(left, operand_nullability[0])?
-                    || nullable(right, operand_nullability[1])?;
+                let nullable = opcode != "IS_DISTINCT"
+                    && (nullable(left, operand_nullability[0])?
+                        || nullable(right, operand_nullability[1])?);
                 let mut expr = ids.node("DBSPBinaryExpression", &self.position);
                 expr["type"] = ids.singleton(CircuitType::Bool, "BOOL", nullable);
                 let mut operands = [left.lower(ids, parameter)?, right.lower(ids, parameter)?];
@@ -1930,7 +2021,14 @@ impl Computed {
                 expr["left"] = lhs;
                 expr["right"] = rhs;
                 expr["opcode"] = opcode.into();
-                if !nullable && self.result.nullable() {
+                if symbol == "IS NOT DISTINCT FROM" {
+                    let mut negated = ids.node("DBSPUnaryExpression", &self.position);
+                    negated["type"] = expr["type"].take();
+                    expr["type"] = crate::view::reference(&negated["type"])?;
+                    negated["source"] = expr;
+                    negated["opcode"] = "NOT".into();
+                    negated
+                } else if !nullable && self.result.nullable() {
                     let declared = self.result.node(ids);
                     cast(ids, &self.position, expr, declared)
                 } else {

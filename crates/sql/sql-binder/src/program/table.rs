@@ -24,6 +24,7 @@ mod logic;
 mod map_lookup;
 mod membership;
 pub(super) mod properties;
+mod scalar_call;
 mod scope;
 mod searched_case;
 use constants::apply_filtered_projection;
@@ -38,9 +39,7 @@ mod window;
 
 pub(super) use declarations::{Aliases, identifier};
 pub(super) use types::declare_type;
-pub(super) use types::{
-    MAX_STRING_PRECISION, TypeSpelling, bind_null_cast, located_null_cast_type, null_cast_type,
-};
+pub(super) use types::{TypeSpelling, bind_null_cast, located_null_cast_type, null_cast_type};
 
 use super::{
     BoundQuery, QueryText, StatementText, append_boundary, append_schema, check_prelude, column,
@@ -1131,6 +1130,8 @@ fn bind_table_field(
         | Expr::Case { .. }
         | Expr::Cast { .. }
         | Expr::Extract { .. }
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
         | Expr::IsNull(_)
         | Expr::IsNotNull(_)
         | Expr::IsTrue(_)

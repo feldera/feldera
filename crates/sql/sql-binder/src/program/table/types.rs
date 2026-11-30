@@ -6,8 +6,8 @@ use feldera_sql_rel_model::{
     TypeId, TypeTable,
     source::Origin,
     types::{
-        Cardinality, CharacterMetadata, FloatFlavor, IntegerWidth, Precision, SqlType, TimeZone,
-        TypeKind,
+        Cardinality, CharacterMetadata, FloatFlavor, IntegerWidth, MAX_STRING_PRECISION, Precision,
+        SqlType, TimeZone, TypeKind,
     },
 };
 use sqlparser_064::ast::{
@@ -425,9 +425,6 @@ fn default_type_alias(data_type: &DataType) -> Option<(TypeKind, String)> {
     };
     Some((kind, alias))
 }
-
-/// Calcite caps the resolved precision while retaining the declared width in SQL text.
-pub(in crate::program) const MAX_STRING_PRECISION: u32 = 65_536;
 
 fn string_precision(declared: u64) -> Result<Precision, Failure> {
     let width =

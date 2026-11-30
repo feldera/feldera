@@ -407,12 +407,46 @@ fn opposite_inputs(
     left_width: usize,
     tokens: &DeclarationTokens<'_>,
 ) -> bool {
-    use sqlparser_064::ast::visit_expressions;
+    use sqlparser_064::ast::{Visit, Visitor};
     use std::ops::ControlFlow;
+
+    struct References<F> {
+        record: F,
+        parameters: Vec<String>,
+    }
+    impl<F: FnMut(&Expr) -> ControlFlow<()>> Visitor for References<F> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Lambda(lambda) => self.parameters.extend(
+                    lambda
+                        .params
+                        .as_ref()
+                        .iter()
+                        .map(|p| crate::resolved_name(&p.name)),
+                ),
+                Expr::Identifier(id) if self.parameters.contains(&crate::resolved_name(id)) => {}
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => return (self.record)(expr),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::Lambda(lambda) = expr {
+                self.parameters
+                    .truncate(self.parameters.len() - lambda.params.as_ref().len());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
     let side = |expr: &Expr| {
         let mut side = None;
-        let valid = visit_expressions(expr, |part| {
-            if matches!(part, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        let valid = expr.visit(&mut References {
+            parameters: Vec::new(),
+            record: |part: &Expr| {
                 let Ok(field) = resolve(fields, part, tokens) else {
                     return ControlFlow::Break(());
                 };
@@ -420,8 +454,8 @@ fn opposite_inputs(
                 if side.replace(input).is_some_and(|prior| prior != input) {
                     return ControlFlow::Break(());
                 }
-            }
-            ControlFlow::Continue(())
+                ControlFlow::Continue(())
+            },
         });
         valid.is_continue().then_some(side).flatten()
     };

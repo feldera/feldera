@@ -409,6 +409,31 @@ impl<'a> DeclarationTokens<'a> {
             )?;
             return self.parenthesized_span(keyword.union(&value), enclosing);
         }
+        if let Some((test, operand)) = super::null_test::NullTest::parse(inner) {
+            return self.postfix_predicate_span(operand, test.suffix(), enclosing);
+        }
+        if let Expr::Extract { expr, .. } = inner {
+            let keyword = self.prefix_keyword(self.literal_span(expr)?, &[Keyword::EXTRACT])?;
+            return self.call_span(keyword, enclosing);
+        }
+        if let Expr::Substring {
+            expr, shorthand, ..
+        } = inner
+        {
+            let keyword = self.prefix_keyword(
+                self.literal_span(expr)?,
+                &[if *shorthand {
+                    Keyword::SUBSTR
+                } else {
+                    Keyword::SUBSTRING
+                }],
+            )?;
+            return self.call_span(keyword, enclosing);
+        }
+        if let Expr::BinaryOp { .. } = inner {
+            let (span, _) = self.infix_operand(inner, 0)?;
+            return self.parenthesized_span(span, enclosing);
+        }
         if let Expr::Array(array) = inner {
             return match &array.quoted_spans {
                 Some(spans) => self.parenthesized_span(spans.source, enclosing),
@@ -449,7 +474,9 @@ impl<'a> DeclarationTokens<'a> {
         let span = match inner {
             Expr::UnaryOp {
                 op:
-                    sqlparser_064::ast::UnaryOperator::Plus | sqlparser_064::ast::UnaryOperator::Minus,
+                    sqlparser_064::ast::UnaryOperator::Plus
+                    | sqlparser_064::ast::UnaryOperator::Minus
+                    | sqlparser_064::ast::UnaryOperator::Not,
                 expr,
             } => self.include_preceding(self.literal_span(expr)?),
             _ => inner.span(),

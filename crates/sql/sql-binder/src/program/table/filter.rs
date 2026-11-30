@@ -371,6 +371,62 @@ fn bind_predicate(
             let (input, pretty, diagnostic) = boolean_column(expression)?;
             (ProjectValue::Column(input), pretty, diagnostic)
         }
+        Expr::UnaryOp {
+            op: sqlparser_064::ast::UnaryOperator::Not,
+            expr,
+        } if let (inner, parens) = crate::program::without_parentheses(expr)
+            && let Some((test, operand)) = crate::program::null_test::NullTest::parse(inner) =>
+        {
+            let (input, pretty, diagnostic) =
+                column(crate::program::without_parentheses(operand).0)?;
+            let text = test.display(operand, &pretty, &diagnostic);
+            let pretty = format!("NOT {}", text.pretty);
+            let diagnostic = format!("(NOT {})", text.diagnostic);
+            if !types.types[input.ty.0 as usize].nullable && (reduce || !test.result(false)) {
+                return Ok(Predicate::Constant {
+                    value: !test.result(false),
+                    pretty,
+                    diagnostic,
+                });
+            }
+            let ty = insert_type(types, boolean(false));
+            let position = ObjectPosition::user(tokens.coordinates(
+                tokens.parenthesized_span(tokens.literal_span(expression)?, enclosing)?,
+            )?);
+            let value = if reduce {
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key: if test.result(false) {
+                        "SqlStdOperatorTable.IS_NULL"
+                    } else {
+                        "SqlStdOperatorTable.IS_NOT_NULL"
+                    },
+                    arguments: vec![TableOperand::Column(input)],
+                    ty,
+                    position,
+                }
+            } else {
+                let inner = ProjectValue::Call {
+                    registry: CALCITE,
+                    key: test.key(),
+                    arguments: vec![TableOperand::Column(input)],
+                    position: ObjectPosition::user(tokens.postfix_predicate(
+                        operand,
+                        test.suffix(),
+                        parens,
+                    )?),
+                    ty,
+                };
+                ProjectValue::Call {
+                    registry: CALCITE,
+                    key: "SqlStdOperatorTable.NOT",
+                    arguments: vec![inner.into()],
+                    ty,
+                    position,
+                }
+            };
+            (value, pretty, diagnostic)
+        }
         Expr::IsNull(operand) | Expr::IsNotNull(operand) => {
             let negated = matches!(
                 crate::program::without_parentheses(expression).0,

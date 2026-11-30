@@ -1,21 +1,21 @@
 use super::{
-    array::ArrayConstructor, array_slice::ArraySlice, array_transform::ArrayCall,
-    computed::Computed, interval_count::cast, literal::ProjectedLiteral, split::SplitCall,
+    array::ArrayConstructor, array_transform::ArrayCall, computed::Computed, interval_count::cast,
+    literal::ProjectedLiteral, split::SplitCall,
 };
 use crate::{
+    Error,
     closure::ExpressionInputs,
     source_table::{Ids, RowLayout},
     view::reference,
-    Error,
 };
 use feldera_sql_rel_model::{
+    TypeId,
     catalog::CatalogSchema,
     expression_objects::{ObjectKind, ObjectPosition},
     expressions::ExprId,
     operators::OperatorObject,
     program::Program,
     types::TypeKind,
-    TypeId,
 };
 use serde_json::Value;
 
@@ -24,7 +24,6 @@ pub(crate) enum Field {
     Computed(Box<Computed>),
     Array(Box<ArrayConstructor>),
     Split(Box<SplitCall>),
-    ArraySlice(Box<ArraySlice>),
     ArrayTransform(Box<ArrayCall>),
     Literal(Box<ProjectedLiteral>),
     NullableLiteral(Box<ProjectedLiteral>),
@@ -68,11 +67,6 @@ impl Field {
             } if matches!(ty.kind, TypeKind::Array { .. }) => {
                 let graph = &program.expressions;
                 let object = graph.operators[operator.0 as usize].object;
-                if graph.operator_objects[object.0 as usize] == OperatorObject::array_slice() {
-                    return ArraySlice::resolve(program, expr, arguments)
-                        .map(Box::new)
-                        .map(Self::ArraySlice);
-                }
                 if graph.operator_objects[object.0 as usize] == OperatorObject::split() {
                     return SplitCall::resolve(program, expr, arguments)
                         .map(Box::new)
@@ -146,7 +140,6 @@ impl Field {
             Self::ArrayTransform(call) => call.digest(),
             Self::Array(array) => array.digest.clone(),
             Self::Split(call) => call.digest(),
-            Self::ArraySlice(call) => call.digest(),
             Self::Literal(value) => value.digest.clone(),
             Self::NullableLiteral(value) => value.cast_digest(),
         }
@@ -158,7 +151,6 @@ impl Field {
             Self::Computed(call) => call.sql(&|index, _| column_name(schema, index).map(quote))?,
             Self::ArrayTransform(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Array(array) => array.sql(&|i, _| column_name(schema, i).map(quote))?,
-            Self::ArraySlice(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Split(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Literal(value) => value.sql(),
             Self::NullableLiteral(value) => value.cast_sql(),
@@ -182,7 +174,6 @@ impl Field {
             Self::ArrayTransform(call) => call.lower(ids, parameter),
             Self::Array(array) => array.lower(ids, parameter),
             Self::Split(call) => call.lower(ids, parameter),
-            Self::ArraySlice(call) => call.lower(ids, parameter),
             Self::Literal(value) => value.lower(ids),
             Self::NullableLiteral(value) => {
                 let literal = value.lower(ids)?;
@@ -195,7 +186,7 @@ impl Field {
         if (matches!(
             expression["class"].as_str(),
             Some("DBSPCastExpression" | "DBSPBlockExpression")
-        ) || expression["opcode"] == "SQL_INDEX")
+        ) || matches!(expression["opcode"].as_str(), Some("SQL_INDEX" | "CONCAT")))
             && output.column_layout(index).needs_clone()
         {
             let mut clone = match expression.get("position") {

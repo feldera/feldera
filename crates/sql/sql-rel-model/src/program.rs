@@ -103,6 +103,18 @@ impl Program {
         // Validated SQL is repeated in catalog diagnostics, including the
         // diagnostics for each output column. Count the bytes actually owned.
         let mut types = ValidationLimits::default();
+        // The same type-entry budget covers the typed input and relation arenas.
+        types.types = [
+            types.types,
+            self.table.type_table.types.len(),
+            self.table.objects.len(),
+            self.table.environments.len(),
+            self.table.relations as usize,
+            self.table.functions as usize,
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
         let mut bytes = 0;
         for schema in &self.catalog.schemas {
             for (name, diagnostic) in std::iter::once((&schema.name, &schema.diagnostic))

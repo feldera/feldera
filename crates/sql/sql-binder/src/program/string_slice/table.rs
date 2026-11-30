@@ -1,7 +1,7 @@
 //! Project slices over table columns and reduce inputs fixed by predicates.
 use super::{Length, SliceSyntax, evaluate, has_overload, slice_operand};
 use crate::{
-    Expr, Failure,
+    Failure,
     program::{graph, source::DeclarationTokens},
     unsupported,
 };
@@ -12,32 +12,33 @@ use feldera_sql_rel_model::{
 impl SliceSyntax<'_> {
     pub(in crate::program) fn over_table(
         &self,
-        types: &mut TypeTable,
-        column: impl Fn(&Expr) -> Result<(graph::ProjectInput, String, String), Failure>,
+        program: &mut feldera_sql_rel_model::program::Program,
+        references: crate::program::table::ColumnReferences,
         tokens: &DeclarationTokens,
         enclosing: usize,
         fold: bool,
     ) -> Result<(graph::ProjectValue, String, String), Failure> {
         let function = StringSlice::named(self.name)
             .ok_or_else(|| unsupported("SUBSTR requires its CASE conversion"))?;
-        let mut arguments = Vec::new();
+        let mut arguments: Vec<graph::TableOperand> = Vec::new();
         let mut pretty = Vec::new();
         let mut diagnostic = Vec::new();
         let mut has_column = false;
         let mut wrapped = false;
         for (index, arg) in self.args.iter().enumerate() {
             let expr = crate::program::without_parentheses(arg).0;
-            let (operand, sql, diagnostic_sql) =
-                if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                    has_column = true;
-                    let (input, sql, diagnostic) = column(expr)?;
-                    (graph::TableOperand::Column(input), sql, diagnostic)
-                } else {
-                    let cell = slice_operand(expr, index)?;
-                    wrapped |= cell.needs_non_bmp_wrapper();
-                    let (value, sql, diagnostic) = cell.into_projection(types, tokens, arg)?;
-                    (value.into(), sql, diagnostic)
-                };
+            let (operand, sql, diagnostic_sql) = if let Ok(cell) = slice_operand(expr, index) {
+                wrapped |= cell.needs_non_bmp_wrapper();
+                let (value, sql, diagnostic) =
+                    cell.into_projection(&mut program.table.type_table, tokens, arg)?;
+                (value.into(), sql, diagnostic)
+            } else {
+                has_column |= !crate::program::table::closed::is_closed(expr);
+                let (value, sql, diagnostic) =
+                    crate::program::table::bind_operand(program, arg, references, tokens)?
+                        .expression;
+                (value.into(), sql, diagnostic)
+            };
             arguments.push(operand);
             pretty.push(sql);
             diagnostic.push(diagnostic_sql);
@@ -47,6 +48,7 @@ impl SliceSyntax<'_> {
                 "constant slice over a table requires projection folding",
             ));
         }
+        let types = &mut program.table.type_table;
         let inputs = arguments
             .iter()
             .map(|arg| &types.types[arg.ty().0 as usize])

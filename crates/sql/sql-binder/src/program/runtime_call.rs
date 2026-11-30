@@ -19,7 +19,7 @@ use feldera_sql_rel_model::{
     TypeId, TypeTable,
     expression_objects::ObjectPosition,
     literals::LiteralValue,
-    operators::{JsonFunction, OperatorObject, RuntimeFunction, TextFunction},
+    operators::{Concatenation, JsonFunction, OperatorObject, RuntimeFunction, TextFunction},
     program::Program,
     relation_metadata::Coordinates,
     types::TypeKind,
@@ -325,16 +325,43 @@ pub(super) fn bind(
 
 pub(super) enum ColumnFunction {
     Runtime(RuntimeFunction),
-    Format(&'static TextFunction),
+    Text(&'static TextFunction),
+    Concat(Concatenation),
 }
 
 impl ColumnFunction {
     pub(super) fn named(name: &str) -> Option<Self> {
-        RuntimeFunction::named(name).map(Self::Runtime).or_else(|| {
-            TextFunction::named(name)
-                .filter(|function| function.format_input().is_some())
-                .map(Self::Format)
-        })
+        if name == "CONCAT" {
+            return Some(Self::Concat(Concatenation::Function));
+        }
+        RuntimeFunction::named(name)
+            .map(Self::Runtime)
+            .or_else(|| TextFunction::named(name).map(Self::Text))
+    }
+
+    fn binds_nested(&self, expr: &Expr) -> bool {
+        use super::table::closed::is_closed;
+        match expr {
+            Expr::Case { .. } => true,
+            Expr::Value(_) => false,
+            _ if matches!(self, Self::Text(_) | Self::Concat(_)) => Cell::parse(expr).is_err(),
+            Expr::BinaryOp { .. } | Expr::Function(_) | Expr::UnaryOp { .. }
+                if !is_closed(expr) =>
+            {
+                true
+            }
+            _ if matches!(self, Self::Runtime(op) if op.searches_array() ||
+                matches!(op, RuntimeFunction::ArrayFlatten | RuntimeFunction::Abs | RuntimeFunction::ArraysOverlap)) =>
+            {
+                match expr {
+                    Expr::Function(_) | Expr::BinaryOp { .. } => true,
+                    Expr::Array(_) => !is_closed(expr),
+                    Expr::Cast { .. } => !is_closed(expr) || Cell::parse(expr).is_err(),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -371,15 +398,7 @@ pub(super) fn over_columns(
             let (field, pretty, diagnostic) = references.bind(expr)?;
             return Ok((TableOperand::Column(field), pretty, diagnostic));
         }
-        if matches!(expr, Expr::Case { .. })
-            || matches!(
-                function,
-                ColumnFunction::Runtime(op) if op.searches_array() || op == RuntimeFunction::ArrayFlatten
-            ) && (matches!(expr, Expr::BinaryOp { .. } | Expr::Function(_))
-                || matches!(expr, Expr::Array(_) | Expr::Cast { .. })
-                    && !super::table::closed::is_closed(expr)
-                || matches!(expr, Expr::Cast { .. }) && Cell::parse(expr).is_err())
-        {
+        if function.binds_nested(expr) {
             let nested = super::table::bind_operand(program, argument, references, tokens)?;
             if let Some(original) = nested.before_evaluation {
                 original_args.push((index, original.into()));
@@ -472,7 +491,7 @@ pub(super) fn over_columns(
         let cell = Cell::parse(expr)?;
         if matches!(
             function,
-            ColumnFunction::Format(_)
+            ColumnFunction::Text(_)
                 | ColumnFunction::Runtime(
                     RuntimeFunction::Json(_)
                         | RuntimeFunction::Sequence
@@ -510,11 +529,24 @@ pub(super) fn over_columns(
         ArgumentReduction::Unchanged => {}
     };
     let mut casts_nulls = false;
-    if let ColumnFunction::Runtime(runtime) = function
-        && let Some(cast) = ImplicitCast::for_function(runtime)
-    {
+    let cast = match function {
+        ColumnFunction::Runtime(runtime) => ImplicitCast::for_function(runtime),
+        ColumnFunction::Concat(Concatenation::Function) => Some(ImplicitCast::Varchar),
+        ColumnFunction::Concat(_) => None,
+        ColumnFunction::Text(_) => None,
+    };
+    if let Some(cast) = cast {
         casts_nulls = cast.casts_null_siblings(types, values.iter().map(|(arg, ..)| arg.ty()));
         for (index, (value, expr)) in values.iter_mut().zip(args).enumerate() {
+            if matches!(function, ColumnFunction::Concat(_))
+                && super::literal::is_null_literal(expr)
+            {
+                value.0 = TableOperand::Null(graph::insert_type(
+                    types,
+                    feldera_sql_rel_model::types::SqlType::varchar(true),
+                ));
+                continue;
+            }
             if !wrapped && casts_nulls && super::literal::is_null_literal(expr) {
                 cast.display(&mut value.1, &mut value.2);
                 continue;
@@ -524,7 +556,7 @@ pub(super) fn over_columns(
                 cast.coerce_table(types, value, tokens, expr, optimize, !wrapped)?,
             );
         }
-    } else if let ColumnFunction::Format(format) = function
+    } else if let ColumnFunction::Text(format) = function
         && let Some((target, name)) = format.format_input()
         && let [(_, pattern, pattern_diagnostic), (arg, pretty, diagnostic)] = values.as_mut_slice()
         && matches!(
@@ -564,7 +596,21 @@ pub(super) fn over_columns(
             )?;
             (runtime.name(), runtime.registry(), runtime.key(), ty)
         }
-        ColumnFunction::Format(format) => {
+        ColumnFunction::Concat(op) => {
+            let operands = argument_types
+                .map(|id| &types.types[id.0 as usize])
+                .collect::<Vec<_>>();
+            let result = op
+                .result(&operands)
+                .ok_or_else(|| unsupported("unsupported character concatenation signature"))?;
+            (
+                op.name(),
+                CALCITE,
+                op.key(),
+                graph::insert_type(types, result),
+            )
+        }
+        ColumnFunction::Text(format) => {
             let inputs = argument_types
                 .map(|id| &types.types[id.0 as usize])
                 .collect::<Vec<_>>();
@@ -579,14 +625,27 @@ pub(super) fn over_columns(
             )
         }
     };
-    let pretty = display(
-        &super::text_function::display_name(name, wrapped, true),
-        values.iter().map(|(_, sql, _)| sql.as_str()),
-    );
-    let diagnostic = display(
-        &super::text_function::display_name(name, wrapped, false),
-        values.iter().map(|(_, _, sql)| sql.as_str()),
-    );
+    let (pretty, diagnostic) = if let ColumnFunction::Concat(Concatenation::Infix) = function {
+        let [(_, left, lhs), (_, right, rhs)] = values.as_slice() else {
+            unreachable!("validated binary concatenation")
+        };
+        let right = if matches!(without_parentheses(args[1]).0, Expr::BinaryOp { .. }) {
+            format!("({right})")
+        } else {
+            right.clone()
+        };
+        (format!("{left} || {right}"), format!("({lhs} || {rhs})"))
+    } else {
+        let pretty = display(
+            &super::text_function::display_name(name, wrapped, true),
+            values.iter().map(|(_, sql, _)| sql.as_str()),
+        );
+        let diagnostic = display(
+            &super::text_function::display_name(name, wrapped, false),
+            values.iter().map(|(_, _, sql)| sql.as_str()),
+        );
+        (pretty, diagnostic)
+    };
     let position = ObjectPosition::user(position);
     let mut call = ProjectValue::Call {
         registry,

@@ -140,6 +140,9 @@ pub(in crate::program) fn bind(
         SetExpr::Select(select) if super::join::is_join(select) => {
             super::join::bind(program, select, tokens, names, depth + 1)
         }
+        SetExpr::Select(select) if super::subquery::has_query_input(select) => {
+            super::subquery::bind_derived(program, select, tokens, names, depth + 1)
+        }
         SetExpr::Select(select) if derived::has_derived_input(select) => {
             if in_set {
                 return Err(unsupported(
@@ -185,7 +188,13 @@ fn bind_set(
         operands.push(right.as_ref());
         left = child;
     }
-    let values_select = |expr: &SetExpr| expr.as_select().is_some_and(derived::has_derived_input);
+    let values_select = |expr: &SetExpr| {
+        expr.as_select().is_some_and(|select| {
+            derived::has_derived_input(select)
+                && !super::subquery::has_query_input(select)
+                && !super::join::is_join(select)
+        })
+    };
     if values_select(left) && operands.iter().all(|operand| values_select(operand)) {
         if in_set {
             return Err(unsupported(

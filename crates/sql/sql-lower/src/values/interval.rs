@@ -1,6 +1,6 @@
 //! Convert a Rex interval to its schema SQL and its DBSP months or microseconds.
 
-use super::{range, Error, Ids};
+use super::{Error, Ids, range};
 use feldera_sql_rel_model::{
     literals::{ExactDecimal, IntervalStorageUnit},
     types::{IntervalEnd, IntervalUnit, TypeKind},
@@ -141,8 +141,7 @@ fn magnitude(mut remaining: u128, scale: usize, fields: &[IntervalUnit]) -> Resu
             Day | Week => 86_400_000,
             Hour => 3_600_000,
             Minute => 60_000,
-            Second => 1000,
-            Millisecond => 1,
+            Second | Millisecond => 1000,
         };
         let amount = remaining / divisor;
         remaining %= divisor;
@@ -166,7 +165,7 @@ fn magnitude(mut remaining: u128, scale: usize, fields: &[IntervalUnit]) -> Resu
         };
         append(&mut text, amount, width);
     }
-    if fields.last() == Some(&Second) {
+    if matches!(fields.last(), Some(Second | Millisecond)) {
         text.push('.');
         append(&mut text, remaining, 3);
         // RexLiteral.intervalString trims each trailing decimal component. At

@@ -133,7 +133,9 @@ mod tests {
     #[test]
     fn computed_equality_keys_bind_in_their_own_input_scopes() {
         let sql = "CREATE TABLE l(id INT, a INT ARRAY); CREATE TABLE r(id INT, a INT ARRAY);
-            CREATE VIEW v AS SELECT l.id, r.id AS rid FROM l LEFT JOIN r ON l.a[1]=r.a[2];";
+            CREATE VIEW v AS SELECT l.id, r.id AS rid FROM l LEFT JOIN r ON l.a[1]=r.a[2];
+            CREATE VIEW w AS SELECT l.id, r.id IS NOT DISTINCT FROM NULL AS flag FROM l
+                LEFT JOIN r ON ARRAY_FILTER(l.a, id -> id > 1)[1] = r.id;";
         for level in [0, 2] {
             let mut mode = feldera_sql_binder::Engine::Gen2.batch();
             mode.optimization_level = level;
@@ -146,6 +148,50 @@ mod tests {
             )
             .unwrap();
             feldera_sql_ir::Circuit::from_json(s2["circuit"].clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn lower_nested_string_numeric_and_collection_calls() {
+        let sql = "CREATE TABLE t(k INT, s VARCHAR, a INT ARRAY, b BIGINT ARRAY, ts TIMESTAMP);
+            CREATE VIEW v AS SELECT
+                SUBSTRING(CONCAT(s, '!', s) || REPEAT('0', GREATEST(k, CHAR_LENGTH(s))),
+                          1, ROUND(ABS(k + 2), 1)) AS label,
+                NULLIF(s, '') AS present,
+                EXTRACT(EPOCH FROM TIMESTAMPADD(MILLISECOND,
+                    -MOD(EXTRACT(MILLISECOND FROM ts), 1000), ts)) AS seconds,
+                ARRAY_SLICE(ARRAY_CONCAT(a, b), 1, 2) AS prefix
+            FROM t;";
+        for level in [0, 2] {
+            let mut mode = feldera_sql_binder::Engine::Gen2.batch();
+            mode.optimization_level = level;
+            let program = mode.bind_sql("nested".into(), sql).unwrap();
+            let checkpoint = feldera_sql_lower::lower_program(
+                &program,
+                feldera_sql_lower::Input::Sql(None),
+                "test",
+                "test",
+            )
+            .unwrap();
+            let circuit = &checkpoint["circuit"];
+            feldera_sql_ir::Circuit::from_json(circuit.clone()).unwrap();
+            let map = circuit["allOperators"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| {
+                    op["class"] == "DBSPMapOperator"
+                        && op["provenance"]["relation"]["sql"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("ARRAY_CONCAT"))
+                })
+                .unwrap();
+            assert_eq!(
+                map["function"]["body"]["fields"].as_array().unwrap().len(),
+                4
+            );
+            let sql = map["provenance"]["relation"]["sql"].as_str().unwrap();
+            assert!(sql.contains("INTERVAL '0.001' MILLISECOND"));
         }
     }
 

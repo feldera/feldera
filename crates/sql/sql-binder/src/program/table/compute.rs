@@ -90,11 +90,46 @@ pub(super) fn projection(
                     key: "SqlStdOperatorTable.NOT",
                     arguments: vec![input.into()],
                     ty,
-                    position: ObjectPosition::user(tokens.literal_position(expression)?),
+                    position: ObjectPosition::user(
+                        tokens.coordinates(tokens.literal_span(expression)?)?,
+                    ),
                 },
                 format!("NOT {pretty}"),
                 format!("(NOT {diagnostic})"),
             )
+        }
+        Expr::UnaryOp {
+            op: sqlparser_064::ast::UnaryOperator::Minus,
+            expr,
+        } if !super::closed::is_closed(expr) => {
+            let (input, pretty, diagnostic) =
+                super::bind_operand(program, expr, references, tokens)?.expression;
+            let ty = input.ty();
+            let key = match program.table.type_table.types[ty.0 as usize].kind {
+                TypeKind::Integer { signed: true, .. } => "SqlStdOperatorTable.CHECKED_UNARY_MINUS",
+                TypeKind::Decimal { .. } | TypeKind::Float { .. } => {
+                    "SqlStdOperatorTable.UNARY_MINUS"
+                }
+                _ => return Err(unsupported("unary minus requires a numeric operand")),
+            };
+            let position =
+                ObjectPosition::user(tokens.coordinates(tokens.literal_span(expression)?)?);
+            let call = ProjectValue::Call {
+                registry: CALCITE,
+                key,
+                arguments: vec![input.into()],
+                ty,
+                position: position.clone(),
+            };
+            let value = if matches!(
+                program.table.type_table.types[ty.0 as usize].kind,
+                TypeKind::Decimal { .. }
+            ) {
+                call.annotate_decimal(position)
+            } else {
+                call
+            };
+            (value, format!("- {pretty}"), format!("(- {diagnostic})"))
         }
         Expr::Value(_) | Expr::UnaryOp { .. } | Expr::TypedString(_) => {
             let cell = Cell::parse(expression)?;
@@ -240,10 +275,12 @@ pub(super) fn projection(
             };
             (value, text.pretty, text.diagnostic)
         }
-        Expr::Extract { field, expr, .. } => {
-            let (input, pretty, diagnostic) = column(expr)?;
+        Expr::Extract { field, expr, .. } if !super::closed::is_closed(expr) => {
+            let (input, pretty, diagnostic) =
+                super::bind_operand(program, expr, references, tokens)?.expression;
+            let types = &mut program.table.type_table;
             let field = extract::field_name(field)?;
-            let operand = types.types[input.ty.0 as usize].clone();
+            let operand = types.types[input.ty().0 as usize].clone();
             let ty = extract::result_type(types, &field, &operand.kind, operand.nullable)?;
             let keyword =
                 tokens.prefix_keyword(expr.span(), &[sqlparser_064::keywords::Keyword::EXTRACT])?;
@@ -254,7 +291,7 @@ pub(super) fn projection(
                 ProjectValue::Call {
                     registry: CALCITE,
                     key: "SqlStdOperatorTable.EXTRACT",
-                    arguments: vec![flag, TableOperand::Column(input)],
+                    arguments: vec![flag, input.into()],
                     ty,
                     position: ObjectPosition::user(tokens.call_position(keyword, enclosing)?),
                 },
@@ -355,6 +392,23 @@ pub(super) fn projection(
                 )?
                 .into_scalar(&mut program.table.type_table)
         }
+        Expr::BinaryOp {
+            left,
+            op: crate::BinaryOperator::StringConcat,
+            right,
+        } => {
+            let bound = crate::program::runtime_call::over_columns(
+                crate::program::runtime_call::ColumnFunction::Concat(
+                    feldera_sql_rel_model::operators::Concatenation::Infix,
+                ),
+                program,
+                &[left, right],
+                references,
+                tokens.arithmetic_position(left, right, enclosing)?,
+                tokens,
+            )?;
+            return Ok(bound.into_field(ordinal, alias));
+        }
         Expr::BinaryOp { left, op, right } => {
             let bound =
                 arithmetic.infix_in_scope(program, [left, right], op, references, enclosing)?;
@@ -366,7 +420,7 @@ pub(super) fn projection(
         expression
             if let Some(slice) = crate::program::string_slice::SliceSyntax::parse(expression) =>
         {
-            slice.over_table(types, column, tokens, enclosing, fold)?
+            slice.over_table(program, references, tokens, enclosing, fold)?
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
@@ -390,6 +444,25 @@ pub(super) fn projection(
             } else if name == "COALESCE" {
                 super::coalesce::bind(
                     program,
+                    &arguments,
+                    references,
+                    tokens,
+                    tokens.call_position(function.name.span(), enclosing)?,
+                )?
+            } else if matches!(
+                name.as_str(),
+                "CHAR_LENGTH"
+                    | "ROUND"
+                    | "TRUNCATE"
+                    | "REPEAT"
+                    | "GREATEST"
+                    | "LEAST"
+                    | "ARRAY_CONCAT"
+            ) && arguments.iter().any(|expr| !super::closed::is_closed(expr))
+            {
+                super::scalar_call::bind(
+                    program,
+                    &name,
                     &arguments,
                     references,
                     tokens,
@@ -429,11 +502,15 @@ pub(super) fn projection(
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
             } else if name == "MOD" {
-                let bound = arithmetic.modulo(
-                    types,
-                    &arguments,
-                    column,
-                    tokens.call_position(function.name.span(), enclosing)?,
+                let &[left, right] = arguments.as_slice() else {
+                    return Err(unsupported("MOD expects two operands"));
+                };
+                let bound = arithmetic.bind_in_scope(
+                    program,
+                    [left, right],
+                    "MOD",
+                    references,
+                    ObjectPosition::user(tokens.call_position(function.name.span(), enclosing)?),
                 )?;
                 evaluation_failed = bound.evaluation_failed;
                 reduced = bound.reduced;
@@ -449,6 +526,19 @@ pub(super) fn projection(
                 )?
             } else if let Some(runtime) = crate::program::runtime_call::ColumnFunction::named(&name)
             {
+                if fold
+                    && (name == "CONCAT"
+                        || matches!(runtime, crate::program::runtime_call::ColumnFunction::Text(f) if f.format_input().is_none()))
+                    && arguments.iter().all(|arg| Cell::parse(arg).is_ok())
+                {
+                    return super::closed::projection(
+                        program,
+                        expression,
+                        tokens,
+                        crate::program::array::Context::Projection,
+                    )
+                    .map(|p| p.into_field(ordinal, alias));
+                }
                 if name == "SEQUENCE" {
                     references.check_argument_names(&arguments, tokens)?;
                 }

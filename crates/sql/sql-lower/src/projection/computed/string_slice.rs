@@ -2,11 +2,11 @@
 
 use super::{Computed, Operand};
 use crate::{
+    Error,
     closure::ExpressionInputs,
     integer::runtime_i32_cast,
     projection::interval_count::cast,
     source_table::{ColumnLayout, Ids},
-    Error,
 };
 use feldera_sql_rel_model::{
     expressions::ExprId,
@@ -22,7 +22,7 @@ struct Argument {
 }
 
 pub(super) struct SliceCall {
-    function: StringSlice,
+    name: &'static str,
     arguments: Vec<Argument>,
     runtime_name: String,
     pub(super) nullable: bool,
@@ -49,8 +49,57 @@ impl SliceCall {
             .filter(|ty| ty.kind == result.kind && (!ty.nullable || result.nullable))
             .ok_or_else(|| Error(format!("invalid {} signature", function.name())))?;
         let runtime_name = runtime_name(function, &types);
+        Self::with_indices(
+            program,
+            function.name(),
+            ids,
+            signature.nullable,
+            runtime_name,
+            budget,
+            depth,
+        )
+    }
+
+    pub(super) fn repeat(
+        program: &Program,
+        ids: &[ExprId],
+        result: &SqlType,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<Self, Error> {
+        let [text, count] = ids else {
+            return Err(Error("REPEAT expects two operands".into()));
+        };
+        let ty = |id: ExprId| {
+            &program.table.type_table.types
+                [program.expressions.expressions[id.0 as usize].ty.0 as usize]
+        };
+        let (text, count) = (ty(*text), ty(*count));
+        let nullable = text.nullable || count.nullable;
+        if !matches!(text.kind, TypeKind::Character { .. })
+            || !matches!(count.kind, TypeKind::Integer { signed: true, .. })
+            || result != &SqlType::varchar(nullable)
+        {
+            return Err(Error("invalid REPEAT signature".into()));
+        }
+        let suffix = |ty: &SqlType| if ty.nullable { "N" } else { "_" };
+        let runtime = format!("repeat{}{}", suffix(text), suffix(count));
+        Self::with_indices(program, "REPEAT", ids, nullable, runtime, budget, depth)
+    }
+
+    fn with_indices(
+        program: &Program,
+        name: &'static str,
+        ids: &[ExprId],
+        nullable: bool,
+        runtime_name: String,
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<Self, Error> {
         let mut arguments = Vec::with_capacity(ids.len());
-        for (index, (&id, ty)) in ids.iter().zip(types).enumerate() {
+        for (index, &id) in ids.iter().enumerate() {
+            let ty = &program.table.type_table.types
+                [program.expressions.expressions[id.0 as usize].ty.0 as usize];
             arguments.push(Argument {
                 operand: Operand::resolve(program, id, budget, depth)?,
                 index_cast: if index == 0 {
@@ -61,16 +110,16 @@ impl SliceCall {
             });
         }
         Ok(Self {
-            function,
+            name,
             arguments,
             runtime_name,
-            nullable: signature.nullable,
+            nullable,
         })
     }
 
     pub(super) fn digest(&self) -> String {
         let args: Vec<_> = self.arguments.iter().map(|a| a.operand.digest()).collect();
-        format!("{}({})", self.function.name(), args.join(", "))
+        format!("{}({})", self.name, args.join(", "))
     }
 
     pub(super) fn sql(
@@ -82,7 +131,7 @@ impl SliceCall {
             .iter()
             .map(|a| a.operand.sql(field, 0))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(format!("{}({})", self.function.name(), args.join(", ")))
+        Ok(format!("{}({})", self.name, args.join(", ")))
     }
 
     pub(super) fn lower(

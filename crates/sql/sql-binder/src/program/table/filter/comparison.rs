@@ -209,16 +209,31 @@ pub(in crate::program::table) struct Comparison<'a> {
 
 impl<'a> Comparison<'a> {
     pub(in crate::program::table) fn parse(expr: &'a Expr) -> Option<Self> {
-        let Expr::BinaryOp { left, op, right } = expr else {
-            return None;
-        };
-        let (key, token) = match op {
-            BinaryOperator::Eq => ("SqlStdOperatorTable.EQUALS", "="),
-            BinaryOperator::NotEq => ("SqlStdOperatorTable.NOT_EQUALS", "<>"),
-            BinaryOperator::Lt => ("SqlStdOperatorTable.LESS_THAN", "<"),
-            BinaryOperator::LtEq => ("SqlStdOperatorTable.LESS_THAN_OR_EQUAL", "<="),
-            BinaryOperator::Gt => ("SqlStdOperatorTable.GREATER_THAN", ">"),
-            BinaryOperator::GtEq => ("SqlStdOperatorTable.GREATER_THAN_OR_EQUAL", ">="),
+        let (left, right, key, token) = match expr {
+            Expr::IsDistinctFrom(left, right) => (
+                left,
+                right,
+                "SqlStdOperatorTable.IS_DISTINCT_FROM",
+                "IS DISTINCT FROM",
+            ),
+            Expr::IsNotDistinctFrom(left, right) => (
+                left,
+                right,
+                "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM",
+                "IS NOT DISTINCT FROM",
+            ),
+            Expr::BinaryOp { left, op, right } => {
+                let (key, token) = match op {
+                    BinaryOperator::Eq => ("SqlStdOperatorTable.EQUALS", "="),
+                    BinaryOperator::NotEq => ("SqlStdOperatorTable.NOT_EQUALS", "<>"),
+                    BinaryOperator::Lt => ("SqlStdOperatorTable.LESS_THAN", "<"),
+                    BinaryOperator::LtEq => ("SqlStdOperatorTable.LESS_THAN_OR_EQUAL", "<="),
+                    BinaryOperator::Gt => ("SqlStdOperatorTable.GREATER_THAN", ">"),
+                    BinaryOperator::GtEq => ("SqlStdOperatorTable.GREATER_THAN_OR_EQUAL", ">="),
+                    _ => return None,
+                };
+                (left, right, key, token)
+            }
             _ => return None,
         };
         Some(Self {
@@ -448,7 +463,8 @@ impl<'a> Comparison<'a> {
             }
         ) && matches!(left_type.kind, TypeKind::Character { .. })
             && matches!(right_type.kind, TypeKind::Character { .. });
-        let equality = matches!(token, "=" | "<>");
+        let null_safe = matches!(token, "IS DISTINCT FROM" | "IS NOT DISTINCT FROM");
+        let equality = null_safe || matches!(token, "=" | "<>");
         let collection = matches!(common, TypeKind::Map { .. } | TypeKind::Array { .. });
         let common = if collection {
             let ty = if matches!(left_type.kind, TypeKind::Null {}) {
@@ -474,8 +490,37 @@ impl<'a> Comparison<'a> {
             lhs.widen(types, &common, rex_position, left, tokens, spelling)?;
             rhs.widen(types, &common, rex_position, right, tokens, spelling)?;
         }
-        let pretty = format!("{} {token} {}", lhs.pretty, rhs.pretty);
+        let parenthesize =
+            |operand: &Expr, pretty: String| match crate::program::without_parentheses(operand).0 {
+                Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    ..
+                }
+                | Expr::BinaryOp {
+                    op: BinaryOperator::And | BinaryOperator::Or,
+                    ..
+                } => format!("({pretty})"),
+                _ => pretty,
+            };
+        let pretty = format!(
+            "{} {token} {}",
+            parenthesize(left, lhs.pretty),
+            parenthesize(right, rhs.pretty)
+        );
         let diagnostic = format!("({} {token} {})", lhs.diagnostic, rhs.diagnostic);
+        if null_safe {
+            return Ok(Predicate::Expression {
+                value: ProjectValue::Call {
+                    registry: CALCITE,
+                    key,
+                    arguments: vec![lhs.value, rhs.value],
+                    ty: insert_type(types, boolean(false)),
+                    position,
+                },
+                pretty,
+                diagnostic,
+            });
+        }
         if matches!(lhs.value, TableOperand::Null(_)) || matches!(rhs.value, TableOperand::Null(_))
         {
             if context == Context::Filter {

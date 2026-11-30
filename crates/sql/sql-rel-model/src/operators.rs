@@ -172,6 +172,8 @@ pub const FINITE_OR_NULL_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.cal
 pub const NOW_KEY: &str = "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$NowFunction#now";
 pub const SIGN_KEY: &str = "SqlStdOperatorTable.SIGN";
 /// Registry key for Calcite's SPLIT function.
+mod concat;
+pub use concat::Concatenation;
 pub const SPLIT_KEY: &str = "SqlLibraryOperators.SPLIT";
 pub const SORT_ARRAY_KEY: &str = "SqlLibraryOperators.SORT_ARRAY";
 pub const ITEM_KEY: &str = "SqlStdOperatorTable.ITEM";

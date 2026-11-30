@@ -753,6 +753,7 @@ fn result_type(
             }
             (
                 TypeKind::Boolean {}
+                | TypeKind::Array { .. }
                 | TypeKind::Character { .. }
                 | TypeKind::Decimal { .. }
                 | TypeKind::Float { .. }

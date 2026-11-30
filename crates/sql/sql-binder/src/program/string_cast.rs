@@ -4,11 +4,12 @@ use super::{
     ConstantFolding, ConstantOperand, graph,
     literal::{Cell, CellText},
     source::{DeclarationTokens, SqlDisplay},
-    table::{MAX_STRING_PRECISION, null_cast_type},
+    table::null_cast_type,
     without_parentheses,
 };
 use crate::{Expr, Failure, unsupported};
 use feldera_fold_probe::{append_string_part, fit_binary, fit_character, hex_bytes};
+use feldera_sql_rel_model::types::MAX_STRING_PRECISION;
 use feldera_sql_rel_model::{
     literals::LiteralValue,
     program::Program,

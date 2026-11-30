@@ -1,12 +1,12 @@
 //! NULLIF compares its arguments once. COALESCE evaluates operands in SQL order
 //! until it finds the first present value.
-use super::{cast, required_boolean_type, Computed, Operand};
+use super::{Computed, Operand, cast, required_boolean_type};
 use crate::{
+    Error,
     closure::ExpressionInputs,
     source_table::{ColumnLayout, Ids},
     values::scalar::ScalarLiteral,
     view::reference,
-    Error,
 };
 use feldera_sql_ir::TypeKind as CircuitType;
 use feldera_sql_rel_model::{
@@ -84,7 +84,12 @@ impl NullFunction {
             ("SqlStdOperatorTable.NULLIF", [left, right])
                 if result.nullable && result.kind == left.ty.kind =>
             {
-                let common = if left.ty.kind == right.ty.kind
+                let strings = matches!(
+                    (&left.ty.kind, &right.ty.kind),
+                    (TypeKind::Character { .. }, TypeKind::Character { .. })
+                );
+                let common = if strings
+                    || left.ty.kind == right.ty.kind
                     || matches!(right.ty.kind, TypeKind::Null {})
                 {
                     &left.ty.kind
@@ -97,7 +102,7 @@ impl NullFunction {
                         .ok_or_else(|| Error("incompatible NULLIF comparison types".into()))?
                 };
                 let compare_as = |a: &Argument| {
-                    (a.ty.kind != *common)
+                    (!strings && a.ty.kind != *common)
                         .then(|| {
                             layout(&SqlType {
                                 kind: common.clone(),
@@ -201,7 +206,19 @@ impl NullFunction {
                 },
             );
         }
-        let target = nullable_result.node(ids);
+        // Changing the nullability of an array preserves the identity of its element type.
+        let output_type = (!self.result.nullable).then(|| call.result.node(ids));
+        let mut target = nullable_result.node(ids);
+        if let Some(children) = output_type
+            .as_ref()
+            .and_then(|ty| ty["typeArgs"].as_array())
+        {
+            target["typeArgs"] = children
+                .iter()
+                .map(reference)
+                .collect::<Result<Vec<_>, _>>()?
+                .into();
+        }
         let mut values = Vec::with_capacity(arguments.len());
         for (arg, nullable) in arguments {
             let value = arg.value.lower(ids, row)?;
@@ -221,9 +238,9 @@ impl NullFunction {
             result = op;
         }
         result["type"] = target;
-        if !self.result.nullable {
+        if let Some(output_type) = output_type {
             let mut unwrap = ids.node("DBSPUnwrapExpression", &call.position);
-            unwrap["type"] = call.result.node(ids);
+            unwrap["type"] = output_type;
             unwrap["expression"] = result;
             unwrap["message"] = "".into();
             result = unwrap;

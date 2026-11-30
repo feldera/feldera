@@ -101,7 +101,7 @@ impl Logic<'_, '_> {
                     });
                 }
                 let count = terms.len();
-                let result = simplify(connective, &mut terms)?;
+                let result = simplify(connective, &mut terms);
                 *changed |= terms.len() != count;
                 if let Some(value) = result {
                     return Ok(BoundTerm {
@@ -157,23 +157,21 @@ impl Logic<'_, '_> {
 
 /// Return a single replacement when the connective disappears. Otherwise
 /// retain the surviving terms in their original order.
-fn simplify(
-    connective: BooleanConnective,
-    terms: &mut Vec<ProjectValue>,
-) -> Result<Option<ProjectValue>, Failure> {
+fn simplify(connective: BooleanConnective, terms: &mut Vec<ProjectValue>) -> Option<ProjectValue> {
     let identity = connective == BooleanConnective::And;
-    let keys = terms
-        .iter()
-        .map(Condition::value)
-        .collect::<Result<Vec<_>, _>>()?;
-    let all: HashSet<_> = keys.iter().collect();
+    let keys = terms.iter().map(Condition::value).collect::<Vec<_>>();
+    let all: HashSet<_> = keys.iter().flatten().collect();
     let opposite = connective.opposite().key();
     let mut seen = HashSet::new();
     let mut survivors = Vec::with_capacity(terms.len());
     for (term, key) in terms.drain(..).zip(&keys) {
+        let Some(key) = key else {
+            survivors.push(term);
+            continue;
+        };
         match key {
             Condition::Literal(Some(value)) if *value != identity => {
-                return Ok(Some(term));
+                return Some(term);
             }
             Condition::Literal(Some(_)) => {}
             // x AND (x OR y) = x, including when x is NULL. OR is the dual.
@@ -185,7 +183,7 @@ fn simplify(
     }
     *terms = survivors;
     // The literal-only case was folded before simplification.
-    Ok(if terms.len() == 1 { terms.pop() } else { None })
+    if terms.len() == 1 { terms.pop() } else { None }
 }
 
 /// Calcite folds a constant Boolean subtree before simplifying its parent.
@@ -233,33 +231,33 @@ enum Condition {
 }
 
 impl Condition {
-    fn value(value: &ProjectValue) -> Result<Self, Failure> {
+    fn value(value: &ProjectValue) -> Option<Self> {
         match value {
-            ProjectValue::Column(input) => Ok(Self::Column(input.field)),
-            ProjectValue::Null(_) => Ok(Self::Literal(None)),
+            ProjectValue::Column(input) => Some(Self::Column(input.field)),
+            ProjectValue::Null(_) => Some(Self::Literal(None)),
             ProjectValue::Literal {
                 value: LiteralValue::Boolean { value },
                 ..
-            } => Ok(Self::Literal(Some(*value))),
+            } => Some(Self::Literal(Some(*value))),
             ProjectValue::Call { key, arguments, .. } => {
                 let mut args = arguments
                     .iter()
                     .map(|arg| match arg {
-                        TableOperand::Column(input) => Ok(Self::Column(input.field)),
-                        TableOperand::Null(_) => Ok(Self::Literal(None)),
+                        TableOperand::Column(input) => Some(Self::Column(input.field)),
+                        TableOperand::Null(_) => Some(Self::Literal(None)),
                         TableOperand::Computed(value) => Self::value(value),
-                        _ => Err(unsupported("expected a Boolean operand")),
+                        _ => None,
                     })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Option<Vec<_>>>()?;
                 if args.len() == 2
                     && BooleanConnective::from_key(key).is_some()
                     && args[0] > args[1]
                 {
                     args.swap(0, 1);
                 }
-                Ok(Self::Call(key, args))
+                Some(Self::Call(key, args))
             }
-            _ => Err(unsupported("expected a Boolean projection")),
+            _ => None,
         }
     }
 }
