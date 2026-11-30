@@ -87,7 +87,7 @@ class FelderaConnectionManager(BaseConnectionManager):
         implement it as most dbt backend warehouse implementations do not support this.
 
         See Also:
-            https://docs.feldera.com/api/begin-transaction
+            https://docs.feldera.com/api/#operation/start_transaction
         """
         pass
 
@@ -97,7 +97,7 @@ class FelderaConnectionManager(BaseConnectionManager):
         implement it as most dbt backend warehouse implementations do not support this.
 
         See Also:
-            https://docs.feldera.com/api/commit-transaction
+            https://docs.feldera.com/api/#operation/commit_transaction
         """
         pass
 

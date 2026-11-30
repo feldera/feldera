@@ -71,7 +71,7 @@ The other clients do the same operations:
 |---|---|---|---|
 | `fda` | `fda oidc-trust create` | `fda oidc-trust list` | `fda oidc-trust delete <name>` |
 | Python SDK | `create_oidc_trust()` | `list_oidc_trust()` | `delete_oidc_trust()` |
-| REST API | [`POST /v0/oidc_trust`](/api/create-oidc-trust) | [`GET /v0/oidc_trust`](/api/list-oidc-trust) | [`DELETE /v0/oidc_trust/{name}`](/api/delete-oidc-trust) |
+| REST API | [`POST /v0/oidc_trust`](/api/#operation/post_oidc_trust) | [`GET /v0/oidc_trust`](/api/#operation/list_oidc_trust) | [`DELETE /v0/oidc_trust/{name}`](/api/#operation/delete_oidc_trust) |
 | Web Console | Your profile, then **Manage OIDC trust** | The same dialog | The same dialog |
 
 Feldera has no operation that changes a trust. To change a trust, delete it and
@@ -324,7 +324,7 @@ Use an API key only when the platform cannot issue OIDC tokens.
 
 | Action | How |
 |---|---|
-| Create | `fda apikey create <name> --role write`, the Python method `create_api_key()`, [`POST /v0/api_keys`](/api/create-api-key), or your profile, then **Manage API Keys** in the Web Console |
+| Create | `fda apikey create <name> --role write`, the Python method `create_api_key()`, [`POST /v0/api_keys`](/api/#operation/post_api_key), or your profile, then **Manage API Keys** in the Web Console |
 | Send | `fda --auth <key>`, `FELDERA_API_KEY`, the Python parameter `api_key`, or the header `Authorization: Bearer <key>` |
 | Rotate | Create a new key, give it to the program, then delete the old key with `fda apikey delete <name>` |
 

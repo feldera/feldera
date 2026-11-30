@@ -8,7 +8,7 @@ sidebar_position: 2
 Feldera Enterprise governs access with role-based access control (RBAC). Every
 authenticated principal (a human via OIDC, or an API key) holds a role in the
 tenant it acts in, and each API route requires a minimum role. The minimum role
-for a route is shown on its endpoint in the [API reference](/api).
+for a route is shown on its endpoint in the [API reference](/api/).
 
 ## Roles
 
