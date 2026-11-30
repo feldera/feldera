@@ -88,10 +88,14 @@ fn recursive_edges_consume_deltas_inside_the_fixed_point() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let code = String::from_utf8(output.stdout).unwrap();
     let (_, body) = code.split_once("circuit.recursive(").unwrap();
-    let (body, _) = body.split_once("})?;").unwrap();
+    let (body, parent) = body.split_once("})?;").unwrap();
     assert!(body.contains(".join("));
     assert!(body.contains(".delta0(circuit)"));
     assert!(!body.contains(".integrate()"));
+    // Stateful readers copy the feedback stream ID when the fixed point is constructed.
+    let feedback = "4d0fc9b3bfea0ace3bf178d10f2abd6cac9408a3754e27d83bd4b4e99d947c88";
+    assert!(body.find(feedback).unwrap() < body.find(".map_index(").unwrap());
+    assert!(parent.contains("87709ab45ee042f1977dec27f569798210cb67f5fc2f3b6777ceec60c4aeeb47.export"));
 }
 
 #[test]

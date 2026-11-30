@@ -6,6 +6,69 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn recursive_component_and_its_consumer_match_deployed_stream_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("reach.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE edge(src INT NOT NULL, dst INT NOT NULL);
+        DECLARE RECURSIVE VIEW reach(src INT NOT NULL, dst INT NOT NULL);
+        CREATE MATERIALIZED VIEW reach AS SELECT src, dst FROM edge UNION
+        SELECT reach.src, edge.dst FROM reach JOIN edge ON reach.dst = edge.src;",
+    )
+    .unwrap();
+    let output = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&output)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let graph = read_json(&output.join("circuit.json"));
+    let operators = graph["allOperators"].as_array().unwrap();
+    let component = operators
+        .iter()
+        .find(|op| op["class"] == "DBSPNestedOperator")
+        .unwrap();
+    let sink = operators
+        .iter()
+        .find(|op| op["viewName"]["name"] == "reach")
+        .unwrap();
+    // Java's local component digest includes every child's name, local ID and final global ID.
+    // Its global digest includes the first round of feedback and the recursive state version.
+    for (operator, expected) in [
+        (
+            component,
+            [
+                "54049d30e014942dc15331bf8418e8f7a5010d7424c78ec1009007cf68e6caf1",
+                "eefcf05ac8c4b5c54de80357c624b573957d7c0d92a189109ac33fc2f03631f5",
+            ],
+        ),
+        (
+            sink,
+            [
+                "b98d6fb5c0fb0b5176c042c14ae25d21c249dac48c9b441fe15b07a7b24d2226",
+                "e2ee2e8ecadc74094fd5661d1b54df8275f17db310caa5b002e17a3e8e52d8b0",
+            ],
+        ),
+    ] {
+        let hashes: Vec<_> = operator["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["class"] == "OperatorHash")
+            .map(|a| (a["global"].as_bool().unwrap(), a["hash"].as_str().unwrap()))
+            .collect();
+        assert_eq!(hashes, [(true, expected[0]), (false, expected[1])]);
+    }
+}
+
+#[test]
 fn shared_filters_fuse_into_indexes_only_when_the_predicate_can_be_repeated() {
     let temp = tempfile::tempdir().unwrap();
     for (label, predicate) in [("boolean", "allowed"), ("division", "10 / a > 0")] {

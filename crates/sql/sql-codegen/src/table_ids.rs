@@ -40,13 +40,43 @@ pub(super) fn digest(text: &str) -> String {
 }
 
 pub(super) fn table_id(graph: &Circuit, op: &Node) -> Result<Option<String>, Error> {
+    let multiset = op.operator_kind() == Some(OperatorKind::SourceMultiset);
+    let Some(table) = table_metadata(graph, op, multiset)? else {
+        return Ok(None);
+    };
+    let field = |key| {
+        op.field(key)
+            .ok_or_else(|| Error::new(format!("missing input table {key}")))
+    };
+    let mut input = json!({
+        "originalRowType": metadata_value(graph, field("originalRowType")?)?,
+        "outputType": metadata_value(graph, field("outputType")?)?,
+        "class": op.class(), "depth": 2, "inputs": [], "isMultiset": multiset,
+        "tableName": metadata_value(graph, field("tableName")?)?,
+        "metadata": table,
+    });
+    if !multiset {
+        input["keyFields"] = metadata_value(graph, field("keyFields")?)?;
+    }
+    if op.operator_kind() == Some(OperatorKind::SourceLazyMap) {
+        input["lazyInputMapVersion"] = "lazy-input-map-v1".into();
+    }
+    let mut bytes = String::new();
+    hash_json(&input, 0, &mut bytes);
+    Ok(Some(digest(&bytes)))
+}
+
+pub(super) fn table_metadata(
+    graph: &Circuit,
+    op: &Node,
+    multiset: bool,
+) -> Result<Option<Value>, Error> {
     let Some(Field::Object(metadata)) = op.field("metadata") else {
         return Err(Error::new("missing input table metadata"));
     };
     let Some(Field::Array(columns)) = metadata.get("columnMetadata") else {
         return Err(Error::new("missing input column metadata"));
     };
-    let multiset = op.operator_kind() == Some(OperatorKind::SourceMultiset);
     let mut encoded_columns = Vec::with_capacity(columns.len());
     for column in columns {
         let Field::Object(column) = column else {
@@ -116,26 +146,7 @@ pub(super) fn table_id(graph: &Circuit, op: &Node) -> Result<Option<String>, Err
         }
     }
     table.insert("columnMetadata".to_owned(), encoded_columns.into());
-    let field = |key| {
-        op.field(key)
-            .ok_or_else(|| Error::new(format!("missing input table {key}")))
-    };
-    let mut input = json!({
-        "originalRowType": metadata_value(graph, field("originalRowType")?)?,
-        "outputType": metadata_value(graph, field("outputType")?)?,
-        "class": op.class(), "depth": 2, "inputs": [], "isMultiset": multiset,
-        "tableName": metadata_value(graph, field("tableName")?)?,
-        "metadata": table,
-    });
-    if !multiset {
-        input["keyFields"] = metadata_value(graph, field("keyFields")?)?;
-    }
-    if op.operator_kind() == Some(OperatorKind::SourceLazyMap) {
-        input["lazyInputMapVersion"] = "lazy-input-map-v1".into();
-    }
-    let mut bytes = String::new();
-    hash_json(&input, 0, &mut bytes);
-    Ok(Some(digest(&bytes)))
+    Ok(Some(Value::Object(table)))
 }
 
 fn metadata_value(graph: &Circuit, field: &Field) -> Result<Value, Error> {

@@ -1,7 +1,8 @@
 //! Persistent and local code IDs for the standalone compiler's physical streams.
+mod component;
 mod expression;
 use crate::{
-    table_ids::{digest, hash_json, table_id},
+    table_ids::{digest, hash_json, table_id, table_metadata},
     types::rust_type,
 };
 use feldera_sql_ir::{
@@ -9,7 +10,7 @@ use feldera_sql_ir::{
 };
 use feldera_sql_opt::{display_type, editor_multiplicities, Multiplicities};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum HashProfile {
@@ -23,9 +24,10 @@ struct Hashes {
     local: Option<String>,
 }
 
-fn json_digest(object: Map<String, Value>) -> String {
+fn json_digest(object: Map<String, Value>, suffix: &str) -> String {
     let mut text = String::new();
     hash_json(&Value::Object(object), 0, &mut text);
+    text.push_str(suffix);
     digest(&text)
 }
 
@@ -127,9 +129,13 @@ impl Encoder<'_> {
         ))
     }
 
-    fn local_inputs(&mut self, op: &Node) -> Result<Option<Vec<Value>>, Error> {
+    fn local_inputs(
+        &mut self,
+        ports: impl Iterator<Item = OutputPort>,
+    ) -> Result<Option<Vec<Value>>, Error> {
         let mut inputs = Vec::new();
-        for port in op.inputs() {
+        for port in ports {
+            let port = self.edit.circuit().resolve_output(port)?;
             let producer = self.edit.node(port.operator)?;
             // A multi-output producer selects its type by port number.
             if port.number != 0 || producer.field("outputType").is_none() {
@@ -148,14 +154,14 @@ impl Encoder<'_> {
         op: &Node,
         multiset: bool,
         previous: &HashMap<NodeId, Hashes>,
-        retained: bool,
+        site: &component::Site<'_>,
     ) -> Result<Hashes, Error> {
         let graph = self.edit.circuit();
         let kind = op.operator_kind().expect("circuit member");
         if matches!(kind, Op::SourceMultiset | Op::SourceMap | Op::SourceLazyMap) {
             let hash = table_id(graph, op)?;
             return Ok(Hashes {
-                global: hash.clone().filter(|_| !retained),
+                global: hash.clone().filter(|_| !site.withhold_global),
                 local: hash,
             });
         }
@@ -173,6 +179,7 @@ impl Encoder<'_> {
                 "outputProducer",
                 "equalityComparator",
             ],
+            Op::ViewDeclaration => &["originalRowType", "outputType"],
             Op::Sink | Op::View => &["originalRowType", "outputType", "function"],
             Op::Map
             | Op::MapIndex
@@ -190,6 +197,7 @@ impl Encoder<'_> {
             | Op::Sum
             | Op::Subtract
             | Op::Negate
+            | Op::Delta
             | Op::Integrate
             | Op::Differentiate
             | Op::Distinct
@@ -212,9 +220,23 @@ impl Encoder<'_> {
             common.insert(key.into(), hash.into());
         }
         common.insert("class".into(), op.class().into());
-        common.insert("depth".into(), 2.into());
+        common.insert("depth".into(), site.depth.into());
         let mut suffix = Map::new();
         suffix.insert("isMultiset".into(), multiset.into());
+        if kind == Op::ViewDeclaration {
+            let Some(metadata) = table_metadata(graph, op, multiset)? else {
+                return Ok(Hashes::default());
+            };
+            let Some(name) = self.metadata(
+                op.field("tableName")
+                    .ok_or_else(|| Error::new("missing declaration name"))?,
+            )?
+            else {
+                return Ok(Hashes::default());
+            };
+            suffix.insert("tableName".into(), name);
+            suffix.insert("metadata".into(), metadata);
+        }
         if matches!(kind, Op::Sink | Op::View) {
             let Some(view) = self.view_fields(op)? else {
                 return Ok(Hashes::default());
@@ -245,38 +267,50 @@ impl Encoder<'_> {
                     .clone(),
             );
         }
-        let local = self.local_inputs(op)?.map(|inputs| {
+        let ports = || op.inputs().chain(site.feedback);
+        let local = self.local_inputs(ports())?.map(|inputs| {
             let mut local = common.clone();
             local.insert("inputs".into(), inputs.into());
             local.extend(suffix.clone());
-            json_digest(local)
+            json_digest(local, "")
         });
         let mut hashes = Hashes {
             global: None,
             local,
         };
-        if retained {
+        if site.withhold_global {
             return Ok(hashes);
         }
         let mut inputs = Vec::new();
-        for port in op.inputs() {
-            let Some(hash) = previous.get(&port.operator).and_then(|h| h.global.as_ref()) else {
-                return Ok(hashes);
+        for port in ports() {
+            let hash = match previous.get(&port.operator) {
+                Some(Hashes {
+                    global: Some(hash), ..
+                }) => hash.as_str(),
+                // The first traversal reaches the declaration before its feedback stream.
+                None if site.feedback == Some(port) => "",
+                _ => return Ok(hashes),
             };
             inputs.push(json!({"outputNumber": port.number, "operator":hash}));
         }
-        if let Some(ty) = display_type(graph, op.edge("outputType")?)? {
+        if kind != Op::ViewDeclaration {
+            let Some(ty) = display_type(graph, op.edge("outputType")?)? else {
+                return Ok(hashes);
+            };
             common.insert("outputTypes".into(), digest(&format!("{ty};")).into());
-            common.insert("inputs".into(), inputs.into());
-            common.extend(suffix);
-            hashes.global = Some(json_digest(common));
         }
+        if let Some(prefix) = site.prefix {
+            common.insert("prefix".into(), prefix.into());
+        }
+        common.insert("inputs".into(), inputs.into());
+        common.extend(suffix);
+        hashes.global = Some(json_digest(common, site.version));
         Ok(hashes)
     }
 }
 
 /// Global IDs depend on every input. A partial encoding can still supply a local code ID.
-/// Recursive components and retention-prefixed global IDs require additional Merkle rounds.
+/// A retention policy whose prefix cannot be encoded withholds the global ID.
 pub fn annotate_stream_ids(
     graph: Circuit,
     profile: HashProfile,
@@ -288,40 +322,16 @@ pub fn annotate_stream_ids(
         profile,
         inner: HashMap::new(),
     };
-    let retained: HashSet<_> = edit
-        .circuit()
-        .operators()
-        .filter(|(_, op)| {
-            matches!(
-                op.operator_kind(),
-                Some(
-                    Op::IntegrateTraceRetainKeys
-                        | Op::IntegrateTraceRetainValues
-                        | Op::IntegrateTraceRetainNValues
-                )
-            )
-        })
-        .filter_map(|(_, op)| op.inputs().next().map(|p| p.operator))
-        .collect();
-    let mut hashes = HashMap::new();
+    let hashes = component::stream_hashes(&mut encoder, &facts)?;
     let mut owners = HashMap::new();
-    for (id, op) in edit.circuit().operators() {
-        if op.operator_kind() == Some(Op::Nested) {
-            continue;
-        }
-        let port = OutputPort {
-            operator: id,
-            number: 0,
-        };
-        let value = encoder.operator(op, facts[&port], &hashes, retained.contains(&id))?;
+    for (&id, value) in &hashes {
         if let Some(hash) = &value.global {
-            if let Some(previous) = owners.insert(hash.clone(), id) {
+            if let Some(previous) = owners.insert(hash, id) {
                 return Err(Error::new(format!(
                     "operators {previous:?} and {id:?} have the same persistent ID {hash}"
                 )));
             }
         }
-        hashes.insert(id, value);
     }
     let mut graph = edit.finish()?;
     for (id, hashes) in hashes {

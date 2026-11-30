@@ -3,8 +3,8 @@
 use super::{finite_input, pruned_streams};
 use crate::stream_rewrites::body_members;
 use feldera_sql_ir::{
-    BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, Node, NodeId,
-    OperatorKind as Op, OutputClocks, OutputPort, StreamKind,
+    BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, Node, OperatorKind as Op,
+    OutputClocks, OutputPort, StreamKind,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -143,35 +143,6 @@ impl Scan<'_> {
     }
 }
 
-fn feedback(circuit: &Circuit, body: NodeId, decl: &Node) -> Result<Option<OutputPort>, Error> {
-    if body == circuit.root_id() {
-        return Ok(None);
-    }
-    let parent = circuit.node(body).expect("enclosing body");
-    let name = decl.relation_name("tableName")?.replace("-decl", "");
-    for id in parent.edges("allOperators")? {
-        let node = circuit.node(id).expect("body member");
-        if node.operator_kind() == Some(Op::View) && node.relation_name("viewName")? == name {
-            return Ok(Some(OutputPort {
-                operator: id,
-                number: 0,
-            }));
-        }
-    }
-    let (Some(Field::Array(names)), Some(Field::Array(outputs))) =
-        (parent.field("outputViews"), parent.field("internalOutputs"))
-    else {
-        return Err(Error::new("recursive circuit requires named output ports"));
-    };
-    for (view, output) in names.iter().zip(outputs) {
-        if matches!(view,Field::Object(fields) if matches!(fields.get("name"),Some(Field::Data(value)) if value.as_str()==Some(name.as_str())))
-        {
-            return Ok(OutputPort::from_field(output));
-        }
-    }
-    Err(Error::new("no recursive output for view declaration"))
-}
-
 pub fn propagate_bounds(
     circuit: &Circuit,
     known: BTreeSet<OutputPort>,
@@ -207,7 +178,7 @@ pub fn propagate_bounds(
                 }
             }
         } else if node.operator_kind() == Some(Op::ViewDeclaration) {
-            if let Some(port) = feedback(circuit, parents[&id], node)? {
+            if let Some(port) = circuit.declaration_feedback(parents[&id], node)? {
                 if scan.bounded(port)? {
                     scan.known.insert(OutputPort {
                         operator: id,

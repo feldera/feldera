@@ -79,6 +79,7 @@ pub fn lower_classic_circuit(
     let circuit = join_inputs::narrow(circuit, next, &mut Vec::new())?;
     let circuit = topk::narrow(circuit, next, &mut Vec::new())?;
     let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
+    let circuit = crate::remove_identity_operators(circuit, next)?;
     let circuit = lower_functions(circuit, next, false, &mut Vec::new())?;
     let circuit = crate::remove_views(circuit, crate::ViewRemoval::All, next)?;
     // Field pruning and scalar lowering can turn distinct maps into the same

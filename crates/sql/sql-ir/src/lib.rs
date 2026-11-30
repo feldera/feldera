@@ -417,6 +417,42 @@ impl Circuit {
         self.nodes.get(&id)
     }
 
+    /// Feedback read by a recursive declaration, including after its view is inlined.
+    pub fn declaration_feedback(
+        &self,
+        body: NodeId,
+        declaration: &Node,
+    ) -> Result<Option<OutputPort>, Error> {
+        if body == self.root {
+            return Ok(None);
+        }
+        let parent = self
+            .node(body)
+            .ok_or_else(|| Error::new("missing recursive circuit"))?;
+        let name = declaration.relation_name("tableName")?.replace("-decl", "");
+        for id in parent.edges("allOperators")? {
+            let node = &self.nodes[&id];
+            if node.operator_kind() == Some(OperatorKind::View)
+                && node.relation_name("viewName")? == name
+            {
+                return Ok(Some(OutputPort {
+                    operator: id,
+                    number: 0,
+                }));
+            }
+        }
+        for (view, output) in parent
+            .array_fields("outputViews")?
+            .iter()
+            .zip(parent.array_fields("internalOutputs")?)
+        {
+            if view.identifier()? == name {
+                return Ok(OutputPort::from_field(output));
+            }
+        }
+        Err(Error::new("no recursive output for view declaration"))
+    }
+
     /// Follow published ports through recursive components to their defining operators.
     pub fn resolve_output(&self, mut port: OutputPort) -> Result<OutputPort, Error> {
         let mut seen = std::collections::BTreeSet::new();

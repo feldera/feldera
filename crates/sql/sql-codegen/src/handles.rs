@@ -361,6 +361,8 @@ impl CircuitWriter<'_> {
         let mut feedback = Vec::new();
         let mut types = Vec::new();
         let mut results = Vec::new();
+        let mut feedback_ids = String::new();
+        let mut export_ids = String::new();
         for (index, (port, name)) in ports.iter().zip(names).enumerate() {
             let Some(source) = OutputPort::from_field(port) else {
                 if !matches!(port,feldera_sql_ir::Field::Data(v) if v.is_null()) {
@@ -383,10 +385,36 @@ impl CircuitWriter<'_> {
                 "Stream<dbsp::circuit::NestedCircuit, {}>",
                 rust_type(c, ty)?
             ));
-            feedback.push(match declarations.get(name) {
-                Some(NodeId::Outer(decl)) => format!("s{decl}"),
-                _ => "_".to_owned(),
-            });
+            let export = node(c, source.operator)?.operator_hash(true)?;
+            if let Some(hash) = export {
+                let stream = &published[index];
+                writeln!(
+                    export_ids,
+                    "        {stream}.set_persistent_id(Some(\"{hash}.export\"));"
+                )
+                .unwrap();
+            }
+            if let Some(&decl @ NodeId::Outer(number)) = declarations.get(name) {
+                let stream = format!("s{number}");
+                if let Some(hash) = node(c, decl)?.operator_hash(true)? {
+                    writeln!(
+                        feedback_ids,
+                        "            {stream}.set_persistent_id(Some({hash:?}));"
+                    )
+                    .unwrap();
+                }
+                feedback.push(stream);
+            } else if let Some(hash) = export {
+                let stream = format!("delay{index}");
+                writeln!(
+                    feedback_ids,
+                    "            {stream}.set_persistent_id(Some(\"{hash}.delay\"));"
+                )
+                .unwrap();
+                feedback.push(stream);
+            } else {
+                feedback.push("_".to_owned());
+            }
         }
         writeln!(
             self.body,
@@ -396,6 +424,8 @@ impl CircuitWriter<'_> {
             tuple(&types)
         )
         .unwrap();
+        // Stateful readers capture their input's ID at construction.
+        self.body.push_str(&feedback_ids);
         for child in children {
             self.operator(child, "dbsp::circuit::NestedCircuit")?;
         }
@@ -405,6 +435,7 @@ impl CircuitWriter<'_> {
             tuple(&results)
         )
         .unwrap();
+        self.body.push_str(&export_ids);
         Ok(())
     }
 }
