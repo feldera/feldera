@@ -76,6 +76,12 @@ Source edition can be found on github.
   [connection loss and connection
   poolers](/connectors/sinks/postgresql#connection-loss-and-connection-poolers).
 
+- Checkpoint sync now removes old checkpoints of multihost pipelines from the
+  bucket, with the same retention settings as for a single-host pipeline.
+  Before, the checkpoints of a multihost pipeline stayed in the bucket
+  forever. Each host keeps its part of the newest checkpoint that all hosts
+  published, because a restore uses that checkpoint.
+
 ## v0.394.0
 
 - Behavior change (Delta Lake input connector): the default
