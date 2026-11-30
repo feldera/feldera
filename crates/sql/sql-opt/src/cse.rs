@@ -442,6 +442,11 @@ fn for_emission(
                     | Op::LeftJoin
                     | Op::JoinIndex
                     | Op::LeftJoinIndex
+                    | Op::JoinFilterMap
+                    | Op::LeftJoinFilterMap
+                    | Op::StarJoin
+                    | Op::StarJoinIndex
+                    | Op::StarJoinFilterMap
                     | Op::AntiJoin
                     | Op::StreamAntiJoin
                     | Op::StreamJoin
@@ -458,6 +463,9 @@ fn for_emission(
                     | Op::AggregateLinearPostprocess
                     | Op::RowNumber
                     | Op::IndexedTopK
+                    | Op::Waterline
+                    | Op::Window
+                    | Op::Apply
             )
         )
     });
@@ -631,6 +639,28 @@ mod tests {
             sum.inputs().map(|p| p.operator).collect::<Vec<_>>(),
             [4, 4, 8, 9].map(NodeId::Outer)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn multiway_joins_keep_the_reference_representatives() -> Result<(), Error> {
+        let graph = Circuit::from_json(json!({
+            "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[
+                operator(Op::SourceMultiset, 1, &[]),
+                operator(Op::SourceMultiset, 2, &[]),
+                operator(Op::SourceMultiset, 3, &[]),
+                operator(Op::MapIndex, 4, &[1]), operator(Op::MapIndex, 5, &[1]),
+                operator(Op::StarJoinIndex, 6, &[4, 2, 3]),
+                operator(Op::StarJoinIndex, 7, &[5, 2, 3]),
+                operator(Op::JoinFilterMap, 8, &[7, 3]),
+                operator(Op::JoinFilterMap, 9, &[6, 3]),
+                operator(Op::Sum, 10, &[8, 9])
+            ]
+        }))?;
+        let reference = common_subexpressions_with_names(graph.clone(), &mut 11)?;
+        let batched = share_for_emission(graph, &mut 11)?;
+        assert_eq!(batched.to_json(), reference.to_json());
+        assert_eq!(batched.operators().count(), 7);
         Ok(())
     }
 
