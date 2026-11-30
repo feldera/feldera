@@ -339,11 +339,6 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
     }
 
     @Override
-    public void postorder(DBSPIntegralOperator operator) {
-        this.replaceMultiOutput(operator);
-    }
-
-    @Override
     public void postorder(DBSPChainAggregateKernelOperator operator) {
         this.replace(operator);
     }

@@ -8,7 +8,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewDeclarationOperator;
 import org.dbsp.sqlCompiler.circuit.operator.ISplitInput;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
-import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.backend.rust.ToRustInnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
@@ -68,11 +67,6 @@ public class ToDotEdgesVisitor extends CircuitVisitor implements IWritesLogs {
 
     @Override
     public VisitDecision preorder(DBSPAccumulatorOperator node) {
-        return this.inputEdges(node);
-    }
-
-    @Override
-    public VisitDecision preorder(DBSPIntegralOperator node) {
         return this.inputEdges(node);
     }
 

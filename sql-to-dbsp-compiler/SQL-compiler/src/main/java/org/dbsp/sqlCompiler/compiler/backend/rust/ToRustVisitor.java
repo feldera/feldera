@@ -2241,11 +2241,6 @@ public class ToRustVisitor extends CircuitVisitor {
     }
 
     @Override
-    public VisitDecision preorder(DBSPIntegralOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
-    }
-
-    @Override
     public VisitDecision preorder(DBSPChainAggregateKernelOperator operator) {
         throw new InternalCompilerError("No Rust implementation for " + operator);
     }

@@ -168,6 +168,10 @@ public class FindDeadCode extends CircuitVisitor implements IWritesLogs {
                             declaration.originalViewName().singleQuote());
             if (backEdge != null)
                 r.add(backEdge);
+            // The two halves of a split operator are one node of the runtime
+            ISplitInput split = op.node().as(ISplitInput.class);
+            if (split != null)
+                r.add(split.splitOutput().outputPort());
         }
         return VisitDecision.STOP;
     }

@@ -21,7 +21,6 @@ import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernel
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
-import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPJoinKernelOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
@@ -272,10 +271,13 @@ public class PrimitivesTests extends SqlIoTest {
         DBSPTypeIndexedZSet type = indexed.getOutputIndexedZSetType();
         var accumulator = new DBSPAccumulatorOperator(CalciteEmptyRel.INSTANCE, indexed.outputPort());
         circuit.addOperator(accumulator);
-        var integral = new DBSPIntegralOperator(CalciteEmptyRel.INSTANCE, accumulator.getOutput(0));
-        circuit.addOperator(integral);
+        var before = new DBSPIntegralOutputOperator(CalciteEmptyRel.INSTANCE, type);
+        circuit.addOperator(before);
+        var after = new DBSPIntegralInputOperator(CalciteEmptyRel.INSTANCE, accumulator.getOutput(0), before);
+        circuit.addOperator(after);
         OutputPort changes = accumulator.getOutput(1);
-        OutputPort collection = twoDeltas ? changes : integral.getOutput(deltaOnRight ? 0 : 1);
+        OutputPort integral = deltaOnRight ? before.outputPort() : after.outputPort();
+        OutputPort collection = twoDeltas ? changes : integral;
         var key = new DBSPVariablePath(type.keyType.ref());
         var left = new DBSPVariablePath(type.elementType.ref());
         var right = new DBSPVariablePath(type.elementType.ref());
@@ -294,7 +296,7 @@ public class PrimitivesTests extends SqlIoTest {
                 () -> new ValidateStreamKinds(compiler).apply(joinKernelCircuit(false, true)));
     }
 
-    /** An accumulator and an integral without consumers are dead. */
+    /** An accumulator and the two halves of an integral without consumers are dead. */
     @Test
     public void deadCodeRemovesUnusedPrimitives() {
         DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
@@ -303,7 +305,9 @@ public class PrimitivesTests extends SqlIoTest {
         circuit.addOperator(source);
         var accumulator = new DBSPAccumulatorOperator(CalciteEmptyRel.INSTANCE, source.outputPort());
         circuit.addOperator(accumulator);
-        circuit.addOperator(new DBSPIntegralOperator(CalciteEmptyRel.INSTANCE, accumulator.getOutput(0)));
+        var before = new DBSPIntegralOutputOperator(CalciteEmptyRel.INSTANCE, ZSET);
+        circuit.addOperator(before);
+        circuit.addOperator(new DBSPIntegralInputOperator(CalciteEmptyRel.INSTANCE, accumulator.getOutput(0), before));
         DBSPCircuit result = new DeadCode(compiler, true).apply(circuit);
         Assert.assertEquals(1, result.allOperators.size());
         single(result, DBSPSourceMultisetOperator.class);
@@ -409,6 +413,13 @@ public class PrimitivesTests extends SqlIoTest {
         return Objects.requireNonNull(OperatorHash.getHash(operator, true)).toString();
     }
 
+    /** The JSON that the Gen-2 engine reads for 'circuit'. */
+    static JsonNode gen2Json(DBSPCompiler compiler, DBSPCircuit circuit) throws JsonProcessingException {
+        Gen2JsonVisitor visitor = Gen2JsonVisitor.create(compiler, 1);
+        visitor.apply(circuit);
+        return Utilities.deterministicObjectMapper().readTree(visitor.getJsonString());
+    }
+
     /** The JSON for the Gen-2 engine writes each split integral as one integral node, in the
      * place of its output half: it reads the spine of the output accumulator, which comes later,
      * and the kernel reads the integral before the step. */
@@ -419,9 +430,7 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE VIEW mn AS SELECT k, MIN(v) FROM t GROUP BY k;
                 CREATE VIEW mx AS SELECT k, MAX(v) FROM t GROUP BY k;""");
         DBSPCircuit circuit = finalCircuit(compiler);
-        Gen2JsonVisitor visitor = Gen2JsonVisitor.create(compiler, 1);
-        visitor.apply(circuit);
-        JsonNode json = Utilities.deterministicObjectMapper().readTree(visitor.getJsonString());
+        JsonNode json = gen2Json(compiler, circuit);
         Map<Long, String> classes = new HashMap<>();
         Map<Long, Integer> positions = new HashMap<>();
         int position = 0;
@@ -433,7 +442,7 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertFalse(classes.containsValue(DBSPIntegralOutputOperator.class.getSimpleName()));
         Set<Long> integrals = new HashSet<>();
         for (JsonNode operator: json.get("allOperators")) {
-            if (!operator.get("class").asText().equals(DBSPIntegralOperator.class.getSimpleName()))
+            if (!operator.get("class").asText().equals(Gen2JsonVisitor.INTEGRAL))
                 continue;
             long id = operator.get("id").asLong();
             integrals.add(id);
@@ -496,24 +505,25 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE VIEW ac AS SELECT a.k, x, z FROM a JOIN c ON a.k = c.k;""";
 
     /** Both joins read the index of table a, so CSE shares the accumulator and the integral of
-     * that index: each table has one accumulator and one integral. */
+     * that index: each table has one accumulator and the two halves of one integral. */
     @Test
     public void joinsShareIntegrals() {
         DBSPCircuit circuit = this.gen2Circuit(JOINS);
         Assert.assertTrue(all(circuit, DBSPJoinOperator.class).isEmpty());
         Assert.assertEquals(3, all(circuit, DBSPAccumulatorOperator.class).size());
-        Assert.assertEquals(3, all(circuit, DBSPIntegralOperator.class).size());
+        Assert.assertEquals(3, all(circuit, DBSPIntegralInputOperator.class).size());
+        Assert.assertEquals(3, all(circuit, DBSPIntegralOutputOperator.class).size());
         List<DBSPJoinKernelOperator> kernels = all(circuit, DBSPJoinKernelOperator.class);
         Assert.assertEquals(4, kernels.size());
         for (DBSPJoinKernelOperator kernel : kernels) {
             if (hash(kernel).endsWith(".dl-r")) {
                 // The changes of the left side, the right side after the step
                 assertReads(kernel.left(), DBSPAccumulatorOperator.class, 1);
-                assertReads(kernel.right(), DBSPIntegralOperator.class, 1);
+                assertReads(kernel.right(), DBSPIntegralInputOperator.class, 0);
             } else {
                 // The left side before the step, the changes of the right side
                 Assert.assertTrue(hash(kernel).endsWith(".l-dr"));
-                assertReads(kernel.left(), DBSPIntegralOperator.class, 0);
+                assertReads(kernel.left(), DBSPIntegralOutputOperator.class, 0);
                 assertReads(kernel.right(), DBSPAccumulatorOperator.class, 1);
             }
         }
@@ -527,12 +537,75 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE TABLE a(k INT, x INT);
                 CREATE VIEW aa AS SELECT a1.k, a1.x, a2.x AS y FROM a AS a1 JOIN a AS a2 ON a1.k = a2.k;""");
         DBSPAccumulatorOperator accumulator = single(circuit, DBSPAccumulatorOperator.class);
-        DBSPIntegralOperator integral = single(circuit, DBSPIntegralOperator.class);
+        DBSPIntegralInputOperator integral = single(circuit, DBSPIntegralInputOperator.class);
+        Assert.assertSame(integral.output, single(circuit, DBSPIntegralOutputOperator.class));
         List<DBSPJoinKernelOperator> kernels = all(circuit, DBSPJoinKernelOperator.class);
         Assert.assertEquals(2, kernels.size());
         for (DBSPJoinKernelOperator kernel : kernels)
             for (OutputPort input : kernel.inputs)
-                Assert.assertTrue(input.node() == accumulator || input.node() == integral);
+                Assert.assertTrue(input.node() == accumulator
+                        || input.node() == integral || input.node() == integral.output);
+    }
+
+    /** NOW() is a chain aggregate; a join reads its output. */
+    static final String ISSUE_8088 = """
+                CREATE TABLE t(k INT, d DATE);
+                CREATE VIEW v AS SELECT k, d < CAST(NOW() AS DATE) AS expired FROM t;""";
+
+    /** The chain aggregate and the join share the two halves of the integral of the output of
+     * the chain aggregate: the kernel of the chain aggregate reads the output half, and a
+     * kernel of the join reads the input half. */
+    @Test
+    public void issue8088() {
+        DBSPCircuit circuit = this.gen2Circuit(ISSUE_8088);
+        DBSPChainAggregateKernelOperator aggregate = single(circuit, DBSPChainAggregateKernelOperator.class);
+        DBSPOperator before = aggregate.right().node();
+        Assert.assertTrue(before.is(DBSPIntegralOutputOperator.class));
+        // One integral of the output of the chain aggregate, and one of the table
+        List<DBSPIntegralInputOperator> integrals = all(circuit, DBSPIntegralInputOperator.class);
+        Assert.assertEquals(2, integrals.size());
+        Assert.assertEquals(2, all(circuit, DBSPIntegralOutputOperator.class).size());
+        List<DBSPIntegralInputOperator> shared = Linq.where(integrals, integral -> integral.output == before);
+        Assert.assertEquals(1, shared.size());
+        OutputPort after = shared.get(0).outputPort();
+        List<DBSPJoinKernelOperator> kernels = all(circuit, DBSPJoinKernelOperator.class);
+        Assert.assertEquals(2, kernels.size());
+        Assert.assertEquals(1, Linq.where(kernels, kernel -> kernel.inputs.contains(after)).size());
+    }
+
+    /** The input half of an integral is not a node in the JSON for the Gen-2 engine.  The join
+     * kernel that reads the input half reads output 1 of the node written for the two halves;
+     * the kernel of the chain aggregate reads output 0 of the same node. */
+    @Test
+    public void gen2JsonJoinReadsIntegralAfterStep() throws JsonProcessingException {
+        DBSPCompiler compiler = this.gen2Compiler(ISSUE_8088);
+        JsonNode json = gen2Json(compiler, finalCircuit(compiler));
+        Map<Long, String> classes = new HashMap<>();
+        for (JsonNode operator: json.get("allOperators"))
+            classes.put(operator.get("id").asLong(), operator.get("class").asText());
+        long integral = -1;
+        for (JsonNode operator: json.get("allOperators")) {
+            if (!operator.get("class").asText().equals(DBSPChainAggregateKernelOperator.class.getSimpleName()))
+                continue;
+            JsonNode previous = operator.get("inputs").get(1);
+            integral = previous.get("operator").get("node").asLong();
+            Assert.assertEquals(0, previous.get("outputNumber").asInt());
+        }
+        Assert.assertEquals(Gen2JsonVisitor.INTEGRAL, classes.get(integral));
+        // The outputs of that node that the join kernels read
+        List<Integer> outputsRead = new ArrayList<>();
+        for (JsonNode operator: json.get("allOperators")) {
+            if (!operator.get("class").asText().equals(DBSPJoinKernelOperator.class.getSimpleName()))
+                continue;
+            for (JsonNode input: operator.get("inputs")) {
+                long node = input.get("operator").get("node").asLong();
+                // Every edge reads a node of the JSON
+                Assert.assertTrue(classes.containsKey(node));
+                if (node == integral)
+                    outputsRead.add(input.get("outputNumber").asInt());
+            }
+        }
+        Assert.assertEquals(List.of(1), outputsRead);
     }
 
     static RegionAnnotation region(DBSPOperator operator) {
@@ -542,7 +615,7 @@ public class PrimitivesTests extends SqlIoTest {
     }
 
     /** The primitives that replace a join form a region tagged with the operation of the join.
-     * An accumulator or an integral that CSE shares keeps the region of one of the joins. */
+     * An accumulator or a half of an integral that CSE shares keeps the region of one of the joins. */
     @Test
     public void joinPrimitivesFormRegions() {
         DBSPCircuit circuit = this.gen2Circuit(JOINS);
@@ -557,7 +630,8 @@ public class PrimitivesTests extends SqlIoTest {
                 Assert.assertEquals(region, region(input.node()));
         }
         for (DBSPOperator operator : circuit.allOperators)
-            if (operator.is(DBSPAccumulatorOperator.class) || operator.is(DBSPIntegralOperator.class))
+            if (operator.is(DBSPAccumulatorOperator.class) || operator.is(DBSPIntegralInputOperator.class)
+                    || operator.is(DBSPIntegralOutputOperator.class))
                 Assert.assertTrue(regions.contains(region(operator)));
     }
 
@@ -606,7 +680,7 @@ public class PrimitivesTests extends SqlIoTest {
     }
 
     static Set<String> integralIds(DBSPCircuit circuit) {
-        return new HashSet<>(Linq.map(all(circuit, DBSPIntegralOperator.class), PrimitivesTests::hash));
+        return new HashSet<>(Linq.map(all(circuit, DBSPIntegralInputOperator.class), PrimitivesTests::hash));
     }
 
     /** As in dbsp, the id of the integral of a stream does not depend on the joins that read
@@ -639,7 +713,8 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertTrue(Linq.where(inside, o -> o.is(DBSPJoinBaseOperator.class)).isEmpty());
         Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPJoinKernelOperator.class)).size());
         Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPAccumulatorOperator.class)).size());
-        Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPIntegralOperator.class)).size());
+        Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPIntegralInputOperator.class)).size());
+        Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPIntegralOutputOperator.class)).size());
     }
 
     /** Dead-code elimination keeps the input half of the output integral of a chain aggregate,
