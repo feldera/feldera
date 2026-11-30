@@ -4,6 +4,7 @@ mod circuit;
 mod equivalence;
 use crate::lineage::{Column, ColumnCopy, Part};
 pub use circuit::circuit_keys;
+pub(crate) use circuit::indexed_keys;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

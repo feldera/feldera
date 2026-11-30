@@ -182,7 +182,94 @@ impl Circuit {
             .operator_origin(id)
             .ok_or_else(|| Error(format!("missing provenance for {name}")))?;
         let origin_node = origins.origin(origin).expect("validated origin");
+        let mut positions = Self::origin_positions(origins, origin_node);
+        self.operator_expression_positions(node, kind, &mut positions)?;
+        let name_field = match kind {
+            OperatorKind::SourceMap
+            | OperatorKind::SourceLazyMap
+            | OperatorKind::SourceMultiset
+            | OperatorKind::ViewDeclaration => Some(("table", "tableName")),
+            OperatorKind::Sink => Some(("view", "viewName")),
+            _ => None,
+        };
+        if let Some((label, field)) = name_field {
+            let text = node.relation_name(field)?;
+            entry[label] = text.into();
+            if kind == OperatorKind::ViewDeclaration {
+                if let Some(port) = views.get(text.replace("-decl", "").as_str()) {
+                    entry["backedges"] = json!([self.mir_port(*port)?]);
+                }
+            }
+            let range = if label == "table"
+                && !matches!(
+                    node.field("sourceNameEmpty"),
+                    Some(Field::Data(Value::Bool(true)))
+                ) {
+                position(node.field("sourceNamePosition"))?.filter(|p| p.is_valid())
+            } else {
+                None
+            };
+            positions.push(range.unwrap_or(origin_node.position));
+        }
+        entry["calcite"] = links.render(origin, 0)?;
+        entry["positions"] = json!(merge_positions(positions));
+        if let Some(hash) = node.operator_hash(true)? {
+            entry["persistent_id"] = hash.into();
+        }
+        Ok(entry)
+    }
+
+    fn origin_positions(
+        origins: &Provenance<'_>,
+        origin: &crate::provenance::Origin,
+    ) -> Vec<SourceRange> {
         let mut positions = Vec::new();
+        if let OriginKind::Intersection(children) = &origin.kind {
+            for child in children {
+                positions.extend_from_slice(
+                    &origins.origin(*child).expect("validated origin").positions,
+                );
+            }
+        } else {
+            positions.extend_from_slice(&origin.positions);
+        }
+        positions
+    }
+
+    /// Prefer the relational operator's own SQL positions over its expressions.
+    pub fn diagnostic_position(
+        &self,
+        id: NodeId,
+        origins: &Provenance<'_>,
+    ) -> Result<SourceRange, Error> {
+        let node = self
+            .node(id)
+            .ok_or_else(|| Error::new("missing diagnostic operator"))?;
+        let kind = node
+            .operator_kind()
+            .ok_or_else(|| Error::new("expected a circuit operator"))?;
+        if let Some(origin) = origins
+            .operator_origin(id)
+            .and_then(|id| origins.origin(id))
+        {
+            if let Some(&range) = merge_positions(Self::origin_positions(origins, origin)).first() {
+                return Ok(range);
+            }
+        }
+        let mut positions = Vec::new();
+        self.operator_expression_positions(node, kind, &mut positions)?;
+        Ok(merge_positions(positions)
+            .first()
+            .copied()
+            .unwrap_or_default())
+    }
+
+    fn operator_expression_positions(
+        &self,
+        node: &Node,
+        kind: OperatorKind,
+        positions: &mut Vec<SourceRange>,
+    ) -> Result<(), Error> {
         let extra_roots: &[&str] = match kind {
             OperatorKind::Waterline => &["init", "extractTs"],
             OperatorKind::Lag => &["comparator", "projection"],
@@ -226,51 +313,10 @@ impl Circuit {
             .chain(extra_roots)
         {
             if let Some(root) = node.field(property) {
-                self.expression_positions(root, &mut positions)?;
+                self.expression_positions(root, positions)?;
             }
         }
-        if let OriginKind::Intersection(children) = &origin_node.kind {
-            for child in children {
-                positions.extend_from_slice(
-                    &origins.origin(*child).expect("validated origin").positions,
-                );
-            }
-        } else {
-            positions.extend_from_slice(&origin_node.positions);
-        }
-        let name_field = match kind {
-            OperatorKind::SourceMap
-            | OperatorKind::SourceLazyMap
-            | OperatorKind::SourceMultiset
-            | OperatorKind::ViewDeclaration => Some(("table", "tableName")),
-            OperatorKind::Sink => Some(("view", "viewName")),
-            _ => None,
-        };
-        if let Some((label, field)) = name_field {
-            let text = node.relation_name(field)?;
-            entry[label] = text.into();
-            if kind == OperatorKind::ViewDeclaration {
-                if let Some(port) = views.get(text.replace("-decl", "").as_str()) {
-                    entry["backedges"] = json!([self.mir_port(*port)?]);
-                }
-            }
-            let range = if label == "table"
-                && !matches!(
-                    node.field("sourceNameEmpty"),
-                    Some(Field::Data(Value::Bool(true)))
-                ) {
-                position(node.field("sourceNamePosition"))?.filter(|p| p.is_valid())
-            } else {
-                None
-            };
-            positions.push(range.unwrap_or(origin_node.position));
-        }
-        entry["calcite"] = links.render(origin, 0)?;
-        entry["positions"] = json!(merge_positions(positions));
-        if let Some(hash) = node.operator_hash(true)? {
-            entry["persistent_id"] = hash.into();
-        }
-        Ok(entry)
+        Ok(())
     }
 
     fn expression_positions(
@@ -339,6 +385,17 @@ fn join_name(
     } else {
         regular
     })
+}
+
+impl Node {
+    /// Name used in the profiler and in state diagnostics for synthesized operators.
+    pub fn operation_name(&self) -> Result<Cow<'static, str>, Error> {
+        operation(
+            self.operator_kind()
+                .ok_or_else(|| Error::new("expected a circuit operator"))?,
+            self,
+        )
+    }
 }
 
 fn operation(kind: OperatorKind, node: &Node) -> Result<Cow<'static, str>, Error> {

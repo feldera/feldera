@@ -72,12 +72,24 @@ pub fn lower_program(
 pub struct LoweredProgram {
     pub circuit: Circuit,
     envelope: Value,
+    warning_policy: feldera_sql_rel_model::diagnostics::WarningPolicy,
 }
 
 impl LoweredProgram {
     /// Keep the SQL plan, source lines and diagnostics for public artifact emission.
     pub fn into_parts(self) -> (Circuit, Value) {
         (self.circuit, self.envelope)
+    }
+
+    /// Keep the bound SQL warning settings for diagnostics issued by the optimizer.
+    pub fn into_emission_parts(
+        self,
+    ) -> (
+        Circuit,
+        Value,
+        feldera_sql_rel_model::diagnostics::WarningPolicy,
+    ) {
+        (self.circuit, self.envelope, self.warning_policy)
     }
 
     /// Pass the circuit and fresh-name counter to an in-process optimizer.
@@ -500,6 +512,7 @@ pub fn lower_to_circuit(
     Ok(LoweredProgram {
         circuit,
         envelope: checkpoint,
+        warning_policy,
     })
 }
 

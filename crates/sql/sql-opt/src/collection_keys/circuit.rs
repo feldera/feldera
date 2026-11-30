@@ -4,12 +4,14 @@ use super::{
     copies_by_source, equivalence::ColumnEquivalence, filter_keys, minimal, Copies, JoinInputs,
     KeyColumns, KeyProjection,
 };
+mod layout;
 use crate::lineage::{
     column_copies, equal_computations, fixed_columns, Column, ColumnCopy, OutputShape, Part,
 };
 use feldera_sql_ir::{
     BodyOrder, CircuitEditor, Error, Field, Node, NodeId, OperatorKind as Op, OutputPort,
 };
+use layout::KeyLayout;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 
@@ -37,17 +39,6 @@ fn column(part: Part, field: usize) -> Column {
     Column { part, field }
 }
 
-fn width(node: &Node, name: &str) -> Option<usize> {
-    node.data(name)?.as_u64()?.try_into().ok()
-}
-
-fn layout(node: &Node, fields: &str, index: &str) -> Option<OutputShape> {
-    Some(OutputShape {
-        width: width(node, fields)?,
-        index_fields: width(node, index),
-    })
-}
-
 fn primary_fields(node: &Node) -> Result<Vec<usize>, Error> {
     let Some(Field::Array(fields)) = node.field("keyFields") else {
         return Err(Error::new("missing primary key fields"));
@@ -64,14 +55,37 @@ fn primary_fields(node: &Node) -> Result<Vec<usize>, Error> {
         .collect()
 }
 
-fn source(node: &Node, shape: OutputShape, indexed: bool) -> Result<Facts, Error> {
-    let fields = primary_fields(node)?;
+fn source(node: &Node, shape: OutputShape, indexed: bool, projected: bool) -> Result<Facts, Error> {
+    let columns = if projected {
+        None
+    } else {
+        Some(crate::indexed_inputs::columns(node)?)
+    };
+    let fields = if let Some(columns) = columns.filter(|_| !indexed) {
+        let mut keys = Vec::new();
+        for (i, column) in columns.iter().enumerate() {
+            let Field::Object(column) = column else {
+                return Err(Error::new("expected input column metadata"));
+            };
+            match column.get("isPrimaryKey") {
+                Some(Field::Data(value)) if value == true => keys.push(i),
+                Some(Field::Data(value)) if value == false => {}
+                _ => return Err(Error::new("expected primary-key flag")),
+            }
+        }
+        keys
+    } else {
+        primary_fields(node)?
+    };
     let mut facts = Facts::default();
     if indexed {
         let Some(index) = shape.index_fields else {
             return Ok(facts);
         };
-        let rows = width(node, "sourceWidth").ok_or_else(|| Error::new("missing table width"))?;
+        let rows = columns
+            .map(<[Field]>::len)
+            .or_else(|| layout::width(node, "sourceWidth"))
+            .ok_or_else(|| Error::new("missing table width"))?;
         let values = shape.width - index;
         if rows == values {
             for (i, field) in fields.iter().enumerate() {
@@ -191,7 +205,7 @@ struct Derived {
 impl Derived {
     fn project(
         edit: &CircuitEditor,
-        node: &Node,
+        layout: &KeyLayout,
         output: OutputShape,
         first: &Facts,
         projection: KeyProjection,
@@ -210,7 +224,7 @@ impl Derived {
                     Some(index),
                 )
             }
-            KeyProjection::Row if layout(node, "inputWidth", "inputIndexWidth").is_none() => {
+            KeyProjection::Row if layout.input.is_none() => {
                 return Ok(Some(Self::default()));
             }
             KeyProjection::Row => (output, None),
@@ -218,7 +232,7 @@ impl Derived {
                 return Err(Error::new("expected a single-input key projection"));
             }
         };
-        let Some(closure) = node.field("function").and_then(Field::node_id) else {
+        let Some(closure) = layout.function else {
             // A ranked output with no producer must take the reference diagnostic path.
             return Ok(index.is_none().then(Self::default));
         };
@@ -232,7 +246,7 @@ impl Derived {
             equal,
         };
         let transform = if let Some(index) = index {
-            if node.data("singleRank").and_then(|n| n.as_bool()) == Some(true) {
+            if layout.single_rank {
                 facts.add_key((0..index).map(|i| column(Part::Index, i)));
             }
             None
@@ -298,13 +312,14 @@ impl Analysis {
         edit: &CircuitEditor,
         node: &Node,
         kind: Op,
+        layout: &KeyLayout,
         lossless: bool,
     ) -> Result<Option<Derived>, Error> {
         let mut transform = match kind {
             Op::Filter | Op::Noop | Op::Integrate | Op::Differentiate => Some(Transform::Identity),
             _ => None,
         };
-        let Some(output) = layout(node, "width", "indexWidth") else {
+        let Some(output) = layout.output else {
             return Ok(Some(Derived {
                 facts: Facts::default(),
                 transform,
@@ -315,11 +330,11 @@ impl Analysis {
             .first()
             .map(|&p| self.input(p))
             .unwrap_or(&self.unknown);
-        let input_layout = layout(node, "inputWidth", "inputIndexWidth");
-        let function = node.field("function").and_then(Field::node_id);
+        let input_layout = layout.input;
+        let function = layout.function;
         let facts = match kind {
             Op::SourceMultiset | Op::SourceMap | Op::SourceLazyMap => {
-                source(node, output, kind != Op::SourceMultiset)?
+                source(node, output, kind != Op::SourceMultiset, layout.projected)?
             }
             Op::Noop
             | Op::Integrate
@@ -367,7 +382,7 @@ impl Analysis {
                 } else {
                     KeyProjection::Row
                 };
-                return Derived::project(edit, node, output, first, projection, lossless);
+                return Derived::project(edit, layout, output, first, projection, lossless);
             }
             Op::Join
             | Op::JoinIndex
@@ -403,7 +418,8 @@ pub fn circuit_keys(edit: &CircuitEditor, lossless: bool) -> Result<Option<Vec<P
         let Some(kind) = node.operator_kind() else {
             continue;
         };
-        let Some(Derived { facts, transform }) = analysis.transfer(edit, node, kind, lossless)?
+        let Some(Derived { facts, transform }) =
+            analysis.transfer(edit, node, kind, &KeyLayout::projected(node), lossless)?
         else {
             return Ok(None);
         };
@@ -426,4 +442,30 @@ pub fn circuit_keys(edit: &CircuitEditor, lossless: bool) -> Result<Option<Vec<P
         );
     }
     Ok(Some(analysis.results))
+}
+
+/// Find streams whose index uniquely identifies a row. A closure with no
+/// established lineage contributes no inferred keys to its consumers.
+pub(crate) fn indexed_keys(edit: &CircuitEditor) -> Result<BTreeSet<OutputPort>, Error> {
+    let mut analysis = Analysis::default();
+    let mut keys = BTreeSet::new();
+    for id in edit.circuit().operator_order(BodyOrder::Postorder)? {
+        let node = edit.node(id)?;
+        let Some(kind) = node.operator_kind() else {
+            continue;
+        };
+        let layout = KeyLayout::physical(edit, node)?;
+        let Some(result) = analysis.transfer(edit, node, kind, &layout, true)? else {
+            continue;
+        };
+        let port = OutputPort {
+            operator: id,
+            number: 0,
+        };
+        if result.facts.keys.iter().any(KeyColumns::within_index) {
+            keys.insert(port);
+        }
+        analysis.facts.insert(port, result.facts);
+    }
+    Ok(keys)
 }

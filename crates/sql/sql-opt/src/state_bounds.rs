@@ -4,6 +4,7 @@ use feldera_sql_ir::{BodyOrder, Circuit, Error, Field, Node, OperatorKind as Op,
 use std::collections::BTreeSet;
 
 mod propagate;
+pub(crate) mod report;
 pub use propagate::propagate_bounds;
 
 use crate::{rebuild::input_type, stream_rewrites::body_members};

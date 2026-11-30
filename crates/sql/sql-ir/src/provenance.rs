@@ -273,6 +273,34 @@ impl<'a> Provenance<'a> {
         }
     }
 
+    /// Inspect relational references in compiler order until a caller finds a match.
+    /// Shared origin subtrees have the same references at every occurrence.
+    pub fn first_relation<T>(
+        &self,
+        operator: NodeId,
+        mut select: impl FnMut(&Relation<'a>) -> Option<T>,
+    ) -> Option<T> {
+        let mut pending = vec![self.operator_origin(operator)?];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match &self.origins[&id].kind {
+                OriginKind::Sequence(children) | OriginKind::Intersection(children) => {
+                    pending.extend(children.iter().rev().copied())
+                }
+                OriginKind::Final(relation) | OriginKind::Intermediate(relation) => {
+                    if let Some(value) = self.relation(*relation).and_then(&mut select) {
+                        return Some(value);
+                    }
+                }
+                OriginKind::Empty | OriginKind::PositionOnly { .. } => {}
+            }
+        }
+        None
+    }
+
     pub fn origin(&self, id: OriginId) -> Option<&Origin> {
         self.origins.get(&id)
     }

@@ -3,7 +3,7 @@
 
 use crate::stream_rewrites::body_members;
 use crate::trace_retention::retention_slot;
-use feldera_sql_ir::{BodyOrder, Circuit, Error, NodeId, OperatorKind as Op};
+use feldera_sql_ir::{BodyOrder, Circuit, Error, Node, NodeId, OperatorKind as Op, OutputPort};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -111,11 +111,69 @@ pub enum PersistentIdFinding {
     IdenticalViews { operator: u64, previous: u64 },
 }
 
+fn user_view_input(node: &Node) -> Result<Option<OutputPort>, Error> {
+    if node.operator_kind() != Some(Op::Sink)
+        || crate::recursive_views::metadata_field(node, "system")?
+            .as_bool()
+            .ok_or_else(|| Error::new("sink requires a system flag"))?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        node.inputs()
+            .next()
+            .ok_or_else(|| Error::new("missing view input"))?,
+    ))
+}
+
+/// Before encoding stream IDs, equal numbered ports already identify two sinks
+/// that read exactly the same data. The first sink supplies the comparison name.
+pub(crate) fn identical_views(
+    circuit: &Circuit,
+) -> Result<Vec<feldera_sql_expr::SimplifyWarning>, Error> {
+    use std::collections::hash_map::Entry;
+    let mut first = std::collections::HashMap::new();
+    let mut warnings = Vec::new();
+    let mut origins = None;
+    for id in circuit.operator_order(BodyOrder::Postorder)? {
+        let node = circuit.node(id).expect("ordered operator");
+        let Some(port) = user_view_input(node)? else {
+            continue;
+        };
+        let name = node.relation_name("viewName")?;
+        match first.entry(port) {
+            Entry::Vacant(entry) => {
+                entry.insert(name);
+            }
+            Entry::Occupied(previous) => {
+                let origins = match &origins {
+                    Some(index) => index,
+                    None => origins.insert(circuit.provenance()?),
+                };
+                let position = origins
+                    .operator_origin(id)
+                    .and_then(|origin| origins.origin(origin))
+                    .map(|origin| origin.position)
+                    .unwrap_or_default();
+                warnings.push(feldera_sql_expr::SimplifyWarning {
+                    kind: "Identical views",
+                    position,
+                    message: format!(
+                        "View '{name}' always has the same contents as view '{}'",
+                        previous.get()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(warnings)
+}
+
 /// Return warnings in traversal order through the first invalid ID. Two views
 /// have identical contents only when they read the same numbered output.
 pub fn check_persistent_ids(circuit: &Circuit) -> Result<Vec<PersistentIdFinding>, Error> {
-    use std::collections::{hash_map::Entry, HashMap};
     use PersistentIdFinding::*;
+    use std::collections::{HashMap, hash_map::Entry};
     let mut producers = HashMap::new();
     let mut sinks = HashMap::new();
     let mut findings = Vec::new();
@@ -134,15 +192,7 @@ pub fn check_persistent_ids(circuit: &Circuit) -> Result<Vec<PersistentIdFinding
             findings.push(Duplicate { operator, previous });
             break;
         }
-        if node.operator_kind() == Some(Op::Sink)
-            && !crate::recursive_views::metadata_field(node, "system")?
-                .as_bool()
-                .ok_or_else(|| Error::new("sink requires a system flag"))?
-        {
-            let port = node
-                .inputs()
-                .next()
-                .ok_or_else(|| Error::new("missing view input"))?;
+        if let Some(port) = user_view_input(node)? {
             let Some(input_hash) = circuit
                 .node(port.operator)
                 .expect("validated producer")

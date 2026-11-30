@@ -102,7 +102,7 @@ impl Transformation for IndexProjection<'_> {
     }
 }
 
-fn columns(source: &Node) -> Result<&[Field], Error> {
+pub(super) fn columns(source: &Node) -> Result<&[Field], Error> {
     let Some(Field::Object(meta)) = source.field("metadata") else {
         return Err(Error::new("input table requires metadata"));
     };

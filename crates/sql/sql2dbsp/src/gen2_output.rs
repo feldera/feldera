@@ -66,7 +66,7 @@ pub(super) fn compile(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
-    let (graph, mut metadata) = program.into_parts();
+    let (graph, mut metadata, policy) = program.into_emission_parts();
     let mut next = metadata["next_generated_name"]
         .as_u64()
         .ok_or("missing generated name counter")?;
@@ -79,7 +79,14 @@ pub(super) fn compile(
     let entries = metadata["diagnostics"]["messages"]
         .as_array_mut()
         .ok_or("missing diagnostics")?;
-    entries.extend(warnings.into_iter().map(|w| {
+    let mut warnings = warnings
+        .into_iter()
+        .filter(|w| !policy.suppresses(w.kind))
+        .peekable();
+    if let Some(first) = warnings.peek().filter(|_| policy.promotes()) {
+        return Err(format!("{}: {}", first.kind, first.message).into());
+    }
+    entries.extend(warnings.map(|w| {
         json!({"range": w.position, "warning": true,
                                                         "type": w.kind, "message": w.message})
     }));

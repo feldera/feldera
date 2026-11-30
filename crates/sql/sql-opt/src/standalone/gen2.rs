@@ -81,6 +81,7 @@ pub fn optimize_gen2(
     } else {
         circuit
     };
+    warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
     let circuit = crate::remove_deindex_operators(circuit, next)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
     let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::SourceMultiset])?;
@@ -161,5 +162,6 @@ pub fn optimize_gen2(
     let circuit = crate::declare_comparators(circuit)?;
     let circuit = crate::gen2_passes(circuit)?;
     let circuit = crate::compact_names(circuit)?;
+    warnings.extend(crate::operator_hashes::identical_views(&circuit)?);
     Ok((crate::tag_regions(circuit)?, warnings))
 }
