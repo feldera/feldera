@@ -1,5 +1,5 @@
 //! Exact spelling of scalar expressions inside persistent-ID closures.
-use super::{newline, text, Printer};
+use super::{Printer, newline, text};
 use crate::expression::{quoted_literal, scalar_cast};
 use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, Node, TypeKind};
 use std::fmt::Write;
@@ -64,8 +64,22 @@ pub(super) fn render(
             out.push(')');
         }
         Expr::Unary => {
+            if text(node, "opcode")? == "NOT" && edit.nullable(input_type("source")?)? {
+                out.push_str("(match ");
+                if !child("source", depth, out)? {
+                    return Ok(false);
+                }
+                out.push_str(" {");
+                newline(out, depth + 1);
+                out.push_str("Some(x) => Some(!(x)),");
+                newline(out, depth + 1);
+                out.push_str("_ => None,");
+                newline(out, depth);
+                out.push_str("})");
+                return Ok(true);
+            }
             out.push_str(match text(node, "opcode")? {
-                "NOT" if !edit.nullable(input_type("source")?)? => "(!",
+                "NOT" => "(!",
                 "WRAP_BOOL" => "wrap_bool(",
                 _ => return Ok(false),
             });

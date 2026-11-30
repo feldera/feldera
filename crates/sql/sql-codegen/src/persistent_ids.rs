@@ -304,6 +304,7 @@ pub fn annotate_stream_ids(
         .filter_map(|(_, op)| op.inputs().next().map(|p| p.operator))
         .collect();
     let mut hashes = HashMap::new();
+    let mut owners = HashMap::new();
     for (id, op) in edit.circuit().operators() {
         if op.operator_kind() == Some(Op::Nested) {
             continue;
@@ -313,6 +314,13 @@ pub fn annotate_stream_ids(
             number: 0,
         };
         let value = encoder.operator(op, facts[&port], &hashes, retained.contains(&id))?;
+        if let Some(hash) = &value.global {
+            if let Some(previous) = owners.insert(hash.clone(), id) {
+                return Err(Error::new(format!(
+                    "operators {previous:?} and {id:?} have the same persistent ID {hash}"
+                )));
+            }
+        }
         hashes.insert(id, value);
     }
     let mut graph = edit.finish()?;

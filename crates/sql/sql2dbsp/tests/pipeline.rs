@@ -6,6 +6,88 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn shared_filters_fuse_into_indexes_only_when_the_predicate_can_be_repeated() {
+    let temp = tempfile::tempdir().unwrap();
+    for (label, predicate) in [("boolean", "allowed"), ("division", "10 / a > 0")] {
+        let sql = temp.path().join(format!("{label}.sql"));
+        fs::write(
+            &sql,
+            format!(
+                "CREATE TABLE t(k INT NOT NULL, a INT, b INT, allowed BOOLEAN, unused INT);
+             CREATE LOCAL VIEW f AS SELECT * FROM t WHERE {predicate};
+             CREATE VIEW va AS SELECT k, MAX(a) AS m FROM f GROUP BY k;
+             CREATE VIEW vb AS SELECT k, MIN(b) AS m FROM f GROUP BY k;"
+            ),
+        )
+        .unwrap();
+        let output = temp.path().join(label);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&output)
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let flow = read_json(&output.join("dataflow.json"));
+        let ops = flow["mir"].as_object().unwrap();
+        let count = |kind: &str| ops.values().filter(|op| op["operation"] == kind).count();
+        if label == "boolean" {
+            // Direct Java emits the same two checkpoint IDs for the fused indexes.
+            assert_eq!(count("filter"), 0);
+            let ids: Vec<_> = ops
+                .values()
+                .filter(|op| op["operation"] == "flat_map_index")
+                .map(|op| op["persistent_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                ids,
+                [
+                    "76c23c7667c92265e530b655576e011533f77307d31349f66c9d9bed92bfee0b",
+                    "d51af90f15079e2bf8742dc522d2422565d6110e37068bf0922e7e00e9e4f7a0"
+                ]
+            );
+        } else {
+            assert_eq!(count("filter"), 1);
+            assert_eq!(count("map_index"), 2);
+        }
+    }
+}
+
+#[test]
+fn grouped_counts_share_state_after_their_unused_input_columns_are_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("counts.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(k INT, x INT, y INT);
+        CREATE LOCAL VIEW ta AS SELECT k,x FROM t;
+        CREATE LOCAL VIEW tb AS SELECT k,y FROM t;
+        CREATE VIEW va AS SELECT k, COUNT(*) AS n FROM ta GROUP BY k;
+        CREATE VIEW vb AS SELECT k, COUNT(*) AS n FROM tb GROUP BY k;",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .args(["-i", "--emit-rust-handles"])
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let circuit = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(circuit.matches(".map_index(").count(), 1);
+    assert_eq!(circuit.matches(".aggregate_persistent(").count(), 1);
+    // Both public views and the system error view still have independent handles.
+    assert_eq!(circuit.matches(".accumulate_output_persistent(").count(), 3);
+}
+
+#[test]
 fn native_bundle_publishes_the_library_schema_and_typed_udf_calls_together() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("external.sql");
@@ -39,6 +121,35 @@ fn native_bundle_publishes_the_library_schema_and_typed_udf_calls_together() {
         fs::read_to_string(bundle.join("udf_bindings.rs")).unwrap(),
         bindings
     );
+}
+
+#[test]
+fn standalone_backends_reject_nondeterministic_sql_functions() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("clock.sql");
+    fs::write(
+        &sql,
+        "CREATE FUNCTION f(n BIGINT) RETURNS TIMESTAMP AS NOW();
+CREATE TABLE t(i BIGINT); CREATE VIEW v AS SELECT f(i) AS ts FROM t;",
+    )
+    .unwrap();
+    for mode in ["--emit-gen2", "--emit-native-bundle"] {
+        let output = temp.path().join(mode);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .args([mode])
+            .arg(&output)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!output.exists());
+        let errors: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(errors[0]["error_type"], "Non-deterministic UDF");
+        assert_eq!(errors[0]["start_line_number"], 1);
+        assert_eq!(errors[0]["start_column"], 17);
+        assert_eq!(errors[0]["end_column"], 17);
+        assert_eq!(errors[0]["warning"], false);
+    }
 }
 
 #[test]
@@ -105,6 +216,39 @@ fn gen2_reports_the_table_clock_and_its_consumers() {
     let operators = report["mir"].as_object().unwrap();
     assert!(operators.values().any(|op| op["table"] == "now"));
     assert!(operators.values().any(|op| op["view"] == "v"));
+}
+
+#[test]
+fn constant_view_keeps_its_checkpoint_id_and_reports_the_view_definition() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("constant.sql");
+    fs::write(&sql, "CREATE VIEW v AS SELECT 7 AS n;").unwrap();
+    let artifacts = temp.path().join("artifacts");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = read_json(&artifacts.join("dataflow.json"));
+    assert_eq!(
+        report["mir"]["s0"]["persistent_id"],
+        "2c4060f0eadb8c85618b71e4adf8563fdee4e8c78ef984c9aa0a2d1165aac169"
+    );
+    let messages = read_json(&artifacts.join("diagnostics.json"));
+    assert_eq!(messages.as_array().unwrap().len(), 1);
+    assert_eq!(messages[0]["error_type"], "View is constant");
+    assert_eq!(
+        messages[0]["message"],
+        "View 'v' does not depend on any input data"
+    );
+    assert_eq!(messages[0]["start_column"], 1);
+    assert_eq!(messages[0]["end_column"], 30);
 }
 
 #[test]
@@ -252,6 +396,57 @@ fn aggregate_projections_keep_filter_dependencies_and_empty_group_values() {
             assert_eq!(signature.edges("parameterTypes").unwrap(), [key]);
         }
     }
+}
+
+#[test]
+fn projected_groups_drop_unused_timestamp_arithmetic_but_keep_the_having_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("group.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(k INT, x BIGINT, d BOOLEAN);
+        CREATE LOCAL VIEW g AS SELECT k, TIMESTAMPADD(MILLISECOND, MIN(x),
+        TIMESTAMP '1970-01-01 00:00:00') AS ts FROM t GROUP BY k HAVING NOT BOOL_OR(d);
+        CREATE VIEW v AS SELECT k FROM g WHERE k IS NOT NULL;",
+    )
+    .unwrap();
+    let output = temp.path().join("artifacts");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&output)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let schema = read_json(&output.join("schema.json"));
+    let table = schema["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "t")
+        .unwrap();
+    let used: Vec<_> = table["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|column| column["unused"] == false)
+        .map(|column| column["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(used, ["k", "d"]);
+    let flow = read_json(&output.join("dataflow.json"));
+    assert_eq!(
+        flow["mir"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|op| op["operation"] == "aggregate")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -522,6 +717,10 @@ fn ranking_keeps_sort_columns_in_the_index_and_only_emits_requested_values() {
 fn scalar_projection_stream_ids_match_the_reference() {
     // Each ID comes from the map closure in the direct incremental Java circuit.
     let cases = [
+        (
+            "CREATE TABLE t(b BOOLEAN); CREATE VIEW v AS SELECT NOT b AS n FROM t;",
+            "e53202266a266a809d1a2c3d352672f4012ef55e833c343a0421bedbf0dbe29d",
+        ),
         (
             "CREATE FUNCTION f(n BIGINT) RETURNS TIMESTAMP(3) AS (TIMESTAMPADD(MILLISECOND,n,TIMESTAMP '1970-01-01 00:00:00')); CREATE TABLE t(i BIGINT); CREATE VIEW v AS SELECT f(i) AS ts FROM t;",
             "ccd7d0f96c4c915e758a9a85dccbe8fe02255e96d7a9fce67bfc132a4e0c78c7",

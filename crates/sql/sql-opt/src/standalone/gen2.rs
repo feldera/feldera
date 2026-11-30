@@ -28,8 +28,7 @@ pub fn optimize_gen2(
     let circuit = super::map_inputs::project_sums(circuit, next)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
-    let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::Map])?;
-    let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
+    let circuit = super::input_usage::trim_projected_filters(circuit, next, &mut warnings)?;
     let circuit = super::aggregate_inputs::narrow(circuit, next, &mut warnings)?;
     let weight_id = circuit
         .last_inner_id()
@@ -112,6 +111,8 @@ pub fn optimize_gen2(
         circuit
     };
     let circuit = crate::balance_joins(circuit, next)?;
+    let circuit =
+        crate::fanout::clone_total_filters(circuit, next, super::map_inputs::total_projection)?;
     let circuit = if crate::chain_readers(&circuit)?.is_empty() {
         circuit
     } else {
@@ -128,6 +129,26 @@ pub fn optimize_gen2(
     warnings.extend(simplified);
     let circuit = crate::create_runtime_error_wrappers(circuit, next)?;
     let circuit = crate::canonicalize_names(circuit, next)?;
+    let sinks = crate::constant_views(&circuit, "error_view")?;
+    if !sinks.is_empty() {
+        let origins = circuit.provenance()?;
+        for sink in sinks {
+            let name = circuit
+                .node(sink)
+                .expect("constant sink")
+                .relation_name("viewName")?;
+            let position = origins
+                .operator_origin(sink)
+                .and_then(|id| origins.origin(id))
+                .map(|origin| origin.position)
+                .unwrap_or_default();
+            warnings.push(SimplifyWarning {
+                kind: "View is constant",
+                message: format!("View '{name}' does not depend on any input data"),
+                position,
+            });
+        }
+    }
     let circuit = crate::declare_comparators(circuit)?;
     let circuit = crate::gen2_passes(circuit)?;
     let circuit = crate::compact_names(circuit)?;

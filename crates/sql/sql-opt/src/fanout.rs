@@ -27,7 +27,7 @@ pub(super) fn expensive(circuit: &Circuit, root: NodeId) -> Result<bool, Error> 
             Some(InnerKind::Expression(Expr::Binary))
                 if node.data("opcode").and_then(|v| v.as_str()) == Some("VARIANT_INDEX") =>
             {
-                return Ok(true)
+                return Ok(true);
             }
             Some(InnerKind::Expression(Expr::Cast)) => {
                 let source = circuit.node(node.edge("source")?).expect("cast source");
@@ -116,18 +116,23 @@ pub fn clone_operators_with_fanout(circuit: Circuit, next: &mut u64) -> Result<C
 }
 
 fn cheap_sites(circuit: &Circuit) -> Result<Vec<Site>, Error> {
-    let mut costs = HashMap::new();
+    select_sites(circuit, |op| Ok(!expensive(circuit, op.edge("function")?)?))
+}
+
+fn select_sites(
+    circuit: &Circuit,
+    mut can_clone: impl FnMut(&Node) -> Result<bool, Error>,
+) -> Result<Vec<Site>, Error> {
+    let mut decisions = HashMap::new();
     let mut sites = Vec::new();
     for site in candidates(circuit)? {
-        let node = circuit.node(site.producer).expect("validated producer");
-        let function = node.edge("function")?;
-        let cost = match costs.entry(function) {
+        let clone = match decisions.entry(site.producer) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                *entry.insert(expensive(circuit, function)?)
-            }
+            std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(can_clone(
+                circuit.node(site.producer).expect("validated producer"),
+            )?),
         };
-        if !cost {
+        if clone {
             sites.push(site);
         }
     }
@@ -136,6 +141,43 @@ fn cheap_sites(circuit: &Circuit) -> Result<Vec<Site>, Error> {
 
 fn clone_once(circuit: Circuit, next: &mut u64) -> Result<(Circuit, bool), Error> {
     let sites = cheap_sites(&circuit)?;
+    clone_sites(circuit, next, sites)
+}
+
+/// A shared predicate can run inside each reader's fused closure if evaluating
+/// it more than once cannot change the error stream or call an external function.
+pub(super) fn clone_total_filters(
+    circuit: Circuit,
+    next: &mut u64,
+    is_total: impl Fn(&CircuitEditor, NodeId) -> Result<bool, Error>,
+) -> Result<Circuit, Error> {
+    let sites = {
+        let mut editor = None;
+        select_sites(&circuit, |producer| {
+            if producer.operator_kind() != Some(Op::Filter) {
+                return Ok(false);
+            }
+            let function = producer.edge("function")?;
+            Ok(!expensive(&circuit, function)?
+                && is_total(
+                    editor.get_or_insert_with(|| CircuitEditor::new(circuit.clone())),
+                    function,
+                )?)
+        })?
+    };
+    let (circuit, changed) = clone_sites(circuit, next, sites)?;
+    if changed {
+        crate::remove_dead_operators(circuit, next)
+    } else {
+        Ok(circuit)
+    }
+}
+
+fn clone_sites(
+    circuit: Circuit,
+    next: &mut u64,
+    sites: Vec<Site>,
+) -> Result<(Circuit, bool), Error> {
     if sites.is_empty() {
         return Ok((circuit, false));
     }

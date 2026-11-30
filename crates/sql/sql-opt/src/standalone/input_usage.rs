@@ -107,6 +107,31 @@ pub(super) fn trim_filters_after(
     next: &mut u64,
     producers: &[Op],
 ) -> Result<Circuit, Error> {
+    Ok(trim_filters_once(circuit, next, producers)?.0)
+}
+
+/// Pushing a projection through one filter can expose unused columns at an
+/// upstream filter. Each successful trim reduces the fields carried by a filter.
+pub(super) fn trim_projected_filters(
+    circuit: Circuit,
+    next: &mut u64,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    let mut circuit = super::map_inputs::fuse(circuit, next, true, warnings)?;
+    loop {
+        let (trimmed, changed) = trim_filters_once(circuit, next, &[Op::Map])?;
+        if !changed {
+            return Ok(trimmed);
+        }
+        circuit = super::map_inputs::fuse(trimmed, next, true, warnings)?;
+    }
+}
+
+fn trim_filters_once(
+    circuit: Circuit,
+    next: &mut u64,
+    producers: &[Op],
+) -> Result<(Circuit, bool), Error> {
     let members = body_members(&circuit)?;
     let readers = super::projection_readers(&circuit, &members)?;
     let mut candidates = BTreeSet::new();
@@ -133,9 +158,9 @@ pub(super) fn trim_filters_after(
         }
     }
     if candidates.is_empty() {
-        return Ok(circuit);
+        return Ok((circuit, false));
     }
-    let circuit =
+    let (circuit, changed) =
         crate::trim_filters::trim_selected(circuit, &members, candidates, next, |c, f| {
             let Some(paths) = live_parameter_field_paths(c, f)? else {
                 return Ok(None);
@@ -145,5 +170,5 @@ pub(super) fn trim_filters_after(
                 .map_err(|_| Error::new("expected one source row parameter"))?;
             Ok(Some(paths))
         })?;
-    crate::remove_dead_operators(circuit, next)
+    Ok((crate::remove_dead_operators(circuit, next)?, changed))
 }

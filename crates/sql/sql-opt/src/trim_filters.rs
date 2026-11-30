@@ -30,9 +30,10 @@ pub fn trim_filters(
     }
     let members = body_members(&circuit)?;
     let candidates = single_reader_filters(&circuit, &members, candidates)?;
-    trim_selected(circuit, &members, candidates, next, |c, f| {
+    Ok(trim_selected(circuit, &members, candidates, next, |c, f| {
         input_field_paths(c, f).map(Some)
-    })
+    })?
+    .0)
 }
 
 pub(crate) fn trim_selected(
@@ -41,9 +42,9 @@ pub(crate) fn trim_selected(
     candidates: BTreeSet<NodeId>,
     next: &mut u64,
     mut fields: impl FnMut(&Circuit, NodeId) -> Result<Option<BTreeSet<Vec<usize>>>, Error>,
-) -> Result<Circuit, Error> {
+) -> Result<(Circuit, bool), Error> {
     if candidates.is_empty() {
-        return Ok(circuit);
+        return Ok((circuit, false));
     }
     let parents: HashMap<_, _> = members.iter().map(|&(body, id)| (id, body)).collect();
     let order = circuit.operator_order(BodyOrder::Postorder)?;
@@ -100,7 +101,7 @@ pub(crate) fn trim_selected(
     })?;
     let circuit = projections.finish(edit.finish_forwarding(&replacements)?)?;
     *next = names;
-    Ok(circuit)
+    Ok((circuit, !replacements.is_empty()))
 }
 
 /// The live caller supplies only the topology until a filter has a single reader.

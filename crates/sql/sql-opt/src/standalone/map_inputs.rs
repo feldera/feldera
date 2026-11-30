@@ -58,6 +58,16 @@ pub(super) fn total_projection(edit: &CircuitEditor, function: NodeId) -> Result
 }
 
 pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<bool, Error> {
+    check_scalar(edit, root, ColumnUse::Evaluated)
+}
+
+#[derive(PartialEq)]
+enum ColumnUse {
+    Evaluated,
+    Discarded,
+}
+
+fn check_scalar(edit: &CircuitEditor, root: NodeId, usage: ColumnUse) -> Result<bool, Error> {
     let mut pending = vec![root];
     let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
@@ -83,7 +93,14 @@ pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<boo
             | Expr::BoolLiteral
             | Expr::StringLiteral => true,
             Expr::Unary => matches!(opcode(node), Some("NOT" | "WRAP_BOOL")),
-            Expr::Binary => matches!(opcode(node), Some("COALESCE" | "EQ" | "NEQ" | "AND" | "OR")),
+            Expr::Binary => {
+                matches!(opcode(node), Some("COALESCE" | "EQ" | "NEQ" | "AND" | "OR"))
+                    || usage == ColumnUse::Discarded
+                        && matches!(
+                            opcode(node),
+                            Some("ADD" | "SUB" | "MUL" | "MUL_INTERVAL" | "DIV" | "MOD")
+                        )
+            }
             Expr::Apply => {
                 let name = crate::function_calls::function_name(edit.circuit(), node)?;
                 if !matches!(
@@ -98,7 +115,14 @@ pub(super) fn total_expression(edit: &CircuitEditor, root: NodeId) -> Result<boo
                 pending.extend(node.edges("arguments")?);
                 continue;
             }
-            Expr::Cast => infallible_cast(edit, node)?,
+            // A relational projection need not evaluate an unreferenced SQL
+            // result column. Live columns and predicates retain their errors.
+            Expr::TimeAddSub | Expr::TimestampLiteral | Expr::ShortIntervalLiteral
+                if usage == ColumnUse::Discarded =>
+            {
+                true
+            }
+            Expr::Cast => usage == ColumnUse::Discarded || infallible_cast(edit, node)?,
             Expr::Unwrap => has_fallback(edit, node.edge("expression")?)?,
             kind => kind.is_numeric_literal(),
         };
@@ -128,6 +152,46 @@ fn infallible_cast(edit: &CircuitEditor, cast: &Node) -> Result<bool, Error> {
             && to.data("precision").and_then(|v| v.as_i64()) == Some(-1)),
         _ => Ok(false),
     }
+}
+
+/// A single reader can project fields out of a constructed SQL row even if a
+/// discarded scalar expression could fail. Keep explicit statements and calls
+/// with unknown effects, and never duplicate or move a fallible live field.
+fn can_prune_scalar_columns(
+    edit: &CircuitEditor,
+    before: NodeId,
+    after: NodeId,
+) -> Result<bool, Error> {
+    let body = edit.node(edit.node(before)?.edge("body")?)?;
+    if !matches!(body.inner_kind(), Some(InnerKind::Expression(Expr::Tuple)))
+        || body.field("fields").is_none()
+        || !is_map_projection(edit, after, ProjectionMode::Strict)?
+    {
+        return Ok(false);
+    }
+    let paths = feldera_sql_expr::input_field_paths(edit.circuit(), after)?;
+    let crate::SourceColumns::Trim(used) =
+        crate::input_fields::reader_column_mask(edit.circuit(), after, &paths)?
+    else {
+        return Ok(false);
+    };
+    let fields = body.edges("fields")?;
+    if used.len() != fields.len() {
+        return Err(Error::new(
+            "map result and input projection have different widths",
+        ));
+    }
+    for (id, live) in fields.into_iter().zip(used) {
+        let usage = if live {
+            ColumnUse::Evaluated
+        } else {
+            ColumnUse::Discarded
+        };
+        if !check_scalar(edit, id, usage)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Project each branch of a bag sum before combining its rows. This exposes
@@ -323,7 +387,10 @@ pub(super) fn fuse(
             .next()
             .ok_or_else(|| Error::new("projection has no input"))?;
         // The intermediate stream can consolidate rows before the reader runs.
-        if !total_projection(&edit, before)? || !total_projection(&edit, after)? {
+        if !total_projection(&edit, after)?
+            || !(total_projection(&edit, before)?
+                || !indexed_input && can_prune_scalar_columns(&edit, before, after)?)
+        {
             continue;
         }
         let composed = if indexed_input {

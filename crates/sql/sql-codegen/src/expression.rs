@@ -74,6 +74,16 @@ pub(super) fn literal_micros(node: &Node) -> Result<Option<i64>, Error> {
         .transpose()
 }
 
+pub(super) fn constant_weight(field: &feldera_sql_ir::Field) -> Result<i64, Error> {
+    let feldera_sql_ir::Field::Data(value) = field else {
+        return Err(Error::new("expected constant weight"));
+    };
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .ok_or_else(|| Error::new("invalid constant weight"))
+}
+
 fn runtime_name(circuit: &Circuit, id: NodeId) -> Result<String, Error> {
     let ty = node(circuit, id)?;
     Ok(format!("{}{}", runtime_base(ty)?, suffix(ty)?))
@@ -365,13 +375,7 @@ impl Printer<'_> {
                 }
                 let mut data = Vec::with_capacity(rows.len());
                 for (row, weight) in rows.into_iter().zip(weights) {
-                    let feldera_sql_ir::Field::Data(w) = weight else {
-                        return Err(Error::new("expected constant weight"));
-                    };
-                    let w = w
-                        .as_i64()
-                        .or_else(|| w.as_str()?.parse::<i64>().ok())
-                        .ok_or_else(|| Error::new("invalid constant weight"))?;
+                    let w = constant_weight(weight)?;
                     data.push(format!("{} => {w}", self.expression(row)?));
                 }
                 Ok(format!("zset!({})", data.join(", ")))

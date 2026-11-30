@@ -434,6 +434,11 @@ impl<'a> Command<'a> {
                     "local",
                 )?;
                 drop(program);
+                let errors = diagnostics::initializer_errors(&lowered.circuit, source)?;
+                if !errors.is_empty() {
+                    write_json(io::stderr().lock(), &errors)?;
+                    return Ok(ExitCode::FAILURE);
+                }
                 if let Self::CompileGen2(directory) = self {
                     gen2_output::compile(lowered, Path::new(directory))?;
                     return Ok(ExitCode::SUCCESS);

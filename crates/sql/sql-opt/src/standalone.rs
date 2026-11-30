@@ -80,7 +80,10 @@ pub fn lower_classic_circuit(
     let circuit = topk::narrow(circuit, next, &mut Vec::new())?;
     let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
     let circuit = lower_functions(circuit, next, false, &mut Vec::new())?;
-    crate::remove_views(circuit, crate::ViewRemoval::All, next)
+    let circuit = crate::remove_views(circuit, crate::ViewRemoval::All, next)?;
+    // Field pruning and scalar lowering can turn distinct maps into the same
+    // operation on the same stream. Share them before assigning checkpoint IDs.
+    crate::cse::share_for_emission(circuit, next)
 }
 
 fn nested_snapshot(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<Circuit, Error> {

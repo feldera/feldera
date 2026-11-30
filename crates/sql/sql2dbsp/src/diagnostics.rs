@@ -14,19 +14,24 @@ struct Message<'a> {
     message: &'a str,
 }
 
+impl Message<'_> {
+    fn public(&self, lines: &[&str]) -> Result<Value, Box<dyn Error>> {
+        let mut public = json!(self.range);
+        public["warning"] = self.warning.into();
+        public["error_type"] = self.error_type.into();
+        public["message"] = self.message.into();
+        public["snippet"] = self.range.snippet(lines)?.into();
+        Ok(public)
+    }
+}
+
 pub fn render(messages: &Value, source: &Value) -> Result<Value, Box<dyn Error>> {
     let lines = Vec::<&str>::deserialize(source)?;
     let messages = Vec::<Message>::deserialize(messages)?;
-    let mut result = Vec::with_capacity(messages.len());
-    for message in messages {
-        let mut public = json!(message.range);
-        public["warning"] = message.warning.into();
-        public["error_type"] = message.error_type.into();
-        public["message"] = message.message.into();
-        public["snippet"] = message.range.snippet(&lines)?.into();
-        result.push(public);
-    }
-    Ok(result.into())
+    messages
+        .iter()
+        .map(|message| message.public(&lines))
+        .collect()
 }
 
 /// Emit the structured message used by the platform for a raw SQL parse failure.
@@ -78,6 +83,75 @@ pub fn binding_messages(
             .map(serde_json::to_value)
             .collect::<Result<_, _>>()?)
     }
+}
+
+/// Validate declarations before physical lowering inlines calls or removes unused tables.
+pub fn initializer_errors(
+    circuit: &feldera_sql_ir::Circuit,
+    source: &str,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    use feldera_sql_ir::{Field, NodeId};
+    use feldera_sql_opt::NondeterministicInitializer;
+
+    let findings = feldera_sql_opt::nondeterministic_initializers(circuit)?;
+    if findings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lines = feldera_sql_source::source_lines(source.trim_end_matches('\n')).collect::<Vec<_>>();
+    let operator = |id| {
+        circuit
+            .node(NodeId::Outer(id))
+            .ok_or("missing initializer declaration")
+    };
+    let inner = |id| circuit.node(id).ok_or("missing function item");
+    let mut errors = Vec::with_capacity(findings.len());
+    for finding in findings {
+        let (position, class, message) = match finding {
+            NondeterministicInitializer::Function { declaration } => {
+                let item = inner(operator(declaration)?.edge("item")?)?;
+                let function = inner(item.edge("function")?)?;
+                let name = function
+                    .data("name")
+                    .and_then(Value::as_str)
+                    .ok_or("missing function name")?;
+                (
+                    function.field("position"),
+                    "Non-deterministic UDF",
+                    format!("Non-deterministic user-defined functions are not supported: '{name}'"),
+                )
+            }
+            NondeterministicInitializer::Default { source, column } => {
+                let Some(Field::Object(metadata)) = operator(source)?.field("metadata") else {
+                    return Err("missing table metadata".into());
+                };
+                let Some(Field::Array(columns)) = metadata.get("columnMetadata") else {
+                    return Err("missing column metadata".into());
+                };
+                let Some(Field::Object(column)) = columns.get(column) else {
+                    return Err("missing default column".into());
+                };
+                let name = column
+                    .get("name")
+                    .ok_or("missing default column name")?
+                    .identifier()?;
+                (column.get("defaultValuePosition"), "Non-deterministic initializer",
+                 format!("Default value for column '{name}' must be a compile-time constant.\nSee https://github.com/feldera/feldera/issues/2051"))
+            }
+        };
+        let range = position
+            .ok_or("missing initializer position")?
+            .source_range()?;
+        errors.push(
+            Message {
+                range,
+                warning: false,
+                error_type: class,
+                message: &message,
+            }
+            .public(&lines)?,
+        );
+    }
+    Ok(errors)
 }
 
 /// Advisory front-end result for editors. A valid SQL construct outside the

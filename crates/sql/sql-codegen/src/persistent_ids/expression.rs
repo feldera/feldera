@@ -341,7 +341,26 @@ pub(super) fn render(
         Expr::NoComparator => (),
         Expr::FieldComparator => out.push_str(text(edit.node(ty()?.into())?, "name")?),
         Expr::EqualityComparator => return child("comparator", depth, out),
-        Expr::ZSet if node.array_fields("data")?.is_empty() => out.push_str("zset!()"),
+        Expr::ZSet => {
+            out.push_str("zset!(");
+            match (&node.edges("data")?[..], node.array_fields("weights")?) {
+                ([], []) => (),
+                ([row], [weight]) => {
+                    if !render(edit, *row, depth, out)? {
+                        return Ok(false);
+                    }
+                    write!(
+                        out,
+                        " => {}i64",
+                        crate::expression::constant_weight(weight)?
+                    )
+                    .unwrap();
+                }
+                // Multiple rows require the Java IR's sort order before hashing.
+                _ => return Ok(false),
+            }
+            out.push(')');
+        }
         Expr::IndexedZSet => out.push_str("indexed_zset!()"),
         Expr::NullLiteral
         | Expr::VoidLiteral
