@@ -153,6 +153,31 @@ pub(super) fn project(
             ty: *ty,
         })
         .collect::<Vec<_>>();
+    if let Some(window) = super::window::RowNumber::find(select)? {
+        let root = query.relation;
+        query.projection_history.attach(program, root);
+        apply_derived_hint(
+            program,
+            root,
+            Hint {
+                name: "alias".into(),
+                position: tokens.relation_position(&select.from[0].relation)?,
+                inherit_path: vec![],
+                list: vec![qualifier.into()],
+                options: vec![],
+            },
+            selects_filtered_join(&select.from[0].relation),
+        );
+        let input = super::window::Input::Derived {
+            relation: root,
+            qualifier,
+            from,
+        };
+        let mut ranked = window.bind(program, select, tokens, input, &columns)?;
+        ranked.warnings.append(&mut query.warnings);
+        *query = ranked;
+        return Ok(());
+    }
     let mut aggregate = super::aggregate::BoundAggregate::bind(
         program,
         select,
@@ -172,10 +197,8 @@ pub(super) fn project(
             program,
             &select.projection,
             super::ColumnReferences {
-                columns: &columns,
-                qualifier,
                 written_only: copied_select,
-                output_sql: None,
+                ..super::ColumnReferences::validated(&columns, qualifier)
             },
             tokens,
         )?,

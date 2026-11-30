@@ -88,15 +88,14 @@ pub(super) fn bind(
                     tokens,
                     reduce_constants: fold,
                 };
-                let types = &mut program.table.type_table;
-                let predicate = comparison.bind(
-                    types,
-                    &|expr| references.bind(expr),
+                let predicate = comparison.bind_in_scope(
+                    program,
+                    references,
                     &arithmetic,
                     enclosing,
-                    references.spelling(),
                     context,
                 )?;
+                let types = &mut program.table.type_table;
                 let mut field = ProjectionExpression::new(predicate.into_scalar(types));
                 field.reduced = fold
                     && super::closed::is_closed(inner)

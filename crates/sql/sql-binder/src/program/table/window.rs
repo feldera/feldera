@@ -20,6 +20,18 @@ use feldera_sql_rel_model::{
 };
 use sqlparser_064::ast::{Function, GroupByExpr, OrderBySort, WindowSpec, WindowType};
 
+pub(super) enum Input<'a> {
+    Table {
+        table: &'a TableInput,
+        schema: u32,
+    },
+    Derived {
+        relation: u32,
+        qualifier: &'a str,
+        from: super::QueryText,
+    },
+}
+
 pub(super) struct RowNumber<'a> {
     index: usize,
     function: &'a Function,
@@ -64,8 +76,7 @@ impl<'a> RowNumber<'a> {
         program: &mut Program,
         select: &Select,
         tokens: &DeclarationTokens,
-        table: &TableInput,
-        schema: u32,
+        input: Input,
         columns: &[TableColumn],
     ) -> Result<BoundQuery, Failure> {
         if select.distinct.is_some()
@@ -75,7 +86,11 @@ impl<'a> RowNumber<'a> {
                 "grouping or duplicate elimination over a ranking window",
             ));
         }
-        let scope = ColumnReferences::validated(columns, &table.qualifier);
+        let qualifier = match &input {
+            Input::Table { table, .. } => &table.qualifier,
+            Input::Derived { qualifier, .. } => *qualifier,
+        };
+        let scope = ColumnReferences::validated(columns, qualifier);
         let selection = select
             .selection
             .as_ref()
@@ -202,26 +217,38 @@ impl<'a> RowNumber<'a> {
                 )?);
             }
         }
-        let scan_row = graph::insert_row_fields(
-            program,
-            columns.iter().map(|c| (c.name.name.as_str(), c.ty)),
-        );
-        let mut relation = match &selection {
-            Some(filter::Predicate::Constant { value: false, .. }) => {
+        let scan_row = match &input {
+            Input::Table { .. } => graph::insert_row_fields(
+                program,
+                columns.iter().map(|c| (c.name.name.as_str(), c.ty)),
+            ),
+            Input::Derived { relation, .. } => program.producers.relations[*relation as usize].row,
+        };
+        let mut relation = match (&input, &selection) {
+            (Input::Table { .. }, Some(filter::Predicate::Constant { value: false, .. })) => {
                 graph::append_values(program, scan_row, 0, vec![])?
             }
             _ => {
-                let scan = super::append_table_scan(
-                    program,
-                    schema,
-                    scan_row,
-                    table.name.clone(),
-                    super::scan_hint(table, &select.from[0].relation, tokens)?,
-                )?;
-                if let Some(filter::Predicate::Expression { value, .. }) = &selection {
-                    graph::append_filter_on(program, scan, scan_row, value)
-                } else {
-                    scan
+                let root = match &input {
+                    Input::Table { table, schema } => super::append_table_scan(
+                        program,
+                        *schema,
+                        scan_row,
+                        table.name.clone(),
+                        super::scan_hint(table, &select.from[0].relation, tokens)?,
+                    )?,
+                    Input::Derived { relation, .. } => *relation,
+                };
+                match &selection {
+                    Some(filter::Predicate::Expression { value, .. }) => {
+                        graph::append_filter_on(program, root, scan_row, value)
+                    }
+                    Some(filter::Predicate::Constant { value: false, .. }) => {
+                        let value =
+                            filter::conjunction::literal(&mut program.table.type_table, false);
+                        graph::append_filter_on(program, root, scan_row, &value)
+                    }
+                    _ => root,
                 }
             }
         };
@@ -256,14 +283,33 @@ impl<'a> RowNumber<'a> {
                 outputs.iter().map(|p| &p.value),
             );
         }
+        let predicate = selection.as_ref().map(filter::Predicate::render);
+        let text = match input {
+            Input::Table { table, .. } => {
+                render_table_query(select, table, scope, &outputs, predicate)?
+            }
+            Input::Derived {
+                qualifier, from, ..
+            } => {
+                let projection =
+                    super::render_select_items(select, &outputs, columns, qualifier, false)?;
+                let keyword = crate::program::select_keyword(select);
+                let mut text = super::QueryText {
+                    pretty: format!("{keyword} {}\nFROM {}", projection.pretty, from.pretty),
+                    diagnostic: format!(
+                        "{keyword} {}\nFROM {}",
+                        projection.diagnostic, from.diagnostic
+                    ),
+                };
+                if let Some((pretty, diagnostic)) = predicate {
+                    text.pretty.push_str(&format!("\nWHERE {pretty}"));
+                    text.diagnostic.push_str(&format!("\nWHERE {diagnostic}"));
+                }
+                text
+            }
+        };
         Ok(BoundQuery {
-            text: render_table_query(
-                select,
-                table,
-                scope,
-                &outputs,
-                selection.as_ref().map(filter::Predicate::render),
-            )?,
+            text,
             warnings: crate::program::equality::comparisons(
                 select,
                 &program.table.type_table,

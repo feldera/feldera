@@ -1483,6 +1483,65 @@ mod tests {
     }
 
     #[test]
+    fn chained_left_joins_keep_the_earlier_null_extension() {
+        use feldera_sql_rel_model::{relation_properties::Properties, types::TypeKind};
+        let sql = "CREATE TABLE t(k INT NOT NULL);
+            CREATE VIEW v AS SELECT l.k, m.k AS m, COALESCE(r.k, l.k) AS r FROM t l
+            LEFT JOIN t m ON FALSE LEFT JOIN t r ON m.k = r.k WHERE r.k IS NULL;";
+        let program = bind_sql("joins".into(), sql).unwrap();
+        let rows = &program.table.type_table.types;
+        let joins: Vec<_> = program
+            .properties
+            .relations
+            .iter()
+            .zip(&program.producers.relations)
+            .filter(|(p, _)| matches!(p.fields, Properties::Join { .. }))
+            .collect();
+        assert_eq!(joins.len(), 2);
+        let TypeKind::Row { fields, .. } = &rows[joins[0].1.row.0 as usize].kind else {
+            panic!("expected join row")
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .map(|f| rows[f.ty.0 as usize].nullable)
+                .collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let columns = &program.catalog.schemas.last().unwrap().columns;
+        assert_eq!(
+            columns
+                .iter()
+                .map(|f| rows[f.ty.0 as usize].nullable)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+    }
+
+    #[test]
+    fn ranks_a_derived_input_against_the_current_timestamp() {
+        use feldera_sql_rel_model::relation_properties::Properties;
+        let sql = "CREATE TABLE t(g INT, ts TIMESTAMP);
+            CREATE VIEW v AS SELECT g, ROW_NUMBER() OVER (
+            PARTITION BY g ORDER BY CASE WHEN ts < COALESCE(
+            TIMESTAMPADD(MILLISECOND, CAST(NULL AS BIGINT), TIMESTAMP '1970-01-01 00:00:00'), NOW())
+            THEN ts ELSE CAST(NULL AS TIMESTAMP) END DESC) AS rn
+            FROM (SELECT g,ts FROM t WHERE g IS NOT NULL) a;";
+        let program = bind_sql("derived rank".into(), sql).unwrap();
+        let group = program
+            .properties
+            .relations
+            .iter()
+            .find_map(|p| match &p.fields {
+                Properties::Window { groups } => groups.first(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(group.keys, [0]);
+        assert_eq!(group.collation[0].field, 2);
+    }
+
+    #[test]
     fn joins_a_ranked_input_to_a_grouped_query() {
         use feldera_sql_rel_model::{
             relation_metadata::{Direction, NullOrder},

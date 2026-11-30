@@ -245,7 +245,7 @@ impl BoundAggregate {
                             projection.diagnostic,
                         )
                     } else {
-                        let index = scope.ordinal(argument, tokens)?;
+                        let index = scope.ordinal(argument)?;
                         let field = scope.field(index);
                         let (pretty, diagnostic) = super::ColumnRef::parse(argument)?
                             .render(field.qualifier, &field.column.name.name);

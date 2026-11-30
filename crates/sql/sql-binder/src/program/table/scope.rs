@@ -69,14 +69,14 @@ impl Field<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
     Table(&'a [TableColumn], &'a str),
-    Join(&'a [Field<'a>]),
+    Join(&'a [Field<'a>], &'a DeclarationTokens<'a>),
 }
 
 impl<'a> Scope<'a> {
     pub(super) fn len(self) -> usize {
         match self {
             Self::Table(cols, _) => cols.len(),
-            Self::Join(fields) => fields.len(),
+            Self::Join(fields, _) => fields.len(),
         }
     }
 
@@ -91,7 +91,7 @@ impl<'a> Scope<'a> {
                     output: column.ty,
                 }
             }
-            Self::Join(fields) => fields[index],
+            Self::Join(fields, _) => fields[index],
         }
     }
 
@@ -107,15 +107,24 @@ impl<'a> Scope<'a> {
             .collect()
     }
 
-    pub(super) fn ordinal(
-        self,
-        expr: &Expr,
-        tokens: &DeclarationTokens<'_>,
-    ) -> Result<usize, Failure> {
+    pub(super) fn lookup(self, expr: &Expr) -> Result<Field<'a>, Failure> {
         match self {
-            Self::Table(columns, qualifier) => column_ordinal(expr, columns, qualifier),
-            Self::Join(fields) => Ok(resolve(fields, expr, tokens)?.index),
+            Self::Table(columns, qualifier) => {
+                Ok(self.field(column_ordinal(expr, columns, qualifier)?))
+            }
+            Self::Join(fields, tokens) => Ok(*resolve(fields, expr, tokens)?),
         }
+    }
+
+    pub(super) fn table(self) -> Result<(&'a [TableColumn], &'a str), Failure> {
+        match self {
+            Self::Table(columns, qualifier) => Ok((columns, qualifier)),
+            Self::Join(..) => Err(unsupported("expected a single relation scope")),
+        }
+    }
+
+    pub(super) fn ordinal(self, expr: &Expr) -> Result<usize, Failure> {
+        Ok(self.lookup(expr)?.index)
     }
 
     pub(super) fn project(
@@ -126,17 +135,23 @@ impl<'a> Scope<'a> {
         tokens: &DeclarationTokens<'_>,
         ordinal: usize,
     ) -> Result<Projection, Failure> {
-        match self {
-            Self::Table(columns, qualifier) => bind_field(
-                program,
-                expr,
-                alias,
-                super::ColumnReferences::validated(columns, qualifier),
-                tokens,
-                ordinal,
-            ),
-            Self::Join(fields) => Ok(resolve(fields, expr, tokens)?.project(alias)),
+        if let Self::Join(fields, _) = self
+            && matches!(
+                without_parentheses(expr).0,
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+            )
+            && !super::closed::is_scalar_keyword(without_parentheses(expr).0)
+        {
+            return Ok(resolve(fields, expr, tokens)?.project(alias));
         }
+        bind_field(
+            program,
+            expr,
+            alias,
+            super::ColumnReferences::from_scope(self),
+            tokens,
+            ordinal,
+        )
     }
 
     pub(super) fn predicate(
@@ -151,7 +166,7 @@ impl<'a> Scope<'a> {
             filter::QuerySpelling::Validated,
             tokens,
             |expr| {
-                let field = self.field(self.ordinal(expr, tokens)?);
+                let field = self.field(self.ordinal(expr)?);
                 let (pretty, diagnostic) =
                     super::ColumnRef::parse(expr)?.render(field.qualifier, &field.column.name.name);
                 Ok((field.input(), pretty, diagnostic))

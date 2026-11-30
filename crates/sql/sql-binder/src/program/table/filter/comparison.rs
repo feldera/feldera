@@ -119,9 +119,40 @@ impl Operand {
             self.diagnostic = format!("CAST({} AS {})", self.diagnostic, name(false)?);
         }
         if let TableOperand::Computed(value) = &mut self.value
-            && let ProjectValue::Literal { ty: literal_ty, .. } = value.as_mut()
+            && let ProjectValue::Literal {
+                ty: literal_ty,
+                value,
+            } = value.as_mut()
         {
+            if let (LiteralValue::Decimal { value }, TypeKind::Decimal { scale, .. }) =
+                (value, target)
+            {
+                *value = value
+                    .at_sql_scale(
+                        *scale,
+                        feldera_sql_rel_model::literals::DecimalRounding::HalfUp,
+                    )
+                    .ok_or_else(|| unsupported("decimal literal exceeds its comparison type"))?;
+            }
             *literal_ty = ty;
+            return Ok(());
+        }
+        if let (TableOperand::Integer { value, .. }, TypeKind::Decimal { scale, .. }) =
+            (&self.value, target)
+        {
+            use feldera_sql_rel_model::literals::{DecimalRounding, ExactDecimal};
+            let integer = ExactDecimal {
+                coefficient: value.to_string(),
+                scale: 0,
+            };
+            let value = integer
+                .at_sql_scale(*scale, DecimalRounding::HalfUp)
+                .ok_or_else(|| unsupported("integer literal exceeds decimal comparison type"))?;
+            self.value = ProjectValue::Literal {
+                ty,
+                value: LiteralValue::Decimal { value },
+            }
+            .into();
             return Ok(());
         }
         match &mut self.value {
@@ -168,6 +199,7 @@ pub(in crate::program::table) enum Context {
     Scalar,
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::program::table) struct Comparison<'a> {
     left: &'a Expr,
     right: &'a Expr,
@@ -197,6 +229,48 @@ impl<'a> Comparison<'a> {
         })
     }
 
+    pub(in crate::program::table) fn bind_in_scope(
+        self,
+        program: &mut feldera_sql_rel_model::program::Program,
+        references: super::super::ColumnReferences,
+        arithmetic: &super::super::arithmetic::Arithmetic,
+        enclosing: usize,
+        context: Context,
+    ) -> Result<Predicate, Failure> {
+        let spelling = references.spelling();
+        let checkpoint = crate::program::graph::BindingCheckpoint::new(program);
+        match self.bind(
+            &mut program.table.type_table,
+            &|expr| references.bind(expr),
+            arithmetic,
+            enclosing,
+            spelling,
+            context,
+        ) {
+            Err(e) if e.category == "outside_scope" => checkpoint.discard(program),
+            result => return result,
+        }
+        let mut bind = |expr| {
+            let (value, pretty, diagnostic) =
+                super::super::bind_operand(program, expr, references, arithmetic.tokens)?
+                    .expression;
+            Ok::<_, Failure>(Operand {
+                value: value.into(),
+                pretty,
+                diagnostic,
+            })
+        };
+        let operands = [bind(self.left)?, bind(self.right)?];
+        self.compare(
+            &mut program.table.type_table,
+            operands,
+            arithmetic,
+            enclosing,
+            spelling,
+            context,
+        )
+    }
+
     pub(in crate::program::table) fn bind(
         self,
         types: &mut TypeTable,
@@ -206,12 +280,6 @@ impl<'a> Comparison<'a> {
         spelling: QuerySpelling,
         context: Context,
     ) -> Result<Predicate, Failure> {
-        let Self {
-            left,
-            right,
-            key,
-            token,
-        } = self;
         let tokens = arithmetic.tokens;
         let mut operand = |expr: &Expr, preceding: Option<&Expr>| {
             let (inner, enclosing) = crate::program::without_parentheses(expr);
@@ -228,10 +296,11 @@ impl<'a> Comparison<'a> {
                             tokens,
                             &position,
                         )?;
-                        crate::program::collection_length::over_column(
+                        let (field, pretty, diagnostic) = column(arg)?;
+                        crate::program::collection_length::over_value(
                             length,
                             types,
-                            column(arg)?,
+                            (ProjectValue::Column(field), pretty, diagnostic),
                             tokens,
                             position,
                         )?
@@ -285,16 +354,40 @@ impl<'a> Comparison<'a> {
                 diagnostic,
             })
         };
-        let mut lhs = operand(left, None)?;
-        let mut rhs = operand(right, Some(left))?;
+        let operands = [
+            operand(self.left, None)?,
+            operand(self.right, Some(self.left))?,
+        ];
+        self.compare(types, operands, arithmetic, enclosing, spelling, context)
+    }
+
+    fn compare(
+        self,
+        types: &mut TypeTable,
+        [mut lhs, mut rhs]: [Operand; 2],
+        arithmetic: &super::super::arithmetic::Arithmetic,
+        enclosing: usize,
+        spelling: QuerySpelling,
+        context: Context,
+    ) -> Result<Predicate, Failure> {
+        let Self {
+            left,
+            right,
+            key,
+            token,
+        } = self;
+        let tokens = arithmetic.tokens;
         let left_type = &types.types[lhs.value.ty().0 as usize];
         let right_type = &types.types[rhs.value.ty().0 as usize];
         let left_nullable = left_type.nullable;
         let right_nullable = right_type.nullable;
         let comparison_range = tokens.arithmetic_position(left, right, enclosing)?;
         let position = ObjectPosition::user(comparison_range.clone());
-        let has_column = matches!(lhs.value, TableOperand::Column(_))
-            || matches!(rhs.value, TableOperand::Column(_));
+        let dynamic = |v: &TableOperand| {
+            matches!(v, TableOperand::Column(_))
+                || matches!(v,TableOperand::Computed(v) if matches!(v.as_ref(), ProjectValue::Call { .. }))
+        };
+        let has_column = dynamic(&lhs.value) || dynamic(&rhs.value);
         let common = match (&left_type.kind, &right_type.kind) {
             (TypeKind::Row { .. }, TypeKind::Row { .. }) if left_type.kind == right_type.kind => {
                 return Err(crate::program::equality::row_comparison_error(
@@ -317,6 +410,17 @@ impl<'a> Comparison<'a> {
                 if has_column && other.supports_direct_comparison() =>
             {
                 other.clone()
+            }
+            (left, right)
+                if has_column
+                    && (matches!(left, TypeKind::Decimal { .. })
+                        || matches!(right, TypeKind::Decimal { .. }))
+                    && left.decimal_dimensions().is_some()
+                    && right.decimal_dimensions().is_some() =>
+            {
+                let mut kind = left.clone();
+                crate::program::literal_type::widen(&mut kind, right)?;
+                kind
             }
             (left @ TypeKind::Character { .. }, right @ TypeKind::Character { .. })
             | (left @ TypeKind::Binary { .. }, right @ TypeKind::Binary { .. })

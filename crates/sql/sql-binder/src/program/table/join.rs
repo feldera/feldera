@@ -1,5 +1,6 @@
 //! Resolve the two input scopes of a binary table join. Its ON condition sees
 //! the declared types. Its SELECT list sees the null extension of outer joins.
+mod chain;
 mod condition;
 mod projected;
 mod selection;
@@ -12,7 +13,7 @@ use super::{
     render_projection, unsupported,
 };
 use crate::{
-    Expr, Select, SelectItem, Spanned, TableFactor,
+    Expr, Select, SelectItem, TableFactor,
     frel::CALCITE,
     local_name,
     program::{
@@ -25,10 +26,7 @@ use feldera_sql_rel_model::{
     TypeId, expression_objects::ObjectPosition, program::Program, relation_metadata::Hint,
     relation_properties::JoinKind,
 };
-use sqlparser_064::ast::{
-    JoinConstraint, JoinOperator, SelectItemQualifiedWildcardKind, TableWithJoins,
-    WildcardAdditionalOptions,
-};
+use sqlparser_064::ast::{SelectItemQualifiedWildcardKind, WildcardAdditionalOptions};
 
 enum JoinSource {
     Table {
@@ -42,7 +40,8 @@ enum JoinSource {
 }
 
 struct Input {
-    qualifier: String,
+    // Each FROM alias owns a contiguous range in the physical input row.
+    qualifiers: Vec<(String, usize)>,
     source: JoinSource,
     sql: QueryText,
     columns: Vec<TableColumn>,
@@ -52,6 +51,11 @@ struct Input {
 }
 
 impl Input {
+    fn qualifier(&self, index: usize) -> &str {
+        let scope = self.qualifiers.partition_point(|(_, end)| *end <= index);
+        &self.qualifiers[scope].0
+    }
+
     fn bind(
         program: &mut Program,
         factor: &TableFactor,
@@ -79,13 +83,13 @@ impl Input {
                 hint,
                 super::subquery::selects_filtered_join(factor),
             );
-            let columns = query
+            let columns: Vec<_> = query
                 .fields
                 .into_iter()
                 .map(|(name, ty)| TableColumn { name, ty })
                 .collect();
             return Ok(Self {
-                qualifier,
+                qualifiers: vec![(qualifier, columns.len())],
                 source: JoinSource::Relation { id },
                 sql,
                 columns,
@@ -119,7 +123,7 @@ impl Input {
             }
         };
         Ok(Self {
-            qualifier: table.qualifier,
+            qualifiers: vec![(table.qualifier, columns.len())],
             source,
             sql,
             columns,
@@ -165,6 +169,7 @@ pub(in crate::program) fn is_join(select: &Select) -> bool {
 }
 
 fn projection(
+    program: &mut Program,
     select: &Select,
     fields: &[Field<'_>],
     tokens: &DeclarationTokens<'_>,
@@ -180,7 +185,8 @@ fn projection(
             ) => (Some(local_name(q)?.value.to_lowercase()), options),
             _ => {
                 let (expr, alias) = projection_item(item)?;
-                let p = resolve(fields, expr, tokens)?.project(alias);
+                let scope = super::scope::Scope::Join(fields, tokens);
+                let p = scope.project(program, expr, alias, tokens, result.len())?;
                 names.record(&p.name.name);
                 result.push(p);
                 continue;
@@ -209,121 +215,45 @@ fn projection(
     Ok(result)
 }
 
-struct JoinClause<'a> {
-    left: &'a TableFactor,
-    right: &'a TableFactor,
-    kind: JoinKind,
-    separator: &'static str,
-    on: Option<&'a Expr>,
-}
+pub(in crate::program) use chain::bind;
 
-fn join_clause(from: &[TableWithJoins]) -> Result<JoinClause<'_>, Failure> {
-    let (left, right, kind, separator, on) = match from {
-        [left, right] if left.joins.is_empty() && right.joins.is_empty() => (
-            &left.relation,
-            &right.relation,
-            JoinKind::Inner,
-            ",\n",
-            None,
-        ),
-        [TableWithJoins { relation, joins }] => {
-            let [join] = joins.as_slice() else {
-                return Err(unsupported("expected two join inputs"));
-            };
-            if join.global {
-                return Err(unsupported("global join modifier"));
-            }
-            let (kind, separator, condition) = match &join.join_operator {
-                JoinOperator::Join(JoinConstraint::On(expr))
-                | JoinOperator::Inner(JoinConstraint::On(expr)) => {
-                    (JoinKind::Inner, "\nINNER JOIN ", Some(expr))
-                }
-                JoinOperator::Left(JoinConstraint::On(expr))
-                | JoinOperator::LeftOuter(JoinConstraint::On(expr)) => {
-                    (JoinKind::Left, "\nLEFT JOIN ", Some(expr))
-                }
-                JoinOperator::Right(JoinConstraint::On(expr))
-                | JoinOperator::RightOuter(JoinConstraint::On(expr)) => {
-                    (JoinKind::Right, "\nRIGHT JOIN ", Some(expr))
-                }
-                JoinOperator::FullOuter(JoinConstraint::On(expr)) => {
-                    (JoinKind::Full, "\nFULL JOIN ", Some(expr))
-                }
-                JoinOperator::CrossJoin(JoinConstraint::None) => {
-                    (JoinKind::Inner, "\nCROSS JOIN ", None)
-                }
-                _ => return Err(unsupported("unsupported join kind or constraint")),
-            };
-            (relation, &join.relation, kind, separator, condition)
-        }
-        _ => return Err(unsupported("expected two direct join inputs")),
-    };
-    Ok(JoinClause {
-        left,
-        right,
-        kind,
-        separator,
-        on,
-    })
-}
-
-pub(in crate::program) fn bind(
+fn bind_pair(
     program: &mut Program,
-    select: &Select,
+    select: Option<&Select>,
     tokens: &DeclarationTokens<'_>,
     context: &mut super::QueryContext,
-    depth: usize,
+    [left, right]: [&Input; 2],
+    clause: &chain::JoinClause<'_>,
 ) -> Result<BoundQuery, Failure> {
-    crate::check_select_clauses(select, true)?;
-    let sqlparser_064::ast::GroupByExpr::Expressions(groups, _) = &select.group_by else {
-        return Err(unsupported(
-            "expected ordinary grouping expressions over a join",
-        ));
+    let groups = match select.map(|s| &s.group_by) {
+        Some(sqlparser_064::ast::GroupByExpr::Expressions(groups, _)) => groups.as_slice(),
+        Some(_) => {
+            return Err(unsupported(
+                "expected ordinary grouping expressions over a join",
+            ));
+        }
+        None => &[],
     };
-    let JoinClause {
-        left,
-        right,
+    let chain::JoinClause {
         kind,
         separator,
         on,
-    } = join_clause(&select.from)?;
-    if crate::program::unnest::is_unnest(right) {
-        let clause = JoinClause {
-            left,
-            right,
-            kind,
-            separator,
-            on,
-        };
-        return unnest::bind(program, select, tokens, context, depth, clause);
-    }
+        ..
+    } = *clause;
     // Calcite normalizes RIGHT to LEFT and projects the original column order.
     let swapped = kind == JoinKind::Right;
     let physical_kind = if swapped { JoinKind::Left } else { kind };
-    let right_position = right.span();
-    let right_is_derived = matches!(right, TableFactor::Derived { .. });
-    let left = Input::bind(program, left, tokens, context, depth, right_is_derived)?;
-    let right = Input::bind(program, right, tokens, context, depth, false)?;
-    if left.qualifier == right.qualifier {
-        return Err(tokens.compilation_error(
-            tokens.coordinates(right_position)?,
-            format!(
-                "Duplicate relation name '{}' in FROM clause",
-                right.qualifier
-            ),
-        ));
-    }
     let inputs = if swapped {
-        [&right, &left]
+        [right, left]
     } else {
-        [&left, &right]
+        [left, right]
     };
     let mut fields = Vec::new();
     let mut nullable_types = Default::default();
     for (side, input) in inputs.iter().enumerate() {
         let extend =
             physical_kind == JoinKind::Full || physical_kind == JoinKind::Left && side == 1;
-        for column in &input.columns {
+        for (index, column) in input.columns.iter().enumerate() {
             let ty = if extend {
                 super::types::nullable_type(
                     &mut program.table.type_table,
@@ -336,7 +266,7 @@ pub(in crate::program) fn bind(
             };
             fields.push(Field {
                 column,
-                qualifier: &input.qualifier,
+                qualifier: input.qualifier(index),
                 index: fields.len(),
                 output: ty,
             });
@@ -346,13 +276,16 @@ pub(in crate::program) fn bind(
     // input filters. Retain the clause spelling for the validated SQL text.
     let optimize = program.context.options.language.optimization_level >= 2;
     let cartesian = optimize && on.is_none() && physical_kind == JoinKind::Inner;
-    let selection_expr = select.selection.as_ref();
+    let selection_expr = select.and_then(|s| s.selection.as_ref());
     let (join_expr, clause) = if cartesian {
         (selection_expr, selection::Clause::Where(physical_kind))
     } else {
         (on, selection::Clause::On(physical_kind))
     };
     let comparisons = |types: &feldera_sql_rel_model::TypeTable| {
+        let Some(select) = select else {
+            return Ok(Vec::new());
+        };
         crate::program::equality::comparisons(select, types, tokens, |expr| {
             resolve(&fields, expr, tokens)
                 .ok()
@@ -400,24 +333,31 @@ pub(in crate::program) fn bind(
     for (index, field) in sql_fields.iter_mut().enumerate() {
         field.index = index;
     }
-    let mut aggregate = super::aggregate::BoundAggregate::bind(
-        program,
-        select,
-        groups,
-        super::scope::Scope::Join(&sql_fields),
-        tokens,
-    )?;
-    let mut projection = match &mut aggregate {
-        Some(aggregate) => std::mem::take(&mut aggregate.projection),
-        None if !groups.is_empty()
-            || matches!(
-                select.distinct,
-                Some(sqlparser_064::ast::Distinct::Distinct)
-            ) =>
+    let mut aggregate = select
+        .map(|select| {
+            super::aggregate::BoundAggregate::bind(
+                program,
+                select,
+                groups,
+                super::scope::Scope::Join(&sql_fields, tokens),
+                tokens,
+            )
+        })
+        .transpose()?
+        .flatten();
+    let mut projection = match (select, &mut aggregate) {
+        (_, Some(aggregate)) => std::mem::take(&mut aggregate.projection),
+        (Some(select), None)
+            if !groups.is_empty()
+                || matches!(
+                    select.distinct,
+                    Some(sqlparser_064::ast::Distinct::Distinct)
+                ) =>
         {
             return Err(unsupported("grouping a join without aggregate calls"));
         }
-        None => projection(select, &sql_fields, tokens)?,
+        (Some(select), None) => projection(program, select, &sql_fields, tokens)?,
+        (None, None) => sql_fields.iter().map(|field| field.project(None)).collect(),
     };
     let left_width = inputs[0].columns.len();
     let projected_on = |on: &condition::Condition| {
@@ -624,13 +564,16 @@ pub(in crate::program) fn bind(
         }
     };
     let sql = |quoted| {
-        let columns = render_projection(&projection, quoted);
-        let left = left.sql(quoted);
-        let right = right.sql(quoted);
-        let mut sql = format!(
-            "{} {columns}\nFROM {left}{separator}{right}",
-            crate::program::select_keyword(select)
-        );
+        let mut sql = select.map_or_else(String::new, |select| {
+            format!(
+                "{} {}\nFROM ",
+                crate::program::select_keyword(select),
+                render_projection(&projection, quoted)
+            )
+        });
+        sql.push_str(left.sql(quoted));
+        sql.push_str(separator);
+        sql.push_str(right.sql(quoted));
         if let Some(text) = &condition.sql {
             sql.push_str(" ON ");
             sql.push_str(if quoted {
@@ -659,8 +602,7 @@ pub(in crate::program) fn bind(
         warnings.extend(aggregate.warnings);
     }
     warnings.extend(comparisons(&program.table.type_table)?);
-    warnings.extend(left.warnings);
-    warnings.extend(right.warnings);
+
     Ok(BoundQuery {
         projection_history: super::subquery::ProjectionHistory::after_rewrite(
             program,

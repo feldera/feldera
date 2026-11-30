@@ -1,7 +1,7 @@
 //! A lateral UNNEST expands each input row while retaining its columns.
 use super::{
-    BoundQuery, DeclarationTokens, Failure, Field, Input, JoinClause, Program, QueryText, Select,
-    TableColumn,
+    BoundQuery, DeclarationTokens, Failure, Field, Input, Program, QueryText, Select, TableColumn,
+    chain::JoinClause,
 };
 use crate::program::{
     graph, projected_row,
@@ -16,8 +16,8 @@ pub(super) fn bind(
     select: &Select,
     tokens: &DeclarationTokens,
     context: &mut super::super::QueryContext,
-    depth: usize,
-    clause: JoinClause<'_>,
+    left: Input,
+    clause: &JoinClause<'_>,
 ) -> Result<BoundQuery, Failure> {
     if clause.kind != JoinKind::Inner
         || clause.on.is_some_and(|e| !matches!(crate::program::without_parentheses(e).0, Expr::Value(v) if matches!(v.value, Value::Boolean(true))))
@@ -25,13 +25,15 @@ pub(super) fn bind(
         || !matches!(&select.group_by, GroupByExpr::Expressions(keys,_) if keys.is_empty()) {
         return Err(unsupported("expected an inner UNNEST without filtering or grouping"));
     }
-    let left = Input::bind(program, clause.left, tokens, context, depth, false)?;
+    let [(left_name, _)] = left.qualifiers.as_slice() else {
+        return Err(unsupported("UNNEST over a join chain"));
+    };
     let source = Source::parse(clause.right)?;
-    let scope = super::super::ColumnReferences::validated(&left.columns, &left.qualifier);
+    let scope = super::super::ColumnReferences::validated(&left.columns, left_name);
     let (collection, pretty, diagnostic) = scope.bind(source.collection)?;
     let layout = source.fields(program, collection.ty)?;
     let qualifier = &layout.table.0.name;
-    if *qualifier == left.qualifier {
+    if qualifier == left_name {
         return Err(unsupported("duplicate relation name in UNNEST join"));
     }
     let right: Vec<_> = layout
@@ -46,7 +48,7 @@ pub(super) fn bind(
     let fields: Vec<_> = left
         .columns
         .iter()
-        .map(|c| (c, &left.qualifier))
+        .map(|c| (c, left_name))
         .chain(right.iter().map(|c| (c, qualifier)))
         .enumerate()
         .map(|(index, (column, qualifier))| Field {
@@ -56,7 +58,7 @@ pub(super) fn bind(
             output: column.ty,
         })
         .collect();
-    let projection = super::projection(select, &fields, tokens)?;
+    let projection = super::projection(program, select, &fields, tokens)?;
     let render = |quoted, argument| {
         let columns = super::render_projection(&projection, quoted);
         let right = from_sql(

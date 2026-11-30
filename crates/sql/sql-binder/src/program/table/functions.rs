@@ -224,10 +224,8 @@ fn bind_body(
         expr,
         None,
         ColumnReferences {
-            columns,
-            qualifier: "feldera_synthesized_table",
             written_only: true,
-            output_sql: None,
+            ..super::ColumnReferences::validated(columns, "feldera_synthesized_table")
         },
         &tokens,
         0,

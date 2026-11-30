@@ -612,14 +612,21 @@ fn bind_select(
     let (input, schema, columns) = resolve_table(program, select)?;
     let columns = columns.as_slice();
     if let Some(window) = window::RowNumber::find(select)? {
-        return window.bind(program, select, tokens, &input, schema, columns);
+        return window.bind(
+            program,
+            select,
+            tokens,
+            window::Input::Table {
+                table: &input,
+                schema,
+            },
+            columns,
+        );
     }
     let copied_select = super::literal::has_supplementary_string(select);
     let references = ColumnReferences {
-        columns,
-        qualifier: &input.qualifier,
         written_only: copied_select,
-        output_sql: None,
+        ..ColumnReferences::validated(columns, &input.qualifier)
     };
     let comparisons = |types: &feldera_sql_rel_model::TypeTable| {
         super::equality::comparisons(select, types, tokens, |expr| references.column_type(expr))
@@ -794,13 +801,8 @@ fn table_projection(
     outer: Option<ColumnReferences<'_>>,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<(Option<aggregate::BoundAggregate>, Vec<Projection>), Failure> {
-    let mut aggregate = aggregate::BoundAggregate::bind(
-        program,
-        select,
-        groups,
-        scope::Scope::Table(references.columns, references.qualifier),
-        tokens,
-    )?;
+    let mut aggregate =
+        aggregate::BoundAggregate::bind(program, select, groups, references.scope, tokens)?;
     let fields = match &mut aggregate {
         Some(aggregate) => std::mem::take(&mut aggregate.projection),
         None => bind_projection_with_outer(program, &select.projection, references, outer, tokens)?,
@@ -818,7 +820,7 @@ fn render_table_query(
     let rendered_projection = render_select_items(
         select,
         projection,
-        references.columns,
+        references.scope.table()?.0,
         &input.qualifier,
         references.written_only,
     )?;
@@ -870,8 +872,7 @@ fn append_projection(
 /// literals retains only the qualifiers written in the SQL.
 #[derive(Clone, Copy)]
 pub(in crate::program) struct ColumnReferences<'a> {
-    columns: &'a [TableColumn],
-    qualifier: &'a str,
+    scope: scope::Scope<'a>,
     written_only: bool,
     // Validated SQL of grouped keys and aggregate calls used as scalar inputs.
     output_sql: Option<&'a [QueryText]>,
@@ -887,9 +888,12 @@ impl<'a> ColumnReferences<'a> {
     }
 
     fn validated(columns: &'a [TableColumn], qualifier: &'a str) -> Self {
+        Self::from_scope(scope::Scope::Table(columns, qualifier))
+    }
+
+    fn from_scope(scope: scope::Scope<'a>) -> Self {
         Self {
-            columns,
-            qualifier,
+            scope,
             written_only: false,
             output_sql: None,
         }
@@ -919,16 +923,25 @@ impl<'a> ColumnReferences<'a> {
     }
 
     fn column_type(self, expr: &Expr) -> Option<TypeId> {
-        let index = column_ordinal(expr, self.columns, self.qualifier).ok()?;
-        Some(self.columns[index].ty)
+        Some(self.scope.lookup(expr).ok()?.output)
     }
 
     /// A local qualifier hides an outer table of the same name, including
     /// when the named column does not exist in the local row.
     fn owns(self, reference: &ColumnRef<'_>) -> bool {
-        match reference.qualifier {
-            Some(name) => crate::resolved_name(name) == self.qualifier,
-            None => reference.ordinal(self.columns, self.qualifier).is_ok(),
+        match self.scope {
+            scope::Scope::Table(columns, qualifier) => match reference.qualifier {
+                Some(name) => crate::resolved_name(name) == qualifier,
+                None => reference.ordinal(columns, qualifier).is_ok(),
+            },
+            scope::Scope::Join(fields, _) => match reference.qualifier {
+                Some(name) => fields
+                    .iter()
+                    .any(|f| f.qualifier == crate::resolved_name(name)),
+                None => fields
+                    .iter()
+                    .any(|f| f.column.name.name == crate::resolved_name(reference.column)),
+            },
         }
     }
 
@@ -938,21 +951,22 @@ impl<'a> ColumnReferences<'a> {
     ) -> Result<(ProjectInput, String, String), Failure> {
         let expr = super::without_parentheses(expr).0;
         let reference = ColumnRef::parse(expr)?;
-        let field = reference.ordinal(self.columns, self.qualifier)?;
-        let column = &self.columns[field];
+        let field = self.scope.lookup(expr)?;
+        let column = field.column;
         let qualifier = if self.written_only && matches!(expr, Expr::Identifier(_)) {
             ""
         } else {
-            self.qualifier
+            field.qualifier
         };
-        let (pretty, diagnostic) = match self.output_sql.and_then(|fields| fields.get(field)) {
+        let (pretty, diagnostic) = match self.output_sql.and_then(|fields| fields.get(field.index))
+        {
             Some(sql) => (sql.pretty.clone(), sql.diagnostic.clone()),
             None => reference.render(qualifier, &column.name.name),
         };
         Ok((
             ProjectInput {
-                field: field as u32,
-                ty: column.ty,
+                field: field.index as u32,
+                ty: field.output,
             },
             pretty,
             diagnostic,
@@ -976,9 +990,7 @@ fn bind_projection_with_outer(
     outer: Option<ColumnReferences<'_>>,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Vec<Projection>, Failure> {
-    let ColumnReferences {
-        columns, qualifier, ..
-    } = references;
+    let (columns, qualifier) = references.scope.table()?;
     let mut projection = Vec::new();
     let mut names = super::OutputNames::default();
     for item in items {
@@ -1130,7 +1142,12 @@ fn bind_table_field(
         }
         _ => {
             let (input, pretty, diagnostic) = references.bind(inner)?;
-            let name = references.columns[input.field as usize].name.clone();
+            let name = references
+                .scope
+                .field(input.field as usize)
+                .column
+                .name
+                .clone();
             make_column_projection(input, name, pretty, diagnostic, alias)
         }
     };

@@ -5,7 +5,7 @@ use super::{SetOperation, unsupported};
 use crate::{
     Failure,
     program::{
-        graph::{append_aggregate_on, append_values, replace_unary_input},
+        graph::{append_aggregate_on, append_values, replace_inputs},
         projected_row,
         table::QueryContext,
     },
@@ -44,8 +44,8 @@ struct Branches<'a> {
     branches: HashMap<Branch, u32>,
     scalars: HashMap<(TypeId, Scalar), usize>,
     expressions: HashMap<ExprId, usize>,
-    visited: HashSet<u32>,
-    redirects: Vec<(u32, u32)>,
+    visited: HashMap<u32, u32>,
+    redirects: Vec<(u32, Vec<u32>)>,
 }
 
 impl<'a> Branches<'a> {
@@ -67,7 +67,7 @@ impl<'a> Branches<'a> {
             branches: HashMap::new(),
             scalars: HashMap::new(),
             expressions: HashMap::new(),
-            visited: HashSet::new(),
+            visited: HashMap::new(),
             redirects: Vec::new(),
         }
     }
@@ -112,6 +112,9 @@ impl<'a> Branches<'a> {
         if depth >= ValidationLimits::default().depth {
             return Err(unsupported("set operand exceeds relational depth limit"));
         }
+        if let Some(first) = self.visited.get(&id) {
+            return Ok(*first);
+        }
         let i = id as usize;
         let program = self.program;
         let rel = &program.producers.relations[i];
@@ -146,18 +149,27 @@ impl<'a> Branches<'a> {
                 (branch, (*input != child).then_some(child))
             }
             _ => {
-                return Err(unsupported(
-                    "set operation over a repeated source requires relational simplification",
-                ));
+                // These operators keep their own identity. Their descendants
+                // can still contain scans shared with a different set operand.
+                let children = rel
+                    .inputs
+                    .iter()
+                    .map(|&input| self.representative(input, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if children != rel.inputs {
+                    self.redirects.push((id, children));
+                }
+                self.visited.insert(id, id);
+                return Ok(id);
             }
         };
-        self.visited.insert(id);
         let first = *self.branches.entry(branch).or_insert(id);
         if first == id
             && let Some(child) = child
         {
-            self.redirects.push((id, child));
+            self.redirects.push((id, vec![child]));
         }
+        self.visited.insert(id, first);
         Ok(first)
     }
 }
@@ -191,10 +203,10 @@ pub(super) fn append(
         || !redirects.is_empty()
         || !operation.all && shared[1..].contains(&shared[0])
     {
-        context.set_branches.extend(visited);
+        context.set_branches.extend(visited.into_keys());
     }
     for (parent, child) in redirects {
-        replace_unary_input(program, parent, child);
+        replace_inputs(program, parent, child)?;
     }
     if operation.all {
         return operation.append(program, shared, fields);

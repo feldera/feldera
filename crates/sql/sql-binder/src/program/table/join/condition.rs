@@ -75,11 +75,19 @@ pub(super) fn bind(
     let mut filters: Vec<JoinFilter> = Vec::new();
     let optimize = program.context.options.language.optimization_level >= 2;
     let text = super::super::filter::render_terms(expr, &BinaryOperator::And, 0, &mut |term| {
-        if let Some((term, sql)) = equality(program, term, fields, tokens)? {
+        if let Some((term, sql)) = equality(program, term, fields, inputs[0].columns.len(), tokens)?
+        {
             terms.push(term);
             return Ok(sql);
         }
-        if let Some(sql) = ordered::bind(program, term, fields, tokens, &mut terms)? {
+        if let Some(sql) = ordered::bind(
+            program,
+            term,
+            fields,
+            inputs[0].columns.len(),
+            tokens,
+            &mut terms,
+        )? {
             return Ok(sql);
         }
         let filter = JoinFilter::bind(program, term, inputs, fields, clause, tokens)?;
@@ -253,6 +261,7 @@ fn equality(
     program: &mut Program,
     expr: &Expr,
     fields: &[Field<'_>],
+    left_width: usize,
     tokens: &DeclarationTokens<'_>,
 ) -> Result<Option<(Term, QueryText)>, Failure> {
     let types = &mut program.table.type_table;
@@ -292,7 +301,7 @@ fn equality(
     let rhs = resolve(fields, right, tokens)?;
     let a = &types.types[lhs.column.ty.0 as usize];
     let b = &types.types[rhs.column.ty.0 as usize];
-    if lhs.qualifier == rhs.qualifier {
+    if (lhs.index < left_width) == (rhs.index < left_width) {
         return Ok(None);
     }
     if a.kind != b.kind {

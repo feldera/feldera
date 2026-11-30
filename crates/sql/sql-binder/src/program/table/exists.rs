@@ -97,13 +97,9 @@ pub(super) fn bind(
                 tokens,
                 |expr| outer.column_type(expr),
             )?);
-            let items = render_select_items(
-                select,
-                &fields,
-                outer.columns,
-                outer.qualifier,
-                outer.written_only,
-            )?;
+            let (columns, qualifier) = outer.scope.table()?;
+            let items =
+                render_select_items(select, &fields, columns, qualifier, outer.written_only)?;
             let select = select_keyword(select);
             (
                 Cardinality::Known { nonempty: true },
@@ -168,10 +164,8 @@ fn table_cardinality(
     }
     let (input, schema, columns) = super::resolve_table(program, select)?;
     let local = ColumnReferences {
-        columns: &columns,
-        qualifier: &input.qualifier,
         written_only: outer.written_only,
-        output_sql: None,
+        ..super::ColumnReferences::validated(&columns, &input.qualifier)
     };
     // DISTINCT retains its projected fields as grouping keys. Ordinary
     // projections are validated here and then discarded by EXISTS.
@@ -203,7 +197,7 @@ fn table_cardinality(
                     return local.bind(expr);
                 }
                 let (mut input, pretty, diagnostic) = outer.bind(expr)?;
-                input.field += local.columns.len() as u32;
+                input.field += local.scope.len() as u32;
                 Ok((input, pretty, diagnostic))
             };
             if correlated {

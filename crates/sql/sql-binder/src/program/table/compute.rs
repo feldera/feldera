@@ -114,8 +114,11 @@ pub(super) fn projection(
             data_type,
             format: None,
         } => {
-            let (input, pretty, diagnostic) = if crate::program::variant_cast::operand_of_cast(expr)
-                .is_some()
+            let (input, pretty, diagnostic) = if !matches!(
+                crate::program::without_parentheses(expr).0,
+                Expr::CompoundIdentifier(_) | Expr::Identifier(_)
+            ) && !super::closed::is_closed(expr)
+                || crate::program::variant_cast::operand_of_cast(expr).is_some()
             {
                 let field = super::bind_field(program, expr, None, references, tokens, ordinal)?;
                 (field.value, field.pretty, field.diagnostic)
@@ -343,15 +346,14 @@ pub(super) fn projection(
         }
         expr if let Some(comparison) = super::filter::comparison::Comparison::parse(expr) => {
             comparison
-                .bind(
-                    types,
-                    &column,
+                .bind_in_scope(
+                    program,
+                    references,
                     &arithmetic,
                     enclosing,
-                    references.spelling(),
                     super::filter::comparison::Context::Scalar,
                 )?
-                .into_scalar(types)
+                .into_scalar(&mut program.table.type_table)
         }
         Expr::BinaryOp { left, op, right } => {
             let bound = arithmetic.infix(types, [left, right], op, column, enclosing)?;
@@ -384,6 +386,31 @@ pub(super) fn projection(
                     tokens,
                     tokens.call_position(function.name.span(), enclosing)?,
                 )?
+            } else if name == "NOW" && arguments.is_empty() {
+                let ty = insert_type(
+                    types,
+                    SqlType {
+                        kind: TypeKind::Timestamp {
+                            precision: feldera_sql_rel_model::types::Precision::Specified(6),
+                            zone: feldera_sql_rel_model::types::TimeZone::None,
+                        },
+                        origin: Origin::Absent {},
+                        nullable: false,
+                    },
+                );
+                (
+                    ProjectValue::Call {
+                        registry: crate::frel::FELDERA,
+                        key: "org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions$NowFunction#now",
+                        ty,
+                        arguments: vec![],
+                        position: ObjectPosition::user(
+                            tokens.call_position(function.name.span(), enclosing)?,
+                        ),
+                    },
+                    "NOW()".into(),
+                    "NOW()".into(),
+                )
             } else if name == "TIMESTAMPADD" {
                 super::timestamp_add::bind(
                     program,
@@ -444,10 +471,20 @@ pub(super) fn projection(
                 let arg =
                     crate::program::array::unary_argument(&name, &arguments, tokens, &position)?;
                 references.check_argument_names(&arguments, tokens)?;
-                crate::program::collection_length::over_column(
+                if super::closed::is_closed(arg) {
+                    return super::closed::projection(
+                        program,
+                        expression,
+                        tokens,
+                        crate::program::array::Context::Projection,
+                    )
+                    .map(|p| p.into_field(ordinal, alias));
+                }
+                let input = super::bind_operand(program, arg, references, tokens)?;
+                crate::program::collection_length::over_value(
                     length,
-                    types,
-                    column(arg)?,
+                    &mut program.table.type_table,
+                    input.expression,
                     tokens,
                     position,
                 )?

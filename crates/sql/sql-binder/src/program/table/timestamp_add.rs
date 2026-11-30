@@ -53,6 +53,27 @@ pub(super) fn bind(
             zone: TimeZone::None,
         },
     };
+    let render = |n, t| format!("TIMESTAMPADD(MILLISECOND, {n}, {t})");
+    let pretty = render(count_sql, timestamp_sql);
+    let diagnostic = render(count_diagnostic, timestamp_diagnostic);
+    if program.context.options.language.optimization_level >= 2
+        && [&count, &timestamp].iter().any(|v| {
+            matches!(
+                v,
+                ProjectValue::Null(_)
+                    | ProjectValue::Literal {
+                        value: LiteralValue::Null {},
+                        ..
+                    }
+            )
+        })
+    {
+        return Ok((
+            ProjectValue::Null(insert_type(types, result)),
+            pretty,
+            diagnostic,
+        ));
+    }
     let interval = SqlType {
         nullable: false,
         origin: Origin::Absent {},
@@ -94,10 +115,5 @@ pub(super) fn bind(
         ty: insert_type(types, result),
         position,
     };
-    let render = |n, t| format!("TIMESTAMPADD(MILLISECOND, {n}, {t})");
-    Ok((
-        sum,
-        render(count_sql, timestamp_sql),
-        render(count_diagnostic, timestamp_diagnostic),
-    ))
+    Ok((sum, pretty, diagnostic))
 }

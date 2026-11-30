@@ -95,7 +95,7 @@ impl GroupKeys {
             }
             let ordinal = inputs.len() as u32;
             ordinals.insert(key.pretty.clone(), ordinal);
-            let column = scope.ordinal(inner, tokens).ok().map(|index| {
+            let column = scope.ordinal(inner).ok().map(|index| {
                 grouped_columns.insert(index as u32, ordinal);
                 &input_names[index]
             });
@@ -127,7 +127,7 @@ impl GroupKeys {
                 let (expr, _) = projection_item(item)?;
                 let ungrouped = visit_expressions(expr, |part| {
                     let inner = crate::program::without_parentheses(part).0;
-                    if let Ok(column) = scope.ordinal(inner, tokens)
+                    if let Ok(column) = scope.ordinal(inner)
                         && !grouped_columns.contains_key(&(column as u32))
                     {
                         return ControlFlow::Break((
@@ -141,9 +141,7 @@ impl GroupKeys {
                     // A subexpression of a computed grouping key can legally read
                     // a column that isn't individually grouped.
                     let scalar = crate::program::without_parentheses(expr).0;
-                    if grouped_columns.len() != inputs.len()
-                        && scope.ordinal(scalar, tokens).is_err()
-                    {
+                    if grouped_columns.len() != inputs.len() && scope.ordinal(scalar).is_err() {
                         return Err(unsupported("SELECT reads an ungrouped column"));
                     }
                     return Err(tokens.compilation_error(

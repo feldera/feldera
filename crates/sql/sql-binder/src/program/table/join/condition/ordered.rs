@@ -86,6 +86,7 @@ pub(super) fn bind(
     program: &mut Program,
     expression: &Expr,
     fields: &[Field<'_>],
+    left_width: usize,
     tokens: &DeclarationTokens<'_>,
     terms: &mut Vec<Term>,
 ) -> Result<Option<QueryText>, Failure> {
@@ -109,7 +110,7 @@ pub(super) fn bind(
             let a = resolve(fields, left, tokens)?;
             let b = resolve(fields, right, tokens)?;
             // The integer binder also handles widening and one-sided pushdown.
-            if a.qualifier == b.qualifier
+            if (a.index < left_width) == (b.index < left_width)
                 || matches!(
                     program.table.type_table.types[a.column.ty.0 as usize].kind,
                     TypeKind::Integer { .. }
@@ -137,7 +138,10 @@ pub(super) fn bind(
             let a = resolve(fields, expr, tokens)?;
             let lo = resolve(fields, low, tokens)?;
             let hi = resolve(fields, high, tokens)?;
-            if a.qualifier == lo.qualifier || a.qualifier == hi.qualifier {
+            if [lo, hi]
+                .iter()
+                .any(|bound| (a.index < left_width) == (bound.index < left_width))
+            {
                 return Ok(None);
             }
             let position = tokens.infix_literal_position(expr, high, enclosing)?;
