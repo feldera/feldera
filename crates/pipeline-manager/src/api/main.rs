@@ -581,8 +581,9 @@ It contains the following fields:
         feldera_cloud1_client::license::LicenseInformation,
     ),),
     // One sentence per endpoint group. The names must match the `tag` of the endpoints.
+    // The docs show each sentence at the top of its group and as the sidebar tooltip.
     tags(
-        (name = "Platform", description = "Read the configuration and health of the Feldera instance, and manage API keys, tenants, users and OIDC trust."),
+        (name = "Platform", description = "Read the configuration, health and events of the Feldera instance, and manage API keys, tenants, tenant members and OIDC trust."),
         (name = "Metrics & Debugging", description = "Monitor and debug pipelines with metrics, statistics, logs, events, profiles and support bundles."),
         (name = "Pipeline CRUD", description = "Create, read, update and delete pipelines."),
         (name = "Pipeline Lifecycle", description = "Start, pause, stop and checkpoint pipelines, and run transactions and ad-hoc SQL queries on them."),

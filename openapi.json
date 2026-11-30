@@ -18161,7 +18161,7 @@
   "tags": [
     {
       "name": "Platform",
-      "description": "Read the configuration and health of the Feldera instance, and manage API keys, tenants, users and OIDC trust."
+      "description": "Read the configuration, health and events of the Feldera instance, and manage API keys, tenants, tenant members and OIDC trust."
     },
     {
       "name": "Metrics & Debugging",

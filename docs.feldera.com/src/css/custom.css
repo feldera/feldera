@@ -1320,15 +1320,17 @@ blockquote {
   content: "Experimental";
 }
 
-/* REST API reference (Redoc at /api/). The heading rules above also cover its intro headings; Redoc sets its own color on them. */
+/* REST API reference (Redoc at /api/). The heading rules above also style its intro headings.
+   Redoc sets its own color on these headings, so this rule sets the site heading color. */
 .redoc-wrap .api-content h1,
 .redoc-wrap [data-section-id^="section/"] h2,
 .redoc-wrap .redoc-markdown h3 {
   color: var(--ifm-heading-color);
 }
 
-/* Each Redoc section already has its own top padding. The extra `.api-content` wins over the
-   heading rule above without depending on rule order, which the CSS minifier can change. */
+/* Each Redoc section has its own top padding. The extra `.api-content` gives this selector a
+   higher specificity than the heading rule above. This does not depend on rule order, which the
+   CSS minifier can change. */
 .redoc-wrap .api-content [data-section-id^="section/"] h2 {
   margin-top: 0;
 }

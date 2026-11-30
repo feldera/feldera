@@ -1,10 +1,10 @@
 // Keeps the highlighted endpoint visible in the sidebar of the REST API
 // reference (Redoc at /api/). Redoc highlights the endpoint that is in view,
 // but it does not scroll its sidebar. In a long group the highlight moves out
-// of view. On each page scroll, this scrolls the sidebar by the smallest
+// of view. On each page scroll, this module scrolls the sidebar by the smallest
 // distance that shows the highlighted item.
 
-// Set to false to turn the behavior off.
+// Set to false to disable this module.
 const SHOULD_FOLLOW_ACTIVE_ITEM = true;
 
 // Space to keep between the highlighted item and the edges of the sidebar.
@@ -24,7 +24,7 @@ function revealActiveMenuItem(): void {
   const menu = document.querySelector<HTMLElement>(".redoc-wrap .menu-content");
   if (!menu) return;
 
-  // Redoc marks both the group and the endpoint as active. The last one is the endpoint.
+  // Redoc marks both the group and the endpoint as active. The last match is the endpoint.
   const activeItems = menu.querySelectorAll<HTMLElement>("label.active");
   const item = activeItems[activeItems.length - 1];
   if (!item) return;

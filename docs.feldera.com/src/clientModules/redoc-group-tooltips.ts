@@ -1,7 +1,7 @@
 // Shows the description of each endpoint group of the REST API reference
 // (Redoc at /api/) as the tooltip of the group title in the sidebar. The
-// description is the sentence that Redoc shows at the top of the group. It
-// comes from the `tags` of the OpenAPI spec.
+// description is the sentence that Redoc shows at the top of the group. The
+// sentences come from `tags(...)` in crates/pipeline-manager/src/api/main.rs.
 
 import type { ClientModule } from "@docusaurus/types";
 
