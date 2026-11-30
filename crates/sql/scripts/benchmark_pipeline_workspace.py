@@ -8,9 +8,9 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
-import time
 
 from benchmark_classic_build import build
+from benchmark_rust_handles import timed
 from compile_bound_gen2 import CompilationProfile
 from replay_pipeline import DEFAULT_REPLAY_CLOCK, record_json, replay
 from run_determinism import classpath_digest, file_digest
@@ -36,15 +36,13 @@ def measure(args, side, trial):
                    project, args.source]
     write_record(artifacts / "command.json", [str(arg) for arg in command])
     with (artifacts / "compiler.log").open("xb") as log:
-        started = time.perf_counter_ns()
-        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
-        compiled = time.perf_counter_ns()
-    try:
-        finished, receipt = build(None, artifacts, args.build_target, trial / "linked" / side, args.profile,
-                                  udf=args.udf, udf_toml=args.udf_toml, bin_rustc_args=args.bin_rustc_arg)
-    finally:
-        write_record(artifacts / "sql-timing.json", {"sql_ns": compiled - started})
-    receipt.update(sql_ns=compiled - started, end_to_end_ns=finished - started, schema_sha256=file_digest(schema))
+        compilation = timed(command, log)
+    # Keep the SQL measurement even if Cargo or the final system link fails hours later.
+    sql_timing = {"sql_ns": compilation.elapsed_ns, "sql_peak_rss_bytes": compilation.peak_rss_bytes}
+    write_record(artifacts / "sql-timing.json", sql_timing)
+    finished, receipt = build(None, artifacts, args.build_target, trial / "linked" / side, args.profile,
+                              udf=args.udf, udf_toml=args.udf_toml, bin_rustc_args=args.bin_rustc_arg)
+    receipt.update(sql_timing, end_to_end_ns=finished - compilation.start_ns, schema_sha256=file_digest(schema))
     write_record(artifacts / "build.json", receipt)
     return receipt, json.loads(schema.read_bytes())
 

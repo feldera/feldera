@@ -76,15 +76,20 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
     manifest = (project / "Cargo.toml").resolve()
     log = work_dir / "cargo.jsonl"
     diagnostics = work_dir / "cargo.stderr"
+    invocations = []
     with log.open("xb") as stream, diagnostics.open("xb") as errors:
         for subcommand, flags, extra in commands:
             command = ["cargo", subcommand, "--offline", *flags, "--profile", profile, "--manifest-path", manifest,
                        "--target-dir", target_dir, "--message-format=json-render-diagnostics", *extra]
+            invoked = time.perf_counter_ns()
             result = subprocess.run(command, env={**os.environ, "CARGO_INCREMENTAL": "0",
                                     "CARGO_BUILD_BUILD_DIR": str(shared_build_dir.resolve())}, stdout=stream, stderr=errors)
+            finished = time.perf_counter_ns()
+            invocations.append({"command": list(map(str, command)), "wall_ns": finished - invoked,
+                                "exit_code": result.returncode})
+            (work_dir / "cargo-timing.json").write_text(json.dumps(invocations, indent=2) + "\n")
             if result.returncode:
                 raise RuntimeError(f"cargo {subcommand} exited with {result.returncode}. See {diagnostics}")
-    finished = time.perf_counter_ns()
     built = set()
     executables = []
     libraries = 0
@@ -116,6 +121,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
     if not executable.is_relative_to(target_dir.resolve()) or not executable.is_file():
         raise ValueError(f"Missing pipeline executable at {executable}")
     return finished, {"cargo_build_ns": finished - start, "rebuilt_dependency_artifacts": rebuilt_dependencies,
-                      "generated_crates": len(built), "lock_sha256": file_hash(project / "Cargo.lock"),
+                      "generated_crates": len(built), "generated_library_targets": libraries,
+                      "executable_bytes": executable.stat().st_size, "lock_sha256": file_hash(project / "Cargo.lock"),
                       "runtime_dependencies_sha256": hashlib.sha256(json.dumps(sorted(dependencies)).encode()).hexdigest(),
                       "executable": str(executable)}

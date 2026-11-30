@@ -80,6 +80,10 @@ python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
 
 For WORKER, use `udf.rs` and `udf.toml` from the same workload revision as the SQL.
 The QA workload declares two time-zone conversions and three decimal operations.
+Each side saves compiler wall time and peak RSS in `sql-timing.json` before
+starting Cargo. `cargo-timing.json` records each completed Cargo invocation,
+including its exit status. With separate final-link flags, its two entries
+cover the workspace libraries and the server binary respectively.
 
 On the 64 GB Apple Silicon host, Apple's linker crashed while placing branch
 islands in the 982-crate WORKER build. LLVM's Mach-O linker linked the same
@@ -149,6 +153,16 @@ python3 crates/sql/scripts/benchmark_native_pipeline.py --source "$SQL" "$RESULT
 replay writes `verified.json` and the complete row changes in `transcript.json`.
 To rerun transactions against the same compiled circuit, replace `--source "$SQL"`
 with `--bundle "$RESULTS/bundle"` and choose a fresh output directory.
+
+On 2026-11-30, standalone compiler `14122da30` built a 22,446,600-byte
+Cranelift library from the full WORKER SQL in 1,084.48 seconds with 44.42 GiB
+peak compiler RSS on macOS ARM64. SQL through linking the replay executable
+with the five workload UDFs took 1,121.07 seconds. An insert and its
+retraction produced matching 276-field rows and an empty error stream against
+an earlier independent build of the native circuit. These are single
+feasibility measurements with a Java compiler and a rustc build running
+concurrently. A separate program that calls each of the five UDFs produced
+identical updates on the Java-generated and Rust-generated classic pipelines.
 
 ## Repeated Nexmark queries, 2026-11-29
 

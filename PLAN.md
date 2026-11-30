@@ -45,7 +45,9 @@ Path prefixes used in this document:
   Its library contains 3,957 machine-code kernels and a graph covering all
   523,049 physical operators, including the four recursive circuits. The 217
   SQL-defined functions matched classic results on the saved inputs. Five
-  functions are host imports.
+  functions are host imports. A subsequent full build at `14122da30` linked
+  the workload's five UDF implementations into a replay host and reproduced
+  the earlier native circuit's insert and delete across all 276 output fields.
   [Benchmark commands](crates/sql/BENCHMARKS.md#standalone-cranelift-compilation)
 
 - 2026-11-30. The standalone compiler parses, binds, optimizes, and emits
