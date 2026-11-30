@@ -54,6 +54,42 @@ pub(super) fn place_insertions<I: IntoIterator<Item = NodeId>>(
     Ok(())
 }
 
+/// A projection fused with its sole reader is constructed at that reader's
+/// position. A narrowed index can feed an aggregate that also moves later.
+pub(super) fn place_at_readers(
+    edit: &mut CircuitEditor,
+    members: &[(NodeId, NodeId)],
+    producers: &HashMap<NodeId, Vec<NodeId>>,
+) -> Result<(), Error> {
+    if producers.is_empty() {
+        return Ok(());
+    }
+    let moved: std::collections::HashSet<_> = producers.values().flatten().copied().collect();
+    let mut pending = Vec::new();
+    for group in members.chunk_by(|a, b| a.0 == b.0) {
+        if !group.iter().any(|(_, id)| moved.contains(id)) {
+            continue;
+        }
+        let mut order = Vec::with_capacity(group.len());
+        for &(_, id) in group {
+            if moved.contains(&id) {
+                continue;
+            }
+            let start = order.len();
+            pending.push(id);
+            while let Some(next) = pending.pop() {
+                order.push(next);
+                if let Some(inputs) = producers.get(&next) {
+                    pending.extend(inputs.iter().copied());
+                }
+            }
+            order[start..].reverse();
+        }
+        edit.order_body_operators(group[0].0, &order)?;
+    }
+    Ok(())
+}
+
 /// Append a projection whose closure result determines its output stream type.
 pub(super) fn append_map(
     edit: &mut CircuitEditor,

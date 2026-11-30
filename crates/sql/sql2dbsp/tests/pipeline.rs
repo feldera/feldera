@@ -6,6 +6,53 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn pruned_groups_keep_their_stream_ids_at_the_consuming_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("groups.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE a(k INT, x INT, y INT);
+        CREATE TABLE b(k INT, x INT, y INT);
+        CREATE LOCAL VIEW g1 AS SELECT k, COUNT(*) AS n, MAX(x) AS m FROM a GROUP BY k;
+        CREATE LOCAL VIEW g2 AS SELECT k, COUNT(*) AS n, MAX(y) AS m FROM b GROUP BY k;
+        CREATE VIEW v1 AS SELECT m FROM g1;
+        CREATE VIEW v2 AS SELECT m FROM g2;",
+    )
+    .unwrap();
+    let output = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&output)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let graph = read_json(&output.join("dataflow.json"));
+    let mir = &graph["mir"];
+    // Direct Java retains just the extremum and emits each branch at its reader.
+    assert_eq!(mir.as_object().unwrap().len(), 12);
+    for (stream, id) in [
+        (
+            "s3",
+            "d54f02a74b2a1e996840b6adde7eb7799ec2c20125551fa4a6d717eb27a8a78c",
+        ),
+        (
+            "s7",
+            "7356822ea27cbc8b6328aa840d2e708fe15f23bd5d6377e3d6c8691d8bd2e09c",
+        ),
+    ] {
+        assert_eq!(mir[stream]["operation"], "aggregate");
+        assert_eq!(mir[stream]["persistent_id"], id);
+    }
+    assert_eq!(mir["s5"]["view"], "v1");
+    assert_eq!(mir["s9"]["view"], "v2");
+}
+
+#[test]
 fn conditional_extrema_share_their_predicate_and_keep_separate_aggregate_inputs() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("extrema.sql");

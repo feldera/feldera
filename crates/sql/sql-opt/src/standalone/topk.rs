@@ -25,6 +25,7 @@ pub(super) fn narrow(
     }
     let readers = projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
+    let mut moved = HashMap::new();
     for &(_, id) in &members {
         let map = edit.node(id)?;
         if !matches!(map.operator_kind(), Some(Op::Map | Op::MapIndex)) {
@@ -65,9 +66,17 @@ pub(super) fn narrow(
             Field::Reference(producer.into()),
         )?;
         edit.set_operator_field(id, "function", Field::Reference(reader.into()))?;
+        moved.insert(id, vec![input.operator]);
     }
+    let members = if moved.is_empty() {
+        members
+    } else {
+        crate::stream_rewrites::place_at_readers(&mut edit, &members, &moved)?;
+        body_members(edit.circuit())?
+    };
     let mut replacements = BTreeMap::new();
     let mut indexes = Vec::new();
+    let mut insertions = HashMap::new();
     for &(body, top) in &members {
         if edit.node(top)?.operator_kind() == Some(Op::IndexedTopK) {
             if let Some((source, index)) =
@@ -81,6 +90,7 @@ pub(super) fn narrow(
                     },
                 );
                 indexes.push((source, top, index));
+                insertions.insert(top, index);
             }
         }
     }
@@ -98,7 +108,9 @@ pub(super) fn narrow(
     for (index, origin) in updates {
         edit.set_intermediate_origin(index, origin)?;
     }
-    crate::stream_rewrites::place_replacements(&mut edit, &members, &replacements)?;
+    crate::stream_rewrites::place_insertions(&mut edit, &members, |id| {
+        insertions.get(&id).copied()
+    })?;
     Ok(edit.finish_forwarding(&replacements)?.circuit)
 }
 

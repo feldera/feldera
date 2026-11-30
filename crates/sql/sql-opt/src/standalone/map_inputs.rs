@@ -357,7 +357,6 @@ pub(super) fn fuse(
     let readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
     narrow_shared_maps(&mut edit, &members, &readers, next, warnings)?;
-    let mut changed = false;
     let mut forwarded = BTreeMap::<NodeId, OutputPort>::new();
     let mut indexes = BTreeMap::new();
     for &(body, reader) in &members {
@@ -407,41 +406,34 @@ pub(super) fn fuse(
         };
         match composed {
             Ok(Some(fused)) => {
-                if kind == Op::Map {
-                    // Map composition keeps the producer's relational origin.
-                    edit.set_operator_field(
-                        port.operator,
-                        "function",
-                        Field::Reference(fused.into()),
-                    )?;
-                    edit.set_operator_field(
-                        port.operator,
-                        "outputType",
-                        Field::Reference(output_type),
-                    )?;
-                    forwarded.insert(reader, port);
+                // Install the composition at the reader, where Java visits the
+                // replacement. A plain map inherits its producer's SQL origin.
+                let site = if kind == Op::Map {
+                    port.operator
                 } else {
-                    let index = edit.append_operator(
-                        body,
-                        reader,
-                        Op::MapIndex,
-                        &[input],
-                        [
-                            ("function", Field::Reference(fused.into())),
-                            ("outputType", Field::Reference(output_type)),
-                        ],
-                    )?;
-                    edit.copy_annotations(port.operator, index)?;
-                    forwarded.insert(
-                        reader,
-                        OutputPort {
-                            operator: index,
-                            number: 0,
-                        },
-                    );
-                    indexes.insert(reader, ((!shared).then_some(port.operator), index));
+                    reader
+                };
+                let replacement = edit.append_operator(
+                    body,
+                    site,
+                    kind,
+                    &[input],
+                    [
+                        ("function", Field::Reference(fused.into())),
+                        ("outputType", Field::Reference(output_type)),
+                    ],
+                )?;
+                edit.copy_annotations(port.operator, replacement)?;
+                forwarded.insert(
+                    reader,
+                    OutputPort {
+                        operator: replacement,
+                        number: 0,
+                    },
+                );
+                if kind == Op::MapIndex && !shared {
+                    indexes.insert(reader, (port.operator, replacement));
                 }
-                changed = true;
             }
             Ok(None) | Err(CompositionError::BindingConflict { .. }) => (),
             Err(CompositionError::Ir(error)) => return Err(error),
@@ -455,7 +447,7 @@ pub(super) fn fuse(
             .iter()
             .filter_map(|&(_, reader)| {
                 let &(source, index) = indexes.get(&reader)?;
-                Some((reader, (source?, index)))
+                Some((reader, (source, index)))
             })
             .map(|(reader, (source, index))| {
                 Ok((index, origins.fuse_origins(index, source, reader)?))
@@ -464,16 +456,13 @@ pub(super) fn fuse(
         for (index, origin) in updates {
             edit.set_intermediate_origin(index, origin)?;
         }
-        crate::stream_rewrites::place_insertions(&mut edit, &members, |id| {
-            indexes.get(&id).map(|&(_, index)| index)
-        })?;
     }
+    if forwarded.is_empty() {
+        return edit.finish();
+    }
+    crate::stream_rewrites::place_replacements(&mut edit, &members, &forwarded)?;
     let circuit = edit.finish_forwarding(&forwarded)?.circuit;
-    if changed {
-        Ok(crate::eliminate_dead_code(circuit, next, all_tables)?.circuit)
-    } else {
-        Ok(circuit)
-    }
+    Ok(crate::eliminate_dead_code(circuit, next, all_tables)?.circuit)
 }
 
 /// Project columns before computing a map over a group or a filtered join.

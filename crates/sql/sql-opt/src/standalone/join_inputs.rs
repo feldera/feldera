@@ -3,7 +3,7 @@ use super::map_inputs::{total_expression, total_projection};
 use crate::{
     compose_indexed_projection, compose_projection,
     join_input::{project_join_values, JoinInputRewrite},
-    stream_rewrites::body_members,
+    stream_rewrites::{body_members, place_at_readers},
     CompositionError,
 };
 use feldera_sql_expr::{live_parameter_field_paths, SimplifyWarning};
@@ -31,17 +31,15 @@ pub(super) fn fold_indexed_outputs(
             _ => false,
         }
     }
-    if !circuit.operators().any(|(_, op)| {
-        match op.operator_kind() {
-            Some(Op::Nested) => true,
-            Some(kind @ (Op::Map | Op::MapIndex)) => op.inputs().next().is_some_and(|port| {
-                circuit
-                    .node(port.operator)
-                    .and_then(|n| n.operator_kind())
-                    .is_some_and(|producer| accepts(producer, kind == Op::MapIndex))
-            }),
-            _ => false,
-        }
+    if !circuit.operators().any(|(_, op)| match op.operator_kind() {
+        Some(Op::Nested) => true,
+        Some(kind @ (Op::Map | Op::MapIndex)) => op.inputs().next().is_some_and(|port| {
+            circuit
+                .node(port.operator)
+                .and_then(|n| n.operator_kind())
+                .is_some_and(|producer| accepts(producer, kind == Op::MapIndex))
+        }),
+        _ => false,
     }) {
         return Ok(circuit);
     }
@@ -75,11 +73,24 @@ pub(super) fn narrow(
     let readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
     let forwarded = fold_readers(&mut edit, &members, &readers, warnings)?;
-    for (_, id) in members {
-        if plain_join(edit.node(id)?.operator_kind()) {
-            narrow_indexes(&mut edit, id, &readers, next, warnings)?;
+    // Multiple map projections can fold into one join. Construct that join
+    // at the last folded reader, along with indexes narrowed at that site.
+    let mut last_reader = HashMap::new();
+    for &(_, reader) in &members {
+        if let Some(port) = forwarded.get(&reader) {
+            last_reader.insert(port.operator, reader);
         }
     }
+    let mut moved = last_reader
+        .into_iter()
+        .map(|(join, reader)| (reader, vec![join]))
+        .collect();
+    for &(_, id) in &members {
+        if plain_join(edit.node(id)?.operator_kind()) {
+            narrow_indexes(&mut edit, id, &readers, next, warnings, &mut moved)?;
+        }
+    }
+    place_at_readers(&mut edit, &members, &moved)?;
     Ok(edit.finish_forwarding(&forwarded)?.circuit)
 }
 
@@ -158,6 +169,7 @@ fn narrow_indexes(
     readers: &HashMap<NodeId, usize>,
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
+    moved: &mut HashMap<NodeId, Vec<NodeId>>,
 ) -> Result<(), Error> {
     let join = edit.node(id)?;
     let function = join.edge("function")?;
@@ -207,6 +219,7 @@ fn narrow_indexes(
         replacements.push((port.operator, projected, output));
     }
     for (index, projected, output) in replacements {
+        moved.entry(id).or_default().push(index);
         edit.set_operator_field(index, "function", Field::Reference(projected.into()))?;
         edit.set_operator_field(index, "outputType", Field::Reference(output.into()))?;
     }

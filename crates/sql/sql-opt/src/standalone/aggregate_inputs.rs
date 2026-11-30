@@ -7,7 +7,7 @@ use crate::{
     aggregate_projection::{narrow_aggregate_list, select_aggregate_fields},
     compose_indexed_projection,
     input_fields::ParameterPaths,
-    stream_rewrites::body_members,
+    stream_rewrites::{body_members, place_at_readers},
 };
 use feldera_sql_expr::{copy_expression, live_field_dependencies, SimplifyWarning};
 use feldera_sql_ir::{
@@ -36,9 +36,15 @@ fn component_reads(circuit: &Circuit, parts: &[NodeId]) -> Result<Option<Paramet
     Ok(Some(reads))
 }
 
-fn elidable_extremum(edit: &CircuitEditor, id: NodeId) -> Result<bool, Error> {
+fn elidable_component(edit: &CircuitEditor, id: NodeId) -> Result<bool, Error> {
     let part = edit.node(id)?;
     match part.inner_kind() {
+        Some(InnerKind::Expression(Expr::LinearAggregate)) => {
+            return Ok(
+                super::map_inputs::total_projection(edit, part.edge("map")?)?
+                    && super::map_inputs::total_projection(edit, part.edge("postProcess")?)?,
+            );
+        }
         Some(InnerKind::Expression(Expr::MinMaxAggregate)) => {
             if !super::map_inputs::total_projection(edit, part.edge("comparedValue")?)? {
                 return Ok(false);
@@ -70,13 +76,14 @@ fn elidable_extremum(edit: &CircuitEditor, id: NodeId) -> Result<bool, Error> {
     ) && super::map_inputs::total_expression(edit, increment.edge("right")?)?)
 }
 
-/// MIN and MAX on a projected column can be omitted when no consumer reads the
-/// result. Keep each grouping key, including groups whose value becomes empty.
+/// Drop unreferenced aggregate components before they expand into separate
+/// traces. Keep each grouping key, including groups whose value becomes empty.
 fn prune_outputs(
     edit: &mut CircuitEditor,
     members: &[(NodeId, NodeId)],
     readers: &HashMap<NodeId, usize>,
-) -> Result<(), Error> {
+) -> Result<HashMap<NodeId, Vec<NodeId>>, Error> {
+    let mut moved = HashMap::new();
     'reader: for &(_, reader) in members {
         let op = edit.node(reader)?;
         if !matches!(op.operator_kind(), Some(Op::Map | Op::MapIndex)) {
@@ -122,7 +129,7 @@ fn prune_outputs(
             return Err(Error::new("aggregate output arity differs from its reader"));
         }
         for (&keep, part) in used.iter().zip(parts) {
-            if !keep && !elidable_extremum(edit, part)? {
+            if !keep && !elidable_component(edit, part)? {
                 continue 'reader;
             }
         }
@@ -138,8 +145,9 @@ fn prune_outputs(
         edit.set_operator_field(aggregate, "outputType", Field::Reference(output.into()))?;
         edit.set_operator_field(aggregate, "aggregate", Field::Reference(narrowed))?;
         edit.set_operator_field(reader, "function", Field::Reference(rebound.into()))?;
+        moved.insert(reader, vec![aggregate]);
     }
-    Ok(())
+    Ok(moved)
 }
 
 pub(super) fn narrow(
@@ -150,8 +158,8 @@ pub(super) fn narrow(
     let members = body_members(&circuit)?;
     let readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
-    prune_outputs(&mut edit, &members, &readers)?;
-    for (_, aggregate) in members {
+    let mut moved = prune_outputs(&mut edit, &members, &readers)?;
+    for &(_, aggregate) in &members {
         let op = edit.node(aggregate)?;
         if op.operator_kind() != Some(Op::StreamAggregate) {
             continue;
@@ -239,6 +247,8 @@ pub(super) fn narrow(
             Field::Reference(output.into()),
         )?;
         edit.set_operator_field(aggregate, "aggregate", Field::Reference(list))?;
+        moved.insert(aggregate, vec![input.operator]);
     }
+    place_at_readers(&mut edit, &members, &moved)?;
     edit.finish()
 }
