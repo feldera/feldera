@@ -27,7 +27,7 @@ use feldera_adapterlib::{
     utils::backoff::calculate_backoff_delay,
     utils::datafusion::{
         array_to_string, columns_referenced_by_expression, create_session_context_with,
-        execute_query_collect, execute_singleton_query, quote_sql_identifier,
+        execute_query_collect, execute_singleton_query, quote_sql_identifier, timestamp_order_key,
         timestamp_to_sql_expression, validate_sql_expression, validate_timestamp_column,
         ColumnNameSet,
     },
@@ -36,6 +36,7 @@ use feldera_adapterlib::{
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::coordination::InputFloor;
 use feldera_types::{
     config::{FtModel, PipelineConfig},
     program_schema::{Field, Relation},
@@ -1089,11 +1090,13 @@ impl IntegratedInputEndpoint for IcebergInputEndpoint {
 /// Returns an error if a distributed connector cannot honor `config`.
 fn validate_distributed(config: &IcebergReaderConfig) -> AnyResult<()> {
     // A distributed connector divides the snapshot's files among the hosts,
-    // which read their parts independently.  Reading the snapshot in
-    // timestamp order needs a single reader.
-    if config.timestamp_column.is_some() {
+    // which read their parts in timestamp order together, through the
+    // coordinator.  Each range of timestamps would need a transaction that
+    // every host joins, which is not supported yet.
+    if config.timestamp_column.is_some() && config.transaction_mode != IcebergTransactionMode::None
+    {
         bail!(
-            "a distributed Iceberg connector does not support 'timestamp_column', because each host reads its part of the snapshot in its own order"
+            "a distributed Iceberg connector with 'timestamp_column' requires 'transaction_mode' to be 'none'"
         );
     }
     // Only the home host follows the table, and it starts as soon as it has
@@ -1279,6 +1282,10 @@ impl InputReader for IcebergInputReader {
         self.inner.startup_choice.lock().unwrap().clone()
     }
 
+    fn set_input_floor(&self, floor: InputFloor) {
+        self.inner.queue.set_input_floor(floor);
+    }
+
     fn request(&self, command: InputReaderCommand) {
         match command {
             InputReaderCommand::Replay { .. } => panic!(
@@ -1382,7 +1389,17 @@ impl IcebergInputEndpointInner {
         consumer: Box<dyn InputConsumer>,
         distributed: Option<DistributedInput>,
     ) -> Self {
-        let queue = Arc::new(InputQueue::new(consumer.clone()));
+        // A distributed connector that reads its snapshot in timestamp order
+        // on more than one host orders its input with the other hosts.
+        let mut queue = InputQueue::new(consumer.clone());
+        if config.timestamp_column.is_some()
+            && distributed
+                .as_ref()
+                .is_some_and(|distributed| distributed.shard.n_hosts() > 1)
+        {
+            queue = queue.synchronized();
+        }
+        let queue = Arc::new(queue);
         // Share the pipeline-wide `RuntimeEnv` so that scans against the
         // iceberg table spill to the bounded memory pool and on-disk scratch
         // dir alongside every other datafusion user in the pipeline.
@@ -1843,6 +1860,7 @@ impl IcebergInputEndpointInner {
         // `start` is the wrapped SQL expression fed into range queries; the raw
         // string version is what we record as the resume point.
         let mut start = timestamp_to_sql_expression(&timestamp_field.columntype, &min_raw);
+        let mut start_raw = min_raw.clone();
 
         loop {
             // Evaluate SQL expression for the new end of the interval.
@@ -1860,23 +1878,39 @@ impl IcebergInputEndpointInner {
                 range_query = format!("{range_query} and {filter}");
             }
 
-            self.execute_snapshot_query(&range_query, "range", input_stream, receiver)
-                .await;
-
-            start = end.clone();
-
             let done = execute_singleton_query(
                 &self.datafusion,
-                &format!("select cast({start} > {max} as string)"),
+                &format!("select cast({end} > {max} as string)"),
             )
             .await?
                 == "true";
 
-            // Commit the range's transaction and record a checkpointable resume
-            // point: every record with timestamp < `end_raw` has been ingested,
-            // so a resumed read starts from `end_raw`. Recording the raw
-            // (unwrapped) timestamp lets the resume path wrap it exactly once.
-            self.push_snapshot_boundary(snapshot_id, &end_raw);
+            // A synchronized connector tags the range's records with the
+            // range's start (see `InputQueue::read_synchronized_range`).  The
+            // range is no wider than the column's `LATENESS`, as the
+            // synchronization requires.
+            let read = async {
+                self.execute_snapshot_query(&range_query, "range", input_stream, receiver)
+                    .await;
+                // Commit the range's transaction and record a checkpointable
+                // resume point: every record with timestamp < `end_raw` has been
+                // ingested, so a resumed read starts from `end_raw`. Recording
+                // the raw (unwrapped) timestamp lets the resume path wrap it
+                // exactly once.
+                //
+                // Queue it as part of the range, so that a synchronized
+                // connector admits it with the range's records.
+                self.push_snapshot_boundary(snapshot_id, &end_raw);
+            };
+            if self.queue.input_floor().is_some() {
+                let lower = timestamp_order_key(timestamp_field, &start_raw)?;
+                self.queue.read_synchronized_range(lower, read).await;
+            } else {
+                read.await;
+            }
+
+            start = end.clone();
+            start_raw = end_raw.clone();
 
             if done {
                 break;
@@ -2847,6 +2881,10 @@ impl IcebergInputEndpointInner {
             )
             .await;
         };
+
+        // A synchronized connector orders only its snapshot, so after the
+        // snapshot it holds back none of the other hosts.
+        self.queue.set_reading_floor(InputFloor::Done);
 
         if reads_snapshot {
             self.metrics
@@ -4871,12 +4909,13 @@ mod distributed_tests {
             json!({"mode": "snapshot"}),
             json!({"mode": "follow"}),
             json!({"mode": "snapshot_and_follow", "transaction_mode": "snapshot"}),
+            json!({"mode": "snapshot", "timestamp_column": "ts"}),
         ] {
             assert!(validate(config.clone()).is_ok(), "{config}");
         }
         for config in [
             json!({"mode": "snapshot_and_follow"}),
-            json!({"mode": "snapshot", "timestamp_column": "ts"}),
+            json!({"mode": "snapshot", "timestamp_column": "ts", "transaction_mode": "snapshot"}),
         ] {
             assert!(validate(config.clone()).is_err(), "{config}");
         }
