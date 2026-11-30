@@ -39,6 +39,9 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
         }
     }
 
+    static final JoinShape ASOF =
+            new JoinShape("asof", "LEFT ASOF JOIN R r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k", true);
+
     static final List<JoinShape> SHAPES = List.of(
             new JoinShape("inner_t", "JOIN R r ON l.t = r.t", true),
             new JoinShape("inner_kt", "JOIN R r ON l.k = r.k AND l.t = r.t", true),
@@ -53,7 +56,7 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
             new JoinShape("right_k", "RIGHT JOIN R r ON l.k = r.k", true),
             new JoinShape("full_t_anti", "FULL JOIN R r ON l.t = r.t", true),
             new JoinShape("full_k_anti", "FULL JOIN R r ON l.k = r.k", true),
-            new JoinShape("asof", "LEFT ASOF JOIN R r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k", true),
+            ASOF,
             new JoinShape("not_exists_t", "WHERE NOT EXISTS (SELECT 1 FROM R r WHERE r.t = l.t)", false),
             new JoinShape("not_exists_k", "WHERE NOT EXISTS (SELECT 1 FROM R r WHERE r.k = l.k)", false),
             new JoinShape("exists_t", "WHERE EXISTS (SELECT 1 FROM R r WHERE r.t = l.t)", false),
@@ -483,6 +486,45 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
             actual.append(line.toString().stripTrailing()).append("\n");
         }
         Assert.assertEquals(EXPECTED_GC, actual.toString());
+    }
+
+    /** Two ASOF joins that read one left input share no integral, because each join integrates
+     * a copy of its inputs.  The first join keeps the GC operators that it has alone, although
+     * the second join, whose right input has no LATENESS, has none. */
+    @Test
+    public void asofJoinsOfOneInputGcOperators() {
+        String first = createInput("L", LATENESS) + createInput("R", LATENESS) +
+                "CREATE VIEW V AS SELECT * " + ASOF.from("L", "R") + ";\n";
+        String second = createInput("Q", 0) + "CREATE VIEW W AS SELECT * " + ASOF.from("L", "Q") + ";";
+        for (String sql : List.of(first, first + second)) {
+            var cc = this.getCC(sql);
+            CountGCOperators operators = new CountGCOperators(cc.compiler);
+            cc.visit(operators);
+            Assert.assertEquals("NV", operators.kinds());
+        }
+    }
+
+    /** Two ASOF joins that read one left input give the same output with and without LATENESS;
+     * the right input of the second join has no LATENESS. */
+    @Test
+    public void asofJoinsOfOneInputSameOutputWithoutLateness() {
+        List<TablePair<?>> pairs = createTablePairs();
+        StringBuilder sql = new StringBuilder();
+        for (TablePair<?> pair : pairs) {
+            sql.append(pair.create("LATE_", true));
+            sql.append(pair.create("PLAIN_", false));
+        }
+        for (String prefix : TablePair.PREFIXES) {
+            List<String> branches = new ArrayList<>();
+            branches.addAll(selects(List.of(ASOF), "_LR", prefix + "LEFT_LR", prefix + "RIGHT_LR", true));
+            // RIGHT_L has no LATENESS
+            branches.addAll(selects(List.of(ASOF), "_L", prefix + "LEFT_LR", prefix + "RIGHT_L", true));
+            sql.append("CREATE LOCAL VIEW ").append(prefix).append("ALL AS ")
+                    .append(String.join("\nUNION ALL ", branches)).append(";\n");
+        }
+        sql.append(DifferentialTester.differenceView(COLUMNS));
+        var tester = new DifferentialTester(this.getCCS(sql.toString()), pairs, COLUMNS);
+        steps(tester);
     }
 
     /** A view with four aggregates over table S, which compiles to a star join of the four

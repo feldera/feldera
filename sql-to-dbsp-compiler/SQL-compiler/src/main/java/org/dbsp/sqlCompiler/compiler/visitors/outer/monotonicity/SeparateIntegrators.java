@@ -35,7 +35,7 @@ public class SeparateIntegrators extends CircuitCloneWithGraphsVisitor {
     /** True when a consumer that integrates the output of {@code operator} reads the
      * integrator that {@code operator} keeps.  Such a consumer needs a noop to integrate
      * on its own, so that a Retain operator applies to one integrator only. */
-    private static boolean hasPostIntegrator(DBSPSimpleOperator operator) {
+    public static boolean hasPostIntegrator(DBSPSimpleOperator operator) {
         // A source keeps an integrator of its contents only when the table is materialized
         return (operator.is(IHasPostIntegrator.class) &&
                 operator.to(IHasPostIntegrator.class).integratorHoldsOutput()) ||
@@ -45,14 +45,20 @@ public class SeparateIntegrators extends CircuitCloneWithGraphsVisitor {
                         operator.to(DBSPSourceMapOperator.class).metadata.materialized);
     }
 
-    /** True when {@code consumer} keeps an integral of the stream it reads on input
-     * {@code inputIndex}, or when a later pass can replace {@code consumer} with an operator
-     * that keeps one. */
-    static boolean hasPreIntegrator(DBSPOperator consumer, int inputIndex) {
+    /** True when {@code consumer} keeps an integral of the stream it reads on input {@code inputIndex}. */
+    public static boolean integratesInput(DBSPOperator consumer, int inputIndex) {
         // A sink keeps an integrator of the view contents only when the view is materialized
         if (consumer.is(DBSPSinkOperator.class))
             return consumer.to(DBSPSinkOperator.class).metadata.viewKind ==
                     SqlCreateView.ViewKind.MATERIALIZED;
+        return consumer.is(IHasInputIntegrator.class) &&
+                consumer.to(IHasInputIntegrator.class).hasInputIntegrator(inputIndex);
+    }
+
+    /** True when {@code consumer} needs a stream of its own on input {@code inputIndex}: it keeps
+     * an integral of the stream, or a later pass replaces it with an operator that keeps an
+     * integral of the stream or of a copy of the stream. */
+    public static boolean hasPreIntegrator(DBSPOperator consumer, int inputIndex) {
         // InsertLimiters can replace the rolling aggregate with
         // DBSPPartitionedRollingAggregateWithWaterlineOperator, which integrates input 0
         if (consumer.is(DBSPPartitionedRollingAggregateOperator.class))
@@ -61,8 +67,7 @@ public class SeparateIntegrators extends CircuitCloneWithGraphsVisitor {
         // a copy of each input, and moves the Retain operators of the join to the copies
         if (consumer.is(DBSPAsofJoinOperator.class))
             return true;
-        return consumer.is(IHasInputIntegrator.class) &&
-                consumer.to(IHasInputIntegrator.class).hasInputIntegrator(inputIndex);
+        return integratesInput(consumer, inputIndex);
     }
 
     @Override

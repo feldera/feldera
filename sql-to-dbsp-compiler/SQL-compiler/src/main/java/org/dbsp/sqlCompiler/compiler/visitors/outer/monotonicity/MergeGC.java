@@ -85,13 +85,14 @@ public class MergeGC extends Passes {
         /** @return True if every consumer of {@code noop} that is not a GC operator keeps a full
          * integral of its input, so that the consumers can share one integral.  A consumer that
          * truncates its integral with a bound of its own keeps no full copy, and a shared integral
-         * would lose either the retain operators or the bound. */
+         * would lose either the retain operators or the bound.  A consumer that a later pass
+         * replaces with an operator that integrates another stream shares no integral. */
         boolean consumersCanShareIntegral(DBSPOperator noop) {
             for (Port<DBSPOperator> succ: this.getGraph().getSuccessors(noop)) {
                 DBSPOperator consumer = succ.node();
                 if (consumer.is(IGCOperator.class))
                     continue;
-                if (!SeparateIntegrators.hasPreIntegrator(consumer, succ.port()))
+                if (!SeparateIntegrators.integratesInput(consumer, succ.port()))
                     return false;
                 if (consumer.is(IHasInputIntegrator.class) &&
                         consumer.to(IHasInputIntegrator.class).garbageCollectsInput(succ.port()))

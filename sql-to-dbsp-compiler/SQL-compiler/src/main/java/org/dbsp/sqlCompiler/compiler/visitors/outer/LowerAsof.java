@@ -66,7 +66,7 @@ public class LowerAsof implements CircuitTransform {
         // First scan the circuit, populate the maps, and replace asof operators
         var lower = new LowerAsofInner(compiler, graph.graphs, leftGces, rightGces, original);
         circuit = lower.apply(circuit);
-        if (leftGces.isEmpty()) {
+        if (leftGces.isEmpty() && rightGces.isEmpty()) {
             return circuit;
         }
 
