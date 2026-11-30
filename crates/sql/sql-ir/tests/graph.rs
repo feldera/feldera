@@ -529,6 +529,49 @@ fn generated_expression_has_a_readable_position_before_finishing_the_edit() {
 }
 
 #[test]
+fn standalone_rebuild_preserves_deep_shared_expressions() {
+    use feldera_sql_ir::{CircuitEditor, ExpressionKind, InnerKind};
+
+    let graph = Circuit::from_json(json!({
+        "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[
+            {"class":"DBSPConstantOperator","id":1,"inputs":[]},
+            {"class":"DBSPConstantOperator","id":2,"inputs":[]}
+        ]
+    }))
+    .unwrap();
+    let mut edit = CircuitEditor::new(graph);
+    let leaf = edit
+        .inner(InnerKind::Expression(ExpressionKind::NullLiteral), [])
+        .unwrap();
+    let mut expression = leaf;
+    for _ in 0..160 {
+        expression = edit
+            .inner(
+                InnerKind::Expression(ExpressionKind::Clone),
+                [("expression", Field::Reference(expression))],
+            )
+            .unwrap();
+    }
+    for operator in [NodeId::Outer(1), NodeId::Outer(2)] {
+        edit.set_operator_field(operator, "function", Field::Reference(expression))
+            .unwrap();
+    }
+    let graph = edit.finish().unwrap();
+    assert_eq!(
+        graph.node(NodeId::Outer(1)).unwrap().field("function"),
+        Some(&Field::Definition(expression))
+    );
+    assert_eq!(
+        graph.node(NodeId::Outer(2)).unwrap().field("function"),
+        Some(&Field::Reference(expression))
+    );
+    for _ in 0..160 {
+        expression = graph.node(expression).unwrap().edge("expression").unwrap();
+    }
+    assert_eq!(expression, leaf);
+}
+
+#[test]
 fn edited_structured_data_obeys_wire_identity_and_depth_rules() {
     use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind, InnerKind};
 

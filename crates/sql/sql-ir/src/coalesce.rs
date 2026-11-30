@@ -447,9 +447,9 @@ impl Writer<'_> {
     fn node(&mut self, id: NodeId, depth: usize) -> Result<Field, Error> {
         wire::check_depth(depth)?;
         let id = self.aliases.get(&id).map_or(id, |r| r.operator());
-        // Live expression definitions can arrive in shallow batches. Place the
-        // first definition at its first surviving use even across batch boundaries.
-        if self.circuit.live_relations && depth >= 48 && matches!(id, NodeId::Inner(_)) {
+        // Expression edges link arena nodes. Follow long chains on the heap
+        // without counting them as nested fields of a single wire object.
+        if depth >= 48 && matches!(id, NodeId::Inner(_)) {
             return self.deep_inner_node(id);
         }
         if !self.emitted.insert(id) {
