@@ -159,6 +159,14 @@ impl BufferSize {
     pub fn is_empty(&self) -> bool {
         self.records == 0 && self.bytes == 0
     }
+
+    /// Returns `self` minus `rhs`, with each part no less than 0.
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        BufferSize {
+            records: self.records.saturating_sub(rhs.records),
+            bytes: self.bytes.saturating_sub(rhs.bytes),
+        }
+    }
 }
 
 impl Add for BufferSize {
