@@ -23,7 +23,7 @@ import java.util.Objects;
  * The operator is eventually lowered to a join_flatmap,
  * where the synthesized function returns None when filter(function) is false, and Some(map(function))
  * otherwise.  So the type of the function does NOT always match the output type of the operator. */
-public final class DBSPJoinFilterMapOperator extends DBSPJoinBaseOperator implements IIncremental {
+public final class DBSPJoinFilterMapOperator extends DBSPJoinBaseOperator implements IHasInputIntegrator, IIncremental {
     // If the following is null, the function represents the combined function/filter
     // and the function returns Option.
     @Nullable

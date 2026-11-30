@@ -41,7 +41,7 @@ import java.util.Objects;
 
 /** Corresponds to a DBSP incremental join operator.
  * Output is always a ZSet.  There's an DBSPJoinIndexOperator which can produce IndexedZSets. */
-public final class DBSPJoinOperator extends DBSPJoinBaseOperator implements IIncremental {
+public final class DBSPJoinOperator extends DBSPJoinBaseOperator implements IHasInputIntegrator, IIncremental {
     public DBSPJoinOperator(
             CalciteRelNode node, DBSPTypeZSet outputType,
             DBSPExpression function,

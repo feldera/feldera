@@ -1,7 +1,9 @@
 package org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity;
 
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNoopOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceMapOperator;
@@ -43,12 +45,22 @@ public class SeparateIntegrators extends CircuitCloneWithGraphsVisitor {
                         operator.to(DBSPSourceMapOperator.class).metadata.materialized);
     }
 
-    /** True when {@code consumer} keeps an integral of the stream it reads on input {@code inputIndex}. */
+    /** True when {@code consumer} keeps an integral of the stream it reads on input
+     * {@code inputIndex}, or when a later pass can replace {@code consumer} with an operator
+     * that keeps one. */
     static boolean hasPreIntegrator(DBSPOperator consumer, int inputIndex) {
         // A sink keeps an integrator of the view contents only when the view is materialized
         if (consumer.is(DBSPSinkOperator.class))
             return consumer.to(DBSPSinkOperator.class).metadata.viewKind ==
                     SqlCreateView.ViewKind.MATERIALIZED;
+        // InsertLimiters can replace the rolling aggregate with
+        // DBSPPartitionedRollingAggregateWithWaterlineOperator, which integrates input 0
+        if (consumer.is(DBSPPartitionedRollingAggregateOperator.class))
+            return true;
+        // LowerAsof replaces the ASOF join with DBSPConcreteAsofJoinOperator, which integrates
+        // a copy of each input, and moves the Retain operators of the join to the copies
+        if (consumer.is(DBSPAsofJoinOperator.class))
+            return true;
         return consumer.is(IHasInputIntegrator.class) &&
                 consumer.to(IHasInputIntegrator.class).hasInputIntegrator(inputIndex);
     }
