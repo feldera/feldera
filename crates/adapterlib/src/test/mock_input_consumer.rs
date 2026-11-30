@@ -6,6 +6,7 @@ use crate::transport::{InputConsumer, Resume, Watermark};
 use anyhow::{Error as AnyError, anyhow};
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
+use feldera_types::coordination::InputFloor;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub type ErrorCallback = Box<dyn FnMut(bool, &AnyError) + Send>;
@@ -57,6 +58,20 @@ pub struct MockInputConsumerState {
     /// The last share reported through `InputConsumer::set_input_share`, as
     /// `(mine, total)`.
     pub input_share: Option<(usize, usize)>,
+
+    /// The floors reported through `InputConsumer::report_input_floor`, as
+    /// the coordinator sees them, that is, the `unflushed` floors.
+    pub reported_floors: Vec<InputFloor>,
+
+    /// Whether `InputConsumer::report_input_floor` acts like a host whose
+    /// coordinator sets the global floor, instead of a single host.
+    pub coordinated: bool,
+
+    /// The last size reported through `InputConsumer::set_held`.
+    pub held: BufferSize,
+
+    /// What `InputConsumer::pipeline_fault_tolerance` reports.
+    pub fault_tolerance: Option<FtModel>,
 }
 
 impl MockInputConsumerState {
@@ -72,6 +87,10 @@ impl MockInputConsumerState {
             open_transaction: None,
             custom_metrics: None,
             input_share: None,
+            reported_floors: Vec::new(),
+            coordinated: false,
+            held: BufferSize::empty(),
+            fault_tolerance: Some(FtModel::ExactlyOnce),
         }
     }
 
@@ -141,6 +160,20 @@ impl MockInputConsumer {
 }
 
 impl InputConsumer for MockInputConsumer {
+    fn report_input_floor(
+        &self,
+        unflushed: InputFloor,
+        unadmitted: InputFloor,
+    ) -> Option<InputFloor> {
+        let mut state = self.state();
+        state.reported_floors.push(unflushed);
+        (!state.coordinated).then_some(unadmitted)
+    }
+
+    fn set_held(&self, held: BufferSize) {
+        self.state().held = held;
+    }
+
     fn error(&self, fatal: bool, error: AnyError, _tag: Option<&'static str>) {
         let mut state = self.state();
 
@@ -165,7 +198,7 @@ impl InputConsumer for MockInputConsumer {
     }
 
     fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
-        Some(FtModel::ExactlyOnce)
+        self.state().fault_tolerance
     }
 
     fn parse_errors(&self, _errors: Vec<ParseError>) {}

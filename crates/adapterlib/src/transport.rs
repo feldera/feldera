@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use dyn_clone::DynClone;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
-use feldera_types::coordination::{Completion, InputFloor, InputShard};
+use feldera_types::coordination::{Completion, InputFloor, InputShard, OrderKey};
 use feldera_types::program_schema::Relation;
 use feldera_types::transaction::TransactionId;
 use rmpv::{Value as RmpValue, ext::Error as RmpDecodeError};
@@ -330,6 +330,17 @@ pub struct InputQueueEntry<A, B> {
 
     /// Auxiliary data associated with the buffer.
     aux: A,
+
+    /// For a synchronized queue (see [InputQueue::synchronized]), the key at
+    /// which the buffer's range of keys starts, so that every record in the
+    /// buffer has a key of at least this one.  `None` for an entry that has
+    /// no records to order, such as one with only auxiliary data.
+    lower: Option<OrderKey>,
+
+    /// Whether the queue's floor admits the entry.  The queue reports the
+    /// buffer's records to the consumer as buffered only then, so that the
+    /// pipeline does not take steps for records that it may not flush yet.
+    admitted: bool,
 }
 
 impl<A, B> InputQueueEntry<A, B> {
@@ -342,6 +353,8 @@ impl<A, B> InputQueueEntry<A, B> {
             on_all_hosts: false,
             commit_transaction: false,
             aux,
+            lower: None,
+            admitted: false,
         }
     }
 
@@ -380,6 +393,12 @@ impl<A, B> InputQueueEntry<A, B> {
     }
 }
 
+/// Returns true if `floor` admits an entry whose range of keys starts at
+/// `lower`, or that has no records to order if `lower` is `None`.
+fn admits(floor: &InputFloor, lower: Option<&OrderKey>) -> bool {
+    lower.is_none_or(|lower| floor.admits(lower))
+}
+
 /// A thread-safe queue for collecting and flushing input buffers.
 ///
 /// Commonly used by `InputReader` implementations for staging buffers from
@@ -393,6 +412,28 @@ pub struct InputQueue<A = (), B = Box<dyn InputBuffer>> {
     /// A transaction boundary that the connector requested and the pipeline
     /// has not reached yet.  The queue flushes nothing until it does.
     pending_boundary: Mutex<Pending>,
+
+    /// For a synchronized queue (see [Self::synchronized]), the global floor
+    /// `F`.  `None` for a queue that is not synchronized.
+    floor: Mutex<Option<InputFloor>>,
+
+    /// For a synchronized queue, the key that [Self::push_entry] gives the
+    /// entries pushed now as their `lower` key (see [Self::set_push_lower]).
+    push_lower: Mutex<Option<OrderKey>>,
+
+    /// For a synchronized queue, a floor on the keys of the records that the
+    /// connector has not queued yet (see [Self::set_reading_floor]).
+    reading: Mutex<InputFloor>,
+
+    /// For a synchronized queue, the size of the entries that the floor does
+    /// not admit yet (see [InputConsumer::set_held]).
+    held: Mutex<BufferSize>,
+
+    /// For a synchronized queue, the `lower` key of the entry that
+    /// [Self::flush_with_aux_until] has taken off the queue but not flushed
+    /// or put back yet, if any.  It still counts toward the floor of the
+    /// records that are not flushed.
+    in_flight: Mutex<Option<OrderKey>>,
 }
 
 /// How long a connector may wait for a transaction boundary before
@@ -454,7 +495,165 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
             consumer,
             transaction_in_progress: AtomicBool::new(false),
             pending_boundary: Mutex::new(Pending::new(PendingBoundary::None)),
+            floor: Mutex::new(None),
+            push_lower: Mutex::new(None),
+            reading: Mutex::new(InputFloor::NotReady),
+            held: Mutex::new(BufferSize::empty()),
+            in_flight: Mutex::new(None),
         }
+    }
+
+    /// Returns this queue made synchronized, for a connector that reads its
+    /// input in ranges of keys and orders it across hosts (see
+    /// `TransportConfig::synchronizes_input` and the
+    /// `feldera_types::coordination` module).
+    ///
+    /// A synchronized queue holds back each entry until its floor, initially
+    /// [InputFloor::NotReady], admits the start of the entry's range (see
+    /// [Self::set_input_floor]).  A flush stops at the first entry that the
+    /// floor does not admit.  Otherwise, it works as for a queue that is not
+    /// synchronized.  The entries that the floor holds back still count for
+    /// backpressure (see [InputConsumer::set_held]).
+    pub fn synchronized(self) -> Self {
+        *self.floor.lock().unwrap() = Some(InputFloor::NotReady);
+        self
+    }
+
+    /// Raises the floor of a synchronized queue to `floor`, and reports the
+    /// records that it newly admits as buffered.  Returns true if the floor
+    /// rose.  A floor that is not higher than the queue's does nothing.
+    fn raise_floor(&self, floor: InputFloor) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        {
+            let mut current = self.floor.lock().unwrap();
+            if current.as_ref().is_none_or(|current| floor <= *current) {
+                return false;
+            }
+            *current = Some(floor.clone());
+        }
+        let mut held = self.held.lock().unwrap();
+        for entry in queue.iter_mut() {
+            if !entry.admitted && admits(&floor, entry.lower.as_ref()) {
+                entry.admitted = true;
+                let len = Self::entry_len(entry);
+                *held = held.saturating_sub(len);
+                self.consumer.buffered(len);
+            }
+        }
+        // Report under the `held` lock, so that the reports reach the
+        // consumer in the order of the changes.  Otherwise, a stale total
+        // could overwrite a newer one and keep the endpoint full.
+        self.consumer.set_held(*held);
+        true
+    }
+
+    /// Raises the floor of a synchronized queue to `floor` (see
+    /// `raise_floor`), and reports the connector's own floor again,
+    /// because the entries that it admits no longer hold it down.
+    pub fn set_input_floor(&self, floor: InputFloor) {
+        if self.raise_floor(floor) {
+            self.report_input_floor();
+        }
+    }
+
+    /// For a synchronized queue, records that every record that the
+    /// connector has not queued yet has a key of at least `floor`, and
+    /// reports the connector's floor (see [Self::report_input_floor]).
+    pub fn set_reading_floor(&self, floor: InputFloor) {
+        *self.reading.lock().unwrap() = floor;
+        self.report_input_floor();
+    }
+
+    /// For a synchronized queue, reports the connector's floors to the
+    /// consumer (see [InputConsumer::report_input_floor]): the lowest key of a
+    /// record that the queue has not flushed, and of one that it has not
+    /// admitted, either queued or not read yet.  If the consumer answers with
+    /// the global floor at once, raises the floor to it, and repeats until the
+    /// floor stays the same.  A queue that is not synchronized does nothing.
+    ///
+    /// The connector queues its ranges in key order, so the lowest key of a
+    /// queued entry is that of the first one that has a key, or of the entry
+    /// that a flush has taken off the queue, if it has one.
+    pub fn report_input_floor(&self) {
+        if self.input_floor().is_none() {
+            return;
+        }
+        loop {
+            let (unflushed, unadmitted) = {
+                let queue = self.queue.lock().unwrap();
+                let reading = self.reading.lock().unwrap().clone();
+                let in_flight = self.in_flight.lock().unwrap().clone();
+                let first = |unadmitted_only: bool| {
+                    queue
+                        .iter()
+                        .filter(|entry| !unadmitted_only || !entry.admitted)
+                        .find_map(|entry| entry.lower.clone())
+                        .map_or(reading.clone(), |lower| {
+                            reading.clone().min(InputFloor::Key(lower))
+                        })
+                };
+                let unflushed = match in_flight {
+                    Some(lower) => first(false).min(InputFloor::Key(lower)),
+                    None => first(false),
+                };
+                (unflushed, first(true))
+            };
+            match self.consumer.report_input_floor(unflushed, unadmitted) {
+                Some(floor) if self.raise_floor(floor.clone()) => (),
+                _ => break,
+            }
+        }
+    }
+
+    /// For a synchronized queue of a connector that reads its input in
+    /// ranges in key order, runs `read`, which queues one range, all of
+    /// whose keys are at least `lower`.
+    ///
+    /// Sets the reading floor to `lower` before reading, because the connector
+    /// has queued all of the ranges before this one, and tags the range's
+    /// entries with `lower`.  Thus, once the global floor reaches `lower`, the
+    /// range's entries are admitted as `read` queues them.
+    ///
+    /// The range must be no wider than the `LATENESS` of the column that
+    /// orders it, so that admitting it at floor `lower` makes none of the
+    /// records that no host has flushed yet late (see the
+    /// `feldera_types::coordination` module).
+    pub async fn read_synchronized_range<T>(
+        &self,
+        lower: OrderKey,
+        read: impl Future<Output = T>,
+    ) -> T {
+        self.set_push_lower(Some(lower.clone()));
+        self.set_reading_floor(InputFloor::Key(lower));
+        let result = read.await;
+        self.set_push_lower(None);
+        result
+    }
+
+    /// Returns the floor of a synchronized queue, or `None` if the queue is
+    /// not synchronized.
+    pub fn input_floor(&self) -> Option<InputFloor> {
+        self.floor.lock().unwrap().clone()
+    }
+
+    /// Gives the entries that [Self::push_entry] pushes from now on the
+    /// `lower` key `lower`, until the next call.
+    pub fn set_push_lower(&self, lower: Option<OrderKey>) {
+        *self.push_lower.lock().unwrap() = lower;
+    }
+
+    fn entry_len(entry: &InputQueueEntry<A, B>) -> BufferSize {
+        entry
+            .buffer
+            .as_ref()
+            .map_or(BufferSize::empty(), |buffer| buffer.len())
+    }
+
+    /// Returns true if the front entry of `queue` may be flushed now: always
+    /// for a queue that is not synchronized, and once the floor admits it for
+    /// one that is.
+    fn front_admitted(&self, queue: &VecDeque<InputQueueEntry<A, B>>) -> bool {
+        queue.front().is_some_and(|entry| entry.admitted)
     }
 
     fn set_pending_boundary(&self, boundary: PendingBoundary) {
@@ -547,16 +746,28 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         });
     }
 
-    pub fn push_entry(&self, entry: InputQueueEntry<A, B>, errors: Vec<ParseError>) {
+    pub fn push_entry(&self, mut entry: InputQueueEntry<A, B>, errors: Vec<ParseError>) {
         self.consumer.parse_errors(errors);
-        let len = entry
-            .buffer
-            .as_ref()
-            .map_or(BufferSize::empty(), |buffer| buffer.len());
+        let len = Self::entry_len(&entry);
 
         let mut queue = self.queue.lock().unwrap();
+        if entry.lower.is_none() {
+            entry.lower = self.push_lower.lock().unwrap().clone();
+        }
+        entry.admitted = match &*self.floor.lock().unwrap() {
+            None => true,
+            Some(floor) => admits(floor, entry.lower.as_ref()),
+        };
+        let admitted = entry.admitted;
         queue.push_back(entry);
-        self.consumer.buffered(len);
+        if admitted {
+            self.consumer.buffered(len);
+        } else {
+            let mut held = self.held.lock().unwrap();
+            *held += len;
+            // Report under the `held` lock (see [Self::raise_floor]).
+            self.consumer.set_held(*held);
+        }
 
         // The endpoint pushed an empty buffer. This likely indicates that the accompanying aux data
         // needs to be processed by the endpoint after preceding buffers have been flushed. However,
@@ -644,7 +855,22 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                 start_transaction,
                 on_all_hosts,
                 commit_transaction,
-            }) = self.queue.lock().unwrap().pop_front()
+                lower,
+                admitted,
+            }) = ({
+                let mut queue = self.queue.lock().unwrap();
+                if self.front_admitted(&queue) {
+                    let entry = queue.pop_front();
+                    // Until the entry is flushed or put back, a report of the
+                    // floor must still see it.
+                    if let Some(entry) = &entry {
+                        self.in_flight.lock().unwrap().clone_from(&entry.lower);
+                    }
+                    entry
+                } else {
+                    None
+                }
+            })
             else {
                 break;
             };
@@ -661,7 +887,10 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                         start_transaction: None,
                         on_all_hosts: false,
                         commit_transaction,
+                        lower,
+                        admitted,
                     });
+                    *self.in_flight.lock().unwrap() = None;
                     stop = true;
                     break;
                 }
@@ -674,6 +903,7 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                 }
                 stop = !self.consumer.check_flush(buffer.flush());
             }
+            *self.in_flight.lock().unwrap() = None;
 
             stop |= stop_at(&aux);
             consumed_aux.push((timestamp, aux));
@@ -687,6 +917,7 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         let mut queue = self.queue.lock().unwrap();
         while !stop
             && !self.awaiting_boundary()
+            && self.front_admitted(&queue)
             && queue
                 .front()
                 .is_some_and(|InputQueueEntry { buffer, .. }| buffer.is_none())
@@ -697,6 +928,8 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                 start_transaction,
                 on_all_hosts,
                 commit_transaction,
+                lower,
+                admitted,
                 ..
             }) = queue.pop_front()
             else {
@@ -713,6 +946,8 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                         start_transaction: None,
                         on_all_hosts: false,
                         commit_transaction,
+                        lower,
+                        admitted,
                     });
                     break;
                 }
@@ -727,6 +962,8 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         }
         drop(queue);
         self.report_long_wait();
+        // Flushing can raise the lowest key that is not flushed.
+        self.report_input_floor();
 
         (total, hasher, consumed_aux)
     }
@@ -797,6 +1034,13 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
     ///
     /// Only non-fault-tolerant input adapters can use this.
     pub fn queue(&self) {
+        // This does not hold back entries that a synchronized queue's floor
+        // does not admit, so a synchronized queue must use
+        // [InputQueue::flush_with_aux_until].
+        debug_assert!(
+            self.input_floor().is_none(),
+            "a synchronized InputQueue must flush with flush_with_aux_until"
+        );
         let mut total = BufferSize::empty();
         let n = self.consumer.max_batch_size();
         let mut consumed = Vec::new();
@@ -826,6 +1070,8 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
                         on_all_hosts: false,
                         commit_transaction,
                         aux: (),
+                        lower: None,
+                        admitted: true,
                     });
                     break;
                 }
@@ -847,6 +1093,8 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
                         on_all_hosts: false,
                         commit_transaction,
                         aux: (),
+                        lower: None,
+                        admitted: true,
                     });
                     break;
                 }
@@ -2880,5 +3128,383 @@ mod transaction_boundary_model_tests {
         ) {
             run(host_entries, actions, max_batch_size, queue_flush);
         }
+    }
+}
+
+#[cfg(test)]
+mod synchronized_queue_tests {
+    use std::hash::Hasher;
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Error as AnyError;
+    use chrono::Utc;
+    use feldera_types::adapter_stats::ConnectorHealth;
+    use feldera_types::config::FtModel;
+    use feldera_types::coordination::{Completion, InputFloor, OrderKey};
+
+    use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
+    use crate::format::{BufferSize, InputBuffer, ParseError};
+
+    /// What the connector reported: the records buffered and held, the IDs
+    /// flushed, and the floors reported.
+    #[derive(Default)]
+    struct State {
+        buffered: usize,
+        held: usize,
+        flushed: Vec<u32>,
+        reported: Vec<InputFloor>,
+    }
+
+    /// A consumer with a batch size of 2.  If `coordinated`, a coordinator
+    /// sets the global floor, so reporting a floor does not set it.
+    #[derive(Clone, Default)]
+    struct Consumer {
+        state: Arc<Mutex<State>>,
+        coordinated: bool,
+    }
+
+    impl Consumer {
+        fn coordinated() -> Self {
+            Self {
+                coordinated: true,
+                ..Self::default()
+            }
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().unwrap()
+        }
+    }
+
+    impl InputConsumer for Consumer {
+        fn max_batch_size(&self) -> usize {
+            2
+        }
+        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
+            None
+        }
+        fn parse_errors(&self, _errors: Vec<ParseError>) {}
+        fn buffered(&self, amt: BufferSize) {
+            self.state().buffered += amt.records;
+        }
+        fn set_held(&self, held: BufferSize) {
+            self.state().held = held.records;
+        }
+        fn report_input_floor(
+            &self,
+            unflushed: InputFloor,
+            unadmitted: InputFloor,
+        ) -> Option<InputFloor> {
+            self.state().reported.push(unflushed);
+            (!self.coordinated).then_some(unadmitted)
+        }
+        fn replayed(&self, _amt: BufferSize, _hash: u64) {}
+        fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+        }
+        fn eoi(&self) {}
+        fn request_step(&self) {}
+        fn start_transaction(&self, _label: Option<&str>) {}
+        fn commit_transaction(&self) {}
+        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
+            None
+        }
+        fn error(&self, _fatal: bool, _error: AnyError, _tag: Option<&'static str>) {}
+        fn update_connector_health(&self, _health: ConnectorHealth) {}
+    }
+
+    struct Records {
+        ids: Vec<u32>,
+        consumer: Consumer,
+        /// Runs at the start of [InputBuffer::flush], while the queue has
+        /// taken the entry off but not flushed it yet.
+        on_flush: Option<Box<dyn FnMut() + Send>>,
+    }
+
+    impl InputBuffer for Records {
+        fn flush(&mut self) -> anyhow::Result<()> {
+            if let Some(on_flush) = &mut self.on_flush {
+                on_flush();
+            }
+            self.consumer.state().flushed.append(&mut self.ids);
+            Ok(())
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: self.ids.len(),
+                bytes: self.ids.len(),
+            }
+        }
+        fn hash(&self, _hasher: &mut dyn Hasher) {}
+        fn take_some(&mut self, _n: usize) -> Option<Box<dyn InputBuffer>> {
+            unreachable!()
+        }
+    }
+
+    fn key(key: u64) -> OrderKey {
+        OrderKey::U64(key)
+    }
+
+    fn floor(key: u64) -> InputFloor {
+        InputFloor::Key(OrderKey::U64(key))
+    }
+
+    /// Pushes one entry for each of records `ids`, in a range that starts at
+    /// `lower`, to `queue`.
+    fn push(queue: &InputQueue, consumer: &Consumer, lower: u64, ids: &[u32]) {
+        queue.set_push_lower(Some(key(lower)));
+        for id in ids {
+            queue.push_entry(
+                InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
+                    ids: vec![*id],
+                    consumer: consumer.clone(),
+                    on_flush: None,
+                })
+                    as Box<dyn InputBuffer>)),
+                Vec::new(),
+            );
+        }
+        queue.set_push_lower(None);
+    }
+
+    /// Pushes an entry without records, as a connector's resume information.
+    fn push_aux(queue: &InputQueue) {
+        queue.push_entry(InputQueueEntry::new_with_aux(Utc::now(), ()), Vec::new());
+    }
+
+    /// A synchronized queue holds back records until its floor admits the
+    /// start of their range.  It reports them as held until then, and as
+    /// buffered after.  It flushes the admitted ones at the pace of the batch
+    /// size.
+    #[test]
+    fn synchronized_queue_follows_its_floor() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        let state = || {
+            let state = consumer.state();
+            (state.buffered, state.held, state.flushed.clone())
+        };
+
+        // Range 0 has records 1 to 3, and range 10 has records 4 and 5.
+        push(&queue, &consumer, 0, &[1, 2, 3]);
+        push_aux(&queue);
+        push(&queue, &consumer, 10, &[4, 5]);
+        assert_eq!(state(), (0, 5, vec![]));
+        queue.flush_with_aux();
+        assert_eq!(state(), (0, 5, vec![]));
+
+        // Floor 0 admits range 0, which flushes 2 records at a time.
+        queue.set_input_floor(floor(0));
+        assert_eq!(state(), (3, 2, vec![]));
+        queue.flush_with_aux();
+        assert_eq!(state(), (3, 2, vec![1, 2]));
+        queue.flush_with_aux();
+        assert_eq!(state(), (3, 2, vec![1, 2, 3]));
+        assert_eq!(queue.len(), 2);
+
+        // Floor 9 admits nothing more, and floor 10 admits range 10.
+        queue.set_input_floor(floor(9));
+        queue.flush_with_aux();
+        assert_eq!(state(), (3, 2, vec![1, 2, 3]));
+        queue.set_input_floor(floor(10));
+        assert_eq!(state(), (5, 0, vec![1, 2, 3]));
+
+        // Records pushed while the floor admits them count at once.
+        push(&queue, &consumer, 10, &[6]);
+        assert_eq!(state(), (6, 0, vec![1, 2, 3]));
+        queue.flush_with_aux();
+        queue.flush_with_aux();
+        assert_eq!(state(), (6, 0, vec![1, 2, 3, 4, 5, 6]));
+    }
+
+    /// The floor of a synchronized queue never goes down, because the
+    /// entries that it admitted stay admitted.
+    #[test]
+    fn floor_never_goes_down() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        queue.set_input_floor(floor(20));
+        queue.set_input_floor(floor(5));
+        assert_eq!(queue.input_floor(), Some(floor(20)));
+        push(&queue, &consumer, 10, &[1]);
+        assert_eq!(consumer.state().buffered, 1);
+    }
+
+    /// A synchronized queue that a coordinator synchronizes reports the
+    /// lowest key that it has not flushed, whether admitted, queued, or not
+    /// read yet.  Otherwise, another host could flush higher keys while the
+    /// admitted records here wait for a later step, and the waterline could
+    /// pass them.
+    #[test]
+    fn reports_the_lowest_unflushed_key() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        let last = || consumer.state().reported.last().cloned();
+        push(&queue, &consumer, 0, &[1, 2, 3]);
+        push(&queue, &consumer, 10, &[4]);
+        queue.set_reading_floor(floor(20));
+        assert_eq!(last(), Some(floor(0)));
+
+        // Admitting range 0 does not raise the floor, and neither does
+        // flushing part of it, with a batch size of 2.
+        queue.set_input_floor(floor(0));
+        assert_eq!(last(), Some(floor(0)));
+        queue.flush_with_aux();
+        assert_eq!(consumer.state().flushed, [1, 2]);
+        assert_eq!(last(), Some(floor(0)));
+
+        // Flushing all of range 0 does.
+        queue.flush_with_aux();
+        assert_eq!(last(), Some(floor(10)));
+        queue.set_input_floor(floor(10));
+        assert_eq!(last(), Some(floor(10)));
+        queue.flush_with_aux();
+        assert_eq!(last(), Some(floor(20)));
+    }
+
+    /// While a flush has taken an entry off the queue but not flushed it yet,
+    /// a report of the floor still sees the entry.  Otherwise, a report from
+    /// another thread at that moment would be too high, and the pipeline
+    /// keeps the highest floor that it receives.
+    #[test]
+    fn an_entry_being_flushed_holds_the_floor() {
+        let consumer = Consumer::coordinated();
+        let queue = Arc::new(InputQueue::new(Box::new(consumer.clone())).synchronized());
+        let seen = Arc::new(Mutex::new(None));
+        queue.set_push_lower(Some(key(0)));
+        queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
+                ids: vec![1],
+                consumer: consumer.clone(),
+                on_flush: Some(Box::new({
+                    let queue = queue.clone();
+                    let consumer = consumer.clone();
+                    let seen = seen.clone();
+                    move || {
+                        queue.report_input_floor();
+                        *seen.lock().unwrap() = consumer.state().reported.last().cloned();
+                    }
+                })),
+            })
+                as Box<dyn InputBuffer>)),
+            Vec::new(),
+        );
+        queue.set_push_lower(None);
+        push(&queue, &consumer, 10, &[2]);
+        queue.set_reading_floor(floor(20));
+        queue.set_input_floor(floor(0));
+        queue.flush_with_aux();
+        assert_eq!(*seen.lock().unwrap(), Some(floor(0)));
+        assert_eq!(consumer.state().reported.last(), Some(&floor(10)));
+    }
+
+    /// Two hosts whose admitted records drain at different speeds make none
+    /// of their records late.  Each record's ID is its timestamp, the ranges
+    /// are 10 wide, as the LATENESS, and each step flushes up to 2 records
+    /// from each host, as its batch size.  Host A has many records in range
+    /// 0, so it needs several steps to flush them.
+    #[test]
+    fn hosts_that_drain_at_different_speeds_make_no_record_late() {
+        const LATENESS: u32 = 10;
+        let hosts = [
+            (
+                Consumer::coordinated(),
+                vec![(0, vec![0, 2, 4, 6, 8]), (10, vec![10]), (20, vec![20])],
+            ),
+            (
+                Consumer::coordinated(),
+                vec![(0, vec![9]), (10, vec![19]), (20, vec![29])],
+            ),
+        ];
+        let queues = hosts
+            .iter()
+            .map(|(consumer, ranges)| {
+                let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+                // Each host reads all of its ranges at once, as a host that
+                // reads ahead of the floor does.
+                for (lower, ids) in ranges {
+                    queue.set_reading_floor(floor(*lower));
+                    push(&queue, consumer, *lower, ids);
+                }
+                queue.set_reading_floor(InputFloor::Done);
+                queue
+            })
+            .collect::<Vec<_>>();
+
+        let mut waterline = None;
+        for _step in 0..20 {
+            // The coordinator sends the lowest of the hosts' floors.
+            let global = hosts
+                .iter()
+                .map(|(consumer, _)| consumer.state().reported.last().cloned().unwrap())
+                .min()
+                .unwrap();
+            for queue in &queues {
+                queue.set_input_floor(global.clone());
+            }
+
+            // Each host flushes a step's worth, and no record that it flushes
+            // is below the waterline of the steps before.
+            let mut flushed = Vec::new();
+            for ((consumer, _), queue) in hosts.iter().zip(&queues) {
+                let before = consumer.state().flushed.len();
+                queue.flush_with_aux();
+                flushed.extend_from_slice(&consumer.state().flushed[before..]);
+            }
+            for ts in &flushed {
+                assert!(
+                    waterline.is_none_or(|waterline| *ts >= waterline),
+                    "record {ts} is late, below waterline {waterline:?}"
+                );
+            }
+            if let Some(max) = flushed.iter().max() {
+                waterline = waterline.max(Some(max.saturating_sub(LATENESS)));
+            }
+        }
+        for (consumer, ranges) in &hosts {
+            let n = ranges.iter().map(|(_, ids)| ids.len()).sum::<usize>();
+            assert_eq!(consumer.state().flushed.len(), n);
+        }
+    }
+
+    /// On a single host, where the consumer answers with the global floor at
+    /// once, the floor rises to the reading floor and admits every range
+    /// below it.
+    #[test]
+    fn single_host_admits_up_to_the_reading_floor() {
+        let consumer = Consumer::default();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        push(&queue, &consumer, 0, &[1]);
+        push(&queue, &consumer, 10, &[2]);
+        push(&queue, &consumer, 20, &[3]);
+        queue.set_reading_floor(floor(15));
+        assert_eq!(queue.input_floor(), Some(floor(15)));
+        assert_eq!(consumer.state().buffered, 2);
+    }
+
+    /// An entry without a lower key stays behind the entries that the floor
+    /// holds back.
+    #[test]
+    fn order_kept_behind_held_entries() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        push(&queue, &consumer, 10, &[1]);
+        push_aux(&queue);
+        queue.flush_with_aux();
+        assert_eq!(queue.len(), 2);
+        queue.set_input_floor(floor(10));
+        queue.flush_with_aux();
+        assert_eq!(queue.len(), 0);
+        assert_eq!(consumer.state().flushed, [1]);
+    }
+
+    /// A queue that is not synchronized ignores lower keys.
+    #[test]
+    fn unsynchronized_queue_ignores_lower_keys() {
+        let consumer = Consumer::default();
+        let queue = InputQueue::new(Box::new(consumer.clone()));
+        push(&queue, &consumer, 10, &[1]);
+        assert_eq!(consumer.state().buffered, 1);
+        queue.flush_with_aux();
+        assert_eq!(consumer.state().flushed, [1]);
     }
 }
