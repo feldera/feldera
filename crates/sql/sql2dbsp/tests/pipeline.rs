@@ -124,6 +124,87 @@ fn pipeline_artifacts_expose_unused_tables_and_omit_internal_sources() {
 }
 
 #[test]
+fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("input.sql");
+    fs::write(
+        &sql,
+        r#"CREATE TABLE "Input" ("I" INT NOT NULL PRIMARY KEY, b INT, c INT)
+                         WITH ('skip_unused_columns' = 'true');
+        CREATE TABLE u(a INT, b INT, c INT);
+        CREATE TABLE y(a INT, b INT, c INT);
+        CREATE TABLE z(a INT);
+        CREATE VIEW v AS SELECT b FROM "Input";
+        CREATE VIEW m AS SELECT a FROM u WHERE b > 1;
+        CREATE VIEW n AS SELECT b FROM u;
+        CREATE VIEW p AS SELECT COUNT(*) AS c FROM y;"#,
+    )
+    .unwrap();
+    for mode in ["--emit-rust-workspace", "--emit-gen2"] {
+        let output = temp.path().join(mode);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"));
+        command.arg(mode);
+        if mode == "--emit-rust-workspace" {
+            command.arg("pipeline").arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(3)
+                    .unwrap(),
+            );
+        }
+        let result = command.arg(&output).arg(&sql).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let schema = read_json(&output.join("schema.json"));
+        let unused: Vec<_> = schema["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|table| {
+                let columns: Vec<_> = table["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| f["unused"] == true)
+                    .map(|f| f["name"].as_str().unwrap())
+                    .collect();
+                (table["name"].as_str().unwrap(), columns)
+            })
+            .collect();
+        assert_eq!(
+            unused,
+            [
+                ("Input", vec!["c"]),
+                ("u", vec!["c"]),
+                ("y", vec!["a", "b", "c"]),
+                ("z", vec![])
+            ],
+            "{mode}"
+        );
+        if mode == "--emit-gen2" {
+            let circuit = read_json(&output.join("circuit.json"));
+            let source = circuit["allOperators"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op["class"] == "DBSPSourceMapOperator")
+                .unwrap();
+            let columns = source["metadata"]["columnMetadata"].as_array().unwrap();
+            assert_eq!(
+                columns
+                    .iter()
+                    .map(|f| f["unused"].as_bool())
+                    .collect::<Vec<_>>(),
+                [Some(false), Some(false), Some(true)]
+            );
+        }
+    }
+}
+
+#[test]
 fn input_stream_ids_match_the_reference_storage_layouts() {
     // Direct Java --gen2 -i --alltables produces these Merkle roots.
     let cases = [

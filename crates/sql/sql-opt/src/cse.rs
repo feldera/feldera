@@ -270,6 +270,7 @@ fn aliases_in_body(
     terms: &mut Terms,
     aliases: &mut BTreeMap<NodeId, NodeId>,
     inactive_constants: &BTreeSet<NodeId>,
+    follow_aliases: bool,
 ) -> Result<(), KeyComparisonError> {
     let Some(Field::Array(body)) = parent.field("allOperators") else {
         return Ok(());
@@ -304,7 +305,7 @@ fn aliases_in_body(
     let editor = std::cell::OnceCell::new();
     'operators: for (id, node) in operators() {
         let kind = node.operator_kind().expect("validated operator");
-        let inputs: Vec<_> = node.inputs().collect();
+        let mut inputs: Vec<_> = node.inputs().collect();
         if !can_have_sibling(kind, &inputs) {
             continue;
         }
@@ -336,6 +337,19 @@ fn aliases_in_body(
             })
         {
             continue;
+        }
+        if follow_aliases && !matches!(kind, Op::Deindex | Op::Noop | Op::AggregateZero) {
+            // Producers precede their consumers. A retained representative is
+            // never itself an alias in this traversal. Constant and Delta
+            // successors have separate visitation rules on subsequent rounds.
+            for port in &mut inputs {
+                if let Some(&base) = aliases.get(&port.operator) {
+                    match circuit.node(base).and_then(Node::operator_kind) {
+                        Some(Op::Constant | Op::IncrementalConstant | Op::Delta) => {}
+                        _ => port.operator = base,
+                    }
+                }
+            }
         }
         let group = match candidates.entry((kind.cse_family(), inputs)) {
             Entry::Vacant(entry) => {
@@ -369,10 +383,71 @@ pub fn common_subexpressions_with_names(
     CseState::default().run(circuit, next, &BTreeMap::new())
 }
 
+/// The standalone emitters consume the fixed point. Intermediate rounds and
+/// their temporary projection parameter names are only observable in replay.
+pub(super) fn share_for_emission(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    let order = circuit.operator_order(BodyOrder::Preorder)?;
+    // Trace retention policies can change when their control inputs merge.
+    // Follow producer aliases only for the physical operators below. A Noop
+    // or Deindex rebuilds its projection and AggregateZero its type wrapper. Compare
+    // these at their original inputs until the next round.
+    let follow_aliases = order.into_iter().all(|id| {
+        matches!(
+            circuit.node(id).and_then(Node::operator_kind),
+            Some(
+                Op::SourceMultiset
+                    | Op::SourceMap
+                    | Op::SourceLazyMap
+                    | Op::Sink
+                    | Op::View
+                    | Op::Nested
+                    | Op::ViewDeclaration
+                    | Op::AggregateZero
+                    | Op::Noop
+                    | Op::Deindex
+                    | Op::Delta
+                    | Op::Differentiate
+                    | Op::Integrate
+                    | Op::Constant
+                    | Op::IncrementalConstant
+                    | Op::Map
+                    | Op::MapIndex
+                    | Op::Filter
+                    | Op::FlatMap
+                    | Op::Join
+                    | Op::LeftJoin
+                    | Op::JoinIndex
+                    | Op::LeftJoinIndex
+                    | Op::AntiJoin
+                    | Op::StreamAntiJoin
+                    | Op::StreamJoin
+                    | Op::StreamJoinIndex
+                    | Op::Sum
+                    | Op::Subtract
+                    | Op::Negate
+                    | Op::AtomicSum
+                    | Op::Distinct
+                    | Op::StreamDistinct
+                    | Op::Aggregate
+                    | Op::StreamAggregate
+                    | Op::ChainAggregate
+                    | Op::AggregateLinearPostprocess
+                    | Op::RowNumber
+            )
+        )
+    });
+    CseState {
+        follow_aliases,
+        ..CseState::default()
+    }
+    .run(circuit, next, &BTreeMap::new())
+}
+
 /// One scheduled CSE instance can be invoked repeatedly by its enclosing optimizer.
 /// Java's constant finder remembers the producers whose successors it has visited.
 #[derive(Clone, Default)]
 pub struct CseState {
+    follow_aliases: bool,
     seen_constants: BTreeSet<NodeId>,
 }
 
@@ -381,6 +456,7 @@ impl CseState {
     pub fn with_seen_constants(seen: impl IntoIterator<Item = NodeId>) -> Self {
         Self {
             seen_constants: seen.into_iter().collect(),
+            ..Self::default()
         }
     }
 
@@ -438,6 +514,7 @@ impl CseState {
             &mut terms,
             &mut aliases,
             &self.seen_constants,
+            self.follow_aliases,
         )?;
 
         for id in circuit.operator_order(BodyOrder::Preorder)? {
@@ -449,6 +526,7 @@ impl CseState {
                     &mut terms,
                     &mut aliases,
                     &self.seen_constants,
+                    self.follow_aliases,
                 )?;
             }
         }
@@ -510,6 +588,37 @@ mod tests {
         let graph = json!({"class":"DBSPCircuit","id":0,"declarations":[],"allOperators":ops});
         let result = common_subexpressions(Circuit::from_json(graph).unwrap()).unwrap();
         assert_eq!(result.operators().count(), 4, "{kind:?}.{field}");
+    }
+
+    #[test]
+    fn transitive_aliases_keep_the_first_producer_and_constant_visit_order() -> Result<(), Error> {
+        let graph = Circuit::from_json(json!({
+            "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[
+                operator(Op::SourceMultiset, 1, &[]),
+                operator(Op::MapIndex, 2, &[1]),
+                operator(Op::MapIndex, 3, &[1]),
+                operator(Op::Map, 4, &[3]),
+                operator(Op::Map, 5, &[2]),
+                operator(Op::Constant, 6, &[]),
+                operator(Op::Constant, 7, &[]),
+                operator(Op::Map, 8, &[6]),
+                operator(Op::Map, 9, &[7]),
+                operator(Op::Sum, 10, &[4, 5, 8, 9])
+            ]
+        }))?;
+        let mut reference_next = 11;
+        let reference =
+            CseState::default().run(graph.clone(), &mut reference_next, &BTreeMap::new())?;
+        let mut next = 11;
+        let batched = share_for_emission(graph, &mut next)?;
+        assert_eq!(next, reference_next);
+        assert_eq!(batched.to_json(), reference.to_json());
+        let sum = batched.node(NodeId::Outer(10)).unwrap();
+        assert_eq!(
+            sum.inputs().map(|p| p.operator).collect::<Vec<_>>(),
+            [4, 4, 8, 9].map(NodeId::Outer)
+        );
+        Ok(())
     }
 
     #[test]

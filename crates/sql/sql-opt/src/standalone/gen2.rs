@@ -21,6 +21,8 @@ pub fn optimize_gen2(
         },
         next,
     )?;
+    let circuit = super::aggregate_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = super::input_usage::mark_unused(circuit, &mut warnings)?;
     let weight_id = circuit
         .last_inner_id()
         .unwrap_or(0)
@@ -74,7 +76,7 @@ pub fn optimize_gen2(
     let (circuit, initializers) = crate::expand_metadata_casts_with_warnings(circuit, next)?;
     warnings.extend(initializers);
     let circuit = crate::remove_views(circuit, ViewRemoval::All, next)?;
-    let circuit = crate::common_subexpressions_with_names(circuit, next)?;
+    let circuit = crate::cse::share_for_emission(circuit, next)?;
     let (circuit, simplified) = crate::simplify_expressions(circuit, next)?;
     warnings.extend(simplified);
     let circuit = crate::create_runtime_error_wrappers(circuit, next)?;

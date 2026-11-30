@@ -1,7 +1,94 @@
+use crate::provenance::SourceRange;
 use crate::{BodyOrder, Circuit, CircuitRewrite, Error, Field, NodeId, OperatorKind, OutputPort};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Circuit {
+    /// Record column usage in the public schema and in source metadata that
+    /// serializes usage. Deployed tables without that setting omit the field
+    /// from their persistent ID. Return newly unused columns in warning order.
+    pub fn mark_unused_input_columns(
+        &mut self,
+        masks: Vec<(NodeId, Vec<bool>)>,
+    ) -> Result<Vec<(String, String, SourceRange)>, Error> {
+        let mut unused = Vec::new();
+        for (source, used) in masks {
+            let node = self
+                .nodes
+                .get_mut(&source)
+                .ok_or_else(|| Error::new("missing source operator"))?;
+            let name = node.relation_name("tableName")?.to_owned();
+            let Some(Field::Object(meta)) = node.fields.get_mut("metadata") else {
+                return Err(Error::new("missing table metadata"));
+            };
+            let Some(Field::Array(columns)) = meta.get_mut("columnMetadata") else {
+                return Err(Error::new("missing column metadata"));
+            };
+            if columns.len() != used.len() {
+                return Err(Error::new(format!(
+                    "column mask for {name} has the wrong width"
+                )));
+            }
+            for (column, used) in columns.iter_mut().zip(used) {
+                let Field::Object(column) = column else {
+                    return Err(Error::new("expected input column metadata"));
+                };
+                if used || matches!(column.get("isPrimaryKey"), Some(Field::Data(k)) if k == true) {
+                    continue;
+                }
+                if let Some(flag) = column.get_mut("unused") {
+                    *flag = Field::Data(true.into());
+                }
+                let field = crate::mir::identifier(column.get("name"))?;
+                let range = column
+                    .get("position")
+                    .map(Field::source_range)
+                    .transpose()?
+                    .unwrap_or_default();
+                unused.push((name.clone(), field.to_owned(), range));
+            }
+        }
+        if unused.is_empty() {
+            return Ok(unused);
+        }
+        let mut names = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for (table, column, _) in &unused {
+            names.entry(table).or_default().insert(column);
+        }
+        let root = self.nodes.get_mut(&self.root).expect("circuit root");
+        let Some(Field::Data(schema)) = root.fields.get_mut("metadata") else {
+            return Err(Error::new("expected public schema"));
+        };
+        for table in schema["inputs"]
+            .as_array_mut()
+            .ok_or_else(|| Error::new("expected input schemas"))?
+        {
+            let table_name = table["name"]
+                .as_str()
+                .ok_or_else(|| Error::new("missing input name"))?;
+            let Some(mut columns) = names.remove(table_name) else {
+                continue;
+            };
+            for field in table["fields"]
+                .as_array_mut()
+                .ok_or_else(|| Error::new("expected input columns"))?
+            {
+                let name = field["name"]
+                    .as_str()
+                    .ok_or_else(|| Error::new("missing input field name"))?;
+                if columns.remove(name) {
+                    field["unused"] = true.into();
+                }
+            }
+            if !columns.is_empty() {
+                return Err(Error::new("unused input column missing from public schema"));
+            }
+        }
+        if !names.is_empty() {
+            return Err(Error::new("unused input column missing from public schema"));
+        }
+        Ok(unused)
+    }
+
     /// Remove an input from the public schema while preserving SQL settings and
     /// the declaration order of all other relations.
     pub fn remove_input_schema(&mut self, name: &str) -> Result<(), Error> {

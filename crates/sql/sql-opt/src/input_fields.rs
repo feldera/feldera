@@ -57,19 +57,25 @@ impl InputFieldUse {
         let reader = circuit
             .node(NodeId::Outer(self.reader))
             .ok_or_else(|| Error::new("missing source reader"))?;
-        let function = circuit
-            .node(reader.edge("function")?)
-            .expect("validated reader function");
-        let [parameter] = function
-            .edges("parameters")?
-            .try_into()
-            .map_err(|_| Error::new("expected one source reader parameter"))?;
-        let ty = circuit
-            .node(parameter)
-            .expect("validated parameter")
-            .edge("type")?;
-        source_columns(circuit, ty, paths)
+        reader_column_mask(circuit, reader.edge("function")?, paths)
     }
+}
+
+pub(crate) fn reader_column_mask(
+    circuit: &Circuit,
+    function: NodeId,
+    paths: &BTreeSet<Vec<usize>>,
+) -> Result<SourceColumns, Error> {
+    let function = circuit.node(function).expect("validated reader function");
+    let [parameter] = function
+        .edges("parameters")?
+        .try_into()
+        .map_err(|_| Error::new("expected one source reader parameter"))?;
+    let ty = circuit
+        .node(parameter)
+        .expect("validated parameter")
+        .edge("type")?;
+    source_columns(circuit, ty, paths)
 }
 
 pub fn source_columns(

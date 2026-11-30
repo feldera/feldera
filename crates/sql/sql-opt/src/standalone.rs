@@ -1,5 +1,7 @@
 //! Physical lowering from the bound snapshot circuit to incremental streams.
+mod aggregate_inputs;
 mod gen2;
+mod input_usage;
 mod system;
 pub use gen2::optimize_gen2;
 
@@ -22,6 +24,19 @@ pub fn lower_classic_circuit(
     all_tables: bool,
 ) -> Result<Circuit, Error> {
     let circuit = nested_snapshot(circuit, next, all_tables)?;
+    // Share the snapshot computations before incrementalization introduces
+    // separate traces and integrals for each reader. Public sinks and
+    // recursive view boundaries survive removal of intermediate views.
+    let circuit = crate::remove_views(
+        circuit,
+        crate::ViewRemoval::Ordinary {
+            error_view: "error_view",
+        },
+        next,
+    )?;
+    let circuit = crate::cse::share_for_emission(circuit, next)?;
+    let circuit = aggregate_inputs::narrow(circuit, next, &mut Vec::new())?;
+    let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
     let circuit = delta_streams(circuit, next, all_tables)?;
     lower_functions(circuit, next, false, &mut Vec::new())
 }

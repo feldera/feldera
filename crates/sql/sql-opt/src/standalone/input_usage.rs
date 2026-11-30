@@ -1,0 +1,99 @@
+//! Record input columns read by projections and predicates before changing the
+//! table layout for incremental execution.
+use crate::{
+    consumer_graph::{successors, Successors},
+    input_fields::{reader_column_mask, SourceColumns},
+};
+use feldera_sql_expr::{live_field_dependencies, SimplifyWarning};
+use feldera_sql_ir::{Circuit, Error, Node, NodeId, OperatorKind as Op};
+
+fn read_columns(circuit: &Circuit, function: NodeId, used: &mut [bool]) -> Result<bool, Error> {
+    let Some(paths) = live_field_dependencies(circuit, function)? else {
+        return Ok(false);
+    };
+    let [paths] = paths.as_slice() else {
+        return Err(Error::new("expected one source reader parameter"));
+    };
+    let SourceColumns::Trim(mask) = reader_column_mask(circuit, function, paths)? else {
+        return Ok(false);
+    };
+    if mask.len() != used.len() {
+        return Err(Error::new("source reader and table have different widths"));
+    }
+    for (used, read) in used.iter_mut().zip(mask) {
+        *used |= read;
+    }
+    Ok(!used.iter().all(|&v| v))
+}
+
+fn reader_mask(
+    circuit: &Circuit,
+    operators: &[(NodeId, &Node)],
+    readers: &Successors,
+    source: usize,
+) -> Result<Option<Vec<bool>>, Error> {
+    if readers[source].is_empty() {
+        return Ok(None);
+    }
+    let table = operators[source].1;
+    let row = circuit
+        .node(table.edge("originalRowType")?)
+        .expect("source row");
+    let mut used = vec![false; row.edges("fields")?.len()];
+    let mut pending: Vec<_> = readers[source].iter().map(|&(reader, _)| reader).collect();
+    while let Some(position) = pending.pop() {
+        let (_, reader) = operators[position];
+        match reader.operator_kind() {
+            Some(Op::Map | Op::MapIndex) => (),
+            Some(Op::Filter) => {
+                // A predicate only reads its condition, but passes the entire
+                // row on. Every consumer of its result must agree to narrow it.
+                pending.extend(readers[position].iter().map(|&(reader, _)| reader));
+            }
+            _ => return Ok(None),
+        }
+        if !read_columns(circuit, reader.edge("function")?, &mut used)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(used))
+}
+
+pub(super) fn mark_unused(
+    mut circuit: Circuit,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    if circuit
+        .root()
+        .data("metadata")
+        .and_then(|m| m["inputs"].as_array())
+        .is_none()
+    {
+        return Ok(circuit);
+    }
+    let readers = successors(&circuit, circuit.root_id())?;
+    let operators: Vec<_> = circuit.operators().collect();
+    let mut masks = Vec::new();
+    for (position, &(id, op)) in operators.iter().enumerate() {
+        if op.operator_kind() == Some(Op::SourceMultiset) {
+            if let Some(mask) = reader_mask(&circuit, &operators, &readers, position)? {
+                // Shared projections are inserted immediately after the source.
+                let first = match readers[position].as_slice() {
+                    [(reader, _)] => *reader,
+                    _ => position,
+                };
+                masks.push((first, (id, mask)));
+            }
+        }
+    }
+    masks.sort_unstable_by_key(|&(position, _)| position);
+    let masks = masks.into_iter().map(|(_, mask)| mask).collect();
+    for (table, column, position) in circuit.mark_unused_input_columns(masks)? {
+        warnings.push(SimplifyWarning {
+            position,
+            kind: "Unused column",
+            message: format!("Column '{column}' of table '{table}' is unused"),
+        });
+    }
+    Ok(circuit)
+}
