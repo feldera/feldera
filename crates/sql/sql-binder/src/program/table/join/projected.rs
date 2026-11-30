@@ -11,14 +11,16 @@ use feldera_sql_rel_model::{
     catalog::Name, literals::LiteralValue, program::Program, relation_properties::JoinKind,
 };
 
-pub(super) struct ProjectedCondition {
+pub(super) struct ProjectedCondition<'a> {
+    inputs: [&'a Input; 2],
     side: usize,
     value: ProjectValue,
     filters_input: bool,
 }
 
-impl ProjectedCondition {
-    pub(super) fn from_on(condition: &Condition, left_width: usize) -> Option<Self> {
+impl<'a> ProjectedCondition<'a> {
+    pub(super) fn from_on(condition: &Condition, inputs: [&'a Input; 2]) -> Option<Self> {
+        let left_width = inputs[0].columns.len();
         // For equality Calcite considers its operands separately. For AND
         // it considers only equality conjuncts as new join keys.
         let projectable = |value: &ProjectValue| {
@@ -38,6 +40,7 @@ impl ProjectedCondition {
             && projectable(value)
         {
             return Some(Self {
+                inputs,
                 side: filter.side,
                 value: value.clone(),
                 filters_input: true,
@@ -61,6 +64,7 @@ impl ProjectedCondition {
             _ => return None,
         };
         Some(Self {
+            inputs,
             side,
             value,
             filters_input: false,
@@ -71,19 +75,19 @@ impl ProjectedCondition {
         self,
         program: &mut Program,
         relations: [u32; 2],
-        inputs: [&Input; 2],
         fields: &[Field<'_>],
         declared: JoinKind,
         reduced: JoinKind,
+        context: &mut super::super::QueryContext,
     ) -> Result<(u32, TypeId), Failure> {
-        let physical = super::reduced_fields(fields, inputs[0].columns.len(), reduced);
+        let physical = super::reduced_fields(fields, self.inputs[0].columns.len(), reduced);
         let selection = super::selection::Selection {
             sql: None,
             filters: vec![],
             kind: reduced,
         };
         let (join, row) =
-            self.append(program, relations, inputs, &physical, reduced, &selection)?;
+            self.append(program, relations, &physical, reduced, &selection, context)?;
         Ok(if declared == reduced {
             (join, row)
         } else {
@@ -95,11 +99,12 @@ impl ProjectedCondition {
         self,
         program: &mut Program,
         mut relations: [u32; 2],
-        inputs: [&Input; 2],
         fields: &[Field<'_>],
         declared: JoinKind,
         selection: &super::selection::Selection,
+        context: &mut super::super::QueryContext,
     ) -> Result<(u32, TypeId), Failure> {
+        let inputs = self.inputs;
         let input = inputs[self.side];
         let ty = self.value.ty();
         let extra = TableColumn {
@@ -146,7 +151,7 @@ impl ProjectedCondition {
             );
         }
         for filter in &selection.filters {
-            filter.attach(program, &mut relations);
+            filter.attach(program, &mut relations, context);
         }
         let left_width = inputs[0].columns.len();
         let index = if self.side == 0 {

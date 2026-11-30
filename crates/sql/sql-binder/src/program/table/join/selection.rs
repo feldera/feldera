@@ -7,7 +7,7 @@ use crate::{
     program::{
         graph::{ProjectInput, append_filter_on},
         source::DeclarationTokens,
-        table::{Projection, constants, filter},
+        table::{Projection, QueryContext, constants, filter},
     },
     unsupported,
 };
@@ -276,14 +276,30 @@ impl JoinFilter {
             && matches!(self.predicate, filter::Predicate::Expression { .. })
     }
 
-    pub(super) fn attach(&self, program: &mut Program, inputs: &mut [u32; 2]) {
-        inputs[self.side] = self.attach_to_input(program, inputs[self.side]);
+    pub(super) fn attach(
+        &self,
+        program: &mut Program,
+        inputs: &mut [u32; 2],
+        context: &mut QueryContext,
+    ) {
+        inputs[self.side] = self.attach_to_input(program, inputs[self.side], context);
     }
 
-    pub(super) fn attach_to_input(&self, program: &mut Program, input: u32) -> u32 {
+    pub(super) fn attach_to_input(
+        &self,
+        program: &mut Program,
+        input: u32,
+        context: &mut QueryContext,
+    ) -> u32 {
         if self.placement == Placement::Input
             && let filter::Predicate::Expression { value, .. } = &self.predicate
         {
+            if let Some(project) =
+                crate::program::graph::filter_window_columns(program, input, value)
+            {
+                context.discarded_inputs.insert(input);
+                return project;
+            }
             let row = program.producers.relations[input as usize].row;
             append_filter_on(program, input, row, value)
         } else {

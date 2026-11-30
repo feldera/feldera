@@ -25,6 +25,28 @@ fn invoke_with_args(args: &[&str], source: &str) -> Output {
 }
 
 #[test]
+fn a_join_filters_the_window_before_projecting_away_its_sort_key() {
+    let sql = "CREATE TABLE orders(k INT, x BIGINT, y BIGINT);
+        CREATE TABLE accepted(k INT);
+        CREATE VIEW v AS SELECT s.k, s.x FROM
+          (SELECT o.*, ROW_NUMBER() OVER(PARTITION BY o.k ORDER BY COALESCE(o.y, -1) DESC) AS rn
+           FROM orders o) s JOIN accepted a ON a.k = s.k WHERE s.rn = 1;";
+    let output = invoke("--emit-plan", sql);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let relations = plan["v"]["rels"].as_array().unwrap();
+    let window = &relations[2];
+    let filter = &relations[3];
+    let project = &relations[4];
+    assert_eq!(window["relOp"], "LogicalWindow");
+    assert_eq!(filter["relOp"], "LogicalFilter");
+    assert_eq!(filter["inputs"][0], window["id"]);
+    assert_eq!(project["inputs"][0], filter["id"]);
+    assert_eq!(project["fields"], serde_json::json!(["k", "x", "y", "rn"]));
+    assert_eq!(relations[6]["inputs"][0], project["id"]);
+}
+
+#[test]
 fn emits_a_batch_circuit_with_sql_and_external_functions() {
     let sql = "CREATE FUNCTION bump(x INT) RETURNS INT AS x + 1;
                CREATE FUNCTION adjust(x INT) RETURNS INT;

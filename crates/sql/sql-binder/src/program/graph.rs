@@ -529,6 +529,74 @@ pub(super) fn append_filter_on(
     relation
 }
 
+/// A rank projection can hide computed sort keys or move the rank column.
+/// Evaluate the predicate against the window's original row, then restore
+/// the projected names and column order for the join.
+pub(super) fn filter_window_columns(
+    program: &mut Program,
+    project: u32,
+    predicate: &ProjectValue,
+) -> Option<u32> {
+    let index = project as usize;
+    let producer = &program.producers.relations[index];
+    if producer.form != RelationForm::LogicalProject {
+        return None;
+    }
+    let &[window] = producer.inputs.as_slice() else {
+        return None;
+    };
+    let window = &program.producers.relations[window as usize];
+    if window.form != RelationForm::LogicalWindow {
+        return None;
+    }
+    let row = window.row;
+    let site = &program.expressions.relation_uses[index];
+    let columns = &site.roots;
+    if !columns.iter().all(|id| {
+        matches!(
+            program.expressions.expressions[id.0 as usize].kind,
+            ObjectKind::InputRef { .. }
+        )
+    }) {
+        return None;
+    }
+    let columns = columns.clone();
+    let environment = site.environment;
+    let filter = InputProducer {
+        form: RelationForm::LogicalFilter,
+        row,
+        inputs: producer.inputs.clone(),
+        constants: Vec::new(),
+    };
+    // Other readers may still need the unfiltered projection.
+    let mut projection = producer.clone();
+    let properties = program.properties.relations[index].clone();
+    let root = compose_expression(program, predicate, &columns);
+    let filtered = program.table.relations;
+    append_relation(
+        program,
+        filter,
+        Properties::Filter {
+            variables: Vec::new(),
+        },
+        environment,
+        vec![root],
+        Vec::new(),
+    );
+    projection.inputs = vec![filtered];
+    let (_, environment) = table_input(program, row, &projection.inputs);
+    let result = program.table.relations;
+    append_relation(
+        program,
+        projection,
+        properties.fields,
+        environment,
+        columns,
+        properties.metadata.hints,
+    );
+    Some(result)
+}
+
 pub(super) fn append_aggregate(
     program: &mut Program,
     output_row: TypeId,

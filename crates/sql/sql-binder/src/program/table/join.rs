@@ -382,7 +382,7 @@ fn bind_pair(
     let left_width = inputs[0].columns.len();
     let projected_on = |on: &condition::Condition| {
         (optimize && join_expr.is_some() && !cartesian)
-            .then(|| projected::ProjectedCondition::from_on(on, left_width))
+            .then(|| projected::ProjectedCondition::from_on(on, inputs))
             .flatten()
     };
     // A standalone ON expression can be projected before WHERE reduces the
@@ -470,10 +470,9 @@ fn bind_pair(
         // row. A project reading only that row can use the scan directly.
         right.discard(context);
         let scan = left.scan(program, false, context)?;
-        let input = selection
-            .filters
-            .iter()
-            .fold(scan, |input, filter| filter.attach_to_input(program, input));
+        let input = selection.filters.iter().fold(scan, |input, filter| {
+            filter.attach_to_input(program, input, context)
+        });
         let row = projected_row(program, &output);
         append_project_on(
             program,
@@ -496,29 +495,29 @@ fn bind_pair(
             relations.swap(0, 1);
         }
         for filter in &condition.filters {
-            filter.attach(program, &mut relations);
+            filter.attach(program, &mut relations, context);
         }
         let (relation, row) = if let Some(project) = early_project {
             project.append(
                 program,
                 relations,
-                inputs,
                 &fields,
                 physical_kind,
                 &selection,
+                context,
             )?
         } else {
             for filter in &selection.filters {
-                filter.attach(program, &mut relations);
+                filter.attach(program, &mut relations, context);
             }
             let (relation, row) = if let Some(project) = projected_on(&condition) {
                 project.append_after_reduction(
                     program,
                     relations,
-                    inputs,
                     &fields,
                     physical_kind,
                     reduced,
+                    context,
                 )?
             } else if optimize
                 && let Some(join) = computed_keys::project(
