@@ -173,6 +173,28 @@ fn resolves_dense_and_sparse_ids_in_their_own_namespace() {
 }
 
 #[test]
+fn coalescing_relocates_sparse_inner_ids_and_keeps_the_outer_namespace_separate() {
+    let last = u64::MAX;
+    let raw = json!({"class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[
+        {"class":"DBSPMapOperator","id":1,"inputs":[],"outputType":{"class":"DBSPTypeZSet","id":1}},
+        {"class":"DBSPMapOperator","id":last,"inputs":[],"outputType":{"class":"DBSPTypeZSet","id":last}},
+        {"class":"DBSPMapOperator","id":2,"inputs":[{"operator":{"node":last},"outputNumber":0}],
+         "outputType":{"node":last}}
+    ]});
+    let result = Circuit::from_json(raw)
+        .unwrap()
+        .coalesce_operators(&[(NodeId::Outer(last), NodeId::Outer(1))].into())
+        .unwrap();
+    let reader = &result.to_json()["allOperators"][1];
+    assert_eq!(reader["inputs"][0]["operator"]["node"], 1);
+    assert_eq!(
+        reader["outputType"],
+        json!({"class":"DBSPTypeZSet","id":last})
+    );
+    assert!(result.node(NodeId::Outer(last)).is_none());
+}
+
+#[test]
 fn preserves_schema_key_order_embedded_by_the_classic_rust_writer() {
     let schema = r#"{"name":"readings","case_sensitive":false,"fields":[],"foreign_keys":[]}"#;
     let raw: Value = serde_json::from_str(&format!(

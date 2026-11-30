@@ -78,7 +78,7 @@ impl Circuit {
             );
         }
         let mut removed = 0;
-        for parent in self.nodes.values() {
+        for (_, parent) in self.nodes.range(NodeId::Outer(0)..=NodeId::Outer(u64::MAX)) {
             let Some(Field::Array(body)) = parent.field("allOperators") else {
                 continue;
             };
@@ -195,12 +195,16 @@ impl CircuitEditor {
             circuit: self.circuit(),
             aliases,
             inherited_types,
-            emitted: HashSet::with_capacity(self.circuit().nodes.len()),
+            emitted: EmittedNodes::new(&self.circuit().nodes),
             changes: Vec::new(),
             inline_nodes: BTreeMap::new(),
             origins: OriginDefinitions::default(),
         };
-        for node in self.circuit().nodes.values() {
+        for (_, node) in self
+            .circuit()
+            .nodes
+            .range(NodeId::Outer(0)..=NodeId::Outer(u64::MAX))
+        {
             if let Some(Field::Data(origin)) = node.field("provenance") {
                 writer.origins.collect(origin)?;
             }
@@ -212,15 +216,15 @@ impl CircuitEditor {
             inline_nodes,
             ..
         } = writer;
-        if let Some(id) = inline_nodes.keys().find(|id| emitted.contains(id)) {
+        if let Some(id) = inline_nodes.keys().find(|id| emitted.contains(**id)) {
             return Err(Error(format!("duplicate circuit node {id:?}")));
         }
         // Edges were visited in wire order. Keep reachable nodes in their
         // original arena and replace only nodes whose definition sites moved.
         let original = self.circuit;
         let mut nodes = std::sync::Arc::unwrap_or_clone(original.nodes.0);
-        if emitted.len() != nodes.len() {
-            nodes.retain(|id, _| emitted.contains(id));
+        if emitted.count != nodes.len() {
+            nodes.retain(|id, _| emitted.contains(*id));
         }
         for (id, replacement) in changes {
             *nodes.get_mut(&id).expect("visited arena node") = replacement;
@@ -453,11 +457,52 @@ fn chain_only_filters(node: &Node) -> Result<bool, Error> {
         .all(|kind| matches!(kind, Field::Data(k) if k == "Filter")))
 }
 
+/// Record first-use placement separately for outer and inner IDs, which can
+/// have the same numeric value. Sparse checkpoint IDs retain their full range.
+struct EmittedNodes {
+    inner: Option<wire::IdBitmap>,
+    outer: Option<wire::IdBitmap>,
+    sparse: HashSet<NodeId>,
+    count: usize,
+}
+
+impl EmittedNodes {
+    fn new(nodes: &wire::Arena) -> Self {
+        Self {
+            inner: wire::IdBitmap::empty(nodes, NodeId::Inner(0)..=NodeId::Inner(u64::MAX)),
+            outer: wire::IdBitmap::empty(nodes, NodeId::Outer(0)..=NodeId::Outer(u64::MAX)),
+            sparse: HashSet::new(),
+            count: 0,
+        }
+    }
+
+    fn insert(&mut self, id: NodeId) -> bool {
+        let bitmap = match id {
+            NodeId::Inner(_) => &mut self.inner,
+            NodeId::Outer(_) => &mut self.outer,
+        };
+        let inserted = bitmap
+            .as_mut()
+            .and_then(|b| b.insert(id.number()))
+            .unwrap_or_else(|| self.sparse.insert(id));
+        self.count += usize::from(inserted);
+        inserted
+    }
+
+    fn contains(&self, id: NodeId) -> bool {
+        let bitmap = match id {
+            NodeId::Inner(_) => &self.inner,
+            NodeId::Outer(_) => &self.outer,
+        };
+        bitmap.as_ref().is_some_and(|b| b.contains(id.number())) || self.sparse.contains(&id)
+    }
+}
+
 struct Writer<'a> {
     circuit: &'a Circuit,
     aliases: &'a BTreeMap<NodeId, Replacement>,
     inherited_types: BTreeMap<NodeId, NodeId>,
-    emitted: HashSet<NodeId>,
+    emitted: EmittedNodes,
     changes: Vec<(NodeId, Node)>,
     inline_nodes: BTreeMap<NodeId, Node>,
     origins: OriginDefinitions<'a>,
@@ -468,7 +513,10 @@ impl Writer<'_> {
     /// so a rewrite does not materialize another complete wire document.
     fn node(&mut self, id: NodeId, depth: usize) -> Result<Field, Error> {
         wire::check_depth(depth)?;
-        let id = self.aliases.get(&id).map_or(id, |r| r.operator());
+        let id = match id {
+            NodeId::Outer(_) => self.aliases.get(&id).map_or(id, |r| r.operator()),
+            NodeId::Inner(_) => id,
+        };
         // Expression edges link arena nodes. Follow long chains on the heap
         // without counting them as nested fields of a single wire object.
         if depth >= 48 && matches!(id, NodeId::Inner(_)) {

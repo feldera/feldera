@@ -12,15 +12,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) type Arena = BTreeMap<NodeId, Node>;
 
-/// A bitmap for one node namespace during whole-circuit validation. For widely
-/// spaced IDs, use the arena directly rather than allocating for the gaps.
-struct IdBitmap {
+/// A compact set for one node namespace. Sparse arenas use a lookup per ID
+/// instead of allocating a bitmap for the gaps.
+pub(super) struct IdBitmap {
     first_word: u64,
     words: Vec<u64>,
 }
 
 impl IdBitmap {
-    fn from_range(nodes: &Arena, range: std::ops::RangeInclusive<NodeId>) -> Option<Self> {
+    pub(super) fn empty(nodes: &Arena, range: std::ops::RangeInclusive<NodeId>) -> Option<Self> {
         let ids = nodes.range(range);
         let first_word = ids.clone().next()?.0.number() / 64;
         let last_word = ids.clone().next_back()?.0.number() / 64;
@@ -28,15 +28,31 @@ impl IdBitmap {
         if len > nodes.len() {
             return None;
         }
-        let mut words = vec![0; len];
-        for (id, _) in ids {
-            let n = id.number();
-            words[(n / 64 - first_word) as usize] |= 1 << (n % 64);
-        }
-        Some(Self { first_word, words })
+        Some(Self {
+            first_word,
+            words: vec![0; len],
+        })
     }
 
-    fn contains(&self, number: u64) -> bool {
+    fn from_range(nodes: &Arena, range: std::ops::RangeInclusive<NodeId>) -> Option<Self> {
+        let mut bitmap = Self::empty(nodes, range.clone())?;
+        for (id, _) in nodes.range(range) {
+            bitmap.insert(id.number());
+        }
+        Some(bitmap)
+    }
+
+    /// Return whether this ID was newly inserted, or None outside the covered range.
+    pub(super) fn insert(&mut self, number: u64) -> Option<bool> {
+        let i = usize::try_from((number / 64).checked_sub(self.first_word)?).ok()?;
+        let word = self.words.get_mut(i)?;
+        let mask = 1 << (number % 64);
+        let new = *word & mask == 0;
+        *word |= mask;
+        Some(new)
+    }
+
+    pub(super) fn contains(&self, number: u64) -> bool {
         (number / 64)
             .checked_sub(self.first_word)
             .and_then(|i| usize::try_from(i).ok())
