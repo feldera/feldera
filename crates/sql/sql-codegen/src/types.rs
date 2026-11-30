@@ -64,6 +64,7 @@ pub(super) fn rust_type(circuit: &Circuit, id: NodeId) -> Result<String, Error> 
         | TypeKind::Map
         | TypeKind::Result
         | TypeKind::User
+        | TypeKind::TypedBox
         | TypeKind::Option
         | TypeKind::Semigroup
         | TypeKind::Vec

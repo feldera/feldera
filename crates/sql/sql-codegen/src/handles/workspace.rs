@@ -51,6 +51,7 @@ pub fn compile_with_report(
     // bodies from separately bound views share one monomorphization.
     let circuit = feldera_sql_opt::share_projection_expressions(circuit, &mut next)?;
     let circuit = feldera_sql_opt::canonicalize_names(circuit, &mut next)?;
+    let circuit = crate::statics::hoist_literals(circuit)?;
     let (circuit, facts) = crate::annotate_stream_ids(circuit, crate::HashProfile::Classic)?;
     let mut edit = CircuitEditor::new(circuit);
     let functions = udf::write_sql_functions(&mut edit, &mut next)?;

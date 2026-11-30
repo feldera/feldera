@@ -90,12 +90,7 @@ pub fn optimize_gen2(
     let circuit = crate::cse::share_for_emission(circuit, next)?;
     let circuit =
         crate::fanout::clone_total_filters(circuit, next, super::map_inputs::total_projection)?;
-    let circuit = if crate::chain_readers(&circuit)?.is_empty() {
-        circuit
-    } else {
-        let circuit = crate::optimize_chains(circuit, next)?;
-        crate::implement_chains(circuit, next)?
-    };
+    let circuit = super::fuse_unary_chains(circuit, next)?;
     let circuit = super::join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)?;
     let circuit = lower_functions(circuit, next, true, &mut warnings)?;
     let (circuit, initializers) = crate::expand_metadata_casts_with_warnings(circuit, next)?;

@@ -17,6 +17,8 @@ pub(crate) enum Step {
     Alias(usize),
     Map(usize, u32),
     Filter(usize, u32),
+    FilterMap(usize, u32),
+    FlatMap(usize, u32),
     Join(usize, usize, u32),
     Distinct(usize),
     Sum(Vec<usize>),
@@ -85,6 +87,13 @@ pub(crate) fn lower(
                     (Op::View | Op::Noop, [i]) => Step::Alias(*i),
                     (Op::Map | Op::MapIndex | Op::Deindex, [i]) => Step::Map(*i, kernel(f()?)?),
                     (Op::Filter, [i]) => Step::Filter(*i, kernel(f()?)?),
+                    (Op::FlatMap | Op::FlatMapIndex, [i]) => {
+                        if crate::circuit::returns_optional_row(c, n)? {
+                            Step::FilterMap(*i, kernel(f()?)?)
+                        } else {
+                            Step::FlatMap(*i, kernel(f()?)?)
+                        }
+                    }
                     (Op::Join, [l, r]) => Step::Join(*l, *r, kernel(f()?)?),
                     (Op::Distinct, [i]) => Step::Distinct(*i),
                     (Op::Sum, [_, ..]) => Step::Sum(inputs),

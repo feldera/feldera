@@ -38,6 +38,14 @@ struct Encoder<'a> {
     inner: HashMap<NodeId, Option<String>>,
 }
 
+pub(super) fn render_initializer(
+    edit: &CircuitEditor,
+    id: NodeId,
+    out: &mut String,
+) -> Result<bool, Error> {
+    expression::render(edit, id, 0, out)
+}
+
 impl Encoder<'_> {
     fn inner_hash(&mut self, id: NodeId) -> Result<Option<String>, Error> {
         if let Some(hash) = self.inner.get(&id) {
@@ -174,6 +182,7 @@ impl Encoder<'_> {
             }
             Op::Aggregate | Op::StreamAggregate => &["aggregate", "outputType", "function"],
             Op::AggregateLinearPostprocess => &["outputType", "function", "postProcess"],
+            Op::Waterline => &["outputType", "function", "init", "extractTs"],
             Op::ChainAggregate => &["outputType", "function", "init"],
             Op::RowNumber => &["outputType", "function", "outputProducer"],
             Op::IndexedTopK => &[
@@ -199,6 +208,9 @@ impl Encoder<'_> {
             | Op::IncrementalConstant
             | Op::Constant
             | Op::Sum
+            | Op::AtomicSum
+            | Op::Apply
+            | Op::Window
             | Op::Subtract
             | Op::Negate
             | Op::Delta
@@ -270,6 +282,15 @@ impl Encoder<'_> {
                     .ok_or_else(|| Error::new("missing TopK numbering"))?
                     .clone(),
             );
+        }
+        if kind == Op::Window {
+            for key in ["lowerInclusive", "upperInclusive", "lowerUnbounded"] {
+                let flag = op
+                    .data(key)
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| Error::new(format!("missing window flag {key}")))?;
+                suffix.insert(key.into(), flag.into());
+            }
         }
         let ports = || op.inputs().chain(site.feedback);
         let local = self.local_inputs(ports())?.map(|inputs| {

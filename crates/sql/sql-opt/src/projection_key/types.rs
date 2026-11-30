@@ -206,7 +206,14 @@ pub fn display_type(circuit: &Circuit, id: NodeId) -> Result<Option<String>, Err
             "IndexedWSet".into(),
             vec![node.edge("keyType")?, node.edge("elementType")?],
         ),
-        Ty::Array | Ty::Map | Ty::Option | Ty::User | Ty::Vec | Ty::Result | Ty::SqlResult => {
+        Ty::Array
+        | Ty::Map
+        | Ty::Option
+        | Ty::User
+        | Ty::TypedBox
+        | Ty::Vec
+        | Ty::Result
+        | Ty::SqlResult => {
             let Some(name) = string(node, "name") else {
                 return Ok(None);
             };

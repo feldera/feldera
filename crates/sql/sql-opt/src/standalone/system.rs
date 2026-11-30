@@ -4,8 +4,7 @@ use crate::{
     table_clock, ClockConsumer, ClockJoinInputs, ClockProjection, ClockRewrite,
 };
 use feldera_sql_ir::{
-    Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op, OutputPort, StreamKind,
-    TypeKind,
+    Circuit, CircuitEditor, Error, Field, NodeId, OperatorKind as Op, OutputPort, TypeKind,
 };
 use std::collections::BTreeMap;
 
@@ -31,6 +30,7 @@ pub(super) fn system_inputs(
     let root = circuit.root_id();
     let mut clock = None;
     let mut error_table = None;
+    let mut error_view = None;
     let mut consumers = Vec::new();
     for (id, node) in circuit.operators() {
         if node.operator_kind() == Some(Op::SourceMultiset) {
@@ -39,6 +39,10 @@ pub(super) fn system_inputs(
                 "feldera_error_table" => error_table = Some(id),
                 _ => {}
             }
+        }
+        if node.operator_kind() == Some(Op::View) && node.relation_name("viewName")? == "error_view"
+        {
+            error_view = Some(id);
         }
         if let Some(function) = node.field("function").and_then(Field::node_id) {
             if contains_now(&circuit, &[function])? {
@@ -50,11 +54,28 @@ pub(super) fn system_inputs(
         circuit.remove_input_schema("feldera_error_table")?;
     }
     let mut edit = CircuitEditor::new(circuit);
+    let mut replacements = BTreeMap::new();
     if let Some(table) = error_table {
-        edit.replace_with_empty_stream(table, StreamKind::Collection)?;
+        // The compiler creates the empty error stream at the system view. The
+        // synthetic table's origin includes the SQL positions of its readers.
+        let output = edit.node(table)?.edge("outputType")?;
+        let row = edit.type_id(edit.node(output)?.edge("elementType")?)?;
+        let empty = edit.empty_zset(row)?;
+        let constant = edit.append_operator(
+            root,
+            error_view.unwrap_or(table),
+            Op::Constant,
+            &[],
+            [
+                ("outputType", Field::Reference(output)),
+                ("function", Field::Reference(empty.into())),
+            ],
+        )?;
+        edit.place_before(root, constant, table)?;
+        replacements.insert(table, port(constant));
     }
     if consumers.is_empty() {
-        let circuit = edit.finish()?;
+        let circuit = edit.finish_forwarding(&replacements)?.circuit;
         if let Some(clock) = clock.filter(|_| all_tables) {
             if !circuit
                 .operators()
@@ -94,7 +115,6 @@ pub(super) fn system_inputs(
     )?;
     let mut insertions = BTreeMap::new();
     insertions.insert(table, start..body(&edit)?.len());
-    let mut replacements = BTreeMap::new();
     for (site, function) in consumers {
         let operator = edit.node(site)?;
         let consumer = match operator.operator_kind() {

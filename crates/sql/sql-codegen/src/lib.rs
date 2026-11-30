@@ -11,6 +11,7 @@ pub use handles::{
 };
 pub use native_udf::native_udf_bindings;
 mod persistent_ids;
+mod statics;
 pub use persistent_ids::{annotate_stream_ids, HashProfile};
 mod table_ids;
 pub use table_ids::annotate_table_ids;
@@ -118,6 +119,7 @@ pub fn compile_rust_handles_with_profile(
     let circuit = feldera_sql_opt::lower_for_rust_handles(circuit, &mut next)?;
     let circuit = feldera_sql_opt::share_projection_expressions(circuit, &mut next)?;
     let circuit = feldera_sql_opt::canonicalize_names(circuit, &mut next)?;
+    let circuit = statics::hoist_literals(circuit)?;
     let (circuit, facts) = annotate_stream_ids(circuit, HashProfile::Classic)?;
     let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
     let declarations = udf::write_sql_functions(&mut editor, &mut next)?;

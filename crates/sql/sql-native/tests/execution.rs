@@ -34,16 +34,22 @@ fn machine_code_checks_sql_overflow_and_nulls() -> Result<()> {
         .operators
         .iter()
         .find_map(|op| match op.operation {
-            Operation::Map(k) => Some(k),
+            Operation::FilterMap(k) => Some(k),
             _ => None,
         })
         .unwrap();
-    let input = |k| Value::Row(vec![Value::Integer(k), Value::Null, Value::Bool(true)]);
+    let input = |k, flag| Value::Row(vec![Value::Integer(k), Value::Null, flag]);
     assert_eq!(
-        p.evaluate(kernel, &[input(41)])?,
+        p.evaluate(kernel, &[input(41, Value::Bool(true))])?,
         Value::Row(vec![Value::Integer(42), Value::Null])
     );
-    assert!(p.evaluate(kernel, &[input(i64::MAX)]).is_err());
+    assert_eq!(
+        p.evaluate(kernel, &[input(i64::MAX, Value::Null)])?,
+        Value::Null
+    );
+    assert!(p
+        .evaluate(kernel, &[input(i64::MAX, Value::Bool(true))])
+        .is_err());
     Ok(())
 }
 
@@ -178,7 +184,14 @@ fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
     let input = &ports.inputs["t"];
     let row = |v| Value::Row(vec![Value::Integer(1), v]);
     let expected = |lo, hi, total, n, present| {
-        Value::Row(vec![Value::Integer(1), lo, hi, total, Value::Integer(n), Value::Integer(present)])
+        Value::Row(vec![
+            Value::Integer(1),
+            lo,
+            hi,
+            total,
+            Value::Integer(n),
+            Value::Integer(present),
+        ])
     };
     let output = || {
         ports.outputs["v"]
@@ -189,7 +202,13 @@ fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
             .collect::<Vec<_>>()
     };
     let nulls = expected(Value::Null, Value::Null, Value::Null, 1, 0);
-    let balanced = expected(Value::Integer(-3), Value::Integer(3), Value::Integer(0), 3, 2);
+    let balanced = expected(
+        Value::Integer(-3),
+        Value::Integer(3),
+        Value::Integer(0),
+        3,
+        2,
+    );
     input.push(row(Value::Null), 1);
     circuit.transaction()?;
     assert_eq!(output(), [(nulls.clone(), 1)]);
@@ -214,8 +233,19 @@ fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
     input.push(row(Value::Integer(i64::MAX)), 2);
     input.push(row(Value::Integer(i64::MIN)), 1);
     circuit.transaction()?;
-    assert_eq!(output(), [(expected(Value::Integer(i64::MIN), Value::Integer(i64::MAX),
-        Value::Integer(i64::MAX - 1), 3, 3), 1)]);
+    assert_eq!(
+        output(),
+        [(
+            expected(
+                Value::Integer(i64::MIN),
+                Value::Integer(i64::MAX),
+                Value::Integer(i64::MAX - 1),
+                3,
+                3
+            ),
+            1
+        )]
+    );
     Ok(())
 }
 

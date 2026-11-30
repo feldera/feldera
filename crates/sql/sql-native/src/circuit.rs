@@ -60,6 +60,7 @@ pub enum Operation {
     MapIndex(u32),
     Filter(u32),
     FlatMap(u32),
+    FilterMap(u32),
     Join(u32),
     BalancedJoin(u32),
     StreamJoin(u32),
@@ -138,7 +139,13 @@ pub(super) fn lower(
             Op::View | Op::Noop => Operation::Alias,
             Op::Map | Op::Deindex => Operation::Map(function()?),
             Op::MapIndex => Operation::MapIndex(function()?),
-            Op::FlatMap => Operation::FlatMap(function()?),
+            Op::FlatMap | Op::FlatMapIndex => {
+                if returns_optional_row(c, n)? {
+                    Operation::FilterMap(function()?)
+                } else {
+                    Operation::FlatMap(function()?)
+                }
+            }
             Op::Filter => Operation::Filter(function()?),
             Op::Join | Op::JoinIndex if balanced => Operation::BalancedJoin(function()?),
             Op::Join | Op::JoinIndex => Operation::Join(function()?),
@@ -238,6 +245,23 @@ pub(super) fn lower(
         },
         kernels,
     ))
+}
+
+/// A fused predicate returns an optional row. UNNEST returns an iterator of rows.
+pub(super) fn returns_optional_row(c: &Circuit, op: &Node) -> Result<bool> {
+    use feldera_sql_ir::TypeKind as T;
+    let function = node(c, op.edge("function")?)?;
+    let signature = node(c, function.edge("type")?)?;
+    let result = node(c, signature.edge("resultType")?)?;
+    match result.inner_kind() {
+        Some(InnerKind::Type(T::Tuple | T::RawTuple))
+            if result.data("mayBeNull").and_then(|v| v.as_bool()) == Some(true) =>
+        {
+            Ok(true)
+        }
+        Some(InnerKind::Type(T::Any | T::Vec | T::Array)) => Ok(false),
+        _ => bail!("unsupported native flat-map result {}", result.class()),
+    }
 }
 
 fn lower_aggregate(

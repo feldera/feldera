@@ -106,6 +106,12 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                             Step::Alias(i) => children[*i].clone(),
                             Step::Map(i, k) => children[*i].map(project(p.clone(), *k)),
                             Step::Filter(i, k) => children[*i].filter(predicate(p.clone(), *k)),
+                            Step::FilterMap(i, k) => {
+                                children[*i].flat_map(optional_row(p.clone(), *k))
+                            }
+                            Step::FlatMap(i, k) => {
+                                children[*i].flat_map(row_sequence(p.clone(), *k))
+                            }
                             Step::Distinct(i) => children[*i].distinct(),
                             Step::Join(l, r, k) => children[*l].map_index(index_pair).join(
                                 &children[*r].map_index(index_pair),
@@ -120,14 +126,8 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
                     Ok(children[plan.output].clone())
                 })?
             }
-            FlatMap(k) => {
-                let k = *k;
-                unary()?.flat_map(move |v| match evaluate(&p, k, std::slice::from_ref(v)) {
-                    Value::Array(items) => items,
-                    Value::Null => Vec::new(),
-                    _ => panic!("native flat-map returned a scalar"),
-                })
-            }
+            FlatMap(k) => unary()?.flat_map(row_sequence(p, *k)),
+            FilterMap(k) => unary()?.flat_map(optional_row(p, *k)),
             Filter(k) => unary()?.filter(predicate(p, *k)),
             Join(k) | BalancedJoin(k) | StreamJoin(k) => {
                 let [l, r] = inputs.as_slice() else {
@@ -250,6 +250,20 @@ fn build(c: &RootCircuit, program: &Arc<Program>) -> Result<Ports> {
 
 fn project(p: Arc<Program>, k: u32) -> impl Fn(&Value) -> Value + Clone {
     move |row| evaluate(&p, k, std::slice::from_ref(row))
+}
+fn row_sequence(p: Arc<Program>, k: u32) -> impl Fn(&Value) -> Vec<Value> {
+    move |row| match evaluate(&p, k, std::slice::from_ref(row)) {
+        Value::Array(items) => items,
+        Value::Null => Vec::new(),
+        _ => panic!("native flat-map kernel {k} returned a scalar"),
+    }
+}
+fn optional_row(p: Arc<Program>, k: u32) -> impl Fn(&Value) -> Option<Value> {
+    move |row| match evaluate(&p, k, std::slice::from_ref(row)) {
+        row @ Value::Row(_) => Some(row),
+        Value::Null => None,
+        _ => panic!("native filter-map kernel {k} returned a scalar"),
+    }
 }
 fn predicate(p: Arc<Program>, k: u32) -> impl Fn(&Value) -> bool + Clone {
     move |row| evaluate(&p, k, std::slice::from_ref(row)) == Value::Bool(true)

@@ -125,6 +125,7 @@ pub enum Expr {
     Variable(u32),
     Let(Box<Expr>, Box<Expr>),
     Assign(u32, Box<Expr>),
+    Return(Box<Expr>),
     Sequence(Box<Expr>, Box<Expr>),
     Null,
     Bool(bool),
@@ -456,11 +457,31 @@ impl Lower<'_> {
                 Primitive::Unwrap(text(n, "message")?.into()),
                 vec![child("expression")?],
             ),
-            E::If => Expr::If(
-                Box::new(child("condition")?),
-                Box::new(child("positive")?),
-                Box::new(child("negative")?),
-            ),
+            E::If => {
+                let negative = match n.field("negative").and_then(|field| field.node_id()) {
+                    Some(id) => self.expr(id)?,
+                    None => {
+                        ensure!(
+                            matches!(
+                                node(self.circuit, n.edge("type")?)?.inner_kind(),
+                                Some(InnerKind::Type(T::Void))
+                            ),
+                            "value-producing native if requires an else branch"
+                        );
+                        Expr::Null
+                    }
+                };
+                Expr::If(
+                    Box::new(child("condition")?),
+                    Box::new(child("positive")?),
+                    Box::new(negative),
+                )
+            }
+            E::Return => Expr::Return(Box::new(
+                n.field("argument")
+                    .and_then(|field| field.node_id())
+                    .map_or(Ok(Expr::Null), |id| self.expr(id))?,
+            )),
             E::Unary => {
                 let op = match text(n, "opcode")? {
                     "INDICATOR" => {

@@ -125,9 +125,14 @@ fn optimize_classic(
         warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
     }
     let circuit = crate::remove_identity_operators(circuit, next)?;
+    let (circuit, pulled) =
+        crate::pull_filters::optimize_filters(circuit, next, map_inputs::total_projection)?;
+    warnings.extend(pulled);
+    let circuit = map_inputs::fuse(circuit, next, all_tables, &mut warnings)?;
     let circuit = join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)
         .map_err(|e| Error::new(e.to_string()))?;
     let circuit = crate::balance_joins(circuit, next)?;
+    let circuit = fuse_unary_chains(circuit, next)?;
     let circuit = lower_functions(circuit, next, false, &mut warnings)?;
     let circuit = crate::remove_views(circuit, crate::ViewRemoval::All, next)?;
     // Field pruning and scalar lowering can turn distinct maps into the same
@@ -138,6 +143,14 @@ fn optimize_classic(
         warnings.extend(crate::operator_hashes::identical_views(&circuit)?);
     }
     Ok((circuit, warnings))
+}
+
+fn fuse_unary_chains(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    if crate::chain_readers(&circuit)?.is_empty() {
+        return Ok(circuit);
+    }
+    let circuit = crate::optimize_chains(circuit, next)?;
+    crate::implement_chains(circuit, next)
 }
 
 fn constant_view_warnings(circuit: &Circuit) -> Result<Vec<SimplifyWarning>, Error> {

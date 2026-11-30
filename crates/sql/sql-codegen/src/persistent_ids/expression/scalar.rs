@@ -149,6 +149,8 @@ pub(super) fn render(
                     | "MUL_INTERVAL"
                     | "DIV"
                     | "MOD"
+                    | "AGG_MIN"
+                    | "AGG_MAX"
             ) {
                 return Ok(false);
             }
@@ -195,6 +197,7 @@ pub(super) fn render(
             match text(node, "opcode")? {
                 "NOT" => out.push_str("(!"),
                 "WRAP_BOOL" => out.push_str("wrap_bool("),
+                "TYPEDBOX" => out.push_str("TypedBox::new("),
                 "INDICATOR" => write!(
                     out,
                     "{}(",

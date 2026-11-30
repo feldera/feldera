@@ -252,7 +252,7 @@ fn grouped_counts_share_state_after_their_unused_input_columns_are_removed() {
 }
 
 #[test]
-fn classic_workspace_preserves_deployed_aggregate_and_array_ids() {
+fn classic_workspace_preserves_deployed_stream_ids() {
     fn word(bytes: &mut &[u8]) -> usize {
         let (word, rest) = bytes.split_first_chunk::<4>().unwrap();
         *bytes = rest;
@@ -263,6 +263,14 @@ fn classic_workspace_preserves_deployed_aggregate_and_array_ids() {
     // Each final ID depends on every upstream stream. Compare the IDs carried
     // into the runtime by the generated workspace with the direct Java graph.
     for (case, query, expected) in [
+        (
+            "fused-index",
+            "CREATE TABLE events(k INT, v INT) WITH ('append_only'='true');\n\
+             CREATE TABLE other(k INT, v INT);\n\
+             CREATE LOCAL VIEW filtered AS SELECT k FROM events WHERE v > 1;\n\
+             CREATE VIEW j AS SELECT f.k, COUNT(o.v) AS n FROM filtered f JOIN other o ON f.k=o.k GROUP BY f.k;",
+            "f7092e19be91573a2582295bc3c9ddd9165f525284affe1451d65fdb805bed8b",
+        ),
         (
             "aggregate",
             "CREATE TABLE t(k INT, v INT); CREATE VIEW vv AS SELECT k, ARRAY_AGG(v) AS a FROM t GROUP BY k;",
@@ -306,7 +314,7 @@ fn classic_workspace_preserves_deployed_aggregate_and_array_ids() {
         }
         assert!(ids.contains(&expected), "{case}: {ids:?}");
         let dataflow = read_json(&project.join("dataflow.json"));
-        assert_eq!(dataflow["sources"][0], query);
+        assert_eq!(dataflow["sources"], serde_json::json!(query.lines().collect::<Vec<_>>()));
         let mir = dataflow["mir"].as_object().unwrap();
         assert_eq!(mir.len(), ids.len());
         for (i, id) in ids.iter().enumerate() {

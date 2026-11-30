@@ -10,9 +10,10 @@ use feldera_sql_ir::{Circuit, Error, NodeId, OperatorKind as Op, OutputPort};
 use std::fmt::Write;
 
 const IMPORTS: &str = r#"use dbsp::{
-    DBSPHandle, Error, OutputHandle, Runtime, ZSetHandle,
+    DBSPHandle, Error, OutputHandle, Runtime, TypedBox, ZSetHandle,
     algebra::{Semigroup, DefaultSemigroup, UnimplementedSemigroup, MulByRef, AddByRef, HasZero},
     circuit::{Circuit as _, CircuitConfig, RootCircuit, StepSize, Stream},
+    dynamic::DynData,
     operator::{ConstantGenerator, IncrementalConstantGenerator, MinSemigroup, MaxSemigroup},
     typed_batch::SpineSnapshot, utils::*, zset,
 };
@@ -333,12 +334,13 @@ impl CircuitWriter<'_> {
                             format!("{}.stream_aggregate({})", unary()?, function()?)
                         }
                     }
-                    Op::Map | Op::MapIndex | Op::Filter | Op::FlatMap => {
+                    Op::Map | Op::MapIndex | Op::Filter | Op::FlatMap | Op::FlatMapIndex => {
                         let method = match kind {
                             Op::Map => "map",
                             Op::MapIndex => "map_index",
                             Op::Filter => "filter",
-                            _ => "flat_map",
+                            Op::FlatMap => "flat_map",
+                            _ => "flat_map_index",
                         };
                         format!("{}.{method}({})", unary()?, function()?)
                     }

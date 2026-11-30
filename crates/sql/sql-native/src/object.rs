@@ -149,6 +149,15 @@ impl Emitter<'_, '_> {
                 self.expr(first)?;
                 self.expr(second)?
             }
+            Expr::Return(result) => {
+                let result = self.expr(result)?;
+                self.f.ins().return_(&[result]);
+                // The enclosing expression can still emit its continuation. No
+                // control-flow edge from this return reaches that code.
+                let unreachable = self.f.create_block();
+                self.f.switch_to_block(unreachable);
+                self.constant(0)
+            }
             Expr::Null => self.constant(0),
             Expr::Bool(b) => self.constant(if *b { 2 } else { 1 }),
             Expr::Apply(op, args) => {

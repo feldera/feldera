@@ -246,6 +246,7 @@ pub(super) fn render(
     let child = |name: &str, depth, out: &mut String| render(edit, node.edge(name)?, depth, out);
     match kind {
         Expr::Closure => return closure(edit, id, depth, out),
+        Expr::Static => out.push_str(text(node, "name")?),
         Expr::Tuple | Expr::RawTuple => return tuple(edit, id, kind == Expr::RawTuple, depth, out),
         Expr::Array => return array(edit, id, depth, out),
         Expr::Block => return control::block(edit, node, depth, out),

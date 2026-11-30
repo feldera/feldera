@@ -474,11 +474,13 @@ impl Printer<'_> {
                         Ok(format!("{}_{operand}_({source})", op.to_ascii_lowercase()))
                     }
                     "WRAP_BOOL" => Ok(format!("wrap_bool({source})")),
+                    "TYPEDBOX" => Ok(format!("TypedBox::new({source})")),
                     "INDICATOR" => Ok(format!("{}({source})", indicator(self.circuit, ty_id)?)),
                     op => Err(Error::new(format!("unsupported Rust unary opcode {op}"))),
                 }
             }
             Expr::VariablePath => identifier(text(n, "variable")?),
+            Expr::Static => identifier(text(n, "name")?),
             Expr::Array => {
                 if n.field("data").is_none() {
                     return self.null_literal(ty_id);

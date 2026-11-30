@@ -22,6 +22,7 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
     let mut groups = BTreeSet::new();
     let mut star_joins = BTreeSet::new();
     let mut comparators = BTreeMap::new();
+    let mut statics = BTreeMap::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
@@ -37,6 +38,27 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
             ));
         }
         match n.inner_kind() {
+            Some(InnerKind::Expression(Expr::Static)) => {
+                let name = identifier(text(n, "name")?)?;
+                let ty = rust_type(c, n.edge("type")?)?;
+                let value =
+                    crate::expression::Printer::new(c).expression(n.edge("initializer")?)?;
+                let declaration = format!("pub static {name}: std::sync::LazyLock<{ty}> = std::sync::LazyLock::new(|| {value});");
+                match statics.entry(name) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(declaration);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry)
+                        if entry.get() != &declaration =>
+                    {
+                        return Err(Error::new(format!(
+                            "conflicting static initializers for {}",
+                            entry.key()
+                        )));
+                    }
+                    _ => {}
+                }
+            }
             Some(InnerKind::Type(TypeKind::Tuple)) => {
                 tuples.insert(n.edges("tupFields")?.len());
             }
@@ -71,6 +93,9 @@ pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
     }
     for (name, id) in comparators {
         comparator(&mut out, c, &name, id)?;
+    }
+    for declaration in statics.into_values() {
+        writeln!(out, "{declaration}").unwrap();
     }
     Ok(Declarations {
         source: out,
