@@ -12,6 +12,7 @@ use crate::{
     build_nested_operators, eliminate_dead_code, expand_aggregate_zero, incrementalize,
     remove_redundant_integrates, resolve_view_references, ViewResolution,
 };
+use feldera_sql_expr::SimplifyWarning;
 use feldera_sql_ir::{
     BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, NodeId, OperatorKind as Op,
     OutputPort, TypeKind,
@@ -79,6 +80,24 @@ pub fn lower_classic_circuit(
     next: &mut u64,
     all_tables: bool,
 ) -> Result<Circuit, Error> {
+    optimize_classic(circuit, next, all_tables, false).map(|(circuit, _)| circuit)
+}
+
+/// Produce the physical circuit and the warnings published by a catalog workspace.
+pub fn optimize_classic_workspace(
+    circuit: Circuit,
+    next: &mut u64,
+) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
+    optimize_classic(circuit, next, true, true)
+}
+
+fn optimize_classic(
+    circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+    report_warnings: bool,
+) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
+    let mut warnings = Vec::new();
     let circuit = nested_snapshot(circuit, next, all_tables)?;
     // Share the snapshot computations before incrementalization introduces
     // separate traces and integrals for each reader. Public sinks and
@@ -92,23 +111,58 @@ pub fn lower_classic_circuit(
     )?;
     let circuit = crate::sums::forward_unary_sums(circuit)?;
     let circuit = crate::cse::share_for_emission(circuit, next)?;
-    let circuit = narrow_snapshot_inputs(circuit, next, all_tables, &mut Vec::new())?;
-    let circuit = expand_aggregates(circuit, next, "t_0")?.circuit;
+    let circuit = narrow_snapshot_inputs(circuit, next, all_tables, &mut warnings)?;
+    let expanded = expand_aggregates(circuit, next, "t_0")?;
+    warnings.extend(expanded.warnings);
+    let circuit = expanded.circuit;
     let circuit = delta_streams(circuit, next, all_tables)?;
-    let circuit = map_inputs::fuse(circuit, next, all_tables, &mut Vec::new())?;
+    let circuit = map_inputs::fuse(circuit, next, all_tables, &mut warnings)?;
     let circuit = input_usage::trim_filters_after(circuit, next, &[Op::Join, Op::StarJoin])?;
-    let circuit = join_inputs::narrow(circuit, next, &mut Vec::new())?;
-    let circuit = topk::narrow(circuit, next, &mut Vec::new())?;
-    let circuit = input_usage::mark_unused(circuit, &mut Vec::new())?;
+    let circuit = join_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = topk::narrow(circuit, next, &mut warnings)?;
+    let circuit = input_usage::mark_unused(circuit, &mut warnings)?;
+    if report_warnings {
+        warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
+    }
     let circuit = crate::remove_identity_operators(circuit, next)?;
-    let circuit = join_inputs::fold_indexed_outputs(circuit, next, &mut Vec::new())
+    let circuit = join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)
         .map_err(|e| Error::new(e.to_string()))?;
     let circuit = crate::balance_joins(circuit, next)?;
-    let circuit = lower_functions(circuit, next, false, &mut Vec::new())?;
+    let circuit = lower_functions(circuit, next, false, &mut warnings)?;
     let circuit = crate::remove_views(circuit, crate::ViewRemoval::All, next)?;
     // Field pruning and scalar lowering can turn distinct maps into the same
     // operation on the same stream. Share them before assigning checkpoint IDs.
-    crate::cse::share_for_emission(circuit, next)
+    let circuit = crate::cse::share_for_emission(circuit, next)?;
+    if report_warnings {
+        warnings.extend(constant_view_warnings(&circuit)?);
+        warnings.extend(crate::operator_hashes::identical_views(&circuit)?);
+    }
+    Ok((circuit, warnings))
+}
+
+fn constant_view_warnings(circuit: &Circuit) -> Result<Vec<SimplifyWarning>, Error> {
+    let mut warnings = Vec::new();
+    let sinks = crate::constant_views(circuit, "error_view")?;
+    if !sinks.is_empty() {
+        let origins = circuit.provenance()?;
+        for sink in sinks {
+            let name = circuit
+                .node(sink)
+                .expect("constant sink")
+                .relation_name("viewName")?;
+            let position = origins
+                .operator_origin(sink)
+                .and_then(|id| origins.origin(id))
+                .map(|origin| origin.position)
+                .unwrap_or_default();
+            warnings.push(SimplifyWarning {
+                kind: "View is constant",
+                message: format!("View '{name}' does not depend on any input data"),
+                position,
+            });
+        }
+    }
+    Ok(warnings)
 }
 
 fn expand_aggregates(
@@ -161,6 +215,7 @@ pub fn share_projection_expressions(circuit: Circuit, next: &mut u64) -> Result<
 }
 
 fn nested_snapshot(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<Circuit, Error> {
+    let circuit = crate::error_consumers(&circuit, "feldera_error_table")?.apply(circuit)?;
     let circuit = crate::inline_udfs(circuit, next)?;
     let circuit = system::system_inputs(circuit, next, all_tables)?;
     let circuit = match resolve_view_references(&circuit)? {

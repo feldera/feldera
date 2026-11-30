@@ -11,7 +11,7 @@ use std::{
 /// Keep just these parts of the checkpoint during physical optimization.
 pub(super) struct Dataflow {
     plan: Value,
-    lines: Value,
+    pub(super) lines: Value,
 }
 
 impl Dataflow {

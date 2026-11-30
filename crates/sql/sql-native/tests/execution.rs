@@ -167,7 +167,7 @@ fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
     let program = build(
         "CREATE TABLE t(k INT NOT NULL, v BIGINT);
          CREATE VIEW v AS SELECT k, MIN(v) AS lo, MAX(v) AS hi, SUM(v) AS total,
-         COUNT(*) AS n FROM t GROUP BY k;",
+         COUNT(*) AS n, COUNT(v) AS present FROM t GROUP BY k;",
     )?;
     assert!(program
         .plan()
@@ -177,8 +177,9 @@ fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
     let (mut circuit, ports) = feldera_sql_native::engine::start(program, 2usize.into())?;
     let input = &ports.inputs["t"];
     let row = |v| Value::Row(vec![Value::Integer(1), v]);
-    let expected =
-        |lo, hi, total, n| Value::Row(vec![Value::Integer(1), lo, hi, total, Value::Integer(n)]);
+    let expected = |lo, hi, total, n, present| {
+        Value::Row(vec![Value::Integer(1), lo, hi, total, Value::Integer(n), Value::Integer(present)])
+    };
     let output = || {
         ports.outputs["v"]
             .concat()
@@ -187,8 +188,8 @@ fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
             .map(|(v, (), w)| (v, w))
             .collect::<Vec<_>>()
     };
-    let nulls = expected(Value::Null, Value::Null, Value::Null, 1);
-    let balanced = expected(Value::Integer(-3), Value::Integer(3), Value::Integer(0), 3);
+    let nulls = expected(Value::Null, Value::Null, Value::Null, 1, 0);
+    let balanced = expected(Value::Integer(-3), Value::Integer(3), Value::Integer(0), 3, 2);
     input.push(row(Value::Null), 1);
     circuit.transaction()?;
     assert_eq!(output(), [(nulls.clone(), 1)]);
@@ -214,7 +215,7 @@ fn linear_sum_and_nullable_extrema_retract_independently() -> Result<()> {
     input.push(row(Value::Integer(i64::MIN)), 1);
     circuit.transaction()?;
     assert_eq!(output(), [(expected(Value::Integer(i64::MIN), Value::Integer(i64::MAX),
-        Value::Integer(i64::MAX - 1), 3), 1)]);
+        Value::Integer(i64::MAX - 1), 3, 3), 1)]);
     Ok(())
 }
 

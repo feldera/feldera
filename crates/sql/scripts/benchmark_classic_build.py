@@ -53,7 +53,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
     if template is None:
         # The standalone compiler publishes its profiler files beside Cargo.toml.
         # Only copy build inputs. A WORKER report can be hundreds of megabytes.
-        shutil.copytree(artifacts / "rust", project, ignore=shutil.ignore_patterns("dataflow.json", "schema.json"))
+        shutil.copytree(artifacts / "rust", project, ignore=shutil.ignore_patterns("dataflow.json", "schema.json", "diagnostics.json"))
         shutil.copyfile(TEMPLATE.parents[1] / "Cargo.lock", project / "Cargo.lock")
         # The manager seeds a fresh workspace with the runtime lock. Cargo adds
         # the generated, query-specific packages when resolving the workspace.

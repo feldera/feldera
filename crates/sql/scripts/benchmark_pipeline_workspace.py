@@ -10,7 +10,8 @@ import shutil
 import subprocess
 
 from benchmark_classic_build import build
-from benchmark_json import compare_dataflow, dataflow_counts, DataflowDifference
+from benchmark_bound_gen2 import replay_diagnostic
+from benchmark_json import compare_dataflow, compare_diagnostics, dataflow_counts, DataflowDifference
 from benchmark_native_pipeline import build_native, replay_native
 from benchmark_rust_handles import timed
 from compile_bound_gen2 import CompilationProfile
@@ -34,7 +35,8 @@ def measure(args, side, trial):
     if side == "java":
         project = profile.circuit_output(artifacts)
         schema = artifacts / "schema.json"
-        report = ["--dataflow", artifacts / "dataflow.json"] if args.backend == "rust-workspace" else []
+        report = (["--dataflow", artifacts / "dataflow.json", "--errors", artifacts / "diagnostics.json"]
+                  if args.backend == "rust-workspace" else [])
         command = [args.java, *args.jvm_arg, "-cp", args.classpath, "org.dbsp.sqlCompiler.CompilerMain",
                    *profile.flags(rust=False), "--js", schema, *report, "-o", project, args.source]
     else:
@@ -124,6 +126,8 @@ def benchmark(args):
         result = {"order": order, "builds": builds}
         if not native:
             result["plans"] = compare_workspace_plans(trial)
+            compare_diagnostics(trial / "java/diagnostics.json", trial / "rust/rust/diagnostics.json",
+                                replay_diagnostic)
         if not native and builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
             raise ValueError(f"Runtime package versions or features differ. See {trial}")
         if schemas["java"] != schemas[candidate]:

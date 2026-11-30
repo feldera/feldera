@@ -1,6 +1,6 @@
 use crate::{dataflow::Dataflow, diagnostics, write_json};
 use feldera_sql_ir::Circuit;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     error::Error,
     fs::{self, File},
@@ -56,24 +56,13 @@ pub(super) fn compile(
     let (graph, warnings) = feldera_sql_opt::optimize_gen2(graph, &mut next, weight)?;
     let (graph, _) =
         feldera_sql_codegen::annotate_stream_ids(graph, feldera_sql_codegen::HashProfile::Gen2)?;
-    let entries = metadata["diagnostics"]["messages"]
-        .as_array_mut()
-        .ok_or("missing diagnostics")?;
-    let mut warnings = warnings
-        .into_iter()
-        .filter(|w| !policy.suppresses(w.kind))
-        .peekable();
-    if let Some(first) = warnings.peek().filter(|_| policy.promotes()) {
-        return Err(format!("{}: {}", first.kind, first.message).into());
-    }
-    entries.extend(warnings.map(|w| {
-        json!({"range": w.position, "warning": true,
-                                                        "type": w.kind, "message": w.message})
-    }));
-    diagnostics::write(
-        BufWriter::new(File::create_new(staging.path().join("diagnostics.json"))?),
-        &metadata["diagnostics"]["messages"],
+    let messages = metadata["diagnostics"]["messages"].take();
+    diagnostics::write_optimized(
+        staging.path(),
+        messages,
         &metadata["sources"]["lines"],
+        warnings,
+        &policy,
     )?;
     write(staging.path(), &graph, metadata)?;
     fs::create_dir(output)?;

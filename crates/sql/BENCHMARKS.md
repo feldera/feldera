@@ -87,6 +87,10 @@ starting Cargo. `cargo-timing.json` records each completed Cargo invocation,
 including its exit status. With separate final-link flags, its two entries
 cover the workspace libraries and the server binary respectively.
 
+Both classic compilers write a diagnostic report during the measured SQL
+compilation. The harness compares the diagnostics, including source positions
+and snippets, after the builds finish.
+
 For a classic pair, `plan-comparison.json` records both physical operator
 histograms, recursive circuit counts, missing persistent IDs and the first
 difference between the profiler reports. Add `--require-matching-dataflow`

@@ -463,6 +463,26 @@ impl Lower<'_> {
             ),
             E::Unary => {
                 let op = match text(n, "opcode")? {
+                    "INDICATOR" => {
+                        let result = Layout::read(self.circuit, n.edge("type")?)?;
+                        let literal = |n: i64| -> Result<Box<Expr>> {
+                            let value = match &result.kind {
+                                Kind::Integer(128) => Value::WideInteger(n.into()),
+                                Kind::Integer(_) => Value::Integer(n),
+                                Kind::Double => crate::numeric::double(n as f64),
+                                Kind::Decimal { .. } => {
+                                    crate::numeric::DecimalType::from_kind(&result.kind)?
+                                        .convert(n.into(), 0)?
+                                }
+                                kind => {
+                                    bail!("indicator requires a numeric result, found {kind:?}")
+                                }
+                            };
+                            Ok(Box::new(Expr::Apply(Primitive::Literal(value), vec![])))
+                        };
+                        let is_null = Expr::Unary(Unary::IsNull, Box::new(child("source")?));
+                        return Ok(Expr::If(Box::new(is_null), literal(0)?, literal(1)?));
+                    }
                     "NEG" => {
                         let layout = Layout::read(self.circuit, n.edge("type")?)?;
                         let Kind::Integer(width) = layout.kind else {

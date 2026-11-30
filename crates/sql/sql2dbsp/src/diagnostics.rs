@@ -56,6 +56,34 @@ pub fn write(
     Ok(())
 }
 
+/// Apply the SQL warning settings and publish front-end and optimizer messages
+/// in compiler order. The writer materializes one source snippet at a time.
+pub fn write_optimized(
+    directory: &std::path::Path,
+    mut messages: Value,
+    lines: &Value,
+    warnings: Vec<feldera_sql_expr::SimplifyWarning>,
+    policy: &feldera_sql_rel_model::diagnostics::WarningPolicy,
+) -> Result<(), Box<dyn Error>> {
+    let entries = messages.as_array_mut().ok_or("missing diagnostics")?;
+    for warning in warnings {
+        if policy.suppresses(warning.kind) {
+            continue;
+        }
+        if policy.promotes() {
+            return Err(format!("{}: {}", warning.kind, warning.message).into());
+        }
+        entries.push(json!({
+            "range": warning.position,
+            "warning": true,
+            "type": warning.kind,
+            "message": warning.message,
+        }));
+    }
+    let file = std::fs::File::create_new(directory.join("diagnostics.json"))?;
+    write(std::io::BufWriter::new(file), &messages, lines)
+}
+
 /// Emit the structured message used by the platform for a raw SQL parse failure.
 pub fn syntax(sql: &str) -> Result<Option<Value>, Box<dyn Error>> {
     let Some(diagnostic) = feldera_sql_parser::syntax_diagnostic(sql)? else {

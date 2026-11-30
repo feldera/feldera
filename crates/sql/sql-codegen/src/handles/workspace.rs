@@ -21,7 +21,7 @@ pub fn compile(
     runtime: &Path,
     name: &str,
 ) -> Result<()> {
-    compile_with_report(circuit, next, output, runtime, name, |_, _| Ok(()))
+    compile_with_report(circuit, next, output, runtime, name, |_, _, _| Ok(()))
 }
 
 /// Give the profiler the exact physical graph used to generate the crates.
@@ -32,7 +32,7 @@ pub fn compile_with_report(
     output: &Path,
     runtime: &Path,
     name: &str,
-    report: impl FnOnce(&Path, Circuit) -> Result<()>,
+    report: impl FnOnce(&Path, Circuit, Vec<feldera_sql_expr::SimplifyWarning>) -> Result<()>,
 ) -> Result<()> {
     if output.exists() {
         return Err(format!("workspace output {} already exists", output.display()).into());
@@ -43,8 +43,10 @@ pub fn compile_with_report(
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(directory)?;
     let project = Packages::new(staging.path(), runtime, name)?;
-    let circuit = feldera_sql_opt::lower_classic_circuit(circuit, &mut next, true)?;
-    let circuit = feldera_sql_opt::expand_metadata_casts(circuit, &mut next)?;
+    let (circuit, mut warnings) = feldera_sql_opt::optimize_classic_workspace(circuit, &mut next)?;
+    let (circuit, initializers) =
+        feldera_sql_opt::expand_metadata_casts_with_warnings(circuit, &mut next)?;
+    warnings.extend(initializers);
     // Closure parameters are local to their operator. Canonical names let identical
     // bodies from separately bound views share one monomorphization.
     let circuit = feldera_sql_opt::share_projection_expressions(circuit, &mut next)?;
@@ -80,7 +82,7 @@ pub fn compile_with_report(
         .ok_or("missing public schema")?;
     let file = fs::File::create(staging.path().join("schema.json"))?;
     serde_json::to_writer(file, schema)?;
-    report(staging.path(), circuit)?;
+    report(staging.path(), circuit, warnings)?;
     // Reserve the destination after the build succeeds, including for concurrent writers.
     fs::create_dir(output)?;
     fs::rename(staging.path(), output)?;

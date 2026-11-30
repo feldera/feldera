@@ -445,10 +445,11 @@ impl<'a> Command<'a> {
                     return Ok(ExitCode::SUCCESS);
                 }
                 if let Self::CompileWorkspace(workspace, directory) = self {
-                    let (circuit, metadata) = lowered.into_parts();
+                    let (circuit, mut metadata, policy) = lowered.into_emission_parts();
                     let next = metadata["next_generated_name"]
                         .as_u64()
                         .ok_or("missing generated name counter")?;
+                    let messages = metadata["diagnostics"]["messages"].take();
                     let report = dataflow::Dataflow::from_checkpoint(metadata)?;
                     feldera_sql_codegen::compile_workspace_with_report(
                         circuit,
@@ -456,7 +457,16 @@ impl<'a> Command<'a> {
                         Path::new(directory),
                         Path::new(workspace.runtime_path),
                         workspace.crate_name,
-                        |dir, circuit| report.write(dir, &feldera_sql_opt::compact_names(circuit)?),
+                        |dir, circuit, warnings| {
+                            diagnostics::write_optimized(
+                                dir,
+                                messages,
+                                &report.lines,
+                                warnings,
+                                &policy,
+                            )?;
+                            report.write(dir, &feldera_sql_opt::compact_names(circuit)?)
+                        },
                     )?;
                     return Ok(ExitCode::SUCCESS);
                 }

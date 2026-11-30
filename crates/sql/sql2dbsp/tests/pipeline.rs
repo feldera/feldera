@@ -1263,7 +1263,7 @@ fn bounded_rank_streams_match_deployed_ids_and_profiler_positions() {
 }
 
 #[test]
-fn gen2_reports_streaming_state_at_its_sql_origin() {
+fn pipeline_compilers_report_streaming_state_at_its_sql_origin() {
     let temp = tempfile::tempdir().unwrap();
     let query = "CREATE TABLE events(k INT, v INT) WITH ('append_only'='true');
 CREATE TABLE other(k INT, v INT);
@@ -1279,35 +1279,37 @@ CREATE VIEW j AS SELECT f.k, COUNT(o.v) AS n FROM filtered f JOIN other o ON f.k
         ("batch", query.replace(" WITH ('append_only'='true')", "")),
     ] {
         fs::write(&sql, source).unwrap();
-        let out = temp.path().join(label);
-        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
-            .arg("--emit-gen2")
-            .arg(&out)
-            .arg(&sql)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let messages = read_json(&out.join("diagnostics.json"));
-        let messages = messages.as_array().unwrap();
-        if label == "streaming" {
-            assert_eq!(messages.len(), 3);
-            for (message, (start, end, text)) in messages.iter().zip([
-                (78, 84, "The state of a JOIN in the code implementing view 'j' may grow without bound"),
-                (0, 0, "Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON\nSee https://docs.feldera.com/sql/streaming#unbounded-state-warnings"),
-                (30, 39, "The state of an aggregate in the code implementing view 'j' may grow without bound"),
-            ]) {
-                assert_eq!(message["error_type"], "Unbounded state");
-                assert_eq!(message["start_line_number"], if start == 0 { 0 } else { 4 });
-                assert_eq!(message["start_column"], start);
-                assert_eq!(message["end_column"], end);
-                assert_eq!(message["message"], text);
+        for mode in ["--emit-gen2", "--emit-rust-workspace"] {
+            let out = temp.path().join(format!("{label}-{mode}"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"));
+            command.arg(mode);
+            if mode == "--emit-rust-workspace" {
+                command.arg("pipeline").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
             }
-        } else {
-            assert!(messages.is_empty(), "{messages:?}");
+            let result = command.arg(&out).arg(&sql).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let messages = read_json(&out.join("diagnostics.json"));
+            let messages = messages.as_array().unwrap();
+            if label == "streaming" {
+                assert_eq!(messages.len(), 3);
+                for (message, (start, end, text)) in messages.iter().zip([
+                    (78, 84, "The state of a JOIN in the code implementing view 'j' may grow without bound"),
+                    (0, 0, "Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON\nSee https://docs.feldera.com/sql/streaming#unbounded-state-warnings"),
+                    (30, 39, "The state of an aggregate in the code implementing view 'j' may grow without bound"),
+                ]) {
+                    assert_eq!(message["error_type"], "Unbounded state");
+                    assert_eq!(message["start_line_number"], if start == 0 { 0 } else { 4 });
+                    assert_eq!(message["start_column"], start);
+                    assert_eq!(message["end_column"], end);
+                    assert_eq!(message["message"], text);
+                }
+            } else {
+                assert!(messages.is_empty(), "{messages:?}");
+            }
         }
     }
 }

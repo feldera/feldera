@@ -474,6 +474,7 @@ impl Printer<'_> {
                         Ok(format!("{}_{operand}_({source})", op.to_ascii_lowercase()))
                     }
                     "WRAP_BOOL" => Ok(format!("wrap_bool({source})")),
+                    "INDICATOR" => Ok(format!("{}({source})", indicator(self.circuit, ty_id)?)),
                     op => Err(Error::new(format!("unsupported Rust unary opcode {op}"))),
                 }
             }
@@ -649,6 +650,10 @@ impl Printer<'_> {
             ))),
         }
     }
+}
+
+pub(super) fn indicator(circuit: &Circuit, result: NodeId) -> Result<String, Error> {
+    Ok(format!("indicator::<_, {}>", rust_type(circuit, result)?))
 }
 
 fn decimal_args<'a>(types: impl IntoIterator<Item = &'a Node>) -> Result<String, Error> {

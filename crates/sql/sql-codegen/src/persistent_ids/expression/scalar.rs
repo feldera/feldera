@@ -195,6 +195,12 @@ pub(super) fn render(
             match text(node, "opcode")? {
                 "NOT" => out.push_str("(!"),
                 "WRAP_BOOL" => out.push_str("wrap_bool("),
+                "INDICATOR" => write!(
+                    out,
+                    "{}(",
+                    crate::expression::indicator(edit.circuit(), node.edge("type")?)?
+                )
+                .unwrap(),
                 op @ ("IS_TRUE" | "IS_NOT_TRUE" | "IS_FALSE" | "IS_NOT_FALSE") => {
                     let operand = runtime_name(edit.circuit(), input_type("source")?.into())?;
                     write!(out, "{}_{operand}_(", op.to_ascii_lowercase()).unwrap();

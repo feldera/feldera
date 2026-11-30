@@ -9,7 +9,6 @@ pub fn optimize_gen2(
     next: &mut u64,
     weight_name: &str,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Box<dyn std::error::Error>> {
-    let circuit = crate::error_consumers(&circuit, "feldera_error_table")?.apply(circuit)?;
     let circuit = nested_snapshot(circuit, next, true)?;
     let (circuit, mut warnings) = crate::propagate_constants(circuit, next)?;
     let circuit = crate::propagate_empty_sources(circuit, next)?;
@@ -108,26 +107,7 @@ pub fn optimize_gen2(
     let circuit = super::share_projection_expressions(circuit, next)?;
     let circuit = crate::create_runtime_error_wrappers(circuit, next)?;
     let circuit = crate::canonicalize_names(circuit, next)?;
-    let sinks = crate::constant_views(&circuit, "error_view")?;
-    if !sinks.is_empty() {
-        let origins = circuit.provenance()?;
-        for sink in sinks {
-            let name = circuit
-                .node(sink)
-                .expect("constant sink")
-                .relation_name("viewName")?;
-            let position = origins
-                .operator_origin(sink)
-                .and_then(|id| origins.origin(id))
-                .map(|origin| origin.position)
-                .unwrap_or_default();
-            warnings.push(SimplifyWarning {
-                kind: "View is constant",
-                message: format!("View '{name}' does not depend on any input data"),
-                position,
-            });
-        }
-    }
+    warnings.extend(super::constant_view_warnings(&circuit)?);
     let circuit = crate::declare_comparators(circuit)?;
     let circuit = crate::gen2_passes(circuit)?;
     let circuit = crate::compact_names(circuit)?;
