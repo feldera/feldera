@@ -141,8 +141,9 @@ impl PushIntegrals {
     fn visit_body(&mut self, body: NodeId, push_imports: bool) -> Result<(), Error> {
         // The Java visitor only dispatches on operators in the original circuit.
         let members = self.edit.node(body)?.edges("allOperators")?;
-        for (index, &id) in members.iter().enumerate() {
-            let next_member = members.get(index + 1).copied();
+        let mut scheduled = Vec::with_capacity(members.len());
+        for &id in &members {
+            scheduled.push(id);
             let node = self.edit.node(id)?;
             let kind = node.operator_kind().expect("validated body member");
             let inputs: Vec<_> = node.inputs().map(|p| self.mapped(p)).collect();
@@ -165,15 +166,11 @@ impl PushIntegrals {
                                 number,
                             };
                             let ty = input_type(&self.edit, internal)?;
-                            let integral = self.edit.insert_integral(
-                                body,
-                                id,
-                                output,
-                                ty,
-                                next_member,
-                                false,
-                            )?;
+                            let integral = self
+                                .edit
+                                .insert_integral(body, id, output, ty, None, false)?;
                             self.outputs.insert(output, integral);
+                            scheduled.push(integral.operator);
                         }
                     }
                 }
@@ -211,13 +208,17 @@ impl PushIntegrals {
                     id,
                     output,
                     ty,
-                    next_member,
+                    None,
                     aggregate_origin.is_some(),
                 )?;
                 self.edit.rewire_inputs(id, &raw)?;
                 self.edit.incremental_form(id, aggregate_origin)?;
                 self.outputs.insert(output, integral);
+                scheduled.push(integral.operator);
             }
+        }
+        if scheduled.len() != members.len() {
+            self.edit.order_body_operators(body, &scheduled)?;
         }
         Ok(())
     }

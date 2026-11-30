@@ -43,7 +43,7 @@ fn emits_a_batch_circuit_with_sql_and_external_functions() {
         "with_step_size(StepSize::FullSteps)",
         "pub fn bump(",
         "pub mod udf;",
-        ".stream_aggregate(",
+        ".aggregate(",
         ".accumulate_output_persistent(",
     ] {
         assert!(rust.contains(required), "missing {required}");
@@ -53,6 +53,22 @@ fn emits_a_batch_circuit_with_sql_and_external_functions() {
     let stubs = String::from_utf8(stubs.stdout).unwrap();
     assert!(stubs.contains("pub fn adjust("));
     assert!(!stubs.contains("pub fn bump("));
+}
+
+#[test]
+fn recursive_edges_consume_deltas_inside_the_fixed_point() {
+    let output = invoke("--emit-rust-handles",
+        "CREATE TABLE edge(src INT NOT NULL, dst INT NOT NULL);
+         DECLARE RECURSIVE VIEW reach(src INT NOT NULL, dst INT NOT NULL);
+         CREATE MATERIALIZED VIEW reach AS SELECT src, dst FROM edge UNION
+           SELECT reach.src, edge.dst FROM reach JOIN edge ON reach.dst = edge.src;");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let code = String::from_utf8(output.stdout).unwrap();
+    let (_, body) = code.split_once("circuit.recursive(").unwrap();
+    let (body, _) = body.split_once("})?;").unwrap();
+    assert!(body.contains(".join("));
+    assert!(body.contains(".delta0(circuit)"));
+    assert!(!body.contains(".integrate()"));
 }
 
 #[test]

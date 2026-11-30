@@ -45,14 +45,15 @@ pub fn udf_stubs(circuit: &Circuit) -> Result<String, Error> {
 /// External functions are supplied by the UDF module.
 pub fn sql_functions(circuit: Circuit, mut next_name: u64) -> Result<String, Error> {
     let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
-    write_sql_functions(&mut editor, &mut next_name)
+    let declarations = write_sql_functions(&mut editor, &mut next_name)?;
+    Ok(format!("use feldera_sqllib::*;\n\n{declarations}"))
 }
 
 pub(super) fn write_sql_functions(
     editor: &mut feldera_sql_ir::CircuitEditor,
     next_name: &mut u64,
 ) -> Result<String, Error> {
-    let mut out = String::from("use feldera_sqllib::*;\n\n");
+    let mut out = String::new();
     for decl in editor.circuit().root().edges("declarations")? {
         let item = editor.node(editor.node(decl)?.edge("item")?)?;
         if item.class() != "DBSPFunctionItem" {

@@ -8,7 +8,12 @@ use std::{
     fmt::Write,
 };
 
-pub(super) fn shared_types(c: &Circuit) -> Result<String, Error> {
+pub(super) struct Declarations {
+    pub source: String,
+    pub max_tuple_width: usize,
+}
+
+pub(super) fn shared_types(c: &Circuit) -> Result<Declarations, Error> {
     let mut pending = vec![c.root_id()];
     pending.extend(c.root().edges("declarations")?);
     pending.extend(c.operator_order(BodyOrder::Preorder)?);
@@ -43,6 +48,7 @@ pub(super) fn shared_types(c: &Circuit) -> Result<String, Error> {
         }
     }
     let mut out = String::new();
+    let max_tuple_width = tuples.last().copied().unwrap_or(0);
     for width in tuples.into_iter().filter(|&n| n > 10) {
         let params = parameters("T", width);
         writeln!(
@@ -58,7 +64,10 @@ pub(super) fn shared_types(c: &Circuit) -> Result<String, Error> {
     for (name, id) in comparators {
         comparator(&mut out, c, &name, id)?;
     }
-    Ok(out)
+    Ok(Declarations {
+        source: out,
+        max_tuple_width,
+    })
 }
 
 fn parameters(prefix: &str, width: usize) -> Vec<String> {

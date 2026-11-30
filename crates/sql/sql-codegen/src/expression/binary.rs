@@ -1,0 +1,115 @@
+//! Select the SQL runtime overload for a typed binary expression.
+use super::{argument_suffix, decimal_args, nullable, only_argument, runtime_name, Printer};
+use crate::{node, text};
+use feldera_sql_ir::{Error, ExpressionKind as Expr, InnerKind, Node, TypeKind};
+
+impl Printer<'_> {
+    pub(super) fn binary(&self, n: &Node, kind: Expr) -> Result<String, Error> {
+        let ty_id = n.edge("type")?;
+        let ty = node(self.0, ty_id)?;
+        let left_type_id = node(self.0, n.edge("left")?)?.edge("type")?;
+        let right_type_id = node(self.0, n.edge("right")?)?.edge("type")?;
+        let opcode = text(n, "opcode")?;
+        let left_ty = node(self.0, left_type_id)?;
+        let right_ty = node(self.0, right_type_id)?;
+        let left = self.expression(n.edge("left")?)?;
+        let right = self.expression(n.edge("right")?)?;
+        let nullable_overload = || -> Result<String, Error> {
+            Ok(format!(
+                "{}_{}_{}",
+                opcode.to_ascii_lowercase(),
+                super::suffix(left_ty)?,
+                super::suffix(right_ty)?
+            ))
+        };
+        match opcode {
+            "COALESCE" => {
+                let method = if nullable(ty)? {
+                    "or_else"
+                } else {
+                    "unwrap_or_else"
+                };
+                return Ok(if nullable(left_ty)? {
+                    format!("({left}).{method}(|| {right})")
+                } else {
+                    left
+                });
+            }
+            "ADD" if matches!(left_ty.inner_kind(), Some(InnerKind::Type(TypeKind::Tuple))) => {
+                return Ok(format!("({left}).add_by_ref(&{right})"))
+            }
+            "MUL_WEIGHT" => return Ok(format!("({left}).mul_by_ref(&{right})")),
+            "AND" | "OR" => {
+                return Ok(format!(
+                    "{}_{}_{}({left}, || {right})",
+                    opcode.to_ascii_lowercase(),
+                    runtime_name(self.0, left_type_id)?,
+                    runtime_name(self.0, right_type_id)?
+                ))
+            }
+            "RUST_INDEX" | "SAFE_RUST_INDEX" => {
+                let element = node(self.0, only_argument(left_ty)?)?;
+                return Ok(format!(
+                    "index{}{}{}(&{left}, {right})",
+                    argument_suffix(left_ty)?,
+                    argument_suffix(element)?,
+                    argument_suffix(right_ty)?
+                ));
+            }
+            "AGG_MIN" | "AGG_MAX" => {
+                let name = nullable_overload()?;
+                return Ok(
+                    if let Some(cond) = n.field("condition").and_then(|f| f.node_id()) {
+                        format!(
+                            "{name}_conditional({left}, {right}, {})",
+                            self.expression(cond)?
+                        )
+                    } else {
+                        format!("{name}({left}, {right})")
+                    },
+                );
+            }
+            _ => {}
+        }
+        let name = match opcode {
+            "IS_DISTINCT" | "MAX_NULL_WINS" | "EQ" | "NEQ" | "GT" | "LT" | "GTE" | "LTE" => {
+                nullable_overload()?
+            }
+            "ARRAY_CONVERT" => format!(
+                "array_map{}{}",
+                argument_suffix(left_ty)?,
+                argument_suffix(right_ty)?
+            ),
+            _ => {
+                let stem = match opcode {
+                    "ADD" => "plus",
+                    "SUB" => "minus",
+                    "MOD" => "modulo",
+                    "DIV" | "DIV_INTERVAL" => "div",
+                    "CONCAT" => "concat",
+                    "MUL" | "MUL_INTERVAL" => "times",
+                    _ => {
+                        return Err(Error::new(format!(
+                            "unsupported Rust binary opcode {opcode}"
+                        )))
+                    }
+                };
+                let l = runtime_name(self.0, left_type_id)?;
+                let r = runtime_name(self.0, right_type_id)?;
+                if kind == Expr::TimeAddSub {
+                    format!(
+                        "{stem}_{}_{}_{}{}{}",
+                        runtime_name(self.0, ty_id)?.trim_end_matches('N'),
+                        l.trim_end_matches('N'),
+                        r.trim_end_matches('N'),
+                        argument_suffix(left_ty)?,
+                        argument_suffix(right_ty)?
+                    )
+                } else {
+                    format!("{stem}_{l}_{r}{}", decimal_args([left_ty, right_ty, ty])?)
+                }
+            }
+        };
+        Ok(format!("{name}({left}, {right})"))
+    }
+}

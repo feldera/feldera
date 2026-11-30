@@ -1,4 +1,5 @@
 //! Scalar Rust expressions over the SQL runtime types.
+mod binary;
 use crate::{identifier, node, text, types::rust_type};
 use feldera_sql_ir::{Circuit, Error, ExpressionKind as Expr, InnerKind, Node, NodeId, TypeKind};
 
@@ -488,121 +489,7 @@ impl Printer<'_> {
                     child("source")?
                 ))
             }
-            Expr::Binary | Expr::TimeAddSub | Expr::ConditionalIncrement => {
-                let lname = node(self.0, n.edge("left")?)?.edge("type")?;
-                let rname = node(self.0, n.edge("right")?)?.edge("type")?;
-                let opcode = text(n, "opcode")?;
-                let left_ty = node(self.0, lname)?;
-                let right_ty = node(self.0, rname)?;
-                let left = child("left")?;
-                let right = child("right")?;
-                let universal = || -> Result<String, Error> {
-                    Ok(format!(
-                        "{}_{}_{}",
-                        opcode.to_ascii_lowercase(),
-                        suffix(left_ty)?,
-                        suffix(right_ty)?
-                    ))
-                };
-                match opcode {
-                    "COALESCE" => {
-                        let method = if nullable(ty)? {
-                            "or_else"
-                        } else {
-                            "unwrap_or_else"
-                        };
-                        return Ok(if nullable(left_ty)? {
-                            format!("({left}).{method}(|| {right})")
-                        } else {
-                            left
-                        });
-                    }
-                    "ADD"
-                        if matches!(
-                            left_ty.inner_kind(),
-                            Some(InnerKind::Type(TypeKind::Tuple))
-                        ) =>
-                    {
-                        return Ok(format!("({left}).add_by_ref(&{right})"))
-                    }
-                    "MUL_WEIGHT" => return Ok(format!("({left}).mul_by_ref(&{right})")),
-                    "AND" | "OR" => {
-                        return Ok(format!(
-                            "{}_{}_{}({left}, || {right})",
-                            opcode.to_ascii_lowercase(),
-                            runtime_name(self.0, lname)?,
-                            runtime_name(self.0, rname)?
-                        ))
-                    }
-                    "RUST_INDEX" | "SAFE_RUST_INDEX" => {
-                        let element = node(self.0, only_argument(left_ty)?)?;
-                        return Ok(format!(
-                            "index{}{}{}(&{left}, {right})",
-                            argument_suffix(left_ty)?,
-                            argument_suffix(element)?,
-                            argument_suffix(right_ty)?
-                        ));
-                    }
-                    "AGG_MIN" | "AGG_MAX" => {
-                        let name = universal()?;
-                        return Ok(
-                            if let Some(cond) = n.field("condition").and_then(|f| f.node_id()) {
-                                format!(
-                                    "{name}_conditional({left}, {right}, {})",
-                                    self.expression(cond)?
-                                )
-                            } else {
-                                format!("{name}({left}, {right})")
-                            },
-                        );
-                    }
-                    _ => {}
-                }
-                let name = match opcode {
-                    "IS_DISTINCT" | "MAX_NULL_WINS" | "EQ" | "NEQ" | "GT" | "LT" | "GTE"
-                    | "LTE" => format!(
-                        "{}_{}_{}",
-                        opcode.to_ascii_lowercase(),
-                        suffix(node(self.0, lname)?)?,
-                        suffix(node(self.0, rname)?)?
-                    ),
-                    "ARRAY_CONVERT" => format!(
-                        "array_map{}{}",
-                        argument_suffix(node(self.0, lname)?)?,
-                        argument_suffix(node(self.0, rname)?)?
-                    ),
-                    _ => {
-                        let stem = match opcode {
-                            "ADD" => "plus",
-                            "SUB" => "minus",
-                            "MOD" => "modulo",
-                            "DIV" | "DIV_INTERVAL" => "div",
-                            "CONCAT" => "concat",
-                            "MUL" | "MUL_INTERVAL" => "times",
-                            _ => {
-                                return Err(Error::new(format!(
-                                    "unsupported Rust binary opcode {opcode}"
-                                )))
-                            }
-                        };
-                        let l = runtime_name(self.0, lname)?;
-                        let r = runtime_name(self.0, rname)?;
-                        if kind == Expr::TimeAddSub {
-                            format!(
-                                "{stem}_{}_{}_{}{}{}",
-                                runtime_name(self.0, ty_id)?.trim_end_matches('N'),
-                                l.trim_end_matches('N'),
-                                r.trim_end_matches('N'),
-                                argument_suffix(node(self.0, lname)?)?,
-                                argument_suffix(node(self.0, rname)?)?
-                            )
-                        } else {
-                            format!("{stem}_{l}_{r}{}", decimal_args([left_ty, right_ty, ty])?)
-                        }
-                    }
-                };
-                Ok(format!("{name}({left}, {right})"))
-            }
+            Expr::Binary | Expr::TimeAddSub | Expr::ConditionalIncrement => self.binary(n, kind),
             _ => Err(Error::new(format!(
                 "unsupported scalar Rust expression {}",
                 n.class()

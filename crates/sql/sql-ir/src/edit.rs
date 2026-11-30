@@ -1101,21 +1101,25 @@ impl CircuitEditor {
 
     /// Reorder the root operators without changing their identities or membership.
     pub fn order_root_operators(&mut self, order: &[NodeId]) -> Result<(), Error> {
-        let current = self.circuit.root().edges("allOperators")?;
+        self.order_body_operators(self.circuit.root_id(), order)
+    }
+
+    /// Schedule appended operators in a single pass over their enclosing body.
+    pub fn order_body_operators(&mut self, id: NodeId, order: &[NodeId]) -> Result<(), Error> {
+        let current = self.node(id)?.edges("allOperators")?;
         if current.len() != order.len()
             || current.iter().collect::<BTreeSet<_>>() != order.iter().collect::<BTreeSet<_>>()
         {
             return Err(Error::new(
-                "new operator order must be a permutation of the root body",
+                "new operator order must be a permutation of the body",
             ));
         }
-        let root = self.circuit.root_id();
-        let body = self.circuit.nodes.get_mut(&root).expect("validated root");
+        let body = self.circuit.nodes.get_mut(&id).expect("validated body");
         body.fields.insert(
             "allOperators".into(),
             Field::Array(order.iter().copied().map(Field::Definition).collect()),
         );
-        self.changed.insert(root);
+        self.changed.insert(id);
         Ok(())
     }
 

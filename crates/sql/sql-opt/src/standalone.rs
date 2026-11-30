@@ -32,7 +32,11 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
         .collect();
     let circuit = expand_aggregate_zero(circuit, next, &hoists)?;
     let circuit = incrementalize(circuit, next)?;
+    // In particular, a recursive fixed point must consume changes at each
+    // inner tick. A snapshot integral kept alive in the loop never quiesces.
+    let circuit = crate::push_integrals(circuit, next)?;
     let circuit = remove_redundant_integrates(circuit, next)?;
+    let circuit = eliminate_dead_code(circuit, next, false)?.circuit;
     let order = circuit.operator_order(BodyOrder::Postorder)?;
     let mut edit = CircuitEditor::new(circuit);
     let mut warnings = Vec::new();
@@ -54,8 +58,12 @@ pub fn lower_for_rust_handles(circuit: Circuit, next: &mut u64) -> Result<Circui
                     crate::lower_flatmap(&mut edit, function, element, next, &mut warnings)?;
                 edit.install_lowered_function(id, function)?;
             }
-        } else if kind == Some(Op::StreamAggregate) {
-            if let Some(list) = op.field("aggregate").and_then(Field::node_id) {
+        } else if matches!(kind, Some(Op::StreamAggregate | Op::Aggregate)) {
+            if let Some(list) = op
+                .field("aggregate")
+                .or_else(|| op.field("aggregateList"))
+                .and_then(Field::node_id)
+            {
                 let empty = edit.tuple_type(list, false, [])?;
                 let fold =
                     crate::lower_aggregate_fold(&mut edit, list, Some(empty), next, &mut warnings)?;

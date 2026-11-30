@@ -3,6 +3,16 @@ use crate::{expression::Printer, node, types::rust_type};
 use feldera_sql_ir::{Circuit, Error, NodeId, OperatorKind as Op, OutputPort};
 use std::fmt::Write;
 
+const IMPORTS: &str = r#"use dbsp::{
+    DBSPHandle, Error, OutputHandle, Runtime, ZSetHandle,
+    algebra::{Semigroup, DefaultSemigroup, UnimplementedSemigroup, MulByRef, AddByRef, HasZero},
+    circuit::{Circuit as _, CircuitConfig, RootCircuit, StepSize, Stream},
+    operator::{ConstantGenerator, IncrementalConstantGenerator, MinSemigroup, MaxSemigroup},
+    typed_batch::SpineSnapshot, utils::*, zset,
+};
+use feldera_sqllib::*;
+"#;
+
 fn stream(c: &Circuit, port: OutputPort) -> Result<String, Error> {
     let NodeId::Outer(id) = port.operator else {
         return Err(Error::new("expected operator input"));
@@ -33,8 +43,19 @@ pub(super) fn emit_handles(
     declarations: Option<&str>,
     incremental: bool,
 ) -> Result<String, Error> {
-    let mut out = String::from("use dbsp::{DBSPHandle, Error, OutputHandle, Runtime, ZSetHandle, circuit::{Circuit as _, CircuitConfig, RootCircuit, StepSize, Stream}, algebra::{Semigroup, DefaultSemigroup, UnimplementedSemigroup, MulByRef, AddByRef, HasZero}, operator::{ConstantGenerator, IncrementalConstantGenerator, MinSemigroup, MaxSemigroup}, typed_batch::SpineSnapshot, utils::*, zset};\nuse feldera_sqllib::*;\n\n");
-    out.push_str(&crate::declarations::shared_types(circuit)?);
+    let mut out = String::from("#![allow(non_snake_case, non_camel_case_types, unused_imports, unused_variables, unused_parens, unused_mut)]\n");
+    let shared = crate::declarations::shared_types(circuit)?;
+    // Wide tuple derives can exceed rustc's default macro expansion depth.
+    if shared.max_tuple_width > 120 {
+        writeln!(
+            out,
+            "#![recursion_limit = \"{}\"]",
+            shared.max_tuple_width * 2
+        )
+        .unwrap();
+    }
+    out.push_str(IMPORTS);
+    out.push_str(&shared.source);
     let mut writer = CircuitWriter {
         circuit,
         facts: feldera_sql_opt::stream_multiplicities(circuit)?,
@@ -202,8 +223,13 @@ impl CircuitWriter<'_> {
                         format!("{}.row_number_custom_order_persistent::<{cmp}, _, _>({hash}, {produce})",unary()?)
                     }
                     Op::Deindex => format!("{}.map({})", unary()?, function()?),
-                    Op::StreamAggregate => {
-                        format!("{}.stream_aggregate({})", unary()?, function()?)
+                    Op::StreamAggregate | Op::Aggregate => {
+                        let method = if kind == Op::Aggregate {
+                            "aggregate"
+                        } else {
+                            "stream_aggregate"
+                        };
+                        format!("{}.{method}({})", unary()?, function()?)
                     }
                     Op::Map | Op::MapIndex | Op::Filter | Op::FlatMap => {
                         let method = match kind {
