@@ -475,3 +475,97 @@ pub(super) fn fuse(
         Ok(circuit)
     }
 }
+
+/// Project columns before computing a map over a group or a filtered join.
+/// Source filters share a projection across readers later in the schedule.
+pub(super) fn split_reader_projections(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    let members = body_members(&circuit)?;
+    let mut edit = CircuitEditor::new(circuit);
+    let mut widths = BTreeMap::new();
+    let mut insertions = HashMap::new();
+    for &(body, reader) in &members {
+        let op = edit.node(reader)?;
+        let output = match op.operator_kind() {
+            Some(Op::MapIndex) => crate::MapOutput::Indexed,
+            Some(Op::Map) => crate::MapOutput::Row,
+            _ => continue,
+        };
+        let input = op
+            .inputs()
+            .next()
+            .ok_or_else(|| Error::new("missing map input"))?;
+        let producer = edit.node(input.operator)?;
+        let projection_kind = match producer.operator_kind() {
+            Some(Op::StreamAggregate) => Op::MapIndex,
+            Some(Op::Filter)
+                if producer.inputs().next().is_some_and(|port| {
+                    matches!(
+                        edit.circuit()
+                            .node(port.operator)
+                            .and_then(Node::operator_kind),
+                        Some(Op::StreamJoin | Op::StarJoin | Op::LeftJoin | Op::Join)
+                    )
+                }) =>
+            {
+                Op::Map
+            }
+            _ => continue,
+        };
+        let function = edit.node(reader)?.edge("function")?;
+        // Rows equal after projection can cancel before the reader runs.
+        // Preserve the evaluation of a fallible reader on those rows.
+        if !total_projection(&edit, function)?
+            || op
+                .data("annotations")
+                .and_then(|v| v.as_array())
+                .is_some_and(|annotations| annotations.iter().any(|a| a["class"] == "IsProjection"))
+        {
+            continue;
+        }
+        let Some(paths) = feldera_sql_expr::live_parameter_field_paths(edit.circuit(), function)?
+        else {
+            continue;
+        };
+        let [paths] = paths.as_slice() else {
+            return Err(Error::new("map requires one row parameter"));
+        };
+        if !crate::row_fields::RowFields::new(edit.circuit())
+            .map_has_unused_fields(function, paths)?
+        {
+            continue;
+        }
+        let Some([project, rebound]) =
+            crate::split_map_input(&mut edit, function, paths, output, next)?
+        else {
+            continue;
+        };
+        let width = crate::statistics::type_width(
+            edit.circuit(),
+            edit.node(function)?.edge("type")?,
+            &mut widths,
+        )?;
+        let projected = crate::append_input_projection(
+            &mut edit,
+            body,
+            reader,
+            input,
+            projection_kind,
+            project,
+        )?;
+        if projection_kind == Op::MapIndex
+            && edit.node(reader)?.operator_kind() == Some(Op::MapIndex)
+        {
+            edit.copy_annotations(reader, projected.operator)?;
+        }
+        edit.annotate(
+            projected.operator,
+            serde_json::json!({"class":"IsProjection","outputSize":width}),
+        )?;
+        insertions.insert(reader, projected.operator);
+        edit.rewire_inputs(reader, &[projected])?;
+        edit.set_operator_field(reader, "function", Field::Reference(rebound.into()))?;
+        edit.clear_annotations(reader)?;
+    }
+    place_insertions(&mut edit, &members, |id| insertions.get(&id).copied())?;
+    edit.finish()
+}

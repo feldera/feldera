@@ -53,6 +53,44 @@ fn conditional_extrema_share_their_predicate_and_keep_separate_aggregate_inputs(
 }
 
 #[test]
+fn grouped_residual_join_keeps_the_generated_projection_site_and_width() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("grouped.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE sales(id BIGINT, group_id BIGINT, opened TIMESTAMP, closed TIMESTAMP);
+        CREATE TABLE offers(sale BIGINT, price BIGINT, placed TIMESTAMP);
+        CREATE VIEW revenue AS SELECT group_id, AVG(best) AS mean_price FROM (
+            SELECT s.id, s.group_id, MAX(o.price) AS best FROM sales s JOIN offers o
+            ON s.id = o.sale AND o.placed BETWEEN s.opened AND s.closed GROUP BY s.id, s.group_id
+        ) GROUP BY group_id;",
+    )
+    .unwrap();
+    let dir = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&dir)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let graph = read_json(&dir.join("circuit.json"));
+    let dataflow = read_json(&dir.join("dataflow.json"));
+    // The join predicate has a SQL location. The index generated for its grouped
+    // result has none. Direct Java retains the width on the next aggregate's index.
+    assert_eq!(dataflow["mir"]["s5"]["operation"], "map_index");
+    assert_eq!(dataflow["mir"]["s5"]["positions"], serde_json::json!([]));
+    assert_eq!(
+        graph["allOperators"][7]["annotations"][0],
+        serde_json::json!({"class":"IsProjection","outputSize":3})
+    );
+}
+
+#[test]
 fn recursive_component_and_its_consumer_match_deployed_stream_ids() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("reach.sql");
