@@ -7812,13 +7812,15 @@ pub mod distributed_snapshot_tests {
         for config in [
             json!({"mode": "snapshot"}),
             json!({"mode": "follow"}),
+            // The default `transaction_mode` is `always`.
+            json!({"mode": "snapshot_and_follow"}),
             json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
             json!({"mode": "snapshot_and_follow", "transaction_mode": "snapshot"}),
         ] {
             assert!(validate(config.clone()).is_ok(), "{config}");
         }
         for config in [
-            json!({"mode": "snapshot_and_follow"}),
+            json!({"mode": "snapshot_and_follow", "transaction_mode": "none"}),
             json!({"mode": "cdc"}),
             json!({"mode": "snapshot", "timestamp_column": "ts"}),
         ] {

@@ -10,6 +10,21 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (Delta Lake input connector): the default
+  [`transaction_mode`](/connectors/sources/delta#transactions) is now
+  `always`. Before, it was `none`. A connector that does not set
+  `transaction_mode` now ingests the initial snapshot in a Feldera
+  transaction, and each later table commit in a transaction of its own.
+  Without `timestamp_column`, the full snapshot is one transaction. While a
+  transaction is open, the pipeline produces no output and takes no
+  checkpoints, and the input of the other connectors becomes part of the
+  transaction. Thus, views first update after the pipeline has ingested the
+  full snapshot, and a pipeline that fails during the snapshot ingests the
+  snapshot again from the start. Set `"transaction_mode": "none"` to keep
+  the old behavior, or `"catchup"` to batch several table commits into one
+  transaction. A distributed connector in `snapshot_and_follow` mode no
+  longer has to set `transaction_mode`.
+
 - The PostgreSQL output connector in materialized mode now writes an update
   of a row that is not in the table. Before, the `UPDATE` did not change the
   table, so a row that is missing because an earlier batch failed to write
