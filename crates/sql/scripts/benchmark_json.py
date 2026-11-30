@@ -16,6 +16,10 @@ STRUCTURE = re.compile(rb'["{}\[\]]')
 ATOM = re.compile(rb'[^,}\]\x20\t\r\n]+')
 
 
+class IncompleteValue(ValueError):
+    """A string or container extends past the available bytes."""
+
+
 class JsonFile:
     def __init__(self, data):
         self.data = data
@@ -33,7 +37,7 @@ class JsonFile:
     def string_end(self, start):
         match = STRING.match(self.data, start)
         if match is None:
-            raise ValueError(f"unterminated JSON string at byte {start}")
+            raise IncompleteValue(f"unterminated JSON string at byte {start}")
         return match.end()
 
     def span(self):
@@ -46,7 +50,7 @@ class JsonFile:
             while depth:
                 match = STRUCTURE.search(self.data, self.pos)
                 if match is None:
-                    raise ValueError(f"unterminated JSON container at byte {start}")
+                    raise IncompleteValue(f"unterminated JSON container at byte {start}")
                 token = match[0]
                 self.pos = match.end()
                 if token == b'"':
@@ -95,10 +99,46 @@ class JsonFile:
                 yield (name, None), self.span()
         self.consume(b"")
 
+
+class DiagnosticStream(JsonFile):
+    """Read the diagnostic array in order, keeping at most one large message in memory."""
+
+    def __init__(self, stream, block_size=64 * 1024):
+        self.stream = stream
+        self.block_size = block_size
+        super().__init__(stream.read(block_size))
+
+    def peek(self):
+        while not (token := super().peek()):
+            self.data = self.stream.read(self.block_size)
+            self.pos = 0
+            if not self.data:
+                break
+        return token
+
+    def message(self):
+        if self.peek() != b"{":
+            raise ValueError("expected a diagnostic object")
+        start = self.pos
+        while True:
+            try:
+                span = self.span()
+            except IncompleteValue:
+                # Double the window for a long source snippet. Repeated scans of
+                # its prefix then cost at most one extra scan of the message.
+                prefix = self.data[start:]
+                more = self.stream.read(max(self.block_size, len(prefix)))
+                if not more:
+                    raise
+                self.data = prefix + more
+                self.pos = start = 0
+            else:
+                return artifact_json(self.data[span])
+
     def messages(self):
         if self.peek():
             for _ in self.members(b"["):
-                yield artifact_json(self.data[self.span()])
+                yield self.message()
             self.consume(b"")
 
 
@@ -132,10 +172,12 @@ def compare_dataflow(expected, actual):
 
 
 def compare_diagnostics(expected, actual, normalize):
-    with open_json(expected) as left, open_json(actual) as right:
+    with expected.open("rb") as reference, actual.open("rb") as candidate:
+        left = DiagnosticStream(reference).messages()
+        right = DiagnosticStream(candidate).messages()
         exact = normalized = True
         missing = object()
-        for index, (a, b) in enumerate(zip_longest(left.messages(), right.messages(), fillvalue=missing)):
+        for index, (a, b) in enumerate(zip_longest(left, right, fillvalue=missing)):
             exact = exact and a == b
             normalized = normalized and a is not missing and normalize(a) == b
             if not (exact or normalized):

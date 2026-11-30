@@ -1,9 +1,10 @@
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 from benchmark_bound_gen2 import replay_diagnostic
-from benchmark_json import compare_dataflow, compare_diagnostics
+from benchmark_json import DiagnosticStream, compare_dataflow, compare_diagnostics
 
 
 class BenchmarkReports(unittest.TestCase):
@@ -47,3 +48,16 @@ class BenchmarkReports(unittest.TestCase):
         self.reference.write_bytes(b"")
         self.candidate.write_bytes(b"[]\n")
         compare_diagnostics(self.reference, self.candidate, replay_diagnostic)
+
+    def test_streamed_diagnostics_across_read_boundaries(self):
+        import json
+
+        messages = [{"snippet": 'α"\\[]{}' * 90}, {"warning": True}, {}]
+        data = b"\xef\xbb\xbf  [" + b", \n".join(
+            json.dumps(m, ensure_ascii=False).encode() for m in messages
+        ) + b" ] \n"
+        for size in (3, 7, 16, 63, 256):
+            self.assertEqual(list(DiagnosticStream(BytesIO(data), size).messages()), messages)
+        for invalid in (b'[{"a":"unterminated', b'[{"a": "x", "a": 2}]', b'[{},]', b'[] []', b'[null]'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                list(DiagnosticStream(BytesIO(invalid), 4).messages())
