@@ -11,9 +11,9 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOper
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
-import org.dbsp.sqlCompiler.circuit.operator.IContainsIntegrator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.SeparateIntegrators;
 import org.dbsp.util.graph.Port;
 
 import java.util.HashMap;
@@ -60,23 +60,24 @@ public class StrayGC extends CircuitWithGraphsVisitor {
                     "accumulate framework and must use the accumulate_ variant");
     }
 
+    /** Check that an operator keeps the integral that {@code operator} garbage-collects: the
+     * producer of the stream, when it holds the integrator of its output, or a consumer that
+     * keeps an integral of that input. */
     void check(DBSPBinaryOperator operator) {
-        // At least one sibling on the left input must contain an integral
-        var left = operator.left();
+        OutputPort left = operator.left();
+        // An input table with a primary key keeps the integral of its contents
         if (left.operator.is(DBSPInputMapWithWaterlineOperator.class))
             return;
-        CircuitGraph graph = this.getGraph();
-        for (Port<DBSPOperator> sibling: graph.getSuccessors(left.operator)) {
-            DBSPOperator so = sibling.node();
-            if (so.is(DBSPSimpleOperator.class)) {
-                DBSPSimpleOperator simple = so.to(DBSPSimpleOperator.class);
-                if (simple.is(IContainsIntegrator.class)) {
-                    return;
-                }
-            } else {
+        if (left.isSimpleNode() && SeparateIntegrators.hasPostIntegrator(left.simpleNode()))
+            return;
+        for (Port<DBSPOperator> consumer : this.getGraph().getSuccessors(left.operator)) {
+            DBSPOperator node = consumer.node();
+            if (!node.is(DBSPSimpleOperator.class))
                 // TODO: Give up for now
                 return;
-            }
+            if (node.inputs.get(consumer.port()).equals(left) &&
+                    SeparateIntegrators.integratesInput(node, consumer.port()))
+                return;
         }
         throw new InternalCompilerError("Operator " + operator + " does not have a sibling to GC for");
     }
