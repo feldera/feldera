@@ -407,9 +407,8 @@ pub struct PostgresWriterConfig {
 
     /// Name of the timestamp metadata column in CDC mode.
     ///
-    /// Only used when `mode = "cdc"`. This column will contain the timestamp
-    /// (in RFC 3339 format) when the batch of updates was output
-    /// by the pipeline.
+    /// Only used when `mode = "cdc"`. This column will contain the time when
+    /// the record was output, in microseconds since January 1, 1970 UTC.
     ///
     /// Default: `"__feldera_ts"`
     #[serde(default = "default_cdc_ts_column")]
