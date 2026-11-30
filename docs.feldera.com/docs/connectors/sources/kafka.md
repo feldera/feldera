@@ -24,6 +24,7 @@ tolerance](/pipelines/fault-tolerance).
 | `include_offset`               | boolean          | false   | Whether to include Kafka offset name in connector metadata (see [Accessing Kafka metadata](#metadata)). |
 | `include_timestamp`            | boolean          | false   | Whether to include Kafka timestamp in connector metadata (see [Accessing Kafka metadata](#metadata)). |
 | <a name="synchronize_partitions">`synchronize_partitions`</a> | boolean          | false   | Whether to read records in order of Kafka timestamp across partitions (see [Synchronizing partitions](#synchronizing-partitions)) |
+| `lateness_unit_ms`             | integer          |         | With `synchronize_partitions`, the number of milliseconds in one unit of an integer column with `LATENESS`, so that the connector can use the column's `LATENESS` (see [Synchronizing partitions](#synchronizing-partitions)) |
 | `header_filter`                | filter           |         | Drop messages whose Kafka headers do not match a boolean expression of regular expressions (see [Filtering messages by header](#header-filter)). |
 
 The connector passes additional options directly to [**librdkafka**](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).  Some of the relevant options:
@@ -549,7 +550,30 @@ multiple partitions:
 
 Set `synchronize_partitions` to `true` to address the issue by
 synchronizing ingestion across partitions, ingesting records in order
-of their Kafka event timestamps.
+of their Kafka event timestamps.  The connector keeps track of the
+latest timestamp that it has received in each partition.  A partition
+can still receive records with timestamps from its latest one onward,
+so no record can become late if the connector ingests only the records
+whose timestamps are less than the earliest of these plus the table's
+`LATENESS`.  The connector uses the shortest `LATENESS` of the table's
+`TIMESTAMP` and `DATE` columns.  An integer column's `LATENESS` is in the
+column's own units, so the connector uses it only if `lateness_unit_ms`
+gives the number of milliseconds in one unit, for example 1 for a column
+of milliseconds or 1000 for a column of seconds.  If the table has no
+such column, the connector ingests the records whose timestamps are no
+later than the earliest latest timestamp.
+A [distributed connector](#distributed-connectors) does the same
+across all of its hosts.
+
+Synchronized input can be slower than input that is not synchronized,
+because the slowest partition sets the pace for all of them.  A
+distributed connector also waits for the multihost coordinator each
+time that the earliest timestamp moves forward, so it is fastest when
+the table has a column with a `LATENESS` that the connector uses, as
+described above, and that `LATENESS` is long compared with the time
+between records.  Without such a column, it ingests about one timestamp
+per step, and each step waits for a round trip to the coordinator, which
+can be very slow.
 
 Pitfalls of this solution include:
 
@@ -559,6 +583,14 @@ Pitfalls of this solution include:
 
   (This can be avoided by keeping clocks on Kafka producers and brokers
   synchronized.)
+
+- The connector orders records by their Kafka timestamps, but the table
+  drops late records by its `LATENESS` column.  Differences between the
+  clocks of producers (or of brokers, with `LogAppendTime`) therefore add
+  to the disorder of the `LATENESS` column.  To drop no records, make the
+  `LATENESS` larger than the largest clock difference, plus the largest
+  delay between the time in the `LATENESS` column and the time that the
+  record is produced.
 
 - If an event with a timestamp far in the future is added to a
   partition, that event, and all those that follow it, will never be
@@ -570,13 +602,21 @@ Pitfalls of this solution include:
 
 - One or more empty partitions will prevent any data from being
   processed at all, because there is no way to know the timestamp for
-  the first event that will be added to that partition.
+  the first event that will be added to that partition.  This also
+  applies to a partition that has not received an event since the
+  connector started, for example after a restart from a checkpoint or
+  with `start_from` set to `latest`, even if it had events before.
 
-- In a topic with `N` nonempty partitions, at least `N - 1` events
-  will always be left unprocessed (one in each of `N - 1` partitions),
-  because there is no way to know the timestamp for the next event to
-  be added to the partition whose events have been completely
-  processed.
+- An event without a timestamp counts as no later than the events
+  before it in its partition.  A partition that has received only events
+  without timestamps holds back the events of all the other partitions.
+
+- A partition that stops receiving events holds back the events of the
+  other partitions that are later than its latest event.
+
+- With `enable.partition.eof`, a partition that reaches its end holds
+  back nothing from then on.  Events that are added to it later can be
+  late.
 
 ## Distributed connectors
 
@@ -632,11 +672,13 @@ The hosts divide the partitions as follows:
 
 Limits:
 
-- A distributed connector does not support
-  [`synchronize_partitions`](#synchronize_partitions), because the
-  hosts do not synchronize their partitions with each other.  Thus,
-  [tables with LATENESS] that need synchronized partitions cannot use
-  a distributed connector.
+- A distributed connector that feeds a [table with LATENESS] must set
+  [`synchronize_partitions`](#synchronize_partitions).  Otherwise, a
+  host that reads ahead of the others could make their records late,
+  so the pipeline refuses to start.  With `synchronize_partitions`, the
+  hosts ingest their partitions in timestamp order together, through
+  the multihost coordinator, which can make ingestion slower (see
+  [Synchronizing partitions](#synchronizing-partitions)).
 - To change `distributed` changes the connector's configuration.  A
   pipeline that resumes from a checkpoint treats the connector like
   any other connector whose configuration changed.
@@ -644,7 +686,7 @@ Limits:
   distributed connectors.  If a host runs a version that does not, the
   pipeline fails to start, instead of reading each record once per host.
 
-[tables with LATENESS]: /sql/streaming/#lateness-expressions
+[table with LATENESS]: /sql/streaming/#lateness-expressions
 
 ## Additional resources
 
