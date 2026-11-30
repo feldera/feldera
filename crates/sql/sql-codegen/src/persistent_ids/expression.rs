@@ -111,6 +111,18 @@ pub(super) fn render(
         Expr::Tuple | Expr::RawTuple => return tuple(edit, id, kind == Expr::RawTuple, depth, out),
         Expr::Block => return control::block(edit, node, depth, out),
         Expr::If => return control::conditional(edit, node, depth, out),
+        Expr::MinMax => {
+            let aggregation = text(node, "aggregation")?;
+            if let Some(post) = node.field("postProcessing").and_then(|f| f.node_id()) {
+                write!(out, "Postprocess::new({aggregation}, ").unwrap();
+                if !render(edit, post, depth, out)? {
+                    return Ok(false);
+                }
+                out.push(')');
+            } else {
+                out.push_str(aggregation);
+            }
+        }
         Expr::Binary
         | Expr::Unary
         | Expr::Cast
@@ -229,6 +241,7 @@ pub(super) fn render(
         | Expr::I16Literal
         | Expr::I32Literal
         | Expr::I64Literal
+        | Expr::I128Literal
         | Expr::USizeLiteral
         | Expr::StringLiteral => {
             out.push_str(&Printer::new(edit.circuit()).expression(id)?);

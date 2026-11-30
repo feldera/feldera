@@ -11,7 +11,7 @@ pub(super) enum Context {
 
 /// CircuitRewriter visits expressions in constructor order, which can differ
 /// from their serialization order. The first use of each position gets its index.
-fn expression_fields(operator: Op) -> &'static [&'static str] {
+pub(super) fn expression_fields(operator: Op) -> &'static [&'static str] {
     match operator {
         Op::Aggregate | Op::StreamAggregate => &["function", "aggregate"],
         Op::AggregateLinearPostprocess => &["function", "postProcess"],

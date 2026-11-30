@@ -139,6 +139,17 @@ fn lower_functions(
                 let function = crate::lower_flatmap(&mut edit, function, element, next, warnings)?;
                 edit.install_lowered_function(id, function)?;
             }
+        } else if matches!(
+            kind,
+            Some(Op::JoinFilterMap | Op::LeftJoinFilterMap | Op::StarJoinFilterMap)
+        ) {
+            if let Some(filter) = op.field("filter").and_then(Field::node_id) {
+                let join = op.edge("function")?;
+                let map = op.field("map").and_then(Field::node_id);
+                let function =
+                    crate::lower_join_filter_map(&mut edit, join, filter, map, warnings)?;
+                edit.install_lowered_function(id, function)?;
+            }
         } else if !keep_aggregate_lists && matches!(kind, Some(Op::StreamAggregate | Op::Aggregate))
         {
             if let Some(list) = op
@@ -153,29 +164,26 @@ fn lower_functions(
             }
         }
         let mut sites = feldera_sql_expr::ErrorSites::for_operator();
-        for field in ["function", "outputProducer", "init"] {
-            let Some(root) = edit.node(id)?.field(field).and_then(Field::node_id) else {
-                continue;
-            };
-            if !matches!(
-                edit.node(root)?.inner_kind(),
-                Some(feldera_sql_ir::InnerKind::Expression(_))
-            ) {
-                continue;
-            }
-            let adjusted = feldera_sql_expr::adjust_index_root(&mut edit, root)?;
-            let expr = edit.expression(adjusted)?;
-            let expanded =
-                feldera_sql_expr::simplify_and_expand_casts(&mut edit, expr, next, Some(warnings))?;
-            // Gen-2 assigns indices after its final expression rewrites.
-            let prepared = if keep_aggregate_lists {
-                expanded.into()
-            } else {
-                sites.wrap(&mut edit, expanded.into())?
-            };
-            if prepared != root {
-                edit.set_operator_field(id, field, Field::Reference(prepared))?;
-            }
+        for &field in crate::expression_visitor::expression_fields(kind.expect("circuit operator"))
+        {
+            edit.rewrite_field_roots(id, field, |edit, root| {
+                if !matches!(
+                    edit.node(root)?.inner_kind(),
+                    Some(feldera_sql_ir::InnerKind::Expression(_))
+                ) {
+                    return Ok(root);
+                }
+                let adjusted = feldera_sql_expr::adjust_index_root(edit, root)?;
+                let expr = edit.expression(adjusted)?;
+                let expanded =
+                    feldera_sql_expr::simplify_and_expand_casts(edit, expr, next, Some(warnings))?;
+                // Gen-2 assigns indices after its final expression rewrites.
+                if keep_aggregate_lists {
+                    Ok(expanded.into())
+                } else {
+                    sites.wrap(edit, expanded.into())
+                }
+            })?;
         }
     }
     edit.finish()

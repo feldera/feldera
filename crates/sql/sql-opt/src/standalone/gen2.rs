@@ -2,7 +2,7 @@
 use super::{delta_streams, lower_functions, nested_snapshot};
 use crate::{AggregateContext, ViewRemoval};
 use feldera_sql_expr::SimplifyWarning;
-use feldera_sql_ir::{Circuit, Error, NodeId};
+use feldera_sql_ir::{Circuit, Error, NodeId, OperatorKind as Op};
 
 pub fn optimize_gen2(
     circuit: Circuit,
@@ -50,6 +50,9 @@ pub fn optimize_gen2(
     warnings.extend(aggregates.warnings);
     let circuit = delta_streams(aggregates.circuit, next, true)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
+    // Fields used by either a residual predicate or its reader must survive
+    // the join. Project their union before narrowing the two index values.
+    let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::Join, Op::StarJoin])?;
     let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
     let circuit = super::topk::narrow(circuit, next, &mut warnings)?;
     let circuit = super::input_usage::mark_unused(circuit, &mut warnings)?;
@@ -80,8 +83,7 @@ pub fn optimize_gen2(
     };
     let circuit = crate::remove_deindex_operators(circuit, next)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
-    let circuit = super::input_usage::trim_filters(circuit, next)?;
-    let circuit = crate::remove_dead_operators(circuit, next)?;
+    let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::SourceMultiset])?;
     // A projected row is evaluated again after a pushed filter. Preserve
     // evaluation of fallible expressions on rows rejected by the predicate.
     let (circuit, pulled) =
@@ -89,6 +91,21 @@ pub fn optimize_gen2(
     warnings.extend(pulled);
     let circuit = crate::remove_dead_operators(circuit, next)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
+    let filtered_join = circuit.operators().any(|(_, op)| {
+        op.operator_kind() == Some(Op::Filter)
+            && op.inputs().any(|port| {
+                matches!(
+                    circuit.node(port.operator).and_then(|n| n.operator_kind()),
+                    Some(Op::Join | Op::LeftJoin | Op::StarJoin)
+                )
+            })
+    });
+    let circuit = if filtered_join {
+        let circuit = crate::filter_joins(circuit, next)?;
+        crate::remove_dead_operators(circuit, next)?
+    } else {
+        circuit
+    };
     let circuit = crate::balance_joins(circuit, next)?;
     let circuit = if crate::chain_readers(&circuit)?.is_empty() {
         circuit

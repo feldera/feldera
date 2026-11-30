@@ -100,9 +100,13 @@ pub(super) fn mark_unused(
     Ok(circuit)
 }
 
-/// Narrow a source row to the union of the fields used by its filter and the
+/// Narrow a row to the union of the fields used by its filter and the
 /// following projection. Skip closures whose dependencies cannot be resolved.
-pub(super) fn trim_filters(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+pub(super) fn trim_filters_after(
+    circuit: Circuit,
+    next: &mut u64,
+    producers: &[Op],
+) -> Result<Circuit, Error> {
     let members = body_members(&circuit)?;
     let readers = super::projection_readers(&circuit, &members)?;
     let mut candidates = BTreeSet::new();
@@ -123,18 +127,23 @@ pub(super) fn trim_filters(circuit: Circuit, next: &mut u64) -> Result<Circuit, 
             .next()
             .and_then(|p| circuit.node(p.operator))
             .and_then(|n| n.operator_kind())
-            == Some(Op::SourceMultiset)
+            .is_some_and(|kind| producers.contains(&kind))
         {
             candidates.insert(id);
         }
     }
-    crate::trim_filters::trim_selected(circuit, &members, candidates, next, |c, f| {
-        let Some(paths) = live_parameter_field_paths(c, f)? else {
-            return Ok(None);
-        };
-        let [paths] = paths
-            .try_into()
-            .map_err(|_| Error::new("expected one source row parameter"))?;
-        Ok(Some(paths))
-    })
+    if candidates.is_empty() {
+        return Ok(circuit);
+    }
+    let circuit =
+        crate::trim_filters::trim_selected(circuit, &members, candidates, next, |c, f| {
+            let Some(paths) = live_parameter_field_paths(c, f)? else {
+                return Ok(None);
+            };
+            let [paths] = paths
+                .try_into()
+                .map_err(|_| Error::new("expected one source row parameter"))?;
+            Ok(Some(paths))
+        })?;
+    crate::remove_dead_operators(circuit, next)
 }

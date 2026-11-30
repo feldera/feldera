@@ -107,7 +107,8 @@ pub(super) fn fuse(
     let mut edit = CircuitEditor::new(circuit);
     let mut changed = false;
     let mut forwarded = BTreeMap::<NodeId, OutputPort>::new();
-    for (_, reader) in members {
+    let mut indexes = BTreeMap::new();
+    for &(body, reader) in &members {
         let op = edit.node(reader)?;
         let Some(kind @ (Op::Map | Op::MapIndex)) = op.operator_kind() else {
             continue;
@@ -152,14 +153,46 @@ pub(super) fn fuse(
                     )?;
                     forwarded.insert(reader, port);
                 } else {
-                    edit.set_operator_field(reader, "function", Field::Reference(fused.into()))?;
-                    edit.rewire_inputs(reader, &[input])?;
+                    let index = edit.append_operator(
+                        body,
+                        reader,
+                        Op::MapIndex,
+                        &[input],
+                        [
+                            ("function", Field::Reference(fused.into())),
+                            ("outputType", Field::Reference(output_type)),
+                        ],
+                    )?;
+                    edit.copy_annotations(port.operator, index)?;
+                    forwarded.insert(
+                        reader,
+                        OutputPort {
+                            operator: index,
+                            number: 0,
+                        },
+                    );
+                    indexes.insert(reader, (port.operator, index));
                 }
                 changed = true;
             }
             Ok(None) | Err(CompositionError::BindingConflict { .. }) => (),
             Err(CompositionError::Ir(error)) => return Err(error),
         }
+    }
+    if !indexes.is_empty() {
+        let mut origins = edit.circuit().provenance()?;
+        let updates = indexes
+            .iter()
+            .map(|(&reader, &(source, index))| {
+                Ok((index, origins.fuse_origins(index, source, reader)?))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        for (index, origin) in updates {
+            edit.set_intermediate_origin(index, origin)?;
+        }
+        crate::stream_rewrites::place_insertions(&mut edit, &members, |id| {
+            indexes.get(&id).map(|&(_, index)| index)
+        })?;
     }
     let circuit = edit.finish_forwarding(&forwarded)?.circuit;
     if changed {

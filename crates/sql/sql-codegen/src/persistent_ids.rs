@@ -161,6 +161,11 @@ impl Encoder<'_> {
         }
         // Each list follows the operator's InnerVisitor.accept property order.
         let fields: &[&str] = match kind {
+            Op::JoinFilterMap | Op::LeftJoinFilterMap | Op::StarJoinFilterMap => {
+                &["outputType", "function", "filter", "map"]
+            }
+            Op::Aggregate | Op::StreamAggregate => &["aggregate", "outputType", "function"],
+            Op::AggregateLinearPostprocess => &["outputType", "function", "postProcess"],
             Op::IndexedTopK => &[
                 "outputType",
                 "function",
@@ -178,6 +183,8 @@ impl Encoder<'_> {
             | Op::JoinIndex
             | Op::LeftJoin
             | Op::LeftJoinIndex
+            | Op::StarJoin
+            | Op::StarJoinIndex
             | Op::IncrementalConstant
             | Op::Constant
             | Op::Sum
@@ -194,7 +201,9 @@ impl Encoder<'_> {
         };
         let mut common = Map::new();
         for &key in fields {
-            if key == "function" && op.field(key).and_then(Field::node_id).is_none() {
+            if matches!(key, "function" | "aggregate" | "filter" | "map")
+                && op.field(key).and_then(Field::node_id).is_none()
+            {
                 continue;
             }
             let Some(hash) = self.inner_hash(op.edge(key)?)? else {
@@ -214,7 +223,12 @@ impl Encoder<'_> {
         }
         if matches!(
             kind,
-            Op::Join | Op::JoinIndex | Op::LeftJoin | Op::LeftJoinIndex
+            Op::Join
+                | Op::JoinIndex
+                | Op::JoinFilterMap
+                | Op::LeftJoin
+                | Op::LeftJoinIndex
+                | Op::LeftJoinFilterMap
         ) {
             suffix.insert(
                 "balanced".into(),
