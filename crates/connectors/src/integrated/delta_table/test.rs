@@ -6227,12 +6227,15 @@ async fn run_change_feed_option(
 /// Ingest a burst of change feed commits under `transaction_mode`, and report
 /// how many Feldera transactions the connector opened for it.
 ///
+/// With `transaction_mode` set to `None`, the connector configuration omits the
+/// property, so the connector runs in its default mode.
+///
 /// The connector is paused while the commits are written, so the burst is one
 /// backlog when it resumes rather than a race between the writer and the
 /// reader. That backlog is what `catchup` exists to batch.
 async fn run_change_feed_transaction_burst(
     engine: &dyn PipelineTestEngine,
-    transaction_mode: &str,
+    transaction_mode: Option<&str>,
 ) -> (u64, u64) {
     init_logging();
 
@@ -6244,16 +6247,20 @@ async fn run_change_feed_transaction_burst(
     let initial: Vec<Value> = (0..4).map(|id| change_feed_row(id, "initial")).collect();
     delta = write_data_to_table(delta, &basic_relation(), &initial).await;
 
+    let mut config = json!({
+        "mode": "snapshot_and_follow",
+        "change_feed": "auto",
+    });
+    if let Some(transaction_mode) = transaction_mode {
+        config["transaction_mode"] = json!(transaction_mode);
+    }
+
     let storage_dir = TempDir::new().unwrap();
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let pipeline = delta_input_controller(
         engine,
         &table_uri,
-        json!({
-            "mode": "snapshot_and_follow",
-            "change_feed": "auto",
-            "transaction_mode": transaction_mode,
-        }),
+        config,
         &basic_relation(),
         storage_dir.path(),
         &errors,
@@ -6372,7 +6379,7 @@ pub fn change_feed_off_reads_file_actions_test(engine: &dyn PipelineTestEngine) 
 pub fn change_feed_catchup_test(engine: &dyn PipelineTestEngine) {
     run_async_on(4, async {
         let (transactions, snapshot_transactions) =
-            run_change_feed_transaction_burst(engine, "catchup").await;
+            run_change_feed_transaction_burst(engine, Some("catchup")).await;
 
         assert_eq!(
             snapshot_transactions, 1,
@@ -6394,12 +6401,35 @@ pub fn change_feed_catchup_test(engine: &dyn PipelineTestEngine) {
 #[engine_test(requires(Storage))]
 pub fn change_feed_always_transaction_test(engine: &dyn PipelineTestEngine) {
     run_async_on(4, async {
-        let (transactions, _) = run_change_feed_transaction_burst(engine, "always").await;
+        let (transactions, _) = run_change_feed_transaction_burst(engine, Some("always")).await;
 
         assert_eq!(
             transactions, 3,
             "always must open one Feldera transaction per Delta commit; the burst \
          has three, so {transactions} means commits were batched or dropped"
+        );
+    })
+}
+
+/// A connector that does not set `transaction_mode` runs in `always` mode: one
+/// Feldera transaction for the snapshot, and one for each Delta commit.
+///
+/// Counted the same way as [`change_feed_catchup_test`], with the
+/// same caveat about what the metric measures.
+#[engine_test(requires(Storage))]
+pub fn change_feed_default_transaction_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        let (transactions, snapshot_transactions) =
+            run_change_feed_transaction_burst(engine, None).await;
+
+        assert_eq!(
+            snapshot_transactions, 1,
+            "the default mode must ingest the initial snapshot in one Feldera transaction"
+        );
+        assert_eq!(
+            transactions, 3,
+            "the default mode must open one Feldera transaction per Delta commit; the \
+         burst has three, so {transactions} means the default is not `always`"
         );
     })
 }

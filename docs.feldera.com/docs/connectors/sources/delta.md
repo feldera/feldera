@@ -300,7 +300,7 @@ reads both mapping modes, `name` and `id`.
 
 ## Transactions
 
-The Delta Lake connector automatically initiates [transactions](/pipelines/transactions)
+By default, the Delta Lake connector initiates [transactions](/pipelines/transactions)
 when ingesting the table snapshot and following the transaction log.
 The `transaction_mode` property configures this feature:
 
