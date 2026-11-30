@@ -136,4 +136,55 @@ describe('settle', () => {
       cleanup()
     }
   })
+
+  it('throws after its deadline while cytoscape keeps drawing', async () => {
+    const { cy, cleanup } = await mountDiagram('light', CIRCUIT_REGION)
+    const redraws = setInterval(() => cy.forceRender(), 10)
+    try {
+      await expect(settle(1_000)).rejects.toThrow(/did not settle in 1000 ms \(hasDrawn=true/)
+    } finally {
+      clearInterval(redraws)
+      cleanup()
+    }
+  })
+
+  it('throws after its deadline while a requested redraw does not come', async () => {
+    const { cy, cleanup } = await mountDiagram('light', CIRCUIT_REGION)
+    try {
+      cy.center(cy.$id('region'))
+      await settle()
+      const settling = settle(1_000)
+      // Reported again and again, so that no other draw ends the wait for the redraw.
+      const reports = setInterval(() => reportTextureMade(cy, cy.$id('region')), 50)
+      try {
+        await expect(settling).rejects.toThrow(/isRedrawPending=true/)
+      } finally {
+        clearInterval(reports)
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('keeps waiting past its deadline while textures are only queued', async () => {
+    // On a busy machine, cytoscape can leave textures in the queue for many seconds.
+    const { cy, cleanup } = await mountDiagram('light', CIRCUIT_REGION)
+    // The queue reports a texture, and cytoscape makes no texture from the queue.
+    const cache = cy.renderer().data.eleTxrCache
+    const queue = cache.getElementQueue()
+    const restoreQueue = () => {
+      delete queue.size
+      delete cache.dequeue
+    }
+    queue.size = () => 1
+    cache.dequeue = () => []
+    const emptyQueue = setTimeout(restoreQueue, 2_000)
+    try {
+      await settle(1_000)
+    } finally {
+      clearTimeout(emptyQueue)
+      restoreQueue()
+      cleanup()
+    }
+  })
 })
