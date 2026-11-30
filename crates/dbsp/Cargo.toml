@@ -69,7 +69,6 @@ tempfile = { workspace = true }
 binrw = { workspace = true }
 crc32c = { workspace = true }
 num-derive = { workspace = true }
-num-format = { workspace = true }
 num-traits = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v7", "serde"] }

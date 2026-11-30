@@ -4346,7 +4346,6 @@ dependencies = [
  "nix 0.29.0",
  "num",
  "num-derive",
- "num-format",
  "num-traits",
  "once_cell",
  "ordered-float 4.6.0",
