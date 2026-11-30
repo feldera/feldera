@@ -533,11 +533,11 @@ fn default_num_parsers() -> u32 {
 /// entry initiates a new Feldera transaction. Use `always` when that one-to-one alignment is required.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema, Default)]
 pub enum DeltaTableTransactionMode {
-    #[default]
     #[serde(rename = "none")]
     None,
     #[serde(rename = "snapshot")]
     Snapshot,
+    #[default]
     #[serde(rename = "always")]
     Always,
     #[serde(rename = "catchup")]
@@ -560,7 +560,7 @@ pub struct DeltaTableReaderConfig {
     /// Determines how the connector breaks up its input into transactions.
     ///
     /// See [`DeltaTableTransactionMode`]. When omitted in JSON config, defaults to
-    /// [`DeltaTableTransactionMode::None`].
+    /// [`DeltaTableTransactionMode::Always`].
     #[serde(default)]
     pub transaction_mode: DeltaTableTransactionMode,
 
@@ -885,7 +885,7 @@ fn test_delta_reader_config_serde() {
 
     let serialized_config = serde_json::to_string(&config).unwrap();
     // An unset `num_parsers` stays unset: the pipeline computes the default.
-    let expected = r#"{"uri":"protocol:/path/to/somewhere","mode":"follow","transaction_mode":"none","timestamp_column":"ts","filter":null,"skip_unused_columns":false,"snapshot_filter":"ts BETWEEN '2005-01-01 00:00:00' AND '2010-12-31 23:59:59'","version":null,"datetime":"2010-12-31 00:00:00Z","end_version":null,"cdc_delete_filter":null,"cdc_order_by":null,"num_parsers":null,"max_concurrent_readers":null,"customoption1":"val1","customoption2":"val2","verbose":0}"#;
+    let expected = r#"{"uri":"protocol:/path/to/somewhere","mode":"follow","transaction_mode":"always","timestamp_column":"ts","filter":null,"skip_unused_columns":false,"snapshot_filter":"ts BETWEEN '2005-01-01 00:00:00' AND '2010-12-31 23:59:59'","version":null,"datetime":"2010-12-31 00:00:00Z","end_version":null,"cdc_delete_filter":null,"cdc_order_by":null,"num_parsers":null,"max_concurrent_readers":null,"customoption1":"val1","customoption2":"val2","verbose":0}"#;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&serialized_config).unwrap(),
         serde_json::from_str::<serde_json::Value>(expected).unwrap()
@@ -953,6 +953,21 @@ fn test_delta_transaction_mode_catchup_serde() {
     )
     .unwrap();
     assert_eq!(config.transaction_mode, DeltaTableTransactionMode::Catchup);
+}
+
+/// An omitted `transaction_mode` means `always`, and `none` stays selectable.
+#[cfg(test)]
+#[test]
+fn test_delta_transaction_mode_default() {
+    let config: DeltaTableReaderConfig =
+        serde_json::from_str(r#"{"uri":"s3://bucket/t","mode":"snapshot_and_follow"}"#).unwrap();
+    assert_eq!(config.transaction_mode, DeltaTableTransactionMode::Always);
+
+    let config: DeltaTableReaderConfig = serde_json::from_str(
+        r#"{"uri":"s3://bucket/t","mode":"snapshot_and_follow","transaction_mode":"none"}"#,
+    )
+    .unwrap();
+    assert_eq!(config.transaction_mode, DeltaTableTransactionMode::None);
 }
 
 #[cfg(test)]

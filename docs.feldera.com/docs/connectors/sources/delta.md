@@ -26,7 +26,7 @@ exactly once fault tolerance.
 |-----------------------------|--------|------------|---------------|
 | `uri`*                      | string |            | Table URI, e.g., `s3://feldera-fraud-detection-data/demographics_train`. Supported URI schemes include: <ul><li>AWS S3: `s3://`, `s3a://`</li><li>Azure Blob Storage: `az://`, `adl://`, `azure://`, `abfs://`, `abfss://`</li><li>Google Cloud Storage: `gs://`</li><li>`uc://` - Unity catalog</li></ul> |
 | `mode`*                     | enum   |            | Table read mode. Four options are available: <ul> <li>`snapshot` - read a snapshot of the table and stop.</li> <li>`follow` - follow the changelog of the table, only ingesting changes (new and deleted rows)</li> <li>`snapshot_and_follow` - Read a snapshot of the table before switching to the `follow` mode.  This mode implements the backfill pattern where we load historical data for the table before ingesting the stream of real-time updates.</li><li>`cdc` - Change-Data-Capture (CDC) mode. The connector treats the table as an append-only log where every row represents an insert or delete action. The order of actions is determined by the `cdc_order_by` property, and the type of each action is determined by the `cdc_delete_filter` property. Removed rows are ignored, so users can clean up old log entries without affecting the contents of the ingested stream. In this mode, the connector does not read the initial snapshot of the table and follows the transaction log starting from the version of the table specified by the `version` or `datetime` property. This mode reads a change log that the writer encoded as table rows; to read the Delta Lake change data feed (CDF), see [`change_feed`](#reading-the-change-data-feed).</li> </ul>|
-| `transaction_mode`          | enum   | `none`     | Determines how the connector breaks up its input into transactions. Supported values are `none`, `snapshot`, `catchup`, and `always`. See [below](#transactions) for details. |
+| `transaction_mode`          | enum   | `always`   | Determines how the connector breaks up its input into transactions. Supported values are `none`, `snapshot`, `catchup`, and `always`. See [below](#transactions) for details. |
 | `change_feed`               | enum   | `off`      | <p>How the connector reads changes: from the table's [Change Data Feed](#reading-the-change-data-feed), or from the data files each commit added and removed. The result is the same either way; the option chooses how a change is read.</p><ul><li>`auto` - read change data when a commit records it, otherwise read the commit's file actions.</li><li>`require` - like `auto`, but fail at startup unless the table has `delta.enableChangeDataFeed` set.</li><li>`off` - never read change data feed.</li></ul><p>Valid only in the `follow` and `snapshot_and_follow` modes.</p>|
 | `timestamp_column`          | string |            | Table column that serves as an event timestamp. When this option is specified, and `mode` takes an initial snapshot (`snapshot` or `snapshot_and_follow`), table rows are ingested in the timestamp order, respecting the [`LATENESS`](/sql/streaming#lateness-expressions) property of the column: each ingested row has a timestamp no more than `LATENESS` time units earlier than the most recent timestamp of any previously ingested row.  For efficient ingest, the Delta log must keep statistics for this column. See details [below](#ingesting-time-series-data-from-a-delta-lake). |
 | <a name="filter">`filter`</a> | string |            | <p>Optional row filter.</p> <p>When specified, only rows that satisfy the filter condition are read from the delta table. The condition must be a valid SQL Boolean expression that can be used in the `where` clause of the `select * from my_table where ...` query.</p> |
@@ -281,10 +281,11 @@ is set: check that `changeDataFeed` is among the table's `writerFeatures`.
 - Some maintenance operations, `RESTORE` among them, record no change data. The
   connector reads them from their file actions.
 - An `UPDATE` reaches the pipeline as a retraction of the old row and an
-  insertion of the new one. Those can land in different Feldera steps, leaving
-  the row briefly absent from downstream views. Set
-  [`transaction_mode`](#transactions) to `always` to make each Delta commit a
-  single Feldera transaction, or to `catchup` to batch several.
+  insertion of the new one. With [`transaction_mode`](#transactions) set to
+  `none` or `snapshot`, those can land in different Feldera steps, leaving
+  the row briefly absent from downstream views. The default mode, `always`,
+  makes each Delta commit a single Feldera transaction. The `catchup` mode
+  batches several commits into one transaction.
 - `filter` applies to both images of an update, so a row that moves across the
   filter boundary is retracted or inserted accordingly.
 - The `cdc` mode never reads change data. It interprets each row as an event
@@ -299,7 +300,7 @@ reads both mapping modes, `name` and `id`.
 
 ## Transactions
 
-The Delta Lake connector can be configured to automatically initiate [transactions](/pipelines/transactions)
+The Delta Lake connector automatically initiates [transactions](/pipelines/transactions)
 when ingesting the table snapshot and following the transaction log.
 The `transaction_mode` property configures this feature:
 
@@ -309,9 +310,22 @@ The `transaction_mode` property configures this feature:
   and when following the transaction log (in `follow`, `snapshot_and_follow`, or `cdc` mode). The connector
   batches multiple Delta table versions into a single Feldera transaction. See
   [below](#ingesting-the-delta-transaction-log-using-transactions).
-* `always` - all updates generated by the connector are grouped into transactions, both when reading the initial snapshot
+* `always` (default) - all updates generated by the connector are grouped into transactions, both when reading the initial snapshot
   and when following the transaction log, with one Feldera transaction per Delta log entry.
   See [below](#ingesting-the-delta-transaction-log-using-transactions).
+
+:::note
+
+While a transaction is open, the pipeline produces no output and takes no
+checkpoints, and all inputs that the pipeline ingests become part of the
+transaction (see [transaction limitations](/pipelines/transactions#limitations)).
+With the default `always` mode and no `timestamp_column`, the connector
+ingests the initial snapshot in one transaction. Thus, views first update
+after the pipeline has ingested the full snapshot, and a pipeline that fails
+during the snapshot ingests the snapshot again from the start.
+Set `transaction_mode` to `none` to ingest the table without transactions.
+
+:::
 
 ### Ingesting table snapshot using transactions
 
@@ -504,7 +518,8 @@ A distributed connector works as follows:
   single sequence of commits.  The other hosts end their input after
   their part of the snapshot.
 - In `snapshot_and_follow` mode, a distributed connector requires a
-  [`transaction_mode`](#transactions) other than `none`.  The hosts
+  [`transaction_mode`](#transactions) other than `none`.  The default
+  mode, `always`, satisfies this requirement.  The hosts
   then read the snapshot in one transaction, which commits after every
   host has read its part, and the host that follows the table reads
   changes only after that.  Otherwise, it could read changes to rows

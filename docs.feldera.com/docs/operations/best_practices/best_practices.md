@@ -136,10 +136,10 @@ Delta Lake and Iceberg sources can open and commit transactions on their own thr
 
 | `transaction_mode` | Behavior | Use when |
 | --- | --- | --- |
-| `none` (default) | No transactions. | Low-latency streaming with small commits. |
+| `none` (Iceberg default) | No transactions. | Low-latency streaming with small commits. |
 | `snapshot` | The initial snapshot is one transaction, or one per `LATENESS` range if `timestamp_column` is set.  Follow-phase changes are not grouped. | Backfill once, then stream. |
 | `catchup` | Batches all input updates already available into one transaction: many per transaction while catching up, roughly one per commit once caught up. | Backfill and steady-state following.  Best default for both. |
-| `always` | One transaction per input update. | Each input update must be applied atomically. |
+| `always` (Delta Lake default) | One transaction per input update. | Each input update must be applied atomically. |
 
 Transactions also benefit outputs.  Because views change only at
 commit, a Delta or Iceberg sink writes one batch per transaction rather than

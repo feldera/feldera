@@ -21,7 +21,7 @@ public class DeltaTableReaderConfig implements IValidateConfig {
     public DeltaTableIngestMode mode = null;
 
     @JsonProperty("transaction_mode")
-    public DeltaTableTransactionMode transactionMode = DeltaTableTransactionMode.None;
+    public DeltaTableTransactionMode transactionMode = DeltaTableTransactionMode.Always;
 
     @Nullable
     @JsonProperty("timestamp_column")

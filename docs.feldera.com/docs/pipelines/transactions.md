@@ -276,7 +276,8 @@ that it had already sent.
 The following input connectors support automatic transaction
 orchestration:
 
-- Delta Lake (see [Delta Lake transactions])
+- Delta Lake (see [Delta Lake transactions]).  This connector starts
+  transactions by default.
 - Data generator (see [Datagen input connector config parameters])
 
 [Delta Lake transactions]: /connectors/sources/delta#transactions
