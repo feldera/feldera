@@ -27,19 +27,29 @@ check what connector code can print or report.
 | `Secret` | `feldera-types` | Protects a credential from accidental printing. |
 | `ConnectorDiagnostic` | `feldera-adapterlib` | Connectors use this type for every error they report to the controller. Its constructors restrict what the message can contain. |
 
-An *endpoint* is one configured input or output connector in a pipeline.
-Its *redactor* replaces known secrets in a message with their references or
-a redaction marker. The diagram shows how the Postgres driver receives the
-URI and how the controller learns that the connection failed.
+Terms used in this document:
+
+| Term | Meaning |
+|---|---|
+| Endpoint | One configured input or output connector in a pipeline. |
+| Secret reference | A placeholder in a connector configuration, such as `${secret:kubernetes:pg/password}`. It names a secret instead of containing its value. |
+| Resolution | At startup, the pipeline's resolver replaces each secret reference with the value of the secret. |
+| Redactor | Replaces known secret values in a message with their references, or with `[REDACTED]`. |
+
+The diagram shows a Postgres input whose connection fails. The driver
+receives the URI with the password. The connector builds a
+`ConnectorDiagnostic` from the driver's error. The endpoint redactor then
+replaces any secret value that remains in the message, so the controller
+receives a message without the password.
 
 ```mermaid
 flowchart LR
-    R[Resolver] -->|resolved URI| C[Postgres connector]
-    C -->|connection URI| P[Postgres driver]
-    R -->|secret reference and value| S[Endpoint redactor]
-    P -->|connection error| D[Build diagnostic]
-    S -->|redacts selected details| D
-    D -->|ConnectorDiagnostic| M[Pipeline controller]
+    R[Resolver] -->|URI with the password| C[Postgres connector]
+    R -->|password and its reference| S[Endpoint redactor]
+    C -->|URI with the password| P[Postgres driver]
+    P -->|connection error| D[ConnectorDiagnostic]
+    S -->|replaces the password with its reference| D
+    D -->|message without the password| M[Pipeline controller]
 ```
 
 The process-wide registry continues to filter library logs, panic messages,
@@ -47,31 +57,52 @@ and HTTP error responses.
 
 ## Holding a credential with `Secret`
 
+`Secret` replaces `String` as the type of a credential field in a connector
+configuration. The table shows what changes and what does not.
+
 | Aspect | Behavior |
 |---|---|
 | `Display` | Rust rejects `format!("{token}")` because `Secret` has no `Display` implementation. |
 | `Debug` | Prints `[REDACTED]`. |
 | Reading the value | Call `expose_secret()` to configure the driver or register the value for redaction. |
 | JSON | Serde reads and writes both literals and secret references as strings. |
+| Secret references | Before resolution, a `Secret` holds the reference. After resolution, it holds the value. `Debug` prints `[REDACTED]` in both cases. Messages show the reference through the redactor. |
 | REST API | The pipeline manager's OpenAPI schema (`openapi.json`) describes these fields as strings. |
 | Rust API | Changing a field from `String` to `Secret` breaks source compatibility for callers that set or read it through the published `feldera-types` crate. |
 
-Start with fields that hold a single credential, such as an S2 authentication
-token or a Postgres TLS private key.
+The first PR converts fields that hold a single credential, such as an S2
+authentication token or a Postgres TLS private key.
 
-Other settings contain credentials alongside ordinary configuration.
+Example, with the S2 input configuration:
+
+```rust
+pub struct S2InputConfig {
+    pub auth_token: Secret, // today: String
+    // ...
+}
+
+info!("starting with {config:?}");         // prints: auth_token: [REDACTED]
+info!("token: {}", config.auth_token);     // does not compile: no `Display`
+connect(config.auth_token.expose_secret()) // explicit read, for the driver
+```
+
+Other settings contain a credential inside a larger value. `Secret` can wrap
+such a setting, but the pipeline must also find the credential inside it and
+register it with the redactor.
 
 | Value | Handling |
 |---|---|
-| Postgres connection string | `Secret` can wrap the whole string or the password alone after parsing. The driver can still quote the password in an error, so register both its raw and unescaped forms. [libpq password extraction](../../crates/feldera-types/src/sensitive.rs) |
+| Postgres connection string | `Secret` can wrap the whole string or the password alone after parsing. `Secret` only stops Feldera code from printing the password. The driver receives the plain string and can quote the password in its own error. The pipeline therefore registers the raw and unescaped forms of the password, so that the redactor finds it in a driver error. [libpq password extraction](../../crates/feldera-types/src/sensitive.rs) |
 | Kafka, object store, and Iceberg options | Each connector uses its list of known credential keys to identify sensitive values. |
-| Avro registry settings | Read credentials from the raw JSON before parsing the settings. An invalid configuration can still contain a valid password. [Avro settings](../../crates/feldera-types/src/format/avro.rs) |
+| Avro registry settings | The pipeline reads the credentials from the raw JSON before it parses the settings. An invalid configuration can still contain a valid password. [Avro settings](../../crates/feldera-types/src/format/avro.rs) |
 
-A password written directly in SQL is part of the program before any connector
-code runs. SQL compiler messages can quote it, and support bundles include
-connector settings as supplied even when the user excludes source code. A
-secret reference keeps the password out of the SQL. INT-31152 tracks the
-separate decision about removing inline credentials from bundles.
+A user can write a password as a literal in the connector configuration of a
+SQL table or view, instead of a secret reference. That password is part of
+the SQL program before any connector code runs. SQL compiler messages can
+quote it, and support bundles include connector settings as supplied even
+when the user excludes source code. Using only secret references keeps
+passwords out of the SQL. Removing inline credentials from support bundles
+is a separate decision, outside this proposal.
 [Secret references in diagnostics](../../docs.feldera.com/docs/connectors/secret-references.md#diagnostics) · [Bundle policy](https://github.com/feldera/feldera/pull/7788)
 
 ## Resolving a secret
@@ -83,18 +114,28 @@ including when it resumes. [SecretRedactor](../../crates/feldera-types/src/secre
    it registers the reference and its value in both the endpoint redactor and
    the process-wide registry. Any string in the transport or format settings
    can hold a reference, including a Kafka topic or a custom header.
-2. Before validating the resolved settings or creating a client, the pipeline
-   also registers declared credentials in both places. This covers passwords
-   supplied inline or through environment variables. Other environment values
-   are ordinary configuration. If a password also came from a secret
-   reference, messages show that reference.
+2. The pipeline also registers declared credentials in both places. It does
+   this before it validates the resolved settings or creates a client,
+   because both steps can fail with an error that quotes a setting. This
+   covers passwords supplied inline or through environment variables. Other
+   environment values are ordinary configuration. If a password also came
+   from a secret reference, messages show that reference.
 3. The transport, format, and worker code share the resolved settings and
    the endpoint redactor. The stored configuration retains the original
    references.
 
-If resolution fails, the error identifies the field or reference and explains
-why. If two endpoints read the same password through different references,
-each reports its own reference.
+Example: the resolver registers the reference
+`${secret:kubernetes:kafka/password}` with its value `s3cr3t-value-123`.
+The endpoint redactor then changes a message as follows.
+
+| | Message |
+|---|---|
+| Before | `Invalid value "s3cr3t-value-123" for configuration property "sasl.password"` |
+| After | `Invalid value "${secret:kubernetes:kafka/password}" for configuration property "sasl.password"` |
+
+If the resolver cannot read a secret, the error identifies the field or
+reference and explains why. If two endpoints read the same password through
+different references, each reports its own reference.
 
 ## Reporting an error with `ConnectorDiagnostic`
 
@@ -109,15 +150,43 @@ of input.
 | Driver error | A wrapped driver error | Failed Postgres connection |
 
 A connector cannot pass an arbitrary `String`, `impl Display`, format
-arguments, or an `anyhow::Error` directly to the reporting API. Omit a
-configuration value if reporting it could reveal a credential.
+arguments, or an `anyhow::Error` directly to the reporting API. The
+connector must not report a setting that can contain a credential, such as
+a connection URI.
 
-Handle driver errors at the call that returns them. For example, the Postgres
-connector checks SQLSTATE to decide whether to retry. Extend its
-`LibraryError` wrapper to apply the endpoint redactor when it scrubs the
-details of an error, including nested causes. If the connector cannot
-interpret a driver's message, report which operation failed, any stable error
-code, and what the user can do next. [LibraryError](https://github.com/feldera/feldera/pull/7857)
+A connector handles a driver error at the call that returns it. For example,
+the Postgres connector checks SQLSTATE there to decide whether to retry. This
+proposal extends its `LibraryError` wrapper to apply the endpoint redactor
+when it scrubs the details of an error, including nested causes. If the
+connector cannot interpret a driver's message, it reports which operation
+failed, any stable error code, and what the user can do next. [LibraryError](https://github.com/feldera/feldera/pull/7857)
+
+Example: a sketch of a Postgres connector after the change. The constructor
+names are not final.
+
+```rust
+// A fixed message.
+ConnectorDiagnostic::fixed("replication slot is missing")
+
+// A configuration value: the constructor applies the endpoint redactor.
+ConnectorDiagnostic::config_value("table does not exist", &config.table, &redactor)
+
+// A driver error: wrapped at the call that returns it.
+let client = connect(config.uri.expose_secret())
+    .await
+    .map_err(|e| ConnectorDiagnostic::library("connect to Postgres", e, &redactor))?;
+
+// Does not compile: no constructor accepts a formatted string.
+ConnectorDiagnostic::from(format!("cannot connect to {uri}: {e}"))
+```
+
+For a failed connection like the one in the incident, the user sees a
+different message. Both messages are illustrations.
+
+| | Message |
+|---|---|
+| Today, without redaction | `error connecting to postgres://app:s3cr3t-value-123@db:5432/orders: connection refused` |
+| With a diagnostic | `connect to Postgres: connection refused (host db, port 5432)` |
 
 The diagnostic owns the finished message. Its debug output, serialized form,
 and error chain expose only that message, even after the endpoint closes.
@@ -137,16 +206,30 @@ The redactor skips values shorter than eight bytes and can miss a value the
 driver has transformed. A connector therefore selects the details it can
 safely report before passing its message to the redactor.
 
-## Where messages go
+## Error paths to convert
 
-| Path | Handling |
+A connector error reaches the controller in several ways. Each one must
+carry a diagnostic.
+
+| Where the error comes from | Change |
 |---|---|
-| Startup | Return a diagnostic if transport or format setup, input `open()`, output `connect()`, or worker initialization fails. |
-| Reads and writes | Use diagnostics for asynchronous callbacks, synchronous `OutputProbe` failures, and `InputConsumer::check_flush`. Include connectors in the separate `feldera-iceberg` crate. |
-| Health | During a retry, Delta input publishes a health description that appears in a successful `/stats` response. Build it from the diagnostic. Redact descriptions from older callers before storing them. |
-| Parsing and encoding | Convert an Avro schema registry error before caching it or adding it to a `ParseError`. Redact stored parse and encode errors. Keep the existing policy for record data. |
-| Checkpoints | Redact messages before truncating and storing them. On restore, redact them again before applying length and count limits. After a secret rotates, the redactor may no longer recognize the old value. |
-| Manager and support bundles | The manager scrubs credentials from older runtime diagnostics and bundle collections without resolving connector secrets. |
+| Startup | Transport setup, format setup, input `open()`, output `connect()`, and worker initialization report a failure as a diagnostic. |
+| Reads and writes | Asynchronous callbacks, synchronous `OutputProbe` failures, and `InputConsumer::check_flush` use diagnostics. This includes the connectors in the separate `feldera-iceberg` crate. |
+| Health | A connector that retries publishes a health description, which appears in a successful `/stats` response. Delta, Iceberg, DynamoDB, and Kafka output do this today. The connector builds the description from a diagnostic. The controller redacts descriptions from callers that are not converted yet before it stores them. |
+| Parsing and encoding | For all formats, the controller redacts stored parse and encode errors. The policy for record data does not change. Avro is the only format with a schema registry: it converts a registry error to a diagnostic before it caches the error or adds it to a `ParseError`. |
+| Checkpoints | The controller redacts messages before it truncates and stores them, so a checkpoint holds references, not values. On restore, it redacts the messages again before it applies the length and count limits. See the notes below. |
+| Manager and support bundles | The manager does not resolve connector secrets. It still scrubs credentials from diagnostics of older runtimes and from older bundle collections. |
+
+Notes on checkpoints:
+
+- A checkpoint written by an older runtime can contain a secret value in an
+  error message. On restore, the redactor replaces it if the secret still has
+  that value. If the secret was rotated, the redactor does not know the old
+  value, and the message keeps it. That value is the old credential, which
+  the rotation normally made invalid.
+- The redactor is not checkpointed. Its contents are the secret values, and
+  the pipeline never writes resolved values to a checkpoint. The pipeline
+  builds a new redactor from the secret store each time it resumes.
 
 [Adapter callbacks](../../crates/adapterlib/src/transport.rs) · [Controller](../../crates/connectors/src/controller.rs) · [Delta retries](../../crates/connectors/src/integrated/delta_table/input.rs) · [Avro lookup](../../crates/connectors/src/format/avro/input.rs) · [Error storage and restore](../../crates/connectors/src/controller/stats.rs)
 
@@ -202,3 +285,6 @@ safely report before passing its message to the redactor.
   The proposal leaves retry decisions to the connector that handles the error.
 - Which failures need their own constructor? Migrating the connectors will
   show which cases the configuration-value constructor covers.
+- Should `Debug` print the secret reference when a `Secret` holds one,
+  instead of `[REDACTED]`? A reference is not sensitive and helps in a
+  startup message.
