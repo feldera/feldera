@@ -45,7 +45,10 @@ class ClassicWorkspaceBuild(unittest.TestCase):
                     manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
                     if name == main:
                         manifest += '[dependencies]\ninput = { path = "../input" }\n'
-                        (package / "src/main.rs").write_text("fn main() { input::step(); }")
+                        (package / "src/main.rs").write_text(
+                            'fn main() { assert_eq!(include_bytes!("wiring.bin"), b"123"); input::step(); }'
+                        )
+                        (package / "src/wiring.bin").write_bytes(b"123")
                     else:
                         (package / "src/lib.rs").write_text("pub fn step() {}")
                     (package / "Cargo.toml").write_text(manifest)
@@ -59,4 +62,9 @@ class ClassicWorkspaceBuild(unittest.TestCase):
                     self.assertNotIn("--workspace", calls[1]["command"])
                 self.assertEqual(receipt["generated_crates"], len(names))
                 self.assertEqual(receipt["generated_library_targets"], len(names) - 1)
+                sizes = [p.stat().st_size for p in project.glob("crates/*/src/*.rs")]
+                self.assertEqual(receipt["source_sizes"], {
+                    "rust_files": len(sizes), "rust_bytes": sum(sizes),
+                    "largest_rust_file_bytes": max(sizes), "wiring_bytes": 3,
+                })
                 self.assertTrue(Path(receipt["executable"]).is_file())

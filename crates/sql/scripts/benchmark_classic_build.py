@@ -46,6 +46,23 @@ def install_udf(src, udf, udf_toml):
         add_udf_dependencies(src.parent / "Cargo.toml", udf_toml)
 
 
+def compiler_source_sizes(manifests):
+    """Measure the sources in the generated packages, including their installed UDFs."""
+    files = total = largest = wiring = 0
+    for manifest in manifests:
+        src = manifest.parent / "src"
+        for source in src.rglob("*.rs"):
+            size = source.stat().st_size
+            files += 1
+            total += size
+            largest = max(largest, size)
+        stream_layout = src / "wiring.bin"
+        if stream_layout.is_file():
+            wiring += stream_layout.stat().st_size
+    return {"rust_files": files, "rust_bytes": total, "largest_rust_file_bytes": largest,
+            "wiring_bytes": wiring}
+
+
 def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_dir=None, udf=None, udf_toml=None,
           bin_rustc_args=()):
     start = time.perf_counter_ns()
@@ -140,6 +157,7 @@ def build(template, artifacts, shared_build_dir, target_dir, profile, *, work_di
         raise ValueError(f"Missing pipeline executable at {executable}")
     return finished, {"cargo_build_ns": finished - start, "rebuilt_dependency_artifacts": rebuilt_dependencies,
                       "generated_crates": len(built), "generated_library_targets": len(libraries),
+                      "source_sizes": compiler_source_sizes(built),
                       "executable_bytes": executable.stat().st_size, "lock_sha256": file_hash(project / "Cargo.lock"),
                       "runtime_dependencies_sha256": hashlib.sha256(json.dumps(sorted(dependencies)).encode()).hexdigest(),
                       "executable": str(executable)}

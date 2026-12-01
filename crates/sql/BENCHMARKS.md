@@ -98,8 +98,11 @@ difference between the profiler reports. It also counts streams with matching
 operator kinds and persistent IDs across both graphs, including recursive
 bodies. This count is independent of stream numbering. Add `--require-matching-dataflow`
 when the experiment requires identical plans, stream IDs and SQL origins.
-The build receipts also give the generated crate counts and executable sizes.
-Different code generators can give rustc different work even for identical plans.
+The build receipts give the generated crate counts and linked executable sizes.
+After the timed link, the harness counts Rust files in those crates' source
+directories, including the installed UDFs. It records their total bytes,
+the largest Rust file in bytes, and the size of any embedded `wiring.bin`.
+These measurements show how much source each code generator supplies to rustc.
 
 On the 64 GB Apple Silicon host, Apple's linker crashed while placing branch
 islands in the 982-crate WORKER build. LLVM's Mach-O linker linked the same
