@@ -16,22 +16,22 @@
    | Theme | k (--hover-k) | Y0 (--hover-y0) | K, lighter | K, darker | Example of a hover |
    |-------|---------------|-----------------|------------|-----------|--------------------|
    | light | 1.077         | 0.8             | k          | 1 / k     | #ffffff to #f0f0f0 |
-   | dark  | 1.45          | 0.05            | k          | 1 / k^1.6 | #181818 to #353535 |
+   | dark  | 1.45          | 0.05            | k          | 1 / k     | #181818 to #353535 |
 
    A press uses K to the power 1.7.
 
    How to tune:
    - `--hover-k` is the strength of the theme. Move it away from 1 for stronger hovers, and
      nearer to 1 for weaker hovers. Lighter and darker hovers and the press follow it.
-   - Do not change Y0, `--hover-down-power` or the press power to tune the strength. Their
-     values give the example hovers in this comment:
+   - Do not change Y0 or the press power to tune the strength. Their values give the
+     example hovers in this comment:
      - Dark Y0 is 0.05, the flare of the WCAG contrast ratio. Thus dark k is the contrast
        ratio of each lighter hover against its base.
      - Light Y0 is large because the page is bright. Thus a dark button changes much more
        than a white button for the same step K, for example #050505 to #474747.
      - In the dark theme a darker hover occurs only on the bright filled presets, for example
-       #fafafa to #bcbcbc. With Y0 0.05 these need the exponent 1.6, so that they look as
-       strong as the lighter hovers next to them.
+       #fafafa to #d2d2d2. Its contrast ratio is also k, so it looks as strong as the lighter
+       hovers next to it.
 
    Rules:
    - A lighter hover adds T - Y to each linear channel, so black also gets lighter. A darker
@@ -74,12 +74,10 @@
   --hover-base: var(--color-page);
   --hover-k: 1.077;
   --hover-y0: 0.8;
-  --hover-down-power: 1;
 }
 .dark {
   --hover-k: 1.45;
   --hover-y0: 0.05;
-  --hover-down-power: 1.6;
 }
 .bg-page {
   --hover-base: var(--color-page);
@@ -154,10 +152,7 @@
     /* The :active rule below sets 1.7. */
     --hover-power: 1;
     --hover-up: pow(var(--hover-k), var(--hover-power));
-    --hover-down: pow(
-      var(--hover-k),
-      calc(-1 * var(--hover-down-power) * var(--hover-power))
-    );
+    --hover-down: pow(var(--hover-k), calc(-1 * var(--hover-power)));
     /* The luminance Y of the base and the hover luminance T, in terms of the channels of the
        relative colour. K is --hover-down on a light base (Y > 0.125), else --hover-up. */
     --hover-y: calc(0.2126 * r + 0.7152 * g + 0.0722 * b);

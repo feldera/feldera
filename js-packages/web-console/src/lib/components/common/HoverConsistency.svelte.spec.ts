@@ -32,16 +32,15 @@ import type { PipelineThumb } from '#lib/services/pipelineManager.ts'
 type Theme = 'light' | 'dark'
 /** Equal to `--hover-y0` of each theme in `feldera-theme/hover.css`. */
 const Y0 = { light: 0.8, dark: 0.05 }
-/** Equal to `--hover-k` and `--hover-down-power` of each theme, and to the press power. */
+/** Equal to `--hover-k` of each theme, and to the press power. */
 const K = { light: 1.077, dark: 1.45 }
-const DOWN_POWER = { light: 1, dark: 1.6 }
 const PRESS_POWER = 1.7
 /** The step ln(K) of a lighter (`up`) and of a darker (`down`) hover or press. */
 const stepsOf = (power: number) => {
-  const of = (theme: Theme) => ({
-    up: power * Math.log(K[theme]),
-    down: power * DOWN_POWER[theme] * Math.log(K[theme])
-  })
+  const of = (theme: Theme) => {
+    const step = power * Math.log(K[theme])
+    return { up: step, down: step }
+  }
   return { light: of('light'), dark: of('dark') }
 }
 const STEP = stepsOf(1)
