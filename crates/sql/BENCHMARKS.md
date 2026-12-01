@@ -289,6 +289,30 @@ declarations, Java emitted 83, 270 and 631 operators and Rust emitted
 reports differed on each branch. These runs do not establish equivalent
 optimizer workloads for a full compiler speed comparison.
 
+On 2026-12-01, standalone revision `e87beff8b` compiled the complete WORKER
+input to a 29,338,552-byte Cranelift library in 4,734.96 seconds. Peak compiler
+RSS was 31.05 GiB. With cached dependencies, linking the host with the five
+UDFs took 3.64 seconds. All six transactions matched the direct Java
+transcript, including every output field and the error stream. Checkpoint
+creation after the second transaction failed. The final map and sink lacked
+persistent IDs. A Cargo build ran concurrently with this single sample.
+
+An earlier standalone run at `d966b` emitted 426,638,612 bytes of optimized
+Gen-2 circuit JSON for WORKER. Forge rejected a deeply nested expression at
+byte column 251,437,995. The schema, diagnostics, profiler report, and canonical
+circuit also differed from Java. At `41e892b7b`, Forge loaded the reduced
+expression with zero through four levels of upstream views. Java and Rust
+each emitted 57 operators on the largest reduction. Full-workload Gen-2
+parity remains open.
+
+A separate join replay checked the array-filter projection on signed BIGINT
+limits, NULL elements, duplicate output rows, and retractions. Direct Java,
+the Rust-generated catalog server, and Cranelift matched on all four
+transactions. The native host checkpointed after the second transaction and
+restored before both retractions. On a 76-table WORKER reduction the change
+reduced the number of input fields with different unused flags from 82 to 39.
+Both compilers produced the same output schema for this reduction.
+
 ## Repeated Nexmark queries, 2026-11-29
 
 Each copy declares three independent input tables and runs Q1, Q2, Q3, Q4,

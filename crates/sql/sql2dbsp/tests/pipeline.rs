@@ -895,6 +895,70 @@ fn membership_filters_null_keys_before_allocating_the_distinct_trace() {
 }
 
 #[test]
+fn filtered_arrays_move_into_a_join_only_when_the_predicate_cannot_fail() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("arrays.sql");
+    let constants = (1..=100)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    for (name, predicate, can_move) in [
+        (
+            "constant_array",
+            "ARRAY_CONTAINS(allowed_values(), x)",
+            true,
+        ),
+        ("bounded_cast", "CAST(MOD(x, 64) AS INT) * 4 > 0", true),
+        ("rounded", "(x - MOD(MOD(x, 8) + 8, 8)) / 8 > 0", true),
+        ("underflow", "(x - MOD(MOD(x, 3) + 3, 3)) / 3 > 0", false),
+        ("narrow_cast", "CAST(x AS SMALLINT) > 0", false),
+        ("overflow", "x + 1 > 0", false),
+        ("zero_divisor", "100 / x > 0", false),
+    ] {
+        fs::write(&sql, format!(
+            "CREATE FUNCTION allowed_values() RETURNS BIGINT ARRAY AS
+                 CASE WHEN TRUE THEN CAST(ARRAY[{constants}, NULL] AS BIGINT ARRAY) ELSE CAST(NULL AS BIGINT ARRAY) END;
+             CREATE TABLE measurements(k INT NOT NULL, samples BIGINT ARRAY, spare INT);
+             CREATE TABLE keys(k INT NOT NULL);
+             CREATE LOCAL VIEW matched AS SELECT m.* FROM measurements m JOIN keys ON m.k = keys.k;
+             CREATE VIEW result AS SELECT k, ARRAY_FILTER(COALESCE(samples, CAST(ARRAY() AS BIGINT ARRAY)),
+                 x -> {predicate}) AS samples FROM matched;"
+        )).unwrap();
+        let dir = temp.path().join(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&dir)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let dataflow = read_json(&dir.join("dataflow.json"));
+        let ops = dataflow["mir"].as_object().unwrap();
+        let sink = ops.values().find(|op| op["view"] == "result").unwrap();
+        let reader = &ops[sink["inputs"][0]["node"].as_str().unwrap()];
+        assert_eq!(
+            reader["operation"],
+            if can_move { "join_balanced" } else { "map" },
+            "{name}"
+        );
+        if can_move {
+            let schema = read_json(&dir.join("schema.json"));
+            let table = schema["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "measurements")
+                .unwrap();
+            assert_eq!(table["fields"][2]["unused"], true, "{name}");
+        }
+    }
+}
+
+#[test]
 fn widening_array_element_nullability_prunes_both_joins() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("arrays.sql");

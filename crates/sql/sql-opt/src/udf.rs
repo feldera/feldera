@@ -4,7 +4,7 @@ use crate::expression_visitor::{rewrite_expressions, Context};
 use crate::fanout::expensive;
 use crate::function_calls::{contains_now, function_name};
 use feldera_sql_expr::{reduce_closure_body, Rewrite, Transformation, Visit};
-use feldera_sql_ir::{Circuit, CircuitEditor, Error, Field, InnerKind, NodeId};
+use feldera_sql_ir::{Circuit, CircuitEditor, Error, Field, InnerKind, Node, NodeId};
 use std::collections::{HashMap, HashSet};
 
 struct Function {
@@ -54,24 +54,36 @@ impl Transformation for Inline<'_> {
     }
 }
 
+pub(super) fn declared_function(
+    circuit: &Circuit,
+    id: NodeId,
+) -> Result<Option<(&str, &Node)>, Error> {
+    let declaration = circuit.node(id).expect("validated declaration");
+    let item = circuit
+        .node(declaration.edge("item")?)
+        .expect("declared item");
+    if item.class() != "DBSPFunctionItem" {
+        return Ok(None);
+    }
+    let function = circuit
+        .node(item.edge("function")?)
+        .expect("declared function");
+    let name = function
+        .data("name")
+        .and_then(|n| n.as_str())
+        .ok_or_else(|| Error::new("declared function requires a name"))?;
+    Ok(Some((name, function)))
+}
+
 fn declarations(circuit: &Circuit) -> Result<HashMap<String, Function>, Error> {
     let mut functions = HashMap::new();
     for id in circuit.root().edges("declarations")? {
-        let decl = circuit.node(id).expect("validated declaration");
-        let item = circuit.node(decl.edge("item")?).expect("declared item");
-        if item.class() != "DBSPFunctionItem" {
+        let Some((name, function)) = declared_function(circuit, id)? else {
             continue;
-        }
-        let function = circuit
-            .node(item.edge("function")?)
-            .expect("declared function");
+        };
         let Some(body) = function.field("body").and_then(Field::node_id) else {
             continue;
         };
-        let name = function
-            .data("name")
-            .and_then(|n| n.as_str())
-            .ok_or_else(|| Error::new("declared function requires a name"))?;
         functions.insert(
             name.to_owned(),
             Function {

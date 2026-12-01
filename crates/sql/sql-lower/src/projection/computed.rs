@@ -584,7 +584,7 @@ impl Computed {
                     || widens_integer
                     || matches!(source.kind, ObjectKind::Call { .. })
                     || collection_cast
-                    || matches!(source.kind, ObjectKind::InputRef { .. })
+                    || matches!(source.kind, ObjectKind::InputRef { .. } | ObjectKind::LambdaRef { .. })
                     || input.kind.is_scalar_variant_cast_to(&result.kind)
                     || castable_literal
                     || matches!(result.kind, TypeKind::Character { .. })

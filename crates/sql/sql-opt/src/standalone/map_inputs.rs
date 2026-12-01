@@ -1,5 +1,6 @@
 //! Inline row projections before their single reader so that source column
 //! analysis can see through aliases and intermediate tuples.
+mod integer_bounds;
 mod null_guards;
 pub(super) use null_guards::total_on_input;
 
@@ -8,7 +9,10 @@ use crate::{
     stream_rewrites::{body_members, place_insertions},
     CompositionError, ProjectionMode, ProjectionPushdown,
 };
-use feldera_sql_expr::{lexical_scope::push_expression_children, SimplifyWarning};
+use feldera_sql_expr::{
+    lexical_scope::{lexical_references, push_expression_children, Resolution},
+    SimplifyWarning,
+};
 use feldera_sql_ir::{
     Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, InnerKind, Node, NodeId,
     OperatorKind as Op, OutputPort, TypeKind,
@@ -17,6 +21,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn opcode(node: &Node) -> Option<&str> {
     node.data("opcode")?.as_str()
+}
+
+fn scalar_literal(kind: Expr) -> bool {
+    kind.is_numeric_literal()
+        || matches!(
+            kind,
+            Expr::DateLiteral
+                | Expr::TimeLiteral
+                | Expr::TimestampLiteral
+                | Expr::BoolLiteral
+                | Expr::StringLiteral
+                | Expr::NullLiteral
+        )
 }
 
 // A COALESCE with a non-null literal fallback always produces a present value,
@@ -78,6 +95,7 @@ fn check_scalar(
 ) -> Result<bool, Error> {
     let mut pending = vec![root];
     let mut seen = HashSet::new();
+    let mut integers = integer_bounds::IntegerBounds::default();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
@@ -97,12 +115,7 @@ fn check_scalar(
             | Expr::Field
             | Expr::Some
             | Expr::IsNull
-            | Expr::If
-            | Expr::DateLiteral
-            | Expr::TimeLiteral
-            | Expr::TimestampLiteral
-            | Expr::BoolLiteral
-            | Expr::StringLiteral => true,
+            | Expr::If => true,
             Expr::Unary => matches!(
                 opcode(node),
                 Some("NOT" | "WRAP_BOOL" | "IS_TRUE" | "IS_FALSE" | "IS_NOT_TRUE" | "IS_NOT_FALSE")
@@ -111,36 +124,65 @@ fn check_scalar(
                 matches!(
                     opcode(node),
                     Some(
-                        "COALESCE" | "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE" | "IS_DISTINCT"
-                            | "AND" | "OR"
+                        "COALESCE"
+                            | "EQ"
+                            | "NEQ"
+                            | "LT"
+                            | "LTE"
+                            | "GT"
+                            | "GTE"
+                            | "IS_DISTINCT"
+                            | "AND"
+                            | "OR"
                     )
-                )
-                    || usage == ColumnUse::Discarded
-                        && matches!(
-                            opcode(node),
-                            Some("ADD" | "SUB" | "MUL" | "MUL_INTERVAL" | "DIV" | "MOD")
-                        )
+                ) || usage == ColumnUse::Discarded
+                    && matches!(
+                        opcode(node),
+                        Some("ADD" | "SUB" | "MUL" | "MUL_INTERVAL" | "DIV" | "MOD")
+                    )
+                    || matches!(opcode(node), Some("ADD" | "SUB" | "MUL" | "DIV" | "MOD"))
+                        && integers.infallible(edit, id)?
             }
             Expr::Apply => {
                 let name = crate::function_calls::function_name(edit.circuit(), node)?;
-                if !matches!(
-                    name.as_deref(),
+                let args = node.edges("arguments")?;
+                match name.as_deref() {
                     Some(
                         "cardinalityVec" | "cardinalityVecN" | "cardinalityMap" | "cardinalityMapN"
-                    )
-                ) {
-                    return Ok(false);
+                        | "array_compact_" | "array_compactN" | "array_contains_"
+                        | "array_containsN" | "array_distinct" | "array_distinctN" | "sort_array"
+                        | "sort_arrayN",
+                    ) => pending.extend(args),
+                    Some(
+                        "array_filter__" | "array_filterN_" | "array_filter_N" | "array_filterNN",
+                    ) => {
+                        let [array, predicate] = args.as_slice() else {
+                            return Ok(false);
+                        };
+                        // Row-field analysis treats a nested closure as opaque. A
+                        // capture would hide a read when the join indexes narrow.
+                        if !matches!(
+                            lexical_references(edit.circuit(), *predicate)?,
+                            Resolution::Bound(_)
+                        ) || !total_projection(edit, *predicate)?
+                        {
+                            return Ok(false);
+                        }
+                        pending.push(*array);
+                    }
+                    Some(name) if args.is_empty() && returns_constant(edit, name)? => (),
+                    _ => return Ok(false),
                 }
-                // Only the argument of a collection length can fail.
-                pending.extend(node.edges("arguments")?);
                 continue;
             }
             // A relational projection need not evaluate an unreferenced SQL
             // result column. Live columns and predicates retain their errors.
             Expr::TimeAddSub if usage == ColumnUse::Discarded => true,
-            Expr::Cast => usage == ColumnUse::Discarded || infallible_cast(edit, node, &present)?,
+            Expr::Cast => {
+                usage == ColumnUse::Discarded || infallible_cast(edit, id, &present, &mut integers)?
+            }
             Expr::Unwrap => has_fallback(edit, node.edge("expression")?)?,
-            kind => kind.is_numeric_literal(),
+            kind => scalar_literal(*kind),
         };
         if !total {
             return Ok(false);
@@ -150,11 +192,54 @@ fn check_scalar(
     Ok(true)
 }
 
+/// The UDF inliner keeps large SQL constants as calls to avoid copying them
+/// into every reader. Inspect the declared literal and all of its casts.
+fn returns_constant(edit: &CircuitEditor, name: &str) -> Result<bool, Error> {
+    let circuit = edit.circuit();
+    for id in circuit.root().edges("declarations")? {
+        let Some((function_name, function)) = crate::udf::declared_function(circuit, id)? else {
+            continue;
+        };
+        if function_name != name || !function.edges("parameters")?.is_empty() {
+            continue;
+        }
+        let Some(body) = function.field("body").and_then(Field::node_id) else {
+            return Ok(false);
+        };
+        let mut pending = vec![body];
+        let mut seen = HashSet::new();
+        let mut integers = integer_bounds::IntegerBounds::default();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let node = edit.node(id)?;
+            match node.inner_kind() {
+                Some(InnerKind::Expression(
+                    Expr::Array | Expr::Some | Expr::Tuple | Expr::RawTuple,
+                )) => (),
+                Some(InnerKind::Expression(Expr::Cast))
+                    if infallible_cast(edit, id, &|_| Ok(false), &mut integers)? =>
+                {
+                    ()
+                }
+                Some(InnerKind::Expression(kind)) if scalar_literal(*kind) => (),
+                _ => return Ok(false),
+            }
+            push_expression_children(node, &mut pending);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn infallible_cast(
     edit: &CircuitEditor,
-    cast: &Node,
+    id: NodeId,
     present: &impl Fn(NodeId) -> Result<bool, Error>,
+    integers: &mut integer_bounds::IntegerBounds,
 ) -> Result<bool, Error> {
+    let cast = edit.node(id)?;
     let source = edit.expression_type(edit.expression(cast.edge("source")?)?)?;
     let target = edit.type_id(cast.edge("type")?)?;
     if edit.nullable(source)? && !edit.nullable(target)? && !present(cast.edge("source")?)? {
@@ -167,6 +252,13 @@ fn infallible_cast(
     let to = edit.node(target.into())?;
     match (edit.type_kind(source)?, edit.type_kind(target)?) {
         (TypeKind::Array, TypeKind::Array) => {
+            // The type of ARRAY[] starts as ANY. There is no element to convert.
+            let value = edit.node(cast.edge("source")?)?;
+            if matches!(value.inner_kind(), Some(InnerKind::Expression(Expr::Array)))
+                && matches!(value.field("data"), Some(Field::Array(items)) if items.is_empty())
+            {
+                return Ok(true);
+            }
             let source_args = from.edges("typeArgs")?;
             let target_args = to.edges("typeArgs")?;
             let ([source], [target]) = (source_args.as_slice(), target_args.as_slice()) else {
@@ -178,7 +270,10 @@ fn infallible_cast(
             // to Some(value) cannot fail or change which rows survive a join.
             Ok(edit.nullable(target)? && edit.same_type_ignoring_nullability(source, target)?)
         }
-        (TypeKind::Integer, TypeKind::Integer) => crate::lineage::integer_range_contains(to, from),
+        (TypeKind::Integer, TypeKind::Integer) => {
+            Ok(crate::lineage::integer_range_contains(to, from)?
+                || integers.infallible(edit, id)?)
+        }
         (TypeKind::String, TypeKind::String) => Ok(to.data("fixed").and_then(|v| v.as_bool())
             == Some(false)
             && to.data("precision").and_then(|v| v.as_i64()) == Some(-1)),
