@@ -126,7 +126,7 @@ impl PeerClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         sync::{Arc, Mutex},
         time::Duration,
@@ -135,7 +135,7 @@ mod tests {
     /// Starts a server that answers its `n`th request with `statuses[n]`, or
     /// 200 OK after them, and returns its URL and the number of requests it
     /// got.
-    async fn status_server(statuses: Vec<u16>) -> (String, Arc<Mutex<usize>>) {
+    pub(crate) async fn status_server(statuses: Vec<u16>) -> (String, Arc<Mutex<usize>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());

@@ -45,7 +45,8 @@ use feldera_types::serde_with_context::{DateFormat, SqlSerdeConfig, TimeFormat, 
 use feldera_types::transport::delta_table::DeltaTableWriteMode;
 use feldera_types::transport::delta_table::DeltaVariantEncoding;
 use feldera_types::{
-    adapter_stats::ConnectorHealth, program_schema::Relation,
+    adapter_stats::{ConnectorHealth, ConnectorHealthStatus},
+    program_schema::Relation,
     transport::delta_table::DeltaTableWriterConfig,
 };
 use parquet::basic::Compression;
@@ -232,6 +233,32 @@ struct DeltaTableWriterInner {
     /// instead of letting it outlive the pipeline.  See
     /// [encode_and_write_range].
     shutdown: CancellationToken,
+    /// The error of the last batch that failed for good, cleared when a later batch commits or,
+    /// on a follower, when the leader accepts a later step.
+    gave_up: std::sync::Mutex<Option<String>>,
+    /// Every health reported, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    health_log: std::sync::Mutex<Vec<ConnectorHealth>>,
+}
+
+impl DeltaTableWriterInner {
+    fn set_health(&self, health: ConnectorHealth) {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.health_log.lock().unwrap().push(health.clone());
+        }
+        if let Some(controller) = self.controller.upgrade() {
+            controller.update_output_connector_health(self.endpoint_id, health);
+        }
+    }
+
+    /// Unhealthy with `message`, after the error of a given-up batch: lost rows matter more.
+    fn retry_health(&self, message: &str) -> ConnectorHealth {
+        match &*self.gave_up.lock().unwrap() {
+            Some(e) => ConnectorHealth::unhealthy(&format!("{e}; {message}")),
+            None => ConnectorHealth::unhealthy(message),
+        }
+    }
 }
 
 pub struct DeltaTableWriter {
@@ -415,6 +442,9 @@ impl DeltaTableWriter {
             records_written: Arc::new(AtomicU64::new(0)),
             is_index,
             shutdown,
+            gave_up: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            health_log: Default::default(),
         });
 
         // Register the progress counter with the controller's metrics.
@@ -585,12 +615,7 @@ macro_rules! retry {
             loop {
                 match $op.await {
                     Ok(result) => {
-                        if let Some(controller) = $self.inner.controller.upgrade() {
-                            controller.update_output_connector_health(
-                                $self.inner.endpoint_id,
-                                ConnectorHealth::healthy(),
-                            );
-                        }
+                        $self.inner.set_health(ConnectorHealth::healthy());
                         if retry_count > 0 {
                             info!(
                                 "delta_table {}: {description} succeeded after {retry_count} attempts",
@@ -610,12 +635,7 @@ macro_rules! retry {
                             description = $description
                         );
 
-                        if let Some(controller) = $self.inner.controller.upgrade() {
-                            controller.update_output_connector_health(
-                                $self.inner.endpoint_id,
-                                ConnectorHealth::unhealthy(&message),
-                            );
-                        }
+                        $self.inner.set_health($self.inner.retry_health(&message));
                         warn!("delta_table {}: {message}", &$self.inner.endpoint_name);
 
                         sleep(backoff).await;
@@ -1032,18 +1052,23 @@ impl WriterTask {
         // Advance even if every attempt fails: one of them may still have
         // landed, and the next batch must not be mistaken for this one.
         self.next_txn_version += 1;
-        retry!(
+        let result = retry!(
             self,
             "committing Delta table transaction",
             self.commit(actions, txn_version)
-        )
+        );
+        if result.is_ok() {
+            *self.inner.gave_up.lock().unwrap() = None;
+        }
+        result
     }
 
-    /// The health to report after a successful commit.  A checkpoint that
-    /// keeps failing is unhealthy: the log grows and expired entries are never
-    /// cleaned up.
+    /// The health to report after a batch.  The connector is unhealthy from a batch that
+    /// failed for good until a later batch commits, and while a checkpoint keeps failing:
+    /// the log grows and expired entries are never cleaned up.
     fn health(&self) -> ConnectorHealth {
-        match &self.checkpoint_owed {
+        let gave_up = self.inner.gave_up.lock().unwrap().clone();
+        match gave_up.as_ref().or(self.checkpoint_owed.as_ref()) {
             Some(message) => ConnectorHealth::unhealthy(message),
             None => ConnectorHealth::healthy(),
         }
@@ -1214,12 +1239,7 @@ async fn encode_and_write_range(
                     let message = format!(
                         "Delta table write failed (attempt {retry_count}, retrying in {backoff:?}): {e:?}"
                     );
-                    if let Some(controller) = inner.controller.upgrade() {
-                        controller.update_output_connector_health(
-                            inner.endpoint_id,
-                            ConnectorHealth::unhealthy(&message),
-                        );
-                    }
+                    inner.set_health(inner.retry_health(&message));
                     warn!("delta_table {}: {message}", inner.endpoint_name);
 
                     sleep(backoff).await;
@@ -1540,7 +1560,10 @@ impl OutputConsumer for DeltaTableWriter {
             // Parquet files it wrote are orphans that `VACUUM` collects.
             if self.inner.shutdown.is_cancelled() {
                 info!("delta_table {}: {e}", &self.inner.endpoint_name);
-            } else if let Some(controller) = self.inner.controller.upgrade() {
+                return;
+            }
+            self.give_up(&e);
+            if let Some(controller) = self.inner.controller.upgrade() {
                 controller.output_transport_error(
                     self.inner.endpoint_id,
                     &self.inner.endpoint_name,
@@ -1553,8 +1576,8 @@ impl OutputConsumer for DeltaTableWriter {
         }
 
         self.inner.records_written.store(0, Ordering::Relaxed);
+        self.inner.set_health(self.task.health());
         if let Some(controller) = self.inner.controller.upgrade() {
-            controller.update_output_connector_health(self.inner.endpoint_id, self.task.health());
             controller
                 .status
                 .output_buffer(self.inner.endpoint_id, num_bytes, num_rows);
@@ -1576,6 +1599,7 @@ impl OutputConsumer for DeltaTableWriter {
         let num_bytes: usize = self.pending_actions.iter().map(|a| a.size as usize).sum();
         let num_rows = std::mem::take(&mut self.num_rows);
         let actions = std::mem::take(&mut self.pending_actions);
+        let health = self.task.health();
         // A part that failed to write some of its output reports the failure instead of its
         // files, which are orphans that `VACUUM` collects.
         let result = match self.part_error.take() {
@@ -1585,12 +1609,8 @@ impl OutputConsumer for DeltaTableWriter {
         .map_err(anyhow::Error::from)
         .and_then(|payload| {
             let mut on_wait = |waited: Duration, reported: &[usize]| {
-                if let Some(controller) = self.inner.controller.upgrade() {
-                    controller.update_output_connector_health(
-                        self.inner.endpoint_id,
-                        waiting_health(waited, count, reported),
-                    );
-                }
+                self.inner
+                    .set_health(waiting_health(&health, waited, count, reported));
             };
             part.commit(
                 count,
@@ -1618,16 +1638,16 @@ impl OutputConsumer for DeltaTableWriter {
         self.inner.records_written.store(0, Ordering::Relaxed);
         match result {
             Ok(()) => {
-                if let Some(controller) = self.inner.controller.upgrade() {
+                if matches!(part.role, OutputPartRole::Follower(_)) {
+                    *self.inner.gave_up.lock().unwrap() = None;
+                }
+                self.inner.set_health(self.task.health());
+                if num_rows > 0
+                    && let Some(controller) = self.inner.controller.upgrade()
+                {
                     controller
-                        .update_output_connector_health(self.inner.endpoint_id, self.task.health());
-                    if num_rows > 0 {
-                        controller.status.output_buffer(
-                            self.inner.endpoint_id,
-                            num_bytes,
-                            num_rows,
-                        );
-                    }
+                        .status
+                        .output_buffer(self.inner.endpoint_id, num_bytes, num_rows);
                 }
             }
             // The Parquet files of an uncommitted transaction are orphans that `VACUUM`
@@ -1636,6 +1656,7 @@ impl OutputConsumer for DeltaTableWriter {
                 info!("delta_table {}: {e:#}", &self.inner.endpoint_name)
             }
             Err(e) => {
+                self.give_up(&e);
                 if let Some(controller) = self.inner.controller.upgrade() {
                     controller.output_transport_error(
                         self.inner.endpoint_id,
@@ -1657,12 +1678,21 @@ const UNHEALTHY_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// The health of a distributed connector whose leader has `waited` for the other parts to report
 /// step `step`, which the hosts in `reported` have.  It stays healthy, with a description of
-/// the wait, until [UNHEALTHY_WAIT].
-fn waiting_health(waited: Duration, step: Step, reported: &[usize]) -> ConnectorHealth {
+/// the wait, until [UNHEALTHY_WAIT].  A connector that `health` says is unhealthy stays so, with
+/// the wait after its own description.
+fn waiting_health(
+    health: &ConnectorHealth,
+    waited: Duration,
+    step: Step,
+    reported: &[usize],
+) -> ConnectorHealth {
     let description = format!(
         "waited {waited:?} for the other parts of this connector to report step {step}; the hosts that reported are {reported:?}"
     );
-    if waited >= UNHEALTHY_WAIT {
+    if matches!(health.status, ConnectorHealthStatus::Unhealthy) {
+        let unhealthy = health.description.as_deref().unwrap_or_default();
+        ConnectorHealth::unhealthy(&format!("{unhealthy}; {description}"))
+    } else if waited >= UNHEALTHY_WAIT {
         ConnectorHealth::unhealthy(&description)
     } else {
         ConnectorHealth {
@@ -1894,8 +1924,11 @@ impl DeltaTableWriter {
                         &inner.endpoint_name,
                         &inner.config.display_uri(),
                     );
+                    if metrics.committed {
+                        *inner.gave_up.lock().unwrap() = None;
+                    }
+                    inner.set_health(task.health());
                     if let Some(controller) = inner.controller.upgrade() {
-                        controller.update_output_connector_health(inner.endpoint_id, task.health());
                         // Both sides, matching what cdc mode reports: it writes a row per
                         // delete, so counting only appends would make a delete-only flush
                         // look idle.
@@ -1943,12 +1976,7 @@ impl DeltaTableWriter {
                         "merging a batch into the Delta table failed (attempt {retry_count}, \
                          retrying in {backoff:?}): {e:?}"
                     );
-                    if let Some(controller) = inner.controller.upgrade() {
-                        controller.update_output_connector_health(
-                            inner.endpoint_id,
-                            ConnectorHealth::unhealthy(&message),
-                        );
-                    }
+                    inner.set_health(inner.retry_health(&message));
                     warn!("delta_table {}: {message}", inner.endpoint_name);
                     let shutdown = inner.shutdown.clone();
                     // Constructed inside the runtime, which `sleep` requires.
@@ -2075,6 +2103,14 @@ impl DeltaTableWriter {
 
         Ok(())
     }
+
+    /// Reports `e` as the endpoint's health until `DeltaTableWriterInner::gave_up` is cleared.
+    fn give_up(&mut self, e: &anyhow::Error) {
+        if !self.inner.shutdown.is_cancelled() {
+            *self.inner.gave_up.lock().unwrap() = Some(format!("gave up the batch: {e:#}"));
+            self.inner.set_health(self.task.health());
+        }
+    }
 }
 
 impl Encoder for DeltaTableWriter {
@@ -2083,14 +2119,16 @@ impl Encoder for DeltaTableWriter {
     }
 
     fn encode(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
-        if self.merge.is_some() {
-            return self.encode_merge(batch);
-        }
-        let result = self.encode_append(batch);
-        if let Err(error) = &result
-            && self.part.is_some()
-        {
-            self.part_error.get_or_insert_with(|| format!("{error:#}"));
+        let result = if self.merge.is_some() {
+            self.encode_merge(batch)
+        } else {
+            self.encode_append(batch)
+        };
+        if let Err(error) = &result {
+            self.give_up(error);
+            if self.part.is_some() {
+                self.part_error.get_or_insert_with(|| format!("{error:#}"));
+            }
         }
         result
     }
@@ -2466,6 +2504,66 @@ pub mod parallel {
         .expect("failed to create merge endpoint")
     }
 
+    /// A follower shows its failed step until the leader accepts a later one, also one with no
+    /// rows: the leader keeps the error in its own health until it commits.
+    #[test]
+    fn a_follower_shows_a_failed_step_until_the_leader_accepts_one() {
+        use crate::controller::{
+            output_leader::{OutputPart, OutputPartRole},
+            peer_client::{PeerClient, tests::status_server},
+        };
+
+        // The leader fails step 1 and accepts every later step.
+        let (url, _) = TOKIO.block_on(status_server(vec![409]));
+        let dir = TempDir::new().unwrap();
+        let uri = dir.path().join("table");
+        let uri = uri.to_str().unwrap();
+        let mut follower = DeltaTableWriter::new(
+            EndpointId::default(),
+            "test_endpoint",
+            &serde_json::from_value(json!({"uri": uri, "mode": "append"})).unwrap(),
+            &None,
+            &value_relation(),
+            Weak::new(),
+            CancellationToken::new(),
+            false,
+            false,
+            false,
+            Some(OutputPart {
+                endpoint: "test_endpoint".into(),
+                host: 0,
+                leader_host: 1,
+                role: OutputPartRole::Follower(PeerClient::new(&vec![url; 2], None, None).unwrap()),
+            }),
+        )
+        .unwrap();
+
+        follower.consumer().steps_processed(1);
+        let health = last_health(&follower).unwrap_err();
+        assert!(
+            health.starts_with("gave up the batch: the leader on host 1 failed to commit step 1"),
+            "{health}"
+        );
+
+        follower.consumer().steps_processed(2);
+        assert_eq!(last_health(&follower), Ok(()));
+    }
+
+    /// The health shows a dropped batch before an owed checkpoint.
+    #[test]
+    fn a_dropped_batch_shows_before_an_owed_checkpoint() {
+        let dir = TempDir::new().unwrap();
+        let mut endpoint = make_endpoint(1, &dir.path().display().to_string(), true);
+        endpoint.task.checkpoint_owed = Some("owed".into());
+        *endpoint.inner.gave_up.lock().unwrap() = Some("dropped".into());
+        assert_eq!(
+            endpoint.task.health().description.as_deref(),
+            Some("dropped")
+        );
+        *endpoint.inner.gave_up.lock().unwrap() = None;
+        assert_eq!(endpoint.task.health().description.as_deref(), Some("owed"));
+    }
+
     /// A part of a distributed connector that is not the leader initializes at once, although
     /// the table does not exist yet, because its leader may not be running yet.  It opens the
     /// table once the leader has created it.
@@ -2525,11 +2623,12 @@ pub mod parallel {
     #[engine_test]
     pub fn a_failed_part_commits_none_of_the_step(engine: &dyn ConnectorTestEngine) {
         use crate::controller::output_leader::{CommitLeader, OutputPart, OutputPartRole};
+        use feldera_types::adapter_stats::ConnectorHealthStatus;
 
         let dir = TempDir::new().unwrap();
         let uri = dir.path().join("table");
         let uri = uri.to_str().unwrap();
-        let leader = Arc::new(CommitLeader::new(2, 0));
+        let leader = Arc::new(CommitLeader::new(2, 0).with_wait_warning(Duration::from_millis(1)));
         let mut endpoint = DeltaTableWriter::new(
             EndpointId::default(),
             "test_endpoint",
@@ -2583,27 +2682,76 @@ pub mod parallel {
         endpoint.consumer().steps_processed(1);
         assert!(follower.join().unwrap().is_err());
         assert_eq!(endpoint.task.delta_table.version(), Some(version));
+        let health = last_health(&endpoint).unwrap_err();
+        assert!(
+            health.starts_with(
+                "gave up the batch: the part on host 0 failed to write its output for step 1"
+            ),
+            "{health}"
+        );
 
-        // Step 2 succeeds on both parts, so it commits.
-        let follower = follower_reports(2);
+        // Step 2 has no output on either part, so it commits nothing and the error stays, also
+        // while the leader waits for the other part.  That part reports once the wait shows.
+        let inner = endpoint.inner.clone();
+        let follower = {
+            let leader = leader.clone();
+            std::thread::spawn(move || {
+                let mut waiting = None;
+                let _ = feldera_adapterlib::test::wait(
+                    || {
+                        let health = inner.health_log.lock().unwrap().last().cloned().unwrap();
+                        let waited = health
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| d.contains("waited"));
+                        waiting = waited.then_some(health);
+                        waited
+                    },
+                    default_timeout_ms(),
+                );
+                // Reports also without a wait, so that the leader does not wait forever.
+                let report = TOKIO.block_on(leader.report(1, 2, Ok(json!([]))));
+                (waiting, report)
+            })
+        };
+        endpoint.consumer().steps_processed(2);
+        let (waiting, report) = follower.join().unwrap();
+        assert_eq!(report, Ok(()));
+        let waiting = waiting.expect("the leader did not report its wait");
+        assert!(
+            matches!(waiting.status, ConnectorHealthStatus::Unhealthy),
+            "{waiting:?}"
+        );
+        assert!(
+            waiting
+                .description
+                .as_deref()
+                .is_some_and(|d| d.starts_with(&format!("{health}; waited"))),
+            "{waiting:?}"
+        );
+        assert_eq!(last_health(&endpoint), Err(health));
+
+        // Step 3 succeeds on both parts, so it commits.
+        let follower = follower_reports(3);
         encode_batch(
             &mut endpoint,
             &build_non_indexed_batch(engine, &records[4..8], 1),
         );
-        endpoint.consumer().steps_processed(2);
+        endpoint.consumer().steps_processed(3);
         assert_eq!(follower.join().unwrap(), Ok(()));
         assert_eq!(endpoint.task.delta_table.version(), Some(version + 1));
+        assert_eq!(last_health(&endpoint), Ok(()));
     }
 
     /// A leader that waits for the other parts to report a large step reports the wait, but the
     /// connector stays healthy until the wait gets long.
     #[test]
     fn a_long_step_is_healthy_until_the_wait_gets_long() {
-        use feldera_types::adapter_stats::ConnectorHealthStatus;
+        use feldera_types::adapter_stats::{ConnectorHealth, ConnectorHealthStatus};
 
         let healthy = |waited| {
             matches!(
-                super::waiting_health(waited, 4, &[1]).status,
+                super::waiting_health(&ConnectorHealth::healthy(), waited, 4, &[1]).status,
                 ConnectorHealthStatus::Healthy
             )
         };
@@ -2611,10 +2759,37 @@ pub mod parallel {
         assert!(healthy(Duration::from_secs(9 * 60)));
         assert!(!healthy(Duration::from_secs(10 * 60)));
         assert!(
-            super::waiting_health(Duration::from_secs(60), 4, &[1])
-                .description
-                .unwrap()
-                .contains("step 4")
+            super::waiting_health(
+                &ConnectorHealth::healthy(),
+                Duration::from_secs(60),
+                4,
+                &[1]
+            )
+            .description
+            .unwrap()
+            .contains("step 4")
+        );
+    }
+
+    /// An unhealthy connector stays unhealthy while its leader waits, with its own error first.
+    #[test]
+    fn a_wait_keeps_an_unhealthy_connector_unhealthy() {
+        use feldera_types::adapter_stats::{ConnectorHealth, ConnectorHealthStatus};
+
+        let health = super::waiting_health(
+            &ConnectorHealth::unhealthy("gave up the batch: e"),
+            Duration::from_secs(60),
+            4,
+            &[1],
+        );
+        assert!(
+            matches!(health.status, ConnectorHealthStatus::Unhealthy),
+            "{health:?}"
+        );
+        let description = health.description.unwrap();
+        assert!(
+            description.starts_with("gave up the batch: e; waited 60s"),
+            "{description}"
         );
     }
 
@@ -4187,6 +4362,7 @@ pub mod parallel {
             read_output(&table_uri).is_empty(),
             "the aborted write must not have written any rows"
         );
+        assert!(endpoint.inner.health_log.lock().unwrap().is_empty());
     }
 
     /// A retry of a batch that already landed, as after a commit whose
@@ -4434,6 +4610,7 @@ pub mod parallel {
             read_merge_output(uri).is_empty(),
             "the aborted flush must not have committed any rows"
         );
+        assert!(endpoint.inner.health_log.lock().unwrap().is_empty());
     }
 
     /// A shutdown during the retry backoff ends the write instead of retrying
@@ -5350,7 +5527,45 @@ pub mod parallel {
         assert!(result.is_err(), "write to read-only dir should fail");
     }
 
-    /// Exhausting max_retries should propagate the error.
+    /// The healths reported from the `from`th on: `Err(description)` when unhealthy.
+    fn healths_since(endpoint: &DeltaTableWriter, from: usize) -> Vec<Result<(), String>> {
+        use feldera_types::adapter_stats::ConnectorHealthStatus;
+        endpoint.inner.health_log.lock().unwrap()[from..]
+            .iter()
+            .map(|health| match health.status {
+                ConnectorHealthStatus::Healthy => Ok(()),
+                ConnectorHealthStatus::Unhealthy => {
+                    Err(health.description.clone().unwrap_or_default())
+                }
+            })
+            .collect()
+    }
+
+    /// Last reported health: `Err(description)` when unhealthy.
+    fn last_health(endpoint: &DeltaTableWriter) -> Result<(), String> {
+        healths_since(endpoint, 0).pop().unwrap()
+    }
+
+    /// Encodes `batch`, which fails again, and checks that its retry health starts with `health`.
+    fn assert_retry_keeps(
+        endpoint: &mut DeltaTableWriter,
+        batch: &Arc<dyn SerBatchReader>,
+        health: &str,
+    ) {
+        let reported = endpoint.inner.health_log.lock().unwrap().len();
+        endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+        let _ = endpoint.encode(batch.clone());
+        endpoint.consumer().batch_end();
+        let healths = healths_since(endpoint, reported);
+        assert!(
+            healths[0]
+                .as_ref()
+                .is_err_and(|retrying| retrying.starts_with(&format!("{health}; "))),
+            "{healths:?}"
+        );
+    }
+
+    /// After `max_retries`, the write fails, and health shows the error until the next commit.
     #[engine_test]
     pub fn retry_exhaustion(engine: &dyn ConnectorTestEngine) {
         let table_dir = TempDir::new().unwrap();
@@ -5395,12 +5610,98 @@ pub mod parallel {
         std::fs::set_permissions(table_dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
 
         endpoint.consumer().batch_start(0, OutputBatchType::Delta);
-        let result = endpoint.encode(batch);
+        let result = endpoint.encode(batch.clone());
 
-        // Restore permissions.
+        let error = result.expect_err("should fail after exhausting retries");
+        let health = format!("gave up the batch: {error:#}");
+        assert_eq!(last_health(&endpoint), Err(health.clone()));
+        endpoint.consumer().batch_end();
+
+        assert_retry_keeps(&mut endpoint, &batch, &health);
         std::fs::set_permissions(table_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(result.is_err(), "should fail after exhausting retries");
+        encode_batch(&mut endpoint, &batch);
+        assert_eq!(read_output(&table_uri).len(), records.len());
+        assert_eq!(last_health(&endpoint), Ok(()));
+    }
+
+    /// After `max_retries`, the commit fails, and health shows the error until the next commit.
+    #[engine_test]
+    pub fn commit_retry_exhaustion(engine: &dyn ConnectorTestEngine) {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let records = make_records(10);
+        let batch = build_insert_batch(engine, &records);
+        let mut endpoint = make_endpoint_with_retries(
+            1,
+            &table_uri,
+            true,
+            DeltaTableWriteMode::Truncate,
+            false,
+            Some(1),
+        );
+
+        // Only the log is read-only, so the write succeeds and the commit fails.
+        let version = endpoint.task.delta_table.version().unwrap();
+        let log_dir = table_dir.path().join("_delta_log");
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+        endpoint.encode(batch.clone()).unwrap();
+        endpoint.consumer().batch_end();
+
+        let health = last_health(&endpoint).unwrap_err();
+        assert!(
+            health.starts_with(
+                "gave up the batch: committing Delta table transaction failed after 2 attempts:"
+            ),
+            "{health}"
+        );
+        assert_eq!(endpoint.task.delta_table.version(), Some(version));
+
+        // A batch with no rows commits nothing, so the error stays.
+        encode_batch(&mut endpoint, &build_insert_batch(engine, &[]));
+        assert_eq!(last_health(&endpoint), Err(health.clone()));
+
+        assert_retry_keeps(&mut endpoint, &batch, &health);
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        encode_batch(&mut endpoint, &batch);
+        assert_eq!(endpoint.task.delta_table.version(), Some(version + 1));
+        assert_eq!(last_health(&endpoint), Ok(()));
+    }
+
+    /// After `max_retries`, a merge fails, and health shows the error until a merge commits.
+    #[engine_test]
+    pub fn merge_retry_exhaustion(engine: &dyn ConnectorTestEngine) {
+        let table_dir = TempDir::new().unwrap();
+        let uri = table_dir.path().to_str().unwrap();
+        let records = make_records(10);
+        let batch = build_insert_batch(engine, &records);
+        let mut endpoint =
+            make_merge_endpoint_ex(uri, DeltaTableWriteMode::Append, 1 << 20, 1, key_relation());
+
+        std::fs::set_permissions(table_dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+        let result = endpoint.encode(batch.clone());
+
+        let error = result.expect_err("should fail after exhausting retries");
+        let health = format!("gave up the batch: {error:#}");
+        assert_eq!(last_health(&endpoint), Err(health.clone()));
+        endpoint.consumer().batch_end();
+
+        assert_retry_keeps(&mut endpoint, &batch, &health);
+        std::fs::set_permissions(table_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let health = last_health(&endpoint);
+
+        // Deletes of keys that the table does not have commit nothing.
+        let version = endpoint.task.delta_table.version();
+        encode_batch(&mut endpoint, &build_delete_batch(engine, &records));
+        assert_eq!(endpoint.task.delta_table.version(), version);
+        assert_eq!(last_health(&endpoint), health);
+
+        encode_batch(&mut endpoint, &batch);
+        assert_eq!(read_merge_output(uri).len(), records.len());
+        assert_eq!(last_health(&endpoint), Ok(()));
     }
 
     /// `log_retention_duration` and `enable_expired_log_cleanup` should land on the created

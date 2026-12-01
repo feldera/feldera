@@ -152,6 +152,8 @@ pub struct FlushMetrics {
     /// Whether the delta-rs post-commit hook of this flush's commit ran, and whether it wrote
     /// a Delta log checkpoint.
     pub post_commit: PostCommitHook,
+    /// Whether this flush committed a table version. A flush with no changes commits none.
+    pub committed: bool,
     pub timings: FlushTimings,
 }
 
@@ -795,6 +797,7 @@ impl MergeWriter {
         .await
         // Kept whole rather than re-wrapped, so the commit's own context survives.
         .map_err(WriteError::Transient)?;
+        metrics.committed = true;
         Ok(())
     }
 }
