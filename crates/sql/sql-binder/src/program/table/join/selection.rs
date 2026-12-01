@@ -5,7 +5,7 @@ use super::{Field, Input, QueryText, render_column, resolve};
 use crate::{
     Expr, Failure,
     program::{
-        graph::{ProjectInput, append_filter_on},
+        graph::{ProjectInput, ProjectValue, TableOperand, append_filter_on},
         source::DeclarationTokens,
         table::{Projection, QueryContext, constants, filter},
     },
@@ -31,10 +31,14 @@ impl Selection {
         tokens: &DeclarationTokens<'_>,
     ) -> Result<Self, Failure> {
         let mut filters = Vec::<JoinFilter>::new();
+        let mut reduced = kind;
         let push_down = program.context.options.language.optimization_level >= 2;
         let mut bind = |expr: &Expr| {
             let filter =
                 JoinFilter::bind(program, expr, inputs, fields, Clause::Where(kind), tokens)?;
+            // A predicate can become TRUE on the original input only after
+            // its null-padded rows have been rejected by an inner join.
+            reduced = filter.kind;
             if filter.in_join_condition() {
                 return Err(unsupported("combining ON with a two-input WHERE condition"));
             }
@@ -78,8 +82,33 @@ impl Selection {
             Some(expr) => Some(bind(expr)?),
             None => None,
         };
-        let kind = filters.first().map_or(kind, |f| f.kind);
-        Ok(Self { filters, sql, kind })
+        Ok(Self {
+            filters,
+            sql,
+            kind: reduced,
+        })
+    }
+}
+
+/// A conjunct testing a direct column for NULL can select a padded outer row.
+/// A test inside OR does not require the column to be NULL.
+fn has_null_conjunct(value: &ProjectValue, matches: &impl Fn(ProjectInput) -> bool) -> bool {
+    match value {
+        ProjectValue::Call {
+            key: "SqlStdOperatorTable.IS_NULL",
+            arguments,
+            ..
+        } => {
+            matches!(arguments.as_slice(), [TableOperand::Column(c)] if matches(*c))
+        }
+        ProjectValue::Call {
+            key: "SqlStdOperatorTable.AND",
+            arguments,
+            ..
+        } => arguments.iter().any(
+            |arg| matches!(arg, TableOperand::Computed(value) if has_null_conjunct(value, matches)),
+        ),
+        _ => false,
     }
 }
 
@@ -190,9 +219,6 @@ impl JoinFilter {
         {
             *value = crate::program::graph::ProjectValue::Column(*c);
         }
-        if push_down && both && matches!(clause, Clause::Where(kind) if kind != JoinKind::Inner) {
-            return Err(unsupported("join WHERE predicate reads both inputs"));
-        }
         let side = usize::from(uses.get() == [false, true]);
         let kind = match clause {
             Clause::Where(kind) | Clause::On(kind) => kind,
@@ -200,13 +226,15 @@ impl JoinFilter {
         let null_extended = kind == JoinKind::Full
             || kind == JoinKind::Left && side == 1
             || kind == JoinKind::Right && side == 0;
+        let keep_null_padding = used_general_binder
+            || matches!(&predicate, filter::Predicate::Expression { value, .. }
+                if has_null_conjunct(value, &|_| true))
+            || matches!(
+                crate::program::without_parentheses(expression).0,
+                Expr::IsNull(_) | Expr::IsTrue(_)
+            );
         let above = matches!(clause, Clause::Where(_))
-            && null_extended
-            && (used_general_binder
-                || matches!(
-                    crate::program::without_parentheses(expression).0,
-                    Expr::IsNull(_) | Expr::IsTrue(_)
-                ));
+            && ((both && kind != JoinKind::Inner) || (null_extended && keep_null_padding));
         let placement = match clause {
             Clause::On(_) if !push_down => Placement::Condition,
             Clause::Where(_) if !push_down => Placement::Output,
@@ -249,6 +277,25 @@ impl JoinFilter {
 
     pub(super) fn in_join_condition(&self) -> bool {
         self.placement == Placement::Condition
+    }
+
+    pub(super) fn requires_missing_right_row(
+        &self,
+        program: &Program,
+        left_width: usize,
+        right: &Input,
+    ) -> bool {
+        let filter::Predicate::Expression { value, .. } = &self.predicate else {
+            return false;
+        };
+        self.placement == Placement::Output
+            && has_null_conjunct(value, &|column| {
+                let Some(index) = (column.field as usize).checked_sub(left_width) else {
+                    return false;
+                };
+                let ty = right.columns[index].ty;
+                !program.table.type_table.types[ty.0 as usize].nullable
+            })
     }
 
     pub(super) fn combine_bounds(

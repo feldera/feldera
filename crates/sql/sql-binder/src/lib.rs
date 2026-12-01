@@ -1443,6 +1443,38 @@ mod tests {
     }
 
     #[test]
+    fn outer_join_filters_distinguish_padded_rows_from_matching_nulls() {
+        use feldera_sql_rel_model::relation_properties::{JoinKind, Properties};
+
+        for (predicate, join_kind, keep_distinct) in [
+            ("d.k IS NULL", JoinKind::Left, false),
+            ("d.k IS NULL AND d.flag IS NULL", JoinKind::Left, false),
+            ("d.flag IS NULL", JoinKind::Left, true),
+            ("d.k IS NULL OR d.flag IS NULL", JoinKind::Left, true),
+            ("d.k IS NULL OR l.k > 1", JoinKind::Left, true),
+            ("d.k IS NOT NULL", JoinKind::Inner, true),
+        ] {
+            let sql = format!(
+                "CREATE TABLE l(k INT NOT NULL); CREATE TABLE r(k INT NOT NULL, flag INT);
+                 CREATE VIEW v AS SELECT l.k FROM l
+                 LEFT JOIN (SELECT DISTINCT k, flag FROM r) d ON l.k=d.k WHERE {predicate};"
+            );
+            let p = bind_sql("outer join".into(), &sql).unwrap();
+            assert!(p.properties.relations.iter().any(|r|
+                matches!(&r.fields, Properties::Join { join_kind: k, .. } if *k == join_kind)
+            ), "{predicate}");
+            assert_eq!(
+                p.properties
+                    .relations
+                    .iter()
+                    .any(|r| matches!(r.fields, Properties::Aggregate { .. })),
+                keep_distinct,
+                "{predicate}"
+            );
+        }
+    }
+
+    #[test]
     fn prunes_a_left_join_only_when_the_equality_key_is_unique_and_the_right_row_is_unused() {
         use feldera_sql_rel_model::relation_properties::Properties;
 

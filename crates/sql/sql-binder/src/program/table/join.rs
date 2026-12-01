@@ -510,6 +510,18 @@ fn bind_pair(
             for filter in &selection.filters {
                 filter.attach(program, &mut relations, context);
             }
+            // Each matched right row fails this filter, regardless of how many
+            // copies matched. Unmatched left rows keep their original weights.
+            if reduced == JoinKind::Left
+                && selection
+                    .filters
+                    .iter()
+                    .any(|f| f.requires_missing_right_row(program, left_width, inputs[1]))
+                && let Some(input) = crate::program::graph::distinct_input(program, relations[1])
+            {
+                context.discarded_inputs.insert(relations[1]);
+                relations[1] = input;
+            }
             let (relation, row) = if let Some(project) = projected_on(&condition) {
                 project.append_after_reduction(
                     program,

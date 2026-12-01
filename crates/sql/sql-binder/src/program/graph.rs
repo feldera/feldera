@@ -635,6 +635,31 @@ pub(super) fn groups_are_unique(
     }
 }
 
+/// A simple GROUP BY of every input column is a DISTINCT on the entire row.
+pub(super) fn distinct_input(program: &Program, relation: u32) -> Option<u32> {
+    let i = relation as usize;
+    let Properties::Aggregate {
+        group,
+        groups,
+        calls,
+    } = &program.properties.relations[i].fields
+    else {
+        return None;
+    };
+    let [input] = program.producers.relations[i].inputs[..] else {
+        return None;
+    };
+    let row = program.producers.relations[input as usize].row;
+    let TypeKind::Row { fields, .. } = &program.table.type_table.types[row.0 as usize].kind else {
+        return None;
+    };
+    (calls.is_empty()
+        && groups.as_slice() == [group.as_slice()]
+        && !group.is_empty()
+        && group.iter().copied().eq(0..fields.len() as u32))
+    .then_some(input)
+}
+
 pub(super) fn append_aggregate(
     program: &mut Program,
     output_row: TypeId,
