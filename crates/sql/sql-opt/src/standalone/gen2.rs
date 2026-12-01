@@ -39,8 +39,7 @@ pub fn optimize_gen2(
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     // Fields used by either a residual predicate or its reader must survive
     // the join. Project their union before narrowing the two index values.
-    let circuit = super::input_usage::trim_filters_after(circuit, next, &[Op::Join, Op::StarJoin])?;
-    let circuit = super::join_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = super::input_usage::narrow_incremental_joins(circuit, next, true, &mut warnings)?;
     let circuit = super::topk::narrow(circuit, next, &mut warnings)?;
     let circuit = super::input_usage::mark_unused(circuit, &mut warnings)?;
     let circuit = crate::remove_constant_filters(circuit, next)?;

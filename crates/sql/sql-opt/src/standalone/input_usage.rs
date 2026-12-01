@@ -110,6 +110,30 @@ pub(super) fn trim_filters_after(
     Ok(trim_filters_once(circuit, next, |kind, _| producers.contains(&kind))?.0)
 }
 
+/// Incrementalization exposes the projection on the nullable side of a left
+/// join. Narrowing that index can reveal unused fields in an earlier join
+/// or in the map that reads a ranked row.
+pub(super) fn narrow_incremental_joins(
+    mut circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    circuit = trim_filters_after(circuit, next, &[Op::Join, Op::StarJoin])?;
+    circuit = super::join_inputs::narrow(circuit, next, warnings)?;
+    loop {
+        let (trimmed, changed) = trim_filters_once(circuit, next, |kind, _| {
+            matches!(kind, Op::Join | Op::StarJoin | Op::LeftJoin | Op::Map)
+        })?;
+        if !changed {
+            return Ok(trimmed);
+        }
+        // Each iteration reduces the width carried by at least one filter.
+        let fused = super::map_inputs::fuse(trimmed, next, all_tables, warnings)?;
+        circuit = super::join_inputs::narrow(fused, next, warnings)?;
+    }
+}
+
 /// Expose the fields needed by a filtered branch before taking the union
 /// of the fields read by all branches of a shared snapshot join.
 pub(super) fn trim_shared_join_filters(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {

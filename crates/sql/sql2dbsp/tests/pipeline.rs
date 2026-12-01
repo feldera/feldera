@@ -1069,7 +1069,17 @@ fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
          CREATE TABLE items(k INT, x INT, y INT, discarded INT);
          CREATE LOCAL VIEW selected_items AS SELECT items.* FROM items JOIN l ON items.k = l.k;
          CREATE VIEW matching_x AS SELECT i.x FROM selected_items i JOIN t ON i.k = t.k;
-         CREATE VIEW matching_y AS SELECT i.y FROM selected_items i JOIN u ON i.k = u.k;",
+         CREATE VIEW matching_y AS SELECT i.y FROM selected_items i JOIN u ON i.k = u.k;
+         CREATE TABLE events(k BIGINT, ver BIGINT, stamp BIGINT, flag BOOLEAN, val INT, junk INT);
+         CREATE TABLE watched(k BIGINT);
+         CREATE LOCAL VIEW summaries AS SELECT r.k,r.ver,r.stamp,r.flag,r.val,r.junk,g.first_stamp
+           FROM (SELECT events.*, ROW_NUMBER() OVER (PARTITION BY k ORDER BY stamp DESC,ver DESC) AS n
+                 FROM events WHERE ver IS NOT NULL AND stamp IS NOT NULL) r
+           JOIN (SELECT k, MIN(stamp) AS first_stamp FROM events
+                 WHERE ver IS NOT NULL AND stamp IS NOT NULL GROUP BY k HAVING NOT BOOL_OR(flag)) g
+           ON r.k=g.k WHERE r.n=1;
+         CREATE VIEW watched_events AS SELECT w.k,s.val,s.first_stamp
+           FROM watched w LEFT JOIN summaries s ON w.k=s.k;",
     )
     .unwrap();
     for mode in ["--emit-native-bundle", "--emit-gen2"] {
@@ -1114,6 +1124,7 @@ fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
                 ("history", "score"),
                 ("history", "stock"),
                 ("items", "discarded"),
+                ("events", "junk"),
             ],
             "{mode}"
         );

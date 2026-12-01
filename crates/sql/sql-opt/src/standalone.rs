@@ -135,8 +135,7 @@ fn optimize_classic(
     let circuit = expanded.circuit;
     let circuit = delta_streams(circuit, next, all_tables)?;
     let circuit = map_inputs::fuse(circuit, next, all_tables, &mut warnings)?;
-    let circuit = input_usage::trim_filters_after(circuit, next, &[Op::Join, Op::StarJoin])?;
-    let circuit = join_inputs::narrow(circuit, next, &mut warnings)?;
+    let circuit = input_usage::narrow_incremental_joins(circuit, next, all_tables, &mut warnings)?;
     let circuit = topk::narrow(circuit, next, &mut warnings)?;
     let circuit = input_usage::mark_unused(circuit, &mut warnings)?;
     if report_warnings {
