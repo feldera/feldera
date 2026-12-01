@@ -145,6 +145,22 @@ pub(super) fn filtered_reductions<'a>(
 
 /// Rex evaluates the project expressions in a single batch. Substituting
 /// filter or VALUES constants can expose another error after initial binding.
+pub(super) fn reduce_after_filter(
+    types: &mut TypeTable,
+    fields: &mut [Projection],
+    predicate: Option<&filter::Predicate>,
+) -> Changes {
+    let fixed = fixed_column(types, predicate);
+    if fixed.is_none() && !fields.iter().any(|f| f.evaluation_failed) {
+        return Changes::default();
+    }
+    reduce_projection(types, fields, |i| {
+        fixed
+            .as_ref()
+            .and_then(|(field, value)| (i == *field).then(|| value.clone()))
+    })
+}
+
 pub(super) fn reduce_projection(
     types: &mut TypeTable,
     fields: &mut [Projection],

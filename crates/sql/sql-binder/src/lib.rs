@@ -1658,6 +1658,55 @@ mod tests {
     }
 
     #[test]
+    fn derived_filters_substitute_fixed_values_in_the_projected_row() {
+        use feldera_sql_rel_model::{expression_objects::ObjectKind, literals::LiteralValue};
+
+        for (predicate, rank, key) in [
+            ("n = 1", Some("1"), None),
+            ("2 = n", Some("2"), None),
+            ("n <= 2", None, None),
+            ("k = 3", None, Some("3")),
+            ("k IS NULL", None, Some("NULL")),
+        ] {
+            let sql = format!(
+                "CREATE TABLE t(k INT, b INT, d INT);
+                 CREATE VIEW v AS SELECT k,n FROM
+                 (SELECT b, ROW_NUMBER() OVER (PARTITION BY k ORDER BY d,b) AS n,k FROM t) q
+                 WHERE {predicate};"
+            );
+            let p = bind_sql("filtered window".into(), &sql).unwrap();
+            let output = *p.producers.roots.last().unwrap() as usize;
+            let fields = &p.expressions.relation_uses[output].roots;
+            assert_eq!(fields.len(), 2);
+            for ((&root, nullable), expected) in fields.iter().zip([true, false]).zip([key, rank]) {
+                let expr = &p.expressions.expressions[root.0 as usize];
+                assert_eq!(
+                    p.table.type_table.types[expr.ty.0 as usize].nullable,
+                    nullable
+                );
+                // Equality on a nullable input can yield a required literal
+                // wrapped in a cast to the declared output type.
+                let value = match &expr.kind {
+                    ObjectKind::Call { arguments, .. } => p.expressions.literal(arguments[0]),
+                    _ => p.expressions.literal(root),
+                };
+                let actual = value.map(|v| match &v.value {
+                    LiteralValue::Integer { value } => value.as_str(),
+                    LiteralValue::Null {} => "NULL",
+                    other => panic!("unexpected literal {other:?}"),
+                });
+                assert_eq!(actual, expected, "{predicate}");
+                if expected.is_none() {
+                    assert!(
+                        matches!(expr.kind, ObjectKind::InputRef { .. }),
+                        "{predicate}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ranks_a_derived_input_against_the_current_timestamp() {
         use feldera_sql_rel_model::relation_properties::Properties;
         let sql = "CREATE TABLE t(g INT, ts TIMESTAMP);

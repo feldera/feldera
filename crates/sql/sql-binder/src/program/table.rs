@@ -726,17 +726,7 @@ fn bind_select(
         && grouping.is_none()
         && program.context.options.language.optimization_level >= 2
     {
-        let types = &mut program.table.type_table;
-        let fixed = constants::fixed_column(types, predicate);
-        if fixed.is_some() || projection.iter().any(|p| p.evaluation_failed) {
-            constants::reduce_projection(types, &mut projection, |i| {
-                fixed
-                    .as_ref()
-                    .and_then(|(field, value)| (i == *field).then(|| value.clone()))
-            })
-        } else {
-            Default::default()
-        }
+        constants::reduce_after_filter(&mut program.table.type_table, &mut projection, predicate)
     } else {
         Default::default()
     };

@@ -219,7 +219,6 @@ pub(super) fn project(
         })?;
     outer_warnings.append(&mut query.warnings);
     query.warnings = outer_warnings;
-    let identity = identity_projection(columns.len(), &fields);
     let keyword = crate::program::select_keyword(select);
     let projection = render_select_items(select, &fields, &columns, qualifier, copied_select)?;
     query.text = QueryText {
@@ -263,6 +262,16 @@ pub(super) fn project(
         query.projection_history.attach(program, original);
         apply_derived_hint(program, original, hint()?, filtered_join);
         let original_row = program.producers.relations[original as usize].row;
+        if aggregate.is_none()
+            && grouping.is_none()
+            && program.context.options.language.optimization_level >= 2
+        {
+            super::constants::reduce_after_filter(
+                &mut program.table.type_table,
+                &mut fields,
+                Some(&predicate),
+            );
+        }
         let (value, _, _) = predicate.into_scalar(&mut program.table.type_table);
         let filtered = if program.context.options.language.optimization_level >= 2
             && aggregate.is_none()
@@ -297,7 +306,7 @@ pub(super) fn project(
                 context,
                 &mut query.projection_history,
             )?
-        } else if identity {
+        } else if identity_projection(columns.len(), &fields) {
             filtered
         } else {
             crate::program::graph::append_project_on(
@@ -413,7 +422,7 @@ pub(super) fn project(
     let values = matches!(input, Properties::Values { .. });
     let merged = matches!(input, Properties::Project { .. });
     let hint_on_relation = matches!(input, Properties::Aggregate { .. } | Properties::Set { .. });
-    if !identity {
+    if !identity_projection(columns.len(), &fields) {
         if merged {
             query.relation = merge_projection(
                 program,
