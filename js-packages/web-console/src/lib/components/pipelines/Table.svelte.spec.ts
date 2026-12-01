@@ -16,19 +16,37 @@ import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
 import type { PipelineThumb } from '#lib/services/pipelineManager.ts'
+import { permissionsOf } from '#lib/services/rbac.ts'
 
 const SORT_KEY = 'layout/pipelines/table/sort'
 
 // `vi.mock` factories are hoisted above the imports and run before ordinary
 // module-scope consts initialize, so a factory can't read them. `vi.hoisted` is
 // hoisted too, so its result is available to both the factory and the fixtures.
-const { PLATFORM_VERSION } = vi.hoisted(() => ({ PLATFORM_VERSION: '1.0.0' }))
+const { PLATFORM_VERSION, roleState } = vi.hoisted(() => ({
+  PLATFORM_VERSION: '1.0.0',
+  // Without a role the tags are static chips. The tests of the tag editor set `write`.
+  roleState: { current: undefined as 'write' | undefined }
+}))
 
 // Table and its PipelineVersion child both read `page.data.feldera`. A `version`
 // equal to every thumb's platformVersion keeps the runtime column in its
 // "latest" state, so no update Popover is rendered.
 vi.mock('$app/state', () => ({
-  page: { data: { feldera: { version: PLATFORM_VERSION, unstableFeatures: [] } } }
+  page: {
+    data: {
+      get feldera() {
+        return {
+          version: PLATFORM_VERSION,
+          unstableFeatures: [],
+          ...(roleState.current && {
+            role: roleState.current,
+            permissions: permissionsOf(roleState.current)
+          })
+        }
+      }
+    }
+  }
 }))
 
 import Table from './Table.svelte'
@@ -532,6 +550,14 @@ describe('Table — column resizing', () => {
     await expect.poll(() => widthOf('Tags')).toBeCloseTo(64, 0)
   })
 
+  it('keeps the set width of a column with long content', async () => {
+    const longTag = 'a-very-long-tag-name-that-is-wider-than-the-tags-column'
+    mountTable(pipelines.map((p) => ({ ...p, tags: [longTag] })))
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+
+    expect(widthOf('Tags')).toBeCloseTo(280, 0)
+  })
+
   it('returns a column to its default width on double-click', async () => {
     mountTable()
     await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
@@ -729,6 +755,20 @@ describe('Table — row link', () => {
     expect(hit).toBe(text)
   })
 
+  it('links the empty space of the tags cell to the pipeline', async () => {
+    roleState.current = 'write'
+    mountTable(pipelines.map((p) => ({ ...p, tags: ['prod'] })))
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const box = boxOf(cell(5))
+    // The tag row spans the content box of the cell, so aim inside the cell's right padding.
+    const contentRight = box.right - parseFloat(getComputedStyle(cell(5)).paddingRight)
+
+    const hit = hitAt(contentRight - 4, box.top + box.height / 2)
+
+    expect(hit.closest('a')?.getAttribute('href')).toMatch(/\/pipelines\/alpha\/$/)
+    roleState.current = undefined
+  })
+
   it('toggles the selection on the empty space of the checkbox cell, with no link', async () => {
     mountTable()
     await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
@@ -739,5 +779,61 @@ describe('Table — row link', () => {
     hit.click()
 
     await expect.element(page.getByLabelText('Select alpha')).toBeChecked()
+  })
+})
+
+describe('Table — tags', () => {
+  // The browser is slow while the other test files run. Thus, the screenshot can take longer.
+  const screenshotOptions = { timeout: 15_000 }
+  const longTag = 'thisisaveryverylongtagspectacularlylongtagi|ef4444'
+
+  // Makes the screenshot stable: a fixed viewport, the theme of `src/app.html`, a fixed
+  // "now" for the "Status changed" column, and no fade-in of the tag popup.
+  beforeEach(async () => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
+    useLayoutSettings().pipelinesTableColumnWidths.value = {}
+    roleState.current = 'write'
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2024-02-01T00:00:00Z'))
+    await page.viewport(1280, 720)
+    document.documentElement.dataset.theme = 'feldera-modern-theme'
+    const style = document.createElement('style')
+    style.textContent =
+      '*, *::before, *::after { animation: none !important; transition: none !important; }'
+    document.head.append(style)
+    return () => {
+      delete document.documentElement.dataset.theme
+      style.remove()
+    }
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+    roleState.current = undefined
+    vi.useRealTimers()
+  })
+
+  it('cuts long tags to the column width, and in the tag popup', async () => {
+    const { container } = mountTable([
+      { ...thumb('alpha'), tags: ['production', 'monitoring', 'east-region'] },
+      { ...thumb('bravo'), tags: ['tag1|ef4444', longTag] },
+      { ...thumb('charlie'), tags: [longTag] },
+      { ...thumb('delta'), tags: ['averyrveryvery longtaggggg|3b82f6'] },
+      { ...thumb('echo'), tags: [] }
+    ] as PipelineThumb[])
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta', 'echo'])
+    // Room under the table, so that the screenshot of the container includes the popup.
+    container.style.paddingBottom = '240px'
+
+    await page
+      .getByRole('button', { name: 'thisisaveryverylongtagspectacularlylongtagi' })
+      .nth(1)
+      .click()
+    await expect.element(page.getByPlaceholder('Search or add tags')).toBeVisible()
+
+    await expect
+      .element(page.elementLocator(container))
+      .toMatchScreenshot('tags-cut-to-column-width', screenshotOptions)
   })
 })

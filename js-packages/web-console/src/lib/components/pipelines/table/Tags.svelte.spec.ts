@@ -82,6 +82,63 @@ describe('Tags.svelte', () => {
         .toHaveTextContent('+2')
     })
 
+    // The name span of the chip of `tag`. The name shows an ellipsis when its scroll width
+    // is larger than its client width.
+    const chipTextOf = (container: HTMLElement, tag: string) =>
+      [...container.querySelectorAll('.truncate')].find((el) => el.textContent === tag) as
+        | HTMLElement
+        | undefined
+    const isTruncated = (el: HTMLElement) => el.scrollWidth > el.clientWidth
+
+    it('cuts a long first tag and hides the tags after it in the "+N"', async () => {
+      const longTag = 'a-very-long-tag-name-that-does-not-fit'
+      const { container } = renderTags({ tags: [longTag, 'second', 'third'] })
+      container.style.width = '200px'
+      const showAll = page.getByRole('button', { name: 'Show all tags' })
+      await expect.element(showAll).toHaveTextContent('+2')
+
+      // The "+N" control stays inside the container.
+      const containerRight = container.getBoundingClientRect().right
+      expect(showAll.element().getBoundingClientRect().right).toBeLessThanOrEqual(containerRight)
+      expect(isTruncated(chipTextOf(container, longTag)!)).toBe(true)
+      await expect.element(page.getByRole('button', { name: 'second' })).not.toBeInTheDocument()
+    })
+
+    it('cuts only the last tag that is visible', async () => {
+      const { container } = renderTags({ tags: ['first', 'a-long-second-tag-name', 'third'] })
+      container.style.width = '200px'
+      await expect
+        .element(page.getByRole('button', { name: 'Show all tags' }))
+        .toHaveTextContent('+1')
+
+      expect(isTruncated(chipTextOf(container, 'first')!)).toBe(false)
+      expect(isTruncated(chipTextOf(container, 'a-long-second-tag-name')!)).toBe(true)
+    })
+
+    it('shows a hidden tag again when the container grows', async () => {
+      const longTag = 'a-very-long-tag-name-that-does-not-fit'
+      const { container } = renderTags({ tags: [longTag, 'second', 'third'] })
+      container.style.width = '200px'
+      const showAll = page.getByRole('button', { name: 'Show all tags' })
+      await expect.element(showAll).toHaveTextContent('+2')
+
+      container.style.width = '800px'
+
+      await expect.element(showAll).toHaveTextContent('+1')
+      await expect.element(page.getByRole('button', { name: 'second' })).toBeVisible()
+      expect(isTruncated(chipTextOf(container, longTag)!)).toBe(false)
+    })
+
+    it('keeps showing the tags when a tag is removed', async () => {
+      const { rerender } = renderTags({ tags: ['first', 'second', 'third'] })
+      await expect.element(page.getByRole('button', { name: 'second' })).toBeVisible()
+
+      await rerender({ tags: ['second', 'third'] })
+
+      await expect.element(page.getByRole('button', { name: 'second' })).toBeVisible()
+      await expect.element(page.getByRole('button', { name: 'third' })).toBeVisible()
+    })
+
     it('shows an add-tag affordance when the pipeline has no tags', async () => {
       renderTags({ tags: [] })
       await expect.element(page.getByRole('button', { name: 'Tag' })).toBeVisible()
@@ -99,6 +156,21 @@ describe('Tags.svelte', () => {
       expect(checkboxes).toHaveLength(2)
       const checked = checkboxes.filter((c) => (c as HTMLInputElement).checked)
       expect(checked).toHaveLength(1)
+    })
+
+    it('keeps the edit button of a tag with a long name inside the popup', async () => {
+      const longTag = 'a-very-long-tag-name-that-does-not-fit-into-the-tag-popup-at-all'
+      renderTags({ tags: ['prod'], knownTags: ['prod', longTag] })
+      await page.getByRole('button', { name: 'prod' }).click()
+      await expect.element(page.getByText(longTag)).toBeInTheDocument()
+
+      // The edit buttons show only on hover, so they are not in the accessibility tree.
+      const editButtons = [...document.querySelectorAll('[aria-label="Edit tag"]')]
+      expect(editButtons).toHaveLength(2)
+      const popupRight = editButtons[0].closest('.shadow-md')!.getBoundingClientRect().right
+      for (const editButton of editButtons) {
+        expect(editButton.getBoundingClientRect().right).toBeLessThanOrEqual(popupRight)
+      }
     })
 
     it('assigning an unselected tag patches the pipeline with it added, kept sorted', async () => {

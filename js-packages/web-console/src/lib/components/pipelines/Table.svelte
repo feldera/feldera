@@ -147,7 +147,8 @@
     name: 240,
     storage: 80,
     status: 136,
-    tags: 160,
+    // About two and a half chips of 10-character tags (each about 100px) and the cell padding.
+    tags: 280,
     runtime: 112,
     errors: 96,
     statusChanged: 152,
@@ -317,10 +318,12 @@
   <div class="flex px-2 md:pr-[calc(--spacing(8)-var(--scroll-gutter-width))] md:pl-8">
     <!-- The page wraps the table to fit its content, so a percentage width would have nothing
          to resolve against. As a flex item the table starts at the columns' total, which also
-         sets how wide the page scrolls, and grows into any room left over, which Message takes. -->
+         sets how wide the page scrolls, and grows into any room left over, which Message takes.
+         The fixed layout applies only to a table with a set width. Without one, long content
+         such as a tag makes its column wider than the user set it. -->
     <table
       class="bg-white-dark flex-1 border-separate border-spacing-0 rounded-lg border border-line [&_th:first-child]:rounded-tl-lg [&_th:last-child]:rounded-tr-lg [&_tr:last-child>td:first-child]:rounded-bl-lg [&_tr:last-child>td:last-child]:rounded-br-lg"
-      style="table-layout: fixed; flex-basis: {tableMinWidth}px; min-width: {tableMinWidth}px"
+      style="table-layout: fixed; width: {tableMinWidth}px; flex-basis: {tableMinWidth}px; min-width: {tableMinWidth}px"
     >
       <colgroup>
         <col style="width: {CHECKBOX_WIDTH}px" />
@@ -521,9 +524,7 @@
             </td>
             <td class="px-3 {rowTd}"
               >{@render pipelineLink(pipeline.name)}
-              <div class="relative w-fit max-w-full">
-                <Tags pipelineName={pipeline.name} tags={pipeline.tags} {knownTags} {api}></Tags>
-              </div></td
+              <Tags pipelineName={pipeline.name} tags={pipeline.tags} {knownTags} {api}></Tags></td
             >
             <td class="{rowTd} px-3">
               {@render pipelineLink(pipeline.name)}
