@@ -1,8 +1,8 @@
 //! Propagate proven empty multisets without removing atomic update barriers.
 use crate::rebuild::{input_type, rebuild_input_closures};
 use feldera_sql_ir::{
-    BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind as Expr, Field, InnerKind, Node,
-    NodeId, OperatorKind as Op, OutputClocks, OutputPort, StreamKind,
+    BodyOrder, Circuit, CircuitEditor, Error, ExpressionId, ExpressionKind as Expr, Field,
+    InnerKind, Node, NodeId, OperatorKind as Op, OutputClocks, OutputPort, StreamKind, TypeId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,6 +168,30 @@ pub fn empty_stream_edits(circuit: &Circuit) -> Result<BTreeMap<NodeId, EmptyStr
 }
 
 pub fn propagate_empty_sources(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
+    propagate_with(circuit, next, crate::empty_right_join_closure)
+}
+
+/// Expose the null-padded join fields to the standalone input-column pass.
+pub(super) fn propagate_before_projection(
+    circuit: Circuit,
+    next: &mut u64,
+    warnings: &mut Vec<feldera_sql_expr::SimplifyWarning>,
+) -> Result<Circuit, Error> {
+    propagate_with(circuit, next, |edit, function, indexed, counter| {
+        crate::unmatched_row_projection(edit, function, indexed, counter, Some(warnings))
+    })
+}
+
+fn propagate_with(
+    circuit: Circuit,
+    next: &mut u64,
+    mut project_unmatched: impl FnMut(
+        &mut CircuitEditor,
+        NodeId,
+        TypeId,
+        &mut u64,
+    ) -> Result<ExpressionId, Error>,
+) -> Result<Circuit, Error> {
     let mut clocks = OutputClocks::new(&circuit)?;
     let Propagation { forwarded, changes } = plan(
         &circuit,
@@ -186,8 +210,7 @@ pub fn propagate_empty_sources(circuit: Circuit, next: &mut u64) -> Result<Circu
             Rewrite::LeftJoin(left) => {
                 let function = edit.node(id)?.edge("function")?;
                 let indexed = input_type(&edit, left)?;
-                let closure =
-                    crate::empty_right_join_closure(&mut edit, function, indexed, &mut counter)?;
+                let closure = project_unmatched(&mut edit, function, indexed, &mut counter)?;
                 edit.left_join_as_map(id, left, closure)?;
             }
         }

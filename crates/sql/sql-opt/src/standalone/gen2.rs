@@ -19,7 +19,7 @@ pub fn optimize_gen2(
     )?;
     let (circuit, constants) = crate::propagate_constants(circuit, next)?;
     warnings.extend(constants);
-    let circuit = crate::propagate_empty_sources(circuit, next)?;
+    let circuit = crate::empty_sources::propagate_before_projection(circuit, next, &mut warnings)?;
     let circuit = crate::merge_sums(circuit, next)?;
     let circuit = crate::remove_views(
         circuit,
@@ -35,7 +35,7 @@ pub fn optimize_gen2(
     let circuit = super::narrow_snapshot_inputs(circuit, next, true, &mut warnings)?;
     let aggregates = super::expand_aggregates(circuit, next, weight_name)?;
     warnings.extend(aggregates.warnings);
-    let circuit = delta_streams(aggregates.circuit, next, true)?;
+    let circuit = delta_streams(aggregates.circuit, next, true, &mut warnings)?;
     let circuit = super::map_inputs::fuse(circuit, next, true, &mut warnings)?;
     // Fields used by either a residual predicate or its reader must survive
     // the join. Project their union before narrowing the two index values.

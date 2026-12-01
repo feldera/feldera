@@ -272,7 +272,12 @@ pub fn replace_common_projections(
         narrowed: HashMap::new(),
         widths: BTreeMap::new(),
     };
-    apply(CircuitEditor::new(circuit), state, next)
+    apply(
+        CircuitEditor::new(circuit),
+        state,
+        next,
+        supports_projection,
+    )
 }
 
 /// Project the union of columns read by branches sharing an output stream.
@@ -282,9 +287,18 @@ pub(super) fn share_columns(
     producer: Op,
     can_move_reader: impl Fn(&CircuitEditor, NodeId, NodeId) -> Result<bool, Error>,
 ) -> Result<Circuit, Error> {
-    let groups = crate::common_projections::row_projections(&circuit, producer)?;
+    Ok(share_columns_for(circuit, next, &[producer], can_move_reader)?.0)
+}
+
+pub(super) fn share_columns_for(
+    circuit: Circuit,
+    next: &mut u64,
+    producers: &[Op],
+    can_move_reader: impl Fn(&CircuitEditor, NodeId, NodeId) -> Result<bool, Error>,
+) -> Result<(Circuit, bool), Error> {
+    let groups = crate::common_projections::row_projections(&circuit, producers)?;
     if groups.is_empty() {
-        return Ok(circuit);
+        return Ok((circuit, false));
     }
     let mut edit = CircuitEditor::new(circuit);
     let mut eligible = Vec::new();
@@ -298,7 +312,7 @@ pub(super) fn share_columns(
         eligible.push(group);
     }
     if eligible.is_empty() {
-        return Ok(edit.circuit().clone());
+        return Ok((edit.circuit().clone(), false));
     }
     let mut state = Replacements {
         outputs: HashMap::new(),
@@ -315,13 +329,17 @@ pub(super) fn share_columns(
         };
         map.insert(NodeId::Outer(closure.operator), closure.function.into());
     }
-    apply(edit, state, next)
+    Ok((
+        apply(edit, state, next, |kind| producers.contains(&kind))?,
+        true,
+    ))
 }
 
 fn apply(
     mut edit: CircuitEditor,
     mut state: Replacements,
     next: &mut u64,
+    can_project: impl Fn(Op) -> bool,
 ) -> Result<Circuit, Error> {
     let members = body_members(edit.circuit())?;
     let mut iter = members.into_iter().peekable();
@@ -343,7 +361,7 @@ fn apply(
                 }
             }
         }
-        if supports_projection(kind) {
+        if can_project(kind) {
             let following = iter
                 .peek()
                 .filter(|(parent, _)| *parent == body)

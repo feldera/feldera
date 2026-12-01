@@ -133,7 +133,7 @@ fn optimize_classic(
     let expanded = expand_aggregates(circuit, next, "t_0")?;
     warnings.extend(expanded.warnings);
     let circuit = expanded.circuit;
-    let circuit = delta_streams(circuit, next, all_tables)?;
+    let circuit = delta_streams(circuit, next, all_tables, &mut warnings)?;
     let circuit = map_inputs::fuse(circuit, next, all_tables, &mut warnings)?;
     let circuit = input_usage::narrow_incremental_joins(circuit, next, all_tables, &mut warnings)?;
     let circuit = topk::narrow(circuit, next, &mut warnings)?;
@@ -295,7 +295,12 @@ fn nested_snapshot(
     Ok(eliminate_dead_code(nested.circuit, next, all_tables)?.circuit)
 }
 
-fn delta_streams(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<Circuit, Error> {
+fn delta_streams(
+    circuit: Circuit,
+    next: &mut u64,
+    all_tables: bool,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<Circuit, Error> {
     let hoists: Vec<_> = crate::stream_rewrites::body_members(&circuit)?
         .into_iter()
         .filter(|&(body, id)| {
@@ -316,6 +321,10 @@ fn delta_streams(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<C
     // Incrementalizing an outer join can leave a no-op between it and its
     // projection. Expose that reader before choosing the stored index fields.
     let circuit = crate::remove_noops(circuit, next)?;
+    // An empty right side turns an outer join into a padded projection.
+    // Remove its index before input usage is computed for the public schema.
+    let circuit = crate::remove_constant_filters(circuit, next)?;
+    let circuit = crate::empty_sources::propagate_before_projection(circuit, next, warnings)?;
     Ok(eliminate_dead_code(circuit, next, all_tables)?.circuit)
 }
 

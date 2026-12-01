@@ -532,9 +532,9 @@ pub(super) fn fuse(
             .copied()
             .unwrap_or(original_input);
         let map = edit.node(port.operator)?;
-        let indexed_input = match (map.operator_kind(), kind) {
-            (Some(Op::Map), _) => false,
-            (Some(Op::MapIndex), Op::MapIndex) => true,
+        let indexed_input = match map.operator_kind() {
+            Some(Op::Map) => false,
+            Some(Op::MapIndex) => true,
             _ => continue,
         };
         let before = map.edge("function")?;

@@ -1066,6 +1066,109 @@ fn widening_array_element_nullability_prunes_both_joins() {
 }
 
 #[test]
+fn a_left_join_with_an_empty_right_side_does_not_read_its_probe_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("empty.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE items(id BIGINT, probe BIGINT, spare BIGINT);
+         CREATE LOCAL VIEW probes AS SELECT id, NULLIF(probe, 0) AS probe FROM items;
+         CREATE LOCAL VIEW absent_rows AS SELECT CAST(NULL AS BIGINT) AS id,
+             CAST(NULL AS BOOLEAN) AS flag FROM (VALUES (1)) AS one(v) WHERE FALSE;
+         CREATE VIEW result AS SELECT p.id, CASE WHEN a.id IS NULL THEN FALSE ELSE a.flag END AS found
+             FROM probes p LEFT JOIN absent_rows a ON p.probe = a.id;",
+    )
+    .unwrap();
+    for mode in ["--emit-gen2", "--emit-native-bundle"] {
+        let dir = temp.path().join(mode);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg(mode)
+            .arg(&dir)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let schema = read_json(&dir.join("schema.json"));
+        let fields = schema["inputs"][0]["fields"].as_array().unwrap();
+        let usage: Vec<_> = fields
+            .iter()
+            .map(|field| {
+                (
+                    field["name"].as_str().unwrap(),
+                    field["unused"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            usage,
+            [("id", false), ("probe", true), ("spare", true)],
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn shrinking_a_join_index_revisits_other_readers_of_the_shared_join() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("shared.sql");
+    for (case, left, right, unused_extra) in [
+        (
+            "inner",
+            "JOIN alpha a ON m.k=a.k",
+            "JOIN beta b ON m.k=b.k",
+            true,
+        ),
+        (
+            "outer",
+            "LEFT JOIN alpha a ON m.extra=a.k",
+            "LEFT JOIN beta b ON m.k=b.k",
+            false,
+        ),
+    ] {
+        fs::write(&sql, format!(
+            "CREATE TABLE events(k INT, val INT, extra INT, discarded INT);
+             CREATE TABLE keys(k INT, filter_value INT);
+             CREATE TABLE alpha(k INT, payload INT);
+             CREATE TABLE beta(k INT, payload INT);
+             CREATE LOCAL VIEW matched AS SELECT e.*, keys.filter_value FROM events e JOIN keys ON e.k=keys.k;
+             CREATE LOCAL VIEW l AS SELECT m.* FROM matched m {left};
+             CREATE LOCAL VIEW r AS SELECT m.* FROM matched m {right};
+             CREATE VIEW first_view AS SELECT k FROM l WHERE val IS NOT NULL;
+             CREATE VIEW second_view AS SELECT val FROM r;"
+        )).unwrap();
+        for mode in ["--emit-gen2", "--emit-native-bundle"] {
+            let dir = temp.path().join(format!("{case}-{mode}"));
+            let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+                .arg(mode)
+                .arg(&dir)
+                .arg(&sql)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let schema = read_json(&dir.join("schema.json"));
+            let fields = schema["inputs"][0]["fields"].as_array().unwrap();
+            let unused: Vec<_> = fields
+                .iter()
+                .map(|f| f["unused"].as_bool().unwrap())
+                .collect();
+            assert_eq!(unused, [false, false, unused_extra, true], "{case} {mode}");
+            assert_eq!(
+                schema["inputs"][1]["fields"][1]["unused"], true,
+                "{case} {mode}"
+            );
+        }
+    }
+}
+
+#[test]
 fn projected_left_join_stores_only_the_columns_needed_for_its_padded_result() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("outer.sql");
