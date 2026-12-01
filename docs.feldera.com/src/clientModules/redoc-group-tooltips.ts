@@ -9,12 +9,12 @@ const GROUP_TITLE_SELECTOR =
   '.redoc-wrap .menu-content li[depth="1"][data-item-id^="tag/"] > label > span[title]';
 
 function setGroupTooltips(): void {
-  for (const title of document.querySelectorAll<HTMLElement>(GROUP_TITLE_SELECTOR)) {
+  document.querySelectorAll<HTMLElement>(GROUP_TITLE_SELECTOR).forEach((title) => {
     // The sidebar item and the group section in the page share the ID, for example "tag/Platform".
     const groupId = title.closest("li")?.dataset.itemId;
     const description = groupId && document.getElementById(groupId)?.querySelector(".redoc-markdown")?.textContent?.trim();
     if (description) title.title = description;
-  }
+  });
 }
 
 const clientModule: ClientModule = {

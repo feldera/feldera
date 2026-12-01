@@ -157,12 +157,21 @@ const config: Config = {
       {
         specs: [{ id: "feldera-api", spec: "openapi/openapi.json", route: "/api/" }],
         theme: {
-          // The site primary color (--ifm-color-primary in custom.css).
-          primaryColor: "#624EB3",
-          customCss: "./src/css/custom.css",
+          // Colors from the brand tokens in custom.css. Redoc computes shades from
+          // them, so they must be hex values, not var() or oklch().
+          primaryColor: "#624EB3", // --color-violet
+          theme: {
+            colors: { text: { primary: "#605E5A" } }, // --color-surface-600
+            sidebar: { backgroundColor: "#FAF9F6", textColor: "#3F3D3A" }, // --color-paper, --color-surface-700
+            rightPanel: { backgroundColor: "#0F100E", textColor: "#E9E6DF" }, // --code-bg, --code-text
+          },
           options: {
             // The request body schema and the code samples already show the payload.
             hideRequestPayloadSample: true,
+            // Height of the sticky site navbar (--ifm-navbar-height). The default selector
+            // "nav.navbar" resolves to 0 during the server render, so the highlight in the
+            // sidebar lagged one endpoint behind the page.
+            scrollYOffset: 64,
           },
         },
       },
