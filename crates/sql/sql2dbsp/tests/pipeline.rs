@@ -929,6 +929,54 @@ fn projected_left_join_stores_only_the_columns_needed_for_its_padded_result() {
 }
 
 #[test]
+fn comparison_readers_preserve_the_shared_join_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("compare.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE inputs(k INT NOT NULL, a BIGINT, b BIGINT, spare INT);
+         CREATE TABLE keys(k INT NOT NULL);
+         CREATE LOCAL VIEW joined AS SELECT inputs.* FROM inputs JOIN keys ON inputs.k=keys.k;
+         CREATE VIEW comparisons AS SELECT a < b AS lt, a <= b AS le, a > b AS gt,
+             a >= b AS ge, a IS DISTINCT FROM b AS different FROM joined;
+         CREATE VIEW single_column AS SELECT b FROM joined;",
+    )
+    .unwrap();
+    let dir = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&dir)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let schema = read_json(&dir.join("schema.json"));
+    let unused: Vec<_> = schema["inputs"][0]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|field| field["unused"] == true)
+        .map(|field| field["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(unused, ["spare"]);
+    let report = read_json(&dir.join("dataflow.json"));
+    let join = report["mir"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|op| op["operation"] == "join_balanced")
+        .unwrap();
+    assert_eq!(
+        join["persistent_id"],
+        "bd64348032644a9ebe12e03276716c66eaf4e34fcb3074556e1cf213ce63f31a"
+    );
+}
+
+#[test]
 fn shared_join_indexes_retain_fields_used_by_either_branch() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("shared-join.sql");

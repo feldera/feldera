@@ -105,7 +105,13 @@ fn check_scalar(
                 Some("NOT" | "WRAP_BOOL" | "IS_TRUE" | "IS_FALSE" | "IS_NOT_TRUE" | "IS_NOT_FALSE")
             ),
             Expr::Binary => {
-                matches!(opcode(node), Some("COALESCE" | "EQ" | "NEQ" | "AND" | "OR"))
+                matches!(
+                    opcode(node),
+                    Some(
+                        "COALESCE" | "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE" | "IS_DISTINCT"
+                            | "AND" | "OR"
+                    )
+                )
                     || usage == ColumnUse::Discarded
                         && matches!(
                             opcode(node),
