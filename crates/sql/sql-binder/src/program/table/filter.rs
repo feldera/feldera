@@ -266,34 +266,13 @@ pub(super) fn bind_in_scope(
             comparison::Context::Filter,
         );
     }
-    let (mut value, pretty, diagnostic) =
+    let (value, pretty, diagnostic) =
         super::bind_operand(program, expression, scope, tokens)?.expression;
     if !matches!(
         program.table.type_table.types[value.ty().0 as usize].kind,
         TypeKind::Boolean {}
     ) {
         return Err(unsupported("WHERE requires a Boolean condition"));
-    }
-    if program.context.options.language.optimization_level >= 2
-        && let ProjectValue::Call {
-            key: "SqlStdOperatorTable.NOT",
-            arguments,
-            position,
-            ..
-        } = &value
-        && let [TableOperand::Computed(inner)] = arguments.as_slice()
-        && let ProjectValue::Call {
-            key, arguments, ty, ..
-        } = inner.as_ref()
-        && let Some(inverse) = comparison::inverse(key)
-    {
-        value = ProjectValue::Call {
-            registry: CALCITE,
-            key: inverse,
-            arguments: arguments.clone(),
-            ty: *ty,
-            position: position.clone(),
-        };
     }
     Ok(Predicate::Expression {
         value,

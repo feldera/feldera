@@ -75,8 +75,18 @@ pub(super) fn projection(
             op: sqlparser_064::ast::UnaryOperator::Not,
             expr,
         } => {
+            // RexSimplify cancels a pair of NOTs before simplifying the
+            // comparison inside them, retaining that comparison's source range.
+            let double_negation = match crate::program::without_parentheses(expr).0 {
+                Expr::UnaryOp {
+                    op: sqlparser_064::ast::UnaryOperator::Not,
+                    expr,
+                } if fold => Some(expr.as_ref()),
+                _ => None,
+            };
+            let argument = double_negation.unwrap_or(expr);
             let (input, pretty, diagnostic) =
-                super::bind_operand(program, expr, references, tokens)?.expression;
+                super::bind_operand(program, argument, references, tokens)?.expression;
             let ty = input.ty();
             if !matches!(
                 program.table.type_table.types[ty.0 as usize].kind,
@@ -84,19 +94,21 @@ pub(super) fn projection(
             ) {
                 return Err(unsupported("NOT requires a Boolean operand"));
             }
-            (
-                ProjectValue::Call {
-                    registry: CALCITE,
-                    key: "SqlStdOperatorTable.NOT",
-                    arguments: vec![input.into()],
-                    ty,
-                    position: ObjectPosition::user(
-                        tokens.coordinates(tokens.literal_span(expression)?)?,
-                    ),
-                },
-                format!("NOT {pretty}"),
-                format!("(NOT {diagnostic})"),
-            )
+            if double_negation.is_some() {
+                (
+                    input,
+                    format!("NOT NOT {pretty}"),
+                    format!("(NOT (NOT {diagnostic}))"),
+                )
+            } else {
+                let position =
+                    ObjectPosition::user(tokens.coordinates(tokens.literal_span(expression)?)?);
+                (
+                    super::filter::comparison::negate(input, position, fold),
+                    format!("NOT {pretty}"),
+                    format!("(NOT {diagnostic})"),
+                )
+            }
         }
         Expr::UnaryOp {
             op: sqlparser_064::ast::UnaryOperator::Minus,

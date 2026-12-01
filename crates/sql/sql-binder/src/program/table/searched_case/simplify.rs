@@ -79,7 +79,10 @@ pub(in crate::program::table) fn truth_test(
     let nullable = types.types[value.ty().0 as usize].nullable;
     let key = match (nullable, positive) {
         (false, true) => return value,
-        (false, false) => "SqlStdOperatorTable.NOT",
+        (false, false) => {
+            let position = combined_position(std::slice::from_ref(&value));
+            return filter::comparison::negate(value, position, true);
+        }
         (true, true) => "SqlStdOperatorTable.IS_TRUE",
         (true, false) => "SqlStdOperatorTable.IS_NOT_TRUE",
     };

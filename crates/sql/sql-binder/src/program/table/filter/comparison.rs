@@ -191,7 +191,7 @@ impl Operand {
     }
 }
 
-pub(super) fn inverse(key: &str) -> Option<&'static str> {
+fn inverse(key: &str) -> Option<&'static str> {
     Some(match key {
         "SqlStdOperatorTable.EQUALS" => "SqlStdOperatorTable.NOT_EQUALS",
         "SqlStdOperatorTable.NOT_EQUALS" => "SqlStdOperatorTable.EQUALS",
@@ -199,8 +199,39 @@ pub(super) fn inverse(key: &str) -> Option<&'static str> {
         "SqlStdOperatorTable.LESS_THAN_OR_EQUAL" => "SqlStdOperatorTable.GREATER_THAN",
         "SqlStdOperatorTable.GREATER_THAN" => "SqlStdOperatorTable.LESS_THAN_OR_EQUAL",
         "SqlStdOperatorTable.GREATER_THAN_OR_EQUAL" => "SqlStdOperatorTable.LESS_THAN",
+        "SqlStdOperatorTable.IS_DISTINCT_FROM" => "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM",
+        "SqlStdOperatorTable.IS_NOT_DISTINCT_FROM" => "SqlStdOperatorTable.IS_DISTINCT_FROM",
         _ => return None,
     })
+}
+
+/// Negating a comparison preserves its nullability. An explicit NOT supplies
+/// its own source range, while a negation introduced by CASE uses the condition's.
+pub(in crate::program::table) fn negate(
+    mut value: ProjectValue,
+    position: ObjectPosition,
+    simplify: bool,
+) -> ProjectValue {
+    if simplify
+        && let ProjectValue::Call {
+            registry: CALCITE,
+            key,
+            position: source,
+            ..
+        } = &mut value
+        && let Some(inverse) = inverse(key)
+    {
+        *key = inverse;
+        *source = position;
+        return value;
+    }
+    ProjectValue::Call {
+        registry: CALCITE,
+        key: "SqlStdOperatorTable.NOT",
+        ty: value.ty(),
+        arguments: vec![value.into()],
+        position,
+    }
 }
 
 /// A WHERE or WHEN clause tests for TRUE. A SELECT item must preserve UNKNOWN.

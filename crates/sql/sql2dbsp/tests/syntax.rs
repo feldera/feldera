@@ -3826,6 +3826,39 @@ fn calls_named<'a>(
 }
 
 #[test]
+fn negated_comparisons_keep_the_reference_operator_and_source_range() {
+    let sql = "CREATE TABLE t(x INT NOT NULL, y INT); CREATE VIEW v AS SELECT \
+               NOT(x > y) AS a, NOT NOT(x < y) AS b, \
+               NOT(x IS DISTINCT FROM y) AS c, CASE WHEN x >= 1 THEN FALSE ELSE TRUE END AS d FROM t;";
+    for level in ["0", "1", "2"] {
+        let output = invoke_with_args(&["-O", level, "--emit-s1", "-"], sql);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let program = serde_json::from_slice(&output.stdout).unwrap();
+        if level != "2" {
+            assert_eq!(calls_named(&program, "SqlStdOperatorTable.NOT").count(), 4);
+            assert_eq!(calls_named(&program, "SqlStdOperatorTable.CASE").count(), 1);
+            continue;
+        }
+        assert_eq!(calls_named(&program, "SqlStdOperatorTable.NOT").count(), 0);
+        for (operator, spans) in [
+            ("SqlStdOperatorTable.LESS_THAN_OR_EQUAL", &["NOT(x > y)"][..]),
+            ("SqlStdOperatorTable.LESS_THAN", &["(x < y)", "x >= 1"]),
+            ("SqlStdOperatorTable.IS_NOT_DISTINCT_FROM", &["NOT(x IS DISTINCT FROM y)"][..]),
+        ] {
+            let actual: Vec<_> = calls_named(&program, operator)
+                .map(|call| {
+                    let position = &call["position"]["position"];
+                    let start = position["column"].as_u64().unwrap() as usize - 1;
+                    let end = position["end_column"].as_u64().unwrap() as usize;
+                    &sql[start..end]
+                })
+                .collect();
+            assert_eq!(actual, spans, "{operator}");
+        }
+    }
+}
+
+#[test]
 fn time_casts_and_null_arithmetic_with_relational_folding_disabled() {
     let sql = "CREATE VIEW v AS SELECT INTERVAL '1' HOUR + '12:34:56'::TIME AS a, \
                CAST(' 12:34:56.10 ' AS TIME(2)) AS b, \
