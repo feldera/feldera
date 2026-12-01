@@ -1,7 +1,6 @@
 package org.dbsp.sqlCompiler.ir.expression;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -160,14 +159,16 @@ public enum DBSPOpcode {
         return switch (this) {
             case WRAP_BOOL, MAP_CONVERT, ARRAY_CONVERT, CONTROLLED_FILTER_GTE, AGG_LTE, AGG_GTE, AGG_ADD, AGG_MIN,
                  AGG_MAX, AGG_XOR, AGG_OR, AGG_AND, IS_DISTINCT, CONCAT, MIN, MAX, OR, AND, IS_NOT_FALSE, IS_NOT_TRUE,
-                 AGG_MAX1, AGG_MIN1, INDICATOR, COALESCE -> false;
+                 AGG_MAX1, AGG_MIN1, INDICATOR, COALESCE, MAX_IGNORE_NULLS, MIN_IGNORE_NULLS, AGG_ADD_NON_NULL,
+                 ARRAY_CONVERT_SAFE, MAP_CONVERT_SAFE -> false;
             case NEG, DIV_INTERVAL, DIV_INTERVAL_NULL, MUL_INTERVAL, DECIMAL_TO_INTEGER, INTEGER_TO_DECIMAL,
                  SHORT_INTERVAL_TO_INTEGER, INTEGER_TO_SHORT_INTERVAL, INTEGER_TO_UUID, UUID_TO_INTEGER,
                  LONG_INTERVAL_TO_INTEGER, INTEGER_TO_LONG_INTERVAL, BINARY_TO_U64, U64_TO_BINARY,
                  BINARY_TO_U128, U128_TO_BINARY, BOOL_TO_INTEGER, INTEGER_TO_BOOL, RUST_INDEX, VARIANT_INDEX, MAP_INDEX,
                  SQL_INDEX, XOR, BW_OR, MUL_WEIGHT, BW_AND, GTE, LTE, GT, LT, NEQ, EQ, MOD, DIV_NULL, DIV, MUL, SUB,
-                 ADD, TYPEDBOX, IS_TRUE, IS_FALSE, NOT, UNARY_PLUS -> true;
-            default -> throw new UnimplementedException();
+                 ADD, TYPEDBOX, IS_TRUE, IS_FALSE, NOT, UNARY_PLUS, MAX_NULL_WINS, SAFE_RUST_INDEX,
+                 ADD_SATURATING, SUB_SATURATING, MUL_SATURATING, DIV_SATURATING,
+                 MUL_INTERVAL_SATURATING, DIV_INTERVAL_SATURATING -> true;
         };
     }
 
