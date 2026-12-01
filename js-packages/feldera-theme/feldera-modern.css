@@ -326,13 +326,11 @@
 
   /* Neutrals for the tinted page: an almost white, neutral grey page, white
      tables, editors, panels and form controls on it, a plain grey for tab bars and
-     toolbars, a plain grey without the tint for a highlighted row or chip, and the 1px
-     line of borders and dividers. Tailwind turns them into utilities such as `bg-page`,
-     `bg-toolbar`, `bg-row-highlight` and `border-line`. Hovers use `.hover-bg`, see
-     `hover.css`. */
+     toolbars, and the 1px line of borders and dividers. Tailwind turns them into
+     utilities such as `bg-page`, `bg-toolbar` and `border-line`. Hovers use `.hover-bg`,
+     see `hover.css`. */
   --color-page: #fafbf9;
   --color-toolbar: #f5f5f5;
-  --color-row-highlight: #f5f5f5;
   --color-line: #e2e5de;
   /* Cards set into a panel, such as the Runtime tab's charts and tables: a step darker
      than the white panel, as dark mode sets them a step darker than its grey panel. */
@@ -418,7 +416,6 @@
   --color-status-error-pip: #f0706a;
   --color-page: var(--color-dark);
   --color-toolbar: #222222;
-  --color-row-highlight: var(--color-surface-950);
   --color-line: rgb(255 255 255 / 0.1);
   --color-inset: var(--color-dark);
   --color-chart-line: #a9bab2;

@@ -1,5 +1,5 @@
 /**
- * Measures how much the hover changes the brightness of each interactive element.
+ * Measures how much the mouse pointer hover changes the brightness of each interactive element.
  *
  * The test renders buttons, the TabsPanel tabs, the pipelines sidebar list and the
  * pipelines table, the header, the Start button and the runtime Update button (see
