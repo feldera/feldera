@@ -253,58 +253,68 @@ fn restart_skips_a_commit_whose_reply_was_lost() {
     );
 }
 
+/// Two producers with the same `transactional.id` fence each other, and each
+/// one replaces its producer as a restart would, so neither stops. The
+/// topic still holds each transaction once: the fenced producer commits
+/// transaction 0 again, and the other one then finds it committed and skips
+/// it.
 #[test]
-fn a_replacement_producer_keeps_ownership_after_fencing() {
+fn fenced_producers_recover_and_commit_each_transaction_once() {
     let topic = "ft_recovery_real_fence";
     let _topics = KafkaResources::create_topics(&[(topic, 1)]);
     let proxy = BrokerProxy::new(default_redpanda_server());
-    let (mut old, callbacks) = endpoint(topic, &proxy, 60_000, 60_000);
+    let (mut old, old_callbacks) = endpoint(topic, &proxy, 60_000, 60_000);
     old.batch_start(0, OutputBatchType::Delta).unwrap();
-    old.push_buffer(b"must be aborted").unwrap();
+    old.push_buffer(b"first copy").unwrap();
     wait(
-        || callbacks.metric("kafka_output_delivered_messages_total") == 1.0,
+        || old_callbacks.metric("kafka_output_delivered_messages_total") == 1.0,
         30_000,
     )
     .unwrap();
-    let (mut replacement, _) = endpoint(topic, &proxy, 60_000, 60_000);
-    let worker = BatchWorker::new(old);
-    wait(
-        || callbacks.errors().iter().any(|(fatal, ..)| *fatal),
-        30_000,
-    )
-    .unwrap();
+    // This fences `old` and aborts its transaction.
+    let (mut new, new_callbacks) = endpoint(topic, &proxy, 60_000, 60_000);
+    let (result, _old) = BatchWorker::new(old).finish();
+    result.expect("the fenced producer must be replaced");
+    for callbacks in [&old_callbacks, &new_callbacks] {
+        assert!(
+            !callbacks.errors().iter().any(|(fatal, ..)| *fatal),
+            "{:?}",
+            callbacks.errors()
+        );
+    }
+
+    // `old` took the `transactional.id` back and committed transaction 0, so
+    // `new` replaces its producer and skips it.
+    new.batch_start(0, OutputBatchType::Delta).unwrap();
+    new.push_buffer(b"second copy").unwrap();
+    new.batch_end().unwrap();
+    assert_eq!(new.next_transaction, 1);
+    new.batch_start(1, OutputBatchType::Delta).unwrap();
+    new.push_buffer(b"transaction 1").unwrap();
+    new.batch_end().unwrap();
     assert!(
-        worker
-            .finished
-            .recv_timeout(Duration::from_millis(200))
-            .is_err()
+        !new_callbacks.errors().iter().any(|(fatal, ..)| *fatal),
+        "{:?}",
+        new_callbacks.errors()
     );
-    replacement.batch_start(0, OutputBatchType::Delta).unwrap();
-    replacement.push_buffer(b"new owner").unwrap();
-    replacement.batch_end().unwrap();
-    worker.shutdown.cancel();
-    let (result, _) = worker.finish();
-    assert!(result.is_err());
-    replacement.batch_start(1, OutputBatchType::Delta).unwrap();
-    replacement.push_buffer(b"still the owner").unwrap();
-    replacement.batch_end().unwrap();
+
     let messages = committed(topic, 1);
-    assert_eq!(messages.len(), 2);
+    let payloads = messages
+        .iter()
+        .map(|message| message.payload.as_deref().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(
-        messages[0].payload.as_deref(),
-        Some(b"new owner".as_slice())
-    );
-    assert_eq!(
-        messages[1].payload.as_deref(),
-        Some(b"still the owner".as_slice())
+        payloads,
+        [b"first copy".as_slice(), b"transaction 1".as_slice()]
     );
 }
 
-/// Redpanda can fence a producer after expiring its transaction. A fatal
-/// outcome must retain the batch and require a restart, just like fencing by
-/// another producer; guessing that it is safe to reclaim ownership is unsafe.
+/// The broker can fence a producer after it expires the producer's
+/// transaction. The sink then replaces the producer, as a restart would, and
+/// commits exactly one copy without a fatal error (issue #8151). A broker
+/// that permits an abort and a replay after the expiry gives the same result.
 #[test]
-fn a_broker_timeout_keeps_uncommitted_output_until_restart() {
+fn a_broker_timeout_recovers_without_a_restart() {
     let topic = "ft_recovery_expired_transaction";
     let _topics = KafkaResources::create_topics(&[(topic, 1)]);
     let proxy = BrokerProxy::new(default_redpanda_server());
@@ -329,46 +339,37 @@ fn a_broker_timeout_keeps_uncommitted_output_until_restart() {
     .unwrap();
     let worker = BatchWorker::new(output);
     proxy.reconnect();
-    // A broker may permit abort/replay after expiry or require a restart by
-    // returning a fatal fence. Both must leave exactly one committed copy.
     wait(
         || {
             worker.handle.as_ref().unwrap().is_finished()
                 || callbacks.errors().iter().any(|(fatal, ..)| *fatal)
         },
-        30_000,
+        60_000,
     )
     .unwrap();
-    if callbacks.errors().iter().any(|(fatal, ..)| *fatal) {
-        assert!(
-            worker
-                .finished
-                .recv_timeout(Duration::from_millis(200))
-                .is_err()
-        );
-        worker.shutdown.cancel();
-        let (result, output) = worker.finish();
-        assert!(result.is_err());
-        assert_eq!(output.spool.len(), 2);
-        drop(output);
-        let (mut output, _) = endpoint(topic, &proxy, 60_000, 60_000);
-        assert_eq!(output.next_transaction, 0);
-        output.batch_start(0, OutputBatchType::Delta).unwrap();
-        output.push_buffer(b"before outage").unwrap();
-        output.push_buffer(b"during outage").unwrap();
-        output.batch_end().unwrap();
-    } else {
-        let (result, _) = worker.finish();
-        result.unwrap();
-    }
-    let messages = committed(topic, 1);
-    assert_eq!(messages.len(), 2);
-    assert_eq!(
-        messages[0].payload.as_deref(),
-        Some(b"before outage".as_slice())
+    assert!(
+        !callbacks.errors().iter().any(|(fatal, ..)| *fatal),
+        "{:?}",
+        callbacks.errors()
     );
+    let (result, mut output) = worker.finish();
+    result.unwrap();
+    assert!(output.spool.is_empty());
+    output.batch_start(1, OutputBatchType::Delta).unwrap();
+    output.push_buffer(b"after outage").unwrap();
+    output.batch_end().unwrap();
+
+    let messages = committed(topic, 1);
+    let payloads = messages
+        .iter()
+        .map(|message| message.payload.as_deref().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(
-        messages[1].payload.as_deref(),
-        Some(b"during outage".as_slice())
+        payloads,
+        [
+            b"before outage".as_slice(),
+            b"during outage".as_slice(),
+            b"after outage".as_slice()
+        ]
     );
 }

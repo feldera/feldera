@@ -174,19 +174,41 @@ The connector reports unhealthy while it retries, aborts, or replays, and
 while a push waits for room in a full producer queue for more than 5 seconds.
 It reports healthy again after the next successful commit.
 
-A fatal producer error, or a transaction error whose recovery action is unknown,
-is reported as a fatal connector error. One example is a fenced producer.
-Kafka fences a transactional producer when another producer starts with the
-same `transactional.id` (here the topic name): the broker then refuses all
-further writes from the older producer, so that only one instance can commit.
-The connector stops the pipeline's output thread and holds it until the
-pipeline is stopped: it never recreates a fenced producer,
-because that could fence the instance that owns the topic now. A broker can
-also fence a producer after its transaction expires during a long outage;
-that case requires a pipeline restart too. Fix the broker
-or deployment problem and restart the pipeline. On restart the connector reads
-the last committed position from the topic and skips the transactions that
-were already committed.
+A fatal producer error makes the connector do what a pipeline restart does,
+without stopping the pipeline. It retries each of these steps with backoff
+until it succeeds:
+
+1. It creates a new producer and initializes its transactions. This fences any
+   other producer with the same `transactional.id` (here the topic name) and
+   aborts that producer's open transaction.
+2. It reads the last committed position from the topic again.
+3. If the topic does not have the open transaction yet, it sends the
+   transaction again and commits. If another producer already committed the
+   transaction, it skips the transaction, so that the transaction is not
+   written twice.
+
+It reports a connector error for each replacement. The usual fatal error is a
+fenced producer, which has two causes that the client reports with the same
+error. The report uses the transaction's age to name the probable cause:
+
+| Transaction open for | Probable cause | What to do |
+|---|---|---|
+| `transaction.timeout.ms` or more | The broker expired the transaction, for example during an outage. | Raise `transaction.timeout.ms` in the producer options, up to the broker's `transaction.max.timeout.ms`. |
+| Less than `transaction.timeout.ms` | Another producer started with the same `transactional.id`. | Make sure that only one pipeline writes to the topic. See below. |
+
+The other producer can be an old instance of the same pipeline that still
+runs, for example after a failover. That is safe: both instances write the
+same output, and each transaction is committed once. If the other producer is
+a different pipeline, the two pipelines keep fencing each other. Each one
+skips the transactions that the other committed, so the topic gets a mix of
+the output of both pipelines. The connector reports this in its errors, but
+it does not stop.
+
+A transaction error whose recovery action is unknown is reported as a fatal
+connector error. The connector then stops the pipeline's output thread and
+holds it until the pipeline is stopped. Fix the problem and restart the
+pipeline. On restart the connector reads the last committed position from the
+topic and skips the transactions that were already committed.
 
 Commit and abort calls wait at most 10 seconds at a time. Shutdown is checked
 between calls, during retry backoff, and before each record sent during replay.

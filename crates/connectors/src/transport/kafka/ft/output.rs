@@ -84,6 +84,10 @@ const REFUSAL_REPORT_DELAY: Duration = Duration::from_secs(5);
 /// `transaction.timeout.ms` when the configuration does not set it.
 const DEFAULT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// What two producers with the same `transactional.id` do to the topic, for
+/// the reports of [`KafkaOutputEndpoint::replace_producer`].
+const TWO_WRITERS: &str = "if the other producer is an old instance of this pipeline that still runs, this is safe, because both write the same output and each transaction is committed once; if it is a different pipeline, the two pipelines keep fencing each other, each one skips the transactions that the other committed, and the topic gets a mix of the output of both; make sure that only one pipeline writes to this topic";
+
 /// Metrics of the exactly-once sink: the shared Kafka output metrics plus the
 /// transaction recovery counters.
 #[derive(Default)]
@@ -165,13 +169,13 @@ enum SendOutcome {
     Sent,
     /// The open transaction cannot complete as it is: it is in an error
     /// state, or librdkafka refuses the whole topic for now, for example
-    /// after an authorization error. It must be aborted and replayed.
+    /// after an authorization error. It must be aborted and replayed. A
+    /// fatal producer error also goes here: the abort then fails with it, and
+    /// [`KafkaOutputEndpoint::drive`] decides what to do.
     NeedsAbort(KafkaError),
     /// librdkafka refused this record for a reason a retry cannot fix, for
     /// example its size.
     Refused(AnyError),
-    /// The producer is unusable.
-    Fatal(KafkaError),
     /// The pipeline is shutting down.
     Shutdown(AnyError),
 }
@@ -219,9 +223,6 @@ fn send_record(
         Ok(_) => SendOutcome::Sent,
         Err(error) if shutdown.is_cancelled() => SendOutcome::Shutdown(error),
         Err(error) => match error.downcast_ref::<SendError>().map(|e| &e.error) {
-            Some(KafkaError::MessageProduction(RDKafkaErrorCode::Fatal)) => {
-                SendOutcome::Fatal(KafkaError::MessageProduction(RDKafkaErrorCode::Fatal))
-            }
             // A refusal that is about this record alone. Every other produce
             // error is about the transaction or the topic: librdkafka keeps
             // a topic's last permanent error until the next metadata refresh
@@ -310,6 +311,10 @@ impl OutputPosition {
 
 pub struct KafkaOutputEndpoint {
     kafka_producer: ThreadedProducer<DataProducerContext>,
+    /// The connector and client configuration, to replace a fenced producer.
+    /// See [`Self::replace_producer`].
+    config: KafkaOutputConfig,
+    common: CommonConfig,
     topic: String,
     /// Headers from the connector configuration, added to every record.
     configured_headers: Vec<(String, Option<Vec<u8>>)>,
@@ -446,10 +451,8 @@ impl KafkaOutputEndpoint {
         // mutual exclusion with other instances of ourselves and any other
         // producers cooperating with us by using the same `transactional.id`.
         let metrics = Arc::new(KafkaFtOutputMetrics::default());
-        let context = DataProducerContext::new(&config, metrics.clone(), redactor.clone())?;
         let kafka_producer =
-            ThreadedProducer::from_config_and_context(&common.producer_config, context)
-                .map_err(producer_creation_error)?;
+            Self::create_producer(&config, &common, metrics.clone(), redactor.clone())?;
         kafka_producer
             .context()
             .deferred_logging
@@ -464,6 +467,8 @@ impl KafkaOutputEndpoint {
 
         Ok(Self {
             kafka_producer,
+            config: config.clone(),
+            common,
             topic: config.topic.clone(),
             configured_headers: config
                 .headers
@@ -492,8 +497,199 @@ impl KafkaOutputEndpoint {
         })
     }
 
+    /// Creates a producer for the sink, without `init_transactions`.
+    fn create_producer(
+        config: &KafkaOutputConfig,
+        common: &CommonConfig,
+        metrics: Arc<KafkaFtOutputMetrics>,
+        redactor: Arc<SecretRedactor>,
+    ) -> AnyResult<ThreadedProducer<DataProducerContext>> {
+        let context = DataProducerContext::new(config, metrics, redactor)?;
+        ThreadedProducer::from_config_and_context(&common.producer_config, context)
+            .map_err(producer_creation_error)
+    }
+
     fn context(&self) -> &DataProducerContext {
         self.kafka_producer.context()
+    }
+
+    /// True if the producer's fatal error is a fence: the broker refused the
+    /// producer's epoch.
+    fn is_fenced(&self) -> bool {
+        matches!(
+            self.kafka_producer.client().fatal_error(),
+            Some((
+                RDKafkaErrorCode::Fenced
+                    | RDKafkaErrorCode::ProducerFenced
+                    | RDKafkaErrorCode::InvalidProducerEpoch,
+                _
+            ))
+        )
+    }
+
+    /// Why the producer failed fatally, and what to do to prevent it, for
+    /// the report of [`Self::replace_producer`].
+    fn fatal_hint(&self, attempt: Duration) -> String {
+        if !self.is_fenced() {
+            return "check the broker logs and the producer's permissions".to_owned();
+        }
+        // A broker that expires a transaction gives the producer a new
+        // epoch, and librdkafka reports that as the same fence as a second
+        // producer with the same `transactional.id`.
+        if attempt >= self.transaction_timeout {
+            format!(
+                "the transaction was open for {attempt:.0?}, longer than transaction.timeout.ms ({:?}), so the broker probably expired it; to prevent this, raise transaction.timeout.ms in the connector's producer options, up to the broker's transaction.max.timeout.ms",
+                self.transaction_timeout
+            )
+        } else {
+            format!(
+                "the transaction was open for {attempt:.0?}, shorter than transaction.timeout.ms ({:?}), so another producer with transactional.id '{}' probably fenced this one; {TWO_WRITERS}",
+                self.transaction_timeout, self.topic
+            )
+        }
+    }
+
+    /// Replaces a producer that failed fatally, for example because it was
+    /// fenced, the same way a restart does, and retries until it succeeds or
+    /// the pipeline shuts down:
+    ///
+    /// 1. A new producer calls `init_transactions`, which fences any other
+    ///    producer with the same `transactional.id` and aborts its open
+    ///    transaction.
+    /// 2. The sink reads the last committed transaction from the topic again.
+    ///
+    /// Returns `Ok(true)` when the caller must begin a new transaction and
+    /// replay the spool. Returns `Ok(false)` when another producer already
+    /// committed `transaction`: then the sink skips it, as a restart would,
+    /// so that it is not written twice.
+    fn replace_producer(&mut self, transaction: u64, what: &str) -> AnyResult<bool> {
+        let attempt = self.attempt_started.elapsed();
+        let description = format!(
+            "{what}; replacing the producer as a restart would; {}",
+            self.fatal_hint(attempt)
+        );
+        let redactor = self.context().redactor.clone();
+        warn!("{}", redactor.redact(&description));
+        self.context().report_unhealthy(&description);
+        let callbacks = self.context().callbacks.read().unwrap().clone();
+        if let Some(cb) = &callbacks {
+            cb.report_diagnostic(
+                false,
+                ConnectorDiagnostic::from_anyhow(anyhow!("{description}"), &redactor),
+                Some("kafka_ft_producer_replaced"),
+            );
+        }
+
+        let mut backoff = MIN_BACKOFF;
+        let mut producer = None;
+        loop {
+            if self.shutdown.is_cancelled() {
+                bail!(
+                    "gave up replacing the producer for Kafka topic '{}' because the pipeline is shutting down",
+                    self.topic
+                );
+            }
+            let new_producer = match producer.take() {
+                Some(producer) => producer,
+                None => {
+                    match Self::create_producer(
+                        &self.config,
+                        &self.common,
+                        self.metrics.clone(),
+                        redactor.clone(),
+                    ) {
+                        Ok(producer) => {
+                            *producer.context().callbacks.write().unwrap() = callbacks.clone();
+                            // The next commit reports the sink healthy again.
+                            producer.context().health.lock().unwrap().unhealthy = true;
+                            producer
+                        }
+                        Err(error) => {
+                            warn!(
+                                "{}",
+                                redactor.redact(&format!(
+                                    "cannot create a producer for Kafka topic '{}': {error:#}; retrying in {backoff:?}",
+                                    self.topic
+                                ))
+                            );
+                            self.wait(backoff);
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                            continue;
+                        }
+                    }
+                }
+            };
+            match new_producer.init_transactions(TRANSACTION_API_TIMEOUT) {
+                Ok(()) => {
+                    self.kafka_producer = new_producer;
+                    break;
+                }
+                Err(error) => {
+                    warn!(
+                        "{}",
+                        redactor.redact(&format!(
+                            "initializing the new producer for Kafka topic '{}' failed: {error}; retrying in {backoff:?}",
+                            self.topic
+                        ))
+                    );
+                    // A timeout can be resumed with the same producer. After
+                    // any other error, start over with a new one.
+                    if classify(&error) == ErrorClass::Retriable {
+                        producer = Some(new_producer);
+                    }
+                    self.wait(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+        }
+        self.abort_reason = None;
+
+        let mut backoff = MIN_BACKOFF;
+        let next_transaction = loop {
+            if self.shutdown.is_cancelled() {
+                bail!(
+                    "gave up reading Kafka topic '{}' after replacing its producer because the pipeline is shutting down",
+                    self.topic
+                );
+            }
+            match Self::read_next_transaction(
+                &self.common.seekable_consumer_config,
+                &self.config,
+                redactor.clone(),
+            ) {
+                Ok((_, next_transaction)) => break next_transaction,
+                Err(error) => {
+                    warn!(
+                        "{}",
+                        redactor.redact(&format!(
+                            "cannot read the last committed transaction from Kafka topic '{}': {error:#}; retrying in {backoff:?}",
+                            self.topic
+                        ))
+                    );
+                    self.wait(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+        };
+        self.next_transaction = max(self.next_transaction, next_transaction);
+        if next_transaction > transaction {
+            let description = format!(
+                "another producer with transactional.id '{}' committed transaction {transaction} for Kafka topic '{}', so this pipeline skips it, as a restart would, and drops its {} messages; {TWO_WRITERS}",
+                self.topic,
+                self.topic,
+                self.spool.len()
+            );
+            warn!("{}", redactor.redact(&description));
+            if let Some(cb) = &callbacks {
+                cb.report_diagnostic(
+                    false,
+                    ConnectorDiagnostic::from_anyhow(anyhow!("{description}"), &redactor),
+                    Some("kafka_ft_producer_replaced"),
+                );
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Sleeps for `duration`, or less if the pipeline shuts down.
@@ -511,9 +707,8 @@ impl KafkaOutputEndpoint {
     /// every later record of this view; this way the pipeline stalls behind
     /// the sink, and the error and the health status say why.
     ///
-    /// A fenced producer is never reinitialized: the instance that fenced it
-    /// owns the `transactional.id` now, and taking it back would fence that
-    /// one in turn.
+    /// A fatal producer error does not come here: the sink replaces the
+    /// producer instead. See [`Self::replace_producer`].
     fn fail_fatally<T>(&self, description: String) -> AnyResult<T> {
         error!("{}", self.context().redactor.redact(&description));
         self.context().report_fatal(&description);
@@ -524,13 +719,15 @@ impl KafkaOutputEndpoint {
     }
 
     /// Runs the commit loop from `phase` until the transaction is committed,
-    /// or begun when `phase` is `Begin { replay: false }`.
+    /// or begun when `phase` is `Begin { replay: false }`, or until another
+    /// producer turns out to have committed it, which moves
+    /// `next_transaction` past it.
     ///
     /// | Error | Action |
     /// |---|---|
     /// | retriable | repeat the call after a backoff |
     /// | abortable | abort, begin a new transaction, replay the spool, commit |
-    /// | fatal | report it and hold until shutdown |
+    /// | fatal, for example fenced | replace the producer as a restart would, then as abortable |
     /// | other | report a terminal error and hold until shutdown |
     fn drive(&mut self, transaction: u64, mut phase: Phase) -> AnyResult<()> {
         // A loop that only has to begin a transaction has nothing to replay
@@ -625,10 +822,13 @@ impl KafkaOutputEndpoint {
                             phase = Phase::Abort;
                         }
                         ErrorClass::Fatal => {
-                            return self.fail_fatally(format!(
-                                "{what}; the producer is unusable, for example because another pipeline instance with transactional.id '{}' fenced it; fix the broker or deployment problem and restart the pipeline",
-                                self.topic
-                            ));
+                            if !self.replace_producer(transaction, &what)? {
+                                self.context().report_healthy();
+                                return Ok(());
+                            }
+                            phase = Phase::Begin {
+                                replay: replay_after_abort,
+                            };
                         }
                         ErrorClass::Terminal => {
                             return self.fail_fatally(format!(
@@ -746,9 +946,6 @@ impl KafkaOutputEndpoint {
                 self.abort_reason = Some(error);
                 Ok(false)
             }
-            Some(SendOutcome::Fatal(error)) => self.fail_fatally(format!(
-                "sending to Kafka topic '{topic}' failed with a fatal producer error: {error}; fix the broker or deployment problem and restart the pipeline"
-            )),
             Some(SendOutcome::Shutdown(error)) => Err(error),
             Some(SendOutcome::Sent | SendOutcome::Refused(_)) => unreachable!(),
         }
@@ -938,12 +1135,6 @@ impl KafkaOutputEndpoint {
                     // A refused record is reported to the caller once, here,
                     // and is not kept: a replay would only refuse it again.
                     SendOutcome::Refused(error) => return Err(error),
-                    SendOutcome::Fatal(error) => {
-                        return self.fail_fatally(format!(
-                            "sending to Kafka topic '{}' failed with a fatal producer error: {error}; fix the broker or deployment problem and restart the pipeline",
-                            self.topic
-                        ));
-                    }
                     SendOutcome::Shutdown(error) => return Err(error),
                 }
             }
@@ -982,7 +1173,9 @@ impl KafkaOutputEndpoint {
                 Phase::Commit
             };
             self.drive(position.transaction, phase).map(|()| {
-                self.next_transaction = position.transaction + 1;
+                // A new producer can find that another producer committed
+                // later transactions.
+                self.next_transaction = max(self.next_transaction, position.transaction + 1);
             })
         } else {
             Ok(())
@@ -1257,14 +1450,21 @@ impl ClientContext for DataProducerContext {
             );
             return;
         }
-        let fatal = error
-            .rdkafka_error_code()
-            .is_some_and(|code| code == RDKafkaErrorCode::Fatal);
+        // librdkafka reports a fence as `Fenced` and other fatal errors as
+        // `Fatal`.
+        let fatal = matches!(
+            error.rdkafka_error_code(),
+            Some(RDKafkaErrorCode::Fatal | RDKafkaErrorCode::Fenced)
+        );
         if fatal {
-            self.report_fatal(&format!(
-                "Kafka producer for topic '{}' failed: {error}; {reason}; fix the broker or configuration error and restart the pipeline",
+            // The commit loop gets the same error from its next call and
+            // replaces the producer. See `KafkaOutputEndpoint::drive`.
+            let description = format!(
+                "Kafka producer for topic '{}' failed: {error}; {reason}",
                 self.topic
-            ));
+            );
+            warn!("{}", self.redactor.redact(&description));
+            self.report_unhealthy(&description);
         } else if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
             cb.report_diagnostic(
                 false,
