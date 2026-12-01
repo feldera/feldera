@@ -11,14 +11,17 @@
   let {
     filePath,
     onSubmit,
+    onTextChange,
     value = $bindable(),
     readOnlyMessage,
     disabled,
     refreshOnChange = true
   }: {
     filePath: string
-    // Absent for a read-only viewer; the Ctrl+S save shortcut then does nothing.
-    onSubmit?: (json: string) => Promise<void>
+    // Absent for a read-only viewer. Ctrl+S then does nothing.
+    onSubmit?: (json: string) => Promise<unknown>
+    /** Called on every change of the editor text. `value` updates only on Ctrl+S and blur. */
+    onTextChange?: (text: string) => void
     value?: string
     readOnlyMessage?: { value: string }
     disabled?: boolean
@@ -62,6 +65,14 @@
   $effect.pre(() => {
     const model = editor.getModel(modelUri) ?? editor.createModel(value ?? '', 'json', modelUri)
     currentModel = model
+  })
+
+  $effect(() => {
+    if (!onTextChange) {
+      return
+    }
+    const subscription = currentModel.onDidChangeContent(() => onTextChange(getValue()))
+    return () => subscription.dispose()
   })
 </script>
 

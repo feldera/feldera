@@ -178,4 +178,49 @@ describe('GenericDialog.svelte', () => {
       expect(onCancel).toHaveBeenCalledOnce()
     })
   })
+
+  describe('F. Action in progress', () => {
+    const inProgressContent = (inProgress: boolean, callback = vi.fn()) =>
+      makeContent({
+        onSuccess: { name: 'Save', callback, inProgress, 'data-testid': 'btn-dialog-success' }
+      })
+    const successButton = () => page.getByTestId('btn-dialog-success')
+    const hasSpinner = () => !!successButton().element().querySelector('svg')
+
+    it('ignores clicks while the action is in progress', async () => {
+      const callback = vi.fn()
+      await renderDialog(inProgressContent(true, callback))
+      await expect.element(successButton()).toHaveAttribute('aria-disabled', 'true')
+      clickButton(successButton())
+      expect(callback).not.toHaveBeenCalled()
+    })
+
+    it('shows the spinner only after 500 ms in progress', async () => {
+      await renderDialog(inProgressContent(true))
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      expect(hasSpinner()).toBe(false)
+      await expect.poll(hasSpinner, { timeout: 1000 }).toBe(true)
+    })
+
+    it('never shows the spinner for an action that ends within 500 ms', async () => {
+      const dialog = await renderDialog(inProgressContent(true))
+      let hadSpinner = false
+      const observer = new MutationObserver(() => (hadSpinner ||= hasSpinner()))
+      observer.observe(successButton().element(), { childList: true, subtree: true })
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      await dialog.rerender({ content: inProgressContent(false) })
+      // Wait past the 500 ms delay, so a timer that was not cleared would show the spinner.
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      observer.disconnect()
+      expect(hadSpinner).toBe(false)
+      await expect.element(successButton()).toHaveAttribute('aria-disabled', 'false')
+    })
+
+    it('removes the spinner when the action ends', async () => {
+      const dialog = await renderDialog(inProgressContent(true))
+      await expect.poll(hasSpinner, { timeout: 1000 }).toBe(true)
+      await dialog.rerender({ content: inProgressContent(false) })
+      await expect.poll(hasSpinner, { timeout: 1000 }).toBe(false)
+    })
+  })
 })

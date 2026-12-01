@@ -5,6 +5,8 @@ export type DialogAction = {
   callback: () => void | Promise<any>
   'data-testid'?: string
   disabledMessage?: string
+  /** Ignores clicks. After 500 ms, also shows a spinner in the button. */
+  inProgress?: boolean
 }
 
 export type GlobalDialogContent = {
