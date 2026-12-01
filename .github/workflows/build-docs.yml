@@ -27,10 +27,11 @@ jobs:
         run: |
           cp -r python/docs/_build/html docs.feldera.com/static/python
 
-      - name: Build Docusaurus
+      - name: Test and build Docusaurus
         working-directory: ./docs.feldera.com
         run: |
           yarn install --frozen-lockfile
+          yarn test:unit
           yarn build
 
       - name: Upload docs
