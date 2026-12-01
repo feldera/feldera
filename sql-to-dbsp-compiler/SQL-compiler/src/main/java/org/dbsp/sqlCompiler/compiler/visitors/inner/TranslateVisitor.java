@@ -4,8 +4,6 @@ import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
-import org.dbsp.util.IndentStream;
-import org.dbsp.util.IndentStreamBuilder;
 import org.dbsp.util.Logger;
 import org.dbsp.util.Utilities;
 
@@ -18,18 +16,14 @@ import java.util.Map;
 public class TranslateVisitor<T> extends InnerVisitor {
     static class TranslationMap<T> {
         /** Indexed by node id */
-        final Map<Long, T> translation;
-        // Only used for debugging
-        final Map<Long, IDBSPInnerNode> node;
+        Map<Long, T> translation;
 
         TranslationMap() {
             this.translation = new HashMap<>();
-            this.node = new HashMap<>();
         }
 
         public void putNew(IDBSPInnerNode node, T translation) {
             Utilities.putNew(this.translation, node.getId(), translation);
-            Utilities.putNew(this.node, node.getId(), node);
         }
 
         public void update(IDBSPInnerNode node, T translation) {
@@ -46,26 +40,8 @@ public class TranslateVisitor<T> extends InnerVisitor {
             return this.translation.get(node.getId());
         }
 
-        public String toString() {
-            IndentStream stream = new IndentStreamBuilder();
-            stream.append("[").increase();
-            for (Map.Entry<Long, T> e: this.translation.entrySet()) {
-                IDBSPInnerNode node = this.node.get(e.getKey());
-                stream.append(node)
-                        .append(" ")
-                        .append(node.getId())
-                        .append(" ")
-                        .append(node)
-                        .append("=>")
-                        .append(e.getValue().toString())
-                        .newline();
-            }
-            return stream.decrease().append("]").toString();
-        }
-
         public void clear() {
-            this.translation.clear();
-            this.node.clear();
+            this.translation = new HashMap<>();
         }
 
         public boolean containsKey(IDBSPInnerNode node) {
