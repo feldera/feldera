@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import Oas from "oas";
 import oasToSnippet from "@readme/oas-to-snippet";
 
@@ -44,17 +45,14 @@ function buildRequestValues(operation) {
   };
 }
 
-function main() {
-  const [inputPath, outputPath] = process.argv.slice(2);
-  if (!inputPath || !outputPath) {
-    throw new Error("usage: add-code-samples.mjs <input openapi.json> <output openapi.json>");
-  }
+// Returns a copy of `spec` with `x-codeSamples` on every operation.
+export function addCodeSamples(spec) {
+  const specWithSamples = structuredClone(spec);
+  const oas = new Oas({ ...specWithSamples, servers: [{ url: SERVER_URL }] });
+  const securitySchemeNames = Object.keys(specWithSamples.components?.securitySchemes ?? {});
+  const auth = Object.fromEntries(securitySchemeNames.map((name) => [name, API_KEY_PLACEHOLDER]));
 
-  const spec = JSON.parse(fs.readFileSync(inputPath, "utf8"));
-  const oas = new Oas({ ...spec, servers: [{ url: SERVER_URL }] });
-  const auth = Object.fromEntries(Object.keys(spec.components?.securitySchemes ?? {}).map((name) => [name, API_KEY_PLACEHOLDER]));
-
-  for (const [urlPath, pathItem] of Object.entries(spec.paths)) {
+  for (const [urlPath, pathItem] of Object.entries(specWithSamples.paths ?? {})) {
     for (const method of Object.keys(pathItem).filter((key) => HTTP_METHODS.has(key))) {
       const operation = oas.operation(urlPath, method);
       const values = buildRequestValues(operation);
@@ -66,9 +64,21 @@ function main() {
       }));
     }
   }
-
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, JSON.stringify(spec, null, 2));
+  return specWithSamples;
 }
 
-main();
+function main() {
+  const [inputPath, outputPath] = process.argv.slice(2);
+  if (!inputPath || !outputPath) {
+    throw new Error("usage: add-code-samples.mjs <input openapi.json> <output openapi.json>");
+  }
+
+  const spec = JSON.parse(fs.readFileSync(inputPath, "utf8"));
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.writeFileSync(outputPath, JSON.stringify(addCodeSamples(spec), null, 2));
+}
+
+// Run only as a command, not when a test imports this module.
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}
