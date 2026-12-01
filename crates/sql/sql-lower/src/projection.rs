@@ -80,10 +80,13 @@ pub(super) fn view_expression_warnings(
     let mut visited = std::collections::HashSet::new();
     while let Some((relation, inputs_done)) = pending.pop() {
         if inputs_done {
+            let [input] = program.producers.relations[relation as usize].inputs.as_slice() else {
+                return Err(Error("projection or filter requires one input".into()));
+            };
             expression_warnings(
                 program,
                 expressions(program, relation)?,
-                program.producers.relations[relation as usize].row,
+                program.producers.relations[*input as usize].row,
                 context,
                 precision_warnings,
                 messages,

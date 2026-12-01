@@ -1,6 +1,7 @@
 package org.dbsp.sqlCompiler.compiler.frontend.calciteObject;
 
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.rel2sql.SqlImplementor;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexCall;
@@ -38,12 +39,14 @@ public class CalciteRexNode extends CalciteObject {
     @Override
     public String toString() {
         try {
+            RelNode input = this.context instanceof Project project
+                    ? project.getInput() : this.context;
             SqlImplementor.Context context = new SqlImplementor.SimpleContext(
                     CalciteRelNode.DIALECT,
                     i -> {
                         String colName;
-                        if (this.context != null) {
-                            RelDataTypeField field = this.context.getRowType().getFieldList().get(i);
+                        if (input != null) {
+                            RelDataTypeField field = input.getRowType().getFieldList().get(i);
                             colName = field.getName();
                         } else {
                             colName = "<col>";

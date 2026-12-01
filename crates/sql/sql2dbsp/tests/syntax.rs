@@ -1531,7 +1531,7 @@ fn map_membership_coerces_map_keys_and_reports_null_lookups() {
     assert_eq!(warning["type"], "unnecessary function call");
     assert_eq!(
         warning["message"],
-        "MAP_CONTAINS_KEY(`member`, NULL)#3: always returns NULL"
+        "MAP_CONTAINS_KEY(`m`, NULL)#3: always returns NULL"
     );
 }
 

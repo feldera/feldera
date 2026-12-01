@@ -27,6 +27,7 @@ import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.sqlCompiler.compiler.sql.tools.Change;
+import org.dbsp.sqlCompiler.compiler.sql.tools.DiagnosticAssertions;
 import org.dbsp.sqlCompiler.compiler.sql.tools.InputOutputChangeStream;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
@@ -43,10 +44,24 @@ import org.dbsp.util.Linq;
 import org.junit.Ignore;
 import org.junit.Test;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 public class ArrayTests extends BaseSQLTests {
+    @Test
+    public void projectedFilterWarningNamesItsInputColumn() {
+        var cc = this.getCC("""
+                CREATE TABLE t(id BIGINT NOT NULL, k INT NOT NULL);
+                CREATE VIEW v AS SELECT id FROM (SELECT id, CARDINALITY(ARRAY_COMPACT(ARRAY[k,k])) > 0 AS flag FROM t) s WHERE flag;""");
+        var warnings = cc.compiler.messages.messages.stream()
+                .filter(message -> message.errorType.equals("unnecessary function call"))
+                .map(message -> message.message)
+                .toList();
+        DiagnosticAssertions.assertListEquals(DiagnosticAssertions.Target.MESSAGE_BODY,
+                List.of("ARRAY_COMPACT(ARRAY[`k`, `k`])#2: no null elements in the array"), warnings);
+    }
+
     public DBSPCompiler compileQuery(String statements, String query) {
         DBSPCompiler compiler = this.testCompiler();
         compiler.submitStatementsForCompilation(statements);
