@@ -940,7 +940,11 @@ fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
            FROM history GROUP BY id HAVING NOT BOOL_OR(archived);
          CREATE LOCAL VIEW snapshot AS SELECT latest.id, latest.payload, active.lo, active.hi
            FROM latest JOIN active ON latest.id = active.id;
-         CREATE VIEW current_items AS SELECT payload FROM snapshot WHERE id IN (SELECT id FROM enabled);",
+         CREATE VIEW current_items AS SELECT payload FROM snapshot WHERE id IN (SELECT id FROM enabled);
+         CREATE TABLE items(k INT, x INT, y INT, discarded INT);
+         CREATE LOCAL VIEW selected_items AS SELECT items.* FROM items JOIN l ON items.k = l.k;
+         CREATE VIEW matching_x AS SELECT i.x FROM selected_items i JOIN t ON i.k = t.k;
+         CREATE VIEW matching_y AS SELECT i.y FROM selected_items i JOIN u ON i.k = u.k;",
     )
     .unwrap();
     for mode in ["--emit-native-bundle", "--emit-gen2"] {
@@ -984,6 +988,7 @@ fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
                 ("r", "z"),
                 ("history", "score"),
                 ("history", "stock"),
+                ("items", "discarded"),
             ],
             "{mode}"
         );

@@ -1,6 +1,7 @@
 //! Inline row projections before their single reader so that source column
 //! analysis can see through aliases and intermediate tuples.
 mod null_guards;
+pub(super) use null_guards::total_on_input;
 
 use crate::{
     compose_projection, is_map_projection,

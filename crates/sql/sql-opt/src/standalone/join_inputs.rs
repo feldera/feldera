@@ -70,13 +70,13 @@ pub(super) fn narrow(
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, Error> {
     let members = body_members(&circuit)?;
-    let readers = super::projection_readers(&circuit, &members)?;
+    let mut readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
     let mut forwarded = BTreeMap::<NodeId, OutputPort>::new();
     let mut at_slot = HashMap::<NodeId, Vec<NodeId>>::new();
-    for &(_, reader) in &members {
+    for &(body, reader) in &members {
         if plain_join(edit.node(reader)?.operator_kind()) {
-            let indexes = narrow_indexes(&mut edit, reader, &readers, next, warnings)?;
+            let indexes = narrow_indexes(&mut edit, body, reader, &mut readers, next, warnings)?;
             if !indexes.is_empty() {
                 at_slot.insert(reader, indexes);
             }
@@ -118,8 +118,14 @@ pub(super) fn narrow(
                 )?;
                 // Each projection changes the join at its own slot. Only the
                 // indexes that lose more columns move with this projection.
-                let mut operators =
-                    narrow_indexes(&mut edit, join_port.operator, &readers, next, warnings)?;
+                let mut operators = narrow_indexes(
+                    &mut edit,
+                    body,
+                    join_port.operator,
+                    &mut readers,
+                    next,
+                    warnings,
+                )?;
                 operators.push(join_port.operator);
                 at_slot.insert(reader, operators);
                 forwarded.insert(reader, join_port);
@@ -172,14 +178,15 @@ fn can_narrow_index(edit: &CircuitEditor, closure: NodeId) -> Result<bool, Error
 /// the narrowed index functions together with their rebound join closure.
 fn narrow_indexes(
     edit: &mut CircuitEditor,
+    body: NodeId,
     id: NodeId,
-    readers: &HashMap<NodeId, usize>,
+    readers: &mut HashMap<NodeId, usize>,
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Vec<NodeId>, Error> {
     let join = edit.node(id)?;
     let function = join.edge("function")?;
-    let inputs: Vec<_> = join.inputs().collect();
+    let mut inputs: Vec<_> = join.inputs().collect();
     let Some(paths) = live_parameter_field_paths(edit.circuit(), function)? else {
         return Ok(Vec::new());
     };
@@ -187,10 +194,19 @@ fn narrow_indexes(
     let mut functions = Vec::with_capacity(inputs.len());
     for input in &inputs {
         let index = edit.node(input.operator)?;
-        if index.operator_kind() != Some(Op::MapIndex) || readers.get(&input.operator) != Some(&1) {
+        if index.operator_kind() != Some(Op::MapIndex) {
             return Ok(Vec::new());
         }
         let closure = index.edge("function")?;
+        if readers[&input.operator] > 1 {
+            let source = index
+                .inputs()
+                .next()
+                .ok_or_else(|| Error::new("missing index input"))?;
+            if !super::map_inputs::total_on_input(edit, source.operator, closure)? {
+                return Ok(Vec::new());
+            }
+        }
         if !can_narrow_index(edit, closure)? {
             return Ok(Vec::new());
         }
@@ -211,7 +227,7 @@ fn narrow_indexes(
         return Ok(Vec::new());
     };
     let mut replacements = Vec::new();
-    for ((port, before), projection) in inputs.iter().zip(functions).zip(projections) {
+    for (slot, (before, projection)) in functions.into_iter().zip(projections).enumerate() {
         let Some(projection) = projection else {
             continue;
         };
@@ -222,12 +238,38 @@ fn narrow_indexes(
         };
         let body = edit.expression(edit.node(projected.into())?.edge("body")?)?;
         let output = edit.indexed_zset_from_pair(edit.expression_type(body)?)?;
-        replacements.push((port.operator, projected, output));
+        replacements.push((slot, projected, output));
     }
-    let indexes = replacements.iter().map(|(id, _, _)| *id).collect();
-    for (index, projected, output) in replacements {
-        edit.set_operator_field(index, "function", Field::Reference(projected.into()))?;
-        edit.set_operator_field(index, "outputType", Field::Reference(output.into()))?;
+    let mut indexes = Vec::with_capacity(replacements.len());
+    let mut copied = false;
+    for (slot, projected, output) in replacements {
+        let index = inputs[slot].operator;
+        let fields = [
+            ("outputType", Field::Reference(output.into())),
+            ("function", Field::Reference(projected.into())),
+        ];
+        if readers[&index] > 1 {
+            let source = edit
+                .node(index)?
+                .inputs()
+                .next()
+                .expect("validated index input");
+            let copy = edit.append_operator(body, index, Op::MapIndex, &[source], fields)?;
+            edit.copy_annotations(index, copy)?;
+            inputs[slot].operator = copy;
+            *readers.get_mut(&index).expect("counted join input") -= 1;
+            *readers.entry(source.operator).or_default() += 1;
+            readers.insert(copy, 1);
+            copied = true;
+        } else {
+            for (name, field) in fields {
+                edit.set_operator_field(index, name, field)?;
+            }
+        }
+        indexes.push(inputs[slot].operator);
+    }
+    if copied {
+        edit.rewire_inputs(id, &inputs)?;
     }
     edit.set_operator_field(id, "function", Field::Reference(reader.into()))?;
     Ok(indexes)

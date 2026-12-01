@@ -122,12 +122,27 @@ pub(super) fn trim_shared_join_filters(circuit: Circuit, next: &mut u64) -> Resu
 /// A projected membership or join key can expose unused columns in an earlier
 /// join. Visit its filter again after the downstream indexes have narrowed.
 pub(super) fn trim_join_filters(
-    mut circuit: Circuit,
+    circuit: Circuit,
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, Error> {
+    // Separate join indexes can read different columns past the same key
+    // filter. Push their union through the filter before narrowing the join.
+    let mut circuit = crate::replace_projections::share_columns(
+        circuit,
+        next,
+        Op::Filter,
+        |edit, filter, function| {
+            let Some(input) = edit.node(filter)?.inputs().next() else {
+                return Err(Error::new("missing filter input"));
+            };
+            Ok(edit.node(input.operator)?.operator_kind() == Some(Op::StreamJoin)
+                && super::map_inputs::total_on_input(edit, filter, function)?)
+        },
+    )?;
     loop {
-        let (trimmed, changed) = trim_filters_once(circuit, next, |kind, _| kind == Op::StreamJoin)?;
+        let (trimmed, changed) =
+            trim_filters_once(circuit, next, |kind, _| kind == Op::StreamJoin)?;
         if !changed {
             return Ok(trimmed);
         }
@@ -135,7 +150,7 @@ pub(super) fn trim_join_filters(
             trimmed,
             next,
             Op::StreamJoin,
-            super::map_inputs::total_projection,
+            |edit, _, function| super::map_inputs::total_projection(edit, function),
         )?;
         circuit = super::join_inputs::narrow(trimmed, next, warnings)?;
     }

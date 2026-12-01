@@ -280,7 +280,7 @@ pub(super) fn share_columns(
     circuit: Circuit,
     next: &mut u64,
     producer: Op,
-    can_move_reader: impl Fn(&CircuitEditor, NodeId) -> Result<bool, Error>,
+    can_move_reader: impl Fn(&CircuitEditor, NodeId, NodeId) -> Result<bool, Error>,
 ) -> Result<Circuit, Error> {
     let groups = crate::common_projections::row_projections(&circuit, producer)?;
     if groups.is_empty() {
@@ -291,7 +291,7 @@ pub(super) fn share_columns(
     'groups: for group in groups {
         for &reader in &group.readers {
             let function = edit.node(NodeId::Outer(reader))?.edge("function")?;
-            if !can_move_reader(&edit, function)? {
+            if !can_move_reader(&edit, NodeId::Outer(group.producer), function)? {
                 continue 'groups;
             }
         }

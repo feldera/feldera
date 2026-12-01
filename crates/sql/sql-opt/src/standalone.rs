@@ -77,7 +77,7 @@ fn narrow_snapshot_inputs(
         circuit,
         next,
         Op::StreamJoin,
-        map_inputs::total_projection,
+        |edit, _, function| map_inputs::total_projection(edit, function),
     )?;
     let circuit = map_inputs::split_reader_projections(circuit, next)?;
     let circuit = join_inputs::narrow(circuit, next, warnings)?;
@@ -169,7 +169,7 @@ fn project_filtered_inputs(
 ) -> Result<Circuit, Error> {
     let circuit = input_usage::trim_filters_after(circuit, next, &[Op::SourceMultiset])?;
     let circuit =
-        crate::replace_projections::share_columns(circuit, next, Op::SourceMultiset, |_, _| {
+        crate::replace_projections::share_columns(circuit, next, Op::SourceMultiset, |_, _, _| {
             Ok(true)
         })?;
     // Predicate pushdown can repeat a projection. Preserve errors in projections
