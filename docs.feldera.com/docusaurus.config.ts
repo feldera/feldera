@@ -2,15 +2,26 @@ import type { PrismTheme } from "prism-react-renderer";
 import type { Config } from "@docusaurus/types";
 import type * as Preset from "@docusaurus/preset-classic";
 import type * as Redocusaurus from "redocusaurus";
-import kebabCase from "lodash/kebabCase";
 import openapi from "../openapi.json";
+import oldApiPages from "./api-redirects.json";
 
-// Redirects the per-endpoint pages of docusaurus-plugin-openapi (/api/<summary in kebab case>)
-// to the endpoint anchors on the Redoc page.
-const apiRedirects = Object.values(openapi.paths)
-  .flatMap((ops) => Object.values(ops) as { operationId?: string; summary?: string }[])
-  .filter((op) => op.operationId)
-  .map((op) => ({ from: `/api/${kebabCase(op.summary)}`, to: `/api/#operation/${op.operationId}` }));
+// Redirects the old per-endpoint pages of docusaurus-plugin-openapi to the endpoint anchors on the
+// Redoc page. api-redirects.json maps each old page slug to an operationId. The plugin made the
+// slugs from the endpoint summaries, so the list is fixed: a later summary change must not move them.
+const operationIds = new Set(
+  Object.values(openapi.paths).flatMap((ops) => Object.values(ops).map((op: { operationId?: string }) => op.operationId)),
+);
+const unknownOperationIds = Object.values(oldApiPages).filter((id) => !operationIds.has(id));
+if (unknownOperationIds.length > 0) {
+  throw new Error(
+    `api-redirects.json names operations that are not in openapi.json: ${unknownOperationIds.join(", ")}. ` +
+      "Map the old slugs to the new operationId.",
+  );
+}
+const apiRedirects = Object.entries(oldApiPages).map(([slug, operationId]) => ({
+  from: `/api/${slug}`,
+  to: `/api/#operation/${operationId}`,
+}));
 
 // Code block theme: the website's dark code window. The colours come from
 // felderaDarkTheme (website2/src/utils/shiki-theme.mjs), mapped to Prism
@@ -189,193 +200,6 @@ const config: Config = {
           {
             from: "/use_cases",
             to: "/tutorials",
-          },
-          {
-            from: "/api/retrieve-authentication-provider-configuration",
-            to: "/api/#operation/get_config_authentication",
-          },
-          {
-            from: "/api/retrieve-general-configuration",
-            to: "/api/#operation/get_config",
-          },
-          {
-            from: "/api/retrieve-the-list-of-demos",
-            to: "/api/#operation/get_config_demos",
-          },
-          {
-            from: "/api/retrieve-current-session-information",
-            to: "/api/#operation/get_config_session",
-          },
-          {
-            from: "/api/retrieve-the-list-of-api-keys",
-            to: "/api/#operation/list_api_keys",
-          },
-          {
-            from: "/api/create-a-new-api-key",
-            to: "/api/#operation/post_api_key",
-          },
-          {
-            from: "/api/retrieve-an-api-key",
-            to: "/api/#operation/get_api_key",
-          },
-          {
-            from: "/api/delete-an-api-key",
-            to: "/api/#operation/delete_api_key",
-          },
-          {
-            from: "/api/get-health",
-            to: "/api/#operation/get_cluster_health",
-          },
-          {
-            from: "/api/retrieve-the-metrics-of-all-running-pipelines-belonging-to-this-tenant",
-            to: "/api/#operation/get_metrics",
-          },
-          {
-            from: "/api/retrieve-the-list-of-pipelines",
-            to: "/api/#operation/list_pipelines",
-          },
-          {
-            from: "/api/create-a-new-pipeline",
-            to: "/api/#operation/post_pipeline",
-          },
-          {
-            from: "/api/retrieve-a-pipeline",
-            to: "/api/#operation/get_pipeline",
-          },
-          {
-            from: "/api/fully-update-a-pipeline-if-it-already-exists-otherwise-create-a-new-pipeline",
-            to: "/api/#operation/put_pipeline",
-          },
-          {
-            from: "/api/delete-a-pipeline",
-            to: "/api/#operation/delete_pipeline",
-          },
-          {
-            from: "/api/partially-update-a-pipeline",
-            to: "/api/#operation/patch_pipeline",
-          },
-          {
-            from: "/api/clears-the-pipeline-storage-asynchronously",
-            to: "/api/#operation/post_pipeline_clear",
-          },
-          {
-            from: "/api/requests-the-pipeline-to-pause-which-it-will-do-asynchronously",
-            to: "/api/#operation/post_pipeline_pause",
-          },
-          {
-            from: "/api/requests-the-pipeline-to-resume-which-it-will-do-asynchronously",
-            to: "/api/#operation/post_pipeline_resume",
-          },
-          {
-            from: "/api/start-the-pipeline-asynchronously-by-updating-the-desired-status",
-            to: "/api/#operation/post_pipeline_start",
-          },
-          {
-            from: "/api/stop-the-pipeline-asynchronously-by-updating-the-desired-state",
-            to: "/api/#operation/post_pipeline_stop",
-          },
-          {
-            from: "/api/recompile-a-pipeline-with-the-feldera-runtime-version-included-in-the",
-            to: "/api/#operation/post_update_runtime",
-          },
-          {
-            from: "/api/requests-the-pipeline-to-activate-if-it-is-currently-in-standby-mode-which-it-will-do",
-            to: "/api/#operation/post_pipeline_activate",
-          },
-          {
-            from: "/api/approves-the-pipeline-to-proceed-with-bootstrapping",
-            to: "/api/#operation/post_pipeline_approve",
-          },
-          {
-            from: "/api/initiates-checkpoint-for-a-running-or-paused-pipeline",
-            to: "/api/#operation/checkpoint_pipeline",
-          },
-          {
-            from: "/api/syncs-latest-checkpoints-to-the-object-store-configured-in-pipeline-config",
-            to: "/api/#operation/sync_checkpoint",
-          },
-          {
-            from: "/api/retrieve-status-of-checkpoint-sync-activity-in-a-pipeline",
-            to: "/api/#operation/get_checkpoint_sync_status",
-          },
-          {
-            from: "/api/retrieve-status-of-checkpoint-activity-in-a-pipeline",
-            to: "/api/#operation/get_checkpoint_status",
-          },
-          {
-            from: [
-              "/api/retrieve-the-circuit-performance-profile-of-a-running-or-paused-pipeline",
-              "/api/get-performance-profile",
-            ],
-            to: "/api/#operation/get_pipeline_circuit_json_profile",
-          },
-          {
-            from: "/api/commit-the-current-transaction",
-            to: "/api/#operation/commit_transaction",
-          },
-          {
-            from: "/api/check-the-status-of-a-completion-token-returned-by-the-ingress-or-completion-token",
-            to: "/api/#operation/completion_status",
-          },
-          {
-            from: "/api/subscribe-to-a-stream-of-updates-from-a-sql-view-or-table",
-            to: "/api/#operation/http_output",
-          },
-          {
-            from: "/api/retrieve-the-heap-profile-of-a-running-or-paused-pipeline",
-            to: "/api/#operation/get_pipeline_heap_profile",
-          },
-          {
-            from: "/api/push-data-to-a-sql-table",
-            to: "/api/#operation/http_input",
-          },
-          {
-            from: "/api/retrieve-logs-of-a-pipeline-as-a-stream",
-            to: "/api/#operation/get_pipeline_logs",
-          },
-          {
-            from: "/api/retrieve-circuit-metrics-of-a-running-or-paused-pipeline",
-            to: "/api/#operation/get_pipeline_metrics",
-          },
-          {
-            from: "/api/execute-an-ad-hoc-sql-query-in-a-running-or-paused-pipeline",
-            to: "/api/#operation/pipeline_adhoc_sql",
-          },
-          {
-            from: "/api/start-a-transaction",
-            to: "/api/#operation/start_transaction",
-          },
-          {
-            from: "/api/retrieve-statistics-e-g-performance-counters-of-a-running-or-paused-pipeline",
-            to: "/api/#operation/get_pipeline_stats",
-          },
-          {
-            from: "/api/generate-a-support-bundle-for-a-pipeline",
-            to: "/api/#operation/get_pipeline_support_bundle",
-          },
-          {
-            from: "/api/generate-a-completion-token-for-an-input-connector",
-            to: "/api/#operation/completion_token",
-          },
-          {
-            from: "/api/retrieve-the-status-of-an-input-connector",
-            to: "/api/#operation/get_pipeline_input_connector_status",
-          },
-          {
-            from: "/api/start-resume-or-pause-the-input-connector",
-            to: "/api/#operation/post_pipeline_input_connector_action",
-          },
-          {
-            from: "/api/retrieve-time-series-for-statistics-of-a-running-or-paused-pipeline",
-            to: "/api/#operation/get_pipeline_time_series",
-          },
-          {
-            from: "/api/stream-time-series-for-statistics-of-a-running-or-paused-pipeline",
-            to: "/api/#operation/get_pipeline_time_series_stream",
-          },
-          {
-            from: "/api/retrieve-the-status-of-an-output-connector",
-            to: "/api/#operation/get_pipeline_output_connector_status",
           },
           {
             from: "/get-started/enterprise/kubernetes-guides/eks/ingress",

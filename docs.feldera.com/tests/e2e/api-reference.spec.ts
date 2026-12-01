@@ -5,8 +5,15 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 const SIDEBAR = ".redoc-wrap .menu-content";
 const GROUP_ITEMS = `${SIDEBAR} li[depth="1"][data-item-id^="tag/"]`;
 
-async function openApiReference(page: Page, path = "/api/"): Promise<void> {
+// Opens a page and waits until React has hydrated it. The server-rendered page is visible before
+// that, but Redoc handles no scroll events and the links do full page loads.
+async function openPage(page: Page, path: string): Promise<void> {
   await page.goto(path);
+  await expect(page.locator("html")).toHaveAttribute("data-has-hydrated", "true");
+}
+
+async function openApiReference(page: Page, path = "/api/"): Promise<void> {
+  await openPage(page, path);
   await expect(page.locator(GROUP_ITEMS).first()).toBeVisible();
 }
 
@@ -26,19 +33,33 @@ function endpointScrollY(page: Page, operationId: string): Promise<number> {
   );
 }
 
+// Scrolls the page. Resolves after the scroll event and the next animation frame, so the
+// redoc-follow-active-item module has handled the event.
+function scrollPageTo(page: Page, top: number): Promise<void> {
+  return page.evaluate(
+    (top) =>
+      new Promise<void>((resolve) => {
+        const startY = window.scrollY;
+        window.addEventListener("scroll", () => requestAnimationFrame(() => resolve()), { once: true });
+        window.scrollTo(0, top);
+        // A scroll to the current position does not fire a scroll event.
+        if (window.scrollY === startY) resolve();
+      }),
+    top,
+  );
+}
+
 async function scrollToEndpoint(page: Page, operationId: string): Promise<void> {
-  const targetY = await endpointScrollY(page, operationId);
-  await page.evaluate((top) => window.scrollTo(0, top), targetY);
+  await scrollPageTo(page, await endpointScrollY(page, operationId));
 }
 
 // Scrolls in steps, as a reader does, so that every scroll event fires.
 async function scrollToEndpointInSteps(page: Page, operationId: string): Promise<void> {
   const targetY = await endpointScrollY(page, operationId);
   for (let y = 0; y < targetY; y += 600) {
-    await page.evaluate((top) => window.scrollTo(0, top), y);
-    await page.waitForTimeout(20);
+    await scrollPageTo(page, y);
   }
-  await page.evaluate((top) => window.scrollTo(0, top), targetY);
+  await scrollPageTo(page, targetY);
 }
 
 // A group with enough endpoints that its last ones are below the visible part of the sidebar.
@@ -111,8 +132,11 @@ test.describe("sidebar highlight", () => {
     const highlighted = page.locator(`${SIDEBAR} li[depth="2"] > label.active`).last();
     await expect(highlighted).toBeInViewport({ ratio: 1 });
     const navbarBottom = await page.locator(".navbar").evaluate((navbar) => navbar.getBoundingClientRect().bottom);
-    const highlightTop = await highlighted.evaluate((label) => label.getBoundingClientRect().top);
-    expect(highlightTop, "the highlighted endpoint is under the navbar").toBeGreaterThanOrEqual(navbarBottom);
+    await expect
+      .poll(() => highlighted.evaluate((label) => label.getBoundingClientRect().top), {
+        message: "the highlighted endpoint is under the navbar",
+      })
+      .toBeGreaterThanOrEqual(navbarBottom);
   });
 
   test("puts the anchor of an endpoint in the URL when the reader clicks it in the sidebar", async ({ page }) => {
@@ -141,15 +165,17 @@ test.describe("sidebar highlight", () => {
     await expect(highlighted).toBeInViewport();
 
     // Scroll only the sidebar back to its top, so that the highlighted endpoint moves out of view.
-    // A mouse wheel could also scroll the page.
-    await page.locator(SIDEBAR).evaluate((menu) => {
-      const scroller = Array.from(menu.querySelectorAll<HTMLElement>("*")).find((element) => element.scrollTop > 0);
-      scroller!.scrollTop = 0;
-    });
-    await expect(highlighted).not.toBeInViewport();
+    // A mouse wheel could also scroll the page. Then wait for the animation frame in which the
+    // module would scroll the sidebar back if it handled the scroll event of the sidebar.
     const pageScrollY = await page.evaluate(() => window.scrollY);
-
-    await page.waitForTimeout(500);
+    await page.locator(SIDEBAR).evaluate(
+      (menu) =>
+        new Promise<void>((resolve) => {
+          const scroller = Array.from(menu.querySelectorAll<HTMLElement>("*")).find((element) => element.scrollTop > 0)!;
+          scroller.addEventListener("scroll", () => requestAnimationFrame(() => resolve()), { once: true });
+          scroller.scrollTop = 0;
+        }),
+    );
 
     expect(await page.evaluate(() => window.scrollY)).toBe(pageScrollY);
     expect(await sidebarScrollPosition(page)).toBe(0);
@@ -177,7 +203,7 @@ test.describe("endpoint groups", () => {
   });
 
   test("shows the group tooltips after client-side navigation from a docs page", async ({ page }) => {
-    await page.goto("/pipelines/lifecycle");
+    await openPage(page, "/pipelines/lifecycle");
     const apiLink = page.locator('article a[href^="/api/#operation/"]').first();
     await apiLink.click();
     await expect(page.locator(GROUP_ITEMS).first()).toBeVisible();

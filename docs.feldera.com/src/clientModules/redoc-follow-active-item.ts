@@ -1,8 +1,10 @@
 // Keeps the highlighted endpoint visible in the sidebar of the REST API
 // reference (Redoc at /api/). Redoc highlights the endpoint that is in view,
 // but it does not scroll its sidebar. In a long group the highlight moves out
-// of view. On each page scroll, this module scrolls the sidebar by the smallest
-// distance that shows the highlighted item.
+// of view. On each page scroll and on each change of the highlight, this module
+// scrolls the sidebar by the smallest distance that shows the highlighted item.
+
+import type { ClientModule } from "@docusaurus/types";
 
 // Set to false to disable this module.
 const SHOULD_FOLLOW_ACTIVE_ITEM = true;
@@ -10,8 +12,7 @@ const SHOULD_FOLLOW_ACTIVE_ITEM = true;
 // Space to keep between the highlighted item and the edges of the sidebar.
 const EDGE_MARGIN_PX = 48;
 
-// Redoc can update the highlight after the scroll event, so check again when scrolling stops.
-const TRAILING_CHECK_DELAY_MS = 150;
+const MENU_SELECTOR = ".redoc-wrap .menu-content";
 
 function findScrollContainer(item: HTMLElement, menu: HTMLElement): HTMLElement | undefined {
   for (let el = item.parentElement; el && el !== menu; el = el.parentElement) {
@@ -20,13 +21,22 @@ function findScrollContainer(item: HTMLElement, menu: HTMLElement): HTMLElement 
   return undefined;
 }
 
-function revealActiveMenuItem(): void {
-  const menu = document.querySelector<HTMLElement>(".redoc-wrap .menu-content");
-  if (!menu) return;
-
+function findActiveMenuItem(menu: HTMLElement): HTMLElement | undefined {
   // Redoc marks both the group and the endpoint as active. The last match is the endpoint.
   const activeItems = menu.querySelectorAll<HTMLElement>("label.active");
-  const item = activeItems[activeItems.length - 1];
+  return activeItems[activeItems.length - 1];
+}
+
+// The highlighted item, if it is not in a collapsed group.
+function findRenderedActiveMenuItem(menu: HTMLElement): HTMLElement | undefined {
+  const item = findActiveMenuItem(menu);
+  return item && item.getClientRects().length > 0 ? item : undefined;
+}
+
+function revealActiveMenuItem(): void {
+  const menu = document.querySelector<HTMLElement>(MENU_SELECTOR);
+  if (!menu) return;
+  const item = findActiveMenuItem(menu);
   if (!item) return;
 
   const container = findScrollContainer(item, menu);
@@ -46,25 +56,42 @@ function revealActiveMenuItem(): void {
   }
 }
 
-if (typeof window !== "undefined" && SHOULD_FOLLOW_ACTIVE_ITEM) {
-  let isFrameScheduled = false;
-  let trailingCheck: number | undefined;
+let isFrameScheduled = false;
 
-  window.addEventListener(
-    "scroll",
-    () => {
-      if (!isFrameScheduled) {
-        isFrameScheduled = true;
-        requestAnimationFrame(() => {
-          isFrameScheduled = false;
-          revealActiveMenuItem();
-        });
-      }
-      window.clearTimeout(trailingCheck);
-      trailingCheck = window.setTimeout(revealActiveMenuItem, TRAILING_CHECK_DELAY_MS);
-    },
-    { passive: true },
-  );
+function scheduleReveal(): void {
+  if (isFrameScheduled) return;
+  isFrameScheduled = true;
+  requestAnimationFrame(() => {
+    isFrameScheduled = false;
+    revealActiveMenuItem();
+  });
 }
 
-export {};
+let highlightObserver: MutationObserver | undefined;
+
+if (typeof window !== "undefined" && SHOULD_FOLLOW_ACTIVE_ITEM) {
+  window.addEventListener("scroll", scheduleReveal, { passive: true });
+}
+
+const clientModule: ClientModule = {
+  onRouteDidUpdate() {
+    if (!SHOULD_FOLLOW_ACTIVE_ITEM) return;
+    highlightObserver?.disconnect();
+    const menu = document.querySelector<HTMLElement>(MENU_SELECTOR);
+    if (!menu) return;
+    // Redoc updates the highlight about 100 ms after the scroll event, so the reveal on scroll
+    // can see the old highlight. Reveal again when a new highlighted item appears in the sidebar.
+    // Redoc can highlight an endpoint in a collapsed group and expand the group a moment later.
+    // Other class changes, for example on the scrollbar, do not move the sidebar.
+    let renderedActiveItem = findRenderedActiveMenuItem(menu);
+    highlightObserver = new MutationObserver(() => {
+      const item = findRenderedActiveMenuItem(menu);
+      if (item === renderedActiveItem) return;
+      renderedActiveItem = item;
+      if (item) scheduleReveal();
+    });
+    highlightObserver.observe(menu, { subtree: true, childList: true, attributeFilter: ["class"] });
+  },
+};
+
+export default clientModule;
