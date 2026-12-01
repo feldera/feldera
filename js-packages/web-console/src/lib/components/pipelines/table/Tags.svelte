@@ -1,3 +1,9 @@
+<script lang="ts" module>
+  // One flag for all tag rows. It changes once, when the web font loads.
+  let areFontsLoaded = $state(false)
+  document.fonts?.ready.then(() => (areFontsLoaded = true))
+</script>
+
 <script lang="ts">
   import { partition } from 'common-lib/array'
   import { promisePool } from 'common-lib/promise'
@@ -22,7 +28,7 @@
     validateTag
   } from '#lib/functions/pipelines/tags.ts'
   import { patchPipeline } from '#lib/services/pipelineManager.ts'
-  import TagChip from './TagChip.svelte'
+  import TagChip, { fullChipWidth } from './TagChip.svelte'
 
   let {
     pipelineName,
@@ -147,9 +153,37 @@
     setTags([...tags.filter((t) => tagDisplayName(t) !== name), tag])
   }
 
-  // At most two tags fit in the row; the rest collapse into a "+N" chip.
+  // The row shows at most two tags, and only one when the second does not fit. The other tags
+  // collapse into a "+N" control. Only the last tag in the row can be cut with an ellipsis.
   const inlineTags = $derived(tags.slice(0, 2))
-  const overflowCount = $derived(Math.max(0, tags.length - 2))
+  // The least width of a cut chip: the dot, the padding, the border and a few letters.
+  const MIN_CUT_CHIP_WIDTH = 56
+  let shownCount = $state(2)
+  const visibleCount = $derived(Math.min(shownCount, inlineTags.length))
+  const overflowCount = $derived(tags.length - visibleCount)
+
+  let rowElement = $state<HTMLElement>()
+  let rowContentRect = $state<DOMRectReadOnly>()
+
+  // Show the second chip if the first chip fits in full and the second fits when cut.
+  $effect(() => {
+    const rowWidth = rowContentRect?.width
+    // The web font changes the chip widths, so measure the chips again when it loads.
+    void areFontsLoaded
+    if (!rowElement || rowWidth === undefined) {
+      return
+    }
+    // The row starts with the chips in the order of `inlineTags`, then the "+N" control.
+    const row = [...rowElement.children] as HTMLElement[]
+    const [firstWidth, secondWidth] = row.slice(0, inlineTags.length).map(fullChipWidth)
+    const gap = parseFloat(getComputedStyle(rowElement).columnGap)
+    const overflowWidth = tags.length > 2 ? gap + row[2].offsetWidth : 0
+    shownCount =
+      secondWidth !== undefined &&
+      firstWidth + gap + Math.min(secondWidth, MIN_CUT_CHIP_WIDTH) + overflowWidth <= rowWidth
+        ? 2
+        : 1
+  })
 
   let page = $state<'list' | 'create' | 'edit' | 'delete'>('list')
   let search = $state('')
@@ -292,7 +326,10 @@
 </script>
 
 {#if canEditTags.allowed}
-  <Popup>
+  <!-- The tag row spans the whole width of its container, to measure the room for the chips.
+       Clicks on the empty part of the row go through to the element under it, such as the
+       link of a table row. -->
+  <Popup wrapperClass="pointer-events-none">
     {#snippet trigger(toggle)}
       {@const open = () => {
         closeForm()
@@ -304,12 +341,12 @@
       {@render inlineTagRow(open)}
     {/snippet}
     {#snippet content()}
-      <!-- Grows with its content from 304px up to 380px; past that, long text (such as the
-           "Create new tag" button) is truncated. `grid-cols-1` lets the panels shrink
-           below their content width so the truncation can happen. -->
+      <!-- The popup grows with its content from 280px to 320px. Longer text, such as a tag
+           name or the "Create new tag" button, is cut with an ellipsis. `grid-cols-1` lets
+           the panels shrink below their content width, so that the text can be cut. -->
       <div
         transition:fade={{ duration: 100 }}
-        class="bg-white-dark absolute top-full left-0 z-30 mt-1 flex w-max max-w-[380px] min-w-[304px] flex-col overflow-hidden rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
+        class="bg-white-dark pointer-events-auto absolute top-full left-0 z-30 mt-1 flex w-max max-w-[320px] min-w-[280px] flex-col overflow-hidden rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
         <SlidingPanels
           class="grid-cols-1"
@@ -391,7 +428,7 @@
           <span class="text-sm font-medium">Delete tag</span>
         </div>
         <div class="flex flex-col gap-3 px-3 pb-3">
-          <p class="">
+          <p class="wrap-break-word">
             The tag “{tagDisplayName(editingTag ?? '')}” will be removed from
             {editingTagUsageCount}
             {editingTagUsageCount === 1 ? 'pipeline' : 'pipelines'} it's currently assigned to.
@@ -420,21 +457,35 @@
   button all open the popup); without it the row is static display only. -->
 {#snippet inlineTagRow(open?: () => void)}
   <!-- The row clips its overflow, so it reaches 8px left of the cell's content (and pads
-       that back) to keep the add button's hover background, which starts there, whole. -->
-  <div class="-ml-2 flex flex-nowrap items-center gap-1 overflow-hidden pl-2">
-    {#each inlineTags as tag (tag)}
-      <TagChip {tag} onclick={open}></TagChip>
+       that back) to keep the add button's hover background, which starts there, whole.
+       A chip that does not fit stays in the row as an invisible absolute element, to measure
+       its full width. The row is positioned, so it shows above the link of a table row. -->
+  <div
+    class="pointer-events-none relative -ml-2 flex flex-nowrap items-center gap-1 overflow-hidden pl-2"
+    bind:this={rowElement}
+    bind:contentRect={rowContentRect}
+  >
+    {#each inlineTags as tag, i (tag)}
+      <TagChip
+        {tag}
+        onclick={open}
+        class={i < visibleCount - 1
+          ? 'pointer-events-auto shrink-0'
+          : i === visibleCount - 1
+            ? 'pointer-events-auto min-w-0'
+            : 'invisible absolute'}
+      ></TagChip>
     {/each}
     {#if overflowCount > 0}
       {@const allTags = tags.map(tagDisplayName).join(', ')}
-      {@const base = 'px-1 text-sm text-surface-600-400'}
+      {@const base = 'pointer-events-auto shrink-0 px-1 text-sm text-surface-600-400'}
       <!-- Editable: a button that opens the popup, with a hover tooltip. Read-only:
         the same "+N" as a static span whose native title shows the full list. -->
       {#if open}
         <button class="{base} hover:text-surface-950-50" onclick={open} aria-label="Show all tags">
           +{overflowCount}
         </button>
-        <Tooltip placement="top" class="max-w-[240px] text-wrap">{allTags}</Tooltip>
+        <Tooltip placement="top" class="max-w-[240px] text-wrap wrap-break-word">{allTags}</Tooltip>
       {:else}
         <span class={base} title={allTags}>
           +{overflowCount}
@@ -445,7 +496,7 @@
       <!-- A quiet ghost button, so a column of untagged pipelines doesn't read as a column
         of boxes; it firms up while its row is hovered. -->
       <button
-        class="hover-bg -ml-2 flex h-6 items-center gap-1 rounded px-2 text-sm whitespace-nowrap text-surface-500 transition-colors group-hover:text-surface-800-200 hover:text-surface-950-50"
+        class="hover-bg pointer-events-auto -ml-2 flex h-6 items-center gap-1 rounded px-2 text-sm whitespace-nowrap text-surface-500 transition-colors group-hover:text-surface-800-200 hover:text-surface-950-50"
         onclick={open}
       >
         <span class="fd fd-plus text-[14px]"></span>
@@ -458,7 +509,7 @@
 {#snippet tagRow(tag: string, selected: boolean)}
   <div class="group/row hover-bg flex h-9 items-center rounded">
     <button
-      class="flex h-full flex-1 items-center gap-2 pl-3 text-left text-sm"
+      class="flex h-full min-w-0 flex-1 items-center gap-2 pl-3 text-left text-sm"
       onclick={() => toggleTag(tag)}
     >
       <input

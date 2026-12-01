@@ -2,6 +2,12 @@
   /** The CSS classes of a tag chip, for components that render their own chips. */
   export const tagChipClasses =
     'flex h-5 items-center gap-1.5 rounded border border-surface-200-800 px-2 text-sm whitespace-nowrap'
+
+  /** The width of a chip with its whole name, also while the chip cuts the name. */
+  export const fullChipWidth = (chip: HTMLElement) => {
+    const name = chip.querySelector('.truncate') as HTMLElement
+    return chip.getBoundingClientRect().width - name.clientWidth + name.scrollWidth
+  }
 </script>
 
 <script lang="ts">
