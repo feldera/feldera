@@ -49,6 +49,7 @@ import org.dbsp.util.NullPrintStream;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -144,7 +145,7 @@ public class CompilerMain {
         if (outputFile.isEmpty()) {
             outputStream = System.out;
         } else {
-            outputStream = new PrintStream(Files.newOutputStream(Paths.get(outputFile)));
+            outputStream = new PrintStream(new BufferedOutputStream(Files.newOutputStream(Paths.get(outputFile))));
         }
         return outputStream;
     }
