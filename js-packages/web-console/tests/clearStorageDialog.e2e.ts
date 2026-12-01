@@ -1,5 +1,10 @@
 import { expect, test } from '@playwright/test'
-import { postPipelineAction, putPipeline } from '#lib/services/pipelineManager.ts'
+import JSONbig from 'true-json-bigint'
+import {
+  getExtendedPipeline,
+  postPipelineAction,
+  putPipeline
+} from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
   TEST_COMPILATION_PROFILE,
@@ -31,8 +36,8 @@ async function startAndStopToCreateStorage() {
 }
 
 /** Intercept the next PATCH to return a storage-not-cleared error, then open
- *  the config dialog and click Apply. This triggers the clear-storage flow
- *  without needing to edit Monaco (which has unreliable value propagation). */
+ *  the config dialog, change `workers` and click Save. This triggers the
+ *  clear-storage flow. */
 async function triggerClearStorageDialog(page: import('@playwright/test').Page) {
   // Intercept the PATCH request to return a storage-not-cleared error.
   // This simulates what happens when the user changes workers/storage config
@@ -58,8 +63,21 @@ async function triggerClearStorageDialog(page: import('@playwright/test').Page) 
   await page.locator('button[aria-label="Pipeline actions"]').click()
   await expect(page.getByTestId('box-generic-dialog')).toBeVisible({ timeout: 5000 })
 
-  // Click Apply — the intercepted PATCH will return storage-not-cleared error
-  await page.getByRole('button', { name: 'Apply' }).click()
+  // Save is disabled until the config changes.
+  const { runtimeConfig } = await getExtendedPipeline(PIPELINE_NAME)
+  const changedRuntimeConfig = { ...runtimeConfig, workers: (runtimeConfig?.workers ?? 1) + 1 }
+  await page.getByTestId('box-generic-dialog').locator('.monaco-editor .view-line').first().click()
+  await page.keyboard.press('ControlOrMeta+a')
+  // Paste, because typed text gets auto-closed brackets and quotes from Monaco.
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.evaluate(
+    (text) => navigator.clipboard.writeText(text),
+    JSONbig.stringify(changedRuntimeConfig, undefined, '  ')
+  )
+  await page.keyboard.press('ControlOrMeta+v')
+
+  // The intercepted PATCH returns the storage-not-cleared error.
+  await page.getByRole('button', { name: 'Save' }).click()
 
   // Wait for clear storage confirm dialog
   await expect(page.getByTestId('box-clear-storage-confirm')).toBeVisible({ timeout: 10_000 })
@@ -127,8 +145,8 @@ test.describe('Clear storage dialog', () => {
     // Click "Back" to return to config dialog
     await page.getByTestId('btn-dialog-cancel').click()
 
-    // Should return to the config dialog (MultiJSONDialog with Apply button)
-    await expect(page.getByRole('button', { name: 'Apply' })).toBeVisible({ timeout: 5000 })
+    // Should return to the config dialog (MultiJSONDialog with Save button)
+    await expect(page.getByRole('button', { name: 'Save' })).toBeVisible({ timeout: 5000 })
     await expect(page.getByTestId('box-clear-storage-confirm')).not.toBeVisible()
   })
 })

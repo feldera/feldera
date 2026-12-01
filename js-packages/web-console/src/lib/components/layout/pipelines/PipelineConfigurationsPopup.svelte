@@ -29,9 +29,9 @@
   const { postPipelineAction } = getPipelineAction()
 
   // Read-only callers may still open the dialog to view the config, but the
-  // editors stay read-only and Apply is hidden (no `onApply`). Editing needs
+  // editors stay read-only and Save is hidden (no `onSave`). Editing needs
   // write:pipeline_config. When the caller can edit but the pipeline is busy,
-  // Apply shows disabled with the stop-the-pipeline hint.
+  // Save shows disabled with the stop-the-pipeline hint.
   const canEditConfig = usePermission('write:pipeline_config')
   const configDisabledMessage = $derived(
     canEditConfig.allowed
@@ -47,6 +47,11 @@
   let clearStorageError = $state('')
   let pendingPatch: Partial<Pipeline> | null = $state(null)
   let pendingJsonValues: Record<string, string> | null = $state(null)
+
+  const savedJsonValues = $derived({
+    runtimeConfig: JSONbig.stringify(pipeline.current.runtimeConfig, undefined, '  '),
+    programConfig: JSONbig.stringify(pipeline.current.programConfig, undefined, '  ')
+  })
 
   const goBackToConfig = () => {
     globalDialog.dialog = pipelineConfigurationsDialog
@@ -83,18 +88,17 @@
     }
   }
 
-  const applyConfig = async (json: Record<string, string>) => {
+  const saveConfig = async (json: Record<string, string>) => {
     let patch: Partial<Pipeline> = {}
     try {
       patch.runtimeConfig = JSONbig.parse(json.runtimeConfig)
       patch.programConfig = JSONbig.parse(json.programConfig)
     } catch (e) {
-      toastError('Applying pipeline config')(e as any)
+      toastError('Saving pipeline config')(e as any)
       throw e
     }
     try {
       await pipeline.patch(patch)
-      globalDialog.dialog = null
     } catch (e) {
       if (isStorageNotClearedError(e)) {
         toast.dismiss()
@@ -147,10 +151,8 @@
     disabledMessage={configDisabledMessage}
     title={`Configure ${pipeline.current.name} pipeline`}
     refreshOnChange={!pendingJsonValues}
-    values={pendingJsonValues ?? {
-      runtimeConfig: JSONbig.stringify(pipeline.current.runtimeConfig, undefined, '  '),
-      programConfig: JSONbig.stringify(pipeline.current.programConfig, undefined, '  ')
-    }}
+    values={pendingJsonValues ?? savedJsonValues}
+    savedValues={savedJsonValues}
     metadata={{
       runtimeConfig: {
         title: `Runtime configuration`,
@@ -165,7 +167,7 @@
         readOnlyMessage: configDisabledMessage
       }
     }}
-    onApply={canEditConfig.allowed ? applyConfig : undefined}
+    onSave={canEditConfig.allowed ? saveConfig : undefined}
   ></MultiJSONDialog>
 {/snippet}
 
