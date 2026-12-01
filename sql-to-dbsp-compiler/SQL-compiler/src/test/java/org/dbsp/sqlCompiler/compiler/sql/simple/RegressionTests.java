@@ -876,6 +876,28 @@ public class RegressionTests extends SqlIoTest {
     }
 
     @Test
+    public void illegalUserDefinedNames() {
+        // Names that would inject Rust code into the generated program
+        final String rule = " can contain only letters, digits, and '_', and must start with a letter or '_'";
+        this.statementsFailingInCompilation("""
+                CREATE FUNCTION "f() -> i32 { 0 } pub fn g"(x INT) RETURNS INT AS x + 1;""",
+                "Function name 'f() -> i32 { 0 } pub fn g'" + rule);
+        this.statementsFailingInCompilation("""
+                CREATE FUNCTION h("y: i32) { std::process::abort() } pub fn h2(x" INT) RETURNS INT AS 1;""",
+                "Parameter name 'y: i32) { std::process::abort() } pub fn h2(x'" + rule);
+        this.statementsFailingInCompilation("""
+                CREATE LINEAR AGGREGATE "a() {} pub fn b"(x INT) RETURNS INT;""",
+                "Aggregate name 'a() {} pub fn b'" + rule);
+        this.statementsFailingInCompilation("""
+                CREATE LINEAR AGGREGATE c("x: i32) {} pub fn d(y" INT) RETURNS INT;""",
+                "Parameter name 'x: i32) {} pub fn d(y'" + rule);
+        // A Rust keyword makes the generated Rust code fail to compile
+        this.statementsFailingInCompilation("""
+                CREATE FUNCTION f(type VARCHAR) RETURNS VARCHAR AS type;""",
+                "Parameter name 'type' is reserved in Rust");
+    }
+
+    @Test
     public void testUnnestWithOrdinality() {
         String sql = """
                 CREATE TABLE data

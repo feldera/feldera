@@ -397,6 +397,12 @@ including only wrapper functions that call the API of this crate in
   recommend users to use function names that are unlikely to
   match future additions, e.g., by using an unusual custom prefix.
 
+* The names of user-defined functions, user-defined aggregates, and
+  their parameters can contain only letters, digits, and `_`, and must
+  start with a letter or `_`.  These names cannot be `_` or a
+  [Rust keyword](https://doc.rust-lang.org/reference/keywords.html),
+  such as `type` or `loop`.
+
 * Polymorphic functions are not supported.  For example, in SQL the
   addition operation operates on any numeric types; such an operation
   cannot be implemented as a single user-defined function.
