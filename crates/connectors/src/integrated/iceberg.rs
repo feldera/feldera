@@ -48,12 +48,14 @@ struct Inner {
     records_written: Arc<AtomicU64>,
     /// Cancels writes, commits, and retry waits.
     shutdown: CancellationToken,
+    /// The error of the last batch given up, cleared when a later batch commits.
+    gave_up: std::sync::Mutex<Option<String>>,
     /// Uniqueness violations reported, for tests.
     #[cfg(any(test, feature = "testing"))]
     violations: AtomicU64,
-    /// The last health reported, for tests.
+    /// Every health reported, for tests.
     #[cfg(any(test, feature = "testing"))]
-    health: std::sync::Mutex<Option<ConnectorHealth>>,
+    health_log: std::sync::Mutex<Vec<ConnectorHealth>>,
 }
 
 pub struct IcebergOutputEndpoint {
@@ -169,10 +171,11 @@ impl IcebergOutputEndpoint {
             controller,
             records_written: Arc::new(AtomicU64::new(0)),
             shutdown,
+            gave_up: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             violations: AtomicU64::new(0),
             #[cfg(any(test, feature = "testing"))]
-            health: Default::default(),
+            health_log: Default::default(),
         });
         // add_output() has already been called, so the metrics slot exists.
         if let Some(controller) = inner.controller.upgrade() {
@@ -247,17 +250,34 @@ impl Inner {
     fn set_health(&self, health: ConnectorHealth) {
         #[cfg(any(test, feature = "testing"))]
         {
-            *self.health.lock().unwrap() = Some(health.clone());
+            self.health_log.lock().unwrap().push(health.clone());
         }
         if let Some(controller) = self.controller.upgrade() {
             controller.update_output_connector_health(self.endpoint_id, health);
         }
     }
 
-    /// Reports `e` as the endpoint's health until the next successful write or commit.
+    /// Healthy, unless a batch was given up after the last commit.
+    fn health(&self) -> ConnectorHealth {
+        match &*self.gave_up.lock().unwrap() {
+            Some(e) => ConnectorHealth::unhealthy(e),
+            None => ConnectorHealth::healthy(),
+        }
+    }
+
+    /// Unhealthy with `message`, after the error of a given-up batch: lost rows matter more.
+    fn retry_health(&self, message: &str) -> ConnectorHealth {
+        match &*self.gave_up.lock().unwrap() {
+            Some(e) => ConnectorHealth::unhealthy(&format!("{e}; {message}")),
+            None => ConnectorHealth::unhealthy(message),
+        }
+    }
+
+    /// Reports `e` as the endpoint's health until a later batch commits.
     fn give_up(&self, e: SinkError) -> anyhow::Error {
         let e = anyhow!("gave up the batch: {:#}", e.into_inner());
-        self.set_health(ConnectorHealth::unhealthy(&e.to_string()));
+        *self.gave_up.lock().unwrap() = Some(e.to_string());
+        self.set_health(self.health());
         e
     }
 
@@ -272,8 +292,8 @@ impl Inner {
         loop {
             match operation().await {
                 Ok(result) => {
-                    self.set_health(ConnectorHealth::healthy());
                     if retries > 0 {
+                        self.set_health(self.health());
                         info!(
                             "iceberg {}: {description} succeeded after {retries} retries",
                             self.endpoint_name
@@ -288,7 +308,7 @@ impl Inner {
                     let message = format!(
                         "{description} failed (attempt {retries}, retrying in {backoff:?}): {e:#}"
                     );
-                    self.set_health(ConnectorHealth::unhealthy(&message));
+                    self.set_health(self.retry_health(&message));
                     warn!("iceberg {}: {message}", self.endpoint_name);
                     sleep(backoff).await;
                     backoff = min(backoff * 2, MAX_BACKOFF);
@@ -341,6 +361,8 @@ impl Inner {
                 .await;
             match committed {
                 Ok(()) => {
+                    *self.gave_up.lock().unwrap() = None;
+                    self.set_health(self.health());
                     if let Some(controller) = self.controller.upgrade() {
                         controller
                             .status
@@ -353,6 +375,8 @@ impl Inner {
                     if self.config.max_retries.is_none_or(|max| rewrites < max) =>
                 {
                     rewrites += 1;
+                    // Ends the retry text, if the commit was retried before the table changed.
+                    self.set_health(self.health());
                     warn!(
                         "iceberg {}: {e:#}. Writing the batch again.",
                         self.endpoint_name
@@ -1046,13 +1070,22 @@ pub mod tests {
         assert_eq!(snapshots(&warehouse), 1);
     }
 
+    /// The healths reported from the `from`th on: `Err(description)` when unhealthy.
+    fn healths_since(endpoint: &IcebergOutputEndpoint, from: usize) -> Vec<Result<(), String>> {
+        endpoint.inner.health_log.lock().unwrap()[from..]
+            .iter()
+            .map(|health| match health.status {
+                ConnectorHealthStatus::Healthy => Ok(()),
+                ConnectorHealthStatus::Unhealthy => {
+                    Err(health.description.clone().unwrap_or_default())
+                }
+            })
+            .collect()
+    }
+
     /// Last reported health: `Err(description)` when unhealthy.
     fn last_health(endpoint: &IcebergOutputEndpoint) -> Result<(), String> {
-        let health = endpoint.inner.health.lock().unwrap().clone().unwrap();
-        match health.status {
-            ConnectorHealthStatus::Healthy => Ok(()),
-            ConnectorHealthStatus::Unhealthy => Err(health.description.unwrap_or_default()),
-        }
+        healths_since(endpoint, 0).pop().unwrap()
     }
 
     /// After `max_retries`, the batch is dropped and health shows the error until the next commit.
@@ -1080,9 +1113,22 @@ pub mod tests {
         assert!(health.starts_with("gave up the batch"), "{health}");
         assert!(health.contains("failed after 1 retries"), "{health}");
 
+        // A batch with no rows commits nothing, so the error stays.
+        encode(&mut endpoint, inserts(engine, &sample_rows(0))).unwrap();
+        assert_eq!(last_health(&endpoint), Err(health.clone()));
+
+        // A retry of the next batch keeps the error in its health, and its commit ends it.
+        catalog.faults.lock().unwrap().loads = 1;
+        let reported = endpoint.inner.health_log.lock().unwrap().len();
         encode(&mut endpoint, inserts(engine, &rows.slice(2, 2))).unwrap();
         assert_eq!(changes(&warehouse), expected(&rows.slice(2, 2), "i"));
-        assert_eq!(last_health(&endpoint), Ok(()));
+        let healths = healths_since(&endpoint, reported);
+        let retrying_prefix = format!("{health}; writing Iceberg data files failed (attempt 1,");
+        assert!(
+            matches!(&healths[..], [Err(retrying), Err(after), Ok(())]
+                if retrying.starts_with(&retrying_prefix) && *after == health),
+            "{healths:?}"
+        );
     }
 
     /// The schema changes between write and commit, so the batch is written again.
@@ -1133,6 +1179,10 @@ pub mod tests {
         let error = error.to_string();
         assert!(error.contains("failed after 1 retries"), "{error}");
         assert_eq!(snapshots(&warehouse), 0);
+        assert_eq!(last_health(&endpoint), Err(error.clone()));
+
+        // A batch with no rows commits nothing, so the error stays.
+        encode(&mut endpoint, inserts(engine, &sample_rows(0))).unwrap();
         assert_eq!(last_health(&endpoint), Err(error));
 
         encode(&mut endpoint, inserts(engine, &rows)).unwrap();
@@ -1166,6 +1216,40 @@ pub mod tests {
         encode(&mut endpoint, inserts(engine, &rows)).unwrap();
 
         assert_eq!(changes(&warehouse), expected(&rows, "i"));
+        // The retry text of the first commit ends before the batch is written again.
+        let healths = healths_since(&endpoint, 0);
+        assert!(
+            matches!(&healths[..], [Err(_), Ok(()), Ok(())]),
+            "{healths:?}"
+        );
+    }
+
+    /// A rewrite after a given-up batch keeps the error, until the rewrite commits.
+    #[engine_test]
+    pub fn a_rewrite_keeps_the_error_of_a_given_up_batch(engine: &dyn ConnectorTestEngine) {
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let faults = Faults {
+            commits: [Failure::Lost, Failure::Lost].into(),
+            ..Faults::default()
+        };
+        let (mut endpoint, catalog) = endpoint_with(
+            &warehouse,
+            1,
+            true,
+            Some(1),
+            faults,
+            CancellationToken::new(),
+        );
+        let rows = sample_rows(4);
+        encode(&mut endpoint, inserts(engine, &rows.slice(0, 2))).unwrap();
+        let health = last_health(&endpoint).unwrap_err();
+
+        // Load 1 is for the write, load 2 for the commit.
+        catalog.faults.lock().unwrap().add_column_at_load = Some(2);
+        let reported = endpoint.inner.health_log.lock().unwrap().len();
+        encode(&mut endpoint, inserts(engine, &rows.slice(2, 2))).unwrap();
+        assert_eq!(changes(&warehouse), expected(&rows.slice(2, 2), "i"));
+        assert_eq!(healths_since(&endpoint, reported), [Err(health), Ok(())]);
     }
 
     /// A shutdown ends unlimited commit retries.
