@@ -487,6 +487,43 @@ fn a_flush_timeout_in_a_commit_is_retried() {
     assert_eq!(read_topic(&cluster).len(), 1);
 }
 
+/// A flush timeout is retried. When the stuck delivery then fails, the
+/// commit aborts and replays instead of stopping the sink.
+#[test]
+fn a_flush_timeout_then_a_failed_delivery_is_replayed() {
+    let cluster = cluster();
+    // The delivery fails at the 15 s transaction timeout, after the 10 s
+    // flush timeout and before the 60 s round trip.
+    let (mut endpoint, callbacks, _shutdown) = endpoint_with_options(
+        &cluster,
+        json!({"statistics.interval.ms": "100", "transaction.timeout.ms": "15000"}),
+    );
+    endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
+    cluster
+        .broker_round_trip_time(1, Duration::from_secs(60))
+        .unwrap();
+    endpoint.push_buffer(b"slow delivery").unwrap();
+    let worker = BatchWorker::new(endpoint);
+    wait(
+        || {
+            callbacks.metric("kafka_output_transaction_aborts_total") >= 1.0
+                || callbacks.errors().iter().any(|(fatal, ..)| *fatal)
+        },
+        60_000,
+    )
+    .expect("the failed delivery must abort the transaction");
+    assert!(
+        callbacks.errors().iter().all(|(fatal, ..)| !fatal),
+        "a flush timeout must not be fatal: {:?}",
+        callbacks.errors()
+    );
+    assert!(callbacks.metric("kafka_output_commit_retries_total") >= 1.0);
+    cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
+    let (result, _endpoint) = worker.finish();
+    result.expect("the replayed commit must succeed");
+    assert_eq!(read_topic(&cluster).len(), 1);
+}
+
 /// While the proxy holds commits, it passes an EndTxn error reply to the
 /// client, which retries, and holds only the reply that succeeds.
 #[test]
