@@ -16,6 +16,7 @@ import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -42,7 +43,7 @@ public class StubsWriter extends BaseRustCodeGenerator {
             // Allocate lazily; by that time the directory should be created.
             if (this.outputBuilder == null) {
                 if (this.stream == null)
-                    this.stream = new PrintStream(Files.newOutputStream(path));
+                    this.stream = new PrintStream(new BufferedOutputStream(Files.newOutputStream(path)));
                 this.setOutputBuilder(new IndentStream(this.stream));
             }
             return this.outputBuilder;

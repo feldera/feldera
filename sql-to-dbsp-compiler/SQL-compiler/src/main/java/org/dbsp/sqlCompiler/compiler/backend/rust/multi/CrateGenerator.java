@@ -8,6 +8,7 @@ import org.dbsp.util.IndentStreamBuilder;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -165,7 +166,7 @@ public final class CrateGenerator {
                 throw new RuntimeException("Could not create directory " + Utilities.singleQuote(crateRoot.getPath()));
         }
         File cargo = new File(crateRoot, CARGO);
-        PrintStream cargoStream = new PrintStream(Files.newOutputStream(cargo.toPath()));
+        PrintStream cargoStream = new PrintStream(new BufferedOutputStream(Files.newOutputStream(cargo.toPath())));
         this.generateCargo(cargoStream);
         cargoStream.close();
 
@@ -180,7 +181,7 @@ public final class CrateGenerator {
             lib = new File(src, LIB);
         else
             lib = new File(src, MAIN);
-        PrintStream rustStream = new PrintStream(Files.newOutputStream(lib.toPath()));
+        PrintStream rustStream = new PrintStream(new BufferedOutputStream(Files.newOutputStream(lib.toPath())));
         this.codeGenerator.setOutputBuilder(new IndentStream(rustStream));
         this.codeGenerator.write(compiler);
         rustStream.close();
