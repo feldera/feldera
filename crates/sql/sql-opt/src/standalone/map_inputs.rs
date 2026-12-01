@@ -420,7 +420,7 @@ pub(super) fn project_sums(circuit: Circuit, next: &mut u64) -> Result<Circuit, 
     place_insertions(&mut edit, &members, |id| {
         insertions.get(&id).into_iter().flatten().copied()
     })?;
-    crate::remove_dead_operators(edit.finish_forwarding(&replacements)?.circuit, next)
+    crate::dead_code::finish_pruning(edit, &replacements, next, true)
 }
 
 /// Narrow a shared map once, keeping every column used by any of its readers.
@@ -627,8 +627,7 @@ pub(super) fn fuse(
         return edit.finish();
     }
     crate::stream_rewrites::place_replacements(&mut edit, &members, &forwarded)?;
-    let circuit = edit.finish_forwarding(&forwarded)?.circuit;
-    Ok(crate::eliminate_dead_code(circuit, next, all_tables)?.circuit)
+    crate::dead_code::finish_pruning(edit, &forwarded, next, all_tables)
 }
 
 /// Project columns before computing a map over a group or a filtered join.

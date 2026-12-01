@@ -30,10 +30,12 @@ pub fn trim_filters(
     }
     let members = body_members(&circuit)?;
     let candidates = single_reader_filters(&circuit, &members, candidates)?;
-    Ok(trim_selected(circuit, &members, candidates, next, |c, f| {
-        input_field_paths(c, f).map(Some)
-    })?
-    .0)
+    Ok(
+        trim_selected(circuit, &members, candidates, next, false, |c, f| {
+            input_field_paths(c, f).map(Some)
+        })?
+        .0,
+    )
 }
 
 pub(crate) fn trim_selected(
@@ -41,6 +43,7 @@ pub(crate) fn trim_selected(
     members: &[(NodeId, NodeId)],
     candidates: BTreeSet<NodeId>,
     next: &mut u64,
+    prune: bool,
     mut fields: impl FnMut(&Circuit, NodeId) -> Result<Option<BTreeSet<Vec<usize>>>, Error>,
 ) -> Result<(Circuit, bool), Error> {
     if candidates.is_empty() {
@@ -99,7 +102,7 @@ pub(crate) fn trim_selected(
     place_insertions(&mut edit, members, |id| {
         insertions.get(&id).into_iter().flatten().copied()
     })?;
-    let circuit = projections.finish(edit.finish_forwarding(&replacements)?)?;
+    let circuit = projections.finish_forwarding(edit, &replacements, prune, &mut names)?;
     *next = names;
     Ok((circuit, !replacements.is_empty()))
 }

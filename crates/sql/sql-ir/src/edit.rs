@@ -12,8 +12,9 @@ pub struct CircuitEditor {
     pub(super) circuit: Circuit,
     next: Option<u64>,
     outer_floor: u64,
-    changed: BTreeSet<NodeId>,
+    pub(super) changed: BTreeSet<NodeId>,
     rewired: BTreeSet<NodeId>,
+    pub(super) discard_from_root: BTreeSet<NodeId>,
     implicit_outputs: BTreeMap<crate::OutputPort, NodeId>,
     source_positions: BTreeMap<NodeId, feldera_sql_source::SourceRange>,
     expression_locations: BTreeMap<NodeId, (bool, feldera_sql_source::SourceRange)>,
@@ -54,6 +55,7 @@ impl CircuitEditor {
             next,
             changed: BTreeSet::new(),
             rewired: BTreeSet::new(),
+            discard_from_root: BTreeSet::new(),
             implicit_outputs: BTreeMap::new(),
             source_positions: BTreeMap::new(),
             expression_locations: BTreeMap::new(),
@@ -899,13 +901,23 @@ impl CircuitEditor {
         Ok(())
     }
 
+    /// Prune dead root operators after reconstructing their readers' types.
+    pub fn finish_pruning_root(
+        mut self,
+        ports: &BTreeMap<NodeId, crate::OutputPort>,
+        discarded: BTreeSet<NodeId>,
+    ) -> Result<crate::CircuitRewrite, Error> {
+        self.discard_from_root = discarded;
+        self.finish_forwarding(ports)
+    }
+
     /// Forward removed single-output operators to surviving ports and rebuild their consumers
     /// once, including consumers of operators changed by other edits in this pass.
     pub fn finish_forwarding(
         mut self,
         ports: &BTreeMap<NodeId, crate::OutputPort>,
     ) -> Result<crate::CircuitRewrite, Error> {
-        if self.changed.is_empty() && ports.is_empty() {
+        if self.changed.is_empty() && ports.is_empty() && self.discard_from_root.is_empty() {
             return Ok(crate::CircuitRewrite {
                 circuit: self.circuit,
                 rebuilt_inputs: Vec::new(),

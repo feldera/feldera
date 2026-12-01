@@ -158,7 +158,12 @@ pub struct Node {
 
 struct NodeFields {
     values: IndexMap<String, Field>,
-    inner_edges: OnceLock<Option<Box<[coalesce::InnerEdge]>>>,
+    edges: OnceLock<CachedEdges>,
+}
+
+enum CachedEdges {
+    Inner(Option<Box<[coalesce::InnerEdge]>>),
+    Inputs(Box<[OutputPort]>),
 }
 
 impl fmt::Debug for NodeFields {
@@ -171,7 +176,7 @@ impl Clone for NodeFields {
     fn clone(&self) -> Self {
         Self {
             values: self.values.clone(),
-            inner_edges: Default::default(),
+            edges: Default::default(),
         }
     }
 }
@@ -186,7 +191,7 @@ impl Deref for NodeFields {
 
 impl DerefMut for NodeFields {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner_edges.take();
+        self.edges.take();
         &mut self.values
     }
 }
@@ -227,7 +232,7 @@ impl Node {
             class,
             fields: Shared(Arc::new(NodeFields {
                 values: fields,
-                inner_edges: Default::default(),
+                edges: Default::default(),
             })),
         }
     }
@@ -246,6 +251,18 @@ impl Node {
             NodeClass::Inner(kind) => Some(kind),
             _ => None,
         }
+    }
+
+    fn body(&self) -> Option<&[Field]> {
+        if matches!(
+            self.class,
+            NodeClass::Circuit | NodeClass::Operator(OperatorKind::Nested)
+        ) {
+            if let Some(Field::Array(body)) = self.field("allOperators") {
+                return Some(body);
+            }
+        }
+        None
     }
 
     pub fn operator_kind(&self) -> Option<OperatorKind> {
@@ -279,13 +296,26 @@ impl Node {
 
     /// Input order is significant, including repeated uses of the same port.
     pub fn inputs(&self) -> impl Iterator<Item = OutputPort> + '_ {
-        let ports = match self.field("inputs") {
-            Some(Field::Array(ports)) if self.operator_kind().is_some() => ports.as_slice(),
-            _ => &[],
+        let ports = if self.operator_kind().is_some() {
+            let CachedEdges::Inputs(ports) = self.fields.edges.get_or_init(|| {
+                let ports = match self.field("inputs") {
+                    Some(Field::Array(ports)) => ports.as_slice(),
+                    _ => &[],
+                };
+                CachedEdges::Inputs(
+                    ports
+                        .iter()
+                        .map(|p| wire::output(p).expect("validated operator input"))
+                        .collect(),
+                )
+            }) else {
+                unreachable!("outer node has inner edges")
+            };
+            ports.as_ref()
+        } else {
+            &[]
         };
-        ports
-            .iter()
-            .map(|port| wire::output(port).expect("validated operator input"))
+        ports.iter().copied()
     }
 
     pub fn edge(&self, name: &str) -> Result<NodeId, Error> {
@@ -563,7 +593,7 @@ impl Circuit {
                     BodyOrder::Postorder => stack.push((id, true)),
                 }
             }
-            if let Some(Field::Array(body)) = self.nodes[&id].field("allOperators") {
+            if let Some(body) = self.nodes[&id].body() {
                 stack.extend(
                     body.iter()
                         .rev()

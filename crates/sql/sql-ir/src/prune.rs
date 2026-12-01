@@ -137,6 +137,9 @@ impl Circuit {
         for id in order.into_iter().chain([self.root]) {
             // The circuit writer derives nested imports from the surviving delta
             // operators when it rebuilds the graph.
+            if id != self.root && self.nodes[&id].operator_kind() != Some(OperatorKind::Nested) {
+                continue;
+            }
             let node = self.nodes.get_mut(&id).expect("validated circuit member");
             let Some(Field::Array(body)) = node.fields.get_mut("allOperators") else {
                 continue;

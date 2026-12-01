@@ -246,7 +246,7 @@ pub fn pull_filters(
     circuit: Circuit,
     next: &mut u64,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
-    let (graph, warnings, _) = pull_once(circuit, next, &|_, _| Ok(true))?;
+    let (graph, warnings, _) = pull_once(circuit, next, false, &|_, _| Ok(true))?;
     Ok((graph, warnings))
 }
 
@@ -260,9 +260,9 @@ pub(crate) fn optimize_filters(
     let mut size = circuit.operator_order(BodyOrder::Preorder)?.len();
     let mut warnings = Vec::new();
     for _ in 0..size.max(10) {
-        let (pulled, messages, changed) = pull_once(circuit, next, &may_repeat_map)?;
+        let (pulled, messages, changed) = pull_once(circuit, next, true, &may_repeat_map)?;
         warnings.extend(messages);
-        circuit = crate::remove_dead_operators(pulled, next)?;
+        circuit = pulled;
         let remaining = circuit.operator_order(BodyOrder::Preorder)?.len();
         if !changed && remaining == size {
             return Ok((circuit, warnings));
@@ -275,6 +275,7 @@ pub(crate) fn optimize_filters(
 fn pull_once(
     circuit: Circuit,
     next: &mut u64,
+    prune: bool,
     may_repeat_map: &impl Fn(&CircuitEditor, NodeId) -> Result<bool, Error>,
 ) -> Result<(Circuit, Vec<SimplifyWarning>, bool), Error> {
     let members = body_members(&circuit)?;
@@ -403,8 +404,13 @@ fn pull_once(
         projections.replaced(id);
     }
     if replacements.is_empty() {
+        let circuit = if prune {
+            crate::remove_dead_operators(original, &mut names)?
+        } else {
+            original
+        };
         *next = names;
-        return Ok((original, warnings, false));
+        return Ok((circuit, warnings, false));
     }
     place_insertions(&mut edit, &members, |id| {
         inserted_filters
@@ -413,7 +419,7 @@ fn pull_once(
             .into_iter()
             .chain(replacements.get(&id).map(|p| p.operator))
     })?;
-    let result = projections.finish(edit.finish_forwarding(&replacements)?)?;
+    let result = projections.finish_forwarding(edit, &replacements, prune, &mut names)?;
     *next = names;
     Ok((result, warnings, true))
 }

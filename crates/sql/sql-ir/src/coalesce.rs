@@ -77,8 +77,8 @@ impl Circuit {
             );
         }
         let mut removed = 0;
-        for (_, parent) in self.nodes.range(NodeId::Outer(0)..=NodeId::Outer(u64::MAX)) {
-            let Some(Field::Array(body)) = parent.field("allOperators") else {
+        for (_, parent) in self.nodes.range(..=NodeId::Outer(u64::MAX)) {
+            let Some(body) = parent.body() else {
                 continue;
             };
             let mut earlier = BTreeSet::new();
@@ -189,39 +189,61 @@ impl CircuitEditor {
         rewired: &BTreeSet<NodeId>,
         implicit_outputs: &BTreeMap<crate::OutputPort, NodeId>,
     ) -> Result<CircuitRewrite, Error> {
-        let _total = timing::span("rebuild.total");
-        let types = timing::span("rebuild.inherited_types");
+        let _total = timing::rebuild_span(true);
         let mut rebuilt_inputs = Vec::new();
         let inherited_types = self.inherited_types(
             aliases,
-            changed,
+            &changed,
             rewired,
             implicit_outputs,
             &mut rebuilt_inputs,
         )?;
-        drop(types);
+        self.place_definitions(aliases, inherited_types, rebuilt_inputs)
+    }
+
+    fn place_definitions(
+        mut self,
+        aliases: &BTreeMap<NodeId, Replacement>,
+        inherited_types: BTreeMap<NodeId, NodeId>,
+        mut rebuilt_inputs: Vec<NodeId>,
+    ) -> Result<CircuitRewrite, Error> {
+        if !self.discard_from_root.is_empty() {
+            let root = self
+                .circuit
+                .nodes
+                .get_mut(&self.circuit.root)
+                .expect("circuit root");
+            let Some(Field::Array(body)) = root.fields.get_mut("allOperators") else {
+                return Err(Error::new("missing root operators"));
+            };
+            let len = body.len();
+            body.retain(|field| {
+                !self
+                    .discard_from_root
+                    .contains(&field.node_id().expect("validated body"))
+            });
+            if len - body.len() != self.discard_from_root.len() {
+                return Err(Error::new("discarded operator is outside the root body"));
+            }
+            rebuilt_inputs.retain(|id| !self.discard_from_root.contains(id));
+        }
 
         let traversal = timing::span("rebuild.traversal");
+        let emitted = EmittedNodes::new(&self.circuit().nodes);
+        let inner_nodes = InnerIndex::new(self.circuit(), &emitted);
         let mut writer = Writer {
             circuit: self.circuit(),
-            inner_nodes: dense_inner_nodes(self.circuit()),
+            inner_nodes: inner_nodes.as_ref(),
             aliases,
             inherited_types,
-            emitted: EmittedNodes::new(&self.circuit().nodes),
+            emitted,
             changes: Vec::new(),
             inline_nodes: BTreeMap::new(),
-            origins: OriginDefinitions::default(),
+            origins: Vec::new(),
+            outer_count: 0,
         };
-        for (_, node) in self
-            .circuit()
-            .nodes
-            .range(NodeId::Outer(0)..=NodeId::Outer(u64::MAX))
-        {
-            if let Some(Field::Data(origin)) = node.field("provenance") {
-                writer.origins.collect(origin)?;
-            }
-        }
         writer.node(self.circuit().root, 0)?;
+        writer.relocate_origins()?;
         let Writer {
             emitted,
             changes,
@@ -231,13 +253,38 @@ impl CircuitEditor {
         if let Some(id) = inline_nodes.keys().find(|id| emitted.contains(**id)) {
             return Err(Error(format!("duplicate circuit node {id:?}")));
         }
+        let allocated_inner = inner_nodes.map(|index| index.allocated);
         drop(traversal);
 
         let arena_edit = timing::span("rebuild.arena_edit");
         let original = self.circuit;
         let mut nodes = std::sync::Arc::unwrap_or_clone(original.nodes.0);
         if emitted.count != nodes.len() {
-            nodes.retain(|id, _| emitted.contains(*id));
+            if nodes.len() - emitted.count > nodes.len() / 4 {
+                // A new map from the sorted survivors is faster than `retain` for a large deletion.
+                #[allow(clippy::manual_retain)]
+                {
+                    nodes = nodes
+                        .into_iter()
+                        .filter(|(id, _)| emitted.contains(*id))
+                        .collect();
+                }
+            } else if let Some((allocated, live)) =
+                allocated_inner.as_ref().zip(emitted.inner.as_ref())
+            {
+                let removed_outer: Vec<_> = nodes
+                    .range(..=NodeId::Outer(u64::MAX))
+                    .filter_map(|(&id, _)| (!emitted.contains(id)).then_some(id))
+                    .collect();
+                for id in removed_outer
+                    .into_iter()
+                    .chain(allocated.difference(live).map(NodeId::Inner))
+                {
+                    nodes.remove(&id);
+                }
+            } else {
+                nodes.retain(|id, _| emitted.contains(*id));
+            }
         }
         // Apply later fields first so removing a field preserves earlier indices.
         for (id, index, replacement) in changes.into_iter().rev() {
@@ -264,26 +311,96 @@ impl CircuitEditor {
             rebuilt_inputs,
         })
     }
+
+    /// After editing only projection functions and types, find CSE aliases by following node IDs.
+    pub fn finish_projection_round(
+        mut self,
+        find_aliases: impl FnOnce(&Circuit) -> Result<BTreeMap<NodeId, NodeId>, Error>,
+    ) -> Result<(CircuitRewrite, bool), Error> {
+        let coalesce = |circuit: Circuit, aliases: BTreeMap<_, _>| {
+            let changed = !aliases.is_empty();
+            Ok((circuit.coalesce_with_rewrites(&aliases)?, changed))
+        };
+        if self.changed.is_empty() || validate_rebuilds() {
+            let circuit = self.finish()?;
+            let aliases = find_aliases(&circuit)?;
+            return coalesce(circuit, aliases);
+        }
+
+        let preparation = timing::rebuild_span(false);
+        let projections = std::mem::take(&mut self.changed);
+        let mut rebuilt = Vec::new();
+        let inherited = self.inherited_types(
+            &BTreeMap::new(),
+            &projections,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mut rebuilt,
+        )?;
+        let last = self.circuit.last_inner_id().map(NodeId::Inner);
+        let mut last_survives = false;
+        for (id, ty) in inherited {
+            let node = self.circuit.nodes.get_mut(&id).expect("rebuilt operator");
+            if let Some(field) = node.fields.get_mut("outputType") {
+                last_survives |= Some(ty) == last;
+                if field.node_id() != Some(ty) {
+                    *field = Field::Reference(ty);
+                }
+            }
+        }
+        // CSE can inspect the new edges before placement if its next allocation keeps the same ID.
+        last_survives |= last.is_some_and(|last| {
+            projections.iter().any(|&id| {
+                let node = &self.circuit.nodes[&id];
+                ["function", "outputType"]
+                    .iter()
+                    .any(|field| node.field(field).and_then(Field::node_id) == Some(last))
+            })
+        });
+        drop(preparation);
+
+        let place = |edit: Self| {
+            let _total = timing::rebuild_span(true);
+            edit.place_definitions(&BTreeMap::new(), BTreeMap::new(), rebuilt)
+        };
+        if !last_survives {
+            let circuit = place(self)?.circuit;
+            let aliases = find_aliases(&circuit)?;
+            return coalesce(circuit, aliases);
+        }
+        let aliases = find_aliases(&self.circuit)?;
+        if aliases.is_empty() {
+            Ok((place(self)?, false))
+        } else {
+            coalesce(self.circuit, aliases)
+        }
+    }
+
     /// Java's withInputs constructors take the output type of the new input
     /// for stream-preserving operators. Sharing this identity is observable.
     fn inherited_types(
         &mut self,
         aliases: &BTreeMap<NodeId, Replacement>,
-        mut rebuilt: BTreeSet<NodeId>,
+        changed: &BTreeSet<NodeId>,
         rewired: &BTreeSet<NodeId>,
         implicit_outputs: &BTreeMap<crate::OutputPort, NodeId>,
         rebuilt_inputs: &mut Vec<NodeId>,
     ) -> Result<BTreeMap<NodeId, NodeId>, Error> {
+        let _span = timing::span("rebuild.inherited_types");
+        let mut producers = EmittedNodes::outer_only(&self.circuit.nodes);
+        for &id in changed.iter().chain(aliases.keys()) {
+            producers.insert(id);
+        }
         let mut inherited = BTreeMap::new();
         for id in self.circuit().operator_order(BodyOrder::Postorder)? {
             let node = self.node(id)?;
-            if let Some(Field::Array(body)) = node.field("allOperators") {
+            if let Some(body) = node.body() {
                 if body
                     .iter()
                     .filter_map(Field::node_id)
-                    .any(|child| rebuilt.contains(&child) || aliases.contains_key(&child))
+                    .any(|child| producers.contains(child))
                 {
-                    rebuilt.insert(id);
+                    producers.insert(id);
                 }
             }
             // The input type of a newly fused chain depends on the reconstructed
@@ -292,27 +409,24 @@ impl CircuitEditor {
                 && node.data("inputType").is_some_and(Value::is_null);
             let input_changed = new_chain
                 || rewired.contains(&id)
-                || node.inputs().any(|port| {
-                    aliases.contains_key(&port.operator) || rebuilt.contains(&port.operator)
-                });
-            if (input_changed || rebuilt.contains(&id))
-                && matches!(
-                    node.operator_kind(),
-                    Some(Op::Apply | Op::Apply2 | Op::ApplyN)
-                )
+                || node.inputs().any(|port| producers.contains(port.operator));
+            if matches!(
+                node.operator_kind(),
+                Some(Op::Apply | Op::Apply2 | Op::ApplyN)
+            ) && (input_changed || changed.contains(&id))
             {
                 let function = self.node(node.edge("function")?)?;
                 let function_type = self.node(function.edge("type")?)?;
                 inherited.insert(id, function_type.edge("resultType")?);
             }
             // A flattened sum can acquire a new first input even when all of its producers survive.
-            if !input_changed && !(rebuilt.contains(&id) && node.operator_kind() == Some(Op::Sum)) {
+            if !input_changed && !(node.operator_kind() == Some(Op::Sum) && changed.contains(&id)) {
                 continue;
             }
             if !aliases.contains_key(&id) {
                 rebuilt_inputs.push(id);
             }
-            rebuilt.insert(id);
+            producers.insert(id);
             if node.operator_kind() == Some(Op::Chain) && !new_chain {
                 // withInputs retains the computation chain and its declared input type.
                 // A map in that chain constructs a fresh output collection wrapper.
@@ -434,14 +548,15 @@ impl CircuitEditor {
     ) -> Result<NodeId, Error> {
         let mut visited = BTreeSet::new();
         loop {
-            if !visited.insert(port) {
-                return Err(Error(format!("cyclic nested output at {port:?}")));
-            }
+            let original = port;
             if let Some(replacement) = aliases.get(&port.operator) {
                 port = replacement.port(port);
             }
             let producer = self.node(port.operator)?;
             if producer.operator_kind() == Some(Op::Nested) {
+                if !visited.insert(original) {
+                    return Err(Error(format!("cyclic nested output at {original:?}")));
+                }
                 let Some(Field::Array(outputs)) = producer.field("internalOutputs") else {
                     return Err(Error::new("missing nested outputs"));
                 };
@@ -502,6 +617,15 @@ impl EmittedNodes {
         }
     }
 
+    fn outer_only(nodes: &wire::Arena) -> Self {
+        Self {
+            inner: None,
+            outer: wire::IdBitmap::empty(nodes, NodeId::Outer(0)..=NodeId::Outer(u64::MAX)),
+            sparse: HashSet::new(),
+            count: 0,
+        }
+    }
+
     fn insert(&mut self, id: NodeId) -> bool {
         let bitmap = match id {
             NodeId::Inner(_) => &mut self.inner,
@@ -524,28 +648,52 @@ impl EmittedNodes {
     }
 }
 
-// Use direct lookups when the inner ID range is small enough for a pointer table.
-fn dense_inner_nodes(circuit: &Circuit) -> Vec<Option<&NodeFields>> {
-    let Some(last) = circuit
-        .last_inner_id()
-        .and_then(|n| usize::try_from(n).ok())
-    else {
-        return Vec::new();
-    };
-    if last >= circuit.nodes.len().saturating_mul(8) {
-        return Vec::new();
+// Keep the edges of dense inner nodes together for the duration of the walk.
+struct InnerIndex {
+    allocated: wire::IdBitmap,
+    ranges: Vec<std::ops::Range<u32>>,
+    edges: Vec<InnerEdge>,
+}
+
+impl InnerIndex {
+    fn new(circuit: &Circuit, emitted: &EmittedNodes) -> Option<Self> {
+        let last = usize::try_from(circuit.last_inner_id()?).ok()?;
+        if last >= circuit.nodes.len().saturating_mul(8) {
+            return None;
+        }
+        let mut allocated = emitted.inner.clone()?;
+        let mut ranges = vec![u32::MAX..u32::MAX; last + 1];
+        let mut edges = Vec::with_capacity(circuit.nodes.len());
+        for (id, node) in circuit.nodes.range(NodeId::Inner(0)..) {
+            allocated.insert(id.number());
+            if let Some(children) = node.fields.inner_edges() {
+                let start = u32::try_from(edges.len()).ok()?;
+                edges.extend_from_slice(children);
+                let end = u32::try_from(edges.len()).ok()?;
+                if end == u32::MAX {
+                    return None;
+                }
+                ranges[id.number() as usize] = start..end;
+            }
+        }
+        Some(Self {
+            allocated,
+            ranges,
+            edges,
+        })
     }
-    let mut nodes: Vec<Option<&NodeFields>> = vec![None; last + 1];
-    for (id, node) in circuit.nodes.range(NodeId::Inner(0)..) {
-        nodes[id.number() as usize] = Some(&node.fields);
+
+    fn edges(&self, id: NodeId) -> Option<&[InnerEdge]> {
+        let range = self.ranges.get(usize::try_from(id.number()).ok()?)?;
+        self.edges.get(range.start as usize..range.end as usize)
     }
-    nodes
 }
 
 const INNER_STACK_LIMIT: u8 = 48;
 
+#[derive(Clone, Copy)]
 pub(super) struct InnerEdge {
-    number: u64,
+    number: u32,
     depth: u8,
     definition: bool,
 }
@@ -553,17 +701,18 @@ pub(super) struct InnerEdge {
 impl NodeFields {
     // Cache wire order when every field needs only inner edge placement.
     fn inner_edges(&self) -> Option<&[InnerEdge]> {
-        self.inner_edges
-            .get_or_init(|| {
-                let mut edges = Vec::new();
-                for (name, field) in self.iter() {
-                    if name != "annotations" && !collect_rebuild_edges(field, 1, &mut edges) {
-                        return None;
-                    }
+        let super::CachedEdges::Inner(edges) = self.edges.get_or_init(|| {
+            let mut edges = Vec::new();
+            for (name, field) in self.iter() {
+                if name != "annotations" && !collect_rebuild_edges(field, 1, &mut edges) {
+                    return super::CachedEdges::Inner(None);
                 }
-                Some(edges.into_boxed_slice())
-            })
-            .as_deref()
+            }
+            super::CachedEdges::Inner(Some(edges.into_boxed_slice()))
+        }) else {
+            unreachable!("inner node has operator inputs")
+        };
+        edges.as_deref()
     }
 }
 
@@ -573,8 +722,11 @@ fn collect_rebuild_edges(field: &Field, depth: u8, edges: &mut Vec<InnerEdge>) -
     }
     match field {
         Field::Reference(NodeId::Inner(n)) | Field::Definition(NodeId::Inner(n)) => {
+            let Ok(number) = u32::try_from(*n) else {
+                return false;
+            };
             edges.push(InnerEdge {
-                number: *n,
+                number,
                 depth,
                 definition: matches!(field, Field::Definition(_)),
             });
@@ -593,25 +745,45 @@ fn collect_rebuild_edges(field: &Field, depth: u8, edges: &mut Vec<InnerEdge>) -
 
 struct Writer<'a> {
     circuit: &'a Circuit,
-    inner_nodes: Vec<Option<&'a NodeFields>>,
+    inner_nodes: Option<&'a InnerIndex>,
     aliases: &'a BTreeMap<NodeId, Replacement>,
     inherited_types: BTreeMap<NodeId, NodeId>,
     emitted: EmittedNodes,
     changes: Vec<(NodeId, usize, Option<Field>)>,
     inline_nodes: BTreeMap<NodeId, Node>,
-    origins: OriginDefinitions<'a>,
+    origins: Vec<(NodeId, usize, &'a Value)>,
+    outer_count: usize,
 }
 
 impl<'a> Writer<'a> {
+    fn relocate_origins(&mut self) -> Result<(), Error> {
+        let outer = || self.circuit.nodes.range(..=NodeId::Outer(u64::MAX));
+        let mut origin_count = 0;
+        let mut relation_count = 0;
+        if self.origins.iter().all(|&(_, _, wire)| {
+            canonical_origin(wire, &mut origin_count, &mut relation_count, false)
+        }) && self.outer_count == outer().count()
+        {
+            return Ok(());
+        }
+        let mut definitions = OriginDefinitions::default();
+        for (_, node) in outer() {
+            if let Some(Field::Data(origin)) = node.field("provenance") {
+                definitions.collect(origin)?;
+            }
+        }
+        for &(id, index, origin) in &self.origins {
+            if let Some(value) = definitions.emit(origin, false)? {
+                self.changes.push((id, index, Some(Field::Data(value))));
+            }
+        }
+        Ok(())
+    }
+
     fn inner_edges(&self, id: NodeId) -> Option<&'a [InnerEdge]> {
-        if self.inner_nodes.is_empty() {
-            self.circuit.node(id)?.fields.inner_edges()
-        } else {
-            self.inner_nodes
-                .get(usize::try_from(id.number()).ok()?)
-                .copied()
-                .flatten()?
-                .inner_edges()
+        match self.inner_nodes {
+            Some(index) => index.edges(id),
+            None => self.circuit.node(id)?.fields.inner_edges(),
         }
     }
 
@@ -630,6 +802,7 @@ impl<'a> Writer<'a> {
         if !self.emitted.insert(id) {
             return Ok(Field::Reference(id));
         }
+        self.outer_count += 1;
         let node = self
             .circuit
             .node(id)
@@ -679,7 +852,8 @@ impl<'a> Writer<'a> {
                     (value != *field).then_some(value)
                 }
                 ("provenance", Field::Data(origin)) => {
-                    self.origins.emit(origin, false)?.map(Field::Data)
+                    self.origins.push((id, index, origin));
+                    None
                 }
                 ("annotations", _) => None,
                 ("metadata", _) if id == self.circuit.root => None,
@@ -694,6 +868,9 @@ impl<'a> Writer<'a> {
 
     fn inner_node(&mut self, id: NodeId, depth: usize) -> Result<bool, Error> {
         if depth >= usize::from(INNER_STACK_LIMIT) {
+            if self.emitted.contains(id) {
+                return Ok(false);
+            }
             return Ok(matches!(self.deep_inner_node(id)?, Field::Definition(_)));
         }
         if !self.emitted.insert(id) {
@@ -701,8 +878,10 @@ impl<'a> Writer<'a> {
         }
         if let Some(edges) = self.inner_edges(id) {
             for (i, edge) in edges.iter().enumerate() {
-                let first =
-                    self.inner_node(NodeId::Inner(edge.number), depth + usize::from(edge.depth))?;
+                let first = self.inner_node(
+                    NodeId::Inner(u64::from(edge.number)),
+                    depth + usize::from(edge.depth),
+                )?;
                 if first != edge.definition {
                     // Replay the visited prefix and place the remaining edges in wire order.
                     let mut visited = edges[..i].iter().map(|edge| edge.definition).chain([first]);
@@ -847,6 +1026,32 @@ impl<'a> Writer<'a> {
             Replacement::Stream(source) if source.number != port.number => Some(source.number),
             _ => None,
         }
+    }
+}
+
+fn canonical_origin(wire: &Value, origins: &mut u64, relations: &mut u64, relation: bool) -> bool {
+    let next = if relation {
+        &mut *relations
+    } else {
+        &mut *origins
+    };
+    if let Some(id) = wire["id"].as_u64() {
+        if id != *next {
+            return false;
+        }
+        *next += 1;
+        relation
+            || (wire
+                .get("relation")
+                .is_none_or(|r| canonical_origin(r, origins, relations, true))
+                && wire["children"].as_array().is_none_or(|items| {
+                    items
+                        .iter()
+                        .all(|r| canonical_origin(r, origins, relations, false))
+                }))
+    } else {
+        wire.as_object().is_some_and(|o| o.len() == 1)
+            && wire["ref"].as_u64().is_some_and(|id| id < *next)
     }
 }
 

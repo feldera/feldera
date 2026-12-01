@@ -3,8 +3,8 @@ macro_rules! timed_pass {
     ($($name:ident)::+ ($($arg:expr),* $(,)?)) => {{
         // Use the function name without its module path.
         const LABEL: &str = *[$(stringify!($name)),+].last().unwrap();
-        let _span = feldera_sql_ir::timing::span(LABEL);
-        $($name)::+($($arg),*)
+        const REBUILD: &str = *[$(concat!("rebuild.pass.", stringify!($name))),+].last().unwrap();
+        feldera_sql_ir::timing::in_pass(LABEL, REBUILD, || $($name)::+($($arg),*))
     }};
 }
 

@@ -13,7 +13,7 @@ pub(super) fn body_members(circuit: &Circuit) -> Result<Vec<(NodeId, NodeId)>, E
         std::iter::once(circuit.root_id()).chain(circuit.operator_order(BodyOrder::Preorder)?)
     {
         let node = circuit.node(body).expect("validated body member");
-        if node.field("allOperators").is_some() {
+        if body == circuit.root_id() || node.operator_kind() == Some(Op::Nested) {
             members.extend(node.edges("allOperators")?.into_iter().map(|id| (body, id)));
         }
     }

@@ -3,8 +3,10 @@
 // The original permission notice is retained in LICENSE-VMWARE.
 
 use crate::operator_inputs::{output_port, OperatorInputs};
-use feldera_sql_ir::{BodyOrder, Circuit, Error, Field, NodeId, OperatorKind as Op, OutputPort};
-use std::collections::{BTreeSet, HashMap};
+use feldera_sql_ir::{
+    BodyOrder, Circuit, CircuitEditor, Error, Field, Node, NodeId, OperatorKind as Op, OutputPort,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Java's DeadCode placement after graph optimizations keeps table sources, output
 /// sinks, and the inputs of every trace-retention operator. Trace individual ports
@@ -102,15 +104,28 @@ pub(super) fn reachable(
     keep_all_sources: bool,
 ) -> Result<BTreeSet<NodeId>, Error> {
     let order = circuit.operator_order(BodyOrder::Preorder)?;
-    let members = order.into_iter().map(|id| {
-        (
-            id,
-            circuit
-                .node(id)
-                .and_then(|node| node.operator_kind())
-                .expect("validated operator"),
-        )
-    });
+    reachable_after_forwarding(circuit, &order, &BTreeMap::new(), keep_all_sources)
+}
+
+fn reachable_after_forwarding(
+    circuit: &Circuit,
+    order: &[NodeId],
+    forwarded: &BTreeMap<NodeId, OutputPort>,
+    keep_all_sources: bool,
+) -> Result<BTreeSet<NodeId>, Error> {
+    let members = order
+        .iter()
+        .copied()
+        .filter(|id| !forwarded.contains_key(id))
+        .map(|id| {
+            (
+                id,
+                circuit
+                    .node(id)
+                    .and_then(|node| node.operator_kind())
+                    .expect("validated operator"),
+            )
+        });
     trace_ports(members, keep_all_sources, |port| {
         let node = circuit
             .node(port.operator)
@@ -128,8 +143,79 @@ pub(super) fn reachable(
         } else {
             None
         };
-        Ok((internal, node.inputs()))
+        let resolve = |port: OutputPort| forwarded.get(&port.operator).copied().unwrap_or(port);
+        Ok((internal.map(resolve), node.inputs().map(resolve)))
     })
+}
+
+/// Prune dead root operators as part of the pending edit.
+pub(super) fn finish_pruning(
+    edit: CircuitEditor,
+    forwarded: &BTreeMap<NodeId, OutputPort>,
+    next: &mut u64,
+    keep_all_sources: bool,
+) -> Result<Circuit, Error> {
+    if let Some(discarded) = dead_root_operators(edit.circuit(), forwarded, keep_all_sources)? {
+        return Ok(edit.finish_pruning_root(forwarded, discarded)?.circuit);
+    }
+    let circuit = edit.finish_forwarding(forwarded)?.circuit;
+    Ok(eliminate_dead_code(circuit, next, keep_all_sources)?.circuit)
+}
+
+pub(super) fn dead_root_operators(
+    circuit: &Circuit,
+    forwarded: &BTreeMap<NodeId, OutputPort>,
+    keep_all_sources: bool,
+) -> Result<Option<BTreeSet<NodeId>>, Error> {
+    let order = circuit.operator_order(BodyOrder::Preorder)?;
+    let resolve = |port: OutputPort| forwarded.get(&port.operator).copied().unwrap_or(port);
+    let mut nested = Vec::new();
+    for &id in &order {
+        let node = circuit.node(id).expect("body member");
+        if node.operator_kind() == Some(Op::Nested) {
+            let members = node.edges("allOperators")?;
+            // The writer derives imports from the surviving delta operators.
+            let imports = members
+                .iter()
+                .filter(|id| !forwarded.contains_key(id))
+                .map(|id| circuit.node(*id).expect("nested member"))
+                .filter(|child| child.operator_kind() == Some(Op::Delta))
+                .flat_map(Node::inputs);
+            if imports.map(resolve).ne(node.inputs().map(resolve)) {
+                return Ok(None);
+            }
+            nested.push((node, members));
+        }
+    }
+    let kept = reachable_after_forwarding(circuit, &order, forwarded, keep_all_sources)?;
+    let discarded: BTreeSet<_> = order
+        .into_iter()
+        .filter(|id| {
+            !kept.contains(id)
+                && !forwarded.contains_key(id)
+                && circuit.node(*id).and_then(Node::operator_kind) != Some(Op::Nested)
+        })
+        .collect();
+    if nested
+        .iter()
+        .any(|(_, members)| members.iter().any(|id| discarded.contains(id)))
+    {
+        return Ok(None);
+    }
+    let bodies = std::iter::once(circuit.root()).chain(nested.into_iter().map(|(node, _)| node));
+    for node in bodies {
+        if let Some(Field::Array(outputs)) = node.field("internalOutputs") {
+            if outputs
+                .iter()
+                .filter_map(OutputPort::from_field)
+                .map(resolve)
+                .any(|port| discarded.contains(&port.operator))
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(discarded))
 }
 
 /// The JVM supplies members in preorder, starting with the outermost body.
@@ -261,6 +347,50 @@ mod tests {
         let result = eliminate_dead_code(circuit, &mut 0, false).unwrap();
         assert_eq!(result.unused_sources, [NodeId::Outer(9), NodeId::Outer(2)]);
         assert_eq!(result.circuit.operators().count(), 2);
+    }
+
+    #[test]
+    fn pruning_a_forwarded_root_export_clears_its_output_slot() -> Result<(), Error> {
+        let port = |id: u64| json!({"operator":{"node":id},"outputNumber":0});
+        let forwarded = BTreeMap::from([(
+            NodeId::Outer(3),
+            OutputPort {
+                operator: NodeId::Outer(2),
+                number: 0,
+            },
+        )]);
+        for body in [0, 4] {
+            let mut graph = json!({
+                "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[
+                    {"class":"DBSPSourceMultisetOperator","id":1,"inputs":[]},
+                    {"class":"DBSPMapOperator","id":2,"inputs":[port(1)]},
+                    {"class":"DBSPNoopOperator","id":3,"inputs":[port(2)]},
+                    {"class":"DBSPNestedOperator","id":4,"inputs":[],"allOperators":[]},
+                    {"class":"DBSPSinkOperator","id":5,"inputs":[port(1)]}
+                ]
+            });
+            let owner = if body == 0 {
+                &mut graph
+            } else {
+                &mut graph["allOperators"][3]
+            };
+            owner["internalOutputs"] = json!([port(3)]);
+            let pruned = finish_pruning(
+                CircuitEditor::new(Circuit::from_json(graph)?),
+                &forwarded,
+                &mut 0,
+                true,
+            )?;
+            assert!(pruned.node(NodeId::Outer(2)).is_none());
+            assert_eq!(
+                pruned
+                    .node(NodeId::Outer(body))
+                    .unwrap()
+                    .array_fields("internalOutputs")?,
+                [Field::Data(serde_json::Value::Null)]
+            );
+        }
+        Ok(())
     }
 
     #[test]

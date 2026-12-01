@@ -240,15 +240,13 @@ fn trim_filters_once(
     if candidates.is_empty() {
         return Ok((circuit, false));
     }
-    let (circuit, changed) =
-        crate::trim_filters::trim_selected(circuit, &members, candidates, next, |c, f| {
-            let Some(paths) = live_parameter_field_paths(c, f)? else {
-                return Ok(None);
-            };
-            let [paths] = paths
-                .try_into()
-                .map_err(|_| Error::new("expected one source row parameter"))?;
-            Ok(Some(paths))
-        })?;
-    Ok((crate::remove_dead_operators(circuit, next)?, changed))
+    crate::trim_filters::trim_selected(circuit, &members, candidates, next, true, |c, f| {
+        let Some(paths) = live_parameter_field_paths(c, f)? else {
+            return Ok(None);
+        };
+        let [paths] = paths
+            .try_into()
+            .map_err(|_| Error::new("expected one source row parameter"))?;
+        Ok(Some(paths))
+    })
 }

@@ -14,6 +14,7 @@ pub(super) type Arena = BTreeMap<NodeId, Node>;
 
 /// A compact set for one node namespace. Sparse arenas use a lookup per ID
 /// instead of allocating a bitmap for the gaps.
+#[derive(Clone)]
 pub(super) struct IdBitmap {
     first_word: u64,
     words: Vec<u64>,
@@ -50,6 +51,26 @@ impl IdBitmap {
         let new = *word & mask == 0;
         *word |= mask;
         Some(new)
+    }
+
+    pub(super) fn difference<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = u64> + 'a {
+        debug_assert_eq!(self.first_word, other.first_word);
+        self.words
+            .iter()
+            .zip(&other.words)
+            .enumerate()
+            .flat_map(move |(i, (all, live))| {
+                let base = (self.first_word + i as u64) * 64;
+                let mut bits = all & !live;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let number = base + u64::from(bits.trailing_zeros());
+                    bits &= bits - 1;
+                    Some(number)
+                })
+            })
     }
 
     pub(super) fn contains(&self, number: u64) -> bool {

@@ -3,7 +3,7 @@ use feldera_sql_ir::{
     Circuit, CircuitEditor, CircuitRewrite, Error, ExpressionId, ExpressionKind as Expr, Field,
     InnerKind, Node, NodeId, OperatorKind as Op, OutputPort, TypeId, TypeKind,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Java allocates each constructor's binding during traversal. Rust rewires
 /// the graph once at the end, using the names reserved at those positions.
@@ -42,8 +42,12 @@ impl ProjectionNames {
         self.rebuilt.insert(id);
     }
 
-    pub(super) fn finish(mut self, rewrite: CircuitRewrite) -> Result<Circuit, Error> {
-        let result = rebuild_projections(rewrite, |id| {
+    pub(super) fn finish(self, rewrite: CircuitRewrite) -> Result<Circuit, Error> {
+        self.edit_projections(rewrite)?.finish()
+    }
+
+    fn edit_projections(mut self, rewrite: CircuitRewrite) -> Result<CircuitEditor, Error> {
+        let edit = projection_editor(rewrite, |id| {
             self.reserved
                 .remove(&id)
                 .ok_or_else(|| Error::new("missing name for rebuilt projection"))
@@ -51,7 +55,28 @@ impl ProjectionNames {
         if !self.reserved.is_empty() {
             return Err(Error::new("reserved a name for an unchanged projection"));
         }
-        Ok(result)
+        Ok(edit)
+    }
+
+    pub(super) fn finish_forwarding(
+        self,
+        edit: CircuitEditor,
+        forwarded: &BTreeMap<NodeId, OutputPort>,
+        prune: bool,
+        next: &mut u64,
+    ) -> Result<Circuit, Error> {
+        if !prune {
+            return self.finish(edit.finish_forwarding(forwarded)?);
+        }
+        if self.reserved.is_empty() {
+            if let Some(dead) =
+                crate::dead_code::dead_root_operators(edit.circuit(), forwarded, true)?
+            {
+                return self.finish(edit.finish_pruning_root(forwarded, dead)?);
+            }
+        }
+        let edit = self.edit_projections(edit.finish_forwarding(forwarded)?)?;
+        crate::dead_code::finish_pruning(edit, &BTreeMap::new(), next, true)
     }
 }
 
@@ -149,36 +174,36 @@ pub(super) fn rebuild_input_closures(
 ) -> Result<Circuit, Error> {
     let _span = feldera_sql_ir::timing::span("rebuild_input_closures");
     let mut counter = *next;
-    let circuit = rebuild_projections(rewrite, |_| {
-        let name = counter;
-        counter = counter
-            .checked_add(1)
-            .ok_or_else(|| Error::new("generated names exhausted"))?;
-        Ok(name)
-    })?;
+    let circuit = edit_input_closures(rewrite, &mut counter)?.finish()?;
     *next = counter;
     Ok(circuit)
 }
 
-/// Graph reconstruction knows which input types changed. The pass that visited
-/// the operators supplies the generated variable for each reconstructed closure.
-pub(super) fn rebuild_projections(
+pub(super) fn edit_input_closures(
+    rewrite: CircuitRewrite,
+    next: &mut u64,
+) -> Result<CircuitEditor, Error> {
+    projection_editor(rewrite, |_| {
+        let name = *next;
+        *next = next
+            .checked_add(1)
+            .ok_or_else(|| Error::new("generated names exhausted"))?;
+        Ok(name)
+    })
+}
+
+/// Build projections in the constructor order recorded by the rewrite.
+fn projection_editor(
     rewrite: CircuitRewrite,
     mut name_for: impl FnMut(NodeId) -> Result<u64, Error>,
-) -> Result<Circuit, Error> {
-    let affected: Vec<_> = rewrite
-        .rebuilt_inputs
-        .into_iter()
-        .filter_map(|id| {
-            let kind = rewrite.circuit.node(id)?.operator_kind()?;
-            matches!(kind, Op::Deindex | Op::Noop).then_some((id, kind))
-        })
-        .collect();
-    if affected.is_empty() {
-        return Ok(rewrite.circuit);
-    }
+) -> Result<CircuitEditor, Error> {
     let mut edit = CircuitEditor::new(rewrite.circuit);
-    for (id, kind) in affected {
+    for id in rewrite.rebuilt_inputs {
+        let Some(kind @ (Op::Deindex | Op::Noop)) =
+            edit.circuit().node(id).and_then(Node::operator_kind)
+        else {
+            continue;
+        };
         let mut counter = name_for(id)?;
         let node = edit.node(id)?;
         let input = node
@@ -202,5 +227,5 @@ pub(super) fn rebuild_projections(
         };
         edit.set_operator_field(id, "function", link(function))?;
     }
-    edit.finish()
+    Ok(edit)
 }

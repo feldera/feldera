@@ -495,7 +495,20 @@ impl CseState {
         next: &mut u64,
         shuffles: &BTreeMap<NodeId, u64>,
     ) -> Result<Circuit, Error> {
-        self.run_observing(circuit, next, shuffles, |_| {})
+        let mut state = self.clone();
+        let mut counter = *next;
+        let mut edit = CircuitEditor::new(circuit);
+        loop {
+            let _span = feldera_sql_ir::timing::span("cse.round");
+            let (rewrite, changed) =
+                edit.finish_projection_round(|graph| state.discover(graph, shuffles))?;
+            if !changed {
+                *self = state;
+                *next = counter;
+                return Ok(rewrite.circuit);
+            }
+            edit = crate::rebuild::edit_input_closures(rewrite, &mut counter)?;
+        }
     }
 
     /// Report the substitutions after each successful round of reconstruction.
@@ -547,6 +560,22 @@ impl CseState {
         Ok(aliases)
     }
 
+    fn discover(
+        &mut self,
+        circuit: &Circuit,
+        shuffles: &BTreeMap<NodeId, u64>,
+    ) -> Result<BTreeMap<NodeId, NodeId>, Error> {
+        let aliases = self.aliases(circuit, shuffles)?;
+        let order = circuit.operator_order(BodyOrder::Preorder)?;
+        self.seen_constants.extend(order.into_iter().filter(|id| {
+            matches!(
+                circuit.node(*id).and_then(Node::operator_kind),
+                Some(Op::Constant | Op::IncrementalConstant)
+            )
+        }));
+        Ok(aliases)
+    }
+
     fn eliminate(
         &mut self,
         mut circuit: Circuit,
@@ -556,14 +585,7 @@ impl CseState {
     ) -> Result<Circuit, Error> {
         loop {
             let _span = feldera_sql_ir::timing::span("cse.round");
-            let aliases = self.aliases(&circuit, shuffles)?;
-            let order = circuit.operator_order(BodyOrder::Preorder)?;
-            self.seen_constants.extend(order.into_iter().filter(|id| {
-                matches!(
-                    circuit.node(*id).and_then(Node::operator_kind),
-                    Some(Op::Constant | Op::IncrementalConstant)
-                )
-            }));
+            let aliases = self.discover(&circuit, shuffles)?;
             if aliases.is_empty() {
                 return Ok(circuit);
             }
@@ -633,6 +655,49 @@ mod tests {
             sum.inputs().map(|p| p.operator).collect::<Vec<_>>(),
             [4, 4, 8, 9].map(NodeId::Outer)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn projection_ids_and_names_match_observed_rounds() -> Result<(), Error> {
+        let mut source = operator(Op::SourceMultiset, 1, &[]);
+        source["outputType"] = json!({"class":"DBSPTypeZSet","id":10,"elementType":{
+            "class":"DBSPTypeInteger","id":11,"width":32,"signed":true,"mayBeNull":false
+        }});
+        let mut operators = vec![source];
+        for (kind, id, inputs) in [
+            (Op::Map, 2, vec![1]),
+            (Op::Map, 3, vec![1]),
+            (Op::Map, 4, vec![2]),
+            (Op::Map, 5, vec![3]),
+            (Op::Noop, 6, vec![5]),
+            (Op::Sum, 7, vec![4, 6]),
+        ] {
+            let mut op = operator(kind, id, &inputs);
+            op["outputType"] = json!({"node":10});
+            operators.push(op);
+        }
+        let graph = Circuit::from_json(json!({
+            "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":operators
+        }))?;
+        let mut rounds = Vec::new();
+        let mut reference_next = 80;
+        let reference = CseState::default().run_observing(
+            graph.clone(),
+            &mut reference_next,
+            &BTreeMap::new(),
+            |aliases| rounds.push(aliases.clone()),
+        )?;
+        assert_eq!(
+            rounds,
+            [(3, 2), (5, 4)].map(|(a, b)| BTreeMap::from([(NodeId::Outer(a), NodeId::Outer(b))]))
+        );
+        assert_eq!(reference_next, 82);
+
+        let mut next = 80;
+        let result = CseState::default().run(graph, &mut next, &BTreeMap::new())?;
+        assert_eq!(next, reference_next);
+        assert_eq!(result.to_json(), reference.to_json());
         Ok(())
     }
 
