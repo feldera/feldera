@@ -411,6 +411,19 @@ pub struct CoordinationActivate {
     /// coordinator would never send it a floor.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub synchronized_inputs: BTreeSet<String>,
+
+    /// The incarnation UUID of the pipeline process that the coordinator means
+    /// to activate, from that process's [CoordinationStatus].
+    ///
+    /// The pipeline refuses the request, with error code
+    /// `IncarnationUuidMismatch`, if this is not its own incarnation UUID.  This
+    /// happens if the pipeline restarted after the coordinator read its status:
+    /// then the coordinator built the request from the old process's status,
+    /// including its exchange address, which can be wrong for the new process.
+    /// A coordinator that predates this field sends none, and then the pipeline
+    /// does not check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation_uuid: Option<Uuid>,
 }
 
 /// Returns true if a coordinator that predates

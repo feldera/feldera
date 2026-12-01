@@ -3285,6 +3285,7 @@ pub mod test_http_helpers {
                 host_urls,
                 distributed_outputs: self.send_distributed_outputs.then_some(distributed),
                 synchronized_inputs: Default::default(),
+                incarnation_uuid: None,
             };
             let response = self.servers[host]
                 .post("/coordination/activate")
@@ -4763,7 +4764,8 @@ async fn coordination_checkpoint_push(
     Ok(HttpResponse::Accepted().json(CheckpointSyncResponse::new(uuid, incarnation_uuid)))
 }
 
-/// Checks a client-supplied incarnation UUID (from `CheckpointStatusQuery`).
+/// Checks a client-supplied incarnation UUID (for example, from
+/// `CheckpointStatusQuery` or `CoordinationActivate`).
 ///
 /// `requested` is `None` for old clients that don't supply an UUID.
 fn check_incarnation_uuid(
@@ -5659,6 +5661,7 @@ async fn coordination_activate_handler(
     state: WebData<ServerState>,
     args: web::Json<CoordinationActivate>,
 ) -> Result<HttpResponse, PipelineError> {
+    check_incarnation_uuid(&state, args.incarnation_uuid)?;
     *state.coordination_activate.lock().unwrap() = Some(args.into_inner());
     state.desired_status_change.notify_waiters();
     Ok(HttpResponse::Ok().finish())
