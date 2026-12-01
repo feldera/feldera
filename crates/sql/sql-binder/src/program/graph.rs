@@ -508,16 +508,25 @@ pub(super) fn append_filter_on(
     row: TypeId,
     predicate: &ProjectValue,
 ) -> u32 {
+    let (owner, environment) = table_input(program, row, &[input]);
+    let root = append_table_expression(program, owner, predicate);
+    append_filter_root(program, input, row, environment, root)
+}
+
+fn append_filter_root(
+    program: &mut Program,
+    input: u32,
+    row: TypeId,
+    environment: EnvironmentId,
+    root: ExprId,
+) -> u32 {
     let relation = program.table.relations;
-    let inputs = vec![input];
-    let (input, environment) = table_input(program, row, &inputs);
-    let root = append_table_expression(program, input, predicate);
     append_relation(
         program,
         InputProducer {
             form: RelationForm::LogicalFilter,
             row,
-            inputs,
+            inputs: vec![input],
             constants: Vec::new(),
         },
         Properties::Filter {
@@ -528,6 +537,67 @@ pub(super) fn append_filter_on(
         Vec::new(),
     );
     relation
+}
+
+/// A derived SELECT can compute a Boolean solely for the outer WHERE.
+/// Move that expression into the filter when every other field is a column
+/// reference. This preserves its single evaluation and the order of fallible calls.
+pub(super) fn filter_projected_boolean<'a>(
+    program: &mut Program,
+    project: u32,
+    predicate: &ProjectValue,
+    mut output: impl Iterator<Item = &'a ProjectValue>,
+) -> Option<u32> {
+    let ProjectValue::Column(test) = predicate else {
+        return None;
+    };
+    let index = project as usize;
+    let producer = &program.producers.relations[index];
+    if producer.form != RelationForm::LogicalProject {
+        return None;
+    }
+    let &[source] = producer.inputs.as_slice() else {
+        return None;
+    };
+    let site = &program.expressions.relation_uses[index];
+    let condition = site.roots[test.field as usize];
+    let is_column = |id: ExprId| {
+        matches!(
+            program.expressions.expressions[id.0 as usize].kind,
+            ObjectKind::InputRef { .. }
+        )
+    };
+    if is_column(condition)
+        || site
+            .roots
+            .iter()
+            .enumerate()
+            .any(|(i, &id)| i != test.field as usize && !is_column(id))
+        || !output.all(|value| matches!(value, ProjectValue::Column(c) if c.field != test.field))
+    {
+        return None;
+    }
+    let mut projection = producer.clone();
+    let property = program.properties.relations[index].clone();
+    let mut columns = site.roots.clone();
+    let source_row = program.producers.relations[source as usize].row;
+    let filtered = append_filter_root(program, source, source_row, site.environment, condition);
+    // The filter only passes TRUE. Retain the derived row and its alias
+    // without evaluating a potentially fallible or volatile predicate twice.
+    columns[test.field as usize] =
+        append_literal(program, test.ty, LiteralValue::Boolean { value: true });
+    projection.inputs = vec![filtered];
+    let (_, environment) = table_input(program, source_row, &projection.inputs);
+    let projected = program.table.relations;
+    append_relation(
+        program,
+        projection,
+        property.fields,
+        environment,
+        columns,
+        property.metadata.hints,
+    );
+    Some(projected)
 }
 
 /// A rank projection can hide computed sort keys or move the rank column.

@@ -1443,6 +1443,47 @@ mod tests {
     }
 
     #[test]
+    fn filters_on_a_derived_boolean_evaluate_it_at_its_input() {
+        use feldera_sql_rel_model::expression_objects::ObjectKind;
+        use feldera_sql_rel_model::relation_properties::Properties;
+        for (select, extra, pushed) in [
+            ("k", "", true),
+            ("k, keep", "", false),
+            ("k, quotient", ", 20/i AS quotient", false),
+        ] {
+            let sql = format!(
+                "CREATE TABLE t(i INT, k INT NOT NULL); CREATE VIEW v AS SELECT {select}
+                 FROM (SELECT k, i > 2 AS keep{extra} FROM t) d WHERE keep;"
+            );
+            let p = bind_sql("filter".into(), &sql).unwrap();
+            let filter = p
+                .properties
+                .relations
+                .iter()
+                .position(|r| matches!(r.fields, Properties::Filter { .. }))
+                .unwrap();
+            let source = p.producers.relations[filter].inputs[0] as usize;
+            assert_eq!(
+                matches!(
+                    p.properties.relations[source].fields,
+                    Properties::Scan { .. }
+                ),
+                pushed,
+                "{sql}"
+            );
+            let root = p.expressions.relation_uses[filter].roots[0];
+            assert_eq!(
+                matches!(
+                    p.expressions.expressions[root.0 as usize].kind,
+                    ObjectKind::Call { .. }
+                ),
+                pushed,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn outer_join_filters_distinguish_padded_rows_from_matching_nulls() {
         use feldera_sql_rel_model::relation_properties::{JoinKind, Properties};
 

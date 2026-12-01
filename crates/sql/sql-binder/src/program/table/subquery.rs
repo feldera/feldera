@@ -263,8 +263,20 @@ pub(super) fn project(
         apply_derived_hint(program, original, hint()?, filtered_join);
         let original_row = program.producers.relations[original as usize].row;
         let (value, _, _) = predicate.into_scalar(&mut program.table.type_table);
-        let filtered =
-            crate::program::graph::append_filter_on(program, original, original_row, &value);
+        let filtered = if program.context.options.language.optimization_level >= 2
+            && aggregate.is_none()
+            && grouping.is_none()
+            && let Some(project) = crate::program::graph::filter_projected_boolean(
+                program,
+                original,
+                &value,
+                fields.iter().map(|field| &field.value),
+            ) {
+            context.discarded_inputs.insert(original);
+            project
+        } else {
+            crate::program::graph::append_filter_on(program, original, original_row, &value)
+        };
         let row = crate::program::projected_row(program, &query.fields);
         query.relation = if let Some(mut aggregate) = aggregate {
             let input =
