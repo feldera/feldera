@@ -31,6 +31,14 @@
 
   const globalDialog = useGlobalDialog()
 
+  // The editor text on each keystroke. `current` updates only on Ctrl+S and blur.
+  const editorText: Record<string, string> = $state({ ...values })
+  // The text of the last save that `onSave` started.
+  let sentText: Record<string, string> | null = null
+  // Unchanged text, or text that is already saved, is safe to replace.
+  const hasUnsavedEdits = (key: string, previousValue: string) =>
+    editorText[key] !== previousValue && editorText[key] !== sentText?.[key]
+
   let current = $state(values)
   {
     let original = $state(refreshOnChange ? values : undefined)
@@ -41,16 +49,18 @@
       values
       $effect.root(() => {
         Object.keys(values).forEach((key) => {
-          if (original[key] !== values[key]) {
-            current[key] = original[key] = values[key]
+          if (original[key] === values[key]) {
+            return
           }
+          // A refresh during or after a save must not replace the edits typed meanwhile.
+          if (!hasUnsavedEdits(key, original[key])) {
+            current[key] = values[key]
+          }
+          original[key] = values[key]
         })
       })
     })
   }
-
-  // The editor text on each keystroke. `current` updates only on Ctrl+S and blur.
-  const editorText: Record<string, string> = $state({ ...values })
 
   // Ignores the formatting, so a reformatted but equal JSON is not a change.
   const normalizeJson = (text: string) => {
@@ -69,27 +79,33 @@
   let isSaving = $state(false)
   let hasSaved = $state(false)
 
-  /** Returns `true` only if `onSave` ran and succeeded. */
+  /** Returns the saved text, or `null` if `onSave` did not run or failed. */
   const save = async () => {
     if (!onSave || isSaving || disabled || !hasChanges) {
-      return false
+      return null
     }
     isSaving = true
+    const text = { ...editorText }
+    sentText = text
     try {
-      await onSave({ ...editorText })
+      await onSave(text)
     } catch {
       // `onSave` reports the error to the user.
-      return false
+      return null
     } finally {
       isSaving = false
     }
     hasSaved = true
-    return true
+    return text
   }
 
   // The Save button closes the dialog after a save. Ctrl+S calls `save` and keeps the dialog open.
+  // Edits typed during the save keep the dialog open, so that they are not lost.
   const saveAndClose = async () => {
-    if (await save()) {
+    const text = await save()
+    const isEditedDuringSave =
+      text && Object.keys(text).some((key) => editorText[key] !== text[key])
+    if (text && !isEditedDuringSave) {
       globalDialog.dialog = null
     }
   }

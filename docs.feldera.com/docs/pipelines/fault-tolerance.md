@@ -88,7 +88,9 @@ Feldera pipeline:
       }
      ```
 
-     Then click on the Apply button.  (For more storage options, click
+     Then click on the Save button, or press Ctrl+S to save and keep
+     the dialog box open.  The Save button stays disabled until you
+     change the configuration.  (For more storage options, click
      on the gear again to see that `{}` has been expanded to show the
      available settings). For all storage configuration options, refer to [pipeline settings](../pipelines/configuration.mdx#runtime-configuration)
 
@@ -112,7 +114,7 @@ Feldera pipeline:
        checkpoint interval of your choice, such as `"5m"`. The default is 60 seconds. `null` will
        disable automatic checkpoints.
 
-     Then, click on the Apply button.  If clicking Apply does not
+     Then, click on the Save button.  If clicking Save does not
      dismiss the dialog box, either storage has not been enabled
      or the running version of Feldera is not the enterprise edition.
 

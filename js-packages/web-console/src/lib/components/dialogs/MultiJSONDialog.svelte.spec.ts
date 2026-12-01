@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
+import { editor } from 'monaco-editor'
 import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
 import MultiJSONDialog from './MultiJSONDialog.svelte'
 
@@ -45,6 +46,13 @@ const changeValue = async () => {
 }
 
 const pressCtrlS = () => userEvent.keyboard('{Control>}s{/Control}')
+
+/** The text in the runtime config editor. */
+const runtimeEditorText = () =>
+  editor
+    .getModels()
+    .find((model) => model.uri.path.endsWith('RuntimeConfig.json'))
+    ?.getValue()
 
 /** A promise that the test settles by hand. */
 const deferred = () => {
@@ -142,6 +150,28 @@ describe('MultiJSONDialog.svelte', () => {
       })
     })
 
+    it('keeps the dialog open and the edits typed during the save', async () => {
+      const globalDialog = useGlobalDialog()
+      const openDialog = (() => {}) as any
+      globalDialog.dialog = openDialog
+      const pendingSave = deferred()
+      const onSave = vi.fn(async (values: Record<string, string>) => {
+        await pendingSave.promise
+        await dialog.rerender({ values: { ...values } })
+      })
+      const dialog = render(MultiJSONDialog, { ...baseProps(), onSave })
+      await changeValue()
+      await saveButton().click()
+      await expect.poll(() => onSave.mock.calls.length).toBe(1)
+      await focusEditor()
+      await userEvent.keyboard('{Control>}{Home}{/Control}{ArrowDown}{End}3')
+      pendingSave.resolve()
+      await expect.element(saveButton()).not.toHaveAttribute('aria-disabled', 'true')
+      expect(globalDialog.dialog).toBe(openDialog)
+      expect(runtimeEditorText()).toBe('{\n  "a": 123\n}')
+      await expect.element(saveButton()).toBeEnabled()
+    })
+
     it('keeps the dialog open and Save enabled when the save fails', async () => {
       const globalDialog = useGlobalDialog()
       const openDialog = (() => {}) as any
@@ -184,12 +214,54 @@ describe('MultiJSONDialog.svelte', () => {
       await expect.element(saveButton()).toBeEnabled()
     })
 
+    it('replaces the editor text with the refreshed values after a save', async () => {
+      const onSave = vi.fn(async () => {
+        await dialog.rerender({ values: { runtimeConfig: '{"a": 12}', programConfig: '{}' } })
+      })
+      const dialog = render(MultiJSONDialog, { ...baseProps(), onSave })
+      await changeValue()
+      await pressCtrlS()
+      await expect.poll(runtimeEditorText).toBe('{"a": 12}')
+      await expect.element(savedMessage()).toBeInTheDocument()
+    })
+
+    it('keeps the edits typed during the save when the values refresh', async () => {
+      const pendingSave = deferred()
+      const onSave = vi.fn(async () => {
+        await pendingSave.promise
+        await dialog.rerender({ values: { runtimeConfig: '{"a": 12}', programConfig: '{}' } })
+      })
+      const dialog = render(MultiJSONDialog, { ...baseProps(), onSave })
+      await changeValue()
+      await pressCtrlS()
+      await userEvent.keyboard('3')
+      pendingSave.resolve()
+      await expect.element(saveButton()).not.toHaveAttribute('aria-disabled', 'true')
+      expect(runtimeEditorText()).toBe('{\n  "a": 123\n}')
+      await expect.element(savedMessage()).not.toBeInTheDocument()
+      await expect.element(saveButton()).toBeEnabled()
+    })
+
+    it('keeps the dialog open without the saved message when the save fails', async () => {
+      const globalDialog = useGlobalDialog()
+      const openDialog = (() => {}) as any
+      globalDialog.dialog = openDialog
+      const onSave = vi.fn(async () => {
+        throw new Error('save failed')
+      })
+      render(MultiJSONDialog, { ...baseProps(), onSave })
+      await changeValue()
+      await pressCtrlS()
+      expect(onSave).toHaveBeenCalledOnce()
+      await expect.element(saveButton()).toBeEnabled()
+      await expect.element(savedMessage()).not.toBeInTheDocument()
+      expect(globalDialog.dialog).toBe(openDialog)
+    })
+
     it('does not save without changes', async () => {
       const { onSave } = renderSavingDialog()
       await focusEditor()
       await pressCtrlS()
-      // Give a save the time to start, then check that none did.
-      await new Promise((resolve) => setTimeout(resolve, 200))
       expect(onSave).not.toHaveBeenCalled()
       await expect.element(savedMessage()).not.toBeInTheDocument()
     })
@@ -201,7 +273,6 @@ describe('MultiJSONDialog.svelte', () => {
       })
       await focusEditor()
       await pressCtrlS()
-      await new Promise((resolve) => setTimeout(resolve, 200))
       expect(onSave).not.toHaveBeenCalled()
     })
 
@@ -214,7 +285,6 @@ describe('MultiJSONDialog.svelte', () => {
       await expect.poll(() => onSave.mock.calls.length).toBe(1)
       await expect.element(saveButton()).toHaveAttribute('aria-disabled', 'true')
       await pressCtrlS()
-      await new Promise((resolve) => setTimeout(resolve, 200))
       expect(onSave).toHaveBeenCalledOnce()
       pendingSave.resolve()
       await expect.element(saveButton()).toHaveAttribute('aria-disabled', 'false')
