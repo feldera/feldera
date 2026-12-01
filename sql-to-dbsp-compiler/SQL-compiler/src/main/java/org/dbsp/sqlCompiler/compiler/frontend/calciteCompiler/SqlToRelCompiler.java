@@ -2123,6 +2123,20 @@ public class SqlToRelCompiler implements IWritesLogs {
         return table;
     }
 
+    /** Rejects a name that the generated Rust code cannot use as an identifier.
+     * @param kind  SQL construct that the name belongs to, for the error message. */
+    static void validateUserDefinedName(String kind, SqlIdentifier name) {
+        String simple = name.getSimple();
+        SourcePositionRange range = new SourcePositionRange(name.getParserPosition());
+        if (Utilities.isRustReserved(simple))
+            throw new CompilationError(range, "Illegal name",
+                    kind + " name " + Utilities.singleQuote(simple) + " is reserved in Rust");
+        if (!Utilities.isLegalRustIdentifier(simple))
+            throw new CompilationError(range, "Illegal name",
+                    kind + " name " + Utilities.singleQuote(simple) +
+                            " can contain only letters, digits, and '_', and must start with a letter or '_'");
+    }
+
     public CreateAggregateStatement compileCreateAggregate(ParsedStatement node, SourceFileContents ignoredSources) {
         SqlCreateAggregate decl = (SqlCreateAggregate) node.statement();
         CalciteObject object = CalciteObject.create(node);
@@ -2130,9 +2144,11 @@ public class SqlToRelCompiler implements IWritesLogs {
             throw new UnsupportedException("IF NOT EXISTS not supported for CREATE AGGREGATE", object);
         if (decl.getReplace())
             throw new UnsupportedException("REPLACE not supported for CREATE AGGREGATE", object);
+        validateUserDefinedName("Aggregate", decl.getName());
         List<Map.Entry<String, RelDataType>> parameters = Linq.map(
                 decl.getParameters(), param -> {
                     SqlAttributeDefinition attr = (SqlAttributeDefinition) param;
+                    validateUserDefinedName("Parameter", attr.name);
                     String name = attr.name.getSimple();
                     RelDataType type = this.specToRel(attr.dataType, false);
                     return new MapEntry<>(name, type);
@@ -2155,9 +2171,11 @@ public class SqlToRelCompiler implements IWritesLogs {
             throw new UnsupportedException("IF NOT EXISTS not supported for CREATE FUNCTION", object);
         if (decl.getReplace())
             throw new UnsupportedException("OR REPLACE not supported for CREATE FUNCTION", object);
+        validateUserDefinedName("Function", decl.getName());
         List<Map.Entry<String, RelDataType>> parameters = Linq.map(
                 decl.getParameters(), param -> {
                     SqlAttributeDefinition attr = (SqlAttributeDefinition) param;
+                    validateUserDefinedName("Parameter", attr.name);
                     String name = attr.name.getSimple();
                     RelDataType type = this.specToRel(attr.dataType, false);
                     return new MapEntry<>(name, type);

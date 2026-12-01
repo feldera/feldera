@@ -573,8 +573,22 @@ public class Utilities {
         return data.get(data.size() - 1);
     }
 
+    /** Strict and reserved Rust keywords of editions 2021 and 2024, and '_'. */
+    private static final Set<String> RUST_RESERVED = Set.of(
+            "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn",
+            "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+            "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
+            "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do",
+            "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
+            "gen", "_");
+
+    /** True if Rust does not accept the identifier as a name. */
+    public static boolean isRustReserved(String identifier) {
+        return RUST_RESERVED.contains(identifier);
+    }
+
     public static boolean isLegalRustIdentifier(String identifier) {
-        if (identifier.isEmpty())
+        if (identifier.isEmpty() || isRustReserved(identifier))
             return false;
         boolean first = true;
         final int length = identifier.length();
