@@ -3228,6 +3228,22 @@ pub mod test_http_helpers {
         /// coordinator activates host 0 first when an input connector needs host 0's choice.
         /// Does not wait for the host to start.
         pub(crate) async fn activate_host(&mut self, host: usize, checkpoints: Option<&[Uuid]>) {
+            let incarnation_uuid = self.states[host].incarnation_uuid;
+            let response = self
+                .try_activate_host(host, checkpoints, Some(incarnation_uuid))
+                .await;
+            assert!(response.status().is_success(), "activating host {host}");
+            self.activated[host] = true;
+        }
+
+        /// Sends `host` the activation that [Self::activate_host] sends, but with
+        /// `incarnation_uuid`, and returns the response.
+        pub(crate) async fn try_activate_host(
+            &self,
+            host: usize,
+            checkpoints: Option<&[Uuid]>,
+            incarnation_uuid: Option<Uuid>,
+        ) -> awc::ClientResponse<actix_web::dev::Decompress<actix_web::dev::Payload>> {
             use feldera_types::coordination::CoordinationActivate;
 
             let host_urls: Vec<String> = if self.send_host_urls {
@@ -3285,15 +3301,13 @@ pub mod test_http_helpers {
                 host_urls,
                 distributed_outputs: self.send_distributed_outputs.then_some(distributed),
                 synchronized_inputs: Default::default(),
-                incarnation_uuid: None,
+                incarnation_uuid,
             };
-            let response = self.servers[host]
+            self.servers[host]
                 .post("/coordination/activate")
                 .send_json(&activate)
                 .await
-                .unwrap();
-            assert!(response.status().is_success(), "activating host {host}");
-            self.activated[host] = true;
+                .unwrap()
         }
 
         /// The second half of [MultihostTestPipeline::start_with_storage]: activates the hosts
@@ -8083,6 +8097,63 @@ pub mod test_http {
             assert!(
                 body.contains("not supported in a multihost pipeline"),
                 "{body}"
+            );
+        });
+    }
+
+    /// A host refuses an activation for another incarnation of the host, as
+    /// when the host restarted after the coordinator read its status, and it
+    /// stays ready for an activation with its own incarnation UUID.
+    #[engine_test(requires(Multihost))]
+    pub fn multihost_activate_checks_incarnation(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let hosts = MultihostTestPipeline::serve(
+                engine,
+                2,
+                2,
+                &multihost_config(),
+                &[("test_output1", 0)],
+                &[],
+            );
+            let mut response = hosts.try_activate_host(1, None, Some(Uuid::now_v7())).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(error["error_code"], "IncarnationUuidMismatch", "{error}");
+            assert!(
+                hosts.states[1]
+                    .coordination_activate
+                    .lock()
+                    .unwrap()
+                    .is_none()
+            );
+
+            hosts.activate(None).await.unwrap();
+        });
+    }
+
+    /// A coordinator that predates `CoordinationActivate::incarnation_uuid`
+    /// sends none, and the host accepts its activation without a check.
+    #[engine_test(requires(Multihost))]
+    pub fn multihost_activate_without_incarnation(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let hosts = MultihostTestPipeline::serve(
+                engine,
+                2,
+                2,
+                &multihost_config(),
+                &[("test_output1", 0)],
+                &[],
+            );
+            let response = hosts.try_activate_host(1, None, None).await;
+            assert!(response.status().is_success(), "{}", response.status());
+            assert!(
+                hosts.states[1]
+                    .coordination_activate
+                    .lock()
+                    .unwrap()
+                    .is_some()
             );
         });
     }
