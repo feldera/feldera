@@ -68,7 +68,7 @@ pub(super) fn expressions(
         .ok_or_else(|| Error("missing relation expressions".into()))
 }
 
-/// Java compiles a view's relational inputs before its outer projection.
+/// Compile expression diagnostics in the same input-first order as the relations.
 pub(super) fn view_expression_warnings(
     program: &Program,
     root: u32,
@@ -91,7 +91,7 @@ pub(super) fn view_expression_warnings(
         } else if visited.insert(relation) {
             if matches!(
                 program.properties.relations[relation as usize].fields,
-                Properties::Project { .. }
+                Properties::Project { .. } | Properties::Filter { .. }
             ) {
                 pending.push((relation, true));
             }

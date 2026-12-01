@@ -1536,6 +1536,26 @@ fn map_membership_coerces_map_keys_and_reports_null_lookups() {
 }
 
 #[test]
+fn a_filter_reports_the_array_compact_warning_at_its_operand() {
+    let sql = "CREATE TABLE t(id BIGINT NOT NULL, k INT NOT NULL);\nCREATE VIEW v AS SELECT id FROM t WHERE CARDINALITY(ARRAY_COMPACT(ARRAY[k,k])) > 0;";
+    let output = invoke_with_args(&["--emit-s2", "build", "abi", "-"], sql);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let warnings = doc["diagnostics"]["messages"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["type"], "unnecessary function call");
+    assert_eq!(
+        warnings[0]["message"],
+        "ARRAY_COMPACT(ARRAY[`k`, `k`])#2: no null elements in the array"
+    );
+    assert_eq!(warnings[0]["range"]["start_line_number"], 2);
+}
+
+#[test]
 fn failed_map_lookup_operand_preserves_a_siblings_runtime_expression() {
     let sql = "CREATE TABLE t(k INT);
                CREATE VIEW v AS SELECT MAP_CONTAINS_KEY(MAP[1,1/0],k), 1+2 FROM t;";
