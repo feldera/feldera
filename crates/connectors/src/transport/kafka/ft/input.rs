@@ -584,7 +584,7 @@ impl KafkaFtInputReaderInner {
         // and splitting the partition queues.  But (presumably), after we
         // process initial messages that might go to the main queue, the rest
         // should go to the split queues.
-        while let Some(message) = self.kafka_consumer.poll(Duration::ZERO) {
+        while let Some(message) = self.poll_main() {
             match message {
                 Err(KafkaError::PartitionEOF(p)) if receivers.contains_key(&p) => {
                     receivers[&p].eof.store(true, Ordering::Relaxed);
@@ -699,7 +699,7 @@ impl KafkaFtInputReaderInner {
                 }
 
                 // Poll the Kafka consumer. We don't want messages from it but it's obligatory.
-                match self.kafka_consumer.poll(Duration::ZERO) {
+                match self.poll_main() {
                     Some(Err(e)) => {
                         let (fatal, e) = self.refine_error(e);
                         consumer.error(fatal, e, Some("kafka-poll"));
@@ -949,7 +949,7 @@ impl KafkaFtInputReaderInner {
             // Keep polling even while the consumer is paused as `BaseConsumer`
             // processes control messages (including rebalancing and errors)
             // within the polling thread.
-            match self.kafka_consumer.poll(Duration::ZERO) {
+            match self.poll_main() {
                 None => (),
                 Some(Err(e)) => {
                     let (fatal, e) = self.refine_error(e);
@@ -1019,6 +1019,61 @@ impl KafkaFtInputReaderInner {
 
     fn refine_error(&self, e: KafkaError) -> (bool, AnyError) {
         refine_kafka_error(self.kafka_consumer.client(), e)
+    }
+
+    /// Polls the consumer queue, which [BaseConsumer::poll] reads, without
+    /// waiting, until it gets a message or an error or the queue is empty.
+    ///
+    /// With a zero timeout, [BaseConsumer::poll] also returns `None` after it
+    /// handles one event that is not a message, such as a statistics or log
+    /// event, even if messages wait behind that event (issue #8147).  When
+    /// rdkafka fixes <https://github.com/fede1024/rust-rdkafka/issues/878>,
+    /// remove this workaround and [main_queue_len].
+    ///
+    /// The loop has no limit, because librdkafka gives log, statistics and
+    /// other events a priority, which puts each new event in front of the
+    /// messages that wait in the queue.  A limit on the number of polls could
+    /// thus stop before a message.  Each poll takes microseconds, and
+    /// librdkafka makes events much more slowly than that, so the loop ends.
+    ///
+    /// Before the split, librdkafka puts each fetched message in this queue,
+    /// and the split stops that.  Thus, after the start-up drain, a message
+    /// from this function means a bug.
+    fn poll_main(&self) -> Option<KafkaResult<BorrowedMessage<'_>>> {
+        loop {
+            if let Some(result) = self.kafka_consumer.poll(Duration::ZERO) {
+                return Some(result);
+            }
+            if main_queue_len(&self.kafka_consumer) == 0 {
+                return None;
+            }
+        }
+    }
+}
+
+/// Returns the number of events in the queue that [BaseConsumer::poll] reads
+/// for `consumer`.
+///
+/// That is the consumer queue if `consumer` has a `group.id`, which
+/// `KafkaInputConfig::validate` always sets, and otherwise the main queue
+/// (see `BaseConsumer::from_config`).
+fn main_queue_len<C: ConsumerContext>(consumer: &BaseConsumer<C>) -> usize {
+    use rdkafka::bindings::{
+        rd_kafka_queue_destroy, rd_kafka_queue_get_consumer, rd_kafka_queue_get_main,
+        rd_kafka_queue_length,
+    };
+
+    // SAFETY: the client stays alive during the call, and we destroy the new
+    // queue handle that we get.
+    unsafe {
+        let client = consumer.client().native_ptr();
+        let mut queue = rd_kafka_queue_get_consumer(client);
+        if queue.is_null() {
+            queue = rd_kafka_queue_get_main(client);
+        }
+        let len = rd_kafka_queue_length(queue);
+        rd_kafka_queue_destroy(queue);
+        len
     }
 }
 
