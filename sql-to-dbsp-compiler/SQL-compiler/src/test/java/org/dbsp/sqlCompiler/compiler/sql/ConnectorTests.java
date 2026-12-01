@@ -1334,17 +1334,22 @@ public class ConnectorTests extends BaseSQLTests {
 
     @Test
     public void postgresWriterCdcOnConflictDoNothing() {
-        viewConnectorTest("""
-                "transport": {
-                  "name": "postgres_output",
-                  "config": {
-                    "uri": "postgres://localhost/db",
-                    "table": "t",
-                    "mode": "cdc",
-                    "on_conflict_do_nothing": true
-                  }
-                }""",
-                "\"on_conflict_do_nothing\" is not supported in CDC mode");
+        runCleanConnectorTest("""
+                CREATE TABLE T (x INT);
+                CREATE VIEW V WITH (
+                  'connectors' = '[{
+                    "name": "c",
+                    "transport": {
+                      "name": "postgres_output",
+                      "config": {
+                        "uri": "postgres://localhost/db",
+                        "table": "t",
+                        "mode": "cdc",
+                        "on_conflict_do_nothing": true
+                      }
+                    }
+                  }]'
+                ) AS SELECT * FROM T;""");
     }
 
     @Test

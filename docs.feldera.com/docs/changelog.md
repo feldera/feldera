@@ -10,6 +10,13 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- The PostgreSQL output connector accepts `on_conflict_do_nothing` in CDC
+  mode, where it skips a row that conflicts with a row already in the table.
+  A table whose primary key identifies each change then keeps one copy of an
+  event that the connector writes more than once, for example after a
+  fault-tolerant pipeline resumes after a crash. The new metric
+  `postgres_output_skipped_events_total` counts the skipped rows. See
+  [Removing duplicate events](/connectors/sinks/postgresql#removing-duplicate-events).
 - The PostgreSQL output connector in materialized mode now writes an update
   of a row that is not in the table. Before, the `UPDATE` did not change the
   table, so a row that is missing because an earlier batch failed to write

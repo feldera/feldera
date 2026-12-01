@@ -19,6 +19,7 @@ use crate::{
 use anyhow::{Context, Result as AnyResult, anyhow, bail};
 use feldera_adapterlib::catalog::SerKeyRange;
 use feldera_adapterlib::format::MAX_RECORD_LEN_IN_ERRMSG;
+use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::transport::{
     CommandHandler, OutputBatchType, OutputEndpointCallbacks, Step,
 };
@@ -46,8 +47,38 @@ enum WorkerCommand {
 }
 
 enum WorkerResult {
-    Ok { num_bytes: usize, num_rows: usize },
+    Ok(CommitTotals),
     Err(anyhow::Error),
+}
+
+/// What a worker's transaction sent to the table, reported once it commits.
+#[derive(Clone, Copy, Default)]
+struct CommitTotals {
+    num_bytes: usize,
+    num_rows: usize,
+    /// Rows of `num_rows` that the table skipped. See [`PostgresWorker::num_skipped`].
+    num_skipped: usize,
+}
+
+/// Metrics of the endpoint, exported through the pipeline's `/metrics` endpoint.
+#[derive(Default)]
+struct PostgresOutputMetrics {
+    /// Events that the table skipped in cdc mode, counted when the transaction
+    /// that sent them commits.
+    skipped_events: AtomicU64,
+}
+
+impl ConnectorMetrics for PostgresOutputMetrics {
+    fn metrics(&self) -> Vec<(&'static str, &'static str, ValueType, f64)> {
+        vec![(
+            "postgres_output_skipped_events_total",
+            "Change events that the connector sent in `cdc` mode and the table skipped, \
+             because `on_conflict_do_nothing` is set and the table already held an event \
+             with the same primary key.",
+            ValueType::Counter,
+            self.skipped_events.load(Ordering::Relaxed) as f64,
+        )]
+    }
 }
 
 /// Maximum number of times a worker writes one batch.
@@ -117,9 +148,14 @@ struct PostgresWorker {
     /// if the transaction then commits cleanly, so that it measures what reached
     /// the table rather than what the worker attempted.
     num_bytes: usize,
-    /// Rows written by statements in the current transaction, counted and
+    /// Rows sent by statements in the current transaction, counted and
     /// reported on the same terms as [`Self::num_bytes`].
     num_rows: usize,
+    /// Rows of [`Self::num_rows`] that the table skipped, counted and reported
+    /// on the same terms. Only cdc mode counts them: there, with
+    /// `on_conflict_do_nothing`, the table skips an event whose primary key it
+    /// already holds.
+    num_skipped: usize,
     /// Rows encoded for the current batch, counted as they are buffered rather
     /// than as statements succeed, so that a failed batch can report how many
     /// rows never reached the table. Unlike [`Self::num_rows`], this count
@@ -208,6 +244,7 @@ impl PostgresWorker {
             key_schema: key_schema.clone(),
             num_rows: 0,
             num_bytes: 0,
+            num_skipped: 0,
             batch_rows: 0,
             transaction_state: TransactionState::Open,
             pending_batch: None,
@@ -299,38 +336,49 @@ impl PostgresWorker {
             .map_err(BackoffError::Permanent)?
             .execute(&stmt, &[&v]);
 
-        if let Err(e) = result {
-            // Report only a prefix of the payload: it holds a whole batch of
-            // records, up to `max_buffer_size`, which is far too large
-            // to keep in the error list served by `/stats`. The postgres error
-            // below the context embeds the failing row, so a fixed prefix
-            // bound can push the whole message past MAX_CONNECTOR_ERROR_LEN;
-            // give the prefix only the room the error chain leaves over.
-            const ERRMSG_HEADROOM_BYTES: usize = 512;
-            let error = BackoffError::from(e);
-            let payload_prefix_budget = MAX_CONNECTOR_ERROR_LEN
-                .saturating_sub(error.message_len() + ERRMSG_HEADROOM_BYTES)
-                .min(MAX_RECORD_LEN_IN_ERRMSG);
-            let error = error.context(format!(
-                "while executing {name} statement for {num_records} record(s) ({} bytes), which start with: {}",
-                v.len(),
-                truncate_ellipse(v, payload_prefix_budget, "...")
-            ));
+        let rows_written = match result {
+            Ok(rows_written) => rows_written,
+            Err(e) => {
+                // Report only a prefix of the payload: it holds a whole batch of
+                // records, up to `max_buffer_size`, which is far too large
+                // to keep in the error list served by `/stats`. The postgres error
+                // below the context embeds the failing row, so a fixed prefix
+                // bound can push the whole message past MAX_CONNECTOR_ERROR_LEN;
+                // give the prefix only the room the error chain leaves over.
+                const ERRMSG_HEADROOM_BYTES: usize = 512;
+                let error = BackoffError::from(e);
+                let payload_prefix_budget = MAX_CONNECTOR_ERROR_LEN
+                    .saturating_sub(error.message_len() + ERRMSG_HEADROOM_BYTES)
+                    .min(MAX_RECORD_LEN_IN_ERRMSG);
+                let error = error.context(format!(
+                    "while executing {name} statement for {num_records} record(s) ({} bytes), which start with: {}",
+                    v.len(),
+                    truncate_ellipse(v, payload_prefix_budget, "...")
+                ));
 
-            // Transaction state is decided by whether the error is retry-able.
-            self.transaction_state = if error.should_retry() {
-                TransactionState::Lost
-            } else {
-                TransactionState::Rejected
-            };
+                // Transaction state is decided by whether the error is retry-able.
+                self.transaction_state = if error.should_retry() {
+                    TransactionState::Lost
+                } else {
+                    TransactionState::Rejected
+                };
 
-            return Err(error);
-        }
+                return Err(error);
+            }
+        };
 
         // Count what this statement wrote. The transaction still has to commit
         // for any of it to survive, which `batch_end_inner` decides.
         self.num_bytes += v.len();
         self.num_rows += num_records;
+        // In cdc mode, every statement inserts each record it sends, so the
+        // records it did not write are the ones `ON CONFLICT DO NOTHING`
+        // skipped. In materialized mode, an update or a delete of a missing
+        // key writes no row either, so the shortfall there is not a count of
+        // skipped rows.
+        if self.is_cdc() {
+            self.num_skipped += num_records.saturating_sub(rows_written as usize);
+        }
 
         // Report progress: these records have now been sent to postgres within
         // the open transaction.  The endpoint resets the counter to 0 at batch
@@ -431,6 +479,7 @@ impl PostgresWorker {
         self.transaction = None;
         self.num_bytes = 0;
         self.num_rows = 0;
+        self.num_skipped = 0;
         self.client = connect(&self.config, &self.endpoint_name)?;
 
         self.prepared_statements = PreparedStatements::new(
@@ -562,14 +611,15 @@ These statements were successfully prepared before reconnecting. Does the table 
         // encodes it from the start, so its rows are counted from the start too.
         self.num_bytes = 0;
         self.num_rows = 0;
+        self.num_skipped = 0;
         self.batch_rows = 0;
         self.transaction_state = TransactionState::Open;
 
         Ok(())
     }
 
-    /// Flush remaining buffers, commit the transaction, and return (bytes, rows) written.
-    fn batch_end_inner(&mut self) -> Result<(usize, usize), BackoffError> {
+    /// Flush remaining buffers, commit the transaction, and return what it wrote.
+    fn batch_end_inner(&mut self) -> Result<CommitTotals, BackoffError> {
         self.flush();
 
         // Do not try to commit a transaction the server has already discarded:
@@ -578,6 +628,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             self.transaction = None;
             self.num_bytes = 0;
             self.num_rows = 0;
+            self.num_skipped = 0;
             return Err(BackoffError::Temporary(anyhow!(
                 "the connection to PostgreSQL dropped before the rows for table {:?} \
                  could be committed",
@@ -612,10 +663,11 @@ These statements were successfully prepared before reconnecting. Does the table 
 
         transaction.commit()?;
 
-        let num_bytes = std::mem::take(&mut self.num_bytes);
-        let num_rows = std::mem::take(&mut self.num_rows);
-
-        Ok((num_bytes, num_rows))
+        Ok(CommitTotals {
+            num_bytes: std::mem::take(&mut self.num_bytes),
+            num_rows: std::mem::take(&mut self.num_rows),
+            num_skipped: std::mem::take(&mut self.num_skipped),
+        })
     }
 
     /// Write the current batch, and write it again from the start if the
@@ -635,9 +687,11 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// the batch again. In `materialized` mode that is harmless, since an insert
     /// resolves conflicts and updates and deletes are idempotent. In `cdc` mode
     /// the target is append-only, so a batch that did commit gains a duplicate
-    /// set of rows. Duplicates are the lesser evil for an event log, and this
-    /// connector does not claim to be fault tolerant either way.
-    fn write_batch(&mut self) -> AnyResult<(usize, usize)> {
+    /// set of rows, unless `on_conflict_do_nothing` is set and the table's
+    /// primary key identifies each change: then the rewrite skips those rows.
+    /// Duplicates are the lesser evil for an event log, and this connector does
+    /// not claim to be fault tolerant either way.
+    fn write_batch(&mut self) -> AnyResult<CommitTotals> {
         let mut last_error = None;
 
         for attempt in 0..MAX_BATCH_WRITE_ATTEMPTS {
@@ -858,10 +912,7 @@ impl PostgresWorker {
                 WorkerCommand::Broadcast(BroadcastCommand::BatchStart) => loop {
                     match self.batch_start_inner() {
                         Ok(()) => {
-                            let _ = result_tx.send(WorkerResult::Ok {
-                                num_bytes: 0,
-                                num_rows: 0,
-                            });
+                            let _ = result_tx.send(WorkerResult::Ok(CommitTotals::default()));
                             break;
                         }
                         // A pipeline that is stopping has no use for a
@@ -878,10 +929,7 @@ impl PostgresWorker {
                                 self.worker_idx,
                                 e.inner()
                             );
-                            let _ = result_tx.send(WorkerResult::Ok {
-                                num_bytes: 0,
-                                num_rows: 0,
-                            });
+                            let _ = result_tx.send(WorkerResult::Ok(CommitTotals::default()));
                             break;
                         }
                         Err(e) if e.should_retry() => {
@@ -912,19 +960,13 @@ impl PostgresWorker {
                         extra_columns,
                     });
                     let _ = match result {
-                        Ok(()) => result_tx.send(WorkerResult::Ok {
-                            num_bytes: 0,
-                            num_rows: 0,
-                        }),
+                        Ok(()) => result_tx.send(WorkerResult::Ok(CommitTotals::default())),
                         Err(e) => result_tx.send(WorkerResult::Err(e)),
                     };
                 }
                 WorkerCommand::Broadcast(BroadcastCommand::BatchEnd) => {
                     let _ = match self.write_batch() {
-                        Ok((num_bytes, num_rows)) => result_tx.send(WorkerResult::Ok {
-                            num_bytes,
-                            num_rows,
-                        }),
+                        Ok(totals) => result_tx.send(WorkerResult::Ok(totals)),
                         Err(e) => result_tx.send(WorkerResult::Err(e)),
                     };
                     // Release the batch, and with it the worker's reference to
@@ -970,6 +1012,8 @@ pub struct PostgresOutputEndpoint {
     /// across all worker threads.  Registered with the controller's metrics
     /// during construction; reset to 0 at batch boundaries.
     records_written: Arc<AtomicU64>,
+    /// The endpoint's metrics, registered with the controller in cdc mode.
+    metrics: Arc<PostgresOutputMetrics>,
 }
 
 /// Commands supported by the Postgres output connector.
@@ -1122,9 +1166,15 @@ impl PostgresOutputEndpoint {
         // is exposed; `add_output()` has already been called by this point so
         // the metrics slot exists.
         let records_written = Arc::new(AtomicU64::new(0));
+        let metrics = Arc::new(PostgresOutputMetrics::default());
         if let Some(c) = controller.upgrade() {
             c.status
                 .register_batch_progress_counter(&endpoint_id, records_written.clone());
+            // Only cdc mode counts skipped rows; see `PostgresWorker::num_skipped`.
+            if matches!(config.mode, PostgresWriteMode::Cdc) {
+                c.status
+                    .set_output_custom_metrics(endpoint_id, metrics.clone());
+            }
         }
 
         for i in 0..num_threads {
@@ -1174,10 +1224,11 @@ impl PostgresOutputEndpoint {
             num_bytes: 0,
             num_rows: 0,
             records_written,
+            metrics,
         })
     }
 
-    /// Send `cmd` to every worker, wait for all replies, and accumulate byte/row counts.
+    /// Send `cmd` to every worker, wait for all replies, and accumulate their counts.
     fn broadcast_and_collect(&mut self, cmd: BroadcastCommand) -> Result<(), anyhow::Error> {
         for handle in &self.handles {
             let _ = handle.cmd_tx.send(WorkerCommand::Broadcast(cmd));
@@ -1187,12 +1238,12 @@ impl PostgresOutputEndpoint {
 
         for handle in &self.handles {
             match handle.result_rx.recv() {
-                Ok(WorkerResult::Ok {
-                    num_bytes,
-                    num_rows,
-                }) => {
-                    self.num_bytes += num_bytes;
-                    self.num_rows += num_rows;
+                Ok(WorkerResult::Ok(totals)) => {
+                    self.num_bytes += totals.num_bytes;
+                    self.num_rows += totals.num_rows;
+                    self.metrics
+                        .skipped_events
+                        .fetch_add(totals.num_skipped as u64, Ordering::Relaxed);
                 }
                 Ok(WorkerResult::Err(e)) => {
                     errors.push(e);
@@ -1335,7 +1386,7 @@ impl Encoder for PostgresOutputEndpoint {
         let mut errors: Vec<anyhow::Error> = Vec::new();
         for i in 0..workers_dispatched {
             match self.handles[i].result_rx.recv() {
-                Ok(WorkerResult::Ok { .. }) => {}
+                Ok(WorkerResult::Ok(_)) => {}
                 Ok(WorkerResult::Err(e)) => errors.push(e),
                 Err(_) => errors.push(anyhow!("worker thread disconnected")),
             }
@@ -2398,6 +2449,134 @@ pub mod tests {
 
             let expected: Vec<_> = updates.into_iter().map(|(_old, new)| new).collect();
             assert_eq!(query_all(&mut client), expected);
+
+            client
+                .execute(&format!(r#"DROP TABLE "{TEST_TABLE}""#), &[])
+                .unwrap();
+        }
+
+        /// Writes three batches: one that inserts `records`, one that updates each of them, and
+        /// one that deletes the updated rows.
+        fn insert_update_delete(
+            engine: &dyn ConnectorTestEngine,
+            endpoint: &mut PostgresOutputEndpoint,
+            records: &[Value],
+        ) {
+            let updates = updates_of(records);
+            let updated: Vec<_> = updates.iter().map(|(_old, new)| new.clone()).collect();
+            encode_batch(endpoint, &build_insert_batch(engine, records));
+            encode_batch(endpoint, &build_upsert_batch(engine, &updates));
+            encode_batch(endpoint, &build_delete_batch(engine, &updated));
+        }
+
+        /// Returns the events that [`insert_update_delete`] writes in cdc mode for `records`,
+        /// each a row with its `__feldera_op`, in the order of [`query_cdc_events`].
+        fn insert_update_delete_events(records: &[Value]) -> Vec<(Value, String)> {
+            updates_of(records)
+                .into_iter()
+                .flat_map(|(old, new)| {
+                    [
+                        (old, "i".to_string()),
+                        (new.clone(), "d".to_string()),
+                        (new, "u".to_string()),
+                    ]
+                })
+                .collect()
+        }
+
+        /// Returns the events that the connector wrote in cdc mode, each a row with its
+        /// `__feldera_op` and `__feldera_ts`, ordered by `id`, `s`, and `__feldera_op`.
+        fn query_cdc_events(client: &mut postgres::Client) -> Vec<(Value, String, i64)> {
+            let rows = client
+                .query(
+                    &format!(
+                        r#"SELECT id, b, i, s, __feldera_op, __feldera_ts FROM "{TEST_TABLE}" ORDER BY id, s COLLATE "C", __feldera_op"#
+                    ),
+                    &[],
+                )
+                .expect("failed to query");
+            rows.into_iter()
+                .map(|row| {
+                    let record = record(
+                        row.get(0),
+                        row.get(1),
+                        row.get(2),
+                        row.get::<_, String>(3).as_str(),
+                    );
+                    (record, row.get(4), row.get(5))
+                })
+                .collect()
+        }
+
+        /// In cdc mode, with `on_conflict_do_nothing` and a primary key that identifies each
+        /// change, the connector skips an insert, update, or delete event that the table already
+        /// holds: writing the same batches again keeps the first copy of each event, and counts
+        /// the skipped events.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn cdc_on_conflict_do_nothing_skips_written_events(engine: &dyn ConnectorTestEngine) {
+            let mut client = pg_client();
+            // `s` stands in for a version column, which every update changes.
+            client
+                .batch_execute(&format!(
+                    r#"DROP TABLE IF EXISTS "{TEST_TABLE}";
+                    CREATE TABLE "{TEST_TABLE}" (
+                        id int,
+                        b bool NOT NULL,
+                        i int8,
+                        s varchar,
+                        __feldera_op char,
+                        __feldera_ts bigint NOT NULL,
+                        PRIMARY KEY (id, s, __feldera_op)
+                    )"#
+                ))
+                .expect("failed to create test table");
+
+            let mut config = make_config_with_extra_columns(1, Vec::new());
+            config.mode = PostgresWriteMode::Cdc;
+            config.on_conflict_do_nothing = true;
+            let mut endpoint = PostgresOutputEndpoint::new(
+                EndpointId::default(),
+                "test_endpoint",
+                &config,
+                &Some(key_relation()),
+                &value_relation(),
+                Weak::new(),
+                true,
+            )
+            .expect("failed to create endpoint");
+
+            let skipped_events = |endpoint: &PostgresOutputEndpoint| {
+                endpoint.metrics.skipped_events.load(Ordering::Relaxed)
+            };
+
+            let records = make_records(11);
+            insert_update_delete(engine, &mut endpoint, &records[..10]);
+            let written_once = query_cdc_events(&mut client);
+            assert_eq!(skipped_events(&endpoint), 0);
+            // The same batches again, now with the events of one more row. A conflict that
+            // failed a batch would lose that row's event with the rest of the batch.
+            insert_update_delete(engine, &mut endpoint, &records);
+            // Every event of the first write, and no other, is skipped and counted.
+            assert_eq!(skipped_events(&endpoint), written_once.len() as u64);
+            drop(endpoint);
+            let written_twice = query_cdc_events(&mut client);
+
+            let without_times = |events: &[(Value, String, i64)]| -> Vec<(Value, String)> {
+                events
+                    .iter()
+                    .map(|(row, op, _ts)| (row.clone(), op.clone()))
+                    .collect()
+            };
+            assert_eq!(
+                without_times(&written_once),
+                insert_update_delete_events(&records[..10])
+            );
+            assert_eq!(
+                without_times(&written_twice),
+                insert_update_delete_events(&records)
+            );
+            // The first ten rows keep the events of the first write, with their timestamps.
+            assert_eq!(written_twice[..written_once.len()], written_once[..]);
 
             client
                 .execute(&format!(r#"DROP TABLE "{TEST_TABLE}""#), &[])

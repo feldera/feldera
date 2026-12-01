@@ -15011,7 +15011,7 @@
               },
               "cdc_ts_column": {
                 "type": "string",
-                "description": "Name of the timestamp metadata column in CDC mode.\n\nOnly used when `mode = \"cdc\"`. This column will contain the timestamp\n(in RFC 3339 format) when the batch of updates was output\nby the pipeline.\n\nDefault: `\"__feldera_ts\"`",
+                "description": "Name of the timestamp metadata column in CDC mode.\n\nOnly used when `mode = \"cdc\"`. This column will contain the time when\nthe record was output, in microseconds since January 1, 1970 UTC.\n\nDefault: `\"__feldera_ts\"`",
                 "default": "__feldera_ts"
               },
               "extra_columns": {
@@ -15042,7 +15042,7 @@
               },
               "on_conflict_do_nothing": {
                 "type": "boolean",
-                "description": "Specifies how the connector handles conflicts when executing an `INSERT`\ninto a table with a primary key. By default, an existing row with the same\nkey is overwritten. Setting this flag to `true` preserves the existing row\nand ignores the new insert.\n\nThis setting does not affect `UPDATE` statements, which always replace the\nvalue associated with the key.\n\nThis setting is not supported when `mode = \"cdc\"`, since all operations\nare performed as append-only `INSERT`s into the target table.\nAny conflict in CDC mode will result in an error.\n\nDefault: `false`"
+                "description": "Specifies how the connector handles conflicts when executing an `INSERT`\ninto a table with a primary key.\n\nWhen `mode = \"materialized\"`, by default, an existing row with the same\nkey is overwritten. Setting this flag to `true` preserves the existing row\nand ignores the new insert. This setting does not affect `UPDATE`\nstatements, which always replace the value associated with the key.\n\nWhen `mode = \"cdc\"`, all operations are `INSERT`s, and by default, a\nconflict is an error. Setting this flag to `true` skips the conflicting\nrow. A table whose primary key identifies each change, such as the\nview's key, a version column, and `cdc_op_column`, then keeps one copy of\nan event that the connector writes more than once.\n\nDefault: `false`"
               },
               "table": {
                 "type": "string",

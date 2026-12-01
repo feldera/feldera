@@ -30,7 +30,7 @@ in the PostgreSQL table.
 | `verify_hostname`                | boolean | `true`         | True to enable hostname verification when using TLS. True by default.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `max_records_in_buffer`          | integer |                | The maximum number of records in a single buffer. If not specified, there is no explicit limit on the number of records, but the buffer may still be constrained by `max_buffer_size`.                                                                                                                                                                                                                                                                                                                                                                                |
 | `max_buffer_size`                | string  | `"1Mi"`        | The maximum buffer size for a single operation, such as `"1Mi"`. `max_buffer_size_bytes`, a number of bytes, is a deprecated alias. Buffers for `INSERT`, `UPDATE`, and `DELETE` queries are maintained separately. Default is 1 MiB (`1048576` bytes).                                                                                                                                                                                                                                                                                                                                                                                              |
-| `on_conflict_do_nothing`         | bool    | `false`        | Specifies how the connector handles conflicts when executing an `INSERT` into a table with a primary key. By default, an existing row with the same key is overwritten. Setting this flag to `true` preserves the existing row and ignores the new insert. <p> This setting does not affect `UPDATE` statements, which always replace the value associated with the key.</p><p>**This setting has no effect when `mode = "cdc"`, since all operations are performed as append-only `INSERT`s into the target table. Any conflict in CDC mode will result in an error.**</p> |
+| `on_conflict_do_nothing`         | bool    | `false`        | Specifies how the connector handles conflicts when executing an `INSERT` into a table with a primary key. In materialized mode, by default, an existing row with the same key is overwritten. Setting this flag to `true` preserves the existing row and ignores the new insert. <p> This setting does not affect `UPDATE` statements, which always replace the value associated with the key.</p><p>In CDC mode, by default, a conflict is an error. Setting this flag to `true` skips the conflicting row; see [Removing duplicate events](#removing-duplicate-events).</p> |
 | `threads`                        | integer | `1`            | Number of parallel worker threads used to write to PostgreSQL. Each worker opens its own connection and handles a disjoint partition of the data. Increasing this value can improve throughput for large batches. Must be at least 1.                                                                                                                                                                                                                                                                                                                                       |
 | `extra_columns`                  | array of strings |        | The list of PostgreSQL columns that the Feldera view does not write. The connector writes the value last set by the `set_extra_columns` command into each of them; see [Extra columns](#extra-columns).                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
@@ -103,6 +103,61 @@ When using CDC mode, you must ensure your PostgreSQL table includes the metadata
 - Timestamp column (default: `__feldera_ts`): Contains timestamp when the record was output; in microseconds since January 1, 1970 UTC
 
 You can customize the names of these columns using the `cdc_op_column` and `cdc_ts_column` configuration options.
+
+##### Removing duplicate events
+
+The connector can write an event more than once: when the connection to
+PostgreSQL drops during a commit, and when a
+[fault-tolerant](/pipelines/fault-tolerance) pipeline resumes after a crash
+and writes again the output that it produced after its last checkpoint. Each
+copy of an event has a new timestamp.
+
+To keep one copy of each event, set `on_conflict_do_nothing` to `true`, and
+give the table a primary key that identifies each change: the columns of the
+view's unique key, a column of the view that changes on every update of a
+row, such as a version number, and the operation column. For example:
+
+```sql
+-- PostgreSQL
+CREATE TABLE feldera_events (
+    id           INT,
+    version      BIGINT,
+    s            VARCHAR,
+    __feldera_op CHAR,
+    __feldera_ts BIGINT,
+    PRIMARY KEY (id, version, __feldera_op)
+);
+```
+
+The connector then skips a row whose key is already in the table, whether
+the row is a copy or a real change, so choose the key with care:
+
+- Leave out the timestamp column. Copies of an event have different
+  timestamps, so they do not conflict.
+- Include the version column. Without it, the connector keeps only the first
+  insert, update, and delete of each key.
+- Do not use this setting if a row can leave the view and later return with
+  the same version, for example through a join. The return repeats the key
+  of an earlier change, so the connector skips it.
+
+The connector counts the events that it skips in the
+`postgres_output_skipped_events_total` metric, which the pipeline's
+`/metrics` endpoint exports. With a key that identifies each change, the
+count grows only when the connector writes events again, after a dropped
+connection or a resume. If it grows at other times, real changes share a key,
+and the table is losing them. Skipped events still count toward the
+connector's transmitted records.
+
+With [at-least-once](/pipelines/fault-tolerance) fault tolerance, removing
+duplicates is best effort. After a resume, the pipeline can group its input
+into steps differently than before the crash, and so write a change as a
+different event. For example, before the crash, one step inserts version 1
+of a row and the next step updates it to version 2; after the resume, a
+single step inserts version 2. The insert does not conflict with the update,
+so the table keeps both. The connector can also write such an event after
+the events of later changes to the row, so the timestamps do not order a
+row's changes. Order them by the version column instead; at the same
+version, a delete comes last.
 
 ### Connecting with TLS / SSL
 
