@@ -1536,6 +1536,28 @@ fn map_membership_coerces_map_keys_and_reports_null_lookups() {
 }
 
 #[test]
+fn a_derived_nullable_predicate_lowers_after_pushdown() {
+    let sql = "CREATE TABLE t(k INT NOT NULL, observed TIMESTAMP);
+               CREATE VIEW current_rows AS SELECT k FROM
+               (SELECT k, observed >= NOW() AS keep FROM t) d WHERE keep;";
+    let output = invoke_with_args(
+        &["--engine", "gen2", "--pipeline-profile", "--emit-s2", "build", "abi", "-"],
+        sql,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(doc["circuit"]["allOperators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|op| op["class"] == "DBSPFilterOperator"));
+}
+
+#[test]
 fn a_filter_reports_the_array_compact_warning_at_its_operand() {
     let sql = "CREATE TABLE t(id BIGINT NOT NULL, k INT NOT NULL);\nCREATE VIEW v AS SELECT id FROM t WHERE CARDINALITY(ARRAY_COMPACT(ARRAY[k,k])) > 0;";
     let output = invoke_with_args(&["--emit-s2", "build", "abi", "-"], sql);

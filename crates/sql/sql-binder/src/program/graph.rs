@@ -584,8 +584,28 @@ pub(super) fn filter_projected_boolean<'a>(
     let filtered = append_filter_root(program, source, source_row, site.environment, condition);
     // The filter only passes TRUE. Retain the derived row and its alias
     // without evaluating a potentially fallible or volatile predicate twice.
-    columns[test.field as usize] =
-        append_literal(program, test.ty, LiteralValue::Boolean { value: true });
+    let ty = &program.table.type_table.types[test.ty.0 as usize];
+    let literal_type = if ty.nullable {
+        let required = SqlType {
+            nullable: false,
+            ..ty.clone()
+        };
+        insert_type(&mut program.table.type_table, required)
+    } else {
+        test.ty
+    };
+    let truth = append_literal(program, literal_type, LiteralValue::Boolean { value: true });
+    columns[test.field as usize] = if literal_type == test.ty {
+        truth
+    } else {
+        append_calcite_call(
+            program,
+            "SqlStdOperatorTable.CAST",
+            vec![truth],
+            test.ty,
+            ObjectPosition::Absent {},
+        )
+    };
     projection.inputs = vec![filtered];
     let (_, environment) = table_input(program, source_row, &projection.inputs);
     let projected = program.table.relations;
