@@ -18,11 +18,14 @@ use arrow::compute::{filter_record_batch, is_null, not, prep_null_mask_filter};
 use arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef,
 };
+use async_trait::async_trait;
 use atomic::Atomic;
 use bytemuck::NoUninit;
 use chrono::{DateTime, Utc};
-use datafusion::catalog::TableProvider;
+use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
+use datafusion::common::Constraints;
 use datafusion::common::arrow::array::RecordBatch;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::tree_node::{TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, DataFusionError, ScalarValue};
 use datafusion::config::ConfigNonZeroUsize;
@@ -30,6 +33,8 @@ use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::simplify::SimplifyContext;
@@ -38,8 +43,10 @@ use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
 };
+use datafusion::logical_expr::{TableProviderFilterPushDown, TableType};
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, SendableRecordBatchStream,
     StatisticsArgs, StatisticsContext, displayable, execute_stream,
@@ -93,7 +100,7 @@ use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::cmp::min;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -336,6 +343,25 @@ fn describe_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
     description
 }
 
+/// `error` and the sources under it, joined by `: `, leaving out a source
+/// whose text `error` already includes.
+///
+/// The `Display` of some errors drops the cause, for example reqwest's "error
+/// sending request" drops a DNS or TLS failure.
+fn error_with_sources(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 /// How many file paths a read description names before summarizing the rest.
 const DESCRIBED_PATHS: usize = 3;
 
@@ -437,6 +463,116 @@ fn file_listing_url(table: &DeltaTable, path: &str) -> AnyResult<ListingTableUrl
         .extend(path.split('/'));
     ListingTableUrl::try_new(url, None)
         .map_err(|e| anyhow!("invalid file path '{path}' in Delta log action: {e}"))
+}
+
+/// A [`ListingTable`] over a list of data files that fails to scan if a file
+/// is missing from storage.
+///
+/// For a file URL that names no object, a [`ListingTable`] lists the URL as a
+/// directory instead, finds nothing, and reads no rows without an error.  It
+/// also leaves out an empty file.  So the scan compares the files in the
+/// [`ListingTable`]'s plan with the files that it was given.  The listing is
+/// complete because the connector plans without statistics (see
+/// [`plan_listing_without_statistics`]), and only statistics let a `LIMIT`
+/// stop it early.
+#[derive(Debug)]
+struct CheckedListingTable {
+    inner: ListingTable,
+    expected: Vec<Path>,
+    description: String,
+}
+
+impl CheckedListingTable {
+    /// Fails if `plan` does not read every file in `self.expected`, or if it is
+    /// not a plan whose files this can find.
+    fn check(&self, plan: &Arc<dyn ExecutionPlan>) -> datafusion::common::Result<()> {
+        let mut found = HashSet::new();
+        let mut recognized = plan.is::<EmptyExec>();
+        plan.apply(|node| {
+            if let Some(config) = node
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+            {
+                recognized = true;
+                found.extend(
+                    config
+                        .file_groups
+                        .iter()
+                        .flat_map(|group| group.iter())
+                        .map(|file| file.object_meta.location.clone()),
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !recognized {
+            return Err(DataFusionError::Internal(format!(
+                "reading {}: cannot find the data files in the plan for a listing table; {REPORT_ERROR}",
+                self.description
+            )));
+        }
+        let missing = self
+            .expected
+            .iter()
+            .filter(|path| !found.contains(*path))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(DataFusionError::Execution(format!(
+                "reading {}: the Delta log names data files that are missing from storage or empty: {}.  The connector cannot continue without them.  If possible, restore the files.  A VACUUM whose retention period is shorter than the connector's lag deletes files that the connector has yet to read.",
+                self.description,
+                describe_paths(missing.iter().map(|path| path.as_ref()))
+            )))
+        }
+    }
+}
+
+#[async_trait]
+impl TableProvider for CheckedListingTable {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        self.inner.constraints()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.inner.table_type()
+    }
+
+    fn get_column_default(&self, column: &str) -> Option<&Expr> {
+        self.inner.get_column_default(column)
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
+        self.inner.supports_filters_pushdown(filters)
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let plan = self.inner.scan(state, projection, filters, limit).await?;
+        self.check(&plan)?;
+        Ok(plan)
+    }
+
+    async fn scan_with_args<'a>(
+        &self,
+        state: &dyn Session,
+        args: ScanArgs<'a>,
+    ) -> datafusion::common::Result<ScanResult> {
+        let result = self.inner.scan_with_args(state, args).await?;
+        self.check(result.plan())?;
+        Ok(result)
+    }
 }
 
 /// A field's physical (on-disk) name under column mapping, or its logical name
@@ -4024,7 +4160,7 @@ impl DeltaTableInputEndpointInner {
 
         let mut stream = match self.execute_stream(dataframe, read_size).await {
             Err(e) => {
-                return Err(format!("{e:?}"));
+                return Err(error_with_sources(&e));
             }
             Ok(stream) => stream,
         };
@@ -5161,9 +5297,14 @@ impl DeltaTableInputEndpointInner {
         urls: Vec<ListingTableUrl>,
         schema: ReadSchema,
         description: &str,
-    ) -> AnyResult<ListingTable> {
-        let listing_options = ListingOptions::new(Arc::new(ParquetFormat::default()))
-            .with_file_extension_opt(Some(".parquet"));
+    ) -> AnyResult<CheckedListingTable> {
+        let expected = urls.iter().map(|url| url.prefix().clone()).collect();
+        // Each URL names one file that the Delta log names, whatever its
+        // suffix, so the listing must not filter by extension.  Without this
+        // call, it would keep only names that end in the format's extension,
+        // "parquet".
+        let listing_options =
+            ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension("");
 
         let mut table_config = ListingTableConfig::new_with_multi_paths(urls)
             .with_listing_options(listing_options)
@@ -5172,8 +5313,13 @@ impl DeltaTableInputEndpointInner {
             table_config = table_config.with_expr_adapter_factory(Arc::new(factory));
         }
 
-        ListingTable::try_new(table_config).map_err(|e| {
+        let inner = ListingTable::try_new(table_config).map_err(|e| {
             anyhow!("internal error processing {description}; {REPORT_ERROR}; error creating Parquet table: {e}")
+        })?;
+        Ok(CheckedListingTable {
+            inner,
+            expected,
+            description: description.to_string(),
         })
     }
 
@@ -6586,6 +6732,55 @@ mod version_suffix_tests {
 }
 
 #[cfg(test)]
+mod error_with_sources_tests {
+    use super::error_with_sources;
+    use std::{error::Error, fmt};
+
+    /// An error whose text is `text`, caused by `source`.
+    #[derive(Debug)]
+    struct Chained {
+        text: &'static str,
+        source: Option<Box<Chained>>,
+    }
+
+    impl fmt::Display for Chained {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.text)
+        }
+    }
+
+    impl Error for Chained {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.source.as_deref().map(|source| source as _)
+        }
+    }
+
+    fn chain(texts: &[&'static str]) -> Chained {
+        let (text, rest) = texts.split_first().unwrap();
+        Chained {
+            text,
+            source: (!rest.is_empty()).then(|| Box::new(chain(rest))),
+        }
+    }
+
+    /// A cause that the error's own text leaves out is added, and one that it
+    /// already includes is not repeated.
+    #[test]
+    fn causes_appear_once() {
+        let error = chain(&[
+            "Object Store error: HTTP error: error sending request",
+            "HTTP error: error sending request",
+            "error sending request",
+            "dns error: no such host",
+        ]);
+        assert_eq!(
+            error_with_sources(&error),
+            "Object Store error: HTTP error: error sending request: dns error: no such host"
+        );
+    }
+}
+
+#[cfg(test)]
 mod describe_paths_tests {
     use super::*;
 
@@ -7469,9 +7664,11 @@ pub mod distributed_snapshot_tests {
     use deltalake::{
         DeltaTable,
         datafusion::prelude::SessionContext,
-        kernel::{DataType, PrimitiveType, StructField},
+        kernel::{Action, DataType, PrimitiveType, Remove, StructField},
+        logstore::get_actions,
         operations::create::CreateBuilder,
         protocol::SaveMode,
+        table::config::TableProperty,
     };
     use feldera_adapterlib::{
         test::{ConnectorTestEngine, InputOptions, MockInputConsumer},
@@ -7911,6 +8108,302 @@ pub mod distributed_snapshot_tests {
                 assert_eq!(part, &format!("p{}", id % 3));
             }
         }
+    }
+
+    /// A host whose share of the snapshot includes a data file that is missing
+    /// from storage fails, and names the file.  The other hosts read their
+    /// shares.
+    #[tokio::test]
+    async fn host_fails_if_a_data_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, uri) = write_table(dir.path(), 60, 4).await;
+        let table = Arc::new(table);
+        let path = table
+            .snapshot()
+            .unwrap()
+            .log_data()
+            .iter()
+            .next()
+            .unwrap()
+            .path()
+            .to_string();
+        std::fs::remove_file(dir.path().join(&path)).unwrap();
+
+        let mut errors = Vec::new();
+        for host in 0..3 {
+            let endpoint = endpoint(&uri, shard(host));
+            *endpoint.schema_table.lock().unwrap() = Some(table.clone());
+            endpoint.register_snapshot_table(&table).await.unwrap();
+            let read = async {
+                endpoint
+                    .datafusion
+                    .sql("select id from snapshot")
+                    .await?
+                    .collect()
+                    .await
+            };
+            if let Err(error) = read.await {
+                errors.push(error.to_string());
+            }
+        }
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(&path), "{errors:?} should name '{path}'");
+    }
+
+    /// Following a commit that adds a data file that is missing from storage
+    /// fails, and names the file.
+    #[engine_test]
+    pub fn follow_fails_if_a_data_file_is_missing(engine: &dyn ConnectorTestEngine) {
+        run_async(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (table, uri) = write_table(dir.path(), 6, 2).await;
+            let version = table.version().unwrap();
+            let commit = table
+                .log_store()
+                .read_commit_entry(version)
+                .await
+                .unwrap()
+                .unwrap();
+            let actions = get_actions(version, &commit).unwrap();
+            let path = actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Add(add) => Some(add.path.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            std::fs::remove_file(dir.path().join(&path)).unwrap();
+
+            // Without a limit, the connector retries the read until the file
+            // appears.
+            let endpoint = endpoint_with_consumer(
+                json!({"uri": uri, "mode": "follow", "max_retries": 0}),
+                None,
+                None,
+                MockInputConsumer::new(),
+            );
+            let table = Arc::new(table);
+            *endpoint.schema_table.lock().unwrap() = Some(table.clone());
+            let collection = engine
+                .input_collection(&stream_relation(), &InputOptions::default())
+                .unwrap();
+            let mut input_stream = collection
+                .input_handle()
+                .handle
+                .configure_arrow_deserializer(SqlSerdeConfig::default())
+                .unwrap();
+            let (_sender, mut receiver) = channel(PipelineState::Running);
+            let error = endpoint
+                .process_log_entry(
+                    version as i64,
+                    &actions,
+                    &table,
+                    input_stream.as_mut(),
+                    &mut receiver,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&path), "{error} should name '{path}'");
+        })
+    }
+
+    /// Following a commit that removes a data file that is already gone from
+    /// storage (for example, deleted by VACUUM) fails, and names the file.
+    #[engine_test]
+    pub fn follow_fails_if_a_removed_data_file_is_missing(engine: &dyn ConnectorTestEngine) {
+        run_async(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (table, uri) = write_table(dir.path(), 6, 2).await;
+            let version = table.version().unwrap();
+            let commit = table
+                .log_store()
+                .read_commit_entry(version)
+                .await
+                .unwrap()
+                .unwrap();
+            let add = get_actions(version, &commit)
+                .unwrap()
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::Add(add) => Some(add),
+                    _ => None,
+                })
+                .unwrap();
+            let path = add.path.clone();
+            std::fs::remove_file(dir.path().join(&path)).unwrap();
+            let actions = vec![Action::Remove(Remove {
+                path: path.clone(),
+                data_change: true,
+                size: Some(add.size),
+                partition_values: Some(add.partition_values.clone()),
+                ..Default::default()
+            })];
+
+            // Without a limit, the connector retries the read until the file
+            // appears.
+            let endpoint = endpoint_with_consumer(
+                json!({"uri": uri, "mode": "follow", "max_retries": 0}),
+                None,
+                None,
+                MockInputConsumer::new(),
+            );
+            let table = Arc::new(table);
+            *endpoint.schema_table.lock().unwrap() = Some(table.clone());
+            let collection = engine
+                .input_collection(&stream_relation(), &InputOptions::default())
+                .unwrap();
+            let mut input_stream = collection
+                .input_handle()
+                .handle
+                .configure_arrow_deserializer(SqlSerdeConfig::default())
+                .unwrap();
+            let (_sender, mut receiver) = channel(PipelineState::Running);
+            let error = endpoint
+                .process_log_entry(
+                    version as i64 + 1,
+                    &actions,
+                    &table,
+                    input_stream.as_mut(),
+                    &mut receiver,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&path), "{error} should name '{path}'");
+        })
+    }
+
+    /// Following a commit whose change data file is missing from storage
+    /// fails, and names the file.
+    #[engine_test]
+    pub fn follow_fails_if_a_change_data_file_is_missing(engine: &dyn ConnectorTestEngine) {
+        run_async(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let uri = format!("file://{}", dir.path().display());
+            let table = CreateBuilder::new()
+                .with_location(&uri)
+                .with_columns([
+                    StructField::new("id", DataType::Primitive(PrimitiveType::Long), false),
+                    StructField::new("part", DataType::Primitive(PrimitiveType::String), true),
+                ])
+                .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+                .await
+                .unwrap();
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", ArrowDataType::Int64, false),
+                ArrowField::new("part", ArrowDataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![0, 1, 2])),
+                    Arc::new(StringArray::from(vec!["p0", "p1", "p2"])),
+                ],
+            )
+            .unwrap();
+            let table = table.write(vec![batch]).await.unwrap();
+            // Deleting one row rewrites its file and writes its change data.
+            let (table, _metrics) = table.delete().with_predicate("id = 1").await.unwrap();
+
+            let version = table.version().unwrap();
+            let commit = table
+                .log_store()
+                .read_commit_entry(version)
+                .await
+                .unwrap()
+                .unwrap();
+            let actions = get_actions(version, &commit).unwrap();
+            let path = actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Cdc(cdc) => Some(cdc.path.clone()),
+                    _ => None,
+                })
+                .expect("the delete should write a change data file");
+            std::fs::remove_file(dir.path().join(&path)).unwrap();
+
+            // Without a limit, the connector retries the read until the file
+            // appears.
+            let endpoint = endpoint_with_consumer(
+                json!({"uri": uri, "mode": "follow", "change_feed": "auto", "max_retries": 0}),
+                None,
+                None,
+                MockInputConsumer::new(),
+            );
+            let table = Arc::new(table);
+            *endpoint.schema_table.lock().unwrap() = Some(table.clone());
+            let collection = engine
+                .input_collection(&stream_relation(), &InputOptions::default())
+                .unwrap();
+            let mut input_stream = collection
+                .input_handle()
+                .handle
+                .configure_arrow_deserializer(SqlSerdeConfig::default())
+                .unwrap();
+            let (_sender, mut receiver) = channel(PipelineState::Running);
+            let error = endpoint
+                .process_log_entry(
+                    version as i64,
+                    &actions,
+                    &table,
+                    input_stream.as_mut(),
+                    &mut receiver,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&path), "{error} should name '{path}'");
+        })
+    }
+
+    /// The hosts read a data file whose name does not end in `.parquet`,
+    /// which the Delta protocol allows.
+    #[tokio::test]
+    async fn hosts_read_a_data_file_without_the_parquet_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, uri) = write_table(dir.path(), 6, 1).await;
+        let path = table
+            .snapshot()
+            .unwrap()
+            .log_data()
+            .iter()
+            .next()
+            .unwrap()
+            .path()
+            .to_string();
+        let renamed = path.strip_suffix(".parquet").unwrap().to_string();
+        std::fs::rename(dir.path().join(&path), dir.path().join(&renamed)).unwrap();
+        // The file's name is unique, so replacing it in the log changes only
+        // its `add` action.
+        let name = path.rsplit('/').next().unwrap();
+        let new_name = renamed.rsplit('/').next().unwrap();
+        let log = dir
+            .path()
+            .join(format!("_delta_log/{:020}.json", table.version().unwrap()));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains(name), "the log should name '{name}'");
+        std::fs::write(&log, text.replace(name, new_name)).unwrap();
+        let table = Arc::new(
+            deltalake::open_table(url::Url::parse(&uri).unwrap())
+                .await
+                .unwrap(),
+        );
+
+        let mut all = Vec::new();
+        for host in 0..3 {
+            all.extend(read_share(&table, &uri, shard(host)).await);
+        }
+        assert_eq!(
+            all.iter().map(|(id, _part)| *id).collect::<BTreeSet<_>>(),
+            (0..6).collect::<BTreeSet<_>>()
+        );
     }
 
     /// Each host reports the share of the snapshot's files that it reads, so
