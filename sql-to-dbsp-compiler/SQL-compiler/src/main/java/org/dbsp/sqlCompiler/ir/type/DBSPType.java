@@ -149,6 +149,11 @@ public abstract class DBSPType extends DBSPNode implements IDBSPInnerNode {
         throw new InternalCompilerError("Deref of " + this);
     }
 
+    /** The type that this type references, or this type if it is not a reference type. */
+    public DBSPType derefIfNeeded() {
+        return this;
+    }
+
     /** True if this type has a Rust 'copy' method. */
     public boolean hasCopy() {
         return true;
