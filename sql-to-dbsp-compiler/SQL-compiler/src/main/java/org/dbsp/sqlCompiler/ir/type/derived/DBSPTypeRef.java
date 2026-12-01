@@ -59,6 +59,11 @@ public class DBSPTypeRef extends DBSPType {
     }
 
     @Override
+    public DBSPType derefIfNeeded() {
+        return this.type;
+    }
+
+    @Override
     public DBSPType withMayBeNull(boolean mayBeNull) {
         if (this.mayBeNull == mayBeNull)
             return this;
