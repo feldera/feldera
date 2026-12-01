@@ -864,6 +864,65 @@ fn gen2_prunes_unused_columns_on_both_sides_of_union_all() {
 }
 
 #[test]
+fn computed_union_reader_keeps_the_reference_sum_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("union.sql");
+    for (name, expression, reference_sum_id) in [
+        (
+            "first",
+            "items[1]",
+            "e443cffd9c1631a14d11bf0627833e06b7ea3d3fa8a76875ad3ab13d46feec71",
+        ),
+        (
+            "concat",
+            "ARRAY_CONCAT(items, ARRAY[1])",
+            "e443cffd9c1631a14d11bf0627833e06b7ea3d3fa8a76875ad3ab13d46feec71",
+        ),
+        (
+            "constant",
+            "ARRAY_FILTER(ARRAY[ARRAY[5,6]], x -> CARDINALITY(x)>0)[1]",
+            "d7e1e52bbed82cbf540d534c7c3099b8b9de73393aca655f1f7d466c04a7f8db",
+        ),
+        (
+            "dynamic",
+            "items[CAST(spare AS INT)]",
+            "e24166ead417f5c81477aa9d24d4ee91e5690afe9f2efc9329bc7cc88f8e4896",
+        ),
+    ] {
+        fs::write(
+            &sql,
+            format!(
+                "CREATE TABLE a(id INT NOT NULL, items INT ARRAY, spare BIGINT);
+             CREATE TABLE b(id INT NOT NULL, items INT ARRAY, spare BIGINT);
+             CREATE LOCAL VIEW combined AS SELECT * FROM a UNION ALL SELECT * FROM b;
+             CREATE VIEW v AS SELECT id, {expression} AS n FROM combined;"
+            ),
+        )
+        .unwrap();
+        let dir = temp.path().join(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&dir)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let graph = read_json(&dir.join("dataflow.json"));
+        let ops = graph["mir"].as_object().unwrap();
+        let sink = ops.values().find(|op| op["view"] == "v").unwrap();
+        let map = &ops[sink["inputs"][0]["node"].as_str().unwrap()];
+        assert_eq!(map["operation"], "map");
+        let sum = &ops[map["inputs"][0]["node"].as_str().unwrap()];
+        assert_eq!(sum["operation"], "sum");
+        assert_eq!(sum["persistent_id"], reference_sum_id, "{name}");
+    }
+}
+
+#[test]
 fn membership_filters_null_keys_before_allocating_the_distinct_trace() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("membership.sql");

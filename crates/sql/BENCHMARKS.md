@@ -311,7 +311,10 @@ the Rust-generated catalog server, and Cranelift matched on all four
 transactions. The native host checkpointed after the second transaction and
 restored before both retractions. On a 76-table WORKER reduction the change
 reduced the number of input fields with different unused flags from 82 to 39.
-Both compilers produced the same output schema for this reduction.
+Projecting the inputs of computed `UNION ALL` readers reduced that count to
+six. On seven smaller union queries, the complete physical operator reports
+matched, including the persistent IDs. Both compilers produced the same
+output schema for the 76-table reduction.
 
 ## Repeated Nexmark queries, 2026-11-29
 

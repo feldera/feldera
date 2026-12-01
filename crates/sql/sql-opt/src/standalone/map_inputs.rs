@@ -120,29 +120,33 @@ fn check_scalar(
                 opcode(node),
                 Some("NOT" | "WRAP_BOOL" | "IS_TRUE" | "IS_FALSE" | "IS_NOT_TRUE" | "IS_NOT_FALSE")
             ),
-            Expr::Binary => {
-                matches!(
-                    opcode(node),
-                    Some(
-                        "COALESCE"
-                            | "EQ"
-                            | "NEQ"
-                            | "LT"
-                            | "LTE"
-                            | "GT"
-                            | "GTE"
-                            | "IS_DISTINCT"
-                            | "AND"
-                            | "OR"
-                    )
-                ) || usage == ColumnUse::Discarded
-                    && matches!(
-                        opcode(node),
-                        Some("ADD" | "SUB" | "MUL" | "MUL_INTERVAL" | "DIV" | "MOD")
-                    )
-                    || matches!(opcode(node), Some("ADD" | "SUB" | "MUL" | "DIV" | "MOD"))
-                        && integers.infallible(edit, id)?
-            }
+            Expr::Binary => match opcode(node) {
+                Some(
+                    "COALESCE" | "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE" | "IS_DISTINCT" | "AND"
+                    | "OR",
+                ) => true,
+                Some("ADD" | "SUB" | "MUL" | "DIV" | "MOD") => {
+                    usage == ColumnUse::Discarded || integers.infallible(edit, id)?
+                }
+                Some("MUL_INTERVAL") => usage == ColumnUse::Discarded,
+                Some("SQL_INDEX") => {
+                    // The runtime returns NULL for a missing element. With a
+                    // positive INT literal, converting to zero-based cannot overflow.
+                    let array = edit.expression_type(edit.expression(node.edge("left")?)?)?;
+                    let offset = edit.node(node.edge("right")?)?;
+                    edit.type_kind(array)? == TypeKind::Array
+                        && matches!(
+                            offset.inner_kind(),
+                            Some(InnerKind::Expression(Expr::I32Literal))
+                        )
+                        && offset
+                            .data("value")
+                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.parse::<i32>().ok())
+                            .is_some_and(|v| v > 0)
+                }
+                _ => false,
+            },
             Expr::Apply => {
                 let name = crate::function_calls::function_name(edit.circuit(), node)?;
                 let args = node.edges("arguments")?;
@@ -151,7 +155,8 @@ fn check_scalar(
                         "cardinalityVec" | "cardinalityVecN" | "cardinalityMap" | "cardinalityMapN"
                         | "array_compact_" | "array_compactN" | "array_contains_"
                         | "array_containsN" | "array_distinct" | "array_distinctN" | "sort_array"
-                        | "sort_arrayN",
+                        | "sort_arrayN" | "array_concat__" | "array_concat_N" | "array_concatN_"
+                        | "array_concatNN",
                     ) => pending.extend(args),
                     Some(
                         "array_filter__" | "array_filterN_" | "array_filter_N" | "array_filterNN",
@@ -345,15 +350,40 @@ pub(super) fn project_sums(circuit: Circuit, next: &mut u64) -> Result<Circuit, 
         let inputs: Vec<_> = sum.inputs().collect();
         let function = op.edge("function")?;
         let output = edit.type_id(op.edge("outputType")?)?;
-        if !is_map_projection(&edit, function, ProjectionMode::Strict)?
-            || !total_projection(&edit, function)?
-        {
+        if !total_projection(&edit, function)? {
             continue;
         }
+        let (projection, output, rebound) =
+            if is_map_projection(&edit, function, ProjectionMode::Strict)? {
+                (edit.expression(function)?, output, None)
+            } else {
+                // Keep the calculation after the sum. Its operands determine which
+                // columns each branch must carry through consolidation.
+                let Some(paths) =
+                    feldera_sql_expr::live_parameter_field_paths(edit.circuit(), function)?
+                else {
+                    continue;
+                };
+                let [paths] = paths.as_slice() else {
+                    return Err(Error::new("map requires one row parameter"));
+                };
+                let layout = crate::row_projection::RowProjection::new(&edit, function, paths)?;
+                if !layout.has_unused_fields() {
+                    continue;
+                }
+                let projection = layout.project(&mut edit, next, !paths.is_empty())?;
+                let output = crate::replace_projections::projected_type(
+                    &mut edit,
+                    projection.into(),
+                    Op::Map,
+                )?;
+                let rebound = layout.rebind(&mut edit, function)?;
+                (projection, output, Some(rebound))
+            };
         let pushdown = ProjectionPushdown {
             producer: kind,
             producer_function: None,
-            reader: edit.expression(function)?,
+            reader: projection,
             output,
         };
         let projected = pushdown.project_inputs(&mut edit, body, reader, Op::Map, &inputs)?;
@@ -373,15 +403,18 @@ pub(super) fn project_sums(circuit: Circuit, next: &mut u64) -> Result<Circuit, 
         edit.copy_annotations(port.operator, summed)?;
         inserted.push(summed);
         insertions.insert(reader, inserted);
-        replacements.insert(
-            reader,
-            OutputPort {
-                operator: summed,
-                number: 0,
-            },
-        );
+        let port = OutputPort {
+            operator: summed,
+            number: 0,
+        };
+        if let Some(function) = rebound {
+            edit.rewire_inputs(reader, &[port])?;
+            edit.set_operator_field(reader, "function", Field::Reference(function.into()))?;
+        } else {
+            replacements.insert(reader, port);
+        }
     }
-    if replacements.is_empty() {
+    if insertions.is_empty() {
         return edit.finish();
     }
     place_insertions(&mut edit, &members, |id| {
