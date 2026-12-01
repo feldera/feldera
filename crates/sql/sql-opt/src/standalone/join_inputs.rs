@@ -14,7 +14,7 @@ use feldera_sql_ir::{
 use std::collections::{BTreeMap, HashMap};
 
 fn plain_join(kind: Option<Op>) -> bool {
-    matches!(kind, Some(Op::Join | Op::StreamJoin | Op::StarJoin))
+    matches!(kind, Some(Op::Join | Op::StreamJoin | Op::StarJoin | Op::LeftJoin))
 }
 
 /// Build the next join's index directly in its producer. An already indexed

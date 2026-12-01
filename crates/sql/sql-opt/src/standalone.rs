@@ -314,6 +314,9 @@ fn delta_streams(circuit: Circuit, next: &mut u64, all_tables: bool) -> Result<C
     // inner tick. A snapshot integral kept alive in the loop never quiesces.
     let circuit = crate::push_integrals(circuit, next)?;
     let circuit = remove_redundant_integrates(circuit, next)?;
+    // Incrementalizing an outer join can leave a no-op between it and its
+    // projection. Expose that reader before choosing the stored index fields.
+    let circuit = crate::remove_noops(circuit, next)?;
     Ok(eliminate_dead_code(circuit, next, all_tables)?.circuit)
 }
 

@@ -895,6 +895,40 @@ fn membership_filters_null_keys_before_allocating_the_distinct_trace() {
 }
 
 #[test]
+fn projected_left_join_stores_only_the_columns_needed_for_its_padded_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("outer.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE l(k INT, a INT, b INT);
+         CREATE TABLE r(k INT, x INT, y INT);
+         CREATE LOCAL VIEW joined AS SELECT l.k,l.a,l.b,r.x,r.y FROM l LEFT JOIN r ON l.k=r.k;
+         CREATE VIEW v AS SELECT a,y FROM joined;",
+    )
+    .unwrap();
+    for (mode, name) in [("--emit-gen2", "gen2"), ("--emit-native-bundle", "native")] {
+        let dir = temp.path().join(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg(mode)
+            .arg(&dir)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let report = read_json(&dir.join("dataflow.json"));
+        let ops = report["mir"].as_object().unwrap();
+        let sink = ops.values().find(|op| op["view"] == "v").unwrap();
+        let producer = &ops[sink["inputs"][0]["node"].as_str().unwrap()];
+        assert_eq!(producer["operation"], "left_join_balanced");
+        // The Java join's ID includes both indexes and its nullable right-hand row.
+        assert_eq!(
+            producer["persistent_id"],
+            "8d3b48db9d7af80ce5b303c8047dd70c2aaa767238c983b146fb70f8172d978f"
+        );
+    }
+}
+
+#[test]
 fn shared_join_indexes_retain_fields_used_by_either_branch() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("shared-join.sql");
