@@ -778,6 +778,7 @@ pub fn insert_limiters_with_warnings(
                 | Op::IntegrateTraceRetainNValues
                 | Op::IntegrateTraceRetainValues
                 | Op::Now
+                | Op::LagWithWaterline
                 | Op::PartitionedRollingAggregateWithWaterline
                 | Op::PrimitiveAggregate
                 | Op::Rank

@@ -203,11 +203,13 @@ fn infer(
         | Op::AntiJoin
         | Op::StreamAntiJoin => input_fact(facts, first()?)?,
         Op::IndexedTopK | Op::Rank | Op::RowNumber => inspect(Payload::Rank)?,
+        Op::Lag | Op::LagWithWaterline => {
+            input_fact(facts, first()?)? || inspect(Payload::Mapping)?
+        }
         Op::Chain => may_repeat()? || inspect(Payload::Chain)?,
         Op::Map
         | Op::MapIndex
         | Op::Deindex
-        | Op::Lag
         | Op::Join
         | Op::JoinIndex
         | Op::LeftJoin
@@ -241,7 +243,7 @@ impl Payload {
                 !lineage::injective(
                     edit,
                     node.edge("function")?,
-                    node.operator_kind() == Some(Op::Lag),
+                    matches!(node.operator_kind(), Some(Op::Lag | Op::LagWithWaterline)),
                 )? || match node.field("map").and_then(Field::node_id) {
                     Some(map) => !lineage::injective(edit, map, false)?,
                     None => false,

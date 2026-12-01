@@ -202,7 +202,10 @@ mod tests {
         let shared = edit.named_variable(pair, "pair")?;
         let value = edit.tuple_field(shared, 1)?;
         let value = edit.dereference(value)?;
-        let inner = edit.closure_from_variables(value, &[shared])?;
+        let argument = edit.named_variable(pair, "inner")?;
+        let local = edit.named_variable(pair, "pair")?;
+        let scoped_value = edit.let_expression(local, argument, value)?;
+        let inner = edit.closure_from_variables(scoped_value, &[argument])?;
         let statement = edit.inner_at(
             site,
             feldera_sql_ir::InnerKind::Other("DBSPExpressionStatement".into()),

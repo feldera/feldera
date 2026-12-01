@@ -193,8 +193,9 @@
                         <configuration>
                             <target>
                                 <!-- Calcite shares StringLiteral between character and binary strings.
-                                     A substitution sample requires a character name. -->
+                                     Remove this workaround when the Calcite pin includes CALCITE-3767. -->
                                 <replace file="${project.build.directory}/fmpp-generated/javacc/Parser.jj"
+                                         failOnNoReplacements="true"
                                          token="&lt;SUBSTITUTE&gt; &lt;LPAREN&gt; sample = StringLiteral()"
                                          value="&lt;SUBSTITUTE&gt; &lt;LPAREN&gt; sample = SampleNameLiteral()"/>
                                 <!-- Locate UESCAPE errors at the argument in both grammar productions.

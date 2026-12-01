@@ -170,7 +170,10 @@ fn narrow_once(
                     forwarded.insert(reader, join_port);
                 }
             }
-            Ok(None) | Err(CompositionError::BindingConflict { .. }) => {}
+            Ok(None)
+            | Err(
+                CompositionError::BindingConflict { .. } | CompositionError::ShadowedParameter(_),
+            ) => {}
             Err(CompositionError::Ir(error)) => return Err(error),
         }
     }

@@ -6,6 +6,8 @@ use feldera_sql_ir::{CircuitEditor, Error, ExpressionId, ExpressionKind, Field, 
 
 #[derive(Debug, thiserror::Error)]
 pub enum MinimumChainError {
+    #[error("Parameter {0} shadows a declaration of an enclosing scope")]
+    ShadowedParameter(String),
     #[error(transparent)]
     InvalidIr(#[from] Error),
     #[error(transparent)]
@@ -97,6 +99,9 @@ pub fn check_minimum_chain(
             return Ok(Some(false));
         };
         let refs = lexical_scope::inspect_references(edit.circuit(), column.into(), true)?;
+        if let Some(BindingDiagnostic::ShadowedParameter(name)) = refs.diagnostic {
+            return Err(MinimumChainError::ShadowedParameter(name.to_owned()));
+        }
         if let Some(BindingDiagnostic::Conflict {
             variable,
             previous,

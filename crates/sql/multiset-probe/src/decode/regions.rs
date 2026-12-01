@@ -1,19 +1,26 @@
-//! Select global aggregate regions that are incompatible with circuit topology.
+//! Select regions that are incompatible with circuit topology.
 
 use super::{array, field, uint};
 use crate::{Error, Result};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Region {
+    tag: String,
+    id: i64,
+}
 
 #[derive(Default)]
 struct RegionState {
     operators: HashMap<u64, OperatorRegions>,
-    removed: BTreeSet<i32>,
+    removed: BTreeSet<Region>,
 }
 
 struct OperatorRegions {
-    attached: Vec<i32>,
-    predecessors: BTreeSet<i32>,
+    attached: Vec<Region>,
+    predecessors: BTreeSet<Region>,
 }
 
 pub(crate) fn conflicting_regions(circuit: &Value) -> Result<Value> {
@@ -38,17 +45,16 @@ impl RegionState {
     fn visit_operator(&mut self, operator: &Value) -> Result<()> {
         let attached = array(operator, "annotations")?
             .iter()
-            .filter(|annotation| annotation["class"] == "GlobalAggregate")
-            .map(region_id)
+            .filter_map(|annotation| region(annotation).transpose())
             .collect::<Result<Vec<_>>>()?;
         let mut remaining: Vec<_> = attached
             .iter()
-            .copied()
-            .filter(|region| !self.removed.contains(region))
+            .filter(|region| !self.removed.contains(*region))
+            .cloned()
             .collect();
-        // Java orders by `agg_zero_<id>`, so 10 sorts before 2.
-        remaining.sort_by_cached_key(i32::to_string);
-        self.removed.extend(remaining.iter().skip(1).copied());
+        // Java orders by the variable name, including the decimal suffix.
+        remaining.sort_by_cached_key(|region| format!("{}_{}", region.tag, region.id));
+        self.removed.extend(remaining.iter().skip(1).cloned());
 
         let mut predecessors = BTreeSet::new();
         for input in array(operator, "inputs")? {
@@ -62,10 +68,10 @@ impl RegionState {
                     continue;
                 }
                 if source.predecessors.contains(region) {
-                    self.removed.insert(*region);
+                    self.removed.insert(region.clone());
                 }
             }
-            predecessors.extend(source.attached.iter().copied());
+            predecessors.extend(source.attached.iter().cloned());
         }
         predecessors.extend(remaining);
         self.operators.insert(
@@ -79,9 +85,19 @@ impl RegionState {
     }
 }
 
-fn region_id(annotation: &Value) -> Result<i32> {
-    annotation["id"]
+fn region(annotation: &Value) -> Result<Option<Region>> {
+    let tag = match annotation["class"].as_str() {
+        Some("GlobalAggregate") => "agg_zero",
+        Some("RegionAnnotation") => annotation["tag"]
+            .as_str()
+            .ok_or_else(|| Error("missing region tag".into()))?,
+        _ => return Ok(None),
+    };
+    let id = annotation["id"]
         .as_i64()
-        .and_then(|id| i32::try_from(id).ok())
-        .ok_or_else(|| Error("global aggregate region id must be a 32-bit integer".into()))
+        .ok_or_else(|| Error("missing region id".into()))?;
+    Ok(Some(Region {
+        tag: tag.to_owned(),
+        id,
+    }))
 }

@@ -70,6 +70,8 @@ pub fn shared_index_payloads(circuit: &Circuit) -> Result<BTreeSet<u64>, Error> 
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexDiscoveryError {
+    #[error("Parameter {0} shadows a declaration of an enclosing scope")]
+    ShadowedParameter(String),
     #[error("index closure has an unresolved variable {0:?}")]
     FreeVariable(NodeId),
     #[error("index closure variable {variable:?} resolves to both {previous:?} and {current:?}")]
@@ -88,6 +90,9 @@ fn decomposable(edit: &CircuitEditor, function: NodeId) -> Result<bool, IndexDis
     // Projection resolves the whole closure before it inspects the value tuple.
     match lexical_references(edit.circuit(), function)? {
         Resolution::Bound(_) => {}
+        Resolution::ShadowedParameter(name) => {
+            return Err(IndexDiscoveryError::ShadowedParameter(name.to_owned()))
+        }
         Resolution::Free { variable, .. } => {
             return Err(IndexDiscoveryError::FreeVariable(variable));
         }

@@ -338,7 +338,7 @@ pub fn live_field_dependencies(
         Resolution::Bound(bindings) => {
             return bound_parameter_field_paths(circuit, function, &bindings);
         }
-        Resolution::Free { .. } => return Ok(None),
+        Resolution::ShadowedParameter(_) | Resolution::Free { .. } => return Ok(None),
         Resolution::Conflict { .. } => {}
     }
 

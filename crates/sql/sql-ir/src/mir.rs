@@ -432,6 +432,7 @@ fn operation(kind: OperatorKind, node: &Node) -> Result<Cow<'static, str>, Error
         LeftJoinFilterMap => join_name(node, "left_join_flatmap", "left_join_flatmap_balanced")?,
         Aggregate => "aggregate",
         Lag => "lag_custom_order",
+        LagWithWaterline => "lag_custom_order_with_waterline",
         IndexedTopK => "topK",
         PartitionedRollingAggregate => "partitioned_rolling_aggregate",
         IntegrateTraceRetainKeys if bool_field(node, "accumulate")? => {

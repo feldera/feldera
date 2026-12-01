@@ -46,7 +46,7 @@ public class LiveIndexOperandsTests {
         var type = b.tup(new DBSPTypeArray(b.i32(), false));
         var row = type.ref().var();
         return new DBSPFlatmap(CalciteObject.EMPTY, type, row.deref().field(0).closure(row),
-                List.of(), null, null, shuffle);
+                List.of(), null, null, false, shuffle);
     }
 
     private JsonNode planWithout(String property, DBSPClosureExpression... functions)

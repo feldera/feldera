@@ -278,9 +278,12 @@ public class LineageTests extends BaseSQLTests {
             // inspect the nested lambda before the interpreter reports that comparison.
             var second = new DBSPBinaryExpression(site, DBSPTypeBool.create(false), DBSPOpcode.LT,
                     shared.deref().field(0), new DBSPI32Literal(10));
-            var body = new DBSPTupleExpression(second, read.deref().field(0).closure(other));
+            var parameter = read == free ? new DBSPVariablePath("inner", row.getType()) : other;
+            var body = new DBSPTupleExpression(second, read.deref().field(0).closure(parameter));
             circuit.addOperator(new DBSPMapOperator(site, body.closure(row), first.outputPort()));
-            assertLineageFailure(compiler, circuit, InternalCompilerError.class, List.of("[ t.x > 0 ]"));
+            String message = assertLineageFailure(compiler, circuit, InternalCompilerError.class, List.of("[ t.x > 0 ]"));
+            if (read == shared)
+                Assert.assertEquals("Parameter row shadows a declaration of an enclosing scope", message);
         }
     }
 
@@ -388,6 +391,7 @@ public class LineageTests extends BaseSQLTests {
         // Utilities.fail and Utilities.enforce append the active optimizer's stack.
         String message = error.getMessage();
         return message.startsWith("Lineage analysis does not support return:") || message.startsWith("Assertion failed\n")
+                || (message.startsWith("Parameter ") && message.contains(" shadows a declaration of an enclosing scope\n"))
                 ? message.lines().findFirst().orElseThrow() : message;
     }
 

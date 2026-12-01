@@ -126,6 +126,9 @@ fn source_key(
         let closure = edit.closure_with_parameters(key, &[parameter])?;
         let timestamp =
             compose_timestamp(edit, closure, maps, warnings).map_err(|error| match error {
+                CompositionError::ShadowedParameter(name) => {
+                    ClockError::Diagnostic(TemporalDiagnostic::ShadowedParameter(name))
+                }
                 CompositionError::BindingConflict {
                     variable,
                     previous,

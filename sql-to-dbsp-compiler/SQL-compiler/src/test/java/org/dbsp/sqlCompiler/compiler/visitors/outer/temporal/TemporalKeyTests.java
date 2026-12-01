@@ -618,7 +618,7 @@ public class TemporalKeyTests {
         var nullable = new DBSPTypeTuple(site, true, List.of(integer, new DBSPTypeArray(integer, false)));
         var source = nullable.ref().var();
         var badFlatmap = new DBSPFlatmap(site, nullable, source.deref().field(1).closure(source),
-                List.of(0), null, null, new IdShuffle(2));
+                List.of(0), null, null, false, new IdShuffle(2));
         var scalar = new DBSPBinaryExpression(site, integer, DBSPOpcode.MUL, b.tuple(b.lit(1)), b.lit(2));
         var declaration = new DBSPLetStatement("local", b.lit(3));
         var badRead = new DBSPBlockExpression(List.of(declaration), new DBSPVariablePath("local", b.bool()));
@@ -774,7 +774,7 @@ public class TemporalKeyTests {
             var row = new DBSPTypeTuple(CalciteObject.EMPTY, true, List.of(integer, new DBSPTypeArray(integer, false)));
             var source = row.ref().var();
             var nested = new DBSPFlatmap(CalciteObject.EMPTY, row, source.deref().field(1).closure(source),
-                    List.of(0), null, null, new IdShuffle(2));
+                    List.of(0), null, null, false, new IdShuffle(2));
             var prefix = new DBSPI32Literal(7);
             var body = new DBSPBlockExpression(List.of(prefix.toStatement()), nested);
             var pair = new PartiallyMonotoneTuple(List.of(scalar, scalar), true, false);
@@ -2131,7 +2131,7 @@ public class TemporalKeyTests {
         var row = rowType.ref().var();
         var element = new DBSPVariablePath("element", type);
         return new DBSPFlatmap(CalciteObject.EMPTY, rowType, row.deref().field(2).closure(row),
-                List.of(passthrough), List.of(projection.closure(element)), null, shuffle);
+                List.of(passthrough), List.of(projection.closure(element)), null, false, shuffle);
     }
 
     @Test

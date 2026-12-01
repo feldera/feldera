@@ -731,7 +731,7 @@ public class JoinInputProjectionTests {
             var passthrough = narrow ? List.<Integer>of() : List.of(0);
             int width = passthrough.size() + 1;
             var flatmap = new DBSPFlatmap(CalciteObject.EMPTY, type, reader, passthrough,
-                    null, null, new IdShuffle(width));
+                    null, null, false, new IdShuffle(width));
             var operator = new DBSPFlatMapOperator(CalciteEmptyRel.INSTANCE, flatmap,
                     new DBSPTypeZSet(flatmap.getType().to(DBSPTypeFunction.class).resultType), input);
             var circuit = new DBSPCircuit(new ProgramMetadata(), false);

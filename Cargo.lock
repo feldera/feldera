@@ -380,7 +380,7 @@ version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfbe277e56a376000877090da837660b4427aad530e3028d44e0bffe4f89a1c1"
 dependencies = [
- "gimli",
+ "gimli 0.31.1",
 ]
 
 [[package]]
@@ -697,6 +697,12 @@ checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
 dependencies = [
  "num-traits",
 ]
+
+[[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "arc-swap"
@@ -1931,7 +1937,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "miniz_oxide 0.8.9",
- "object",
+ "object 0.36.7",
  "rustc-demangle",
  "windows-targets 0.52.6",
 ]
@@ -2312,6 +2318,9 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
+dependencies = [
+ "allocator-api2",
+]
 
 [[package]]
 name = "buoyant_kernel"
@@ -3052,6 +3061,162 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranelift-assembler-x64"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c088d3406f0c0252efa7445adfd2d05736bfb5218838f64eaf79d567077aed14"
+dependencies = [
+ "cranelift-assembler-x64-meta",
+]
+
+[[package]]
+name = "cranelift-assembler-x64-meta"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c03f887a763abb9c1dc08f722aa82b69067fda623b6f0273050f45f8b1a6776"
+dependencies = [
+ "cranelift-srcgen",
+]
+
+[[package]]
+name = "cranelift-bforest"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0206887a11a43f507fee320a218dc365980bfc42ec2696792079a9f8c9369e90"
+dependencies = [
+ "cranelift-entity",
+]
+
+[[package]]
+name = "cranelift-bitset"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac0790c83cfdab95709c5d0105fd888221e3af9049a7d7ec376ec901ab4e4dba"
+
+[[package]]
+name = "cranelift-codegen"
+version = "0.125.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8048ed4ed0679bf202ab5446a7f1481f5a0f4cfcbf5317869515e91322e3a5"
+dependencies = [
+ "bumpalo",
+ "cranelift-assembler-x64",
+ "cranelift-bforest",
+ "cranelift-bitset",
+ "cranelift-codegen-meta",
+ "cranelift-codegen-shared",
+ "cranelift-control",
+ "cranelift-entity",
+ "cranelift-isle",
+ "gimli 0.32.3",
+ "hashbrown 0.15.3",
+ "log",
+ "regalloc2",
+ "rustc-hash 2.1.1",
+ "serde",
+ "smallvec",
+ "target-lexicon",
+ "wasmtime-internal-math",
+]
+
+[[package]]
+name = "cranelift-codegen-meta"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6906852826988563e9b0a9232ad951f53a47aa41ffd02f8ac852d3f41aae836a"
+dependencies = [
+ "cranelift-assembler-x64-meta",
+ "cranelift-codegen-shared",
+ "cranelift-srcgen",
+ "heck 0.5.0",
+]
+
+[[package]]
+name = "cranelift-codegen-shared"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a50105aab667b5cc845f2be37c78475d7cc127cd8ec0a31f7b2b71d526099a7"
+
+[[package]]
+name = "cranelift-control"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6adcc7aa7c0bc1727176a6f2d99c28a9e79a541ccd5ca911a0cb352da8befa36"
+dependencies = [
+ "arbitrary",
+]
+
+[[package]]
+name = "cranelift-entity"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "981b56af777f9a34ea6dcce93255125776d391410c2a68b75bed5941b714fa15"
+dependencies = [
+ "cranelift-bitset",
+]
+
+[[package]]
+name = "cranelift-frontend"
+version = "0.125.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cea4159c6ee110bb3180faeba73bdf334ef112ddef24b1863b55315946e38fd"
+dependencies = [
+ "cranelift-codegen",
+ "log",
+ "smallvec",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-isle"
+version = "0.125.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7944c7d0f3f238ee536ba8676337890b3c3863fa767fe41d8014f69150b3ab"
+
+[[package]]
+name = "cranelift-module"
+version = "0.125.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "715cc252a6b72c765dfeb0975791adcae7a21507f9dd7450ccae5ef0a97c6962"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+]
+
+[[package]]
+name = "cranelift-native"
+version = "0.125.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f7484f2f68214d3b1bed769d1846a08a5ee6a7935f80cdde97aa3ef1909046a"
+dependencies = [
+ "cranelift-codegen",
+ "libc",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-object"
+version = "0.125.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "760c0cd281da338dd534868f701435a30d1aec4739a5af75d68dfc005c61991f"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+ "cranelift-module",
+ "log",
+ "object 0.37.3",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-srcgen"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "718efe674f3df645462677e22a3128e890d88ba55821bb091083d257707be76c"
+
+[[package]]
 name = "crc"
 version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3599,7 +3764,7 @@ dependencies = [
  "object_store 0.13.2",
  "parking_lot 0.12.4",
  "parquet",
- "sqlparser",
+ "sqlparser 0.62.0",
  "tempfile",
  "tokio",
  "url",
@@ -3677,7 +3842,7 @@ dependencies = [
  "object_store 0.13.2",
  "parquet",
  "recursive",
- "sqlparser",
+ "sqlparser 0.62.0",
  "tokio",
  "uuid",
  "web-time",
@@ -3892,7 +4057,7 @@ dependencies = [
  "recursive",
  "serde",
  "serde_json",
- "sqlparser",
+ "sqlparser 0.62.0",
 ]
 
 [[package]]
@@ -4295,7 +4460,7 @@ dependencies = [
  "log",
  "recursive",
  "regex",
- "sqlparser",
+ "sqlparser 0.62.0",
  "stacker",
 ]
 
@@ -4783,7 +4948,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde_json",
- "sqlparser",
+ "sqlparser 0.62.0",
  "sysinfo 0.38.4",
  "thiserror 2.0.18",
  "tokio",
@@ -5513,6 +5678,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
 name = "fastbloom"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5685,6 +5856,20 @@ dependencies = [
  "tokio",
  "uuid",
  "xxhash-rust",
+]
+
+[[package]]
+name = "feldera-fold-probe"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "feldera-fxp",
+ "libm",
+ "md-5 0.10.6",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5861,6 +6046,196 @@ dependencies = [
 ]
 
 [[package]]
+name = "feldera-sql-binder"
+version = "0.395.0"
+dependencies = [
+ "chrono",
+ "feldera-fold-probe",
+ "feldera-sql-catalog",
+ "feldera-sql-parser",
+ "feldera-sql-rel-model",
+ "feldera-sql-source",
+ "feldera-type-derivation-probe",
+ "serde",
+ "serde_json",
+ "sqlparser 0.64.0",
+]
+
+[[package]]
+name = "feldera-sql-catalog"
+version = "0.395.0"
+dependencies = [
+ "feldera-sql-source",
+ "lexical-core",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "feldera-sql-codegen"
+version = "0.395.0"
+dependencies = [
+ "chrono",
+ "feldera-sql-expr",
+ "feldera-sql-ir",
+ "feldera-sql-opt",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "unicode-ident",
+]
+
+[[package]]
+name = "feldera-sql-difftest"
+version = "0.395.0"
+dependencies = [
+ "feldera-sql-expr",
+ "feldera-sql-ir",
+ "feldera-sql-opt",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "feldera-sql-expr"
+version = "0.395.0"
+dependencies = [
+ "bigdecimal",
+ "chrono",
+ "chrono-tz",
+ "feldera-sql-ir",
+ "feldera-sql-source",
+ "indexmap 2.14.2",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "feldera-sql-functions"
+version = "0.395.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "feldera-sql-ir"
+version = "0.395.0"
+dependencies = [
+ "feldera-sql-source",
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "feldera-sql-lower"
+version = "0.395.0"
+dependencies = [
+ "base64 0.22.1",
+ "feldera-sql-ir",
+ "feldera-sql-opt",
+ "feldera-sql-rel-model",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "feldera-sql-native"
+version = "0.395.0"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-native",
+ "cranelift-object",
+ "dbsp",
+ "feldera-fxp",
+ "feldera-macros",
+ "feldera-size-of",
+ "feldera-sql-binder",
+ "feldera-sql-codegen",
+ "feldera-sql-expr",
+ "feldera-sql-ir",
+ "feldera-sql-lower",
+ "feldera-sqllib",
+ "libloading",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "rkyv",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "feldera-sql-opt"
+version = "0.395.0"
+dependencies = [
+ "feldera-sql-expr",
+ "feldera-sql-ir",
+ "indexmap 2.14.2",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "feldera-sql-opt-jni"
+version = "0.395.0"
+dependencies = [
+ "feldera-sql-expr",
+ "feldera-sql-ir",
+ "feldera-sql-opt",
+ "jni",
+ "serde",
+ "serde_json",
+ "sql2dbsp",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "feldera-sql-parser"
+version = "0.395.0"
+dependencies = [
+ "feldera-sql-source",
+ "sqlparser 0.64.0",
+]
+
+[[package]]
+name = "feldera-sql-rel-model"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "feldera-sql-source",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "feldera-sql-source"
+version = "0.395.0"
+dependencies = [
+ "bigdecimal",
+ "ryu",
+ "serde",
+]
+
+[[package]]
 name = "feldera-sqllib"
 version = "0.395.0"
 dependencies = [
@@ -5922,6 +6297,14 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "feldera-type-derivation-probe"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6450,6 +6833,17 @@ name = "gimli"
 version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
+
+[[package]]
+name = "gimli"
+version = "0.32.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
+dependencies = [
+ "fallible-iterator 0.3.0",
+ "indexmap 2.14.2",
+ "stable_deref_trait",
+]
 
 [[package]]
 name = "glob"
@@ -8534,6 +8928,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.37.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
+dependencies = [
+ "crc32fast",
+ "hashbrown 0.15.3",
+ "indexmap 2.14.2",
+ "memchr",
+]
+
+[[package]]
 name = "object_store"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9388,6 +9794,7 @@ dependencies = [
  "feldera-ir",
  "feldera-mtls",
  "feldera-observability",
+ "feldera-sql-difftest",
  "feldera-types",
  "flate2",
  "fs_extra",
@@ -9583,7 +9990,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "363e6dfbdd780d3aa3597b6eb430db76bb315fa9bad7fae595bb8def808b8470"
 dependencies = [
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "futures-util",
  "log",
  "tokio",
@@ -9611,7 +10018,7 @@ dependencies = [
  "base64 0.22.1",
  "byteorder",
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "hmac 0.13.0",
  "md-5 0.11.0",
  "memchr",
@@ -9628,7 +10035,7 @@ dependencies = [
  "base64 0.23.1",
  "byteorder",
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "hmac 0.13.0",
  "md-5 0.11.0",
  "memchr",
@@ -9660,7 +10067,7 @@ checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
 dependencies = [
  "bytes",
  "chrono",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "postgres-derive",
  "postgres-protocol 0.6.12 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde_core",
@@ -9675,7 +10082,7 @@ source = "git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da8
 dependencies = [
  "bytes",
  "chrono",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "postgres-protocol 0.6.12 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
  "serde_core",
  "serde_json",
@@ -10780,6 +11187,20 @@ dependencies = [
  "refinery-core",
  "regex",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "regalloc2"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08effbc1fa53aaebff69521a5c05640523fab037b34a4a2c109506bc938246fa"
+dependencies = [
+ "allocator-api2",
+ "bumpalo",
+ "hashbrown 0.15.3",
+ "log",
+ "rustc-hash 2.1.1",
+ "smallvec",
 ]
 
 [[package]]
@@ -12396,6 +12817,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "sql2dbsp"
+version = "0.395.0"
+dependencies = [
+ "feldera-sql-binder",
+ "feldera-sql-codegen",
+ "feldera-sql-expr",
+ "feldera-sql-ir",
+ "feldera-sql-lower",
+ "feldera-sql-native",
+ "feldera-sql-opt",
+ "feldera-sql-parser",
+ "feldera-sql-rel-model",
+ "feldera-sql-source",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "signal-hook",
+ "tempfile",
+]
+
+[[package]]
 name = "sqlparser"
 version = "0.62.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12403,7 +12847,17 @@ checksum = "13c6d1b651dc4edf07eead2a0c6c78016ce971bc2c10da5266861b13f25e7cec"
 dependencies = [
  "log",
  "recursive",
- "sqlparser_derive",
+ "sqlparser_derive 0.5.0",
+]
+
+[[package]]
+name = "sqlparser"
+version = "0.64.0"
+dependencies = [
+ "log",
+ "recursive",
+ "sqlparser_derive 0.7.0",
+ "stacker",
 ]
 
 [[package]]
@@ -12415,6 +12869,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "sqlparser_derive"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fa4939c717eaef717f244768d35a5f93c62e1d440865097d2edef7d86ddb7e0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -13455,7 +13920,7 @@ dependencies = [
  "async-trait",
  "byteorder",
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "futures-channel",
  "futures-util",
  "log",
@@ -13480,7 +13945,7 @@ dependencies = [
  "async-trait",
  "byteorder",
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "futures-channel",
  "futures-util",
  "log",
@@ -14525,6 +14990,15 @@ dependencies = [
  "hashbrown 0.15.3",
  "indexmap 2.14.2",
  "semver",
+]
+
+[[package]]
+name = "wasmtime-internal-math"
+version = "38.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a93f87aa69abd1da8ab2e1895aa57438fdb69be3c461b83bf6b2c80b7701b17"
+dependencies = [
+ "libm",
 ]
 
 [[package]]

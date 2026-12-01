@@ -44,7 +44,7 @@ public class FlatmapLoweringTests {
         var value = argument.deref().field(1).closure(argument);
         var ordinal = argument.deref().field(2).closure(argument);
         var flatmap = new DBSPFlatmap(CalciteObject.EMPTY, rowType, row.deref().field(1).closure(row),
-                List.of(0), List.of(value, ordinal), b.i32(), new ExplicitShuffle(3, List.of(2, 1, 2)));
+                List.of(0), List.of(value, ordinal), b.i32(), false, new ExplicitShuffle(3, List.of(2, 1, 2)));
         Assert.assertEquals(2, lower(flatmap).contents.size());
     }
 
@@ -52,7 +52,7 @@ public class FlatmapLoweringTests {
         var rowType = b.tup(b.i32(), new DBSPTypeMap(b.i32(), b.i32n(), true));
         var row = rowType.ref().var();
         var flatmap = new DBSPFlatmap(CalciteObject.EMPTY, rowType, row.deref().field(1).closure(row),
-                List.of(0), null, null, new IdShuffle(3));
+                List.of(0), null, null, false, new IdShuffle(3));
         Assert.assertEquals(3, lower(flatmap).contents.size());
     }
 }

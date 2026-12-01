@@ -9,7 +9,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
-import org.dbsp.sqlCompiler.circuit.annotation.GlobalAggregate;
+import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.annotation.JoinStrategy;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
@@ -1229,21 +1229,22 @@ public final class MultisetProbe {
         private static void applyRegionReport(DBSPCircuit circuit, JsonNode findings) {
             if (!findings.isArray())
                 throw new IllegalArgumentException("Conflicting regions must be an array");
-            var ids = new HashSet<Integer>();
-            for (JsonNode region : findings) {
-                if (!region.isIntegralNumber() || !region.canConvertToInt() || !ids.add(region.intValue()))
-                    throw new IllegalArgumentException("Invalid conflicting region id");
+            var regions = new HashSet<RegionAnnotation>();
+            for (JsonNode entry : findings) {
+                // Earlier probe reports contain only aggregate-zero IDs.
+                RegionAnnotation region = entry.isIntegralNumber() && entry.canConvertToInt()
+                        ? new RegionAnnotation("agg_zero", entry.intValue()) : RegionAnnotation.fromJson(entry);
+                if (!regions.add(region))
+                    throw new IllegalArgumentException("Duplicate conflicting region " + region);
             }
-            if (!ids.isEmpty())
-                removeRegionAnnotations(circuit.allOperators, ids);
+            removeRegionAnnotations(circuit.allOperators, regions);
         }
 
-        private static void removeRegionAnnotations(Iterable<DBSPOperator> operators, Set<Integer> ids) {
+        private static void removeRegionAnnotations(Iterable<DBSPOperator> operators, Set<RegionAnnotation> regions) {
             for (var operator : operators) {
                 if (operator instanceof DBSPNestedOperator nested)
-                    removeRegionAnnotations(nested.getAllOperators(), ids);
-                operator.annotations.annotations.removeIf(annotation ->
-                        annotation instanceof GlobalAggregate region && ids.contains(region.id));
+                    removeRegionAnnotations(nested.getAllOperators(), regions);
+                operator.annotations.annotations.removeIf(regions::contains);
             }
         }
 

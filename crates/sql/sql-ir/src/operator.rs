@@ -60,6 +60,7 @@ operator_kinds! {
     JoinFilterMap,
     JoinIndex,
     Lag,
+    LagWithWaterline,
     LeftJoin,
     LeftJoinFilterMap,
     LeftJoinIndex,
@@ -153,6 +154,7 @@ impl OperatorKind {
                 | Self::JoinFilterMap
                 | Self::JoinIndex
                 | Self::Lag
+                | Self::LagWithWaterline
                 | Self::LeftJoin
                 | Self::LeftJoinFilterMap
                 | Self::LeftJoinIndex

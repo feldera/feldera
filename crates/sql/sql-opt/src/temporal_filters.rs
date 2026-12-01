@@ -10,7 +10,7 @@ use crate::{
 };
 use feldera_sql_expr::{ensure_expression_tree, simplify_closure_with_warnings, SimplifyWarning};
 use feldera_sql_ir::{
-    BinaryOp, Circuit, CircuitEditor, Error, ExpressionId, ExpressionKind as Expr, Field, NodeId,
+    Circuit, CircuitEditor, Error, ExpressionId, ExpressionKind as Expr, Field, NodeId,
     OperatorKind as Op, OutputPort, TypeKind,
 };
 
@@ -197,10 +197,20 @@ pub fn merge_temporal_predicates(
         .map_err(|_| Error::new("a temporal filter requires one row parameter"))?;
     let input = edit.type_id(edit.node(parameter)?.edge("type")?)?;
     let row = edit.variable(input, next)?;
-    let left = edit.call_closure(source, &[row])?;
-    let right = edit.call_closure(filter, &[row])?;
-    let result = edit.expression_type(right)?;
-    let both = edit.binary_expression(source.into(), result, BinaryOp::And, left, right)?;
+    let mut predicate = |edit: &mut CircuitEditor, function| {
+        let call = edit.call_closure(function, &[row])?;
+        let body = feldera_sql_expr::reduce_closure_body_with_warnings(
+            edit,
+            call.into(),
+            &[],
+            &[],
+            Some(warnings),
+        )?;
+        crate::filters::strip_wrap_bool(edit, edit.expression(body)?)
+    };
+    let left = predicate(edit, source)?;
+    let right = predicate(edit, filter)?;
+    let both = crate::temporal_comparisons::conjoin(edit, left, right)?;
     let closure = edit.closure_from_variables(both, &[row])?;
     let reduced = feldera_sql_expr::reduce_closure_body_with_warnings(
         edit,
@@ -308,6 +318,7 @@ fn split_filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feldera_sql_ir::BinaryOp;
     use serde_json::json;
 
     #[test]

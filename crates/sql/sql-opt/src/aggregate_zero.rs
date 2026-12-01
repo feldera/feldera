@@ -130,7 +130,7 @@ pub fn expand_aggregate_zero(
             [("outputType", Field::Reference(map_type.into()))],
         )?;
         edit.set_intermediate_origin(negate, negate_origin)?;
-        let annotation = json!({"class":"GlobalAggregate","id":region});
+        let annotation = json!({"class":"RegionAnnotation","tag":"agg_zero","id":region});
         let (constant, ty) = if let Some((hoisted, ty)) = constants.remove(&site) {
             let delta = edit.append_operator(
                 body,
@@ -213,7 +213,7 @@ mod tests {
             assert_eq!(sum.operator_kind(), Some(Op::AtomicSum));
             assert_eq!(
                 sum.data("annotations"),
-                Some(&json!([{"class":"GlobalAggregate","id":region}]))
+                Some(&json!([{"class":"RegionAnnotation","tag":"agg_zero","id":region}]))
             );
         }
         assert_eq!(next, 9);

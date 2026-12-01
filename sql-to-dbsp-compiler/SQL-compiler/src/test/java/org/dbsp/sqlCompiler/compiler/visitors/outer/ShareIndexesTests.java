@@ -593,7 +593,7 @@ public class ShareIndexesTests extends StreamingTestBase {
         var type = new DBSPTypeTuple(new DBSPTypeArray(INT, false));
         var row = type.ref().var();
         return new DBSPFlatmap(CalciteObject.EMPTY, type, row.deref().field(0).closure(row),
-                List.of(), null, null, shuffle);
+                List.of(), null, null, false, shuffle);
     }
 
     @Test

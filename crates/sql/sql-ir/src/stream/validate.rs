@@ -82,7 +82,7 @@ fn inputs(op: Op) -> Inputs {
         Op::Apply | Op::Apply2 | Op::ApplyN => All(&[Waterline]),
         Op::PrimitiveAggregate => Ports(&[&[Delta], &[Collection]]),
         Op::BinaryDistinct => Ports(&[&[Collection], &[Delta]]),
-        Op::Window | Op::PartitionedRollingAggregateWithWaterline => {
+        Op::Window | Op::LagWithWaterline | Op::PartitionedRollingAggregateWithWaterline => {
             Ports(&[&[Delta], &[Waterline]])
         }
         Op::AggregateLinearPostprocessRetainKeys

@@ -105,6 +105,7 @@ impl<'a> OutputClocks<'a> {
                 | Op::JoinFilterMap
                 | Op::JoinIndex
                 | Op::Lag
+                | Op::LagWithWaterline
                 | Op::LeftJoin
                 | Op::LeftJoinFilterMap
                 | Op::LeftJoinIndex

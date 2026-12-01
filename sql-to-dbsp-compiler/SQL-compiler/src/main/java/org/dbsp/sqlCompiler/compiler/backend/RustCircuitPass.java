@@ -63,6 +63,7 @@ import org.dbsp.sqlCompiler.compiler.errors.BaseCompilerException;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ReferenceMap;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.ResolveReferences;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.RepeatedExpressions;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Simplify;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.SimplifyWaterline;
@@ -809,6 +810,8 @@ public final class RustCircuitPass implements CircuitTransform {
             var variable = Utilities.getExists(nodes, value.required("free").longValue());
             return new InternalCompilerError("Could not resolve " + variable);
         }
+        if (value.has("shadowed_parameter"))
+            return ResolveReferences.shadowedParameter(value.required("shadowed_parameter").textValue());
         if (value.has("conflict")) {
             var conflict = value.required("conflict");
             var variable = Utilities.getExists(nodes, conflict.required(0).longValue()).to(DBSPVariablePath.class);
@@ -1209,8 +1212,7 @@ public final class RustCircuitPass implements CircuitTransform {
             return null;
         if (result.has("comparison_failure"))
             reportComparisonFailure(result.required("comparison_failure"));
-        if (result.has("conflict"))
-            throw Objects.requireNonNull(bindingError(reply.writer, result));
+        checkBindingErrors(reply.writer, result);
         if (result.has("first_field")) {
             var value = Utilities.getExists(Objects.requireNonNull(reply.writer.liveNodes),
                     result.required("first_field").longValue()).to(DBSPExpression.class);
@@ -4414,6 +4416,8 @@ public final class RustCircuitPass implements CircuitTransform {
     private static RuntimeException temporalError(DBSPCompiler compiler, ToJsonInnerVisitor writer, JsonNode failure) {
         if (failure.has("predicate"))
             return temporalPredicateError(compiler, writer, failure.required("predicate"));
+        if (failure.has("shadowed_parameter"))
+            return ResolveReferences.shadowedParameter(failure.required("shadowed_parameter").textValue());
         var conflict = failure.get("conflicting_declarations");
         if (conflict != null) {
             var decoder = expressionDecoder(writer);
@@ -4926,7 +4930,7 @@ public final class RustCircuitPass implements CircuitTransform {
             }
             if (this.regionConflicts != null) {
                 var conflicts = this.invoke("DetectConflicts", OptimizerTopology.encode(circuit), initial, state);
-                this.regionConflicts.recordConflicts(MAPPER.treeToValue(conflicts, int[].class));
+                this.regionConflicts.recordConflicts(conflicts);
                 return circuit;
             }
             if (this.commonExpressions != null) {

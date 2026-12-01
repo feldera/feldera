@@ -627,6 +627,7 @@ fn binding_conflict(variable: NodeId, previous: NodeId, current: NodeId) -> Valu
 fn binding_diagnostic(diagnostic: feldera_sql_opt::BindingDiagnostic<'_>) -> Value {
     use feldera_sql_opt::BindingDiagnostic;
     match diagnostic {
+        BindingDiagnostic::ShadowedParameter(name) => json!({"shadowed_parameter": name}),
         BindingDiagnostic::Free { variable, .. } => json!({"free": inner_number(variable)}),
         BindingDiagnostic::Conflict {
             variable,
@@ -727,6 +728,7 @@ fn key_lineage_reply<T>(
 fn waterline_inspection(inspection: feldera_sql_opt::WaterlineInspection) -> Value {
     use feldera_sql_opt::WaterlineInspection;
     match inspection {
+        WaterlineInspection::ShadowedParameter(name) => json!({"shadowed_parameter": name}),
         WaterlineInspection::Free(variable) => json!({"free": inner_number(variable)}),
         WaterlineInspection::Conflict {
             variable,
@@ -746,6 +748,9 @@ fn composition_error(
     error: feldera_sql_opt::CompositionError,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     match error {
+        feldera_sql_opt::CompositionError::ShadowedParameter(name) => {
+            Ok(json!({"binding_error": {"shadowed_parameter": name}}))
+        }
         feldera_sql_opt::CompositionError::BindingConflict {
             variable,
             previous,
@@ -936,6 +941,7 @@ fn lower_function(
                 let request: feldera_sql_opt::LiveNumbering = serde_json::from_slice(state)?;
                 serde_json::to_value(request.number(&arena, &references)?)?
             }
+            LexicalResolution::ShadowedParameter(name) => json!({"shadowed_parameter": name}),
             LexicalResolution::Free { variable, .. } => json!({"free": inner_number(variable)}),
             LexicalResolution::Conflict {
                 variable,
@@ -1173,6 +1179,9 @@ fn lower_function(
             use feldera_sql_opt::{KeyComparisonError, MinimumChainError};
             return match feldera_sql_opt::check_minimum_chain(&mut edit, *init, *update) {
                 Ok(result) => Ok(json!(result)),
+                Err(MinimumChainError::ShadowedParameter(name)) => {
+                    Ok(json!({"shadowed_parameter": name}))
+                }
                 Err(MinimumChainError::BindingConflict {
                     variable,
                     previous,
@@ -1600,6 +1609,9 @@ fn lower_function(
                     use feldera_sql_opt::WaterlineError;
                     let mut reply = expression_facts_reply(&arena, &edit, facts, None)?;
                     reply["failure"] = match error {
+                        WaterlineError::ShadowedParameter(name) => {
+                            json!({"shadowed_parameter": name})
+                        }
                         WaterlineError::FreeVariable(id) => json!({"free":inner_number(id)}),
                         WaterlineError::ConflictingBinding {
                             variable,
@@ -3076,7 +3088,7 @@ fn transform(
             _ => feldera_sql_opt::tag_regions(circuit)?,
         };
         let mut edits = annotations(&changed)?;
-        edits.retain(|id, value| before.get(id) != Some(value));
+        edits.retain(|id, value| before.get(id) != Some(&*value));
         return Ok(json!({"annotations": edits, "next_generated_name": next}));
     }
     let (original, lowering) = if pass == "LowerCircuitVisitor" {

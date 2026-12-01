@@ -20,6 +20,7 @@ enum Visit<'a> {
 
 pub enum Resolution<'a> {
     Bound(HashMap<NodeId, NodeId>),
+    ShadowedParameter(&'a str),
     Free {
         variable: NodeId,
         name: &'a str,
@@ -42,6 +43,7 @@ pub struct ReferenceInspection<'a> {
 
 #[derive(Debug)]
 pub enum BindingDiagnostic<'a> {
+    ShadowedParameter(&'a str),
     Free {
         variable: NodeId,
         name: &'a str,
@@ -56,6 +58,7 @@ pub enum BindingDiagnostic<'a> {
 impl<'a> ReferenceInspection<'a> {
     fn resolution(self) -> Resolution<'a> {
         match self.diagnostic {
+            Some(BindingDiagnostic::ShadowedParameter(name)) => Resolution::ShadowedParameter(name),
             Some(BindingDiagnostic::Free { variable, name }) => Resolution::Free { variable, name },
             Some(BindingDiagnostic::Conflict {
                 variable,
@@ -83,6 +86,9 @@ impl Resolution<'_> {
     fn required(self) -> Result<References, Error> {
         match self {
             Self::Bound(references) => Ok(references),
+            Self::ShadowedParameter(name) => Err(Error::new(format!(
+                "Parameter {name} shadows a declaration of an enclosing scope"
+            ))),
             Self::Free { name, .. } => {
                 Err(Error::new(format!("unbound variable {name} in closure")))
             }
@@ -113,7 +119,11 @@ pub fn resolve_body(
         let parameter = circuit
             .node(id)
             .ok_or_else(|| Error::new("missing closure parameter"))?;
-        bindings.push((name(parameter, "name")?, id));
+        let name = name(parameter, "name")?;
+        if bindings.iter().any(|&(bound, _)| bound == name) {
+            return Ok(Resolution::ShadowedParameter(name));
+        }
+        bindings.push((name, id));
     }
     Ok(resolve_variables(circuit, [body], bindings, false)?.resolution())
 }
@@ -125,15 +135,30 @@ pub fn inspect_composition(
     before: NodeId,
     after: NodeId,
 ) -> Result<Option<BindingDiagnostic<'_>>, Error> {
-    let before = circuit
+    let producer = circuit
         .node(before)
         .ok_or_else(|| Error::new("missing producer closure"))?;
     let mut parameters = Vec::new();
-    for id in before.edges("parameters")? {
+    for id in producer.edges("parameters")? {
         let parameter = circuit.node(id).expect("validated parameter");
         parameters.push((name(parameter, "name")?, id));
     }
-    Ok(resolve_variables(circuit, [after, before.edge("body")?], parameters, true)?.diagnostic)
+    let consumer = circuit
+        .node(after)
+        .ok_or_else(|| Error::new("missing consumer closure"))?;
+    for id in consumer.edges("parameters")? {
+        let parameter = circuit.node(id).expect("validated parameter");
+        let name = name(parameter, "name")?;
+        if parameters.iter().any(|&(outer, _)| outer == name) {
+            // applyAfter freshens the producer parameters before nesting the consumer.
+            // Resolve the original closures separately in that case.
+            if let Some(error) = inspect_references(circuit, before, true)?.diagnostic {
+                return Ok(Some(error));
+            }
+            return Ok(inspect_references(circuit, after, true)?.diagnostic);
+        }
+    }
+    Ok(resolve_variables(circuit, [after, producer.edge("body")?], parameters, true)?.diagnostic)
 }
 
 /// An unbound name is a normal outcome when testing a partially projected closure.
@@ -225,7 +250,12 @@ fn resolve_variables<'a>(
                 );
             }
             Some(InnerKind::Parameter) => {
-                pending.push(Visit::Bind(name(node, "name")?, id));
+                let parameter = name(node, "name")?;
+                if bindings.iter().any(|&(bound, _)| bound == parameter) {
+                    result.diagnostic = Some(BindingDiagnostic::ShadowedParameter(parameter));
+                    break;
+                }
+                pending.push(Visit::Bind(parameter, id));
             }
             Some(InnerKind::Expression(Expr::Let)) => {
                 let variable = node.edge("variable")?;

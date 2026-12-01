@@ -221,7 +221,7 @@ public class RewriteNow extends CircuitCloneVisitor {
     static boolean isConstant(OutputPort port) {
         return port.node().is(DBSPConstantOperator.class)
                 || port.node().is(DBSPIncrementalConstantOperator.class);
-        }
+    }
 
     private static Pair<DBSPClosureExpression, DBSPClosureExpression> clockJoinFunctions(DBSPType inputType) {
         DBSPVariablePath var = inputType.ref().var();

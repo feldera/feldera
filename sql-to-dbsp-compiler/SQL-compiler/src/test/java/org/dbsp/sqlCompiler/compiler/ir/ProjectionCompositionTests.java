@@ -44,6 +44,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.EquivalenceContext;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.DetectShuffle;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Projection;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitTransform;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitGraphs;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.Graph;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.OptimizeProjectionVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.OptimizeProjections;
@@ -69,6 +70,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
+import org.dbsp.sqlCompiler.ir.statement.DBSPStatement;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeFunction;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
@@ -86,6 +88,12 @@ import java.util.List;
 public class ProjectionCompositionTests {
     private final ExpressionBuilder b = new ExpressionBuilder();
     private final DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+
+    private CircuitGraphs graphs(DBSPCircuit circuit) {
+        var graph = new Graph(compiler);
+        graph.apply(circuit);
+        return graph.getGraphs();
+    }
 
     @Test public void pushProjectionPreservesRepeatedPortsAndRebuildsIndexedNoop() {
         Assume.assumeTrue(Boolean.getBoolean("feldera.optimizer.compareRustProjectionFields"));
@@ -115,13 +123,11 @@ public class ProjectionCompositionTests {
             circuit.addOperator(source);
             circuit.addOperator(producer);
             circuit.addOperator(reader);
-            var graph = new Graph(compiler);
-            graph.apply(circuit);
             DBSPExpression expected = null;
             for (boolean hybrid : List.of(false, true)) {
                 compiler.options.ioOptions.rustOptimizerPasses = hybrid;
                 long start = DBSPVariablePath.nextGeneratedName();
-                var pass = new OptimizeProjections(compiler, false, graph.getGraphs(), new AnalyzedSet<>());
+                var pass = new OptimizeProjections(compiler, false, graphs(circuit), new AnalyzedSet<>());
                 var last = pass.apply(circuit).allOperators.getLast().to(DBSPSimpleOperator.class);
                 Assert.assertEquals(indexed ? 1 : 0, DBSPVariablePath.nextGeneratedName() - start);
                 Assert.assertEquals(producer.getClass(), last.getClass());
@@ -159,11 +165,9 @@ public class ProjectionCompositionTests {
         circuit.addOperator(source);
         circuit.addOperator(producer);
         circuit.addOperator(reader);
-        var graph = new Graph(compiler);
-        graph.apply(circuit);
         for (boolean hybrid : List.of(false, true)) {
             compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-            var pass = new OptimizeProjections(compiler, false, graph.getGraphs(), new AnalyzedSet<>());
+            var pass = new OptimizeProjections(compiler, false, graphs(circuit), new AnalyzedSet<>());
             var noop = pass.apply(circuit).allOperators.getLast().to(DBSPNoopOperator.class);
             var pushed = noop.input().node().to(DBSPMapOperator.class);
             Assert.assertSame(source, pushed.input().node());
@@ -186,12 +190,10 @@ public class ProjectionCompositionTests {
             circuit.addOperator(source);
             circuit.addOperator(delay);
             circuit.addOperator(reader);
-            var graph = new Graph(compiler);
-            graph.apply(circuit);
             String expected = null;
             for (boolean hybrid : List.of(false, true)) {
                 compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-                var pass = new OptimizeProjections(compiler, false, graph.getGraphs(), new AnalyzedSet<>());
+                var pass = new OptimizeProjections(compiler, false, graphs(circuit), new AnalyzedSet<>());
                 if (narrow) {
                     var error = Assert.assertThrows(InternalCompilerError.class, () -> pass.apply(circuit));
                     Assert.assertTrue(error.getMessage().startsWith("Delay input has type "));
@@ -218,13 +220,11 @@ public class ProjectionCompositionTests {
         var circuit = new DBSPCircuit(compiler.metadata, false);
         circuit.addOperator(source);
         circuit.addOperator(reader);
-        var graph = new Graph(compiler);
-        graph.apply(circuit);
         String expected = null;
         for (boolean hybrid : List.of(false, true)) {
             compiler.options.ioOptions.rustOptimizerPasses = hybrid;
             for (boolean strict : List.of(false, true)) {
-                var pass = new OptimizeProjections(compiler, strict, graph.getGraphs(), new AnalyzedSet<>());
+                var pass = new OptimizeProjections(compiler, strict, graphs(circuit), new AnalyzedSet<>());
                 var error = Assert.assertThrows(InternalCompilerError.class, () -> pass.apply(circuit));
                 Assert.assertTrue(error.getMessage().startsWith("Could not resolve " + unbound));
                 if (expected != null)
@@ -273,9 +273,7 @@ public class ProjectionCompositionTests {
             var circuit = new DBSPCircuit(compiler.metadata, false);
             circuit.addOperator(source);
             circuit.addOperator(reader);
-            var graph = new Graph(compiler);
-            graph.apply(circuit);
-            var pass = new OptimizeProjectionVisitor(compiler, graph.getGraphs());
+            var pass = new OptimizeProjectionVisitor(compiler, graphs(circuit));
             var expected = Assert.assertThrows(RuntimeException.class, () -> pass.apply(circuit));
             String message = expected.getMessage().lines().findFirst().orElseThrow();
             Assert.assertTrue(message, message.contains(reader == wholeRow ? "IOMap has 0 fields" : "Could not resolve"));
@@ -312,11 +310,9 @@ public class ProjectionCompositionTests {
         circuit.addOperator(source);
         circuit.addOperator(zero);
         circuit.addOperator(reader);
-        var graph = new Graph(compiler);
-        graph.apply(circuit);
         for (boolean hybrid : List.of(false, true)) {
             compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-            var pass = new OptimizeProjections(compiler, true, graph.getGraphs(), new AnalyzedSet<>());
+            var pass = new OptimizeProjections(compiler, true, graphs(circuit), new AnalyzedSet<>());
             var rewritten = pass.apply(circuit).allOperators.getLast().to(DBSPAggregateZeroOperator.class);
             Assert.assertTrue(EquivalenceContext.equiv(result.getFunction(), rewritten.getFunction()));
             Assert.assertSame(source, rewritten.input().node().to(DBSPMapOperator.class).input().node());
@@ -396,12 +392,10 @@ public class ProjectionCompositionTests {
             circuit.addOperator(join);
             circuit.addOperator(new DBSPMapOperator(site, valid, join.outputPort()));
             circuit.addOperator(new DBSPMapOperator(site, invalid, join.outputPort()));
-            var graph = new Graph(compiler);
-            graph.apply(circuit);
             String expected = null;
             for (boolean hybrid : List.of(false, true)) {
                 compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-                var pass = new OptimizeProjections(compiler, false, graph.getGraphs(), new AnalyzedSet<>());
+                var pass = new OptimizeProjections(compiler, false, graphs(circuit), new AnalyzedSet<>());
                 var error = Assert.assertThrows(InternalCompilerError.class, () -> pass.apply(circuit));
                 Assert.assertTrue(error.getMessage().startsWith("Could not resolve " + unbound));
                 if (hybrid)
@@ -411,18 +405,15 @@ public class ProjectionCompositionTests {
         }
     }
 
-    @Test public void compositionDetectsASharedReadBoundToDifferentParameters() {
+    @Test public void compositionFreshensParametersForSharedReads() {
         Assume.assumeTrue(Boolean.getBoolean("feldera.optimizer.compareRustProjectionFields"));
         var row = b.tuple(b.lit(1)).getType().ref().var();
         var shared = row.deref().field(0);
         var before = b.tuple(shared).closure(row);
         var after = b.tuple(shared).closure(row);
-        var direct = Assert.assertThrows(InternalCompilerError.class,
-                () -> after.applyAfter(compiler, before, Maybe.YES));
-        Assert.assertTrue(direct.getMessage().contains("Changing declaration"));
-        var hybrid = Assert.assertThrows(InternalCompilerError.class,
-                () -> RustCircuitPass.composeProjection(compiler, before, after));
-        Assert.assertEquals(direct.getMessage(), hybrid.getMessage());
+        var direct = after.applyAfter(compiler, before, Maybe.YES);
+        var hybrid = RustCircuitPass.composeProjection(compiler, before, after);
+        Assert.assertTrue(EquivalenceContext.equiv(direct, hybrid));
     }
 
     @Test public void groupedCountUsesItsRetainersWaterlineAndPredicate() {
@@ -490,8 +481,6 @@ public class ProjectionCompositionTests {
         circuit.addOperator(source);
         circuit.addOperator(reader);
         circuit.addOperator(index);
-        var graph = new Graph(compiler);
-        graph.apply(circuit);
         var decisions = new ArrayList<Boolean>();
         compiler.stateObserver = new DBSPCompiler.StateObserver() {
             @Override public void before(String parent, int index, int iteration, CircuitTransform pass, DBSPCircuit input) {}
@@ -504,7 +493,7 @@ public class ProjectionCompositionTests {
         DBSPCircuit direct = null;
         for (boolean hybrid : List.of(false, true)) {
             compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-            var analysis = new FindCommonProjections(compiler, graph.getGraphs());
+            var analysis = new FindCommonProjections(compiler, graphs(circuit));
             var snapshots = new OptimizerSnapshots(compiler);
             (hybrid ? new RustCircuitPass(compiler, analysis, snapshots) : analysis).apply(circuit);
             var replace = new ReplaceCommonProjections(compiler, analysis);
@@ -539,9 +528,7 @@ public class ProjectionCompositionTests {
         circuit.addOperator(filter);
         circuit.addOperator(reader);
         compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-        var graph = new Graph(compiler);
-        graph.apply(circuit);
-        var pass = new TrimFilters(compiler, graph.getGraphs(), new AnalyzedSet<>());
+        var pass = new TrimFilters(compiler, graphs(circuit), new AnalyzedSet<>());
         return (hybrid ? new RustCircuitPass(compiler, pass, new OptimizerSnapshots(compiler)) : pass).apply(circuit);
     }
 
@@ -555,9 +542,7 @@ public class ProjectionCompositionTests {
         if (sharedWindow)
             circuit.addOperator(new DBSPNoopOperator(window.getRelNode(), window.outputPort()));
         circuit.addOperator(reader);
-        var graph = new Graph(compiler);
-        graph.apply(circuit);
-        var pass = new TrimWindows(compiler, graph.getGraphs());
+        var pass = new TrimWindows(compiler, graphs(circuit));
         var result = (hybrid ? new RustCircuitPass(compiler, pass, new OptimizerSnapshots(compiler)) : pass).apply(circuit);
         return result.allOperators.getLast().to(DBSPSimpleOperator.class);
     }
@@ -576,14 +561,15 @@ public class ProjectionCompositionTests {
         var window = new DBSPWindowOperator(site, false, true, true, data.outputPort(), control.outputPort());
         var type = window.getOutputIndexedZSetType().getKVRefType();
         var outer = new DBSPParameter("pair", type);
-        var inner = new DBSPParameter("pair", type);
-        var shared = outer.asVariable();
-        var nested = shared.field(1).deref().closure(inner).toStatement();
-        var read = shared.field(1).deref();
+        var inner = new DBSPParameter("inner", type);
+        var shared = inner.asVariable().field(1).deref();
+        List<DBSPStatement> nested = List.of(shared.closure(inner).toStatement(),
+                shared.closure(new DBSPParameter("inner", type)).toStatement());
+        var read = outer.asVariable().field(1).deref();
         var project = new DBSPRawTupleExpression(outer.asVariable().field(0).deref(), b.tuple(read.field(1)));
-        var conflict = new DBSPMapIndexOperator(site, new DBSPBlockExpression(List.of(nested), project).closure(outer),
+        var conflict = new DBSPMapIndexOperator(site, new DBSPBlockExpression(nested, project).closure(outer),
                 window.outputPort());
-        var keepAll = new DBSPMapIndexOperator(site, new DBSPBlockExpression(List.of(nested),
+        var keepAll = new DBSPMapIndexOperator(site, new DBSPBlockExpression(nested,
                 new DBSPRawTupleExpression(outer.asVariable().field(0).deref(), read)).closure(outer), window.outputPort());
         var valid = new DBSPMapIndexOperator(site, project.closure(outer), window.outputPort());
         InternalCompilerError expected = null;
@@ -657,21 +643,18 @@ public class ProjectionCompositionTests {
         }
     }
 
-    @Test public void timestampCompositionReportsTheConflictingLiveDeclarations() {
+    @Test public void timestampCompositionHandlesSharedReads() {
         Assume.assumeTrue(Boolean.getBoolean("feldera.optimizer.compareRustTemporalKeys"));
         var row = b.tuple(b.lit(1)).getType().ref().var();
         var shared = row.deref().field(0);
         var map = b.tuple(shared).closure(row);
         var timestamp = b.tuple(shared).closure(row);
-        var direct = Assert.assertThrows(InternalCompilerError.class,
-                () -> timestamp.applyAfter(compiler, map, Maybe.MAYBE));
-        Assert.assertTrue(direct.getMessage().contains("Changing declaration"));
-        var hybrid = Assert.assertThrows(InternalCompilerError.class,
-                () -> RustCircuitPass.composeTimestamp(compiler, timestamp, List.of(map)));
-        Assert.assertEquals(direct.getMessage(), hybrid.getMessage());
+        var direct = timestamp.applyAfter(compiler, map, Maybe.MAYBE);
+        var hybrid = RustCircuitPass.composeTimestamp(compiler, timestamp, List.of(map));
+        Assert.assertTrue(EquivalenceContext.equiv(direct, hybrid));
     }
 
-    @Test public void projectedJoinPreservesPortsAndReportsCrossClosureBindings() {
+    @Test public void projectedJoinPreservesPortsAndHandlesSharedReads() {
         Assume.assumeTrue(Boolean.getBoolean("feldera.optimizer.compareRustProjectionFields"));
         compiler.submitStatementsForCompilation("CREATE TABLE t(a INT); CREATE VIEW v AS SELECT * FROM t;");
         var source = compiler.getFinalCircuit(true).getInput(new ProgramIdentifier("t", false)).asOperator();
@@ -684,30 +667,24 @@ public class ProjectionCompositionTests {
         var join = new DBSPStreamJoinOperator(site, input.getOutputZSetType(),
                 b.tuple(shared).closure(key, row, row.getType().var()), index.outputPort(), index.outputPort(), false);
         join.addAnnotation(AlwaysMonotone.INSTANCE, DBSPSimpleOperator.class);
-        var bad = new DBSPMapOperator(site, b.tuple(shared).closure(row), join.outputPort());
+        var sharedReader = new DBSPMapOperator(site, b.tuple(shared).closure(row), join.outputPort());
         var read = join.outputPort().getOutputRowType().ref().var();
         var projected = new DBSPMapOperator(site, b.tuple(read.deref().field(0)).closure(read), join.outputPort());
         var indexed = new DBSPMapIndexOperator(site, new DBSPRawTupleExpression(
                 b.tuple(read.deref().field(0)), b.tuple(read.deepCopy().deref().field(0))).closure(read), join.outputPort());
 
-        for (var reader : List.<DBSPSimpleOperator>of(bad, projected, indexed)) {
+        for (var reader : List.<DBSPSimpleOperator>of(sharedReader, projected, indexed)) {
             var circuit = new DBSPCircuit(compiler.metadata, false);
             circuit.addOperator(source);
             circuit.addOperator(index);
             circuit.addOperator(join);
             circuit.addOperator(reader);
-            var graph = new Graph(compiler);
-            graph.apply(circuit);
-            var pass = new OptimizeProjectionVisitor(compiler, graph.getGraphs());
-            if (reader == bad) {
-                var direct = Assert.assertThrows(InternalCompilerError.class, () -> pass.apply(circuit));
-                Assert.assertTrue(direct.getMessage().contains("Changing declaration"));
-                var hybrid = Assert.assertThrows(InternalCompilerError.class, () -> pass.applyNative(circuit));
-                Assert.assertEquals(direct.getMessage(), hybrid.getMessage());
-            } else if (reader == projected) {
+            var pass = new OptimizeProjectionVisitor(compiler, graphs(circuit));
+            var nativePass = new OptimizeProjectionVisitor(compiler, graphs(circuit));
+            if (reader instanceof DBSPMapOperator) {
                 var direct = pass.apply(circuit).allOperators.getLast().to(DBSPStreamJoinOperator.class);
-                var hybrid = pass.applyNative(circuit).allOperators.getLast().to(DBSPStreamJoinOperator.class);
-                Assert.assertSame(projected.outputType, hybrid.outputType);
+                var hybrid = nativePass.applyNative(circuit).allOperators.getLast().to(DBSPStreamJoinOperator.class);
+                Assert.assertSame(reader.outputType, hybrid.outputType);
                 Assert.assertEquals(join.inputs, hybrid.inputs);
                 Assert.assertEquals(direct.balanced, hybrid.balanced);
                 Assert.assertSame(AlwaysMonotone.INSTANCE, hybrid.annotations.first(AlwaysMonotone.class));
@@ -715,11 +692,11 @@ public class ProjectionCompositionTests {
             } else {
                 // The indexed reader constructs nested tuples. Only the general pass fuses it.
                 Assert.assertTrue(pass.apply(circuit).allOperators.getLast() instanceof DBSPMapIndexOperator);
-                Assert.assertTrue(pass.applyNative(circuit).allOperators.getLast() instanceof DBSPMapIndexOperator);
-                var direct = new OptimizeProjections(compiler, false, graph.getGraphs(), new AnalyzedSet<>())
+                Assert.assertTrue(nativePass.applyNative(circuit).allOperators.getLast() instanceof DBSPMapIndexOperator);
+                var direct = new OptimizeProjections(compiler, false, graphs(circuit), new AnalyzedSet<>())
                         .apply(circuit).allOperators.getLast().to(DBSPStreamJoinIndexOperator.class);
                 compiler.options.ioOptions.rustOptimizerPasses = true;
-                var hybrid = new OptimizeProjections(compiler, false, graph.getGraphs(), new AnalyzedSet<>())
+                var hybrid = new OptimizeProjections(compiler, false, graphs(circuit), new AnalyzedSet<>())
                         .apply(circuit).allOperators.getLast().to(DBSPStreamJoinIndexOperator.class);
                 Assert.assertSame(indexed.outputType, hybrid.outputType);
                 Assert.assertEquals(direct.inputs, hybrid.inputs);
@@ -773,13 +750,11 @@ public class ProjectionCompositionTests {
                 circuit.addOperator(delta);
                 circuit.addOperator(join);
                 circuit.addOperator(reader);
-                var graph = new Graph(compiler);
-                graph.apply(circuit);
                 compiler.options.ioOptions.rustOptimizerPasses = false;
-                var direct = new OptimizeProjections(compiler, true, graph.getGraphs(), new AnalyzedSet<>())
+                var direct = new OptimizeProjections(compiler, true, graphs(circuit), new AnalyzedSet<>())
                         .apply(circuit).allOperators.getLast().to(DBSPSimpleOperator.class);
                 compiler.options.ioOptions.rustOptimizerPasses = true;
-                var hybrid = new OptimizeProjections(compiler, true, graph.getGraphs(), new AnalyzedSet<>())
+                var hybrid = new OptimizeProjections(compiler, true, graphs(circuit), new AnalyzedSet<>())
                         .apply(circuit).allOperators.getLast().to(DBSPSimpleOperator.class);
                 Assert.assertEquals(join.getClass(), hybrid.getClass());
                 Assert.assertSame(reader.outputType, hybrid.outputType);
@@ -869,11 +844,9 @@ public class ProjectionCompositionTests {
                 circuit.addOperator(delta);
             circuit.addOperator(operator);
             circuit.addOperator(reader);
-            var graph = new Graph(compiler);
-            graph.apply(circuit);
             for (boolean hybrid : List.of(false, true)) {
                 compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-                var pass = new OptimizeProjections(compiler, true, graph.getGraphs(), new AnalyzedSet<>());
+                var pass = new OptimizeProjections(compiler, true, graphs(circuit), new AnalyzedSet<>());
                 var rewritten = pass.apply(circuit).allOperators.getLast().to(DBSPMapIndexOperator.class);
                 Assert.assertTrue(EquivalenceContext.equiv(last.getFunction(), rewritten.getFunction()));
                 Assert.assertTrue(last.outputType.sameType(rewritten.outputType));
@@ -918,7 +891,7 @@ public class ProjectionCompositionTests {
         var row = input.ref().var();
         var shuffle = new ExplicitShuffle(4, List.of(3, 0, 2, 1));
         var flatmap = new DBSPFlatmap(CalciteObject.EMPTY, input, row.deref().field(2).closure(row),
-                List.of(3, 3), null, b.i32(), shuffle);
+                List.of(3, 3), null, b.i32(), false, shuffle);
         var reduced = RustCircuitPass.trimFlatmapInput(this.compiler, flatmap);
         Assert.assertNotNull(reduced);
         var narrowed = b.tup(array, b.str());
@@ -934,7 +907,7 @@ public class ProjectionCompositionTests {
         Assert.assertTrue(flatmap.getType().to(DBSPTypeFunction.class).resultType
                 .sameType(reduced.right.getType().to(DBSPTypeFunction.class).resultType));
         var allColumns = new DBSPFlatmap(CalciteObject.EMPTY, input, flatmap.collectionExpression,
-                List.of(0, 1, 3), null, null, new ExplicitShuffle(4, List.of(0, 1, 2, 3)));
+                List.of(0, 1, 3), null, null, false, new ExplicitShuffle(4, List.of(0, 1, 2, 3)));
         long nextName = DBSPVariablePath.nextGeneratedName();
         Assert.assertNull(RustCircuitPass.trimFlatmapInput(this.compiler, allColumns));
         Assert.assertEquals(nextName, DBSPVariablePath.nextGeneratedName());
@@ -946,7 +919,7 @@ public class ProjectionCompositionTests {
         var row = input.ref().var();
         var shuffle = new ExplicitShuffle(1, List.of(0));
         var flatmap = new DBSPFlatmap(CalciteObject.EMPTY, input, row.deref().field(0).closure(row),
-                List.of(), null, null, shuffle);
+                List.of(), null, null, false, shuffle);
         var pair = new DBSPRawTupleExpression(flatmap, flatmap);
         var oracle = pair.ensureTree(this.compiler).to(DBSPRawTupleExpression.class);
         var actual = RustCircuitPass.ensureExpressionTree(this.compiler, pair).to(DBSPRawTupleExpression.class);
@@ -971,7 +944,7 @@ public class ProjectionCompositionTests {
         var input = b.tup(b.i32(), new DBSPTypeArray(b.i32(), false));
         var row = input.ref().var();
         var flatmap = new DBSPFlatmap(CalciteObject.EMPTY, input, row.deref().field(1).closure(row),
-                List.of(0), null, null, new ExplicitShuffle(2, List.of(1, 0)));
+                List.of(0), null, null, false, new ExplicitShuffle(2, List.of(1, 0)));
         var output = b.tup(b.i32(), b.i32());
         var repeat = b.closure(output, r -> b.tuple(b.field(r, 0), b.field(r, 0)));
         var expected = flatmap.withShuffle(DetectShuffle.analyze(this.compiler, repeat).after(flatmap.shuffle));
@@ -1164,13 +1137,11 @@ public class ProjectionCompositionTests {
             circuit.addOperator(source);
             circuit.addOperator(producer);
             circuit.addOperator(reader);
-            var graph = new Graph(compiler);
-            graph.apply(circuit);
             for (boolean onlyProjections : List.of(true, false)) {
                 DBSPUnaryOperator direct = null;
                 for (boolean hybrid : List.of(false, true)) {
                     compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-                    var pass = new OptimizeProjections(compiler, onlyProjections, graph.getGraphs(), new AnalyzedSet<>());
+                    var pass = new OptimizeProjections(compiler, onlyProjections, graphs(circuit), new AnalyzedSet<>());
                     var result = pass.apply(circuit).allOperators.getLast().to(DBSPUnaryOperator.class);
                     Assert.assertEquals(onlyProjections, result == reader);
                     if (!onlyProjections) {
@@ -1246,13 +1217,11 @@ public class ProjectionCompositionTests {
                 circuit.addOperator(source);
                 circuit.addOperator(join);
                 circuit.addOperator(reader);
-                var graph = new Graph(compiler);
-                graph.apply(circuit);
                 DBSPCircuit direct = null;
                 long directNames = 0;
                 for (boolean hybrid : List.of(false, true)) {
                     compiler.options.ioOptions.rustOptimizerPasses = hybrid;
-                    var pass = new OptimizeProjections(compiler, true, graph.getGraphs(), new AnalyzedSet<>());
+                    var pass = new OptimizeProjections(compiler, true, graphs(circuit), new AnalyzedSet<>());
                     long before = DBSPVariablePath.nextGeneratedName();
                     var result = pass.apply(circuit);
                     long names = DBSPVariablePath.nextGeneratedName() - before;

@@ -1168,7 +1168,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
             PartiallyMonotoneTuple commonKey = null;
             for (int j : others) {
                 IMaybeMonotoneType other = projections.get(j);
-                commonKey = Monotonicity.commonKey(commonKey == null ? other : commonKey, other);
+                commonKey = Monotonicity.commonKey(this.compiler(), commonKey == null ? other : commonKey, other);
             }
             if (commonKey == null || !commonKey.getFieldType(0).mayBeMonotone())
                 continue;

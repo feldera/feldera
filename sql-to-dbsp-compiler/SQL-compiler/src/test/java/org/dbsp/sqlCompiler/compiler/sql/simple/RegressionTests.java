@@ -835,7 +835,7 @@ public class RegressionTests extends SqlIoTest {
                 ------------------------
                  1  |  1 | 1  |  10 |  1
                     |    | 1  |  20 | -1""");
-        }
+    }
 
     @Test
     public void reversingSharedArrayLeavesSliceInputIntact() {

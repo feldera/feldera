@@ -62,6 +62,9 @@ pub extern "system" fn Java_org_dbsp_sqlCompiler_compiler_backend_RustCircuitPas
             Err(IndexDiscoveryError::Comparison(KeyComparisonError::Diagnostic(diagnostic))) => {
                 reply["comparison_failure"] = json!(diagnostic)
             }
+            Err(IndexDiscoveryError::ShadowedParameter(name)) => {
+                reply["binding_error"] = json!({"shadowed_parameter": name});
+            }
             Err(IndexDiscoveryError::FreeVariable(variable)) => {
                 reply["binding_error"] = json!({"free": crate::inner_number(variable)});
             }

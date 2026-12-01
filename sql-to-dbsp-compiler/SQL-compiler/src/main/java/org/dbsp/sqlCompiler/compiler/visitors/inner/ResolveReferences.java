@@ -70,10 +70,15 @@ public class ResolveReferences extends InnerVisitor {
     @Override
     public VisitDecision preorder(DBSPParameter parameter) {
         IDBSPDeclaration previous = this.substitutionContext.get(parameter.name);
-        Utilities.enforce(previous == null,
-                () -> "Parameter " + parameter.name + " shadows a declaration of an enclosing scope");
+        if (previous != null)
+            throw shadowedParameter(parameter.name);
         this.substitutionContext.substitute(parameter.name, parameter);
         return VisitDecision.CONTINUE;
+    }
+
+    public static InternalCompilerError shadowedParameter(String name) {
+        return new InternalCompilerError("Parameter " + name + " shadows a declaration of an enclosing scope" +
+                System.lineSeparator() + Utilities.getCurrentStackTrace());
     }
 
     @Override

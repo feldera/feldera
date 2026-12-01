@@ -454,6 +454,7 @@ pub struct ProjectedClosure {
 
 /// Bindings and diagnostics for the general visitor, all in the original node-ID space.
 pub enum WaterlineInspection {
+    ShadowedParameter(String),
     Free(NodeId),
     Conflict {
         variable: NodeId,
@@ -474,6 +475,7 @@ impl WaterlineInspection {
     ) -> Result<Self, Error> {
         use crate::LexicalResolution;
         Ok(match resolution {
+            LexicalResolution::ShadowedParameter(name) => Self::ShadowedParameter(name.to_owned()),
             LexicalResolution::Free { variable, .. } => Self::Free(variable),
             LexicalResolution::Conflict {
                 variable,
@@ -500,6 +502,7 @@ impl WaterlineInspection {
     /// Only validated closures can resume the general expression visitor.
     fn into_bindings(self) -> Result<HashMap<NodeId, NodeId>, WaterlineError> {
         match self {
+            Self::ShadowedParameter(name) => Err(WaterlineError::ShadowedParameter(name)),
             Self::Free(variable) => Err(WaterlineError::FreeVariable(variable)),
             Self::Conflict {
                 variable,
@@ -539,6 +542,7 @@ pub enum WaterlineTypeError {
 }
 
 pub enum WaterlineError {
+    ShadowedParameter(String),
     FreeVariable(NodeId),
     ConflictingBinding {
         variable: NodeId,

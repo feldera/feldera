@@ -35,6 +35,9 @@ public abstract class Annotation implements ICastable {
         JsonNode cls = object.get("class");
         Utilities.enforce(cls != null,
                 () -> "Node does not have 'class' field: " + Utilities.toDepth(node, 1));
+        // Older replay files encoded the aggregate-zero region as its own annotation class.
+        if (cls.asText().equals("GlobalAggregate"))
+            return new RegionAnnotation("agg_zero", Utilities.getLongProperty(node, "id"));
         Class<?> clazz = Class.forName("org.dbsp.sqlCompiler.circuit.annotation." + cls.asText());
         try {
             Method method = clazz.getMethod("fromJson", JsonNode.class);

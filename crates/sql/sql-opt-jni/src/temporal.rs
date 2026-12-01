@@ -18,6 +18,7 @@ pub(super) fn temporal_failure(
             let roots = graph.live_inner_roots(input, &[parameter, body.into()])?;
             json!({"predicate": roots})
         }
+        Diagnostic::ShadowedParameter(name) => json!({"shadowed_parameter": name}),
         Diagnostic::Comparison(error) => json!({"comparison_failure": error}),
         Diagnostic::ConflictingDeclarations {
             variable,

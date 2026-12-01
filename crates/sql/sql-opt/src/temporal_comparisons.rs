@@ -87,6 +87,7 @@ impl MissingClockKey {
 }
 
 pub enum TemporalDiagnostic {
+    ShadowedParameter(String),
     Missing(MissingClockKey),
     MissingBound,
     Type(WaterlineTypeError, TypeId),

@@ -74,12 +74,14 @@ public class ParserTests {
     public void substitutionSampleName() throws SqlParseException {
         SqlToRelCompiler compiler = this.getCompiler();
         String prefix = "SELECT X'AB' FROM t TABLESAMPLE SUBSTITUTE(";
-        SqlParseException error = Assert.assertThrows(SqlParseException.class,
-                () -> compiler.parse(prefix + "X'CD')"));
-        Assert.assertEquals(1, error.getPos().getLineNum());
-        Assert.assertEquals(prefix.length() + 1, error.getPos().getColumnNum());
-        Assert.assertEquals(prefix.length() + 5, error.getPos().getEndColumnNum());
-        Assert.assertTrue(error.getMessage(), error.getMessage().contains("character"));
+        for (String name : List.of("X'CD'", "X'CD' 'EF'", "X''")) {
+            SqlParseException error = Assert.assertThrows(SqlParseException.class,
+                    () -> this.getCompiler().parse(prefix + name + ")"));
+            Assert.assertEquals(1, error.getPos().getLineNum());
+            Assert.assertEquals(prefix.length() + 1, error.getPos().getColumnNum());
+            String firstToken = name.split(" ", 2)[0];
+            Assert.assertEquals(prefix.length() + firstToken.length(), error.getPos().getEndColumnNum());
+        }
 
         SqlNode sample = compiler.parse(prefix + "'sample')");
         SqlNode continued = compiler.parse(prefix + "'sam'\n'ple')");

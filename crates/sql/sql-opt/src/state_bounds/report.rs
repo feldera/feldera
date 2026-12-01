@@ -89,6 +89,7 @@ fn sql_construct(kind: Op, node: &Node) -> Result<String, Error> {
         | Op::PartitionedRollingAggregateWithWaterline
         | Op::Rank
         | Op::RowNumber
+        | Op::LagWithWaterline
         | Op::Lag => "a window function",
         Op::AggregateLinearPostprocess
         | Op::AggregateLinearPostprocessRetainKeys
@@ -152,7 +153,19 @@ pub(crate) fn warnings(circuit: &Circuit) -> Result<Vec<SimplifyWarning>, Error>
             let location = view
                 .map(|(name, _)| format!(" in the code implementing view '{name}'"))
                 .unwrap_or_default();
-            format!("The state of {construct}{location} may grow without bound")
+            let mut warning = format!("The state of {construct}{location} may grow without bound");
+            if node
+                .data("annotations")
+                .and_then(|v| v.as_array())
+                .is_some_and(|annotations| {
+                    annotations
+                        .iter()
+                        .any(|a| a["class"] == "NullsFirstPreventsGC")
+                })
+            {
+                warning.push_str(", because the first ORDER BY column is nullable and NULL values sort first; with NULLS LAST or a NOT NULL column the state is bounded");
+            }
+            warning
         };
         if !position.is_valid() {
             position = view.map(|(_, range)| range).unwrap_or_default();

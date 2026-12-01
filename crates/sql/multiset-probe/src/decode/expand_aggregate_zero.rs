@@ -8,7 +8,8 @@ use crate::{provenance::Provenance, Error, Result};
 use serde_json::{json, Value};
 
 fn tagged(mut operator: Value, region: usize) -> Value {
-    operator["annotations"] = json!([{"class": "GlobalAggregate", "id": region}]);
+    operator["annotations"] =
+        json!([{"class": "RegionAnnotation", "tag": "agg_zero", "id": region}]);
     operator
 }
 

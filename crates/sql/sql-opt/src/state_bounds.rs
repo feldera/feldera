@@ -142,10 +142,10 @@ pub fn unbounded_operators(
     let collected = pruned_streams(circuit)?;
     let pruned: BTreeSet<_> = collected.iter().map(|p| p.operator).collect();
     let mut clocks = OutputClocks::new(circuit)?;
-    let mut is_bounded = |p| {
+    let mut is_bounded = |p, owns_trace: bool| {
         Ok::<_, Error>(
             bounded.contains(&p)
-                || collected.contains(&p)
+                || (!owns_trace && collected.contains(&p))
                 || clocks.get(p)? == StreamKind::Waterline,
         )
     };
@@ -154,7 +154,9 @@ pub fn unbounded_operators(
     for id in circuit.operator_order(BodyOrder::Postorder)? {
         let node = edit.node(id)?;
         let kind = node.operator_kind().expect("ordered operator");
-        if !kind.is_stateful() || pruned.contains(&id) {
+        // LAG and ranking operators maintain private traces that a neighboring GC cannot prune.
+        let owns_trace = matches!(kind, Op::Lag | Op::IndexedTopK | Op::Rank | Op::RowNumber);
+        if !kind.is_stateful() || (!owns_trace && pruned.contains(&id)) {
             continue;
         }
         let recursive = parents[&id] != circuit.root_id();
@@ -162,6 +164,7 @@ pub fn unbounded_operators(
             Op::Delay
             | Op::Differentiate
             | Op::Waterline
+            | Op::LagWithWaterline
             | Op::AggregateLinearPostprocessRetainKeys
             | Op::PartitionedRollingAggregateWithWaterline => !recursive,
             Op::Window => {
@@ -180,16 +183,19 @@ pub fn unbounded_operators(
         }
         let mut inputs = Vec::new();
         for (i, port) in node.inputs().enumerate() {
-            if !is_bounded(port)? {
+            if !is_bounded(port, owns_trace)? {
                 inputs.push(i);
             }
         }
         if !inputs.is_empty()
             || (node.inputs().next().is_none()
-                && !is_bounded(OutputPort {
-                    operator: id,
-                    number: 0,
-                })?)
+                && !is_bounded(
+                    OutputPort {
+                        operator: id,
+                        number: 0,
+                    },
+                    false,
+                )?)
         {
             let NodeId::Outer(operator) = id else {
                 unreachable!("operator has outer identity")

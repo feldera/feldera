@@ -31,8 +31,6 @@ import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
 
 import java.util.Map;
-import java.util.SortedMap;
-import java.util.TreeMap;
 
 /** Writes the implementation of a single operator as a function that instantiates
  * the operator in circuit. */

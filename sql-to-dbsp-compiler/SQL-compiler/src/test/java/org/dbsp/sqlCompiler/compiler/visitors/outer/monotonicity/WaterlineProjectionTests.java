@@ -16,7 +16,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPWeighOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitTransform;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -557,10 +557,9 @@ public class WaterlineProjectionTests {
             var indexed = new DBSPMapIndexOperator(site,
                     new DBSPRawTupleExpression(row.deref().field(0), row.deref()).closure(row), view.outputPort());
             circuit.addOperator(indexed);
-            var weigh = new DBSPWeighOperator(site, new DBSPISizeLiteral(1).closure(
-                    indexed.getOutputIndexedZSetType().keyType.ref().var(), rowType.ref().var()), indexed.outputPort());
-            circuit.addOperator(weigh);
-            var zero = new DBSPAggregateZeroOperator(site, rowType.defaultValue(), weigh.outputPort());
+            var deindex = new DBSPDeindexOperator(site, site, indexed.outputPort());
+            circuit.addOperator(deindex);
+            var zero = new DBSPAggregateZeroOperator(site, rowType.defaultValue(), deindex.outputPort());
             circuit.addOperator(zero);
             var delta = new DBSPDifferentiateOperator(site, zero.outputPort());
             circuit.addOperator(delta);
@@ -573,14 +572,14 @@ public class WaterlineProjectionTests {
             var rebuiltDistinct = result.allOperators.getLast().to(DBSPBinaryDistinctOperator.class);
             var rebuiltDelta = rebuiltDistinct.right().node().to(DBSPDifferentiateOperator.class);
             var rebuiltZero = rebuiltDelta.input().node().to(DBSPAggregateZeroOperator.class);
-            var rebuilt = rebuiltZero.input().node().to(DBSPWeighOperator.class);
+            var rebuilt = rebuiltZero.input().node().to(DBSPDeindexOperator.class);
             Assert.assertNotSame(zero.getType(), rebuiltZero.getType());
             Assert.assertSame(rebuiltZero.getFunction().getType(), rebuiltZero.getOutputZSetElementType());
             Assert.assertSame(rebuiltZero.getType(), rebuiltDelta.getType());
             Assert.assertNotSame(rebuiltDistinct.left().outputType(), rebuiltDistinct.getType());
             Assert.assertSame(rebuiltDelta.getType(), rebuiltDistinct.getType());
             Assert.assertNotSame(indexed, rebuilt.input().node());
-            Assert.assertNotSame(weigh.getType(), rebuilt.getType());
+            Assert.assertNotSame(deindex.getType(), rebuilt.getType());
             Assert.assertSame(rebuilt.input().getOutputIndexedZSetType().elementType, rebuilt.getOutputZSetElementType());
         }
     }

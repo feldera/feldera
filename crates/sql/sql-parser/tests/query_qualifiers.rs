@@ -224,6 +224,8 @@ fn named_and_repeatable_samples_leave_query_suffixes_for_the_query() {
         ("SYSTEM (10) REPEATABLE (-2147483648)", "2147483648"),
         ("SYSTEM (1 + 2)", "+"),
         ("SUBSTITUTE ('a') REPEATABLE (1)", "REPEATABLE"),
+        ("SUBSTITUTE (X'ab' 'cd')", "X'ab'"),
+        ("SUBSTITUTE (X'')", "X''"),
     ] {
         let sql = format!("SELECT * FROM t TABLESAMPLE {clause}");
         let error = feldera_sql_parser::syntax_diagnostic(&sql)

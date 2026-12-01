@@ -265,6 +265,11 @@ impl From<AnalysisError<'_>> for Error {
                 Error::new(format!("unsupported lineage expression {node:?}"))
             }
             AnalysisError::Diagnostic(LineageDiagnostic::Binding(
+                crate::BindingDiagnostic::ShadowedParameter(name),
+            )) => Error::new(format!(
+                "Parameter {name} shadows a declaration of an enclosing scope"
+            )),
+            AnalysisError::Diagnostic(LineageDiagnostic::Binding(
                 crate::BindingDiagnostic::Free { name, .. },
             )) => Error::new(format!("unbound variable {name} in lineage closure")),
             AnalysisError::Diagnostic(LineageDiagnostic::Binding(

@@ -1,8 +1,8 @@
 package org.dbsp.sqlCompiler.compiler.visitors.outer;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.annotation.Annotation;
-import org.dbsp.sqlCompiler.circuit.annotation.GlobalAggregate;
 import org.dbsp.sqlCompiler.circuit.annotation.Annotations;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
@@ -48,9 +48,9 @@ public class TagRegions extends Passes {
             this.allPredecessors = new HashMap<>();
         }
 
-        public void recordConflicts(int[] ids) {
-            for (int id : ids)
-                this.toRemove.add(new GlobalAggregate(id));
+        public void recordConflicts(JsonNode regions) {
+            for (JsonNode region : regions)
+                this.toRemove.add(RegionAnnotation.fromJson(region));
         }
 
         public void postorder(DBSPOperator operator) {

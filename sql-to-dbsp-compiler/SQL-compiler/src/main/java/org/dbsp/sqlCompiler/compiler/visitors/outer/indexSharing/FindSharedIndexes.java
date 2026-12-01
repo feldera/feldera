@@ -69,7 +69,7 @@ public final class FindSharedIndexes extends CircuitWithGraphsVisitor {
     public void drop() {
         super.drop();
         this.visited = new HashSet<>();
-        }
+    }
 
     /** Ordered index, consumer and input slot triples used by the replacement pass. */
     public List<List<long[]>> candidateIds() {

@@ -1,6 +1,6 @@
 //! One pass of boundedness propagation. Recursive view declarations read the
 //! previous pass's facts for their feedback stream.
-use super::{finite_input, pruned_streams};
+use super::finite_input;
 use crate::stream_rewrites::body_members;
 use feldera_sql_ir::{
     BodyOrder, Circuit, CircuitEditor, Error, ExpressionKind, Field, Node, OperatorKind as Op,
@@ -12,16 +12,13 @@ struct Scan<'a> {
     edit: CircuitEditor,
     clocks: OutputClocks<'a>,
     known: BTreeSet<OutputPort>,
-    collected: BTreeSet<OutputPort>,
     indexed_keys: &'a BTreeSet<OutputPort>,
     now_table: &'a str,
 }
 
 impl Scan<'_> {
     fn bounded(&mut self, port: OutputPort) -> Result<bool, Error> {
-        Ok(self.known.contains(&port)
-            || self.collected.contains(&port)
-            || self.clocks.get(port)? == StreamKind::Waterline)
+        Ok(self.known.contains(&port) || self.clocks.get(port)? == StreamKind::Waterline)
     }
 
     fn infer(&mut self, node: &Node) -> Result<bool, Error> {
@@ -49,10 +46,7 @@ impl Scan<'_> {
                 .data("lowerUnbounded")
                 .and_then(|v| v.as_bool())
                 .ok_or_else(|| Error::new("window missing lower bound flag"))?,
-            Op::Waterline
-            | Op::Constant
-            | Op::IncrementalConstant
-            | Op::PartitionedRollingAggregateWithWaterline => true,
+            Op::Waterline | Op::Constant | Op::IncrementalConstant => true,
             Op::SourceMap | Op::SourceLazyMap | Op::SourceMultiset => {
                 let Some(Field::Object(metadata)) = node.field("metadata") else {
                     return Err(Error::new("missing table metadata"));
@@ -133,6 +127,7 @@ impl Scan<'_> {
             | Op::Sum
             | Op::Weigh
             | Op::PartitionedRollingAggregate
+            | Op::PartitionedRollingAggregateWithWaterline
             | Op::StreamDistinct
             | Op::Positive
             | Op::UpsertFeedback
@@ -153,7 +148,6 @@ pub fn propagate_bounds(
         edit: CircuitEditor::new(circuit.clone()),
         clocks: OutputClocks::new(circuit)?,
         known,
-        collected: pruned_streams(circuit)?,
         indexed_keys,
         now_table,
     };

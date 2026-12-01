@@ -187,6 +187,7 @@
 {"name":"LOGICAL_AND","aggregate":true,"docs":["aggregates#logical_and"],"tests":[]}
 {"name":"LOGICAL_OR","aggregate":true,"docs":["aggregates#logical_or"],"tests":[]}
 {"name":"LOWER","aggregate":false,"docs":["string#lower"],"tests":["runtime_aggtest/illarg_tests/test_str_bin_type_fn.py","runtime_aggtest/illarg_tests/test_str_unicode_fn.py"]}
+{"name":"lpad","aggregate":false,"docs":["string#lpad"],"tests":[]}
 {"name":"make_date","aggregate":false,"docs":["datetime#make_date"],"tests":[]}
 {"name":"make_time","aggregate":false,"docs":["datetime#make_time"],"tests":[]}
 {"name":"make_timestamp","aggregate":false,"docs":["datetime#make_timestamp"],"tests":[]}
@@ -247,6 +248,7 @@
 {"name":"ROUND","aggregate":false,"docs":["float#round","float#round2","decimal#round","decimal#round2"],"tests":["runtime_aggtest/illarg_tests2/test_numeric_type_fn.py","runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py"]}
 {"name":"ROW","aggregate":false,"docs":["types#row_constructor"],"tests":[]}
 {"name":"ROW_NUMBER","aggregate":true,"docs":["aggregates#row_number"],"tests":["runtime_aggtest/illarg_tests/test_grammar_tbl_fn.py","runtime_aggtest/illarg_tests2/test_window_agg.py"]}
+{"name":"rpad","aggregate":false,"docs":["string#rpad"],"tests":[]}
 {"name":"safe_cast","aggregate":false,"docs":["casts#safe-casts"],"tests":["runtime_aggtest/illarg_tests/test_cast.py"]}
 {"name":"SAFE_OFFSET","aggregate":false,"docs":["array#safe_offset"],"tests":["runtime_aggtest/illarg_tests/test_arr_map_type_fn.py"]}
 {"name":"SAFE_OFFSET","aggregate":false,"docs":[],"tests":["runtime_aggtest/illarg_tests/test_arr_map_type_fn.py"]}

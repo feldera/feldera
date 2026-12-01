@@ -229,7 +229,7 @@ public class PrimitivesTests extends SqlIoTest {
         ToJsonOuterVisitor visitor = ToJsonOuterVisitor.create(compiler, 1);
         visitor.apply(circuit);
         JsonNode parsed = Utilities.deterministicObjectMapper().readTree(visitor.getJsonString());
-        JsonDecoder decoder = new JsonDecoder(compiler.sqlToRelCompiler.typeFactory);
+        JsonDecoder decoder = new JsonDecoder();
         return decoder.decodeOuter(parsed, DBSPCircuit.class);
     }
 

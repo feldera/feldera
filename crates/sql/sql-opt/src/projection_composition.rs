@@ -56,6 +56,8 @@ pub(crate) fn should_inline(
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompositionError {
+    #[error("Parameter {0} shadows a declaration of an enclosing scope")]
+    ShadowedParameter(String),
     #[error(transparent)]
     Ir(#[from] Error),
     #[error("shared variable {variable:?} refers to both {previous:?} and {current:?}")]
@@ -87,11 +89,16 @@ pub(super) fn inline_projection(
     after: NodeId,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<ExpressionId, CompositionError> {
-    if let Some(feldera_sql_expr::lexical_scope::BindingDiagnostic::Conflict {
+    use feldera_sql_expr::lexical_scope::{inspect_composition, BindingDiagnostic};
+    let diagnostic = inspect_composition(edit.circuit(), before, after)?;
+    if let Some(BindingDiagnostic::ShadowedParameter(name)) = diagnostic {
+        return Err(CompositionError::ShadowedParameter(name.to_owned()));
+    }
+    if let Some(BindingDiagnostic::Conflict {
         variable,
         previous,
         current,
-    }) = feldera_sql_expr::lexical_scope::inspect_composition(edit.circuit(), before, after)?
+    }) = diagnostic
     {
         return Err(CompositionError::BindingConflict {
             variable,

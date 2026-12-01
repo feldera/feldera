@@ -108,6 +108,9 @@ pub fn trim_inputs(
 ) -> Result<Circuit, Error> {
     checked_trim_inputs(&circuit, layouts, next).map_err(|error| match error {
         FieldRewriteError::InvalidIr(error) => error,
+        FieldRewriteError::Binding(BindingDiagnostic::ShadowedParameter(name)) => Error::new(
+            format!("Parameter {name} shadows a declaration of an enclosing scope"),
+        ),
         FieldRewriteError::Binding(BindingDiagnostic::Free { name, .. }) => {
             Error::new(format!("unbound variable {name} in source reader"))
         }

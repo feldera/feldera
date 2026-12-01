@@ -479,7 +479,10 @@ fn narrow_shared_maps(
         let project = layout.project(edit, next, !paths.is_empty())?;
         let fused = match compose_projection(edit, before, project.into(), true, warnings) {
             Ok(Some(fused)) => fused,
-            Ok(None) | Err(CompositionError::BindingConflict { .. }) => continue,
+            Ok(None)
+            | Err(
+                CompositionError::BindingConflict { .. } | CompositionError::ShadowedParameter(_),
+            ) => continue,
             Err(CompositionError::Ir(error)) => return Err(error),
         };
         let output = crate::replace_projections::projected_type(edit, fused.into(), Op::Map)?;
@@ -595,7 +598,10 @@ pub(super) fn fuse(
                     indexes.insert(reader, (port.operator, replacement));
                 }
             }
-            Ok(None) | Err(CompositionError::BindingConflict { .. }) => (),
+            Ok(None)
+            | Err(
+                CompositionError::BindingConflict { .. } | CompositionError::ShadowedParameter(_),
+            ) => (),
             Err(CompositionError::Ir(error)) => return Err(error),
         }
     }

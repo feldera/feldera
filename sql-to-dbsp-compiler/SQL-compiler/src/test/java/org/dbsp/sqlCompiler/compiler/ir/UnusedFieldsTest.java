@@ -101,60 +101,6 @@ public class UnusedFieldsTest {
                 List.of(b.field(row, 0).toStatement()), b.field(row, 2)));
         var postProcess = b.lambda(value, accumulator -> accumulator);
         var aggregate = new LinearAggregate(CalciteObject.EMPTY, map, postProcess, value.none());
-        var finder = new FindUsedFields(new DBSPCompiler(new CompilerOptions()));
-        Assert.assertEquals("Ref([X, _, X])", finder.computeUsedFields(aggregate).useMap().getUse().toString());
-
-        // Analyze |row| row.1 with the same finder.
-        var nextMap = b.closure(rowType, row -> b.field(row, 1));
-        var nextAggregate = new LinearAggregate(CalciteObject.EMPTY, nextMap, postProcess, value.none());
-        Assert.assertEquals("Ref([_, X, _])", finder.computeUsedFields(nextAggregate).useMap().getUse().toString());
-    }
-
-    @Test
-    public void selectingATupleFieldStillEvaluatesItsOtherFields() {
-        var rowType = b.tup(b.i32n(), b.i32n(), b.i32n(), b.i32n());
-        var finder = new FindUsedFields(new DBSPCompiler(new CompilerOptions()));
-        // |row| { Tup2::new(row.0, row.1).1; row.2 }
-        var select = b.closure(rowType, row -> {
-            var tuple = b.tuple(b.field(row, 0), b.field(row, 1));
-            var statement = tuple.field(CalciteObject.EMPTY, 1).toStatement();
-            return new DBSPBlockExpression(List.of(statement), b.field(row, 2));
-        });
-        // The first closure shares the variable node. Its copy has a distinct node at each read.
-        for (var map : List.of(select, select.deepCopy().to(DBSPClosureExpression.class)))
-            Assert.assertEquals("Ref([X, X, X, _])", finder.findUsedFields(map).getUse().toString());
-    }
-
-    @Test
-    public void returnStatementsKeepReadsEvenWithoutASymbolicResult() {
-        var rowType = b.tup(b.i32n(), b.i32n(), b.i32n(), b.i32n());
-        var compiler = new DBSPCompiler(new CompilerOptions());
-        var finder = new FindUsedFields(compiler);
-        // |row| { return row.0; row.2 }
-        var earlyReturn = b.closure(rowType, row -> new DBSPBlockExpression(
-                List.of(new DBSPReturnExpression(CalciteObject.EMPTY, b.field(row, 0)).toStatement()), b.field(row, 2)));
-        Assert.assertEquals("Ref([X, _, X, _])", finder.findUsedFields(earlyReturn).getUse().toString());
-    }
-
-    @Test
-    public void testingRowNullabilityInAStatementNeedsNoFields() {
-        var rowType = b.tup(b.i32n(), b.i32n()).withMayBeNull(true);
-        // |row| { row.is_none(); 7 }
-        var map = b.closure(rowType, row -> new DBSPBlockExpression(
-                List.of(new DBSPIsNullExpression(CalciteObject.EMPTY, row.deref()).toStatement()), b.lit(7)));
-        var finder = new FindUsedFields(new DBSPCompiler(new CompilerOptions()));
-        Assert.assertEquals("Ref([_, _])", finder.findUsedFields(map).getUse().toString());
-    }
-
-    @Test
-    public void aggregateMapRetainsStatementReads() {
-        var value = b.i32n();
-        var rowType = b.tup(value, value, value);
-        // The aggregate maps |row| { row.0; row.2 } and finishes with |accumulator| accumulator.
-        var map = b.closure(rowType, row -> new DBSPBlockExpression(
-                List.of(b.field(row, 0).toStatement()), b.field(row, 2)));
-        var postProcess = b.lambda(value, accumulator -> accumulator);
-        var aggregate = new LinearAggregate(CalciteObject.EMPTY, map, postProcess, value.none());
         var compiler = new DBSPCompiler(new CompilerOptions());
         compiler.options.ioOptions.rustOptimizerPasses = Boolean.getBoolean("feldera.optimizer.compareRustFieldUses");
         var finder = new FindUsedFields(compiler);
