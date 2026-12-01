@@ -48,7 +48,7 @@ use std::convert::identity;
 use std::iter::repeat;
 use std::marker::PhantomData;
 use std::mem::{discriminant, replace};
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::ops::{Index, Range};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -438,14 +438,15 @@ struct RuntimeInner {
     /// Tokio runtime that runs async merger tasks (see `AsyncMerger`).
     tokio_merger_runtime: Mutex<Option<TokioRuntime>>,
 
-    /// Optional socket for exchange to listen on.
+    /// The socket for exchange to listen on, in a multihost runtime.
     ///
     /// When exchange initializes, it takes this socket.
     ///
-    /// Passing in a socket allows the client to let the kernel pick a port
-    /// number by binding to port 0.  Port numbers need to be known for all the
-    /// hosts before we start the circuit, so without this feature we couldn't
-    /// be sure that we'd have a set of available ports.
+    /// The client can pass in a socket, to let the kernel pick a port number
+    /// by binding to port 0.  Port numbers need to be known for all the hosts
+    /// before we start the circuit, so without this feature we couldn't be
+    /// sure that we'd have a set of available ports.  Otherwise, the runtime
+    /// opens the socket when it starts (see [listen_for_exchange]).
     exchange_listener: Mutex<Option<TcpListener>>,
 
     /// TLS for exchange, if any.
@@ -478,6 +479,40 @@ fn display_core_ids<'a>(iter: impl Iterator<Item = &'a CoreId>) -> String {
         "{:?}",
         iter.map(|core| core.id).collect::<Vec<_>>().as_slice()
     )
+}
+
+/// Opens a socket for exchange with the other hosts, on the port of
+/// `local_address`.
+///
+/// The socket listens on the unspecified address of the same family, not on
+/// the IP address in `local_address`.  The host does not need the IP address
+/// to accept connections, and the IP address can be wrong: in Kubernetes, a pod
+/// that restarts can get a new one while the coordinator still has the old one.
+/// Other hosts can then connect on every interface of the host.  In Kubernetes,
+/// those are only the pod's loopback interface and its pod IP address.
+/// An IPv4-mapped IPv6 address counts as IPv4, so that the host does not need
+/// IPv6.
+///
+/// Exchange accepts connections on the socket only when the circuit first
+/// sends to another host (see `ExchangeListener`).  Until then, a host that
+/// connects waits in the socket's backlog.
+fn listen_for_exchange(local_address: SocketAddr) -> std::io::Result<TcpListener> {
+    let ip: IpAddr = match local_address.ip().to_canonical() {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let address = SocketAddr::new(ip, local_address.port());
+    TcpListener::bind(address).map_err(|error| {
+        let hint = if error.kind() == std::io::ErrorKind::AddrInUse {
+            " (another process can be using the port)"
+        } else {
+            ""
+        };
+        std::io::Error::new(
+            error.kind(),
+            format!("listening on {address} for exchange with other hosts: {error}{hint}"),
+        )
+    })
 }
 
 /// Map CPU IDs to core IDs for foreground and background workers.
@@ -749,6 +784,12 @@ impl RuntimeInner {
             enabled
         });
 
+        let exchange_listener = match (config.exchange_listener, config.layout.local_address()) {
+            (Some(listener), _) => Some(listener),
+            (None, Some(local_address)) => Some(listen_for_exchange(local_address)?),
+            (None, None) => None,
+        };
+
         Ok(Self {
             pin_cpus_fg,
             pin_cpus_bg,
@@ -780,7 +821,7 @@ impl RuntimeInner {
                 .collect(),
             panic_signal: PanicSignal::new(),
             tokio_merger_runtime: Mutex::new(None),
-            exchange_listener: Mutex::new(config.exchange_listener),
+            exchange_listener: Mutex::new(exchange_listener),
             exchange_tls,
             exchange_uuid: config.exchange_uuid,
         })
@@ -1930,8 +1971,10 @@ impl Runtime {
             .map(|rt| rt.handle().clone())
     }
 
-    /// Takes and returns the TCP listener socket configured via
-    /// [CircuitConfig], if any.
+    /// Takes and returns the socket for exchange to listen on, which is
+    /// either the socket configured via [CircuitConfig] or the one that the
+    /// runtime opened when it started.  Returns `None` for a solo runtime, or
+    /// if the socket was already taken.
     ///
     /// [CircuitConfig]: crate::circuit::dbsp_handle::CircuitConfig
     pub(crate) fn take_exchange_listener(&self) -> Option<TcpListener> {
@@ -3300,5 +3343,58 @@ pub(crate) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Returns a two-host layout for host 0, whose exchange address has IP
+    /// address `ip` and port `port`.
+    fn two_host_layout(ip: [u8; 4], port: u16) -> crate::circuit::Layout {
+        let local = std::net::SocketAddr::from((ip, port));
+        let remote = std::net::SocketAddr::from(([192, 0, 2, 2], port));
+        crate::circuit::Layout::new_multihost(&[(local, 1), (remote, 1)], local).unwrap()
+    }
+
+    /// A multihost runtime opens its exchange port when it starts, on every
+    /// address of the host.  The IP address in the layout does not need to be
+    /// one of the host's: a restarted Kubernetes pod can get a new IP address
+    /// while the coordinator still has the old one.
+    #[test]
+    fn exchange_listens_at_start_on_any_address() {
+        // 192.0.2.1 is reserved for documentation, so no host has it.  Port 0
+        // lets the kernel choose a free port.
+        let layout = two_host_layout([192, 0, 2, 1], 0);
+        let hruntime = Runtime::run(layout, |_parker| {}).expect("failed to start runtime");
+        let listener = hruntime
+            .runtime()
+            .take_exchange_listener()
+            .expect("the runtime should have an exchange socket");
+        let port = listener.local_addr().unwrap().port();
+        std::net::TcpStream::connect(("127.0.0.1", port))
+            .expect("the runtime should listen on the exchange port");
+        hruntime.join().unwrap();
+    }
+
+    /// The exchange socket for an IPv4-mapped IPv6 address listens on IPv4, so
+    /// that it works on a host without IPv6.
+    #[test]
+    fn exchange_listens_on_ipv4_for_ipv4_mapped_address() {
+        let listener = super::listen_for_exchange("[::ffff:192.0.2.1]:0".parse().unwrap()).unwrap();
+        assert!(listener.local_addr().unwrap().is_ipv4());
+    }
+
+    /// A multihost runtime whose exchange port is in use fails to start, with
+    /// an error, instead of panicking later in exchange.
+    #[test]
+    fn exchange_port_in_use_fails_start() {
+        let occupant = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = occupant.local_addr().unwrap().port();
+        let layout = two_host_layout([127, 0, 0, 1], port);
+        match Runtime::run(layout, |_parker| {}) {
+            Err(crate::Error::IO(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+                assert!(error.to_string().contains("another process"), "{error}");
+            }
+            Err(error) => panic!("unexpected error {error}"),
+            Ok(_) => panic!("runtime started although its exchange port is in use"),
+        }
     }
 }
