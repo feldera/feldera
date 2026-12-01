@@ -3,7 +3,7 @@
 use feldera_sql_source::SourceRange;
 use serde::{ser::SerializeSeq, Deserialize, Serializer};
 use serde_json::{json, Value};
-use std::{error::Error, io::Write};
+use std::{collections::BTreeSet, error::Error, io::Write};
 
 #[derive(Deserialize)]
 struct Message<'a> {
@@ -66,8 +66,14 @@ pub fn write_optimized(
     policy: &feldera_sql_rel_model::diagnostics::WarningPolicy,
 ) -> Result<(), Box<dyn Error>> {
     let entries = messages.as_array_mut().ok_or("missing diagnostics")?;
-    for warning in warnings {
+    // Several optimizer passes may visit one expression. The reference
+    // compiler reports the first occurrence in this optimization context.
+    let mut reported = BTreeSet::new();
+    for warning in &warnings {
         if policy.suppresses(warning.kind) {
+            continue;
+        }
+        if !reported.insert((warning.position, warning.kind, warning.message.as_str())) {
             continue;
         }
         if policy.promotes() {

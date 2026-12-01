@@ -1518,6 +1518,41 @@ fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
 }
 
 #[test]
+fn optimizer_warnings_preserve_distinct_occurrences_of_the_same_expression() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("division.sql");
+    let query = "CREATE VIEW v AS SELECT ARRAY_COMPACT(ARRAY[1]) AS c, 1/0 AS first_failure, 2/0 AS second_failure FROM t;";
+    fs::write(&path, format!("CREATE TABLE t(id INTEGER);\n{query}")).unwrap();
+    let artifacts = temp.path().join("output");
+    let run = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let diagnostics = read_json(&artifacts.join("diagnostics.json"));
+    let positions: Vec<_> = diagnostics
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["error_type"] == "Division by zero")
+        .map(|d| d["start_column"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(
+        positions,
+        [
+            query.find("1/0").unwrap() + 1,
+            query.find("2/0").unwrap() + 1
+        ]
+    );
+}
+
+#[test]
 fn empty_array_materialization_preserves_sibling_calls_in_the_projection() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("array.sql");
