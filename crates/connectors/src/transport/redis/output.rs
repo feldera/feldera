@@ -78,11 +78,11 @@ impl OutputEndpoint for RedisOutputEndpoint {
     ) -> anyhow::Result<()> {
         let _guard = self.span();
 
-        let key = key.ok_or(anyhow!("cannot push empty key to redis"))?;
+        let key = key.ok_or_else(|| anyhow!("cannot push empty key to redis"))?;
 
-        let pipeline = self.pipeline.as_mut().ok_or(anyhow!(
-            "redis: trying to push data before pipeline is initialized: unreachable"
-        ))?;
+        let pipeline = self.pipeline.as_mut().ok_or_else(|| {
+            anyhow!("redis: trying to push data before pipeline is initialized: unreachable")
+        })?;
 
         if let Some(val) = val {
             pipeline.set(key, val);
@@ -98,16 +98,15 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let mut conn = self
             .pool
             .clone()
-            .ok_or(anyhow!(
+            .ok_or_else(|| anyhow!(
                 "redis: trying to get connection from pool before the pool is initialized: unreachable"
             ))?
             .get().map_err(|e| anyhow!("redis: error trying to get a connection from redis connection pool: {e}"))?;
 
         let pipeline = std::mem::take(&mut self.pipeline);
 
-        let pipeline = pipeline.ok_or(anyhow!(
-            "redis: batch_end called before batch_start: unreachable"
-        ))?;
+        let pipeline = pipeline
+            .ok_or_else(|| anyhow!("redis: batch_end called before batch_start: unreachable"))?;
 
         let count = pipeline.cmd_iter().count();
 

@@ -235,9 +235,9 @@ impl PostgresWorker {
     }
 
     fn transaction(&mut self) -> AnyResult<&mut postgres::Transaction<'static>> {
-        self.transaction.as_mut().ok_or(anyhow!(
-            "postgres: attempting to perform a transaction that hasn't been created yet"
-        ))
+        self.transaction.as_mut().ok_or_else(|| {
+            anyhow!("postgres: attempting to perform a transaction that hasn't been created yet")
+        })
     }
 
     fn exec_statement(
@@ -585,12 +585,11 @@ These statements were successfully prepared before reconnecting. Does the table 
             )));
         }
 
-        let transaction = self
-            .transaction
-            .take()
-            .ok_or(BackoffError::Permanent(anyhow!(
+        let transaction = self.transaction.take().ok_or_else(|| {
+            BackoffError::Permanent(anyhow!(
                 "postgres: attempted to commit a transaction that hasn't been started"
-            )))?;
+            ))
+        })?;
 
         // Roll back explicitly rather than committing: Postgres would answer the
         // commit with `ROLLBACK` and no error, which would report the rows this

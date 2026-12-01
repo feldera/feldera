@@ -465,7 +465,7 @@ fn resolve_oauthbearer_provider(
                     })
                 })
                 .or(region)
-                .ok_or(anyhow!(
+                .ok_or_else(|| anyhow!(
                     "sasl.mechanism is set to OAUTHBEARER, but no AWS region is set and no other \
                      `oauth_provider` is configured. Consider setting the environment variable \
                      `AWS_REGION` or the `region` field to authenticate to AWS MSK, or setting \
