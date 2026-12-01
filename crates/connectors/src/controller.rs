@@ -3108,6 +3108,12 @@ struct CircuitThread {
     checkpoint_delay_warning: Option<LongOperationWarning>,
     checkpoint_requests: Vec<CheckpointRequest>,
     running_checkpoint: Option<RunningCheckpoint>,
+    /// How many of the first `checkpoint_requests` the running checkpoint
+    /// answers: the ones that arrived before it started.  A later request waits
+    /// for the next checkpoint, because the steps after the start are not in
+    /// the running one.  Never more than `checkpoint_requests.len()`, because
+    /// only `finish` removes requests other than these.
+    covered_checkpoint_requests: usize,
 
     sync_checkpoint_requests: Vec<SyncCheckpointRequest>,
 
@@ -3719,6 +3725,7 @@ impl CircuitThread {
             checkpoint_delay_warning: None,
             checkpoint_requests: Vec::new(),
             running_checkpoint: None,
+            covered_checkpoint_requests: 0,
             running_checkpoint_sync: None,
             sync_checkpoint_requests: Vec::new(),
             step,
@@ -4634,6 +4641,11 @@ impl CircuitThread {
     }
 
     fn checkpoint(&mut self) {
+        // A checkpoint that starts now answers every request so far.
+        if self.running_checkpoint.is_none() {
+            self.covered_checkpoint_requests = self.checkpoint_requests.len();
+        }
+
         // Take the currently running checkpoint or try to start a new one.
         let running_checkpoint = if let Some(running_checkpoint) = self.running_checkpoint.take() {
             Ok(running_checkpoint)
@@ -4776,9 +4788,23 @@ impl CircuitThread {
         // a problem and a short checkpoint interval.
         self.update_last_checkpoint(&result);
 
-        // Apply the result to all the requests.
+        // Apply the result to the requests that it covers.  A request that
+        // arrived while it ran stays, and starts the next checkpoint on the
+        // next pass of the main loop, which nothing else would wake.
+        assert!(
+            self.covered_checkpoint_requests <= self.checkpoint_requests.len(),
+            "{} checkpoint requests remain, but the checkpoint answers {}",
+            self.checkpoint_requests.len(),
+            self.covered_checkpoint_requests
+        );
+        if self.checkpoint_requests.len() > self.covered_checkpoint_requests {
+            self.parker.unparker().unpark();
+        }
         let result = result.map_err(Arc::new);
-        for request in self.checkpoint_requests.drain(..) {
+        for request in self
+            .checkpoint_requests
+            .drain(..self.covered_checkpoint_requests)
+        {
             match request {
                 CheckpointRequest::Scheduled => (),
                 CheckpointRequest::CheckpointCommand(callback) => callback(result.clone()),

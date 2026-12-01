@@ -6854,6 +6854,198 @@ pub fn checkpoint_publishes_only_after_output_completes(engine: &dyn PipelineTes
     controller.stop().unwrap();
 }
 
+/// How many records a held checkpoint covers; the pipeline then processes as
+/// many again while the checkpoint waits.
+const HELD_RECORDS: usize = 100;
+
+/// A pipeline whose first checkpoint, over the first `HELD_RECORDS` records,
+/// waits in its background phase until [`HeldCheckpoint::release`], while the
+/// pipeline processes `HELD_RECORDS` more records.
+struct HeldCheckpoint {
+    _tempdir: TempDir,
+    config: PipelineConfig,
+    controller: Controller,
+    hold: Arc<AtomicBool>,
+    /// The records that the first checkpoint holds, once it completes;
+    /// [`HeldCheckpoint::release`] takes it.
+    first: Option<oneshot::Receiver<Result<u64, Arc<ControllerError>>>>,
+}
+
+impl HeldCheckpoint {
+    /// Starts the pipeline and its first checkpoint, and waits until the
+    /// checkpoint is in its background phase and the later records are
+    /// processed.
+    ///
+    /// # Arguments
+    ///
+    /// * `engine` - the engine that runs the pipeline.
+    ///
+    /// # Returns
+    ///
+    /// The running pipeline, with the first checkpoint held.
+    fn start(engine: &dyn PipelineTestEngine) -> Self {
+        init_test_logger();
+        let tempdir = TempDir::new().unwrap();
+        let storage_dir = tempdir.path().join("storage");
+        create_dir(&storage_dir).unwrap();
+        let input_path = tempdir.path().join("input.csv");
+        File::create_new(&input_path).unwrap();
+
+        let config: PipelineConfig = serde_json::from_value(json!({
+            "name": "test",
+            "workers": 4,
+            "storage_config": { "path": storage_dir },
+            "storage": true,
+            "clock_resolution_usecs": null,
+            "inputs": {
+                "test_input1": {
+                    "stream": "test_input1",
+                    "transport": {
+                        "name": "file_input",
+                        "config": { "path": input_path.display().to_string(), "follow": true },
+                    },
+                    "format": { "name": "csv" },
+                },
+            },
+            "outputs": {},
+        }))
+        .unwrap();
+
+        append_input(&input_path, 0..HELD_RECORDS);
+        let controller = engine
+            .controller(
+                &identity(&[Some("output")]),
+                &config,
+                Box::new(|e, _| panic!("error: {e}")),
+            )
+            .unwrap();
+
+        // An output that cannot complete holds a checkpoint in its background phase.
+        let blocked = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(true));
+        let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+            "stream": "test_output1",
+            "transport": { "name": "null_output" },
+            "format": { "name": "csv", "config": {} },
+        }))
+        .unwrap();
+        controller
+            .add_output_endpoint(
+                "test_output1",
+                &endpoint_config,
+                Box::new(BlockedOutputEndpoint {
+                    blocked: blocked.clone(),
+                    hold: hold.clone(),
+                }),
+                None,
+            )
+            .unwrap();
+        controller.start();
+
+        wait(|| blocked.load(Ordering::Acquire), default_timeout_ms()).unwrap();
+        wait_for_processed_records(&controller, HELD_RECORDS);
+        let (sender, first) = oneshot::channel();
+        controller.start_checkpoint(Box::new(move |result| {
+            sender
+                .send(result.map(|checkpoint| checkpoint.processed_records))
+                .unwrap()
+        }));
+        wait(|| checkpoint_dir_exists(&storage_dir), default_timeout_ms()).unwrap();
+
+        // The pipeline keeps processing input while the first checkpoint waits.
+        append_input(&input_path, HELD_RECORDS..2 * HELD_RECORDS);
+        wait_for_processed_records(&controller, 2 * HELD_RECORDS);
+
+        Self {
+            _tempdir: tempdir,
+            config,
+            controller,
+            hold,
+            first: Some(first),
+        }
+    }
+
+    /// Lets the first checkpoint complete, and returns how many records it
+    /// holds.
+    fn release(&mut self) -> u64 {
+        self.hold.store(false, Ordering::Release);
+        let first = self.first.take().expect("the checkpoint is released once");
+        first.blocking_recv().unwrap().unwrap()
+    }
+}
+
+/// Waits until `controller` has processed at least `records` records.
+#[track_caller]
+fn wait_for_processed_records(controller: &Controller, records: usize) {
+    wait(
+        || {
+            controller
+                .status()
+                .global_metrics
+                .num_total_processed_records()
+                >= records as u64
+        },
+        default_timeout_ms(),
+    )
+    .unwrap();
+}
+
+/// Waits until the circuit thread has taken every command sent before this
+/// call: it takes commands in order, so its reply to a profile request comes
+/// after them.
+fn wait_for_earlier_commands(controller: &Controller) {
+    let (sender, receiver) = oneshot::channel();
+    controller.start_json_profile(Box::new(move |_profile| sender.send(()).unwrap()));
+    receiver.blocking_recv().unwrap();
+}
+
+/// A checkpoint requested while an earlier checkpoint runs holds every record
+/// processed before the request.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn checkpoint_requested_while_a_checkpoint_runs_holds_the_later_records(
+    engine: &dyn PipelineTestEngine,
+) {
+    let mut held = HeldCheckpoint::start(engine);
+    let (sender, receiver) = oneshot::channel();
+    held.controller.start_checkpoint(Box::new(move |result| {
+        sender
+            .send(result.map(|checkpoint| checkpoint.processed_records))
+            .unwrap()
+    }));
+    wait_for_earlier_commands(&held.controller);
+
+    assert_eq!(held.release(), HELD_RECORDS as u64);
+    assert_eq!(
+        receiver.blocking_recv().unwrap().unwrap(),
+        2 * HELD_RECORDS as u64
+    );
+    held.controller.stop().unwrap();
+}
+
+/// A suspend requested while a checkpoint runs leaves a checkpoint that holds
+/// every record processed before the request.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout, SuspendResume))]
+pub fn suspend_requested_while_a_checkpoint_runs_holds_the_later_records(
+    engine: &dyn PipelineTestEngine,
+) {
+    let mut held = HeldCheckpoint::start(engine);
+    let (sender, receiver) = oneshot::channel();
+    held.controller
+        .start_suspend(Box::new(move |result| sender.send(result).unwrap()));
+    wait_for_earlier_commands(&held.controller);
+
+    assert_eq!(held.release(), HELD_RECORDS as u64);
+    receiver.blocking_recv().unwrap().unwrap();
+    held.controller.stop().unwrap();
+    let newest = open_storage(engine, &held.config)
+        .checkpoints()
+        .unwrap()
+        .back()
+        .cloned()
+        .expect("the suspend left no checkpoint");
+    assert_eq!(newest.processed_records, Some(2 * HELD_RECORDS as u64));
+}
+
 /// The `CheckpointMetadata` that the state stored with checkpoint `uuid` names.
 fn checkpoint_state_circuit(
     engine: &dyn PipelineTestEngine,
