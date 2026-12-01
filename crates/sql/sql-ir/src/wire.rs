@@ -35,6 +35,17 @@ impl IdBitmap {
         })
     }
 
+    pub(super) fn word(&self, index: usize) -> Option<u64> {
+        self.words
+            .get(index.checked_sub(usize::try_from(self.first_word).ok()?)?)
+            .copied()
+    }
+
+    pub(super) fn word_mut(&mut self, index: usize) -> Option<&mut u64> {
+        self.words
+            .get_mut(index.checked_sub(usize::try_from(self.first_word).ok()?)?)
+    }
+
     fn from_range(nodes: &Arena, range: std::ops::RangeInclusive<NodeId>) -> Option<Self> {
         let mut bitmap = Self::empty(nodes, range.clone())?;
         for (id, _) in nodes.range(range) {
@@ -51,26 +62,6 @@ impl IdBitmap {
         let new = *word & mask == 0;
         *word |= mask;
         Some(new)
-    }
-
-    pub(super) fn difference<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = u64> + 'a {
-        debug_assert_eq!(self.first_word, other.first_word);
-        self.words
-            .iter()
-            .zip(&other.words)
-            .enumerate()
-            .flat_map(move |(i, (all, live))| {
-                let base = (self.first_word + i as u64) * 64;
-                let mut bits = all & !live;
-                std::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let number = base + u64::from(bits.trailing_zeros());
-                    bits &= bits - 1;
-                    Some(number)
-                })
-            })
     }
 
     pub(super) fn contains(&self, number: u64) -> bool {
@@ -119,12 +110,30 @@ pub(super) fn validate(root: NodeId, nodes: &Arena) -> Result<(), Error> {
             .as_ref()
             .map_or_else(|| nodes.contains_key(id), |b| b.contains(id.number()))
     };
-    for (&id, node) in nodes {
+    let check = |(&id, node): (&NodeId, &Node)| {
         for value in node.fields.values() {
             check_references(value, &defined)?;
         }
         if matches!(id, NodeId::Outer(_)) {
             validate_outer(id, node, nodes)?;
+        }
+        Ok(())
+    };
+    const BATCH: usize = 512;
+    let threads = crate::parallel::threads();
+    if nodes.len() <= BATCH || threads == 1 {
+        nodes.iter().try_for_each(check)?;
+    } else {
+        let entries: Vec<_> = nodes.iter().collect();
+        let batches = crate::parallel::map_batches(
+            entries.len(),
+            BATCH,
+            threads,
+            || (),
+            |_, range| entries[range].iter().copied().try_for_each(check),
+        );
+        for batch in batches {
+            batch?;
         }
     }
     validate_bodies(root, nodes)?;

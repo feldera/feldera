@@ -6,6 +6,54 @@ fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn parallel_rebuilds_preserve_complete_gen2_output() {
+    use std::fmt::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("views.sql");
+    let mut program = String::from("CREATE TABLE t(k INT, x INT, y INT);\n");
+    for i in 0..64 {
+        writeln!(
+            program,
+            "CREATE VIEW v{i} AS SELECT k, SUM(y) AS s FROM t WHERE x > {i} GROUP BY k;"
+        )
+        .unwrap();
+    }
+    fs::write(&sql, program).unwrap();
+
+    let compile = |threads: &str| {
+        let dir = temp.path().join(threads);
+        let output = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .env("SQL2DBSP_THREADS", threads)
+            .arg("--emit-gen2")
+            .arg(&dir)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut files = std::collections::BTreeMap::new();
+        for file in fs::read_dir(dir).unwrap() {
+            let file = file.unwrap();
+            files.insert(file.file_name(), fs::read(file.path()).unwrap());
+        }
+        (output.stdout, output.stderr, files)
+    };
+
+    let (stdout, stderr, serial) = compile("1");
+    let (parallel_stdout, parallel_stderr, parallel) = compile("4");
+    assert_eq!(stdout, parallel_stdout);
+    assert_eq!(stderr, parallel_stderr);
+    assert!(serial.keys().eq(parallel.keys()));
+    for (name, bytes) in serial {
+        assert!(bytes == parallel[&name], "different output in {name:?}");
+    }
+}
+
+#[test]
 fn filtered_aggregate_join_key_keeps_the_reference_origin_sequence() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("query.sql");

@@ -2,11 +2,14 @@
 //! A removed operator may own the first definition of a surviving type or
 //! relational origin. Emit those definitions at their first surviving use.
 
+mod origins;
+mod placement;
+
 use super::{
     timing, wire, BodyOrder, Circuit, CircuitEditor, Error, Field, Node, NodeFields, NodeId,
     OperatorKind as Op, OutputPort,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Surviving operators whose input changed, in constructor order. Some
@@ -230,8 +233,13 @@ impl CircuitEditor {
 
         let traversal = timing::span("rebuild.traversal");
         let emitted = EmittedNodes::new(&self.circuit().nodes);
-        let inner_nodes = InnerIndex::new(self.circuit(), &emitted);
+        let index = timing::span("rebuild.index");
+        let threads = crate::parallel::threads();
+        let inner_nodes = InnerIndex::new(self.circuit(), threads);
+        drop(index);
+        let walk = timing::span("rebuild.walk");
         let mut writer = Writer {
+            threads,
             circuit: self.circuit(),
             inner_nodes: inner_nodes.as_ref(),
             aliases,
@@ -243,7 +251,10 @@ impl CircuitEditor {
             outer_count: 0,
         };
         writer.node(self.circuit().root, 0)?;
+        drop(walk);
+        let origins = timing::span("rebuild.origins");
         writer.relocate_origins()?;
+        drop(origins);
         let Writer {
             emitted,
             changes,
@@ -253,7 +264,7 @@ impl CircuitEditor {
         if let Some(id) = inline_nodes.keys().find(|id| emitted.contains(**id)) {
             return Err(Error(format!("duplicate circuit node {id:?}")));
         }
-        let allocated_inner = inner_nodes.map(|index| index.allocated);
+
         drop(traversal);
 
         let arena_edit = timing::span("rebuild.arena_edit");
@@ -269,8 +280,7 @@ impl CircuitEditor {
                         .filter(|(id, _)| emitted.contains(*id))
                         .collect();
                 }
-            } else if let Some((allocated, live)) =
-                allocated_inner.as_ref().zip(emitted.inner.as_ref())
+            } else if let Some((allocated, live)) = inner_nodes.as_ref().zip(emitted.inner.as_ref())
             {
                 let removed_outer: Vec<_> = nodes
                     .range(..=NodeId::Outer(u64::MAX))
@@ -278,7 +288,7 @@ impl CircuitEditor {
                     .collect();
                 for id in removed_outer
                     .into_iter()
-                    .chain(allocated.difference(live).map(NodeId::Inner))
+                    .chain(allocated.removed(live).map(NodeId::Inner))
                 {
                     nodes.remove(&id);
                 }
@@ -286,6 +296,7 @@ impl CircuitEditor {
                 nodes.retain(|id, _| emitted.contains(*id));
             }
         }
+        drop(inner_nodes);
         // Apply later fields first so removing a field preserves earlier indices.
         for (id, index, replacement) in changes.into_iter().rev() {
             let fields = &mut nodes.get_mut(&id).expect("visited arena node").fields;
@@ -649,43 +660,93 @@ impl EmittedNodes {
 }
 
 // Keep the edges of dense inner nodes together for the duration of the walk.
+const PAGE_SIZE: usize = 2048;
+
 struct InnerIndex {
-    allocated: wire::IdBitmap,
-    ranges: Vec<std::ops::Range<u32>>,
-    edges: Vec<InnerEdge>,
+    pages: Vec<InnerPage>,
+    len: usize,
 }
 
-impl InnerIndex {
-    fn new(circuit: &Circuit, emitted: &EmittedNodes) -> Option<Self> {
-        let last = usize::try_from(circuit.last_inner_id()?).ok()?;
-        if last >= circuit.nodes.len().saturating_mul(8) {
-            return None;
-        }
-        let mut allocated = emitted.inner.clone()?;
-        let mut ranges = vec![u32::MAX..u32::MAX; last + 1];
-        let mut edges = Vec::with_capacity(circuit.nodes.len());
-        for (id, node) in circuit.nodes.range(NodeId::Inner(0)..) {
-            allocated.insert(id.number());
+struct InnerPage {
+    ranges: Vec<std::ops::Range<u32>>,
+    edges: Vec<InnerEdge>,
+    allocated: Vec<u64>,
+}
+
+impl InnerPage {
+    fn new(circuit: &Circuit, range: std::ops::Range<usize>) -> Option<Self> {
+        let start = range.start;
+        let end = range.end;
+        let mut ranges = vec![u32::MAX..u32::MAX; end - start];
+        let mut allocated = vec![0; (end - start).div_ceil(64)];
+        let mut edges = Vec::with_capacity(end - start);
+        for (id, node) in circuit
+            .nodes
+            .range(NodeId::Inner(start as u64)..NodeId::Inner(end as u64))
+        {
+            let offset = id.number() as usize - start;
+            allocated[offset / 64] |= 1 << (offset % 64);
             if let Some(children) = node.fields.inner_edges() {
-                let start = u32::try_from(edges.len()).ok()?;
+                let first = u32::try_from(edges.len()).ok()?;
                 edges.extend_from_slice(children);
                 let end = u32::try_from(edges.len()).ok()?;
                 if end == u32::MAX {
                     return None;
                 }
-                ranges[id.number() as usize] = start..end;
+                ranges[offset] = first..end;
             }
         }
         Some(Self {
-            allocated,
             ranges,
             edges,
+            allocated,
         })
+    }
+}
+
+impl InnerIndex {
+    fn new(circuit: &Circuit, threads: usize) -> Option<Self> {
+        let last = usize::try_from(circuit.last_inner_id()?).ok()?;
+        if last >= circuit.nodes.len().saturating_mul(8) {
+            return None;
+        }
+        let len = last + 1;
+        let pages = crate::parallel::map_batches(
+            len,
+            PAGE_SIZE,
+            threads,
+            || (),
+            |_, range| InnerPage::new(circuit, range),
+        )
+        .into_iter()
+        .collect::<Option<_>>()?;
+        Some(Self { pages, len })
     }
 
     fn edges(&self, id: NodeId) -> Option<&[InnerEdge]> {
-        let range = self.ranges.get(usize::try_from(id.number()).ok()?)?;
-        self.edges.get(range.start as usize..range.end as usize)
+        let id = usize::try_from(id.number()).ok()?;
+        let page = self.pages.get(id / PAGE_SIZE)?;
+        let range = page.ranges.get(id % PAGE_SIZE)?;
+        page.edges.get(range.start as usize..range.end as usize)
+    }
+
+    fn removed<'a>(&'a self, live: &'a wire::IdBitmap) -> impl Iterator<Item = u64> + 'a {
+        self.pages
+            .iter()
+            .flat_map(|page| &page.allocated)
+            .copied()
+            .enumerate()
+            .flat_map(|(i, allocated)| {
+                let mut bits = allocated & !live.word(i).unwrap_or(0);
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let id = i as u64 * 64 + u64::from(bits.trailing_zeros());
+                    bits &= bits - 1;
+                    Some(id)
+                })
+            })
     }
 }
 
@@ -744,6 +805,7 @@ fn collect_rebuild_edges(field: &Field, depth: u8, edges: &mut Vec<InnerEdge>) -
 }
 
 struct Writer<'a> {
+    threads: usize,
     circuit: &'a Circuit,
     inner_nodes: Option<&'a InnerIndex>,
     aliases: &'a BTreeMap<NodeId, Replacement>,
@@ -757,27 +819,12 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     fn relocate_origins(&mut self) -> Result<(), Error> {
-        let outer = || self.circuit.nodes.range(..=NodeId::Outer(u64::MAX));
-        let mut origin_count = 0;
-        let mut relation_count = 0;
-        if self.origins.iter().all(|&(_, _, wire)| {
-            canonical_origin(wire, &mut origin_count, &mut relation_count, false)
-        }) && self.outer_count == outer().count()
+        if self.outer_count == self.circuit.nodes.range(..=NodeId::Outer(u64::MAX)).count()
+            && self.canonical_origins()
         {
             return Ok(());
         }
-        let mut definitions = OriginDefinitions::default();
-        for (_, node) in outer() {
-            if let Some(Field::Data(origin)) = node.field("provenance") {
-                definitions.collect(origin)?;
-            }
-        }
-        for &(id, index, origin) in &self.origins {
-            if let Some(value) = definitions.emit(origin, false)? {
-                self.changes.push((id, index, Some(Field::Data(value))));
-            }
-        }
-        Ok(())
+        self.place_origins()
     }
 
     fn inner_edges(&self, id: NodeId) -> Option<&'a [InnerEdge]> {
@@ -839,10 +886,20 @@ impl<'a> Writer<'a> {
                 }
                 ("allOperators", Field::Array(body)) => {
                     let mut kept = Vec::with_capacity(body.len());
-                    for child in body {
+                    let plans = self.placements(body, depth + 2);
+                    for (i, child) in body.iter().enumerate() {
                         let id = child.node_id().expect("validated body");
                         if !self.aliases.contains_key(&id) {
-                            kept.push(self.node(id, depth + 2)?);
+                            // The serial walk relocates fields when any placement changed.
+                            if plans
+                                .get(i)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|p| self.keep_placement(id, p))
+                            {
+                                kept.push(Field::Definition(id));
+                            } else {
+                                kept.push(self.node(id, depth + 2)?);
+                            }
                         }
                     }
                     (kept != *body).then_some(Field::Array(kept))
@@ -1026,103 +1083,5 @@ impl<'a> Writer<'a> {
             Replacement::Stream(source) if source.number != port.number => Some(source.number),
             _ => None,
         }
-    }
-}
-
-fn canonical_origin(wire: &Value, origins: &mut u64, relations: &mut u64, relation: bool) -> bool {
-    let next = if relation {
-        &mut *relations
-    } else {
-        &mut *origins
-    };
-    if let Some(id) = wire["id"].as_u64() {
-        if id != *next {
-            return false;
-        }
-        *next += 1;
-        relation
-            || (wire
-                .get("relation")
-                .is_none_or(|r| canonical_origin(r, origins, relations, true))
-                && wire["children"].as_array().is_none_or(|items| {
-                    items
-                        .iter()
-                        .all(|r| canonical_origin(r, origins, relations, false))
-                }))
-    } else {
-        wire.as_object().is_some_and(|o| o.len() == 1)
-            && wire["ref"].as_u64().is_some_and(|id| id < *next)
-    }
-}
-
-#[derive(Default)]
-struct OriginDefinitions<'a> {
-    origins: BTreeMap<u64, &'a Value>,
-    relations: BTreeMap<u64, &'a Value>,
-    emitted_origins: BTreeMap<u64, usize>,
-    emitted_relations: BTreeMap<u64, usize>,
-}
-
-impl<'a> OriginDefinitions<'a> {
-    fn collect(&mut self, origin: &'a Value) -> Result<(), Error> {
-        if let Some(id) = origin["id"].as_u64() {
-            if self.origins.insert(id, origin).is_some() {
-                return Err(Error(format!("duplicate origin {id}")));
-            }
-            if let Some(id) = origin["relation"]["id"].as_u64() {
-                if self.relations.insert(id, &origin["relation"]).is_some() {
-                    return Err(Error(format!("duplicate relation {id}")));
-                }
-            }
-            if let Some(children) = origin["children"].as_array() {
-                for child in children {
-                    self.collect(child)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn emit(&mut self, wire: &Value, relation: bool) -> Result<Option<Value>, Error> {
-        let id = wire["id"]
-            .as_u64()
-            .or_else(|| wire["ref"].as_u64())
-            .ok_or_else(|| Error("missing provenance identity".into()))?;
-        let (definitions, emitted) = if relation {
-            (&self.relations, &mut self.emitted_relations)
-        } else {
-            (&self.origins, &mut self.emitted_origins)
-        };
-        if let Some(previous) = emitted.get(&id) {
-            let unchanged = wire.as_object().is_some_and(|o| o.len() == 1)
-                && wire["ref"].as_u64() == Some(*previous as u64);
-            return Ok((!unchanged).then(|| json!({"ref":previous})));
-        }
-        // Java numbers each identity at its first surviving use in the new circuit.
-        let ordinal = emitted.len();
-        emitted.insert(id, ordinal);
-        let original = *definitions
-            .get(&id)
-            .ok_or_else(|| Error(format!("undefined provenance identity {id}")))?;
-        let mut result =
-            (!std::ptr::eq(wire, original) || id != ordinal as u64).then(|| original.clone());
-        if let Some(value) = &mut result {
-            value["id"] = ordinal.into();
-        }
-        if !relation {
-            if let Some(child) = original.get("relation") {
-                if let Some(value) = self.emit(child, true)? {
-                    result.get_or_insert_with(|| original.clone())["relation"] = value;
-                }
-            }
-            if let Some(children) = original["children"].as_array() {
-                for (index, child) in children.iter().enumerate() {
-                    if let Some(value) = self.emit(child, false)? {
-                        result.get_or_insert_with(|| original.clone())["children"][index] = value;
-                    }
-                }
-            }
-        }
-        Ok(result)
     }
 }

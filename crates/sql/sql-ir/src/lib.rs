@@ -10,6 +10,7 @@ mod append;
 pub use append::{AppendIndex, OperatorFragment};
 pub mod build;
 mod coalesce;
+mod parallel;
 mod prune;
 pub use coalesce::CircuitRewrite;
 mod edit;
