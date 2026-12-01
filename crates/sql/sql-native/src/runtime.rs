@@ -3,7 +3,9 @@ pub mod udf;
 use crate::{circuit::ABI, Binary, CircuitPlan, Primitive, Value};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use libloading::Library;
-use std::{collections::BTreeMap, ffi::c_void, path::Path, slice, sync::Arc};
+use std::{
+    cell::OnceCell, collections::BTreeMap, ffi::c_void, path::Path, rc::Rc, slice, sync::Arc,
+};
 
 type Apply = extern "C" fn(*mut c_void, u32, *const u32, u32) -> u32;
 type NativeKernel = unsafe extern "C" fn(*mut c_void, Apply, *const u32) -> u32;
@@ -87,6 +89,14 @@ impl Program {
         &self.plan
     }
     pub fn evaluate(&self, kernel: u32, args: &[Value]) -> Result<Value> {
+        self.evaluate_slots(kernel, args.iter().cloned().map(Slot::Value))
+    }
+
+    fn evaluate_slots(
+        &self,
+        kernel: u32,
+        args: impl ExactSizeIterator<Item = Slot>,
+    ) -> Result<Value> {
         let index = kernel as usize;
         let function = self.kernels.get(index).context("unknown native kernel")?;
         ensure!(
@@ -95,12 +105,13 @@ impl Program {
         );
         let mut frame = Frame {
             program: self,
-            values: vec![Value::Null, Value::Bool(false), Value::Bool(true)],
+            values: [Value::Null, Value::Bool(false), Value::Bool(true)]
+                .map(Slot::Value)
+                .into(),
             error: None,
         };
         let args = args
-            .iter()
-            .map(|v| frame.push(v.clone()))
+            .map(|slot| frame.push_slot(slot))
             .collect::<Result<Vec<_>>>()?;
         // SAFETY: the generated function reads exactly its declared arity from args.
         // It invokes apply synchronously on this frame and stores no host pointers.
@@ -109,28 +120,54 @@ impl Program {
         if let Some(error) = frame.error {
             return Err(error);
         }
-        frame
-            .values
-            .get(result as usize)
-            .cloned()
-            .context("invalid native result")
+        frame.slot(result)?.value().cloned()
     }
 }
+
+/// A lazy binding can be captured by another initializer or an array closure.
+/// All its readers use the same cached SQL value, including a cached NULL.
+#[derive(Clone)]
+enum Slot {
+    Value(Value),
+    Lazy(Rc<Deferred>),
+}
+
+impl Slot {
+    fn value(&self) -> Result<&Value> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::Lazy(_) => bail!("lazy binding used without a dereference"),
+        }
+    }
+}
+
+struct Deferred {
+    kernel: u32,
+    captures: Vec<Slot>,
+    result: OnceCell<Value>,
+}
+
 struct Frame<'a> {
     program: &'a Program,
-    values: Vec<Value>,
+    values: Vec<Slot>,
     error: Option<anyhow::Error>,
 }
 impl Frame<'_> {
-    fn push(&mut self, v: Value) -> Result<u32> {
-        match v {
-            Value::Null => Ok(0),
-            Value::Bool(false) => Ok(1),
-            Value::Bool(true) => Ok(2),
-            v => {
+    fn slot(&self, handle: u32) -> Result<&Slot> {
+        self.values
+            .get(handle as usize)
+            .context("invalid native value handle")
+    }
+
+    fn push_slot(&mut self, slot: Slot) -> Result<u32> {
+        match slot {
+            Slot::Value(Value::Null) => Ok(0),
+            Slot::Value(Value::Bool(false)) => Ok(1),
+            Slot::Value(Value::Bool(true)) => Ok(2),
+            slot => {
                 let handle = u32::try_from(self.values.len())?;
                 ensure!(handle != u32::MAX, "native value arena exhausted");
-                self.values.push(v);
+                self.values.push(slot);
                 Ok(handle)
             }
         }
@@ -147,9 +184,8 @@ impl Frame<'_> {
 
     fn apply_primitive(&mut self, operation: &Primitive, args: &[u32]) -> Result<u32> {
         let value = |i: usize| {
-            self.values
-                .get(*args.get(i).context("missing native argument")? as usize)
-                .context("invalid native argument")
+            self.slot(*args.get(i).context("missing native argument")?)?
+                .value()
         };
         let v = match operation {
             Primitive::WithPosition {
@@ -161,20 +197,48 @@ impl Frame<'_> {
                     .apply_primitive(operation, args)
                     .with_context(|| feldera_sqllib::SourcePosition::new(*line, *column));
             }
+            Primitive::Defer { kernel } => {
+                let captures = args
+                    .iter()
+                    .map(|&handle| self.slot(handle).cloned())
+                    .collect::<Result<_>>()?;
+                return self.push_slot(Slot::Lazy(Rc::new(Deferred {
+                    kernel: *kernel,
+                    captures,
+                    result: OnceCell::new(),
+                })));
+            }
+            Primitive::Force => {
+                let [handle] = args else {
+                    bail!("expected one lazy binding")
+                };
+                let Slot::Lazy(cell) = self.slot(*handle)? else {
+                    bail!("expected a lazy binding")
+                };
+                if let Some(value) = cell.result.get() {
+                    value.clone()
+                } else {
+                    let value = self
+                        .program
+                        .evaluate_slots(cell.kernel, cell.captures.iter().cloned())?;
+                    cell.result.get_or_init(|| value).clone()
+                }
+            }
             Primitive::Transform { kernel, filter } => {
                 let elements = match value(0)? {
                     Value::Array(elements) => elements,
                     Value::Null => return Ok(0),
                     _ => bail!("array transform requires an array"),
                 };
-                let mut row = (1..args.len())
-                    .map(|i| value(i).cloned())
+                let mut row = args[1..]
+                    .iter()
+                    .map(|&handle| self.slot(handle).cloned())
                     .collect::<Result<Vec<_>>>()?;
-                row.push(Value::Null);
+                row.push(Slot::Value(Value::Null));
                 let mut output = Vec::with_capacity(elements.len());
                 for element in elements {
-                    *row.last_mut().expect("element slot") = element.clone();
-                    let result = self.program.evaluate(*kernel, &row)?;
+                    *row.last_mut().expect("element slot") = Slot::Value(element.clone());
+                    let result = self.program.evaluate_slots(*kernel, row.iter().cloned())?;
                     if !filter {
                         output.push(result);
                     } else if result == Value::Bool(true) {
@@ -303,7 +367,7 @@ impl Frame<'_> {
             }
             Primitive::Binary(op, width) => binary(*op, *width, value(0)?, value(1)?)?,
         };
-        self.push(v)
+        self.push_slot(Slot::Value(v))
     }
 }
 extern "C" fn apply(frame: *mut c_void, op: u32, ptr: *const u32, count: u32) -> u32 {

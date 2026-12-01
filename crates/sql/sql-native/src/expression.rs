@@ -64,6 +64,10 @@ pub enum Binary {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Primitive {
+    Defer {
+        kernel: u32,
+    },
+    Force,
     Transform {
         kernel: u32,
         filter: bool,
@@ -121,6 +125,7 @@ pub enum Lazy {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Expr {
+    Defer(Box<Kernel>),
     Transform {
         input: Box<Expr>,
         function: Box<Kernel>,
@@ -264,6 +269,19 @@ impl Lower<'_> {
         };
         Ok(match kind {
             E::Static => child("initializer")?,
+            E::Lazy => Expr::Defer(Box::new(Kernel {
+                parameters: self.names.len().try_into()?,
+                body: child("expression")?,
+            })),
+            E::Deref
+                if {
+                    let operand = node(self.circuit, n.edge("expression")?)?;
+                    let ty = node(self.circuit, operand.edge("type")?)?;
+                    matches!(ty.inner_kind(), Some(InnerKind::Type(T::Lazy)))
+                } =>
+            {
+                Expr::Apply(Primitive::Force, vec![child("expression")?])
+            }
             E::Deref | E::Borrow | E::Clone | E::Some => child("expression")?,
             E::VariablePath => {
                 let name = text(n, "variable")?;

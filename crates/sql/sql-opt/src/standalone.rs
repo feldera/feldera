@@ -254,7 +254,10 @@ fn expand_aggregates(
 pub fn share_projection_expressions(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
     crate::expression_visitor::rewrite_expressions(circuit, next, |edit, root, context, next| {
         if let crate::expression_visitor::Context::Operator(id) = context {
-            if matches!(edit.node(id)?.operator_kind(), Some(Op::Map | Op::MapIndex)) {
+            if matches!(
+                edit.node(id)?.operator_kind(),
+                Some(Op::Map | Op::MapIndex | Op::Filter)
+            ) {
                 return crate::value_numbering::share_projection_values(edit, root, next);
             }
         }

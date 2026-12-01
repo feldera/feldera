@@ -107,6 +107,7 @@ def benchmark(args):
         "java": subprocess.run([args.java, "-version"], capture_output=True, text=True, check=True).stderr,
         "host": platform.platform(), "cargo_profile": args.profile, "pairs": args.pairs,
         "bin_rustc_args": args.bin_rustc_arg, "sdkroot": os.environ.get("SDKROOT"),
+        "rust_min_stack": os.environ.get("RUST_MIN_STACK"),
         "replay_timeout_seconds": args.replay_timeout,
         "replay_clock": args.replay_clock,
         "shared_build_dir": str(args.build_target.resolve()),

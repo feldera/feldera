@@ -60,7 +60,28 @@ impl NumberingSpellings {
                 | Expr::If
                 | Expr::Some
                 | Expr::IsNull
-                | Expr::RawTuple => continue,
+                | Expr::RawTuple
+                | Expr::Unwrap
+                | Expr::Array => continue,
+                Expr::Apply => (),
+                Expr::Path => {
+                    let path = circuit
+                        .node(node.edge("path")?)
+                        .expect("resolved function path");
+                    let components = path.edges("components")?;
+                    let [segment] = components.as_slice() else {
+                        return Ok(None);
+                    };
+                    let segment = circuit.node(*segment).expect("resolved path segment");
+                    let name = text(segment, "identifier")?;
+                    if !matches!(name, "array_contains_" | "array_containsN")
+                        || !segment.edges("genericArgs")?.is_empty()
+                    {
+                        return Ok(None);
+                    }
+                    result.paths.insert(inner(id), name.into());
+                    continue;
+                }
                 Expr::Tuple => {
                     if node.field("fields").is_none() {
                         result.absent_tuples.insert(inner(id), "None".into());

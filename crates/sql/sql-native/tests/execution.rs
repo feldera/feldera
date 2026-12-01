@@ -59,6 +59,48 @@ fn machine_code_checks_sql_overflow_and_nulls() -> Result<()> {
 }
 
 #[test]
+fn shared_scalar_is_forced_only_on_the_taken_branch() -> Result<()> {
+    let program = build(
+        "CREATE TABLE t(k BIGINT, enabled BOOLEAN NOT NULL);
+         CREATE VIEW v AS SELECT
+           CASE WHEN enabled THEN k + 1 ELSE 0 END AS a,
+           CASE WHEN enabled THEN (k + 1) * 2 ELSE 42 END AS b FROM t;",
+    )?;
+    assert!(program
+        .plan()
+        .primitives
+        .iter()
+        .any(|p| matches!(p, feldera_sql_native::Primitive::Defer { .. })));
+    let map = program
+        .plan()
+        .operators
+        .iter()
+        .find_map(|op| match op.operation {
+            Operation::Map(kernel) => Some(kernel),
+            _ => None,
+        })
+        .expect("projection kernel");
+    let row = |value, enabled| Value::Row(vec![value, Value::Bool(enabled)]);
+    for (input, expected) in [
+        (
+            row(Value::Integer(i64::MAX), false),
+            vec![Value::Integer(0), Value::Integer(42)],
+        ),
+        (
+            row(Value::Integer(7), true),
+            vec![Value::Integer(8), Value::Integer(16)],
+        ),
+        (row(Value::Null, true), vec![Value::Null, Value::Null]),
+    ] {
+        assert_eq!(program.evaluate(map, &[input])?, Value::Row(expected));
+    }
+    assert!(program
+        .evaluate(map, &[row(Value::Integer(i64::MAX), true)])
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn native_cast_errors_identify_the_failing_sql_expression() -> Result<()> {
     let program = build(
         "CREATE TABLE t(a VARCHAR NOT NULL, b VARCHAR NOT NULL);\n\

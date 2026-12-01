@@ -110,18 +110,24 @@ a fresh SQL-to-executable timing.
 
 To use that linker in a fresh paired run, export an SDK that the selected LLVM
 version can read. Rust 1.99's linker worked with the installed macOS 26.5 SDK.
-Both sides build every library and use these flags for the final server binary.
+For the Java-generated WORKER server, the linker also needed identical-code
+folding and string tail merging to keep file offsets representable. The replay
+used a 128 MiB worker stack to construct the generated circuit. The following
+settings apply to both sides of a paired build. The libraries use the release
+profile and the final server crate uses optimization level zero.
 
 ```sh
 export SDKROOT="$(xcrun --sdk macosx26.5 --show-sdk-path)"
+export RUST_MIN_STACK=134217728
 RUST_LLD="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
 python3 crates/sql/scripts/benchmark_pipeline_workspace.py "$SQL" "$RESULTS" \
     --driver target/release/sql2dbsp --classpath "$CLASSPATH" \
     --udf "$UDF_DIR/udf.rs" --udf-toml "$UDF_DIR/udf.toml" \
     --build-target "$CARGO_CACHE" --replay "$REPLAY" \
+    --bin-rustc-arg=-Copt-level=0 \
     --bin-rustc-arg=-Clinker-flavor=ld64.lld \
     --bin-rustc-arg="-Clinker=$RUST_LLD" \
-    --bin-rustc-arg='-Clink-args=-S -x -unexported_symbol __R*'
+    --bin-rustc-arg='-Clink-args=-S -x -unexported_symbol __R* --icf=all --tail-merge-strings'
 ```
 
 For a standalone Gen-2 comparison of a program that calls external functions,
@@ -220,7 +226,11 @@ A second replay used the same WORKER library and the five UDFs from QA PR 494
 at `bf8185e`. Six transactions across both driving tables produced 2, 1, 0,
 2, 1 and 2 updates respectively. The replay checked the expected worker IDs,
 the empty error stream, and cancellation of all 276 fields after retracting
-every input. Full-row comparison with the direct Java WORKER pipeline is pending.
+every input. On 2026-12-01 the direct Java executable returned the same complete
+rows and empty error stream as both standalone Rust backends on all six
+transactions. The Java server linked from 8,143 previously compiled generated
+libraries into a 3,770,652,800-byte executable. This replay establishes output
+parity for the fixture. A fresh paired SQL-to-executable timing is still open.
 
 The Rust catalog and Cranelift bundle writers now consume the same optimized
 classic circuit. They produced matching schemas, diagnostics and profiler

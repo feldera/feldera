@@ -128,6 +128,17 @@ impl Emitter<'_, '_> {
         self.f.ins().iconst(types::I32, v)
     }
 
+    fn nested_kernel(&mut self, kernel: &Kernel) -> Result<u32> {
+        if let Some(&id) = self.nested.get(kernel) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.arities.len())?;
+        self.nested.insert(kernel.clone(), id);
+        self.arities.push(kernel.parameters);
+        self.pending.push_back(kernel.clone());
+        Ok(id)
+    }
+
     fn expr(&mut self, expr: &Expr) -> Result<Value> {
         Ok(match expr {
             Expr::Variable(i) => self.f.use_var(self.variables[*i as usize]),
@@ -167,22 +178,22 @@ impl Emitter<'_, '_> {
                     .collect::<Result<Vec<_>>>()?;
                 self.apply(op, &args)?
             }
+            Expr::Defer(initializer) => {
+                let kernel = self.nested_kernel(initializer)?;
+                let captures = self
+                    .variables
+                    .iter()
+                    .map(|&var| self.f.use_var(var))
+                    .collect::<Vec<_>>();
+                self.apply(&Primitive::Defer { kernel }, &captures)?
+            }
             Expr::Transform {
                 input,
                 function,
                 captures,
                 filter,
             } => {
-                let key = function.as_ref();
-                let kernel = if let Some(&id) = self.nested.get(key) {
-                    id
-                } else {
-                    let id = u32::try_from(self.arities.len())?;
-                    self.nested.insert(key.clone(), id);
-                    self.arities.push(key.parameters);
-                    self.pending.push_back(key.clone());
-                    id
-                };
+                let kernel = self.nested_kernel(function)?;
                 let mut args = vec![self.expr(input)?];
                 for &v in &self.variables[..*captures as usize] {
                     args.push(self.f.use_var(v));
