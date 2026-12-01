@@ -33,8 +33,8 @@ impl Grouping<'_> {
         let position = range(0, 0, 0, 0);
         let output_row = RowLayout::new(self.output, types)?.tuple(ids, &position, true);
         let input_row = RowLayout::new(self.input, types)?.tuple(ids, &position, true);
-        let mut fragment = ids.operators.fragment(
-            &checkpoint["circuit"],
+        let mut fragment = ids.operators.fragment_with_shared_payloads(
+            &mut checkpoint["circuit"],
             &[input_operator],
             [output_row, input_row],
         )?;
@@ -132,7 +132,7 @@ impl Grouping<'_> {
             edit.set_intermediate_origin(*op, Some(json!({"ref":origin_id})))?;
         }
         edit.set_intermediate_origin(sum, Some(json!({"id":ids.next_origin(),"kind":"LastRel","position":position,"positions":[],"relation":{"ref":relation["id"]}})))?;
-        let additional = fragment.emit(&operators)?;
+        let additional = ids.operators.emit_fragment(fragment, &operators)?;
         checkpoint["circuit"]["allOperators"]
             .as_array_mut()
             .expect("system operators")

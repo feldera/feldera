@@ -1,7 +1,7 @@
 //! Bind table properties in declaration order and retain their source positions.
 
 use super::super::{source::DeclarationTokens, source_origin};
-use crate::{CompilerDiagnostic, DiagnosticKind, Failure, projection_diagnostic, unsupported};
+use crate::{CompilerDiagnostic, DiagnosticKind, Failure, unsupported};
 use feldera_sql_catalog::{ConfigDocument, ConnectorTarget};
 use feldera_sql_rel_model::catalog::{Property, PropertyError, TableProperties};
 use feldera_sql_rel_model::{diagnostics::FrontendWarning, source::Origin};
@@ -87,12 +87,12 @@ fn connector_diagnostics(
     let mut warnings = Vec::new();
     let has_errors = validation.error.is_some() || diagnostics.iter().any(|d| !d.warning);
     let mut messages = Vec::new();
-    let lines: Vec<_> = feldera_sql_source::source_lines(tokens.sql).collect();
+    let lines = tokens.source.positions.lines();
     for d in diagnostics {
         let range = connector_position(&origin, d.position);
         if has_errors {
             messages.push(
-                CompilerDiagnostic::at(range, &lines, d.warning, d.category, &d.message)
+                CompilerDiagnostic::at(range, lines, d.warning, d.category, &d.message)
                     .map_err(unsupported)?,
             );
         } else {
@@ -131,7 +131,7 @@ fn connector_diagnostics(
                 }
             };
             messages.push(
-                CompilerDiagnostic::at(range, &lines, false, error.category, &error.message)
+                CompilerDiagnostic::at(range, lines, false, error.category, &error.message)
                     .map_err(unsupported)?,
             );
         } else {
@@ -171,12 +171,13 @@ fn validate(
     target: ConnectorTarget<'_>,
     name: &str,
 ) -> Result<Vec<FrontendWarning>, Failure> {
-    let sql = tokens.sql;
     let mut warnings = Vec::new();
     let mut messages = Vec::new();
     let mut first_span = None;
     let mut report = |span, kind, text: &str| {
-        let diagnostic = projection_diagnostic(sql, span, kind, text)
+        let diagnostic = tokens
+            .source
+            .diagnostic(span, kind, text)
             .ok_or_else(|| unsupported("invalid table property position"))?;
         messages.push(diagnostic);
         first_span.get_or_insert(span);

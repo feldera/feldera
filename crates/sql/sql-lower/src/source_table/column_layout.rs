@@ -454,9 +454,13 @@ impl ColumnLayout {
         } else {
             ids.node(self.class.wire_name(), &range(0, 0, 0, 0))
         };
-        node.as_object_mut()
-            .unwrap()
-            .extend(self.properties.as_object().unwrap().clone());
+        node.as_object_mut().unwrap().extend(
+            self.properties
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         node["code"] = self.code.clone().into();
         node["mayBeNull"] = self.nullable.into();
         node

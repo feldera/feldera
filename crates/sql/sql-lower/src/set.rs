@@ -9,7 +9,7 @@ use super::{
     view::{Query, Stream},
     Error,
 };
-use feldera_sql_ir::{Circuit, NodeId, OperatorKind as Op, OutputPort};
+use feldera_sql_ir::{NodeId, OperatorKind as Op, OutputPort};
 use feldera_sql_opt::{stream_multiplicities, Multiplicities};
 use feldera_sql_rel_model::{
     catalog::CatalogSchema, input_producers::SetKind, relation_properties::Properties,
@@ -110,7 +110,7 @@ pub(super) fn lower(
             .ne(schema.columns.iter().map(|c| c.ty))
     });
     let multiplicities = if distinct_inputs {
-        stream_multiplicities(&Circuit::from_json(checkpoint["circuit"].clone())?)?
+        stream_multiplicities(&ids.operators.snapshot(&checkpoint["circuit"])?)?
     } else {
         Multiplicities::new()
     };
@@ -127,7 +127,9 @@ pub(super) fn lower(
                     .ok_or_else(|| Error("missing set input operator".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let fragment = ids.operators.fragment(&checkpoint["circuit"], &ports, [])?;
+        let fragment =
+            ids.operators
+                .fragment_with_shared_payloads(&mut checkpoint["circuit"], &ports, [])?;
         Some(SetCoercions::new(
             program,
             ids,

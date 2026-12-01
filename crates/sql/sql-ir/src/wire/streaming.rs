@@ -2,7 +2,7 @@
 //! Other JSON producers can order object keys differently. The general decoder
 //! resolves their node headers and port namespaces after reading the whole object.
 
-use super::{insert_node, validated, Arena};
+use super::{validated, Arena, NodeStore};
 use crate::{
     json::{check_document_depth, CheckedValue},
     Circuit, Error, Field, Node, NodeClass, NodeId,
@@ -109,7 +109,7 @@ impl Fragments {
             }
         };
         for (&id, node) in &fragment.nodes {
-            insert_node(nodes, id, node.clone())?;
+            nodes.insert_node(id, node.clone())?;
         }
         let root = fragment.root.clone();
         self.current.insert(key, fragment);
@@ -324,7 +324,9 @@ impl<'de> Visitor<'de> for ReadField<'_> {
             key = map.next_key::<Text<'de>>()?.map(|text| text.0);
         }
         if let Some((id, class)) = header {
-            insert_node(self.nodes, id, Node::new(class, fields)).map_err(de::Error::custom)?;
+            self.nodes
+                .insert_node(id, Node::new(class, fields))
+                .map_err(de::Error::custom)?;
             Ok(Field::Definition(id))
         } else {
             Ok(Field::Object(fields))

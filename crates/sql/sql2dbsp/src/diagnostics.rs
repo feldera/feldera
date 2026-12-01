@@ -95,7 +95,8 @@ pub fn syntax(sql: &str) -> Result<Option<Value>, Box<dyn Error>> {
     let Some(diagnostic) = feldera_sql_parser::syntax_diagnostic(sql)? else {
         return Ok(None);
     };
-    let lines: Vec<_> = sql.split('\n').collect();
+    let index = feldera_sql_source::SourceIndex::from_lines(sql.split('\n'));
+    let lines = index.lines();
     let range = diagnostic
         .span
         .and_then(|s| {
@@ -104,7 +105,7 @@ pub fn syntax(sql: &str) -> Result<Option<Value>, Box<dyn Error>> {
             if diagnostic.utf16_columns {
                 SourceRange::from_utf16_span(start, end)
             } else {
-                SourceRange::from_character_span(&lines, start, end)
+                SourceRange::from_character_span(&index, start, end)
             }
         })
         .unwrap_or_default();

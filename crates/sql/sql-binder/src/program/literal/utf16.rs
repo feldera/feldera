@@ -50,12 +50,10 @@ pub(in crate::program) fn check_string_literals(
         && let ControlFlow::Break((span, unit)) = expr.visit(&mut StringLiterals::default())
     {
         let message = format!("String literal contains the unpaired surrogate U+{unit:04X}");
-        let diagnostic = crate::projection_diagnostic(
-            tokens.sql,
-            span,
-            DiagnosticKind::InvalidStringLiteral,
-            &message,
-        );
+        let diagnostic =
+            tokens
+                .source
+                .diagnostic(span, DiagnosticKind::InvalidStringLiteral, &message);
         return Err(Failure {
             category: "invalid_string_literal",
             span: Some(crate::span(span)),

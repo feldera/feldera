@@ -93,16 +93,20 @@ impl Failure {
             .chain(&self.related_diagnostics)
     }
 
-    fn with_compiler_diagnostic(mut self, sql: &str, projection: Option<Span>) -> Self {
+    fn with_compiler_diagnostic(
+        mut self,
+        source: &IndexedSource,
+        projection: Option<Span>,
+    ) -> Self {
         let range = match self.diagnostic_span {
             Some(DiagnosticSpan::Projection) => projection,
             Some(DiagnosticSpan::Expression) => self.span.map(from_span_array),
             None => None,
         };
         if let Some(range) = range {
-            self.compiler_diagnostic =
-                projection_diagnostic(sql, range, DiagnosticKind::CompilationError, &self.message)
-                    .map(Box::new);
+            self.compiler_diagnostic = source
+                .diagnostic(range, DiagnosticKind::CompilationError, &self.message)
+                .map(Box::new);
         }
         self
     }
@@ -1099,8 +1103,13 @@ fn bind_query_projection(
         preserve_parentheses: !generated,
         tokens: OnceCell::new(),
     };
-    let (expression, projection_span, warning) =
-        bind_projection_value(&scope, expr, projection_span, input.is_none())?;
+    let (expression, projection_span, warning) = bind_projection_value(
+        &scope,
+        &IndexedSource::new(sql),
+        expr,
+        projection_span,
+        input.is_none(),
+    )?;
     Ok(BoundProjection {
         name: alias.map_or_else(|| "EXPR$0".into(), |ident| ident.value.clone()),
         result: expression.ty,
@@ -1118,20 +1127,20 @@ fn bind_query_projection(
 
 fn bind_projection_value(
     scope: &ColumnScope<'_>,
+    source: &IndexedSource,
     expr: &Expr,
     projection_span: Span,
     constant: bool,
 ) -> Result<(BoundExpression, Span, Option<CompilerDiagnostic>), Failure> {
-    let sql = scope.sql;
     let expression = bind(expr, scope, 0)
-        .map_err(|failure| failure.with_compiler_diagnostic(sql, Some(projection_span)))?;
+        .map_err(|failure| failure.with_compiler_diagnostic(source, Some(projection_span)))?;
     let projection_span = if !scope.preserve_parentheses {
         projection_span
     } else {
         from_span_array(cover(span(projection_span), expression.span))
     };
     let warning = projection_warning(&expression)
-        .and_then(|(kind, message)| projection_diagnostic(sql, projection_span, kind, &message));
+        .and_then(|(kind, message)| source.diagnostic(projection_span, kind, &message));
     let expression = if constant && !matches!(expression.kind, ExpressionKind::TypedLiteral { .. })
     {
         constant::fold(expression)?
@@ -1335,27 +1344,50 @@ fn projection_token_span(sql: &str, select: Span, alias: Span) -> Option<Span> {
     })
 }
 
-fn projection_diagnostic(
-    sql: &str,
-    Span { start, end }: Span,
-    kind: DiagnosticKind,
-    message: &str,
-) -> Option<CompilerDiagnostic> {
-    let lines: Vec<_> = feldera_sql_source::source_lines(sql.trim_end_matches('\n')).collect();
-    let range = feldera_sql_source::SourceRange::from_character_span(
-        &lines,
-        (start.line, start.column),
-        (end.line, end.column),
-    )?;
-    let warning = !matches!(
-        kind,
-        DiagnosticKind::CompilationError
-            | DiagnosticKind::InvalidStringLiteral
-            | DiagnosticKind::ReservedName
-            | DiagnosticKind::UnsupportedColumnType
-            | DiagnosticKind::DuplicateKey
-    );
-    CompilerDiagnostic::at(range, &lines, warning, kind.error_type(), message).ok()
+struct IndexedSource<'a> {
+    positions: feldera_sql_source::SourceIndex<'a>,
+    diagnostic_line_count: usize,
+}
+
+impl<'a> IndexedSource<'a> {
+    fn new(sql: &'a str) -> Self {
+        let positions = feldera_sql_source::SourceIndex::new(sql);
+        let trimmed = sql.trim_end_matches('\n');
+        let trailing_lfs = sql.len() - trimmed.len();
+        // Trimming the LF from CRLF leaves the CR as a line break.
+        let removed = trailing_lfs - usize::from(trailing_lfs > 0 && trimmed.ends_with('\r'));
+        let diagnostic_line_count = positions.lines().len() - removed;
+        Self {
+            positions,
+            diagnostic_line_count,
+        }
+    }
+
+    fn diagnostic(
+        &self,
+        Span { start, end }: Span,
+        kind: DiagnosticKind,
+        message: &str,
+    ) -> Option<CompilerDiagnostic> {
+        let range = feldera_sql_source::SourceRange::from_character_span(
+            &self.positions,
+            (start.line, start.column),
+            (end.line, end.column),
+        )?;
+        let lines = &self.positions.lines()[..self.diagnostic_line_count];
+        if range.end_line_number as usize > lines.len() {
+            return None;
+        }
+        let warning = !matches!(
+            kind,
+            DiagnosticKind::CompilationError
+                | DiagnosticKind::InvalidStringLiteral
+                | DiagnosticKind::ReservedName
+                | DiagnosticKind::UnsupportedColumnType
+                | DiagnosticKind::DuplicateKey
+        );
+        CompilerDiagnostic::at(range, lines, warning, kind.error_type(), message).ok()
+    }
 }
 
 impl CompilerDiagnostic {
@@ -1382,6 +1414,34 @@ impl CompilerDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_diagnostic_preserves_trailing_line_context() {
+        for ending in ["", "\n", "\n\n", "\r", "\r\n", "\r\n\n", "\n\r\n"] {
+            let sql = format!("first\na🌱{ending}");
+            let source = IndexedSource::new(&sql);
+            let diagnostic = source
+                .diagnostic(
+                    from_span_array([2, 2, 2, 3]),
+                    DiagnosticKind::CompilationError,
+                    "error",
+                )
+                .unwrap();
+            let lines: Vec<_> =
+                feldera_sql_source::source_lines(sql.trim_end_matches('\n')).collect();
+            let range = feldera_sql_source::SourceRange {
+                start_line_number: 2,
+                start_column: 2,
+                end_line_number: 2,
+                end_column: 3,
+            };
+            assert_eq!(
+                diagnostic.snippet,
+                range.snippet(&lines).unwrap(),
+                "{ending:?}"
+            );
+        }
+    }
 
     #[test]
     fn membership_filters_preserve_the_outer_bag() {

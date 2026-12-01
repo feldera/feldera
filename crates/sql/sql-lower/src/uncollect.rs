@@ -181,9 +181,11 @@ pub(super) fn lower(
         select,
         output_type: reference(&output_type)?,
     };
-    let operator = json!({"class":"DBSPFlatMapOperator","id":result.operator,"annotations":[],
+    let mut operator = json!({"class":"DBSPFlatMapOperator","id":result.operator,"annotations":[],
         "provenance":{"id":ids.next_origin(),"kind":"LastRel","position":position,"positions":[],"relation":result.origin},
-        "inputs":[{"outputNumber":0,"operator":{"node":child.operator}}],"outputType":output_type,"function":function});
+        "inputs":[{"outputNumber":0,"operator":{"node":child.operator}}]});
+    operator["outputType"] = output_type;
+    operator["function"] = function;
     checkpoint["circuit"]["allOperators"]
         .as_array_mut()
         .expect("system operators")
@@ -234,7 +236,7 @@ fn flatmap(
     argument["mayBeNull"] = false.into();
     let mut signature = ids.generated("DBSPTypeFunction");
     signature["resultType"] = result_type;
-    signature["parameterTypes"] = json!([argument]);
+    signature["parameterTypes"] = Value::Array(vec![argument]);
     signature["code"] = "FUNCTION".into();
     signature["mayBeNull"] = false.into();
     let mut flatmap = ids.node("DBSPFlatmap", position);

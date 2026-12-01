@@ -146,9 +146,11 @@ pub(super) fn build(
         roots.push(ids.singleton(TypeKind::USize, "USIZE", false));
         roots.push(ids.singleton(TypeKind::Any, "ANY", false));
     }
-    let mut fragment = ids
-        .operators
-        .fragment(&checkpoint["circuit"], &[source], roots)?;
+    let mut fragment = ids.operators.fragment_with_shared_payloads(
+        &mut checkpoint["circuit"],
+        &[source],
+        roots,
+    )?;
     let edit = &mut fragment.editor;
     let rank_type = edit.type_id(fragment.roots[0])?;
     let source = NodeId::Outer(source);
@@ -249,7 +251,7 @@ pub(super) fn build(
     }
     edit.set_intermediate_origin(prev, Some(positioned(ids.next_origin(), "LastRel")))?;
     ids.continue_inner_ids(edit.circuit());
-    let additional = fragment.emit(&operators)?;
+    let additional = ids.operators.emit_fragment(fragment, &operators)?;
     checkpoint["circuit"]["allOperators"]
         .as_array_mut()
         .expect("system circuit")

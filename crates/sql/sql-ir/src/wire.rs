@@ -62,14 +62,18 @@ impl IdBitmap {
 }
 
 pub(super) fn decode(value: Value) -> Result<Circuit, Error> {
+    let mut nodes = Arena::new();
+    let root = read_circuit(value, &mut nodes)?;
+    validated(root, nodes)
+}
+
+pub(super) fn read_circuit(value: Value, nodes: &mut Arena) -> Result<NodeId, Error> {
     if value.get("class").and_then(Value::as_str) != Some("DBSPCircuit") {
         return Err(Error("expected a DBSPCircuit root".into()));
     }
-    let mut nodes = Arena::new();
-    let root = read(value, true, &mut nodes, 0)?
+    read(value, true, nodes, 0)?
         .node_id()
-        .ok_or_else(|| Error("circuit needs a numeric id".into()))?;
-    validated(root, nodes)
+        .ok_or_else(|| Error("circuit needs a numeric id".into()))
 }
 
 pub(super) fn validated(root: NodeId, nodes: Arena) -> Result<Circuit, Error> {
@@ -186,7 +190,7 @@ pub(super) fn check_depth(depth: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn opaque_field(key: &str, depth: usize, outer_node: bool) -> bool {
+pub(super) fn opaque_field(key: &str, depth: usize, outer_node: bool) -> bool {
     key == "annotations" || (key == "metadata" && depth == 0) || (key == "provenance" && outer_node)
 }
 
@@ -217,14 +221,18 @@ fn check_opaque_depth(value: &Value, depth: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn outer_child(key: &str, port: bool) -> bool {
+pub(super) fn outer_child(key: &str, port: bool) -> bool {
     matches!(key, "declarations" | "allOperators") || (key == "operator" && port)
+}
+
+pub(super) trait NodeStore {
+    fn insert_node(&mut self, id: NodeId, node: Node) -> Result<(), Error>;
 }
 
 pub(super) fn read(
     value: Value,
     outer: bool,
-    nodes: &mut Arena,
+    nodes: &mut impl NodeStore,
     depth: usize,
 ) -> Result<Field, Error> {
     read_field(value, outer, nodes, depth, None)
@@ -233,7 +241,7 @@ pub(super) fn read(
 fn read_field(
     value: Value,
     outer: bool,
-    nodes: &mut Arena,
+    nodes: &mut impl NodeStore,
     depth: usize,
     mut deferred: Option<&mut Vec<Value>>,
 ) -> Result<Field, Error> {
@@ -252,7 +260,7 @@ fn read_field(
         Value::Object(object) => object,
         other => return Ok(Field::Data(other)),
     };
-    let id = |value: Value| {
+    let id = |value: &Value| {
         value
             .as_u64()
             .map(|id| {
@@ -265,7 +273,7 @@ fn read_field(
             .ok_or_else(|| Error("node id must be a nonnegative integer".into()))
     };
     if object.len() == 1 {
-        if let Some(value) = object.shift_remove("node") {
+        if let Some(value) = object.get("node") {
             return Ok(Field::Reference(id(value)?));
         }
     }
@@ -279,17 +287,21 @@ fn read_field(
         }
     }
 
-    let header = if object.contains_key("class") && object.contains_key("id") {
-        let Some(Value::String(class)) = object.shift_remove("class") else {
-            return Err(Error("node class must be a string".into()));
-        };
-        Some((id(object.shift_remove("id").expect("checked id"))?, class))
-    } else {
-        None
+    let header = match (object.get("id").map(id), object.get_mut("class")) {
+        (Some(number), Some(class)) => {
+            let Value::String(class) = class.take() else {
+                return Err(Error("node class must be a string".into()));
+            };
+            Some((number?, class))
+        }
+        _ => None,
     };
     let port = object.contains_key("outputNumber");
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::with_capacity(object.len() - 2 * usize::from(header.is_some()));
     for (key, value) in object {
+        if header.is_some() && matches!(key.as_str(), "class" | "id") {
+            continue;
+        }
         let field = if opaque_field(&key, depth, outer && header.is_some()) {
             if deferred.is_some() {
                 check_opaque_depth(&value, depth + 1)?;
@@ -308,18 +320,20 @@ fn read_field(
     }
     if let Some((id, class)) = header {
         let class = NodeClass::decode(id, class.into())?;
-        insert_node(nodes, id, Node::new(class, fields))?;
+        nodes.insert_node(id, Node::new(class, fields))?;
         Ok(Field::Definition(id))
     } else {
         Ok(Field::Object(fields))
     }
 }
 
-pub(super) fn insert_node(nodes: &mut Arena, id: NodeId, node: Node) -> Result<(), Error> {
-    if nodes.insert(id, node).is_some() {
-        return Err(Error(format!("duplicate circuit node {id:?}")));
+impl NodeStore for Arena {
+    fn insert_node(&mut self, id: NodeId, node: Node) -> Result<(), Error> {
+        if self.insert(id, node).is_some() {
+            return Err(Error(format!("duplicate circuit node {id:?}")));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn check_links(field: &Field, nodes: &Arena) -> Result<(), Error> {

@@ -151,9 +151,11 @@ pub(super) fn lower(
             output_type: json!({"node":output_type}),
         });
     }
-    let mut fragment = ids
-        .operators
-        .fragment(&checkpoint["circuit"], &[source_op], [])?;
+    let mut fragment = ids.operators.fragment_with_shared_payloads(
+        &mut checkpoint["circuit"],
+        &[source_op],
+        [],
+    )?;
     let editor = &mut fragment.editor;
     let body = editor.circuit().root_id();
     let port = |operator| OutputPort {
@@ -203,7 +205,7 @@ pub(super) fn lower(
     )?;
     // Other views and INSERTs may already own relation IDs. Number
     // provenance once after all statements have attached their origins.
-    let operators = fragment.emit(&[map, distinct])?;
+    let operators = ids.operators.emit_fragment(fragment, &[map, distinct])?;
     checkpoint["circuit"]["allOperators"]
         .as_array_mut()
         .expect("system operators")

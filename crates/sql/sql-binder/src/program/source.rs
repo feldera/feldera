@@ -190,10 +190,39 @@ pub(super) struct ColumnRanges {
     pub default: Option<Coordinates>,
 }
 
+struct Parenthesis {
+    open: usize,
+    close: Option<usize>,
+}
+
+fn parentheses(tokens: &[TokenWithSpan]) -> Vec<Parenthesis> {
+    let mut pairs = Vec::new();
+    let mut stack = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match token.token {
+            Token::LParen => {
+                stack.push(pairs.len());
+                pairs.push(Parenthesis {
+                    open: index,
+                    close: None,
+                });
+            }
+            Token::RParen => {
+                if let Some(pair) = stack.pop() {
+                    pairs[pair].close = Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
 pub(super) struct DeclarationTokens<'a> {
     pub(super) sql: &'a str,
-    lines: &'a [&'a str],
+    pub(super) source: &'a crate::IndexedSource<'a>,
     tokens: Vec<TokenWithSpan>,
+    parentheses: std::cell::OnceCell<Vec<Parenthesis>>,
 }
 
 impl<'a> DeclarationTokens<'a> {
@@ -203,17 +232,21 @@ impl<'a> DeclarationTokens<'a> {
             .any(|t| matches!(t.token, Token::IllFormedStringLiteral(_)))
     }
 
-    pub(super) fn single(sql: &'a str, lines: &'a [&'a str]) -> Result<Self, Failure> {
+    pub(super) fn single(
+        sql: &'a str,
+        source: &'a crate::IndexedSource<'a>,
+    ) -> Result<Self, Failure> {
         Ok(Self {
             sql,
-            lines,
+            source,
             tokens: significant_tokens(sql)?,
+            parentheses: Default::default(),
         })
     }
 
     pub(super) fn split(
         sql: &'a str,
-        lines: &'a [&'a str],
+        source: &'a crate::IndexedSource<'a>,
         starts: &[crate::Location],
     ) -> Result<Vec<Self>, Failure> {
         let mut declarations = Vec::new();
@@ -222,8 +255,9 @@ impl<'a> DeclarationTokens<'a> {
             if starts.next_if_eq(&token.span.start).is_some() {
                 declarations.push(Self {
                     sql,
-                    lines,
+                    source,
                     tokens: Vec::new(),
+                    parentheses: Default::default(),
                 });
             }
             declarations
@@ -239,7 +273,7 @@ impl<'a> DeclarationTokens<'a> {
     /// UTF-16 positions for statements, table metadata, and expression sites.
     pub(super) fn coordinates(&self, span: Span) -> Result<Coordinates, Failure> {
         let range = feldera_sql_source::SourceRange::from_character_span(
-            self.lines,
+            &self.source.positions,
             (span.start.line, span.start.column),
             (span.end.line, span.end.column),
         )
@@ -269,11 +303,16 @@ impl<'a> DeclarationTokens<'a> {
             end_line_number: position.end_line as i32,
             end_column: position.end_column as i32,
         };
-        let diagnostic =
-            match crate::CompilerDiagnostic::at(range, self.lines, false, class, &message) {
-                Ok(diagnostic) => diagnostic,
-                Err(error) => return unsupported(error),
-            };
+        let diagnostic = match crate::CompilerDiagnostic::at(
+            range,
+            self.source.positions.lines(),
+            false,
+            class,
+            &message,
+        ) {
+            Ok(diagnostic) => diagnostic,
+            Err(error) => return unsupported(error),
+        };
         Failure {
             category: "type_error",
             compiler_diagnostic: Some(Box::new(diagnostic)),
@@ -873,32 +912,23 @@ impl<'a> DeclarationTokens<'a> {
         let first = name_index
             .checked_sub(enclosing)
             .ok_or_else(|| unsupported("missing parentheses around scalar call"))?;
-        if self
-            .tokens
-            .get(name_index + 1)
-            .is_none_or(|t| t.token != Token::LParen)
-            || self.tokens[first..name_index]
-                .iter()
-                .any(|t| t.token != Token::LParen)
-        {
-            return Err(unsupported("missing scalar call arguments"));
+        let pairs = self.parentheses.get_or_init(|| parentheses(&self.tokens));
+        let call = pairs
+            .binary_search_by_key(&(name_index + 1), |p| p.open)
+            .map_err(|_| unsupported("missing scalar call arguments"))?;
+        let mut pair = &pairs[call];
+        if enclosing != 0 {
+            // The enclosing opens must occupy every token immediately before the name.
+            pair = call
+                .checked_sub(enclosing)
+                .map(|i| &pairs[i])
+                .filter(|p| p.open == first && pairs[call - 1].open < name_index)
+                .ok_or_else(|| unsupported("missing scalar call arguments"))?;
         }
-        let mut depth = 0;
-        for (index, token) in self.tokens[first..].iter().enumerate() {
-            match token.token {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(self.tokens[first]
-                            .span
-                            .union(&self.tokens[first + index].span));
-                    }
-                }
-                _ => {}
-            }
-        }
-        Err(unsupported("missing closing parenthesis of scalar call"))
+        let close = pair
+            .close
+            .ok_or_else(|| unsupported("missing closing parenthesis of scalar call"))?;
+        Ok(self.tokens[first].span.union(&self.tokens[close].span))
     }
 
     /// The parser spans the operand. Calcite includes the postfix predicate
@@ -986,7 +1016,11 @@ impl<'a> DeclarationTokens<'a> {
         let start = body.span.start;
         let end = self.tokens.last().expect("function body").span.end;
         let byte_offset = |location: crate::Location| {
-            let line = self.lines.get(location.line.checked_sub(1)? as usize)?;
+            let line = self
+                .source
+                .positions
+                .lines()
+                .get(location.line.checked_sub(1)? as usize)?;
             let column = line
                 .char_indices()
                 .map(|(offset, _)| offset)

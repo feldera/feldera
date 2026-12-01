@@ -201,8 +201,8 @@ pub(super) fn bind_parsed_table(
     many: bool,
 ) -> Result<Program, Failure> {
     check_prelude(&program)?;
-    let lines: Vec<_> = feldera_sql_source::source_lines(sql).collect();
-    let declarations = DeclarationTokens::split(sql, &lines, starts)?;
+    let source = crate::IndexedSource::new(sql);
+    let declarations = DeclarationTokens::split(sql, &source, starts)?;
     if declarations.len() != parsed.len() {
         return Err(unsupported(
             "source declaration count differs from parsed statements",
@@ -302,8 +302,7 @@ fn declare_table(
             "Table '{}' has the same name as a predefined function",
             table_name.name
         );
-        let diagnostic = crate::projection_diagnostic(
-            &program.table.type_table.sources[0].text,
+        let diagnostic = tokens.source.diagnostic(
             table_ident.span,
             crate::DiagnosticKind::ReservedName,
             &message,
@@ -672,9 +671,10 @@ fn bind_select(
         super::equality::comparisons(select, types, tokens, |expr| references.column_type(expr))
     };
     let report_expression_error = |failure: Failure, types: &feldera_sql_rel_model::TypeTable| {
-        super::equality::validated_error(failure.with_compiler_diagnostic(tokens.sql, None), || {
-            comparisons(types)
-        })
+        super::equality::validated_error(
+            failure.with_compiler_diagnostic(tokens.source, None),
+            || comparisons(types),
+        )
     };
     let (aggregate, mut projection) =
         table_projection(program, select, groups, references, None, tokens)

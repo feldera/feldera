@@ -312,8 +312,8 @@ fn bind_parsed_constant(
     many: bool,
 ) -> Result<Program, Failure> {
     check_prelude(&program)?;
-    let lines: Vec<_> = feldera_sql_source::source_lines(sql).collect();
-    let tokens = DeclarationTokens::single(sql, &lines)?;
+    let source = crate::IndexedSource::new(sql);
+    let tokens = DeclarationTokens::single(sql, &source)?;
     set_source(&mut program, id, sql, many);
     let [ParsedStatement::Upstream(statement)] = parsed else {
         return Err(unsupported("expected one constant view"));
@@ -697,7 +697,7 @@ fn constant_operand(
         return Ok(operand);
     }
     let (bound, range, warning) =
-        super::bind_projection_value(scope.columns, expr, expr.span(), fold)?;
+        super::bind_projection_value(scope.columns, tokens.source, expr, expr.span(), fold)?;
     if warning.is_some() {
         return Err(unsupported(
             "constant program has unsupported frontend diagnostics",

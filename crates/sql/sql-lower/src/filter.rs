@@ -304,9 +304,11 @@ impl Predicate {
     ) -> u64 {
         let op = ids.next_operator();
         let unknown = range(0, 0, 0, 0);
-        operators.push(json!({"class":"DBSPFilterOperator","id":op,"annotations":[],
+        let mut filter = json!({"class":"DBSPFilterOperator","id":op,"annotations":[],
             "provenance":{"id":ids.next_origin(),"kind":"LastRel","position":unknown,"positions":[],"relation":origin},
-            "inputs":[{"outputNumber":0,"operator":{"node":source}}],"outputType":output,"function":closure}));
+            "inputs":[{"outputNumber":0,"operator":{"node":source}}],"outputType":output});
+        filter["function"] = closure;
+        operators.push(filter);
         op
     }
 

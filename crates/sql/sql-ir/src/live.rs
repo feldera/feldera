@@ -227,31 +227,21 @@ impl Circuit {
         operators: &[NodeId],
     ) -> Result<Vec<Value>, crate::Error> {
         let mut emitted = BTreeSet::new();
-        let mut result = Vec::with_capacity(operators.len());
-        for &id in operators {
-            let node = self
-                .node(id)
-                .filter(|n| n.operator_kind().is_some())
-                .ok_or_else(|| crate::Error::new("expected a fragment operator"))?;
-            if input.node(id).is_some() || emitted.contains(&id) {
-                return Err(crate::Error::new("fragment operator is already defined"));
-            }
-            let mut object = serde_json::Map::new();
-            object.insert("class".into(), node.class().into());
-            object.insert("id".into(), id.number().into());
-            for (key, field) in node.fields() {
-                object.insert(
-                    key.into(),
-                    self.additional_field(field, input, &mut emitted, 1)?,
-                );
-            }
-            emitted.insert(id);
-            result.push(Value::Object(object));
-        }
-        Ok(result)
+        operators
+            .iter()
+            .map(|&id| {
+                emit_operator(
+                    id,
+                    self.node(id),
+                    input,
+                    &mut emitted,
+                    |_, field, emitted| self.additional_field(field, input, emitted, 1),
+                )
+            })
+            .collect()
     }
 
-    fn additional_field(
+    pub(super) fn additional_field(
         &self,
         field: &Field,
         input: &Self,
@@ -301,6 +291,29 @@ impl Circuit {
                 .map(Value::Object),
         }
     }
+}
+
+pub(super) fn emit_operator(
+    id: NodeId,
+    node: Option<&crate::Node>,
+    input: &Circuit,
+    emitted: &mut BTreeSet<NodeId>,
+    mut encode: impl FnMut(&str, &Field, &mut BTreeSet<NodeId>) -> Result<Value, crate::Error>,
+) -> Result<Value, crate::Error> {
+    let node = node
+        .filter(|node| node.operator_kind().is_some())
+        .ok_or_else(|| crate::Error::new("expected a fragment operator"))?;
+    if input.node(id).is_some() || emitted.contains(&id) {
+        return Err(crate::Error::new("fragment operator is already defined"));
+    }
+    let mut object = serde_json::Map::with_capacity(node.fields.len() + 2);
+    object.insert("class".into(), node.class().into());
+    object.insert("id".into(), id.number().into());
+    for (key, field) in node.fields() {
+        object.insert(key.into(), encode(key, field, emitted)?);
+    }
+    emitted.insert(id);
+    Ok(Value::Object(object))
 }
 
 #[cfg(test)]

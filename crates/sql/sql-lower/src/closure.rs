@@ -310,7 +310,7 @@ impl RowParameter<'_> {
         param["name"] = self.name.into();
         let mut ty = ids.generated("DBSPTypeFunction");
         ty["resultType"] = result;
-        ty["parameterTypes"] = json!([self.ty]);
+        ty["parameterTypes"] = Value::Array(vec![self.ty]);
         ty["code"] = "FUNCTION".into();
         ty["mayBeNull"] = false.into();
         let mut closure = match position {
@@ -318,7 +318,7 @@ impl RowParameter<'_> {
             None => ids.generated("DBSPClosureExpression"),
         };
         closure["type"] = ty;
-        closure["parameters"] = json!([param]);
+        closure["parameters"] = Value::Array(vec![param]);
         closure["body"] = body;
         Ok(closure)
     }

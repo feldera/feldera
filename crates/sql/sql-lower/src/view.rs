@@ -40,7 +40,7 @@ fn identity(ids: &mut Ids, any: &Value) -> Value {
     body["variable"] = "t".into();
     let mut closure = ids.generated("DBSPClosureExpression");
     closure["type"] = ty;
-    closure["parameters"] = json!([param]);
+    closure["parameters"] = Value::Array(vec![param]);
     closure["body"] = body;
     closure
 }
@@ -421,20 +421,18 @@ pub(super) fn lower(
         .find(|op| op["class"] == "DBSPViewOperator" && op["metadata"]["system"] == true)
         .ok_or_else(|| Error("missing system view".into()))?;
     let any = reference(&system_view["function"]["type"]["resultType"])?;
-    let mut fields = Vec::with_capacity(schema.columns.len());
     let mut columns = Vec::with_capacity(schema.columns.len());
-    for ((column, ty), descriptor) in schema
-        .columns
-        .iter()
-        .zip(layout.column_types(ids))
-        .zip(layout.descriptors())
-    {
-        fields.push(
-            json!({"name":column.name.name,"case_sensitive":column.name.quoted,
-                            "columntype":descriptor,"unused":false}),
-        );
-        columns.push(json!({"position":position,"viewName":name(&schema.name),
-                            "columnName":name(&column.name),"type":ty}));
+    let mut sink_columns = Vec::new();
+    for (column, ty) in schema.columns.iter().zip(layout.column_types(ids)) {
+        let mut metadata = json!({"position":position,"viewName":name(&schema.name),
+                                  "columnName":name(&column.name)});
+        if kind != ViewKind::Local {
+            let mut sink = metadata.clone();
+            sink["type"] = reference(&ty)?;
+            sink_columns.push(sink);
+        }
+        metadata["type"] = ty;
+        columns.push(metadata);
     }
     let properties = schema.public_properties();
     let with_properties = |mut relation: Value| {
@@ -444,9 +442,11 @@ pub(super) fn lower(
         relation
     };
     let recursive = declared.is_some();
-    let metadata = |columns: &[Value]| {
-        with_properties(json!({"viewName":name(&schema.name),"viewKind":kind,
-        "emitFinalColumn":-1,"recursive":recursive,"system":false,"columns":columns}))
+    let metadata = |columns| {
+        let mut view = json!({"viewName":name(&schema.name),"viewKind":kind,
+                              "emitFinalColumn":-1,"recursive":recursive,"system":false});
+        view["columns"] = Value::Array(columns);
+        with_properties(view)
     };
     let view_id = ids.next_operator();
     let origin = |id: u64, kind: &str, relation: &Value| json!({"id":id,"kind":kind,"position":position,"positions":[position],"relation":relation});
@@ -457,25 +457,37 @@ pub(super) fn lower(
         (_, Some(id)) => json!({"ref":id}),
         _ => origin(ids.next_origin(), "IntermediateRel", &relation),
     };
-    operators.push(
-        json!({"class":"DBSPViewOperator","id":view_id,"annotations":[],
-        "provenance":view_origin,"inputs":[{"outputNumber":0,"operator":{"node":source_id}}],
-        "originalRowType":structure,"outputType":output_type,"function":identity(ids,&any),
-        "viewName":name(&schema.name),"query":source.statement_text,"metadata":metadata(&columns)}),
-    );
+    let mut view = json!({"class":"DBSPViewOperator","id":view_id,"annotations":[]});
+    view["provenance"] = view_origin;
+    view["inputs"] = json!([{"outputNumber":0,"operator":{"node":source_id}}]);
+    view["originalRowType"] = structure;
+    view["outputType"] = output_type.clone();
+    view["function"] = identity(ids, &any);
+    view["viewName"] = name(&schema.name);
+    view["query"] = source.statement_text.clone().into();
+    view["metadata"] = metadata(columns);
+    operators.push(view);
     if kind == ViewKind::Local {
         return Ok(());
     }
-    for column in &mut columns {
-        column["type"] = reference(&column["type"])?;
-    }
-    operators.push(json!({"class":"DBSPSinkOperator","id":ids.next_operator(),"annotations":[],
+    let mut sink = json!({"class":"DBSPSinkOperator","id":ids.next_operator(),"annotations":[],
         "provenance":origin(ids.next_origin(),"LastRel",&relation_ref),"inputs":[{"outputNumber":0,"operator":{"node":view_id}}],
         "originalRowType":row_ref,"outputType":output_type,"viewName":name(&schema.name),
-        "query":source.statement_text,"metadata":metadata(&columns)}));
-    let mut output = with_properties(json!({
-        "name": schema.name.name, "case_sensitive": schema.name.quoted, "fields": fields,
-    }));
+        "query":source.statement_text});
+    sink["metadata"] = metadata(sink_columns);
+    operators.push(sink);
+    let fields = schema
+        .columns
+        .iter()
+        .zip(layout.descriptors())
+        .map(|(column, descriptor)| {
+            json!({"name":column.name.name,"case_sensitive":column.name.quoted,
+               "columntype":descriptor,"unused":false})
+        })
+        .collect();
+    let mut output = json!({"name":schema.name.name,"case_sensitive":schema.name.quoted});
+    output["fields"] = Value::Array(fields);
+    let mut output = with_properties(output);
     output["materialized"] = (kind == ViewKind::Materialized).into();
     graph["metadata"]["outputs"]
         .as_array_mut()

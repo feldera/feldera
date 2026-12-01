@@ -182,9 +182,11 @@ pub(super) fn lower(
             .ok_or_else(|| Error("missing join input operator".into()))
     };
     let ports = [input_id(inputs[0])?, input_id(inputs[1])?];
-    let mut fragment = ids
-        .operators
-        .fragment(&checkpoint["circuit"], &ports, cast_types)?;
+    let mut fragment = ids.operators.fragment_with_shared_payloads(
+        &mut checkpoint["circuit"],
+        &ports,
+        cast_types,
+    )?;
     let edit = &mut fragment.editor;
     let mut roots = fragment.roots.iter().copied();
     let result_row = roots.next().map(|id| edit.type_id(id)).transpose()?;
@@ -304,7 +306,7 @@ pub(super) fn lower(
         .circuit()
         .last_inner_id()
         .expect("join has an output type");
-    let operators = fragment.emit(&operators)?;
+    let operators = ids.operators.emit_fragment(fragment, &operators)?;
     checkpoint["circuit"]["allOperators"]
         .as_array_mut()
         .expect("system operators")

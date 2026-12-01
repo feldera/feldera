@@ -25,7 +25,7 @@ mod window;
 
 pub use plan::query_plan;
 
-use feldera_sql_ir::Circuit;
+use feldera_sql_ir::{timing, Circuit};
 use feldera_sql_rel_model::{
     diagnostics::DiagnosticBoundary, program::Program, statements::Statement,
 };
@@ -131,6 +131,7 @@ pub fn lower_to_circuit(
     if producer.trim().is_empty() || runtime.trim().is_empty() {
         return Err(Error("S2 requires compiler and runtime identities".into()));
     }
+    let validation = timing::span("lower.validate_program");
     match input {
         Input::Sql(_) => program.validate_compiler_output(),
         Input::Checkpoint => {
@@ -138,6 +139,7 @@ pub fn lower_to_circuit(
         }
     }
     .map_err(|e| Error(e.to_string()))?;
+    drop(validation);
     let mut checkpoint: Value = serde_json::from_str(include_str!("system.s2.json"))
         .map_err(|e| Error(format!("invalid compiler system circuit: {e}")))?;
     system::check_catalog(program, &checkpoint["circuit"])?;
@@ -216,6 +218,7 @@ pub fn lower_to_circuit(
     let mut ids = source_table::Ids::after(&checkpoint["circuit"], program, plan_ids);
     let mut declared_views = std::collections::HashMap::new();
     let mut precision_warnings = std::collections::HashSet::new();
+    let statements = timing::span("lower.statements");
     for (index, statement) in program.statements.iter().enumerate() {
         let diagnostics = &mut checkpoint["diagnostics"];
         apply_boundary(diagnostics, &program.diagnostics.before[index]);
@@ -474,6 +477,7 @@ pub fn lower_to_circuit(
                 .push(metadata);
         }
     }
+    drop(statements);
     let diagnostics = &mut checkpoint["diagnostics"];
     apply_boundary(diagnostics, &program.diagnostics.after);
     // CompilerMessages retains the first occurrence across binding and lowering.
@@ -504,10 +508,14 @@ pub fn lower_to_circuit(
             }
         }
     }
-    drop(ids);
+
     origin_order::assign(graph)?;
-    let circuit =
-        Circuit::from_json(graph.take())?.with_program_settings(&checkpoint["settings"])?;
+    let decode = timing::span("lower.decode");
+    let circuit = ids
+        .operators
+        .into_circuit(graph.take())?
+        .with_program_settings(&checkpoint["settings"])?;
+    drop(decode);
     circuit.provenance().map_err(|e| Error(e.to_string()))?;
     Ok(LoweredProgram {
         circuit,

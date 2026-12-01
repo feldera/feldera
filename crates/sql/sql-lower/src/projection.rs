@@ -437,10 +437,11 @@ impl Projection<'_> {
         body["type"] = output_ref.clone();
         body["fields"] = values.into();
         let closure = parameter.close(ids, output_ref, body, Some(&position))?;
-        Ok(
-            json!({"class":"DBSPMapOperator","id":ids.next_operator(),"annotations":[],
+        let mut map = json!({"class":"DBSPMapOperator","id":ids.next_operator(),"annotations":[],
             "provenance":{"id":ids.next_origin(),"kind":"LastRel","position":position,"positions":[],"relation":relation},
-            "inputs":[{"outputNumber":0,"operator":{"node":source}}],"outputType":stream_type(ids,output,&position)?,"function":closure}),
-        )
+            "inputs":[{"outputNumber":0,"operator":{"node":source}}]});
+        map["outputType"] = stream_type(ids, output, &position)?;
+        map["function"] = closure;
+        Ok(map)
     }
 }

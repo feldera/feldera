@@ -190,14 +190,22 @@ impl Ids {
         id
     }
 
+    fn node_header(&mut self, class: &str, source_empty: bool) -> Value {
+        let mut fields = serde_json::Map::with_capacity(7);
+        fields.insert("class".into(), class.into());
+        fields.insert("id".into(), self.next_inner().into());
+        fields.insert("sourceEmpty".into(), source_empty.into());
+        Value::Object(fields)
+    }
+
     pub(super) fn generated(&mut self, class: &str) -> Value {
-        let id = self.next_inner();
-        json!({"class":class, "id":id, "sourceEmpty":true})
+        self.node_header(class, true)
     }
 
     pub(super) fn node(&mut self, class: &str, position: &Value) -> Value {
-        let id = self.next_inner();
-        json!({"class":class, "id":id, "sourceEmpty":false, "position":position})
+        let mut node = self.node_header(class, false);
+        node["position"] = position.clone();
+        node
     }
 }
 

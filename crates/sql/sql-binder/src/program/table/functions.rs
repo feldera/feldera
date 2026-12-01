@@ -251,8 +251,8 @@ fn bind_body(
     else {
         return Err(unsupported("expected one SQL function expression"));
     };
-    let lines: Vec<_> = feldera_sql_source::source_lines(&text).collect();
-    let tokens = DeclarationTokens::single(&text, &lines)?;
+    let source = crate::IndexedSource::new(&text);
+    let tokens = DeclarationTokens::single(&text, &source)?;
     let projection = bind_field(
         program,
         expr,

@@ -221,13 +221,14 @@ pub(super) fn validate_output(
             declaration.name.name
         );
         messages.push(
-            crate::projection_diagnostic(
-                tokens.sql,
-                range,
-                crate::DiagnosticKind::UnsupportedColumnType,
-                &message,
-            )
-            .ok_or_else(|| unsupported("missing diagnostic position for view"))?,
+            tokens
+                .source
+                .diagnostic(
+                    range,
+                    crate::DiagnosticKind::UnsupportedColumnType,
+                    &message,
+                )
+                .ok_or_else(|| unsupported("missing diagnostic position for view"))?,
         );
     }
     let mut messages = messages.into_iter();
