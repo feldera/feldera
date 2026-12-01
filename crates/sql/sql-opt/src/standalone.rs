@@ -253,15 +253,24 @@ fn expand_aggregates(
 /// source or Gen-2 IR. Stable names are assigned after introducing the bindings.
 pub fn share_projection_expressions(circuit: Circuit, next: &mut u64) -> Result<Circuit, Error> {
     crate::expression_visitor::rewrite_expressions(circuit, next, |edit, root, context, next| {
-        if let crate::expression_visitor::Context::Operator(id) = context {
-            if matches!(
-                edit.node(id)?.operator_kind(),
-                Some(Op::Map | Op::MapIndex | Op::Filter)
-            ) {
-                return crate::value_numbering::share_projection_values(edit, root, next);
+        use crate::expression_visitor::Context;
+        match context {
+            Context::Declaration => crate::value_numbering::prepare_function_item(edit, root, next),
+            Context::Operator(id)
+                if !matches!(
+                    edit.node(id)?.operator_kind(),
+                    Some(Op::Constant | Op::IncrementalConstant)
+                ) && matches!(
+                    edit.node(root)?.inner_kind(),
+                    Some(feldera_sql_ir::InnerKind::Expression(
+                        ExpressionKind::Closure
+                    ))
+                ) =>
+            {
+                crate::value_numbering::share_closure_values(edit, root, next)
             }
+            _ => Ok(root),
         }
-        Ok(root)
     })
 }
 

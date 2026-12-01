@@ -59,6 +59,38 @@ fn machine_code_checks_sql_overflow_and_nulls() -> Result<()> {
 }
 
 #[test]
+fn sql_function_bodies_share_values_within_their_parameter_scope() -> Result<()> {
+    let program = build(
+        "CREATE FUNCTION sample_values() RETURNS INTEGER ARRAY AS ARRAY[3, CAST(NULL AS INTEGER), 5];
+         CREATE FUNCTION shared_value(x BIGINT, enabled BOOLEAN) RETURNS BIGINT AS
+           CASE WHEN enabled THEN (x + 1) * (x + 1) ELSE 42 END;
+         CREATE FUNCTION imported(x BIGINT) RETURNS BIGINT;
+         CREATE TABLE t(k BIGINT); CREATE VIEW v AS SELECT k FROM t;",
+    )?;
+    assert!(program.plan().functions["imported"].kernel.is_none());
+    assert_eq!(
+        program.call("sample_values", &[])?,
+        Value::Array(vec![Value::Integer(3), Value::Null, Value::Integer(5)])
+    );
+    assert!(program
+        .plan()
+        .primitives
+        .iter()
+        .any(|p| matches!(p, feldera_sql_native::Primitive::Defer { .. })));
+    for (argument, enabled, expected) in [
+        (Value::Integer(4), true, Value::Integer(25)),
+        (Value::Null, true, Value::Null),
+        (Value::Integer(i64::MAX), false, Value::Integer(42)),
+    ] {
+        assert_eq!(
+            program.call("shared_value", &[argument, Value::Bool(enabled)])?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_scalar_is_forced_only_on_the_taken_branch() -> Result<()> {
     let program = build(
         "CREATE TABLE t(k BIGINT, enabled BOOLEAN NOT NULL);

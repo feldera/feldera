@@ -8,7 +8,7 @@ pub use collect::NumberingSpellings;
 
 use self::key::{Form, Key, Number};
 use crate::expression_uses::{shared_expression_uses, NumberedExpression, OperandUse};
-use feldera_sql_ir::{Circuit, CircuitEditor, Error, ExpressionKind, InnerKind, NodeId};
+use feldera_sql_ir::{Circuit, CircuitEditor, Error, ExpressionKind, Field, InnerKind, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -20,14 +20,41 @@ fn inner(id: NodeId) -> u64 {
     id
 }
 
-/// Apply scalar CSE within each projection after its final field layout is known.
-pub(super) fn share_projection_values(
+/// Optimize a SQL function in the lexical scope of its declared parameters.
+pub(super) fn prepare_function_item(
+    edit: &mut CircuitEditor,
+    root: NodeId,
+    next: &mut u64,
+) -> Result<NodeId, Error> {
+    if edit.node(root)?.class() != "DBSPFunctionItem" {
+        return Ok(root);
+    }
+    let function = edit.node(root)?.edge("function")?;
+    let definition = edit.node(function)?;
+    let Some(body) = definition.field("body").and_then(Field::node_id) else {
+        return Ok(root);
+    };
+    let parameters = definition.edges("parameters")?;
+    let expanded =
+        feldera_sql_expr::simplify_and_expand_casts(edit, edit.expression(body)?, next, None)?;
+    let closure = edit.closure_with_parameters(expanded, &parameters)?;
+    let rewritten = share_closure_values(edit, closure.into(), next)?;
+    let result = edit.node(rewritten)?.edge("body")?;
+    if result == body {
+        return Ok(root);
+    }
+    let function = edit.derive_inner(function, [("body", Field::Reference(result))])?;
+    edit.derive_inner(root, [("function", Field::Reference(function))])
+}
+
+/// Share scalar values within one closure after its parameter types are known.
+pub(super) fn share_closure_values(
     edit: &mut CircuitEditor,
     root: NodeId,
     next: &mut u64,
 ) -> Result<NodeId, Error> {
     let tree = feldera_sql_expr::ensure_expression_tree(edit, root)?;
-    let Some(spellings) = NumberingSpellings::projection(edit.circuit(), tree)? else {
+    let Some(spellings) = NumberingSpellings::standalone(edit.circuit(), tree)? else {
         return Ok(root);
     };
     let crate::LexicalResolution::Bound(references) =

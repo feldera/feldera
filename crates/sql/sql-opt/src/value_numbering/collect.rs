@@ -36,16 +36,16 @@ struct DefinitionSite {
 }
 
 impl NumberingSpellings {
-    /// Supply value-number keys for a standalone scalar projection. An opaque
+    /// Supply value-number keys for a standalone scalar closure. An opaque
     /// call may observe external state, so leave that closure intact.
-    pub(super) fn projection(circuit: &Circuit, root: NodeId) -> Result<Option<Self>, Error> {
+    pub(super) fn standalone(circuit: &Circuit, root: NodeId) -> Result<Option<Self>, Error> {
         let mut result = Self {
             rewrite: true,
             ..Self::default()
         };
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
-            let node = circuit.node(id).expect("projection expression");
+            let node = circuit.node(id).expect("closure expression");
             crate::lexical_scope::push_expression_children(node, &mut pending);
             let Some(&InnerKind::Expression(kind)) = node.inner_kind() else {
                 continue;
@@ -60,7 +60,9 @@ impl NumberingSpellings {
                 | Expr::If
                 | Expr::Some
                 | Expr::IsNull
-                | Expr::RawTuple
+                | Expr::Block
+                | Expr::Return
+                | Expr::Let
                 | Expr::Unwrap
                 | Expr::Array => continue,
                 Expr::Apply => (),
@@ -82,7 +84,8 @@ impl NumberingSpellings {
                     result.paths.insert(inner(id), name.into());
                     continue;
                 }
-                Expr::Tuple => {
+                Expr::RawTuple if node.field("fields").is_some() => continue,
+                Expr::Tuple | Expr::RawTuple => {
                     if node.field("fields").is_none() {
                         result.absent_tuples.insert(inner(id), "None".into());
                     }
