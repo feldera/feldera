@@ -568,6 +568,21 @@ These statements were successfully prepared before reconnecting. Does the table 
         Ok(())
     }
 
+    /// Take the current attempt's rows back out of the shared live count.
+    ///
+    /// `records_written` grows when a statement succeeds inside the open
+    /// transaction, but a transaction that is lost or whose commit fails is
+    /// rolled back, so the rows it counted never reached the table.
+    /// `num_rows` holds only the current attempt's rows, because
+    /// `batch_start_inner` resets it when each attempt begins, so subtracting
+    /// it removes exactly what this attempt added. Rows other workers wrote
+    /// stay counted.
+    fn discard_attempt_rows(&mut self) {
+        self.records_written
+            .fetch_sub(self.num_rows as u64, Ordering::Relaxed);
+        self.num_rows = 0;
+    }
+
     /// Flush remaining buffers, commit the transaction, and return (bytes, rows) written.
     fn batch_end_inner(&mut self) -> Result<(usize, usize), BackoffError> {
         self.flush();
@@ -576,8 +591,8 @@ These statements were successfully prepared before reconnecting. Does the table 
         // report a retryable failure so that the batch is written again.
         if self.transaction_state == TransactionState::Lost {
             self.transaction = None;
+            self.discard_attempt_rows();
             self.num_bytes = 0;
-            self.num_rows = 0;
             return Err(BackoffError::Temporary(anyhow!(
                 "the connection to PostgreSQL dropped before the rows for table {:?} \
                  could be committed",
@@ -610,7 +625,14 @@ These statements were successfully prepared before reconnecting. Does the table 
             )));
         }
 
-        transaction.commit()?;
+        // A failed commit leaves it unknowable whether the server applied the
+        // transaction, and `write_batch` writes the batch again either way,
+        // so the rows this attempt counted are not known to have arrived.
+        // Take them back out of the live count before the attempt is retried.
+        if let Err(e) = transaction.commit() {
+            self.discard_attempt_rows();
+            return Err(BackoffError::from(e));
+        }
 
         let num_bytes = std::mem::take(&mut self.num_bytes);
         let num_rows = std::mem::take(&mut self.num_rows);

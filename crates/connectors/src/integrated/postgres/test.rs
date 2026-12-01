@@ -644,6 +644,20 @@ pub fn reconnect_survives_repeated_drops(engine: &dyn PipelineTestEngine) {
     pg_reconnect_test(engine, "test_pg_reconnect_repeat", 1, 3);
 }
 
+/// The `batch_records_written` gauge counts only the rows of the write attempt
+/// that can still commit.
+///
+/// When the connection drops mid-batch the worker writes the batch again, and
+/// the gauge used to keep the rows of the failed attempt on top of the rows of
+/// the new one, so it reported up to twice the batch size until the batch
+/// ended.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn batch_records_written_stays_within_the_batch_across_a_reconnect(
+    engine: &dyn PipelineTestEngine,
+) {
+    pg_reconnect_progress_test(engine, "test_pg_reconnect_progress", 1, 1);
+}
+
 /// Makes the connector's database refuse new connections, and lets them through
 /// again when dropped.
 ///
@@ -1679,6 +1693,105 @@ fn pg_reconnect_test(engine: &dyn PipelineTestEngine, name: &str, threads: usize
     assert_eq!(
         fatal_error, None,
         "the connector recovered, yet the endpoint is marked as fatally failed"
+    );
+}
+
+/// `pg_reconnect_test` with a sampler on the `batch_records_written` gauge.
+///
+/// The gauge is the connector's live count of the rows it has sent to postgres
+/// in the current batch, and the endpoint resets it at batch boundaries, so
+/// the values it takes while a batch is being written can only be seen by
+/// reading it from another thread while the batch runs. The sampler records
+/// the largest value it sees, and the test asserts it stayed within the batch:
+/// a write attempt that was rolled back must not leave its rows counted on
+/// top of the attempt that replaced it.
+fn pg_reconnect_progress_test(
+    engine: &dyn PipelineTestEngine,
+    name: &str,
+    threads: usize,
+    kills: usize,
+) {
+    let records = 3000 * threads;
+
+    let table_name = unique_pg_name(name);
+    let url = postgres_url();
+    let verify_url = url.clone();
+
+    let mut data: Vec<Value> = random_records(records);
+    for (i, datum) in data.iter_mut().enumerate() {
+        datum["bigint_"] = Value::from(i as i64);
+    }
+    let temp_file = write_records_to_temp_file(&data);
+
+    let config = pg_output_test_config(temp_file.path(), &url, &table_name, threads, Some(records));
+
+    let _table = TempPgTable::new(&table_name, url, true, &None);
+
+    // Build the pipeline before arming the killer, as `pg_reconnect_test`
+    // explains: the connector connects and prepares while the controller is
+    // being constructed.
+    let (controller, _err_receiver) = test_circuit(engine, config);
+
+    let counter = {
+        let status = controller.status();
+        let outputs = status.output_status();
+        outputs
+            .values()
+            .next()
+            .expect("output endpoint")
+            .metrics
+            .batch_records_written
+            .clone()
+            .expect("the postgres output reports batch progress")
+    };
+    let stop_sampling = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler_stop = stop_sampling.clone();
+    let sampler = std::thread::spawn(move || {
+        let mut peak = 0u64;
+        while !sampler_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            peak = peak.max(counter.load(std::sync::atomic::Ordering::Relaxed));
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        peak
+    });
+
+    // The killer is the fault injector, as in `pg_reconnect_test`.
+    let killer_url = verify_url.clone();
+    let killer_table = table_name.clone();
+    let killer =
+        std::thread::spawn(move || terminate_connector_backends(&killer_url, &killer_table, kills));
+
+    controller.start();
+    let landed = killer.join().expect("killer thread panicked");
+
+    // The endpoint reports the batch as processed whether or not it wrote it,
+    // so this settles the test in both outcomes.
+    wait(
+        || pg_total_processed_input_records(&controller) >= records as u64,
+        120_000,
+    )
+    .expect("timeout: connector did not finish handling the input");
+
+    let _ = controller.stop();
+
+    // Sample until the connector's threads are done, so the rewrite of the
+    // batch is covered as well.
+    stop_sampling.store(true, std::sync::atomic::Ordering::Relaxed);
+    let peak = sampler.join().expect("sampler thread panicked");
+
+    assert_eq!(
+        landed, kills,
+        "landed {landed} of {kills} connection drops, so this test proves less than it should"
+    );
+    assert_eq!(
+        pg_row_count(&verify_url, &table_name),
+        records as u64,
+        "rows were lost when the connection dropped"
+    );
+    assert!(
+        peak <= records as u64,
+        "batch_records_written peaked at {peak}, above the {records} records of the batch: \
+         the gauge kept counting rows of a write attempt that was rolled back"
     );
 }
 
