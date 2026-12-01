@@ -686,6 +686,62 @@ fn test_input_queue_before_drained_messages() {
     assert_eq!(take_flushed(&receiver), vec!["m0", "m1", "m2", "m3", "m4"]);
 }
 
+/// The start-up drain of the main queue reads every message in it, even
+/// after an event that is not a message, such as a librdkafka statistics or
+/// log event (issue #8147).
+///
+/// Without the fix in `poll_main`, the drain stops at the first statistics
+/// event, and the messages stay in the main queue.  The reader then buffers
+/// nothing, because it polls the main queue only once per pass and the
+/// statistics events arrive faster than that.  With the default statistics
+/// interval, the same test passes without the fix.
+#[test]
+fn test_input_drain_past_statistics() {
+    init_test_logger();
+
+    let topic = "kafka_drain_past_statistics_ft";
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+
+    let producer = TestProducer::new();
+    for i in 0..5 {
+        producer.send_message(format!("m{i}").as_bytes(), topic, None);
+    }
+
+    // librdkafka fetches into the main queue only if it is fast enough, so
+    // try again until a reader drains at least one message.  Statistics every
+    // 100 ms put statistics events in the main queue among the messages.
+    DELAY_SPLIT.lock().unwrap().insert(topic.into());
+    let mut attempts = 0;
+    let (_endpoint, receiver, reader) = loop {
+        attempts += 1;
+        DRAINED.lock().unwrap().remove(topic);
+        let (endpoint, receiver, reader) =
+            create_reader_config(topic, None, false, json!({"statistics.interval.ms": "100"}));
+        reader.extend();
+        receiver.expect_buffering(5);
+        if DRAINED.lock().unwrap().get(topic).copied().unwrap_or(0) > 0 {
+            break (endpoint, receiver, reader);
+        }
+        assert!(
+            attempts < 10,
+            "no message reached the main queue in {attempts} attempts, so this test checks nothing"
+        );
+    };
+    DELAY_SPLIT.lock().unwrap().remove(topic);
+
+    reader.queue(false);
+    receiver.expect(vec![ConsumerCall::Extended {
+        num_records: 5,
+        metadata: serde_json::to_value(Metadata {
+            offsets: vec![0..5],
+            shard: None,
+            partitions: None,
+        })
+        .unwrap(),
+    }]);
+    assert_eq!(take_flushed(&receiver), vec!["m0", "m1", "m2", "m3", "m4"]);
+}
+
 /// A configured header filter drops non-matching messages before parsing, and
 /// the drop decision is deterministic across replay: a fresh reader replaying
 /// the checkpointed offset range reproduces exactly the admitted records.
