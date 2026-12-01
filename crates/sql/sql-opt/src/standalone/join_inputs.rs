@@ -65,10 +65,24 @@ pub(super) fn fold_indexed_outputs(
 }
 
 pub(super) fn narrow(
-    circuit: Circuit,
+    mut circuit: Circuit,
     next: &mut u64,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, Error> {
+    loop {
+        let (trimmed, upstream_join) = narrow_once(circuit, next, warnings)?;
+        if !upstream_join {
+            return Ok(trimmed);
+        }
+        circuit = trimmed;
+    }
+}
+
+fn narrow_once(
+    circuit: Circuit,
+    next: &mut u64,
+    warnings: &mut Vec<SimplifyWarning>,
+) -> Result<(Circuit, bool), Error> {
     let members = body_members(&circuit)?;
     let mut readers = super::projection_readers(&circuit, &members)?;
     let mut edit = CircuitEditor::new(circuit);
@@ -166,6 +180,15 @@ pub(super) fn narrow(
             last_slot.extend(operators.iter().map(|&op| (op, slot)));
         }
     }
+    // A downstream join can discard fields from an index after its producer
+    // has been visited. Revisit the upstream join only when its index shrank.
+    let upstream_join = last_slot.keys().any(|id| {
+        let index = edit.circuit().node(*id).expect("placed operator");
+        index.operator_kind() == Some(Op::MapIndex)
+            && index.inputs().any(|port| {
+                plain_join(edit.circuit().node(port.operator).and_then(|op| op.operator_kind()))
+            })
+    });
     for body in members.chunk_by(|a, b| a.0 == b.0) {
         if !body.iter().any(|(_, id)| at_slot.contains_key(id)) {
             continue;
@@ -181,7 +204,7 @@ pub(super) fn narrow(
         }
         edit.order_body_operators(body[0].0, &order)?;
     }
-    Ok(edit.finish_forwarding(&forwarded)?.circuit)
+    Ok((edit.finish_forwarding(&forwarded)?.circuit, upstream_join))
 }
 
 fn can_narrow_index(edit: &CircuitEditor, closure: NodeId) -> Result<bool, Error> {

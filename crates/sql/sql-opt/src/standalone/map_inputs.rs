@@ -166,6 +166,18 @@ fn infallible_cast(
     let from = edit.node(source.into())?;
     let to = edit.node(target.into())?;
     match (edit.type_kind(source)?, edit.type_kind(target)?) {
+        (TypeKind::Array, TypeKind::Array) => {
+            let source_args = from.edges("typeArgs")?;
+            let target_args = to.edges("typeArgs")?;
+            let ([source], [target]) = (source_args.as_slice(), target_args.as_slice()) else {
+                return Err(Error::new("ARRAY requires one element type"));
+            };
+            let source = edit.type_id(*source)?;
+            let target = edit.type_id(*target)?;
+            // ARRAY_COMPACT yields present elements. Widening each element
+            // to Some(value) cannot fail or change which rows survive a join.
+            Ok(edit.nullable(target)? && edit.same_type_ignoring_nullability(source, target)?)
+        }
         (TypeKind::Integer, TypeKind::Integer) => crate::lineage::integer_range_contains(to, from),
         (TypeKind::String, TypeKind::String) => Ok(to.data("fixed").and_then(|v| v.as_bool())
             == Some(false)

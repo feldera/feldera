@@ -895,6 +895,54 @@ fn membership_filters_null_keys_before_allocating_the_distinct_trace() {
 }
 
 #[test]
+fn widening_array_element_nullability_prunes_both_joins() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("arrays.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE ledger(k INT, unused_value INT);
+         CREATE TABLE keys(k INT);
+         CREATE TABLE amounts(n INT);
+         CREATE LOCAL VIEW matched AS
+             SELECT ledger.* FROM ledger JOIN keys ON ledger.k = keys.k;
+         CREATE LOCAL VIEW joined AS
+             SELECT m.*, a.items FROM matched m LEFT JOIN
+                 (SELECT ARRAY_COMPACT(ARRAY_AGG(n)) AS items FROM amounts) a ON TRUE;
+         CREATE VIEW result AS SELECT k, COALESCE(items, CAST(NULL AS INT ARRAY)) AS items
+             FROM joined;",
+    )
+    .unwrap();
+    for mode in ["--emit-gen2", "--emit-native-bundle"] {
+        let dir = temp.path().join(mode);
+        let output = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg(mode)
+            .arg(&dir)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let schema = read_json(&dir.join("schema.json"));
+        let ledger = schema["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|table| table["name"] == "ledger")
+            .unwrap();
+        assert_eq!(ledger["fields"][0]["unused"], false);
+        assert_eq!(ledger["fields"][1]["unused"], true);
+        let graph = read_json(&dir.join("dataflow.json"));
+        let ops = graph["mir"].as_object().unwrap();
+        let sink = ops.values().find(|op| op["view"] == "result").unwrap();
+        let reader = &ops[sink["inputs"][0]["node"].as_str().unwrap()];
+        assert_eq!(reader["operation"], "left_join_balanced");
+    }
+}
+
+#[test]
 fn projected_left_join_stores_only_the_columns_needed_for_its_padded_result() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("outer.sql");
