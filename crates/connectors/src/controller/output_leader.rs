@@ -191,6 +191,13 @@ impl CommitLeader {
         }
     }
 
+    /// Reports a long wait every `wait_warning`, instead of every [WAIT_WARNING].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_wait_warning(mut self, wait_warning: Duration) -> Self {
+        self.wait_warning = wait_warning;
+        self
+    }
+
     /// Records `host`'s report of `step`, which is an error if the part failed to write its
     /// output, and waits until the leader finishes the step.  Returns the result of the leader's
     /// commit.

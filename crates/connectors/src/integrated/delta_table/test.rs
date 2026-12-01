@@ -2042,6 +2042,128 @@ pub fn delta_table_output_checkpoint_failure_no_duplicate_commit_test(
     assert_eq!(versions, (0..versions.len() as i64).collect::<Vec<_>>());
 }
 
+/// A batch that the output connector gives up shows in the pipeline's stats until a later batch
+/// commits, and stays out of the table.
+#[engine_test]
+pub fn delta_table_output_reports_a_given_up_batch_test(engine: &dyn PipelineTestEngine) {
+    use feldera_types::adapter_stats::ConnectorHealthStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    if running_as_root() {
+        eprintln!("skipping: root ignores directory permissions");
+        return;
+    }
+    init_logging();
+
+    let table_dir = TempDir::new().unwrap();
+    let table_uri = table_dir.path().display().to_string();
+    let data: Vec<Value> = (0..20).map(delta_test_record).collect();
+    let input_file = NamedTempFile::new().unwrap();
+    let append = |rows: &[Value]| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(input_file.path())
+            .unwrap();
+        file.write_all(
+            render::json_lines(&relation(), updates(&relation(), rows).rows()).as_bytes(),
+        )
+        .unwrap();
+    };
+
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "inputs": {
+            "test_input1": {
+                "stream": "test_input1",
+                "transport": {
+                    "name": "file_input",
+                    "config": { "path": input_file.path(), "follow": true },
+                },
+                "format": { "name": "json", "config": { "update_format": "raw" } }
+            }
+        },
+        "outputs": {
+            "test_output1": {
+                "stream": "test_output1",
+                "transport": {
+                    "name": "delta_table_output",
+                    "config": { "uri": table_uri, "mode": "truncate", "max_retries": 0 },
+                },
+            }
+        }
+    }))
+    .unwrap();
+
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let controller = engine
+        .controller(
+            &keyed(None, false),
+            &config,
+            Box::new({
+                let errors = errors.clone();
+                move |e, _| errors.lock().unwrap().push(e.to_string())
+            }),
+        )
+        .unwrap();
+    let status = || controller.output_endpoint_status("test_output1").unwrap();
+    // Waits until the connector has written, or given up, the output of `n` input rows.
+    let processed = |n| {
+        wait(
+            || status().metrics.total_processed_input_records >= n,
+            default_timeout_ms(),
+        )
+        .unwrap_or_else(|()| panic!("the output of {n} rows did not reach the connector"))
+    };
+
+    // The table exists, and a read-only log makes every commit fail.
+    let log_dir = table_dir.path().join("_delta_log");
+    std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    append(&data[0..10]);
+    controller.start();
+    processed(10);
+    let health = status().health.unwrap();
+    assert!(
+        matches!(health.status, ConnectorHealthStatus::Unhealthy),
+        "{health:?}"
+    );
+    assert!(
+        health
+            .description
+            .as_deref()
+            .is_some_and(|d| d.starts_with("gave up the batch: committing")),
+        "{health:?}"
+    );
+    assert!(
+        errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.contains("committing Delta table transaction failed")),
+        "{errors:?}"
+    );
+
+    std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    append(&data[10..20]);
+    processed(20);
+    let health = status().health.unwrap();
+    assert!(
+        matches!(health.status, ConnectorHealthStatus::Healthy),
+        "{health:?}"
+    );
+    controller.stop().unwrap();
+
+    let table = delta::table_rows(&relation(), &table_uri)
+        .unwrap()
+        .zset()
+        .unwrap();
+    assert_zset_eq(
+        &table,
+        &rows_zset(&relation(), &data[10..20]),
+        "the delta table",
+    );
+}
+
 pub fn init_logging() {
     let _ = tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_test_writer())
