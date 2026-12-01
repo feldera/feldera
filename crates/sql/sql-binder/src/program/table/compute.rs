@@ -464,14 +464,15 @@ pub(super) fn projection(
             } else {
                 "CEIL"
             };
-            super::scalar_call::bind(
+            return super::scalar_call::bind(
                 program,
                 name,
                 &[expr],
                 references,
                 tokens,
                 tokens.coordinates(tokens.literal_span(expression)?)?,
-            )?
+            )
+            .map(|bound| bound.into_field(ordinal, alias));
         }
         Expr::Function(function) => {
             let (name, arguments) = scalar_args(function)?;
@@ -518,14 +519,15 @@ pub(super) fn projection(
                 {
                     return Ok(bound.into_field(ordinal, alias));
                 }
-                super::scalar_call::bind(
+                return super::scalar_call::bind(
                     program,
                     &name,
                     &arguments,
                     references,
                     tokens,
                     tokens.call_position(function.name.span(), enclosing)?,
-                )?
+                )
+                .map(|bound| bound.into_field(ordinal, alias));
             } else if name == "NOW" && arguments.is_empty() {
                 let ty = insert_type(
                     types,

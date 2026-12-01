@@ -38,17 +38,21 @@ pub(in crate::program) fn constant(
         ConstantFolding, ConstantOperand, constant_operand, graph, source::SqlDisplay,
     };
     let fold = matches!(batch, ConstantFolding::Enabled(_));
+    // RexSimplify removes unreachable COALESCE operands before the executor
+    // tries to materialize the projection's constants as one batch.
+    let simplify = program.context.options.language.optimization_level >= 2;
     let mut reduced = false;
-    let (value, pretty, diagnostic) = bind_with(program, args, position, fold, |program, arg| {
-        let checkpoint = graph::ExpressionCheckpoint::new(program);
-        let arg = constant_operand(program, scope, arg, batch)?;
-        reduced |= arg.reduction_changed;
-        Ok((
-            checkpoint.close(program, arg.root)?,
-            arg.display.pretty,
-            arg.display.diagnostic,
-        ))
-    })?;
+    let (value, pretty, diagnostic) =
+        bind_with(program, args, position, simplify, |program, arg| {
+            let checkpoint = graph::ExpressionCheckpoint::new(program);
+            let arg = constant_operand(program, scope, arg, batch)?;
+            reduced |= arg.reduction_changed;
+            Ok((
+                checkpoint.close(program, arg.root)?,
+                arg.display.pretty,
+                arg.display.diagnostic,
+            ))
+        })?;
     let ty = value.ty();
     let reduction_changed = reduced
         || (fold

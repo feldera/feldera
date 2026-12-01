@@ -1,6 +1,10 @@
 use super::{
-    array::ArrayConstructor, array_transform::ArrayCall, computed::Computed, interval_count::cast,
-    literal::ProjectedLiteral, split::SplitCall,
+    array::{ArrayConstructor, EmptyArrayCast},
+    array_transform::ArrayCall,
+    computed::Computed,
+    interval_count::cast,
+    literal::ProjectedLiteral,
+    split::SplitCall,
 };
 use crate::{
     Error,
@@ -23,6 +27,7 @@ pub(crate) enum Field {
     Column(usize),
     Computed(Box<Computed>),
     Array(Box<ArrayConstructor>),
+    EmptyArray(Box<EmptyArrayCast>),
     Split(Box<SplitCall>),
     ArrayTransform(Box<ArrayCall>),
     Literal(Box<ProjectedLiteral>),
@@ -74,6 +79,9 @@ impl Field {
                 }
                 if let Some(call) = ArrayCall::resolve(program, expr)? {
                     return Ok(Self::ArrayTransform(Box::new(call)));
+                }
+                if let Some(cast) = EmptyArrayCast::resolve(program, id)? {
+                    return Ok(Self::EmptyArray(Box::new(cast)));
                 }
                 if graph.operator_objects[object.0 as usize] == OperatorObject::array_constructor()
                 {
@@ -139,6 +147,7 @@ impl Field {
             Self::Computed(call) => call.digest(),
             Self::ArrayTransform(call) => call.digest(),
             Self::Array(array) => array.digest.clone(),
+            Self::EmptyArray(cast) => cast.digest.clone(),
             Self::Split(call) => call.digest(),
             Self::Literal(value) => value.digest.clone(),
             Self::NullableLiteral(value) => value.cast_digest(),
@@ -151,6 +160,7 @@ impl Field {
             Self::Computed(call) => call.sql(&|index, _| column_name(schema, index).map(quote))?,
             Self::ArrayTransform(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Array(array) => array.sql(&|i, _| column_name(schema, i).map(quote))?,
+            Self::EmptyArray(cast) => cast.sql.clone(),
             Self::Split(call) => call.sql(|i| column_name(schema, i).map(quote))?,
             Self::Literal(value) => value.sql(),
             Self::NullableLiteral(value) => value.cast_sql(),
@@ -173,6 +183,7 @@ impl Field {
             Self::Computed(call) => call.lower(ids, parameter),
             Self::ArrayTransform(call) => call.lower(ids, parameter),
             Self::Array(array) => array.lower(ids, parameter),
+            Self::EmptyArray(cast) => Ok(cast.lower(ids)),
             Self::Split(call) => call.lower(ids, parameter),
             Self::Literal(value) => value.lower(ids),
             Self::NullableLiteral(value) => {

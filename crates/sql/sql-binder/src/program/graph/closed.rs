@@ -105,6 +105,29 @@ impl ExpressionCheckpoint {
 }
 
 impl ProjectValue {
+    /// Rex can keep a typed empty array in a runtime expression, but cannot
+    /// materialize it as a literal during projection-wide constant folding.
+    pub(in crate::program) fn contains_empty_array_cast(&self) -> bool {
+        match self {
+            Self::Constant(scalar) => {
+                let Some(("SqlStdOperatorTable.CAST", [arg])) = scalar.builtin(scalar.root) else {
+                    return false;
+                };
+                matches!(
+                    scalar.builtin(*arg),
+                    Some(("SqlLibraryOperators.ARRAY", []))
+                )
+            }
+            Self::Call { arguments, .. } | Self::Function { arguments, .. } => {
+                arguments.iter().any(|arg| {
+                    matches!(arg,
+                    TableOperand::Computed(value) if value.contains_empty_array_cast())
+                })
+            }
+            _ => false,
+        }
+    }
+
     pub(in crate::program) fn simplify_literal_casts(&mut self) -> bool {
         match self {
             Self::Constant(scalar) => ClosedScalar::simplify_casts(scalar),
@@ -134,6 +157,20 @@ impl ProjectValue {
 }
 
 impl ClosedScalar {
+    fn builtin(&self, id: ExprId) -> Option<(&str, &[ExprId])> {
+        let ObjectKind::Call {
+            operator,
+            arguments,
+        } = &self.expressions[id.0 as usize].kind
+        else {
+            return None;
+        };
+        let OperatorObject::Builtin { key, .. } = &self.operators[operator.0 as usize].1 else {
+            return None;
+        };
+        Some((key, arguments))
+    }
+
     /// RexSimplify rebuilds casts of literals when a CASE rewrite keeps the
     /// converted value. Preserve positions on runtime calls and their inputs.
     fn simplify_casts(scalar: &mut Rc<Self>) -> bool {

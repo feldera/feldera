@@ -1518,6 +1518,64 @@ fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
 }
 
 #[test]
+fn empty_array_materialization_preserves_sibling_calls_in_the_projection() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("array.sql");
+    let array = "CAST(ARRAY() AS BIGINT ARRAY)";
+    let compact = format!("ARRAY_COMPACT(COALESCE(ARRAY[12345678901], {array}))");
+    let nullable = "CASE WHEN id IS NULL THEN NULL ELSE ARRAY[id] END";
+    let fallback = format!("ARRAY_COMPACT(COALESCE({nullable}, {array}))");
+    for (index, (fields, warns)) in [
+        (format!("{compact} AS xs, {array} AS ys"), true),
+        (format!("{compact} AS xs, {fallback} AS ys"), true),
+        (format!("ARRAY_EXCEPT({compact}, {fallback}) AS xs"), true),
+        (
+            format!("ARRAY_EXCEPT({compact}, COALESCE(ARRAY[id], {array})) AS xs"),
+            false,
+        ),
+        (
+            format!("{compact} AS xs, COALESCE({nullable}, ARRAY[2]) AS ys"),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(
+            &sql,
+            format!("CREATE TABLE t(id BIGINT);\nCREATE VIEW v AS SELECT {fields} FROM t;"),
+        )
+        .unwrap();
+        let artifacts = temp.path().join(index.to_string());
+        let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&artifacts)
+            .arg(&sql)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let diagnostics = read_json(&artifacts.join("diagnostics.json"));
+        let messages: Vec<_> = diagnostics
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["error_type"] == "unnecessary function call")
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        let expected = "ARRAY_COMPACT(ARRAY[12345678901])#2: no null elements in the array";
+        assert_eq!(
+            messages,
+            if warns { vec![expected] } else { vec![] },
+            "{fields}"
+        );
+    }
+}
+
+#[test]
 fn ranking_reuses_a_computed_clock_key_and_its_sql_position() {
     let temp = tempfile::tempdir().unwrap();
     let key = "CASE WHEN ts <= NOW() THEN ts ELSE CAST(NULL AS TIMESTAMP) END";

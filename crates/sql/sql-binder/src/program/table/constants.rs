@@ -150,6 +150,9 @@ pub(super) fn reduce_after_filter(
     fields: &mut [Projection],
     predicate: Option<&filter::Predicate>,
 ) -> Changes {
+    for field in &mut *fields {
+        field.evaluation_failed |= field.value.contains_empty_array_cast();
+    }
     let fixed = fixed_column(types, predicate);
     if fixed.is_none() && !fields.iter().any(|f| f.evaluation_failed) {
         return Changes::default();

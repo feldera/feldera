@@ -1,5 +1,7 @@
 //! Scalar functions whose result depends on the types of their row operands.
-use super::{ColumnReferences, DeclarationTokens, ProjectValue, bind_operand};
+use super::{
+    ColumnReferences, DeclarationTokens, ProjectValue, ProjectionExpression, bind_operand,
+};
 use crate::{
     Expr, Failure,
     frel::CALCITE,
@@ -20,12 +22,17 @@ pub(super) fn bind(
     scope: ColumnReferences,
     tokens: &DeclarationTokens,
     position: Coordinates,
-) -> Result<(ProjectValue, String, String), Failure> {
+) -> Result<ProjectionExpression, Failure> {
     let mut values = Vec::with_capacity(args.len());
+    let mut before = Vec::with_capacity(args.len());
+    let mut failed = false;
     let mut pretty = Vec::with_capacity(args.len());
     let mut diagnostic = Vec::with_capacity(args.len());
     for arg in args {
-        let (value, sql, diag) = bind_operand(program, arg, scope, tokens)?.expression;
+        let bound = bind_operand(program, arg, scope, tokens)?;
+        failed |= bound.evaluation_failed;
+        before.push(bound.before_evaluation);
+        let (value, sql, diag) = bound.expression;
         values.push(value);
         pretty.push(sql);
         diagnostic.push(diag);
@@ -113,26 +120,49 @@ pub(super) fn bind(
     };
     let decimal = matches!(result.kind, TypeKind::Decimal { .. });
     let position = ObjectPosition::user(position);
-    let call = ProjectValue::Call {
-        registry: array.map_or(CALCITE, |op| op.registry),
-        key,
-        arguments: values.into_iter().map(Into::into).collect(),
-        ty: insert_type(types, result),
-        position: position.clone(),
-    };
-    let value = if decimal {
-        call.annotate_decimal(position)
-    } else {
-        call
-    };
-    let diag = format!("{name}({})", diagnostic.join(", "));
-    Ok((
-        value,
-        format!("{name}({})", pretty.join(", ")),
-        if parentheses {
-            format!("({diag})")
+    let ty = insert_type(types, result);
+    let call = |values: Vec<ProjectValue>| {
+        let call = ProjectValue::Call {
+            registry: array.map_or(CALCITE, |op| op.registry),
+            key,
+            arguments: values.into_iter().map(Into::into).collect(),
+            ty,
+            position: position.clone(),
+        };
+        if decimal {
+            call.annotate_decimal(position.clone())
         } else {
-            diag
-        },
-    ))
+            call
+        }
+    };
+    let original = before.iter().any(Option::is_some).then(|| {
+        call(
+            before
+                .into_iter()
+                .zip(&values)
+                .map(|(old, current)| old.unwrap_or_else(|| current.clone()))
+                .collect(),
+        )
+    });
+    failed |= program.context.options.language.optimization_level >= 2
+        && values.iter().any(ProjectValue::contains_empty_array_cast);
+    let diag = format!("{name}({})", diagnostic.join(", "));
+    let (value, before_evaluation) = match original {
+        Some(value) if failed => (value, None),
+        before => (call(values), before),
+    };
+    Ok(ProjectionExpression {
+        reduced: before_evaluation.is_some(),
+        before_evaluation,
+        evaluation_failed: failed,
+        expression: (
+            value,
+            format!("{name}({})", pretty.join(", ")),
+            if parentheses {
+                format!("({diag})")
+            } else {
+                diag
+            },
+        ),
+    })
 }
