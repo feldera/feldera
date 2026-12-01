@@ -11,7 +11,7 @@ mod unix {
     use dbsp::utils::Tup2;
     use dbsp::{DBSPHandle, Runtime};
     use feldera_types::config::{
-        FileBackendConfig, StorageBackendConfig, StorageCacheConfig, StorageConfig, StorageOptions,
+        StorageBackendConfig, StorageCacheConfig, StorageConfig, StorageOptions,
     };
     use feldera_types::size::ConfigSize;
 
@@ -24,7 +24,7 @@ mod unix {
                 },
                 StorageOptions {
                     min_spill_size: Some(ConfigSize::ZERO),
-                    backend: StorageBackendConfig::File(Box::new(FileBackendConfig::default())),
+                    backend: StorageBackendConfig::File(Box::default()),
                     ..StorageOptions::default()
                 },
             )?));
@@ -64,7 +64,7 @@ mod unix {
         fs::create_dir(&unreadable_dir).unwrap();
         let mut permissions = fs::metadata(&unreadable_dir).unwrap().permissions();
         let original_mode = permissions.mode();
-        permissions.set_mode(0);
+        permissions.set_mode(0o0);
         fs::set_permissions(&unreadable_dir, permissions).unwrap();
         if fs::read_dir(&unreadable_dir).is_ok() {
             // Root (CAP_DAC_OVERRIDE) can read a mode-0 directory, so this test
