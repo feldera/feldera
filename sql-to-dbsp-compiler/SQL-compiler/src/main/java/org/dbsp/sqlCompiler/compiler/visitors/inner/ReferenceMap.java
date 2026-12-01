@@ -12,7 +12,7 @@ import java.util.Map;
 
 /** Maps (variable) names to their declarations. */
 public class ReferenceMap {
-    final Map<DBSPVariablePath, IDBSPDeclaration> declarations;
+    Map<DBSPVariablePath, IDBSPDeclaration> declarations;
 
     public ReferenceMap() {
         this.declarations = new HashMap<>();
@@ -45,7 +45,7 @@ public class ReferenceMap {
     }
 
     public void clear() {
-        this.declarations.clear();
+        this.declarations = new HashMap<>();
     }
 
     @Override
