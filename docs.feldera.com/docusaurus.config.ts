@@ -169,8 +169,9 @@ const config: Config = {
             // The request body schema and the code samples already show the payload.
             hideRequestPayloadSample: true,
             // Height of the sticky site navbar (--ifm-navbar-height). The default selector
-            // "nav.navbar" resolves to 0 during the server render, so the highlight in the
-            // sidebar lagged one endpoint behind the page.
+            // "nav.navbar" resolves to 0 during the server render. With 0, the sidebar starts
+            // under the navbar, and after a sidebar click or a link to an endpoint, the URL hash
+            // names the endpoint before it.
             scrollYOffset: 64,
           },
         },
