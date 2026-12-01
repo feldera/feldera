@@ -1,5 +1,6 @@
 //! Bind ROW_NUMBER against its input row. Computed sort keys are projected
 //! before the window and removed from the visible SELECT list afterwards.
+mod keys;
 use super::{
     BoundQuery, ColumnReferences, DeclarationTokens, Failure, Program, ProjectInput, ProjectValue,
     ProjectionExpression, TableColumn, bind_operand, bind_projection, filter, identity_projection,
@@ -29,6 +30,7 @@ pub(super) enum Input<'a> {
         relation: u32,
         qualifier: &'a str,
         from: super::QueryText,
+        history: &'a mut super::subquery::ProjectionHistory,
     },
 }
 
@@ -76,8 +78,9 @@ impl<'a> RowNumber<'a> {
         program: &mut Program,
         select: &Select,
         tokens: &DeclarationTokens,
-        input: Input,
+        mut input: Input,
         columns: &[TableColumn],
+        context: &mut super::QueryContext,
     ) -> Result<BoundQuery, Failure> {
         if select.distinct.is_some()
             || !matches!(&select.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty())
@@ -217,6 +220,7 @@ impl<'a> RowNumber<'a> {
                 )?);
             }
         }
+        keys::reuse_selected(&mut inputs, &mut fields, columns.len(), &mut outputs);
         let scan_row = match &input {
             Input::Table { .. } => graph::insert_row_fields(
                 program,
@@ -255,13 +259,7 @@ impl<'a> RowNumber<'a> {
                 }
             }
         };
-        if fields.len() != columns.len() {
-            let row = projected_row(program, &fields);
-            relation = graph::append_project_on(program, relation, scan_row, row, &inputs);
-        }
-        fields.push((rank_name.expect("bound window output"), rank));
-        let row = projected_row(program, &fields);
-        let group = WindowGroup {
+        let mut group = WindowGroup {
             keys,
             collation,
             calls: 1,
@@ -270,6 +268,35 @@ impl<'a> RowNumber<'a> {
             upper: WindowBound::CurrentRow,
             exclusion: WindowExclusion::ExcludeNoOther,
         };
+        if fields.len() != columns.len() {
+            let row = projected_row(program, &fields);
+            let owns_projection = if let Input::Derived { history, .. } = &mut input
+                && keys::can_merge(program, relation, &mut inputs[columns.len()..])
+            {
+                // Compute the sort keys alongside the derived columns. In particular,
+                // every expression in this projection observes the same clock row.
+                let producer = relation;
+                relation = super::subquery::merge_projection(
+                    program, relation, row, &inputs, context, history,
+                )?;
+                relation == producer
+            } else {
+                relation = graph::append_project_on(program, relation, scan_row, row, &inputs);
+                true
+            };
+            if owns_projection {
+                context.pruned_projects |= keys::narrow(
+                    program,
+                    relation,
+                    columns.len(),
+                    &mut fields,
+                    &mut group,
+                    &mut outputs,
+                );
+            }
+        }
+        fields.push((rank_name.expect("bound window output"), rank));
+        let row = projected_row(program, &fields);
         let position = ObjectPosition::user(tokens.call_position(self.function.name.span(), 0)?);
         relation = graph::append_row_number(program, relation, row, rank, group, position)?;
         let output: Vec<_> = outputs

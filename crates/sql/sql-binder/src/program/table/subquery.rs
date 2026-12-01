@@ -175,8 +175,9 @@ pub(super) fn project(
             relation: root,
             qualifier,
             from,
+            history: &mut query.projection_history,
         };
-        let mut ranked = window.bind(program, select, tokens, input, &columns)?;
+        let mut ranked = window.bind(program, select, tokens, input, &columns, context)?;
         ranked.warnings.append(&mut query.warnings);
         *query = ranked;
         return Ok(());

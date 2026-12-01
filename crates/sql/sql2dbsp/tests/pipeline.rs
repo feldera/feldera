@@ -1518,6 +1518,68 @@ fn standalone_schemas_preserve_keys_predicates_and_aggregate_reads() {
 }
 
 #[test]
+fn ranking_reuses_a_computed_clock_key_and_its_sql_position() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = "CASE WHEN ts <= NOW() THEN ts ELSE CAST(NULL AS TIMESTAMP) END";
+    let table = "CREATE TABLE t(k INT, ts TIMESTAMP, d INT);";
+    let cases = [
+        (
+            format!(
+                "SELECT k, {key} AS measured, ROW_NUMBER() OVER (PARTITION BY k ORDER BY {key} DESC,d) AS n FROM t"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "SELECT k, measured, ROW_NUMBER() OVER (PARTITION BY k ORDER BY {key} DESC,d) AS n FROM (SELECT k,d,ts,{key} AS measured FROM t) sub"
+            ),
+            true,
+        ),
+    ];
+    for (i, (ranked, derived)) in cases.into_iter().enumerate() {
+        let sql = format!("{table}\nCREATE VIEW v AS SELECT * FROM ({ranked}) q WHERE n=1;");
+        let path = temp.path().join("rank.sql");
+        fs::write(&path, &sql).unwrap();
+        let artifacts = temp.path().join(i.to_string());
+        let output = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+            .arg("--emit-gen2")
+            .arg(&artifacts)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diagnostics = read_json(&artifacts.join("diagnostics.json"));
+        let [warning] = diagnostics.as_array().unwrap().as_slice() else {
+            panic!("expected one clock warning: {diagnostics}");
+        };
+        let line = sql.lines().nth(1).unwrap();
+        let offset = if derived {
+            line.rfind("NOW()")
+        } else {
+            line.find("NOW()")
+        }
+        .unwrap();
+        assert_eq!(warning["error_type"], "Inefficient pattern");
+        assert_eq!(warning["start_column"], offset + 1);
+        let report = read_json(&artifacts.join("dataflow.json"));
+        let operations = report["mir"].as_object().unwrap();
+        for name in ["topK", "join_index_balanced"] {
+            assert_eq!(
+                operations
+                    .values()
+                    .filter(|op| op["operation"] == name)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
 fn ranking_keeps_sort_columns_in_the_index_and_only_emits_requested_values() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("rank.sql");

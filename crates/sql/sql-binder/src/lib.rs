@@ -1677,7 +1677,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(group.keys, [0]);
-        assert_eq!(group.collation[0].field, 2);
+        // The window receives g and its computed key. The projection reads ts.
+        assert_eq!(group.collation[0].field, 1);
     }
 
     #[test]

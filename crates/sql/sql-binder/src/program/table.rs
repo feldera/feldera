@@ -660,6 +660,7 @@ fn bind_select(
                 schema,
             },
             columns,
+            names,
         );
     }
     let copied_select = super::literal::has_supplementary_string(select);
