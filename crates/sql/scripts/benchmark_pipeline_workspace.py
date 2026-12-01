@@ -84,6 +84,44 @@ def compare_plans(trial, candidate, reports):
     return comparison
 
 
+def compare_outputs(args, trial, candidate, schemas, builds, steps):
+    reports = trial / ("cranelift/bundle" if candidate == "cranelift" else "rust/rust")
+    plans = compare_plans(trial, candidate, reports)
+    differences = {}
+    try:
+        compare_diagnostics(trial / "java/diagnostics.json", reports / "diagnostics.json", replay_diagnostic)
+    except ValueError as error:
+        differences["diagnostics"] = str(error)
+    if candidate == "rust" and builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
+        differences["runtime_dependencies"] = "Runtime package versions or features differ"
+    if schemas["java"] != schemas[candidate]:
+        differences["schema"] = "Public schemas differ"
+    if args.require_matching_dataflow and not plans["dataflow_equal"]:
+        differences["dataflow"] = plans["first_difference"]
+    # Preserve each compiler's replay evidence even when its schema or warnings differ.
+    # A replay uses that compiler's own schema to decode its connector records.
+    comparison = {"differences": differences, "replays": {}}
+    comparison_path = trial / "comparison.json"
+    write_record(comparison_path, comparison)
+    transcripts = {}
+    for side in builds:
+        try:
+            rows = observations(args, trial, side, builds[side], schemas[side], steps)
+            transcripts[side] = record_json(rows)
+            comparison["replays"][side] = {"transactions": len(rows)}
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            differences[f"{side}_replay"] = str(error)
+        write_record(comparison_path, comparison)
+    if len(transcripts) == 2:
+        comparison["runtime_output_equal"] = transcripts["java"] == transcripts[candidate]
+        if not comparison["runtime_output_equal"]:
+            differences["runtime_output"] = "Output changes differ"
+        write_record(comparison_path, comparison)
+    if differences:
+        raise ValueError(f"Pipeline comparison failed ({', '.join(differences)}). See {comparison_path}")
+    return plans
+
+
 def benchmark(args):
     if args.pairs < 1:
         raise ValueError("--pairs must be positive")
@@ -126,18 +164,7 @@ def benchmark(args):
         for side in order:
             builds[side], schemas[side] = measure(args, side, trial)
         result = {"order": order, "builds": builds}
-        reports = trial / ("cranelift/bundle" if native else "rust/rust")
-        result["plans"] = compare_plans(trial, candidate, reports)
-        compare_diagnostics(trial / "java/diagnostics.json", reports / "diagnostics.json", replay_diagnostic)
-        if not native and builds["java"]["runtime_dependencies_sha256"] != builds["rust"]["runtime_dependencies_sha256"]:
-            raise ValueError(f"Runtime package versions or features differ. See {trial}")
-        if schemas["java"] != schemas[candidate]:
-            raise ValueError(f"Public schemas differ. See {trial}")
-        transcripts = [observations(args, trial, side, builds[side], schemas[side], steps) for side in order]
-        if record_json(transcripts[0]) != record_json(transcripts[1]):
-            raise ValueError(f"Runtime output differs. See {trial}")
-        if args.require_matching_dataflow and not result["plans"]["dataflow_equal"]:
-            raise ValueError(f"Profiler graphs differ. See {trial / 'plan-comparison.json'}")
+        result["plans"] = compare_outputs(args, trial, candidate, schemas, builds, steps)
         records.append(result)
         write_record(trial / "verified.json", records[-1])
     write_record(args.output / "complete.json", records)

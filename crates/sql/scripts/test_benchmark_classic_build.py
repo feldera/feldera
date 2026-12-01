@@ -1,12 +1,33 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from benchmark_classic_build import build
+from benchmark_pipeline_workspace import compare_outputs
 
 
 class ClassicWorkspaceBuild(unittest.TestCase):
+    def test_metadata_difference_still_compares_both_runtime_outputs(self):
+        with TemporaryDirectory() as temp:
+            trial = Path(temp)
+            for directory in [trial / "java", trial / "rust/rust"]:
+                directory.mkdir(parents=True)
+                (directory / "dataflow.json").write_text('{"mir":{}}')
+                (directory / "diagnostics.json").write_text("[]")
+            builds = {side: {"runtime_dependencies_sha256": "same"} for side in ("java", "rust")}
+            rows = [{"v": [{"insert": {"i": 1}}]}]
+            with patch("benchmark_pipeline_workspace.observations", return_value=rows) as replay:
+                with self.assertRaisesRegex(ValueError, "schema"):
+                    compare_outputs(SimpleNamespace(require_matching_dataflow=True), trial, "rust",
+                                    {"java": {"unused": True}, "rust": {"unused": False}}, builds, [])
+            self.assertEqual([call.args[2] for call in replay.call_args_list], ["java", "rust"])
+            result = json.loads((trial / "comparison.json").read_bytes())
+            self.assertEqual(set(result["differences"]), {"schema"})
+            self.assertTrue(result["runtime_output_equal"])
+
     def test_final_link_builds_every_generated_crate(self):
         for orphan in [False, True]:
             with self.subTest(orphan=orphan), TemporaryDirectory() as temp:
