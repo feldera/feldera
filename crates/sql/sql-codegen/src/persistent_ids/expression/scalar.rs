@@ -1,8 +1,49 @@
 //! Exact spelling of scalar expressions inside persistent-ID closures.
-use super::{field, newline, render as expression, text, FieldUse, Printer};
+use super::{FieldUse, Printer, field, newline, render as expression, text};
 use crate::expression::{quoted_literal, runtime_name, scalar_cast};
 use feldera_sql_ir::{CircuitEditor, Error, ExpressionKind as Expr, Node, TypeKind};
 use std::fmt::Write;
+
+pub(super) fn floating_literal(
+    edit: &CircuitEditor,
+    node: &Node,
+    kind: Expr,
+    out: &mut String,
+) -> Result<bool, Error> {
+    use feldera_sql_ir::numeric_text::floating_text;
+
+    let ty = node.edge("type")?;
+    let Some(bits) = node.data("value") else {
+        out.push_str(&Printer::new(edit.circuit()).null_literal(ty)?);
+        return Ok(true);
+    };
+    let bits = bits
+        .as_i64()
+        .or_else(|| bits.as_str()?.parse().ok())
+        .ok_or_else(|| Error::new("invalid floating-point literal bits"))?;
+    let (width, bits, value) = if kind == Expr::DoubleLiteral {
+        (64, bits as u64, floating_text(f64::from_bits(bits as u64)))
+    } else {
+        let bits = bits as u32;
+        (32, u64::from(bits), floating_text(f32::from_bits(bits)))
+    };
+    let nullable = edit.nullable(edit.type_id(ty)?)?;
+    if nullable {
+        out.push_str("Some(");
+    }
+    write!(out, "F{width}::new(f{width}::from_bits({bits}u{width}))").unwrap();
+    if nullable {
+        out.push(')');
+    }
+    match value.as_str() {
+        "NaN" => write!(out, "/*std::f{width}::NAN*/"),
+        "Infinity" => write!(out, "/*std::f{width}::INFINITY*/"),
+        "-Infinity" => write!(out, "/*std::f{width}::NEG_INFINITY*/"),
+        _ => write!(out, "/*{value}*/"),
+    }
+    .unwrap();
+    Ok(true)
+}
 
 /// The reference printer borrows an indexed array, including when a nullable
 /// enclosing row must first be projected into an optional array.
@@ -137,6 +178,8 @@ pub(super) fn render(
                 "COALESCE"
                     | "ARRAY_CONVERT"
                     | "IS_DISTINCT"
+                    | "MAX_NULL_WINS"
+                    | "CONCAT"
                     | "EQ"
                     | "NEQ"
                     | "GT"
@@ -150,6 +193,7 @@ pub(super) fn render(
                     | "MUL"
                     | "MUL_INTERVAL"
                     | "DIV"
+                    | "DIV_INTERVAL"
                     | "MOD"
                     | "AGG_MIN"
                     | "AGG_MAX"
@@ -209,7 +253,7 @@ pub(super) fn render(
                     crate::expression::indicator(edit.circuit(), node.edge("type")?)?
                 )
                 .unwrap(),
-                op @ ("IS_TRUE" | "IS_NOT_TRUE" | "IS_FALSE" | "IS_NOT_FALSE") => {
+                op @ ("NEG" | "IS_TRUE" | "IS_NOT_TRUE" | "IS_FALSE" | "IS_NOT_FALSE") => {
                     let operand = runtime_name(edit.circuit(), input_type("source")?.into())?;
                     write!(out, "{}_{operand}_(", op.to_ascii_lowercase()).unwrap();
                 }

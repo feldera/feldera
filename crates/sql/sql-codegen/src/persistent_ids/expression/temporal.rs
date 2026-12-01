@@ -30,10 +30,22 @@ pub(super) fn render(
     }
 
     let ty = node.edge("type")?;
-    let units = (kind == Expr::ShortIntervalLiteral)
+    let units = matches!(kind, Expr::ShortIntervalLiteral | Expr::LongIntervalLiteral)
         .then(|| text(edit.node(ty)?, "units"))
         .transpose()?;
-    let Some(micros) = literal_micros(node)? else {
+    let value = if kind == Expr::LongIntervalLiteral {
+        node.data("value")
+            .map(|months| {
+                months
+                    .as_i64()
+                    .or_else(|| months.as_str()?.parse().ok())
+                    .ok_or_else(|| Error::new("invalid interval month count"))
+            })
+            .transpose()?
+    } else {
+        literal_micros(node)?
+    };
+    let Some(value) = value else {
         out.push_str(&printer.null_literal(ty)?);
         if let Some(units) = units {
             interval_comment(out, units);
@@ -45,16 +57,25 @@ pub(super) fn render(
         out.push_str("Some(");
     }
     if let Some(units) = units {
-        write!(out, "ShortInterval::from_microseconds({micros})").unwrap();
-        let implied = [(86_400, "DAYS"), (3_600, "HOURS"), (60, "MINUTES")]
-            .into_iter()
-            .find(|(seconds, _)| micros % (seconds * 1_000_000) == 0)
-            .map_or("SECONDS", |(_, unit)| unit);
+        let implied = if kind == Expr::LongIntervalLiteral {
+            write!(out, "LongInterval::from_months({value})").unwrap();
+            if value % 12 == 0 {
+                "YEARS"
+            } else {
+                "MONTHS"
+            }
+        } else {
+            write!(out, "ShortInterval::from_microseconds({value})").unwrap();
+            [(86_400, "DAYS"), (3_600, "HOURS"), (60, "MINUTES")]
+                .into_iter()
+                .find(|(seconds, _)| value % (seconds * 1_000_000) == 0)
+                .map_or("SECONDS", |(_, unit)| unit)
+        };
         if units != implied {
             interval_comment(out, units);
         }
     } else {
-        let Some(time) = DateTime::from_timestamp_micros(micros) else {
+        let Some(time) = DateTime::from_timestamp_micros(value) else {
             return Ok(false);
         };
         if !(1..=9999).contains(&time.year()) {
@@ -62,7 +83,7 @@ pub(super) fn render(
         }
         let stamp = time.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
         let stamp = stamp.trim_end_matches('0').trim_end_matches('.');
-        write!(out, "Timestamp::from_microseconds({micros}/*{stamp}*/)").unwrap();
+        write!(out, "Timestamp::from_microseconds({value}/*{stamp}*/)").unwrap();
     }
     if nullable {
         out.push(')');

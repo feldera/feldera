@@ -114,8 +114,10 @@ impl Printer<'_> {
                         argument_suffix(left_ty)?,
                         argument_suffix(right_ty)?
                     )
-                } else {
+                } else if matches!(opcode, "ADD" | "SUB" | "MUL" | "DIV" | "MOD") {
                     format!("{stem}_{l}_{r}{}", decimal_args([left_ty, right_ty, ty])?)
+                } else {
+                    format!("{stem}_{l}_{r}")
                 }
             }
         })

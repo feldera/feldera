@@ -386,7 +386,7 @@ impl Arithmetic<'_, '_> {
                     | TypeKind::Float { .. }
             )
         };
-        let interval_product =
+        let interval_and_number =
             |a: &TypeKind, b: &TypeKind| matches!(a, TypeKind::Interval { .. }) && numeric(b);
         let temporal = match symbol {
             "+" => left_type
@@ -403,12 +403,17 @@ impl Arithmetic<'_, '_> {
                 .kind
                 .datetime_interval_result(&right_type.kind)
                 .map(|kind| ("SqlStdOperatorTable.MINUS_DATE", kind, false)),
-            "*" if interval_product(&left_type.kind, &right_type.kind) => Some((
+            "/" if interval_and_number(&left_type.kind, &right_type.kind) => Some((
+                "SqlStdOperatorTable.CHECKED_DIVIDE",
+                left_type.kind.clone(),
+                false,
+            )),
+            "*" if interval_and_number(&left_type.kind, &right_type.kind) => Some((
                 "SqlStdOperatorTable.CHECKED_MULTIPLY",
                 left_type.kind.clone(),
                 false,
             )),
-            "*" if interval_product(&right_type.kind, &left_type.kind) => Some((
+            "*" if interval_and_number(&right_type.kind, &left_type.kind) => Some((
                 "SqlStdOperatorTable.CHECKED_MULTIPLY",
                 right_type.kind.clone(),
                 false,

@@ -287,8 +287,14 @@ pub(super) fn render(
                 out.push_str(aggregation);
             }
         }
-        Expr::TimeAddSub | Expr::TimestampLiteral | Expr::ShortIntervalLiteral => {
+        Expr::TimeAddSub
+        | Expr::TimestampLiteral
+        | Expr::ShortIntervalLiteral
+        | Expr::LongIntervalLiteral => {
             return temporal::render(edit, node, kind, depth, out);
+        }
+        Expr::DoubleLiteral | Expr::RealLiteral => {
+            return scalar::floating_literal(edit, node, kind, out);
         }
         Expr::Binary
         | Expr::ConditionalIncrement

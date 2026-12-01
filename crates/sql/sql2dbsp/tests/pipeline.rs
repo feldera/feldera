@@ -1435,6 +1435,30 @@ fn scalar_projection_stream_ids_match_the_reference() {
     // Each ID comes from the map closure in the direct incremental Java circuit.
     let cases = [
         (
+            "CREATE TABLE t(a VARCHAR, b VARCHAR, i INT, j INT); CREATE VIEW v AS SELECT a || b AS value_str, -i AS minus_i, GREATEST(i,j) AS best FROM t;",
+            "0102f7449a8773a82f7c2c6bbe53ddbc5484759dba8be44990d9f1a4e6b0e914",
+        ),
+        (
+            "CREATE TABLE t(i INT); CREATE VIEW v AS SELECT i, CAST(1.5 AS REAL) AS f, CAST(-1.25 AS DOUBLE) AS d FROM t;",
+            "216ea76ac9b9fdf6e5736736d385695b7b9020e693f2fe6885d2bbd87a4e33dc",
+        ),
+        (
+            "CREATE TABLE t(d DOUBLE); CREATE VIEW v AS SELECT d, CAST('NaN' AS DOUBLE) AS n, CAST('-Infinity' AS REAL) AS m FROM t;",
+            "f0b35d92c04b668e12ad773643980dd97b45ff398414f81fbdbc145d66e91d2f",
+        ),
+        (
+            "CREATE TABLE t(d DATE); CREATE VIEW v AS SELECT d + INTERVAL '12' MONTH AS x FROM t;",
+            "f53225695e90d25baec1142caf0396221c611987949f1ab071901a7f93422ff0",
+        ),
+        (
+            "CREATE TABLE t(i INT, d DATE); CREATE VIEW v AS SELECT d + INTERVAL '6' MONTH / i AS x FROM t;",
+            "a61050016e04064d06a234394129658a3173f341de76589b6ced86aa1ba3a6e0",
+        ),
+        (
+            "CREATE TABLE t(i INT, ts TIMESTAMP); CREATE VIEW v AS SELECT ts + INTERVAL '1' DAY / i AS x FROM t;",
+            "666482c69282297254f5ffcd517a5ea3e4d8d4197bc89e32e309dba1a88e29ee",
+        ),
+        (
             "CREATE TABLE t(a INT, b INT NOT NULL); CREATE VIEW v AS SELECT a IS DISTINCT FROM b AS x FROM t;",
             "dcc920de6be0d4796e6c25e2d7b39b9dbc4aff756931f3d3bed35e62269dd522",
         ),
