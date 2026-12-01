@@ -929,6 +929,49 @@ fn projected_left_join_stores_only_the_columns_needed_for_its_padded_result() {
 }
 
 #[test]
+fn join_indexes_carry_the_key_and_only_the_values_needed_by_the_next_join() {
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("chained.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE l(k INT NOT NULL, a INT, extra VARCHAR);
+         CREATE TABLE r(k INT NOT NULL, stamp TIMESTAMP);
+         CREATE TABLE active(k INT NOT NULL, marker INT);
+         CREATE LOCAL VIEW recent AS SELECT l.*, r.stamp FROM l LEFT JOIN r ON l.k=r.k;
+         CREATE VIEW matched AS SELECT stamp, marker FROM recent JOIN active ON recent.k=active.k;",
+    )
+    .unwrap();
+    let output = temp.path().join("gen2");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&output)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let graph = read_json(&output.join("dataflow.json"));
+    let mir = graph["mir"].as_object().unwrap();
+    let reader = mir
+        .values()
+        .find(|op| op["operation"] == "join_balanced")
+        .unwrap();
+    let index = &mir[reader["inputs"][0]["node"].as_str().unwrap()];
+    assert_eq!(index["operation"], "left_join_index_balanced");
+    assert_eq!(
+        index["persistent_id"],
+        "365625b10422caf7989d302db313ce82a8b8eeb81997c03f30596dd8fdb0b5c5"
+    );
+    assert_eq!(
+        reader["persistent_id"],
+        "e2f36387ca60a2f03b1cda965ea739512efba5a0b646efe7acaf133ce08ad71e"
+    );
+}
+
+#[test]
 fn comparison_readers_preserve_the_shared_join_layout() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("compare.sql");
@@ -1521,6 +1564,12 @@ fn ranking_keeps_sort_columns_in_the_index_and_only_emits_requested_values() {
 fn scalar_projection_stream_ids_match_the_reference() {
     // Each ID comes from the map closure in the direct incremental Java circuit.
     let cases = [
+        (
+            "CREATE TABLE samples(k INT NOT NULL);
+             CREATE VIEW projected AS SELECT k, DATE '1969-05-07' AS d, TIME '23:45:07.123' AS t,
+             CAST(NULL AS DATE) AS nd, CAST(NULL AS TIME) AS nt FROM samples;",
+            "ac3d0ac53b7a14eb47df350d0f4c269736025cfa0426a57b3015462f25798a73",
+        ),
         (
             "CREATE TABLE t(a VARCHAR, b VARCHAR, i INT, j INT); CREATE VIEW v AS SELECT a || b AS value_str, -i AS minus_i, GREATEST(i,j) AS best FROM t;",
             "0102f7449a8773a82f7c2c6bbe53ddbc5484759dba8be44990d9f1a4e6b0e914",

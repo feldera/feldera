@@ -288,6 +288,7 @@ pub(super) fn render(
             }
         }
         Expr::TimeAddSub
+        | Expr::DateLiteral
         | Expr::TimestampLiteral
         | Expr::ShortIntervalLiteral
         | Expr::LongIntervalLiteral => {
@@ -459,6 +460,7 @@ pub(super) fn render(
         | Expr::DecimalLiteral
         | Expr::ISizeLiteral
         | Expr::USizeLiteral
+        | Expr::TimeLiteral
         | Expr::StringLiteral => {
             out.push_str(&Printer::new(edit.circuit()).expression(id)?);
         }

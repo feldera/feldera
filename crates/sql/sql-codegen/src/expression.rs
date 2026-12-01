@@ -304,6 +304,23 @@ impl Printer<'_> {
                 ),
                 None => self.null_literal(ty_id),
             },
+            Expr::TimeLiteral => {
+                use chrono::{NaiveTime, Timelike};
+
+                let Some(value) = n.data("value") else {
+                    return self.null_literal(ty_id);
+                };
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| Error::new("expected TIME text"))?;
+                // Calcite can spell a whole second with a trailing decimal point.
+                let clock = value.strip_suffix('.').unwrap_or(value);
+                let time = NaiveTime::parse_from_str(clock, "%H:%M:%S%.f")
+                    .map_err(|_| Error::new("invalid TIME literal"))?;
+                let nanos = u64::from(time.num_seconds_from_midnight()) * 1_000_000_000
+                    + u64::from(time.nanosecond());
+                wrap(format!("Time::from_nanoseconds({nanos}/*{value}*/)"))
+            }
             Expr::TimestampLiteral | Expr::ShortIntervalLiteral => {
                 let Some(micros) = literal_micros(n)? else {
                     return self.null_literal(ty_id);

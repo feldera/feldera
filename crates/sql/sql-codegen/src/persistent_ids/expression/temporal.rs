@@ -33,13 +33,13 @@ pub(super) fn render(
     let units = matches!(kind, Expr::ShortIntervalLiteral | Expr::LongIntervalLiteral)
         .then(|| text(edit.node(ty)?, "units"))
         .transpose()?;
-    let value = if kind == Expr::LongIntervalLiteral {
+    let value = if matches!(kind, Expr::DateLiteral | Expr::LongIntervalLiteral) {
         node.data("value")
-            .map(|months| {
-                months
+            .map(|count| {
+                count
                     .as_i64()
-                    .or_else(|| months.as_str()?.parse().ok())
-                    .ok_or_else(|| Error::new("invalid interval month count"))
+                    .or_else(|| count.as_str()?.parse().ok())
+                    .ok_or_else(|| Error::new(format!("invalid {} count", kind.wire_name())))
             })
             .transpose()?
     } else {
@@ -56,7 +56,15 @@ pub(super) fn render(
     if nullable {
         out.push_str("Some(");
     }
-    if let Some(units) = units {
+    if kind == Expr::DateLiteral {
+        let date = i32::try_from(value)
+            .ok()
+            .and_then(chrono::NaiveDate::from_epoch_days);
+        let Some(date) = date.filter(|date| (1..=9999).contains(&date.year())) else {
+            return Ok(false);
+        };
+        write!(out, "Date::from_days({value}/*{date}*/)").unwrap();
+    } else if let Some(units) = units {
         let implied = if kind == Expr::LongIntervalLiteral {
             write!(out, "LongInterval::from_months({value})").unwrap();
             if value % 12 == 0 {

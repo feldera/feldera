@@ -98,6 +98,9 @@ fn check_scalar(
             | Expr::Some
             | Expr::IsNull
             | Expr::If
+            | Expr::DateLiteral
+            | Expr::TimeLiteral
+            | Expr::TimestampLiteral
             | Expr::BoolLiteral
             | Expr::StringLiteral => true,
             Expr::Unary => matches!(
@@ -134,11 +137,7 @@ fn check_scalar(
             }
             // A relational projection need not evaluate an unreferenced SQL
             // result column. Live columns and predicates retain their errors.
-            Expr::TimeAddSub | Expr::TimestampLiteral | Expr::ShortIntervalLiteral
-                if usage == ColumnUse::Discarded =>
-            {
-                true
-            }
+            Expr::TimeAddSub if usage == ColumnUse::Discarded => true,
             Expr::Cast => usage == ColumnUse::Discarded || infallible_cast(edit, node, &present)?,
             Expr::Unwrap => has_fallback(edit, node.edge("expression")?)?,
             kind => kind.is_numeric_literal(),

@@ -83,9 +83,9 @@ pub(super) fn narrow(
             continue;
         }
         let map = edit.node(reader)?;
-        if map.operator_kind() != Some(Op::Map) {
+        let Some(kind @ (Op::Map | Op::MapIndex)) = map.operator_kind() else {
             continue;
-        }
+        };
         let port = map
             .inputs()
             .next()
@@ -104,7 +104,29 @@ pub(super) fn narrow(
         if !total_projection(&edit, before)? || !total_projection(&edit, after)? {
             continue;
         }
-        match compose_projection(&mut edit, before, after, true, warnings) {
+        // An index needs the join's key and value columns. Project their union in
+        // the join before narrowing its input traces, then build the index from
+        // that smaller row.
+        let (projection, output, indexed_reader) = if kind == Op::MapIndex {
+            let Some(paths) = live_parameter_field_paths(edit.circuit(), after)? else {
+                continue;
+            };
+            let [paths] = paths.as_slice() else {
+                return Err(Error::new("expected one index input"));
+            };
+            let layout = crate::row_projection::RowProjection::new(&edit, after, paths)?;
+            if !layout.has_unused_fields() {
+                continue;
+            }
+            let projection = layout.project(&mut edit, next, !paths.is_empty())?;
+            let output =
+                crate::replace_projections::projected_type(&mut edit, projection.into(), Op::Map)?;
+            let rebound = layout.rebind(&mut edit, after)?;
+            (projection.into(), output.into(), Some(rebound))
+        } else {
+            (after, output, None)
+        };
+        match compose_projection(&mut edit, before, projection, true, warnings) {
             Ok(Some(function)) => {
                 edit.set_operator_field(
                     join_port.operator,
@@ -128,7 +150,11 @@ pub(super) fn narrow(
                 )?;
                 operators.push(join_port.operator);
                 at_slot.insert(reader, operators);
-                forwarded.insert(reader, join_port);
+                if let Some(rebound) = indexed_reader {
+                    edit.set_operator_field(reader, "function", Field::Reference(rebound.into()))?;
+                } else {
+                    forwarded.insert(reader, join_port);
+                }
             }
             Ok(None) | Err(CompositionError::BindingConflict { .. }) => {}
             Err(CompositionError::Ir(error)) => return Err(error),
