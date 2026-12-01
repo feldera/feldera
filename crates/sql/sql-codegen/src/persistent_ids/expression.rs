@@ -449,8 +449,10 @@ pub(super) fn render(
             out.push(')');
         }
         Expr::IndexedZSet => out.push_str("indexed_zset!()"),
+        // The deployed inner visitor emits no text for this literal. Its
+        // enclosing expression statement still emits its semicolon.
+        Expr::VoidLiteral => {}
         Expr::NullLiteral
-        | Expr::VoidLiteral
         | Expr::BoolLiteral
         | Expr::I8Literal
         | Expr::I16Literal
@@ -474,6 +476,36 @@ mod tests {
     use super::*;
     use feldera_sql_ir::Circuit;
     use serde_json::json;
+
+    #[test]
+    fn lazy_binding_and_discarded_unit_match_the_reference_printer() -> Result<(), Error> {
+        let circuit = Circuit::from_json(json!({
+            "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[]
+        }))?;
+        let (circuit, roots) = circuit.with_inner_roots([json!({
+            "class":"DBSPBlockExpression","id":1,"contents":[
+                {"class":"DBSPLetStatement","id":6,"variable":"p0","mutable":false,
+                 "type":{"class":"DBSPTypeLazy","id":4,"name":"LazyCell","code":"USER",
+                         "mayBeNull":false,"typeArgs":[
+                             {"class":"DBSPTypeBool","id":2,"code":"BOOL","mayBeNull":false},
+                             {"class":"DBSPTypeAny","id":5,"code":"ANY","mayBeNull":false}]},
+                 "initializer":{"class":"DBSPLazyExpression","id":7,"type":{"node":4},
+                                "expression":{"class":"DBSPBoolLiteral","id":8,
+                                              "type":{"node":2},"value":true}}},
+                {"class":"DBSPExpressionStatement","id":9,"expression":{
+                    "class":"DBSPVoidLiteral","id":10,
+                    "type":{"class":"DBSPTypeVoid","id":3,"code":"VOID","mayBeNull":false}}}
+            ],"type":{"node":3}
+        })])?;
+        let edit = CircuitEditor::new(circuit);
+        let mut text = String::new();
+        assert!(render(&edit, roots[0], 0, &mut text)?);
+        assert_eq!(
+            text,
+            "{\n    let p0: LazyCell<bool, _> = LazyCell::new(|| { true });\n    ;\n}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn nullable_tuple_access_preserves_the_reference_printers_borrowing() -> Result<(), Error> {

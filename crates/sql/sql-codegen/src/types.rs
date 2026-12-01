@@ -61,6 +61,7 @@ pub(super) fn rust_type(circuit: &Circuit, id: NodeId) -> Result<String, Error> 
         }
         TypeKind::Decimal => format!("SqlDecimal<{}, {}>", number("precision")?, number("scale")?),
         TypeKind::Array
+        | TypeKind::Lazy
         | TypeKind::Map
         | TypeKind::Result
         | TypeKind::User

@@ -18,6 +18,7 @@ const IMPORTS: &str = r#"use dbsp::{
     typed_batch::SpineSnapshot, utils::*, zset,
 };
 use feldera_sqllib::*;
+use std::cell::LazyCell;
 "#;
 
 fn stream(c: &Circuit, port: OutputPort) -> Result<String, Error> {
