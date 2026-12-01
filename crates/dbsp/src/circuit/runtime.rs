@@ -480,9 +480,9 @@ fn display_core_ids<'a>(iter: impl Iterator<Item = &'a CoreId>) -> String {
     )
 }
 
-// Map CPU IDs to core IDs for foreground and background workers.
-//
-// Returns a pair of vectors of core IDs, one for foreground workers and one for background workers.
+/// Map CPU IDs to core IDs for foreground and background workers.
+///
+/// Returns a pair of vectors of core IDs, one for foreground workers and one for background workers.
 fn map_pin_cpus(config: &CircuitConfig) -> (Vec<CoreId>, Vec<CoreId>) {
     if config.layout.is_multihost() {
         if !config.pin_cpus.is_empty() {
