@@ -927,10 +927,20 @@ fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
          CREATE TABLE u(k INT, a INT, b INT);
          CREATE TABLE l(k INT, x INT);
          CREATE TABLE r(k INT, y INT, z INT);
+         CREATE TABLE history(id BIGINT, rev INT, score INT, stock INT, payload VARCHAR, archived BOOLEAN);
+         CREATE TABLE enabled(id BIGINT);
          CREATE LOCAL VIEW combined AS SELECT * FROM t UNION ALL SELECT * FROM u;
          CREATE LOCAL VIEW joined AS SELECT l.*, r.y FROM l JOIN r ON l.k=r.k;
          CREATE VIEW v AS SELECT k FROM combined WHERE a > 0;
-         CREATE VIEW w AS SELECT k FROM joined WHERE y > 0;",
+         CREATE VIEW w AS SELECT k FROM joined WHERE y > 0;
+         CREATE LOCAL VIEW latest AS SELECT * FROM
+           (SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) AS rn FROM history)
+           WHERE rn = 1;
+         CREATE LOCAL VIEW active AS SELECT id, MIN(score) AS lo, MAX(stock) AS hi
+           FROM history GROUP BY id HAVING NOT BOOL_OR(archived);
+         CREATE LOCAL VIEW snapshot AS SELECT latest.id, latest.payload, active.lo, active.hi
+           FROM latest JOIN active ON latest.id = active.id;
+         CREATE VIEW current_items AS SELECT payload FROM snapshot WHERE id IN (SELECT id FROM enabled);",
     )
     .unwrap();
     for mode in ["--emit-native-bundle", "--emit-gen2"] {
@@ -967,7 +977,14 @@ fn native_and_gen2_prune_columns_below_filtered_joins_and_unions() {
             .collect();
         assert_eq!(
             unused,
-            [("t", "b"), ("u", "b"), ("l", "x"), ("r", "z")],
+            [
+                ("t", "b"),
+                ("u", "b"),
+                ("l", "x"),
+                ("r", "z"),
+                ("history", "score"),
+                ("history", "stock"),
+            ],
             "{mode}"
         );
     }

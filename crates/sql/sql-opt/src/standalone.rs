@@ -81,6 +81,7 @@ fn narrow_snapshot_inputs(
     )?;
     let circuit = map_inputs::split_reader_projections(circuit, next)?;
     let circuit = join_inputs::narrow(circuit, next, warnings)?;
+    let circuit = input_usage::trim_join_filters(circuit, next, warnings)?;
     let circuit = input_usage::trim_projected_filters(circuit, next, warnings)?;
     aggregate_inputs::narrow(circuit, next, warnings)
 }
