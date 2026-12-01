@@ -160,16 +160,16 @@ impl IntermediateOrigins<'_> {
 
     /// Copy the consuming relation and attach the SQL expression that introduced
     /// an implicit operator. Its original readers retain their own positions.
-    pub fn with_position(
+    pub fn with_positions(
         &mut self,
         site: NodeId,
-        position: SourceRange,
+        added: &[SourceRange],
     ) -> Result<Option<Value>, Error> {
         use serde_json::json;
         let Some(id) = self.table.operator_origin(site) else {
             return Ok(None);
         };
-        if !position.is_valid() {
+        if !added.iter().any(|p| p.is_valid()) {
             return Ok(Some(json!({"ref":id.0})));
         }
         let number = self.next_id()?;
@@ -192,7 +192,7 @@ impl IntermediateOrigins<'_> {
             }
         };
         let mut positions = origin.positions.clone();
-        positions.push(position);
+        positions.extend(added.iter().copied().filter(|p| p.is_valid()));
         wire["id"] = number.into();
         wire["position"] = json!(origin.position);
         wire["positions"] = json!(positions);

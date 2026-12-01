@@ -319,7 +319,8 @@ impl Circuit {
         Ok(())
     }
 
-    fn expression_positions(
+    /// Collect source ranges from the expressions and parameters below this circuit field.
+    pub fn expression_positions(
         &self,
         field: &Field,
         positions: &mut Vec<SourceRange>,

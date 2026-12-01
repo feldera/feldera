@@ -109,7 +109,13 @@ fn optimize_classic(
     report_warnings: bool,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
     let mut warnings = Vec::new();
-    let circuit = nested_snapshot(circuit, next, all_tables, &mut warnings)?;
+    let circuit = nested_snapshot(
+        circuit,
+        next,
+        all_tables,
+        system::ClockFilters::Join,
+        &mut warnings,
+    )?;
     // Share the snapshot computations before incrementalization introduces
     // separate traces and integrals for each reader. Public sinks and
     // recursive view boundaries survive removal of intermediate views.
@@ -260,11 +266,12 @@ fn nested_snapshot(
     circuit: Circuit,
     next: &mut u64,
     all_tables: bool,
+    clock_filters: system::ClockFilters,
     warnings: &mut Vec<SimplifyWarning>,
 ) -> Result<Circuit, Error> {
     let circuit = crate::error_consumers(&circuit, "feldera_error_table")?.apply(circuit)?;
     let circuit = crate::inline_udfs(circuit, next)?;
-    let circuit = system::system_inputs(circuit, next, all_tables, warnings)?;
+    let circuit = system::system_inputs(circuit, next, all_tables, clock_filters, warnings)?;
     let circuit = match resolve_view_references(&circuit)? {
         ViewResolution::Valid(plan) => plan.apply(circuit, next)?,
         ViewResolution::UndeclaredRecursion { message, .. } => return Err(Error::new(message)),

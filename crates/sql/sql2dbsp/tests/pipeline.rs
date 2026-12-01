@@ -697,6 +697,77 @@ fn gen2_reports_the_table_clock_and_its_consumers() {
 }
 
 #[test]
+fn gen2_uses_a_single_window_for_compatible_clock_bounds() {
+    use feldera_sql_ir::{Circuit, OperatorKind};
+    let temp = tempfile::tempdir().unwrap();
+    let sql = temp.path().join("window.sql");
+    fs::write(
+        &sql,
+        "CREATE TABLE t(i TIMESTAMP); CREATE VIEW v AS SELECT * FROM t WHERE i > NOW() - INTERVAL '10' SECOND AND i < NOW();",
+    )
+    .unwrap();
+    let artifacts = temp.path().join("artifacts");
+    let result = Command::new(env!("CARGO_BIN_EXE_sql2dbsp"))
+        .arg("--emit-gen2")
+        .arg(&artifacts)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = read_json(&artifacts.join("dataflow.json"));
+    let operators = report["mir"].as_object().unwrap();
+    let windows: Vec<_> = operators
+        .values()
+        .filter(|op| op["operation"] == "window")
+        .collect();
+    let [window] = windows[..] else {
+        panic!("expected one window")
+    };
+    assert_eq!(
+        window["persistent_id"],
+        "0304422ba608af69ccfeb5639a1482bb924bc96dd17513be68cf63c5990d7661"
+    );
+    let bounds = &operators[window["inputs"][1]["node"].as_str().unwrap()];
+    assert_eq!(bounds["operation"], "apply");
+    assert_eq!(bounds["positions"], window["positions"]);
+    assert_eq!(
+        window["positions"],
+        serde_json::json!([{
+            "start_line_number": 1, "start_column": 73, "end_line_number": 1, "end_column": 100
+        }])
+    );
+    assert_eq!(
+        read_json(&artifacts.join("diagnostics.json")),
+        serde_json::json!([])
+    );
+
+    // The index rejects a NULL timestamp before unwrapping it. Its closure
+    // returns the type of the local binding introduced by that rewrite.
+    let circuit = Circuit::from_json(read_json(&artifacts.join("circuit.json"))).unwrap();
+    let index = circuit
+        .operators()
+        .map(|(_, op)| op)
+        .find(|op| op.operator_kind() == Some(OperatorKind::FlatMapIndex))
+        .unwrap();
+    let child =
+        |node: &feldera_sql_ir::Node, field| circuit.node(node.edge(field).unwrap()).unwrap();
+    let signature = child(child(index, "function"), "type");
+    let key = |tuple: &feldera_sql_ir::Node| tuple.edges("tupFields").unwrap()[0];
+    let returned_key = key(child(signature, "resultType"));
+    let block = child(child(index, "function"), "body");
+    let local = child(child(block, "lastExpression"), "expression");
+    assert_eq!(returned_key, key(child(local, "type")));
+    assert_ne!(
+        returned_key,
+        child(index, "outputType").edge("keyType").unwrap()
+    );
+}
+
+#[test]
 fn constant_view_keeps_its_checkpoint_id_and_reports_the_view_definition() {
     let temp = tempfile::tempdir().unwrap();
     let sql = temp.path().join("constant.sql");

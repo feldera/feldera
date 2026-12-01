@@ -292,7 +292,7 @@ pub(super) fn filter(
         return Ok(json!({"rejected_lambda": sites, "next_generated_name": next}));
     }
     let mut reply = fragment.reply(&edit, next)?;
-    if let LoweredClockFilter::Joined(predicate) = result {
+    if let LoweredClockFilter::Joined { predicate, .. } = result {
         // This expression is read only for source positions. It carries its own node definitions.
         reply["warning_predicate"] = edit.circuit().live_expression(&fragment.base, predicate)?;
     }

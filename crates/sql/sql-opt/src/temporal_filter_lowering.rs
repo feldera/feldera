@@ -27,9 +27,12 @@ pub struct ClockFilter {
 }
 
 pub enum LoweredClockFilter {
-    Windows,
+    Windows(NodeId),
     /// The residual predicate supplies the warning and join source positions.
-    Joined(ExpressionId),
+    Joined {
+        output: NodeId,
+        predicate: ExpressionId,
+    },
     /// Emit the residual warning before reporting the illegal clock use in the lambda.
     UnsupportedLambda {
         predicate: ExpressionId,
@@ -73,8 +76,7 @@ impl TemporalFilterLowering {
     }
 
     /// An unknown expression or key domain uses the general lowering path.
-    /// The caller supplies a private operator fragment and
-    /// publishes it only when the complete filter has been lowered.
+    /// A refusal leaves the operator body and name counter unchanged.
     pub fn lower_filter(
         &self,
         edit: &mut CircuitEditor,
@@ -107,6 +109,29 @@ impl TemporalFilterLowering {
         let Some(groups) = check_temporal_groups(edit, &terms)? else {
             return Ok(None);
         };
+        // A later conjunct can use an unsupported key even after an earlier
+        // one qualified for a window. Check them all before appending operators.
+        for predicate in &predicates {
+            if let TemporalPredicate::Bound { key, .. } = predicate {
+                let kind = edit.type_kind(edit.expression_type(*key)?)?;
+                if !matches!(
+                    kind,
+                    TypeKind::Integer
+                        | TypeKind::Date
+                        | TypeKind::Time
+                        | TypeKind::Timestamp
+                        | TypeKind::TimestampTz
+                        | TypeKind::ShortInterval
+                        | TypeKind::LongInterval
+                        | TypeKind::Real
+                        | TypeKind::Double
+                        | TypeKind::Bool
+                        | TypeKind::Decimal
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
         let original_parameters = edit.node(filter.function.into())?.edges("parameters")?;
         let body = edit.circuit().root_id();
         for group in groups {
@@ -116,7 +141,9 @@ impl TemporalFilterLowering {
                     let function = edit.closure_with_parameters(predicate, &[parameter])?;
                     let result = self.append_residual(edit, rows, &filter, function, next)?;
                     return Ok(Some(match result {
-                        ClockRewrite::Rewritten(_) => LoweredClockFilter::Joined(predicate),
+                        ClockRewrite::Rewritten(output) => {
+                            LoweredClockFilter::Joined { output, predicate }
+                        }
                         ClockRewrite::UnsupportedLambda(lambda) => {
                             LoweredClockFilter::UnsupportedLambda { predicate, lambda }
                         }
@@ -135,10 +162,7 @@ impl TemporalFilterLowering {
                 )?
             } else {
                 let bounds = &predicates[group.first..group.first + group.count];
-                let Some(window) = self.append_bounds(edit, rows, parameter, bounds, next)? else {
-                    return Ok(None);
-                };
-                window
+                self.append_bounds(edit, rows, parameter, bounds, next)?
             };
             rows.port = OutputPort {
                 operator,
@@ -146,7 +170,7 @@ impl TemporalFilterLowering {
             };
             rows.ty = edit.type_id(edit.node(operator)?.edge("outputType")?)?;
         }
-        Ok(Some(LoweredClockFilter::Windows))
+        Ok(Some(LoweredClockFilter::Windows(rows.port.operator)))
     }
 
     fn append_residual(
@@ -187,7 +211,7 @@ impl TemporalFilterLowering {
         parameter: NodeId,
         bounds: &[TemporalPredicate],
         next: &mut u64,
-    ) -> Result<Option<NodeId>, Error> {
+    ) -> Result<NodeId, Error> {
         let TemporalPredicate::Bound {
             key: expression, ..
         } = bounds[0]
@@ -195,22 +219,6 @@ impl TemporalFilterLowering {
             return Err(Error::new("window group requires a clock bound"));
         };
         let domain = edit.expression_type(expression)?;
-        if !matches!(
-            edit.type_kind(domain)?,
-            TypeKind::Integer
-                | TypeKind::Date
-                | TypeKind::Time
-                | TypeKind::Timestamp
-                | TypeKind::TimestampTz
-                | TypeKind::ShortInterval
-                | TypeKind::LongInterval
-                | TypeKind::Real
-                | TypeKind::Double
-                | TypeKind::Bool
-                | TypeKind::Decimal
-        ) {
-            return Ok(None);
-        }
         let nonnull_type = edit.with_nullability(domain, false)?;
         let key = WindowKey {
             parameter,
@@ -240,7 +248,6 @@ impl TemporalFilterLowering {
             },
         };
         self.append_window(edit, rows, key, initial, comparisons, next)
-            .map(Some)
     }
 }
 
@@ -323,7 +330,7 @@ mod tests {
         };
         assert!(matches!(
             lowering.lower_filter(&mut edit, rows, filter, &mut next)?,
-            Some(LoweredClockFilter::Joined(_))
+            Some(LoweredClockFilter::Joined { .. })
         ));
         let circuit = edit.finish()?;
         let operations: Vec<_> = circuit

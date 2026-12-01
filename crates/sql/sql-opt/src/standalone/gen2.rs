@@ -10,7 +10,13 @@ pub fn optimize_gen2(
     weight_name: &str,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Box<dyn std::error::Error>> {
     let mut warnings = Vec::new();
-    let circuit = nested_snapshot(circuit, next, true, &mut warnings)?;
+    let circuit = nested_snapshot(
+        circuit,
+        next,
+        true,
+        super::system::ClockFilters::Window,
+        &mut warnings,
+    )?;
     let (circuit, constants) = crate::propagate_constants(circuit, next)?;
     warnings.extend(constants);
     let circuit = crate::propagate_empty_sources(circuit, next)?;
@@ -86,6 +92,9 @@ pub fn optimize_gen2(
     let circuit = super::fuse_unary_chains(circuit, next)?;
     let circuit = super::join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)?;
     let circuit = lower_functions(circuit, next, true, &mut warnings)?;
+    // Fused filters introduce early returns and casts can introduce new
+    // branches. Simplify those expressions before canonicalizing let bindings.
+    let circuit = crate::simplify_conditionals(circuit, next)?;
     let (circuit, initializers) = crate::expand_metadata_casts_with_warnings(circuit, next)?;
     warnings.extend(initializers);
     let circuit = crate::remove_views(circuit, ViewRemoval::All, next)?;
