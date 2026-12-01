@@ -28,3 +28,7 @@ yarn-error.log*
 
 # Copied from ../openapi.json at build time, served at /openapi.json
 /static/openapi.json
+
+# Playwright output
+/test-results
+/playwright-report

@@ -596,9 +596,10 @@ pub struct ApiDoc;
 #[cfg(test)]
 mod api_doc_tests {
     //! Invariants the generated OpenAPI document must satisfy for the Rust
-    //! and TypeScript clients to build.
+    //! and TypeScript clients to build, and for the API reference in the docs.
 
     use super::ApiDoc;
+    use std::collections::{BTreeMap, BTreeSet};
     use utoipa::OpenApi;
 
     /// Request-body media types `progenitor` accepts, from
@@ -679,6 +680,62 @@ mod api_doc_tests {
             "these request bodies break the feldera-rest-api build; use one of {:?}:\n  {}",
             PROGENITOR_MEDIA_TYPES,
             rejected.join("\n  ")
+        );
+    }
+
+    /// The tags that the endpoints use.
+    fn endpoint_tags() -> BTreeSet<String> {
+        ApiDoc::openapi()
+            .paths
+            .paths
+            .values()
+            .flat_map(|item| item.operations.values())
+            .flat_map(|operation| operation.tags.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// The `tags(...)` of `ApiDoc`, mapped to their descriptions.
+    fn declared_tags() -> BTreeMap<String, Option<String>> {
+        ApiDoc::openapi()
+            .tags
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tag| (tag.name, tag.description))
+            .collect()
+    }
+
+    /// The API reference in the docs shows each declared tag as an endpoint
+    /// group. A tag that no endpoint uses shows as an empty group.
+    #[test]
+    fn every_declared_tag_is_used_by_an_endpoint() {
+        let endpoint_tags = endpoint_tags();
+        let unused: Vec<String> = declared_tags()
+            .into_keys()
+            .filter(|tag| !endpoint_tags.contains(tag))
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "no endpoint uses these tags of ApiDoc: {unused:?}"
+        );
+    }
+
+    /// The API reference in the docs shows the description of a group at the
+    /// top of the group and as its tooltip in the sidebar.
+    #[test]
+    fn every_endpoint_tag_is_declared_with_a_description() {
+        let declared = declared_tags();
+        let missing: Vec<String> = endpoint_tags()
+            .into_iter()
+            .filter(|tag| {
+                declared
+                    .get(tag)
+                    .and_then(Option::as_deref)
+                    .is_none_or(|description| description.trim().is_empty())
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "add these endpoint tags with a description to tags(...) of ApiDoc: {missing:?}"
         );
     }
 }
