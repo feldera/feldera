@@ -31,7 +31,7 @@
 {#if onclick}
   <button
     class="{tagChipClasses} hover-bg {isHighlighted
-      ? 'border-primary-500 bg-row-highlight'
+      ? 'border-primary-500 bg-(--hover-fill)'
       : ''} {_class}"
     data-highlighted={isHighlighted || undefined}
     {onclick}

@@ -178,7 +178,7 @@
 {#snippet eventGroup(events: Bucket, iconClass: string = '')}
   <div
     class="-mx-2 flex flex-nowrap items-center gap-4 rounded px-2 py-1 {selectedEventBuckets.has(events)
-      ? 'bg-row-highlight'
+      ? 'bg-surface-50-950'
       : ''}"
   >
     <span class="w-[180px] shrink-0 text-surface-600-400 sm:w-[210px]">
