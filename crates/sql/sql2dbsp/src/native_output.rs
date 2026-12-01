@@ -1,5 +1,5 @@
 //! Publish the native library and its catalog artifacts together.
-use feldera_sql_ir::Circuit;
+use feldera_sql_ir::{timing, Circuit};
 use std::{error::Error, fs, path::Path};
 
 pub(super) fn bundle(
@@ -20,10 +20,15 @@ pub(super) fn bundle(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
+    let optimize = timing::span("optimize");
     let feldera_sql_codegen::CatalogCircuit {
         circuit, warnings, ..
     } = feldera_sql_codegen::prepare_catalog_circuit(circuit, &mut next)?;
     let circuit = feldera_sql_opt::compact_names(circuit)?;
+    drop(optimize);
+    circuit.validate()?;
+
+    let _output = timing::span("output");
     fs::write(
         staging.path().join("udf_bindings.rs"),
         feldera_sql_codegen::native_udf_bindings(&circuit)?,

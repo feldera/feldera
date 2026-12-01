@@ -28,6 +28,7 @@ mod operator;
 mod settings;
 pub use settings::PhysicalSettings;
 pub mod provenance;
+pub mod timing;
 mod wire;
 pub use wire::LiveCircuitDecoder;
 
@@ -346,6 +347,12 @@ pub struct Circuit {
 }
 
 impl Circuit {
+    /// Check the circuit before emission.
+    pub fn validate(&self) -> Result<(), Error> {
+        let _span = timing::span("validate.final");
+        wire::validate(self.root, &self.nodes)
+    }
+
     /// Decode a raw DBSPCircuit. Observation and checkpoint envelopes carry
     /// additional compiler state that belongs to their respective callers.
     pub fn from_json(value: Value) -> Result<Self, Error> {

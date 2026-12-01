@@ -1,5 +1,5 @@
 use crate::{dataflow::Dataflow, diagnostics, write_json};
-use feldera_sql_ir::Circuit;
+use feldera_sql_ir::{timing, Circuit};
 use serde_json::Value;
 use std::{
     error::Error,
@@ -53,9 +53,14 @@ pub(super) fn compile(
     let weight = metadata["compiler_weight_variable"]["variable"]
         .as_str()
         .ok_or("missing weight variable")?;
+    let optimize = timing::span("optimize");
     let (graph, warnings) = feldera_sql_opt::optimize_gen2(graph, &mut next, weight)?;
     let (graph, _) =
         feldera_sql_codegen::annotate_stream_ids(graph, feldera_sql_codegen::HashProfile::Gen2)?;
+    drop(optimize);
+    graph.validate()?;
+
+    let _output = timing::span("output");
     let messages = metadata["diagnostics"]["messages"].take();
     diagnostics::write_optimized(
         staging.path(),

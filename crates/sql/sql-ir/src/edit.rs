@@ -39,6 +39,7 @@ pub(super) fn singleton_entry(
 
 impl CircuitEditor {
     pub fn new(circuit: Circuit) -> Self {
+        let _span = crate::timing::span("editor.new");
         let next = match circuit.last_inner_id() {
             Some(id) => id.checked_add(1),
             None => Some(0),

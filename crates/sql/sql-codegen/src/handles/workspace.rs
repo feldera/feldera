@@ -5,7 +5,9 @@ mod packages;
 use super::{chunks::stream_type, stream, CircuitWriter, IMPORTS};
 use crate::{declarations::shared_types, udf};
 use catalog::Relations;
-use feldera_sql_ir::{Circuit, CircuitEditor, Field, NodeId, OperatorKind as Op, OutputPort};
+use feldera_sql_ir::{
+    timing, Circuit, CircuitEditor, Field, NodeId, OperatorKind as Op, OutputPort,
+};
 use packages::{Packages, Result};
 use std::{collections::HashMap, fmt::Write, fs, path::Path};
 
@@ -42,7 +44,7 @@ pub fn compile_with_report(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(directory)?;
-    let project = Packages::new(staging.path(), runtime, name)?;
+    let optimize = timing::span("optimize");
     let crate::CatalogCircuit {
         circuit,
         multiplicities,
@@ -51,6 +53,11 @@ pub fn compile_with_report(
     let mut edit = CircuitEditor::new(circuit);
     let functions = udf::write_sql_functions(&mut edit, &mut next)?;
     let circuit = edit.finish()?;
+    drop(optimize);
+    circuit.validate()?;
+
+    let _output = timing::span("output");
+    let project = Packages::new(staging.path(), runtime, name)?;
     let decl = shared_types(&circuit)?;
     let mut globals = format!("{HEADER}{IMPORTS}");
     let mut tuples = Vec::new();

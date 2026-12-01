@@ -147,6 +147,7 @@ pub(super) fn rebuild_input_closures(
     rewrite: CircuitRewrite,
     next: &mut u64,
 ) -> Result<Circuit, Error> {
+    let _span = feldera_sql_ir::timing::span("rebuild_input_closures");
     let mut counter = *next;
     let circuit = rebuild_projections(rewrite, |_| {
         let name = counter;

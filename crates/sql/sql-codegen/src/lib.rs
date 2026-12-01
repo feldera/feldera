@@ -67,9 +67,14 @@ pub fn compile_rust_handles_with_profile(
     mut next: u64,
     incremental: bool,
 ) -> Result<String, Error> {
+    let optimize = feldera_sql_ir::timing::span("optimize");
     let (circuit, facts) = prepare_handles_circuit(circuit, &mut next)?;
     let mut editor = feldera_sql_ir::CircuitEditor::new(circuit);
     let declarations = udf::write_sql_functions(&mut editor, &mut next)?;
+    drop(optimize);
+    editor.circuit().validate()?;
+
+    let _output = feldera_sql_ir::timing::span("output");
     handles::emit_handles(editor.circuit(), Some(&declarations), incremental, facts)
 }
 

@@ -73,8 +73,18 @@ pub(super) fn decode(value: Value) -> Result<Circuit, Error> {
 }
 
 pub(super) fn validated(root: NodeId, nodes: Arena) -> Result<Circuit, Error> {
-    let outer = IdBitmap::from_range(&nodes, NodeId::Outer(0)..=NodeId::Outer(u64::MAX));
-    let inner = IdBitmap::from_range(&nodes, NodeId::Inner(0)..=NodeId::Inner(u64::MAX));
+    validate(root, &nodes)?;
+    Ok(Circuit {
+        live_relations: false,
+        physical_settings: Default::default(),
+        root,
+        nodes: super::Shared(nodes.into()),
+    })
+}
+
+pub(super) fn validate(root: NodeId, nodes: &Arena) -> Result<(), Error> {
+    let outer = IdBitmap::from_range(nodes, NodeId::Outer(0)..=NodeId::Outer(u64::MAX));
+    let inner = IdBitmap::from_range(nodes, NodeId::Inner(0)..=NodeId::Inner(u64::MAX));
     let defined = |id: &NodeId| {
         let bitmap = match id {
             NodeId::Outer(_) => &outer,
@@ -84,22 +94,16 @@ pub(super) fn validated(root: NodeId, nodes: Arena) -> Result<Circuit, Error> {
             .as_ref()
             .map_or_else(|| nodes.contains_key(id), |b| b.contains(id.number()))
     };
-    for (&id, node) in &nodes {
+    for (&id, node) in nodes {
         for value in node.fields.values() {
             check_references(value, &defined)?;
         }
         if matches!(id, NodeId::Outer(_)) {
-            validate_outer(id, node, &nodes)?;
+            validate_outer(id, node, nodes)?;
         }
     }
-    validate_bodies(root, &nodes)?;
-    validate_inner_graph(&nodes)?;
-    Ok(Circuit {
-        live_relations: false,
-        physical_settings: Default::default(),
-        root,
-        nodes: super::Shared(nodes.into()),
-    })
+    validate_bodies(root, nodes)?;
+    validate_inner_graph(nodes)
 }
 
 impl Circuit {
@@ -691,6 +695,24 @@ mod tests {
     fn nested(id: u64, members: Value) -> Value {
         json!({"class":"DBSPNestedOperator", "id":id, "inputs":[], "allOperators":members,
                "internalOutputs":[], "outputViews":[]})
+    }
+
+    #[test]
+    fn validate_rejects_a_dangling_reference() {
+        let mut circuit = Circuit::from_json(json!({
+            "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[]
+        }))
+        .unwrap();
+        circuit
+            .nodes
+            .get_mut(&circuit.root)
+            .unwrap()
+            .fields
+            .insert("expression".into(), Field::Reference(NodeId::Inner(7)));
+        assert_eq!(
+            circuit.validate(),
+            Err(Error::new("undefined node Inner(7)"))
+        );
     }
 
     fn check_decoders(graph: Value, reason: &str) {

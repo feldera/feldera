@@ -555,6 +555,7 @@ impl CseState {
         mut observe: impl FnMut(&BTreeMap<NodeId, NodeId>),
     ) -> Result<Circuit, Error> {
         loop {
+            let _span = feldera_sql_ir::timing::span("cse.round");
             let aliases = self.aliases(&circuit, shuffles)?;
             let order = circuit.operator_order(BodyOrder::Preorder)?;
             self.seen_constants.extend(order.into_iter().filter(|id| {

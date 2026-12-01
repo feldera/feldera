@@ -3,8 +3,8 @@
 //! relational origin. Emit those definitions at their first surviving use.
 
 use super::{
-    wire, BodyOrder, Circuit, CircuitEditor, Error, Field, Node, NodeId, OperatorKind as Op,
-    OutputPort,
+    timing, wire, BodyOrder, Circuit, CircuitEditor, Error, Field, Node, NodeId,
+    OperatorKind as Op, OutputPort,
 };
 use indexmap::IndexMap;
 use serde_json::{json, Value};
@@ -175,6 +175,13 @@ impl Circuit {
     }
 }
 
+fn validate_rebuilds() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(debug_assertions)
+        || *ENABLED
+            .get_or_init(|| std::env::var("SQL2DBSP_VALIDATE_REBUILDS").as_deref() == Ok("1"))
+}
+
 impl CircuitEditor {
     pub(super) fn rebuild(
         mut self,
@@ -183,6 +190,8 @@ impl CircuitEditor {
         rewired: &BTreeSet<NodeId>,
         implicit_outputs: &BTreeMap<crate::OutputPort, NodeId>,
     ) -> Result<CircuitRewrite, Error> {
+        let _total = timing::span("rebuild.total");
+        let types = timing::span("rebuild.inherited_types");
         let mut rebuilt_inputs = Vec::new();
         let inherited_types = self.inherited_types(
             aliases,
@@ -191,6 +200,9 @@ impl CircuitEditor {
             implicit_outputs,
             &mut rebuilt_inputs,
         )?;
+        drop(types);
+
+        let traversal = timing::span("rebuild.traversal");
         let mut writer = Writer {
             circuit: self.circuit(),
             aliases,
@@ -219,6 +231,9 @@ impl CircuitEditor {
         if let Some(id) = inline_nodes.keys().find(|id| emitted.contains(**id)) {
             return Err(Error(format!("duplicate circuit node {id:?}")));
         }
+        drop(traversal);
+
+        let arena_edit = timing::span("rebuild.arena_edit");
         // Edges were visited in wire order. Keep reachable nodes in their
         // original arena and replace only nodes whose definition sites moved.
         let original = self.circuit;
@@ -230,9 +245,16 @@ impl CircuitEditor {
             *nodes.get_mut(&id).expect("visited arena node") = replacement;
         }
         nodes.extend(inline_nodes);
-        let mut circuit = wire::validated(original.root, nodes)?;
-        circuit.live_relations = original.live_relations;
-        circuit.physical_settings = original.physical_settings;
+        drop(arena_edit);
+
+        if validate_rebuilds() {
+            let _span = timing::span("rebuild.validate");
+            wire::validate(original.root, &nodes)?;
+        }
+        let circuit = Circuit {
+            nodes: super::Shared(nodes.into()),
+            ..original
+        };
         Ok(CircuitRewrite {
             circuit,
             rebuilt_inputs,

@@ -1,4 +1,13 @@
 //! Physical lowering from the bound snapshot circuit to incremental streams.
+macro_rules! timed_pass {
+    ($($name:ident)::+ ($($arg:expr),* $(,)?)) => {{
+        // Use the function name without its module path.
+        const LABEL: &str = *[$(stringify!($name)),+].last().unwrap();
+        let _span = feldera_sql_ir::timing::span(LABEL);
+        $($name)::+($($arg),*)
+    }};
+}
+
 mod aggregate_inputs;
 mod gen2;
 mod input_usage;
@@ -110,52 +119,75 @@ fn optimize_classic(
     report_warnings: bool,
 ) -> Result<(Circuit, Vec<SimplifyWarning>), Error> {
     let mut warnings = Vec::new();
-    let circuit = nested_snapshot(
+    let circuit = timed_pass!(nested_snapshot(
         circuit,
         next,
         all_tables,
         system::ClockFilters::Join,
         &mut warnings,
-    )?;
+    ))?;
     // Share the snapshot computations before incrementalization introduces
     // separate traces and integrals for each reader. Public sinks and
     // recursive view boundaries survive removal of intermediate views.
-    let circuit = crate::remove_views(
+    let circuit = timed_pass!(crate::remove_views(
         circuit,
         crate::ViewRemoval::Ordinary {
             error_view: "error_view",
         },
         next,
-    )?;
-    let circuit = crate::sums::forward_unary_sums(circuit)?;
-    let circuit = crate::cse::share_before_field_pruning(circuit, next)?;
-    let circuit = narrow_snapshot_inputs(circuit, next, all_tables, &mut warnings)?;
-    let expanded = expand_aggregates(circuit, next, "t_0")?;
+    ))?;
+    let circuit = timed_pass!(crate::sums::forward_unary_sums(circuit))?;
+    let circuit = timed_pass!(crate::cse::share_before_field_pruning(circuit, next))?;
+    let circuit = timed_pass!(narrow_snapshot_inputs(
+        circuit,
+        next,
+        all_tables,
+        &mut warnings
+    ))?;
+    let expanded = timed_pass!(expand_aggregates(circuit, next, "t_0"))?;
     warnings.extend(expanded.warnings);
     let circuit = expanded.circuit;
-    let circuit = delta_streams(circuit, next, all_tables, &mut warnings)?;
-    let circuit = map_inputs::fuse(circuit, next, all_tables, &mut warnings)?;
-    let circuit = input_usage::narrow_incremental_joins(circuit, next, all_tables, &mut warnings)?;
-    let circuit = topk::narrow(circuit, next, &mut warnings)?;
-    let circuit = input_usage::mark_unused(circuit, &mut warnings)?;
+    let circuit = timed_pass!(delta_streams(circuit, next, all_tables, &mut warnings))?;
+    let circuit = timed_pass!(map_inputs::fuse(circuit, next, all_tables, &mut warnings))?;
+    let circuit = timed_pass!(input_usage::narrow_incremental_joins(
+        circuit,
+        next,
+        all_tables,
+        &mut warnings
+    ))?;
+    let circuit = timed_pass!(topk::narrow(circuit, next, &mut warnings))?;
+    let circuit = timed_pass!(input_usage::mark_unused(circuit, &mut warnings))?;
     if report_warnings {
-        warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
+        warnings.extend(timed_pass!(crate::state_bounds::report::warnings(
+            &circuit
+        ))?);
     }
-    let circuit = project_filtered_inputs(circuit, next, all_tables, &mut warnings)?;
-    let circuit = crate::remove_identity_operators(circuit, next)?;
-    let circuit = join_inputs::fold_indexed_outputs(circuit, next, &mut warnings)
-        .map_err(|e| Error::new(e.to_string()))?;
-    let circuit = crate::balance_joins(circuit, next)?;
-    let circuit = crate::cse::share_for_emission(circuit, next)?;
-    let circuit = fuse_unary_chains(circuit, next)?;
-    let circuit = lower_functions(circuit, next, false, &mut warnings)?;
-    let circuit = crate::remove_views(circuit, crate::ViewRemoval::All, next)?;
+    let circuit = timed_pass!(project_filtered_inputs(
+        circuit,
+        next,
+        all_tables,
+        &mut warnings
+    ))?;
+    let circuit = timed_pass!(crate::remove_identity_operators(circuit, next))?;
+    let circuit = timed_pass!(join_inputs::fold_indexed_outputs(
+        circuit,
+        next,
+        &mut warnings
+    ))
+    .map_err(|e| Error::new(e.to_string()))?;
+    let circuit = timed_pass!(crate::balance_joins(circuit, next))?;
+    let circuit = timed_pass!(crate::cse::share_for_emission(circuit, next))?;
+    let circuit = timed_pass!(fuse_unary_chains(circuit, next))?;
+    let circuit = timed_pass!(lower_functions(circuit, next, false, &mut warnings))?;
+    let circuit = timed_pass!(crate::remove_views(circuit, crate::ViewRemoval::All, next))?;
     // Field pruning and scalar lowering can turn distinct maps into the same
     // operation on the same stream. Share them before assigning checkpoint IDs.
-    let circuit = crate::cse::share_for_emission(circuit, next)?;
+    let circuit = timed_pass!(crate::cse::share_for_emission(circuit, next))?;
     if report_warnings {
-        warnings.extend(constant_view_warnings(&circuit)?);
-        warnings.extend(crate::operator_hashes::identical_views(&circuit)?);
+        warnings.extend(timed_pass!(constant_view_warnings(&circuit))?);
+        warnings.extend(timed_pass!(crate::operator_hashes::identical_views(
+            &circuit
+        ))?);
     }
     Ok((circuit, warnings))
 }

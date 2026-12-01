@@ -10,6 +10,7 @@ mod hybrid;
 mod worker;
 
 use feldera_sql_binder::{CompilationMode, Engine, SqlProfile, WorkspaceOutput};
+use feldera_sql_ir::timing;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -427,7 +428,11 @@ impl<'a> Command<'a> {
                     mode.profile = SqlProfile::Pipeline;
                     mode.workspace = Some(workspace);
                 }
+                let bind = timing::span("parse_and_bind");
                 let program = mode.bind_sql(name(), source)?;
+                drop(bind);
+
+                let lower = timing::span("lower");
                 let lowered = feldera_sql_lower::lower_to_circuit(
                     &program,
                     feldera_sql_lower::Input::Sql(None),
@@ -436,6 +441,7 @@ impl<'a> Command<'a> {
                 )?;
                 drop(program);
                 let errors = diagnostics::initializer_errors(&lowered.circuit, source)?;
+                drop(lower);
                 if !errors.is_empty() {
                     write_json(io::stderr().lock(), &errors)?;
                     return Ok(ExitCode::FAILURE);
@@ -486,8 +492,13 @@ impl<'a> Command<'a> {
                 let (circuit, next) = lowered.into_circuit();
                 if let Self::CompileNative(library) = self {
                     let mut next = next;
+                    let optimize = timing::span("optimize");
                     let (circuit, _) =
                         feldera_sql_codegen::prepare_handles_circuit(circuit, &mut next)?;
+                    drop(optimize);
+                    circuit.validate()?;
+
+                    let _output = timing::span("output");
                     feldera_sql_native::compile(circuit, next, Path::new(library))
                         .map_err(|e| format!("{e:#}"))?;
                     return Ok(ExitCode::SUCCESS);
@@ -559,6 +570,22 @@ fn write_json(mut output: impl Write, value: &impl serde::Serialize) -> io::Resu
 }
 
 fn main() -> ExitCode {
+    let timings = env::var_os("SQL2DBSP_TIMINGS").map(|path| {
+        timing::enable();
+        (path, std::time::Instant::now())
+    });
+    let status = run();
+    if let Some((path, start)) = timings {
+        let path = Path::new(&path);
+        if let Err(error) = timing::write(path, start.elapsed()) {
+            eprintln!("could not write timings to {}: {error}", path.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    status
+}
+
+fn run() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if matches!(args.as_slice(), [help] if help == "--help" || help == "-h") {
         println!("{USAGE}");
