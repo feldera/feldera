@@ -141,6 +141,16 @@ public final class MultiCratesWriter extends RustWriter {
                 metrics-util = { version = "0.17.0" }""");
         }
 
+        // The runtime replaces datafusion-pruning with a vendored copy that has a
+        // pruning fix (crates/vendor/README.md). A runtime without it keeps the
+        // registry crate. A relative runtime path is relative to this Cargo.toml.
+        String pruning = relativePath + "/crates/vendor/datafusion-pruning-55.2.0";
+        if (this.rootDirectory.toPath().resolve(pruning).resolve(CrateGenerator.CARGO).toFile().isFile()) {
+            cargoStream.println();
+            cargoStream.println("[patch.crates-io]");
+            cargoStream.println("datafusion-pruning = { path = \"" + pruning + "\" }");
+        }
+
         cargoStream.close();
     }
 

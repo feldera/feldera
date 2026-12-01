@@ -30,9 +30,9 @@ use arrow::array::{
 };
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use datafusion_pruning::PruningStatistics;
 use delta_kernel::expressions::Scalar;
 use deltalake::datafusion::common::Column;
-use deltalake::datafusion::physical_optimizer::pruning::PruningStatistics;
 use deltalake::kernel::{LogDataHandler, LogicalFileView};
 use deltalake::logstore::ObjectStoreRef;
 use deltalake::table::state::DeltaTableState;

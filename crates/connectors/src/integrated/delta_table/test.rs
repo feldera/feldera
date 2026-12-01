@@ -9427,6 +9427,90 @@ fn stamp_protocol_features(table_dir: &Path, features: &[&str]) {
     std::fs::rename(&tmp, log_dir.join(format!("{next_version:020}.json"))).unwrap();
 }
 
+/// DataFusion 55 prunes Parquet files, row groups and pages through a cast to TIME or BOOLEAN as
+/// if the cast kept the order of values. Each read here loses rows if the pruner does that. The
+/// redundant ranges on the same columns hand the raw column bounds to the file pruner.
+#[engine_test]
+pub fn lossy_cast_filter_test(engine: &dyn PipelineTestEngine) {
+    let table_dir = TempDir::new().unwrap();
+    let table_uri = table_dir.path().display().to_string();
+    let relation = relation();
+
+    // One file whose timestamps cross midnight and whose `bigint`s cast to true, false, true.
+    let rows: Vec<Value> = [
+        ("2024-01-01T23:00:00", -1),
+        ("2024-01-01T23:30:00", 0),
+        ("2024-01-02T00:30:00", 1),
+        ("2024-01-02T01:00:00", 2),
+    ]
+    .into_iter()
+    .map(|(ts, n)| {
+        let mut row = delta_test_record(n);
+        row["timestamp_ntz"] = json!(ts);
+        row
+    })
+    .collect();
+    run_async(async {
+        let table = create_table_from_arrow(&table_uri, &delta::table_schema(&relation), &[]).await;
+        write_data_to_table(table, &relation, &rows).await;
+    });
+
+    let snapshot = |key: &str, filter: &str| {
+        let config = HashMap::from([(key.to_string(), filter.to_string())]);
+        file_zset(
+            &relation,
+            &delta_table_snapshot_to_json(engine, &table_uri, &relation, &config),
+        )
+    };
+    let reads = [
+        (
+            "snapshot, snapshot_filter = timestamp_ntz >= timestamp '1970-01-01' and cast(timestamp_ntz as time) < time '06:00:00'",
+            snapshot(
+                "snapshot_filter",
+                "timestamp_ntz >= timestamp '1970-01-01' and cast(timestamp_ntz as time) < time '06:00:00'",
+            ),
+            &rows[2..],
+        ),
+        (
+            "follow, filter = arrow_cast(timestamp_ntz, 'Time64(Nanosecond)') < time '06:00:00'",
+            read_id_mapped_table(
+                engine,
+                &table_uri,
+                &relation,
+                1,
+                &[
+                    ("mode", json!("follow")),
+                    (
+                        "filter",
+                        json!("arrow_cast(timestamp_ntz, 'Time64(Nanosecond)') < time '06:00:00'"),
+                    ),
+                ],
+            ),
+            &rows[2..],
+        ),
+        (
+            "snapshot, filter = bigint > -2 and cast(bigint as boolean) < true",
+            snapshot("filter", "bigint > -2 and cast(bigint as boolean) < true"),
+            &rows[1..2],
+        ),
+    ];
+
+    let mismatches: Vec<String> = reads
+        .into_iter()
+        .filter_map(|(read, actual, expected)| {
+            let expected = rows_zset(&relation, expected);
+            (actual != expected).then(|| {
+                format!(
+                    "{read}: expected {} rows, got {}",
+                    row_count(&expected),
+                    row_count(&actual)
+                )
+            })
+        })
+        .collect();
+    assert!(mismatches.is_empty(), "reads lost rows: {mismatches:#?}");
+}
+
 /// ```text
 /// input.json --> [pipeline1]--->delta_table-->[pipeline2]-->output.json
 /// ```

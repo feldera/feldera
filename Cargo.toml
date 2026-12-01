@@ -40,6 +40,7 @@ exclude = [
   "sql-to-dbsp-compiler/temp",
   "sql-to-dbsp-compiler/experiments",
   "sql-to-dbsp-compiler/multi",
+  "crates/vendor/datafusion-pruning-55.2.0",
 ]
 resolver = "2"
 
@@ -150,6 +151,9 @@ dashmap = "6.1.0"
 # TODO: un-ignore `a_spilling_aggregation_does_not_deadlock` once a release
 # carries apache/datafusion#24891.
 datafusion = "55"
+# Exact, because `[patch.crates-io]` below replaces it with a vendored copy
+# that has a pruning fix; see `crates/vendor/README.md`.
+datafusion-pruning = "=55.2.0"
 dbsp = { path = "crates/dbsp", version = "0.392.0" }
 # JSON functions applied to strings.
 datafusion-functions-json = "0.55.4"
@@ -396,6 +400,7 @@ tracing = "0.1.40"
 tracing-subscriber = "0.3.20"
 tracing-log = "0.2.0"
 toml = "1.1"
+toml_edit = "0.22"
 typedmap = "0.3.0"
 typeid = "1.0.3"
 url = { version = "2.5.0", features = ["serde"] }
@@ -422,6 +427,9 @@ parking_lot = "0.12.4"
 etl = { git = "https://github.com/feldera/etl", rev = "dbb7c00bf536b04108f399bb1fe56636d044d22a", default-features = false, features = [
     "tls-rustls-aws-lc-rs",
 ] }
+
+[patch.crates-io]
+datafusion-pruning = { path = "crates/vendor/datafusion-pruning-55.2.0" }
 
 [workspace.metadata.release]
 release = false

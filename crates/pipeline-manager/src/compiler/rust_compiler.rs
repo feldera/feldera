@@ -1690,9 +1690,27 @@ async fn prepare_workspace(
     };
 
     // Workspace: Cargo.toml
+    // The SQL compiler may have seen another checkout of the runtime, and a stored
+    // program may predate the runtime's `datafusion-pruning` patch, so that entry
+    // follows the runtime checked out now.
     let cargo_toml_source_path = extract_dir.join("Cargo.toml");
     let cargo_toml_target_path = workspace_dir.join("Cargo.toml");
-    copy_file(&cargo_toml_source_path, &cargo_toml_target_path).await?;
+    let cargo_toml_content = read_file_content(&cargo_toml_source_path).await?;
+    let runtime_cargo_toml_path = Path::new(&runtime_sources).join("Cargo.toml");
+    let runtime_cargo_toml_content = read_file_content(&runtime_cargo_toml_path).await?;
+    let cargo_toml_content = with_runtime_pruning_patch(
+        &cargo_toml_content,
+        &runtime_cargo_toml_content,
+        Path::new(&runtime_sources),
+    )
+    .map_err(|e| {
+        RustCompilationError::SystemError(format!(
+            "Unable to set the datafusion-pruning patch of '{}' from '{}': {e}",
+            cargo_toml_source_path.display(),
+            runtime_cargo_toml_path.display()
+        ))
+    })?;
+    recreate_file_with_content(&cargo_toml_target_path, &cargo_toml_content).await?;
 
     // Workspace: Cargo.lock
     // ---------------------
@@ -1714,6 +1732,74 @@ async fn prepare_workspace(
     })?;
 
     Ok(())
+}
+
+/// Returns the generated workspace `manifest` with its `[patch.crates-io]` entry for
+/// `datafusion-pruning` taken from the root manifest of the runtime at `runtime_sources`:
+/// the runtime's path, relative to `runtime_sources` if it is relative, or no entry if the
+/// runtime has none. Other entries are kept as they are, and a manifest that already has
+/// the right entry is returned unchanged.
+fn with_runtime_pruning_patch(
+    manifest: &str,
+    runtime_manifest: &str,
+    runtime_sources: &Path,
+) -> Result<String, toml_edit::TomlError> {
+    const PRUNING: &str = "datafusion-pruning";
+    fn pruning_path(manifest: &toml_edit::DocumentMut) -> Option<&str> {
+        manifest
+            .get("patch")?
+            .get("crates-io")?
+            .get(PRUNING)?
+            .get("path")?
+            .as_str()
+    }
+
+    let runtime_manifest: toml_edit::DocumentMut = runtime_manifest.parse()?;
+    let wanted = pruning_path(&runtime_manifest)
+        .map(|path| runtime_sources.join(path).to_string_lossy().into_owned());
+    let mut manifest_doc: toml_edit::DocumentMut = manifest.parse()?;
+    if pruning_path(&manifest_doc) == wanted.as_deref() {
+        return Ok(manifest.to_string());
+    }
+    match wanted {
+        Some(path) => {
+            let mut entry = toml_edit::InlineTable::new();
+            entry.insert("path", path.into());
+            let patch = manifest_doc.entry("patch").or_insert_with(|| {
+                let mut patch = toml_edit::Table::new();
+                patch.set_implicit(true);
+                toml_edit::Item::Table(patch)
+            });
+            let crates_io = &mut patch["crates-io"];
+            if crates_io.is_none() {
+                // A new table goes after all existing ones, as the SQL compiler writes it.
+                let mut table = toml_edit::Table::new();
+                table.set_position(usize::MAX);
+                *crates_io = toml_edit::Item::Table(table);
+            }
+            crates_io[PRUNING] = toml_edit::value(entry);
+        }
+        None => {
+            if let Some(patch) = manifest_doc
+                .get_mut("patch")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                if let Some(crates_io) = patch
+                    .get_mut("crates-io")
+                    .and_then(toml_edit::Item::as_table_like_mut)
+                {
+                    crates_io.remove(PRUNING);
+                    if crates_io.is_empty() {
+                        patch.remove("crates-io");
+                    }
+                }
+                if patch.is_empty() {
+                    manifest_doc.remove("patch");
+                }
+            }
+        }
+    }
+    Ok(manifest_doc.to_string())
 }
 
 /// Calls the compiler on the project with the provided source checksum and using the compilation profile.
@@ -2756,6 +2842,7 @@ mod test {
     use crate::db::types::utils::validate_program_info;
     use crate::db::types::version::Version;
     use std::collections::HashSet;
+    use std::path::Path;
 
     /// A pipeline with Rust UDFs fails to compile when the instance does not allow them.
     #[tokio::test]
@@ -3099,6 +3186,32 @@ mod test {
                 .await
                 .unwrap()
                 .contains(&format!("members = [\n  \"crates/{main_crate_name}\"\n]"))
+        );
+
+        // The workspace replaces `datafusion-pruning` with the selected runtime's copy
+        let workspace_toml: toml::Table =
+            toml::from_str(&read_file_content(&workspace_toml_file).await.unwrap()).unwrap();
+        let pruning_path = Path::new(
+            workspace_toml["patch"]["crates-io"]["datafusion-pruning"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let pruning_toml: toml::Table = toml::from_str(
+            &read_file_content(&pruning_path.join("Cargo.toml"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            pruning_toml["package"]["name"].as_str(),
+            Some("datafusion-pruning")
+        );
+        let runtime_path = Path::new(&test.compiler_config.dbsp_override_path);
+        assert!(
+            pruning_path
+                .canonicalize()
+                .unwrap()
+                .starts_with(runtime_path.canonicalize().unwrap())
         );
     }
 

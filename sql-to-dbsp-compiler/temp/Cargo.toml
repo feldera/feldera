@@ -44,6 +44,10 @@ metrics = { version = "0.23.0" }
 metrics-util = { version = "0.17.0" }
 sltsqlvalue = { path = "../lib/sltsqlvalue" }
 
+# The same pruning fix as the root workspace; see crates/vendor/README.md.
+[patch.crates-io]
+datafusion-pruning = { path = "../../crates/vendor/datafusion-pruning-55.2.0" }
+
 [lib]
 path = "src/lib.rs"
 doctest = false
