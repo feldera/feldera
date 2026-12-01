@@ -192,6 +192,21 @@ pub struct CoordinationStatus {
     pub distributable_outputs: Option<BTreeMap<String, DistributableOutput>>,
 }
 
+/// `/coordination/status` query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CoordinationStatusQuery {
+    /// If set, the pipeline writes a heartbeat to the `/coordination/status`
+    /// response each time this many milliseconds pass without a status.  A
+    /// heartbeat is a line with no text, that is, only a new-line character
+    /// (`\n`), where a status is a line of JSON.  The coordinator, which reads
+    /// the response, can then tell a connection that it lost from one that is
+    /// only quiet.  A value below 100 counts as 100.
+    ///
+    /// A pipeline without [CoordinationCapabilities::status_heartbeat] ignores
+    /// this.
+    pub heartbeat_ms: Option<u64>,
+}
+
 /// Coordination features that a pipeline supports.
 ///
 /// The coordinator uses these to refuse a configuration that a pipeline would
@@ -230,6 +245,10 @@ pub struct CoordinationCapabilities {
     /// that value.
     #[serde(default)]
     pub accepts_paused_step_inputs: bool,
+
+    /// The pipeline obeys [CoordinationStatusQuery::heartbeat_ms].
+    #[serde(default)]
+    pub status_heartbeat: bool,
 }
 
 impl CoordinationCapabilities {
@@ -241,6 +260,7 @@ impl CoordinationCapabilities {
             step_request_seq: true,
             has_checkpoint_output_assignment: true,
             accepts_paused_step_inputs: true,
+            status_heartbeat: true,
         }
     }
 }

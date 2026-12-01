@@ -74,8 +74,8 @@ use feldera_types::config::{
 };
 use feldera_types::coordination::{
     AdHocScan, CheckpointOutputAssignment, CheckpointOutputAssignmentQuery, CoordinationActivate,
-    CoordinationCapabilities, CoordinationStatus, DistributableOutput, InputChoices, Labels,
-    OutputPartReport, RestartArgs, Step, StepRequest,
+    CoordinationCapabilities, CoordinationStatus, CoordinationStatusQuery, DistributableOutput,
+    InputChoices, Labels, OutputPartReport, RestartArgs, Step, StepRequest,
 };
 use feldera_types::format::json::JsonEncoderConfig;
 use feldera_types::pipeline_diff::PipelineDiff;
@@ -115,7 +115,7 @@ use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
     borrow::Cow,
     net::TcpListener,
@@ -5632,47 +5632,72 @@ async fn coordination_activate_handler(
     Ok(HttpResponse::Ok().finish())
 }
 
+/// Streams the pipeline's [CoordinationStatus] to the coordinator, as one line
+/// of JSON at the start and one more each time the status changes.  The
+/// response does not end.
+///
+/// With [CoordinationStatusQuery::heartbeat_ms], the stream also has
+/// heartbeats, which are lines with no text.
 #[get("/coordination/status")]
-async fn coordination_status(state: WebData<ServerState>) -> Result<HttpResponse, PipelineError> {
-    let stream = unfold((state, None), |(state, prev)| async move {
+async fn coordination_status(
+    state: WebData<ServerState>,
+    status_query: web::Query<CoordinationStatusQuery>,
+) -> Result<HttpResponse, PipelineError> {
+    let heartbeat = status_query
+        .heartbeat_ms
+        .map(|ms| Duration::from_millis(ms).max(Duration::from_millis(100)));
+
+    // Each item is a status, or `None` for a heartbeat.
+    let stream = unfold((state, None), move |(state, prev)| async move {
         let status = match prev {
             None => get_status(&state, false),
-            Some(prev) => loop {
-                let notify = state.desired_status_change.notified();
-                let status = get_status(&state, false);
-                if status != prev {
-                    break status;
-                }
+            Some(prev) => {
+                let heartbeat_deadline = heartbeat.map(|heartbeat| Instant::now() + heartbeat);
+                loop {
+                    let mut wait = Duration::from_secs(1);
+                    if let Some(deadline) = heartbeat_deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Some((None, (state, Some(prev))));
+                        }
+                        wait = wait.min(deadline - now);
+                    }
 
-                // We put a 1-second timeout on this because the status can
-                // change without desired_status_change being notified in two cases:
-                //
-                // - Bootstrapping has completed.
-                //
-                // - Replaying is completed.
-                //
-                // Either of these can only happen at most once per pipeline run
-                // (and they can't both happen), and it's probably OK that the
-                // notification is delayed a bit.  (If it turns out that prompt
-                // notification is important, then we can arrange for that.)
-                let _ = timeout(Duration::from_secs(1), notify).await;
-            },
+                    let notify = state.desired_status_change.notified();
+                    let status = get_status(&state, false);
+                    if status != prev {
+                        break status;
+                    }
+
+                    // Wake up at the heartbeat deadline, if there is one, and at
+                    // least once a second, because the status can change without
+                    // a notification of desired_status_change, for example when
+                    // bootstrapping or replay completes.  Each of these happens at
+                    // most once per pipeline run, so it is OK for the update to be
+                    // late by up to a second.
+                    let _ = timeout(wait, notify).await;
+                }
+            }
         };
         Some((
-            CoordinationStatus {
+            Some(CoordinationStatus {
                 incarnation_uuid: state.incarnation_uuid,
                 status: status.clone(),
                 capabilities: CoordinationCapabilities::current(),
                 // Unset means that this host does not know, not that it can
                 // distribute nothing.
                 distributable_outputs: state.distributable_outputs.get().cloned(),
-            },
+            }),
             (state, Some(status)),
         ))
     });
     Ok(
         HttpResponseBuilder::new(StatusCode::OK).streaming(stream.map(|value| {
-            Ok::<_, Infallible>(Bytes::from(serde_json::to_string(&value).unwrap() + "\n"))
+            let line = match value {
+                Some(status) => serde_json::to_string(&status).unwrap() + "\n",
+                None => "\n".into(),
+            };
+            Ok::<_, Infallible>(Bytes::from(line))
         })),
     )
 }
@@ -6587,6 +6612,7 @@ mod test_coordination_access {
         ControllerError,
         server::{InitializationState, PipelinePhase},
     };
+    use actix_web::body::{BoxBody, MessageBody};
     use actix_web::{
         App,
         dev::ServiceResponse,
@@ -6594,9 +6620,14 @@ mod test_coordination_access {
         test::{TestRequest, call_service, init_service, read_body_json},
         web::Data as WebData,
     };
+    use bytes::Bytes;
     use feldera_mtls::{Caller, PipelineClientAuth, pipeline_certificate_uri};
-    use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus};
+    use feldera_types::{
+        coordination::CoordinationStatus,
+        runtime_status::{BootstrapConfig, RuntimeDesiredStatus},
+    };
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
+    use std::{future::poll_fn, pin::Pin, time::Duration};
     use uuid::Uuid;
 
     fn state(desired_status: RuntimeDesiredStatus) -> ServerState {
@@ -6654,6 +6685,84 @@ mod test_coordination_access {
                 }
             }
         }
+    }
+
+    /// Returns the next chunk of `body`, or `None` if none arrives within
+    /// `wait`.
+    async fn next_chunk(body: &mut BoxBody, wait: Duration) -> Option<Bytes> {
+        tokio::time::timeout(wait, poll_fn(|cx| Pin::new(&mut *body).poll_next(cx)))
+            .await
+            .ok()
+            .map(|chunk| chunk.unwrap().unwrap())
+    }
+
+    /// With `heartbeat_ms`, `/coordination/status` sends an empty line each
+    /// time that much time passes without a status update.
+    #[actix_web::test]
+    async fn status_sends_heartbeats() {
+        let app = init_service(build_app(
+            App::new(),
+            WebData::new(state(RuntimeDesiredStatus::Coordination)),
+        ))
+        .await;
+        let request = TestRequest::get()
+            .uri("/coordination/status?heartbeat_ms=100")
+            .to_request();
+        let mut body = call_service(&app, request).await.into_body();
+        let first = next_chunk(&mut body, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let status: CoordinationStatus = serde_json::from_slice(&first).unwrap();
+        assert!(status.capabilities.status_heartbeat);
+        for _ in 0..3 {
+            let heartbeat = next_chunk(&mut body, Duration::from_secs(10)).await;
+            assert_eq!(heartbeat.as_deref(), Some(&b"\n"[..]));
+        }
+    }
+
+    /// A `heartbeat_ms` below 100 counts as 100, so that heartbeats cannot flood
+    /// the coordinator.
+    #[actix_web::test]
+    async fn status_heartbeats_are_at_least_100_ms_apart() {
+        let app = init_service(build_app(
+            App::new(),
+            WebData::new(state(RuntimeDesiredStatus::Coordination)),
+        ))
+        .await;
+        let request = TestRequest::get()
+            .uri("/coordination/status?heartbeat_ms=0")
+            .to_request();
+        let mut body = call_service(&app, request).await.into_body();
+        next_chunk(&mut body, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            let heartbeat = next_chunk(&mut body, Duration::from_secs(10)).await;
+            assert_eq!(heartbeat.as_deref(), Some(&b"\n"[..]));
+        }
+        assert!(start.elapsed() >= Duration::from_millis(300));
+    }
+
+    /// Without `heartbeat_ms`, `/coordination/status` sends nothing while the
+    /// status does not change, as before heartbeats.
+    #[actix_web::test]
+    async fn status_sends_no_heartbeats_by_default() {
+        let app = init_service(build_app(
+            App::new(),
+            WebData::new(state(RuntimeDesiredStatus::Coordination)),
+        ))
+        .await;
+        let request = TestRequest::get().uri("/coordination/status").to_request();
+        let mut body = call_service(&app, request).await.into_body();
+        let first = next_chunk(&mut body, Duration::from_secs(10))
+            .await
+            .unwrap();
+        serde_json::from_slice::<CoordinationStatus>(&first).unwrap();
+        assert_eq!(
+            next_chunk(&mut body, Duration::from_millis(1500)).await,
+            None
+        );
     }
 
     async fn assert_no_coordinator(response: ServiceResponse, path: &str) {
