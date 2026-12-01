@@ -135,6 +135,8 @@ pub(super) fn render(
             if !matches!(
                 opcode,
                 "COALESCE"
+                    | "ARRAY_CONVERT"
+                    | "IS_DISTINCT"
                     | "EQ"
                     | "NEQ"
                     | "GT"
@@ -176,6 +178,9 @@ pub(super) fn render(
             }
             if lazy {
                 out.push(')');
+            }
+            if opcode == "ARRAY_CONVERT" {
+                newline(out, depth);
             }
             out.push(')');
         }

@@ -1435,6 +1435,14 @@ fn scalar_projection_stream_ids_match_the_reference() {
     // Each ID comes from the map closure in the direct incremental Java circuit.
     let cases = [
         (
+            "CREATE TABLE t(a INT, b INT NOT NULL); CREATE VIEW v AS SELECT a IS DISTINCT FROM b AS x FROM t;",
+            "dcc920de6be0d4796e6c25e2d7b39b9dbc4aff756931f3d3bed35e62269dd522",
+        ),
+        (
+            "CREATE TABLE t(a INT ARRAY); CREATE VIEW v AS SELECT CAST(a AS BIGINT ARRAY) AS x FROM t;",
+            "b83889307439a5ac48ae62fc066049ef9fe6e64208a6226b7e02cbeefe265748",
+        ),
+        (
             "CREATE TABLE t(b BOOLEAN); CREATE VIEW v AS SELECT NOT b AS n FROM t;",
             "e53202266a266a809d1a2c3d352672f4012ef55e833c343a0421bedbf0dbe29d",
         ),
