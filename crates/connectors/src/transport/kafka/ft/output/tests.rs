@@ -442,53 +442,151 @@ fn proxy_passes_end_txn_errors_and_holds_the_success() {
     assert_eq!(read_topic(&cluster).len(), 1);
 }
 
-/// A fenced producer is unusable. The sink reports a fatal error, turns
-/// unhealthy, and holds the output thread until the pipeline shuts down
-/// instead of dropping later output.
-#[test]
-fn a_fenced_producer_holds_the_sink_until_shutdown() {
-    let cluster = cluster();
-    let (mut endpoint, callbacks, shutdown) = endpoint(&cluster);
-
-    endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
-    endpoint.push_buffer(b"fenced").unwrap();
-    cluster.request_errors(
-        RDKafkaApiKey::EndTxn,
-        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_PRODUCER_FENCED],
+/// Asserts that the sink replaced its producer without a fatal error, that
+/// a report contains `hint`, and that the sink is healthy again.
+fn assert_replaced(callbacks: &RecordingCallbacks, hint: &str) {
+    let errors = callbacks.errors();
+    assert!(errors.iter().all(|(fatal, ..)| !fatal), "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|(_, tag, text)| *tag == Some("kafka_ft_producer_replaced") && text.contains(hint)),
+        "replacing the producer must be reported as a connector error that contains {hint:?}: {errors:?}"
     );
-
-    let worker = BatchWorker::new(endpoint);
-    wait(
-        || {
-            callbacks.errors().iter().any(|(fatal, ..)| *fatal)
-                && matches!(
-                    callbacks.health_status(),
-                    Some(ConnectorHealthStatus::Unhealthy)
-                )
-        },
-        30_000,
-    )
-    .expect("the fence must be reported as a fatal error");
     assert!(matches!(
         callbacks.health_status(),
-        Some(ConnectorHealthStatus::Unhealthy)
+        Some(ConnectorHealthStatus::Healthy)
     ));
-    assert!(
-        worker
-            .finished
-            .recv_timeout(Duration::from_secs(2))
-            .is_err(),
-        "the sink must hold the output thread after a fatal error"
+}
+
+/// Returns the transaction number and payload of each record in the topic.
+fn read_payloads(cluster: &MockCluster<'_, DefaultProducerContext>) -> Vec<(u64, String)> {
+    read_topic(cluster)
+        .into_iter()
+        .map(|(position, payload)| (position.transaction, payload))
+        .collect()
+}
+
+fn payloads<const N: usize>(expected: [(u64, &str); N]) -> Vec<(u64, String)> {
+    expected
+        .map(|(transaction, payload)| (transaction, payload.to_owned()))
+        .to_vec()
+}
+
+/// A fenced producer is unusable. As a restart would, the sink replaces it,
+/// sends the transaction again and commits, without a fatal error. A fence
+/// during a short transaction probably comes from another producer, and the
+/// report says what that does to the topic.
+///
+/// The fences in these tests come on AddPartitionsToTxn, so that no record of
+/// the first attempt reaches the mock broker, which does not hide aborted
+/// records.
+#[test]
+fn a_fence_replaces_the_producer() {
+    let cluster = cluster();
+    let (mut sink, callbacks, _shutdown) = endpoint(&cluster);
+
+    sink.batch_start(0, OutputBatchType::Delta).unwrap();
+    cluster.request_errors(
+        RDKafkaApiKey::AddPartitionsToTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_PRODUCER_FENCED],
     );
-    shutdown.cancel();
-    let (result, _endpoint) = worker.finish();
-    let error = result.expect_err("a fatal error must end the batch with an error");
-    assert!(error.to_string().contains("fenced"), "{error}");
-    let errors = callbacks.errors();
-    let (fatal, tag, text) = errors.iter().find(|(fatal, ..)| *fatal).unwrap();
-    assert!(*fatal);
-    assert_eq!(*tag, Some("kafka_ft_fatal"));
-    assert!(text.contains(TOPIC), "{text}");
+    sink.push_buffer(b"fenced").unwrap();
+    let (result, mut sink) = BatchWorker::new(sink).finish();
+    result.expect("the sink must replace a fenced producer");
+    assert_replaced(
+        &callbacks,
+        "probably fenced this one; if the other producer is an old instance of this pipeline",
+    );
+    assert_replaced(&callbacks, "the topic gets a mix of the output of both");
+
+    sink.batch_start(1, OutputBatchType::Delta).unwrap();
+    sink.push_buffer(b"after recovery").unwrap();
+    sink.batch_end().unwrap();
+    assert_eq!(
+        read_payloads(&cluster),
+        payloads([(0, "fenced"), (1, "after recovery")])
+    );
+}
+
+/// A broker that expires a transaction fences its producer, and librdkafka
+/// reports that as a fatal fence (issue #8151). The sink replaces the
+/// producer, and the report suggests a larger `transaction.timeout.ms`.
+#[test]
+fn a_fence_after_the_transaction_timeout_replaces_the_producer() {
+    let cluster = cluster();
+    let (mut sink, callbacks, _shutdown) = endpoint(&cluster);
+
+    sink.batch_start(0, OutputBatchType::Delta).unwrap();
+    sink.push_buffer(b"committed before").unwrap();
+    sink.batch_end().unwrap();
+
+    sink.batch_start(1, OutputBatchType::Delta).unwrap();
+    // Outlive the one second transaction timeout.
+    thread::sleep(Duration::from_millis(1200));
+    cluster.request_errors(
+        RDKafkaApiKey::AddPartitionsToTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH],
+    );
+    sink.push_buffer(b"expired").unwrap();
+    sink.push_buffer(b"expired too").unwrap();
+
+    let (result, mut sink) = BatchWorker::new(sink).finish();
+    result.expect("the sink must recover from a fence after the transaction timeout");
+    assert_replaced(&callbacks, "raise transaction.timeout.ms");
+
+    sink.batch_start(2, OutputBatchType::Delta).unwrap();
+    sink.push_buffer(b"after recovery").unwrap();
+    sink.batch_end().unwrap();
+    assert_eq!(
+        read_payloads(&cluster),
+        payloads([
+            (0, "committed before"),
+            (1, "expired"),
+            (1, "expired too"),
+            (2, "after recovery")
+        ])
+    );
+}
+
+/// When the new producer finds that another producer committed the open
+/// transaction, the sink skips it, as a restart would, instead of writing it
+/// twice, and goes on with the next one. The report says what a second
+/// pipeline does to the topic.
+#[test]
+fn a_fence_by_a_producer_that_committed_the_transaction_skips_it() {
+    let cluster = cluster();
+    let (mut sink, callbacks, _shutdown) = endpoint(&cluster);
+
+    sink.batch_start(0, OutputBatchType::Delta).unwrap();
+    let (mut other, _other_callbacks, _other_shutdown) = endpoint(&cluster);
+    other.batch_start(0, OutputBatchType::Delta).unwrap();
+    other.push_buffer(b"from the other producer").unwrap();
+    other.batch_end().unwrap();
+    // The mock broker gives the second producer a new producer id instead of
+    // fencing the first one, so inject the fence.
+    cluster.request_errors(
+        RDKafkaApiKey::AddPartitionsToTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_PRODUCER_FENCED],
+    );
+    sink.push_buffer(b"from the fenced producer").unwrap();
+
+    let (result, mut sink) = BatchWorker::new(sink).finish();
+    result.expect("the sink must skip a transaction that another producer committed");
+    assert_replaced(
+        &callbacks,
+        "committed transaction 0 for Kafka topic 'ft_test_topic', so this pipeline skips it, as a restart would, and drops its 1 messages; if the other producer is an old instance",
+    );
+    assert!(sink.spool.is_empty());
+    assert_eq!(sink.next_transaction, 1);
+
+    sink.batch_start(1, OutputBatchType::Delta).unwrap();
+    sink.push_buffer(b"next transaction").unwrap();
+    sink.batch_end().unwrap();
+    assert_eq!(
+        read_payloads(&cluster),
+        payloads([(0, "from the other producer"), (1, "next transaction")])
+    );
 }
 
 /// Shutdown ends a commit loop that waits on a down broker within one
