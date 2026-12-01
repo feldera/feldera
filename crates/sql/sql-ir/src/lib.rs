@@ -44,7 +44,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(
@@ -153,7 +153,48 @@ impl Field {
 #[derive(Clone, Debug)]
 pub struct Node {
     class: NodeClass,
-    fields: Shared<IndexMap<String, Field>>,
+    fields: Shared<NodeFields>,
+}
+
+struct NodeFields {
+    values: IndexMap<String, Field>,
+    inner_edges: OnceLock<Option<Box<[coalesce::InnerEdge]>>>,
+}
+
+impl fmt::Debug for NodeFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.values.fmt(f)
+    }
+}
+
+impl Clone for NodeFields {
+    fn clone(&self) -> Self {
+        Self {
+            values: self.values.clone(),
+            inner_edges: Default::default(),
+        }
+    }
+}
+
+impl Deref for NodeFields {
+    type Target = IndexMap<String, Field>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl DerefMut for NodeFields {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner_edges.take();
+        &mut self.values
+    }
+}
+
+impl PartialEq for NodeFields {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -184,7 +225,10 @@ impl Node {
     fn new(class: NodeClass, fields: IndexMap<String, Field>) -> Self {
         Self {
             class,
-            fields: Shared(Arc::new(fields)),
+            fields: Shared(Arc::new(NodeFields {
+                values: fields,
+                inner_edges: Default::default(),
+            })),
         }
     }
 
@@ -285,6 +329,13 @@ impl Node {
     }
 
     pub fn field(&self, name: &str) -> Option<&Field> {
+        if self.fields.len() <= 6 {
+            return self
+                .fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value);
+        }
         self.fields.get(name)
     }
 }
@@ -487,14 +538,21 @@ impl Circuit {
     /// determines the traversal, independent of input edges and allocation IDs.
     pub fn operator_order(&self, order: BodyOrder) -> Result<Vec<NodeId>, Error> {
         let mut stack = vec![(self.root, false)];
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen =
+            wire::IdBitmap::empty(&self.nodes, NodeId::Outer(0)..=NodeId::Outer(u64::MAX));
+        let mut sparse = std::collections::BTreeSet::new();
         let mut result = Vec::new();
         while let Some((id, finished)) = stack.pop() {
             if finished {
                 result.push(id);
                 continue;
             }
-            if !seen.insert(id) {
+            let first = match id {
+                NodeId::Outer(n) => seen.as_mut().and_then(|bits| bits.insert(n)),
+                NodeId::Inner(_) => None,
+            }
+            .unwrap_or_else(|| sparse.insert(id));
+            if !first {
                 return Err(Error(format!(
                     "operator {id:?} occurs in multiple body slots"
                 )));

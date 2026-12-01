@@ -3,10 +3,9 @@
 //! relational origin. Emit those definitions at their first surviving use.
 
 use super::{
-    timing, wire, BodyOrder, Circuit, CircuitEditor, Error, Field, Node, NodeId,
+    timing, wire, BodyOrder, Circuit, CircuitEditor, Error, Field, Node, NodeFields, NodeId,
     OperatorKind as Op, OutputPort,
 };
-use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -205,6 +204,7 @@ impl CircuitEditor {
         let traversal = timing::span("rebuild.traversal");
         let mut writer = Writer {
             circuit: self.circuit(),
+            inner_nodes: dense_inner_nodes(self.circuit()),
             aliases,
             inherited_types,
             emitted: EmittedNodes::new(&self.circuit().nodes),
@@ -234,15 +234,19 @@ impl CircuitEditor {
         drop(traversal);
 
         let arena_edit = timing::span("rebuild.arena_edit");
-        // Edges were visited in wire order. Keep reachable nodes in their
-        // original arena and replace only nodes whose definition sites moved.
         let original = self.circuit;
         let mut nodes = std::sync::Arc::unwrap_or_clone(original.nodes.0);
         if emitted.count != nodes.len() {
             nodes.retain(|id, _| emitted.contains(*id));
         }
-        for (id, replacement) in changes {
-            *nodes.get_mut(&id).expect("visited arena node") = replacement;
+        // Apply later fields first so removing a field preserves earlier indices.
+        for (id, index, replacement) in changes.into_iter().rev() {
+            let fields = &mut nodes.get_mut(&id).expect("visited arena node").fields;
+            if let Some(value) = replacement {
+                fields[index] = value;
+            } else {
+                fields.shift_remove_index(index);
+            }
         }
         nodes.extend(inline_nodes);
         drop(arena_edit);
@@ -520,30 +524,109 @@ impl EmittedNodes {
     }
 }
 
+// Use direct lookups when the inner ID range is small enough for a pointer table.
+fn dense_inner_nodes(circuit: &Circuit) -> Vec<Option<&NodeFields>> {
+    let Some(last) = circuit
+        .last_inner_id()
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return Vec::new();
+    };
+    if last >= circuit.nodes.len().saturating_mul(8) {
+        return Vec::new();
+    }
+    let mut nodes: Vec<Option<&NodeFields>> = vec![None; last + 1];
+    for (id, node) in circuit.nodes.range(NodeId::Inner(0)..) {
+        nodes[id.number() as usize] = Some(&node.fields);
+    }
+    nodes
+}
+
+const INNER_STACK_LIMIT: u8 = 48;
+
+pub(super) struct InnerEdge {
+    number: u64,
+    depth: u8,
+    definition: bool,
+}
+
+impl NodeFields {
+    // Cache wire order when every field needs only inner edge placement.
+    fn inner_edges(&self) -> Option<&[InnerEdge]> {
+        self.inner_edges
+            .get_or_init(|| {
+                let mut edges = Vec::new();
+                for (name, field) in self.iter() {
+                    if name != "annotations" && !collect_rebuild_edges(field, 1, &mut edges) {
+                        return None;
+                    }
+                }
+                Some(edges.into_boxed_slice())
+            })
+            .as_deref()
+    }
+}
+
+fn collect_rebuild_edges(field: &Field, depth: u8, edges: &mut Vec<InnerEdge>) -> bool {
+    if depth >= INNER_STACK_LIMIT {
+        return false;
+    }
+    match field {
+        Field::Reference(NodeId::Inner(n)) | Field::Definition(NodeId::Inner(n)) => {
+            edges.push(InnerEdge {
+                number: *n,
+                depth,
+                definition: matches!(field, Field::Definition(_)),
+            });
+            true
+        }
+        Field::Array(items) => items
+            .iter()
+            .all(|f| collect_rebuild_edges(f, depth + 1, edges)),
+        Field::Object(items) => items
+            .values()
+            .all(|f| collect_rebuild_edges(f, depth + 1, edges)),
+        Field::Data(value) => !value.is_array() && !value.is_object(),
+        _ => false,
+    }
+}
+
 struct Writer<'a> {
     circuit: &'a Circuit,
+    inner_nodes: Vec<Option<&'a NodeFields>>,
     aliases: &'a BTreeMap<NodeId, Replacement>,
     inherited_types: BTreeMap<NodeId, NodeId>,
     emitted: EmittedNodes,
-    changes: Vec<(NodeId, Node)>,
+    changes: Vec<(NodeId, usize, Option<Field>)>,
     inline_nodes: BTreeMap<NodeId, Node>,
     origins: OriginDefinitions<'a>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    fn inner_edges(&self, id: NodeId) -> Option<&'a [InnerEdge]> {
+        if self.inner_nodes.is_empty() {
+            self.circuit.node(id)?.fields.inner_edges()
+        } else {
+            self.inner_nodes
+                .get(usize::try_from(id.number()).ok()?)
+                .copied()
+                .flatten()?
+                .inner_edges()
+        }
+    }
+
     /// Place each surviving definition at its first use. Build the typed arena directly
     /// so a rewrite does not materialize another complete wire document.
     fn node(&mut self, id: NodeId, depth: usize) -> Result<Field, Error> {
         wire::check_depth(depth)?;
-        let id = match id {
-            NodeId::Outer(_) => self.aliases.get(&id).map_or(id, |r| r.operator()),
-            NodeId::Inner(_) => id,
-        };
-        // Expression edges link arena nodes. Follow long chains on the heap
-        // without counting them as nested fields of a single wire object.
-        if depth >= 48 && matches!(id, NodeId::Inner(_)) {
-            return self.deep_inner_node(id);
+        if matches!(id, NodeId::Inner(_)) {
+            return Ok(if self.inner_node(id, depth)? {
+                Field::Definition(id)
+            } else {
+                Field::Reference(id)
+            });
         }
+        let id = self.aliases.get(&id).map_or(id, |r| r.operator());
         if !self.emitted.insert(id) {
             return Ok(Field::Reference(id));
         }
@@ -551,31 +634,12 @@ impl Writer<'_> {
             .circuit
             .node(id)
             .ok_or_else(|| Error::new(format!("rewritten circuit references missing {id:?}")))?;
-        if matches!(id, NodeId::Inner(_)) {
-            // Most expressions survive unchanged. Traverse their edges to place
-            // definitions, but copy the field map only when an edge moves.
-            let mut rebuilt = None;
-            for (name, field) in node.fields.iter() {
-                if name != "annotations" {
-                    if let Some(value) = self.relocated(field, depth + 1, &mut Self::node)? {
-                        rebuilt
-                            .get_or_insert_with(|| node.clone())
-                            .fields
-                            .insert(name.clone(), value);
-                    }
-                }
-            }
-            if let Some(node) = rebuilt {
-                self.changes.push((id, node));
-            }
-            return Ok(Field::Definition(id));
-        }
-        let mut fields = IndexMap::with_capacity(node.fields.len());
-        for (name, field) in node.fields.iter() {
+        for (index, (name, field)) in node.fields.iter().enumerate() {
             let value = match (name.as_str(), field) {
                 ("expressionDefinitions", _)
                     if id == self.circuit.root && self.circuit.live_relations =>
                 {
+                    self.changes.push((id, index, None));
                     continue;
                 }
                 ("inputs", _) if node.operator_kind() == Some(Op::Nested) => {
@@ -592,10 +656,13 @@ impl Writer<'_> {
                             let [port] = ports.as_slice() else {
                                 return Err(Error::new("delta requires one external input"));
                             };
-                            inputs.push(self.field(port, depth + 2)?);
+                            inputs.push(
+                                self.relocated(port, depth + 2, &mut Self::node)?
+                                    .unwrap_or_else(|| port.clone()),
+                            );
                         }
                     }
-                    Field::Array(inputs)
+                    Some(Field::Array(inputs))
                 }
                 ("allOperators", Field::Array(body)) => {
                     let mut kept = Vec::with_capacity(body.len());
@@ -605,23 +672,73 @@ impl Writer<'_> {
                             kept.push(self.node(id, depth + 2)?);
                         }
                     }
-                    Field::Array(kept)
+                    (kept != *body).then_some(Field::Array(kept))
                 }
                 ("outputType", _) if self.inherited_types.contains_key(&id) => {
-                    self.node(self.inherited_types[&id], depth + 1)?
+                    let value = self.node(self.inherited_types[&id], depth + 1)?;
+                    (value != *field).then_some(value)
                 }
                 ("provenance", Field::Data(origin)) => {
-                    Field::Data(self.origins.emit(origin, false)?)
+                    self.origins.emit(origin, false)?.map(Field::Data)
                 }
-                ("annotations", _) => field.clone(),
-                ("metadata", _) if id == self.circuit.root => field.clone(),
-                _ => self.field(field, depth + 1)?,
+                ("annotations", _) => None,
+                ("metadata", _) if id == self.circuit.root => None,
+                _ => self.relocated(field, depth + 1, &mut Self::node)?,
             };
-            fields.insert(name.clone(), value);
+            if let Some(value) = value {
+                self.changes.push((id, index, Some(value)));
+            }
         }
-        self.changes
-            .push((id, Node::new(node.class.clone(), fields)));
         Ok(Field::Definition(id))
+    }
+
+    fn inner_node(&mut self, id: NodeId, depth: usize) -> Result<bool, Error> {
+        if depth >= usize::from(INNER_STACK_LIMIT) {
+            return Ok(matches!(self.deep_inner_node(id)?, Field::Definition(_)));
+        }
+        if !self.emitted.insert(id) {
+            return Ok(false);
+        }
+        if let Some(edges) = self.inner_edges(id) {
+            for (i, edge) in edges.iter().enumerate() {
+                let first =
+                    self.inner_node(NodeId::Inner(edge.number), depth + usize::from(edge.depth))?;
+                if first != edge.definition {
+                    // Replay the visited prefix and place the remaining edges in wire order.
+                    let mut visited = edges[..i].iter().map(|edge| edge.definition).chain([first]);
+                    let mut place = |writer: &mut Self, child, depth| match visited.next() {
+                        Some(true) => Ok(Field::Definition(child)),
+                        Some(false) => Ok(Field::Reference(child)),
+                        None => writer.node(child, depth),
+                    };
+                    self.inner_fields(id, depth + 1, &mut place)?;
+                    break;
+                }
+            }
+        } else {
+            self.inner_fields(id, depth + 1, &mut Self::node)?;
+        }
+        Ok(true)
+    }
+
+    fn inner_fields(
+        &mut self,
+        id: NodeId,
+        depth: usize,
+        place: &mut impl FnMut(&mut Self, NodeId, usize) -> Result<Field, Error>,
+    ) -> Result<(), Error> {
+        let node = self
+            .circuit
+            .node(id)
+            .ok_or_else(|| Error::new(format!("rewritten circuit references missing {id:?}")))?;
+        for (index, (name, field)) in node.fields().enumerate() {
+            if name != "annotations" {
+                if let Some(value) = self.relocated(field, depth, place)? {
+                    self.changes.push((id, index, Some(value)));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn deep_inner_node(&mut self, root: NodeId) -> Result<Field, Error> {
@@ -652,27 +769,14 @@ impl Writer<'_> {
                     pending.extend(edges.drain(..).rev().map(Step::Visit));
                 }
                 Step::Rebuild(id, start) => {
-                    let node = self.circuit.node(id).expect("visited inner node");
-                    let mut rebuilt = None;
                     let mut children = placements.drain(start..);
-                    for (name, field) in node.fields().filter(|(name, _)| *name != "annotations") {
-                        let mut placement = |_: &mut Self, id, _| {
-                            let child = children.next().expect("visited inner edge");
-                            debug_assert_eq!(child.node_id(), Some(id));
-                            Ok(child)
-                        };
-                        if let Some(value) = self.relocated(field, 0, &mut placement)? {
-                            rebuilt
-                                .get_or_insert_with(|| node.clone())
-                                .fields
-                                .insert(name.to_owned(), value);
-                        }
-                    }
+                    self.inner_fields(id, 0, &mut |_, id, _| {
+                        let child = children.next().expect("visited inner edge");
+                        debug_assert_eq!(child.node_id(), Some(id));
+                        Ok(child)
+                    })?;
                     debug_assert_eq!(children.len(), 0);
                     drop(children);
-                    if let Some(node) = rebuilt {
-                        self.changes.push((id, node));
-                    }
                     placements.push(Field::Definition(id));
                 }
             }
@@ -680,7 +784,7 @@ impl Writer<'_> {
         Ok(placements.pop().expect("placement of the root"))
     }
 
-    /// Visit an inner property and return its new representation only if it changed.
+    /// Visit a property and return its new representation only if it changed.
     fn relocated(
         &mut self,
         field: &Field,
@@ -702,55 +806,47 @@ impl Writer<'_> {
                 }
                 Ok(edited.map(Field::Array))
             }
-            Field::Object(fields) if OutputPort::from_field(field).is_none() => {
+            Field::Object(fields) => {
+                let port = OutputPort::from_field(field);
                 let mut edited = None;
                 for (i, child) in fields.values().enumerate() {
-                    if let Some(value) = self.relocated(child, depth + 1, place)? {
+                    let value = if port.is_some() {
+                        self.relocated(child, depth + 1, &mut Self::node)?
+                    } else {
+                        self.relocated(child, depth + 1, place)?
+                    };
+                    if let Some(value) = value {
                         edited.get_or_insert_with(|| fields.clone())[i] = value;
                     }
                 }
+                if let Some(number) = port.and_then(|p| self.forwarded_number(p)) {
+                    edited.get_or_insert_with(|| fields.clone())["outputNumber"] =
+                        Field::Data(number.into());
+                }
                 Ok(edited.map(Field::Object))
             }
-            Field::Data(value) if !value.is_object() && !value.is_array() => Ok(None),
-            _ => {
-                let value = self.field(field, depth)?;
+            Field::Reference(id) => Ok(self
+                .aliases
+                .get(id)
+                .map(|replacement| Field::Reference(replacement.operator()))
+                .filter(|value| value != field)),
+            Field::Definition(id) => {
+                let value = self.node(*id, depth)?;
                 Ok((value != *field).then_some(value))
             }
+            // Normalize structured data from builders as the wire decoder does.
+            Field::Data(value @ (Value::Array(_) | Value::Object(_))) => {
+                wire::read(value.clone(), false, &mut self.inline_nodes, depth).map(Some)
+            }
+            Field::Data(_) => Ok(None),
         }
     }
 
-    fn field(&mut self, field: &Field, depth: usize) -> Result<Field, Error> {
-        wire::check_depth(depth)?;
-        Ok(match field {
-            Field::Reference(id @ NodeId::Outer(_)) => {
-                Field::Reference(self.aliases.get(id).map_or(*id, |r| r.operator()))
-            }
-            Field::Reference(id) | Field::Definition(id) => self.node(*id, depth)?,
-            Field::Array(items) => Field::Array(
-                items
-                    .iter()
-                    .map(|f| self.field(f, depth + 1))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Field::Object(fields) => {
-                let mut object = IndexMap::with_capacity(fields.len());
-                for (name, child) in fields {
-                    object.insert(name.clone(), self.field(child, depth + 1)?);
-                }
-                if let Some(port) = OutputPort::from_field(field) {
-                    if let Some(Replacement::Stream(source)) = self.aliases.get(&port.operator) {
-                        object.insert("outputNumber".into(), Field::Data(source.number.into()));
-                    }
-                }
-                Field::Object(object)
-            }
-            // Builders can supply structured data such as source ranges and column indexes.
-            // Normalize these fields exactly as the decoder does on a wire round trip.
-            Field::Data(value @ (Value::Array(_) | Value::Object(_))) => {
-                wire::read(value.clone(), false, &mut self.inline_nodes, depth)?
-            }
-            Field::Data(value) => Field::Data(value.clone()),
-        })
+    fn forwarded_number(&self, port: OutputPort) -> Option<usize> {
+        match self.aliases.get(&port.operator)? {
+            Replacement::Stream(source) if source.number != port.number => Some(source.number),
+            _ => None,
+        }
     }
 }
 
@@ -782,7 +878,7 @@ impl<'a> OriginDefinitions<'a> {
         Ok(())
     }
 
-    fn emit(&mut self, wire: &Value, relation: bool) -> Result<Value, Error> {
+    fn emit(&mut self, wire: &Value, relation: bool) -> Result<Option<Value>, Error> {
         let id = wire["id"]
             .as_u64()
             .or_else(|| wire["ref"].as_u64())
@@ -793,7 +889,9 @@ impl<'a> OriginDefinitions<'a> {
             (&self.origins, &mut self.emitted_origins)
         };
         if let Some(previous) = emitted.get(&id) {
-            return Ok(json!({"ref":previous}));
+            let unchanged = wire.as_object().is_some_and(|o| o.len() == 1)
+                && wire["ref"].as_u64() == Some(*previous as u64);
+            return Ok((!unchanged).then(|| json!({"ref":previous})));
         }
         // Java numbers each identity at its first surviving use in the new circuit.
         let ordinal = emitted.len();
@@ -801,18 +899,23 @@ impl<'a> OriginDefinitions<'a> {
         let original = *definitions
             .get(&id)
             .ok_or_else(|| Error(format!("undefined provenance identity {id}")))?;
-        let mut result = original.clone();
-        result["id"] = ordinal.into();
+        let mut result =
+            (!std::ptr::eq(wire, original) || id != ordinal as u64).then(|| original.clone());
+        if let Some(value) = &mut result {
+            value["id"] = ordinal.into();
+        }
         if !relation {
             if let Some(child) = original.get("relation") {
-                result["relation"] = self.emit(child, true)?;
+                if let Some(value) = self.emit(child, true)? {
+                    result.get_or_insert_with(|| original.clone())["relation"] = value;
+                }
             }
             if let Some(children) = original["children"].as_array() {
-                result["children"] = children
-                    .iter()
-                    .map(|child| self.emit(child, false))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into();
+                for (index, child) in children.iter().enumerate() {
+                    if let Some(value) = self.emit(child, false)? {
+                        result.get_or_insert_with(|| original.clone())["children"][index] = value;
+                    }
+                }
             }
         }
         Ok(result)

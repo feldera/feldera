@@ -551,6 +551,61 @@ fn generated_expression_has_a_readable_position_before_finishing_the_edit() {
 }
 
 #[test]
+fn singleton_lookup_preserves_the_original_id_and_later_registrations() {
+    use feldera_sql_ir::CircuitEditor;
+
+    let graph = Circuit::from_json(json!({
+        "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[
+            {"class":"DBSPConstantOperator","id":1,"inputs":[],"types":[
+                {"class":"DBSPTypeBool","id":1,"singleton":true,"mayBeNull":false},
+                {"class":"DBSPTypeBool","id":2,"singleton":true,"mayBeNull":false}
+            ]}
+        ]
+    }))
+    .unwrap();
+    for registered in [None, Some(NodeId::Inner(1))] {
+        let mut edit = CircuitEditor::new(graph.clone());
+        let original = NodeId::Inner(2);
+        edit.derive_inner(original, []).unwrap();
+        if let Some(id) = registered {
+            edit.register_singleton(id).unwrap();
+        }
+        let found = edit.bool_type(original, false).unwrap();
+        assert_eq!(NodeId::from(found), registered.unwrap_or(original));
+    }
+}
+
+#[test]
+fn a_second_rebuild_follows_edited_inner_edges_in_wire_order() {
+    use feldera_sql_ir::CircuitEditor;
+
+    let graph = Circuit::from_json(json!({
+        "class":"DBSPCircuit","id":0,"declarations":[],"allOperators":[
+            {"class":"DBSPConstantOperator","id":1,"inputs":[],"function":{
+                "class":"DBSPTupleExpression","id":2,"fields":[
+                    {"class":"DBSPNullLiteral","id":3},{"node":3}
+                ]
+            }}
+        ]
+    }))
+    .unwrap();
+    let mut edit = CircuitEditor::new(graph);
+    edit.order_root_operators(&[NodeId::Outer(1)]).unwrap();
+    let mut edit = CircuitEditor::new(edit.finish().unwrap());
+    let old = NodeId::Inner(3);
+    let new = edit.derive_inner(old, []).unwrap();
+    let tuple = NodeId::Inner(2);
+    edit.rewrite_field_roots(tuple, "fields", |_, _| Ok(new))
+        .unwrap();
+    let graph = edit.finish().unwrap();
+    assert!(graph.node(old).is_none());
+    assert_eq!(
+        graph.node(tuple).unwrap().array_fields("fields").unwrap(),
+        &[Field::Definition(new), Field::Reference(new)]
+    );
+}
+
+#[test]
 fn standalone_rebuild_preserves_deep_shared_expressions() {
     use feldera_sql_ir::{CircuitEditor, ExpressionKind, InnerKind};
 

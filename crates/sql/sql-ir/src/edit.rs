@@ -18,6 +18,7 @@ pub struct CircuitEditor {
     source_positions: BTreeMap<NodeId, feldera_sql_source::SourceRange>,
     expression_locations: BTreeMap<NodeId, (bool, feldera_sql_source::SourceRange)>,
     singletons: HashMap<(crate::TypeKind, bool), NodeId>,
+    unindexed_inner_end: Option<u64>,
 }
 
 pub(super) fn singleton_entry(
@@ -40,14 +41,15 @@ pub(super) fn singleton_entry(
 impl CircuitEditor {
     pub fn new(circuit: Circuit) -> Self {
         let _span = crate::timing::span("editor.new");
-        let next = match circuit.last_inner_id() {
+        let unindexed_inner_end = circuit.last_inner_id();
+        let next = match unindexed_inner_end {
             Some(id) => id.checked_add(1),
             None => Some(0),
         };
-        let singletons = circuit.nodes.iter().filter_map(singleton_entry).collect();
         Self {
             outer_floor: 0,
-            singletons,
+            singletons: HashMap::new(),
+            unindexed_inner_end,
             circuit,
             next,
             changed: BTreeSet::new(),
@@ -139,6 +141,22 @@ impl CircuitEditor {
         Ok(id)
     }
 
+    fn singleton(&mut self, key: (crate::TypeKind, bool)) -> Option<NodeId> {
+        if let Some(last) = self.unindexed_inner_end.take() {
+            // Later registrations win, followed by the highest original ID.
+            for (key, id) in self
+                .circuit
+                .nodes
+                .range(NodeId::Inner(0)..=NodeId::Inner(last))
+                .rev()
+                .filter_map(singleton_entry)
+            {
+                self.singletons.entry(key).or_insert(id);
+            }
+        }
+        self.singletons.get(&key).copied()
+    }
+
     pub(crate) fn primitive_singleton(
         &mut self,
         sample: NodeId,
@@ -146,7 +164,7 @@ impl CircuitEditor {
         code: &str,
         nullable: bool,
     ) -> Result<crate::TypeId, Error> {
-        if let Some(&id) = self.singletons.get(&(kind, nullable)) {
+        if let Some(id) = self.singleton((kind, nullable)) {
             return self.type_id(id);
         }
         let checkpoint = self.has_replay_metadata(sample)?;
@@ -203,9 +221,9 @@ impl CircuitEditor {
         Ok(())
     }
 
-    pub(crate) fn is_registered_singleton(&self, ty: crate::TypeId) -> Result<bool, Error> {
+    pub(crate) fn is_registered_singleton(&mut self, ty: crate::TypeId) -> Result<bool, Error> {
         let key = (self.type_kind(ty)?, self.nullable(ty)?);
-        Ok(self.singletons.get(&key) == Some(&ty.into()))
+        Ok(self.singleton(key) == Some(ty.into()))
     }
 
     pub(crate) fn change_nullability(
