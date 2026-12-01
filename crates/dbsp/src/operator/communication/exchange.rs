@@ -1484,12 +1484,11 @@ impl ExchangeClients {
         self.listener
             .get_or_init(|| async {
                 if let Some(runtime) = self.runtime.upgrade()
-                    && let Some(local_address) = runtime.layout().local_address()
+                    && let Some(listener) = runtime.take_exchange_listener()
                 {
                     let directory = ExchangeDirectory::for_runtime(&runtime);
                     Some(ExchangeListener::new(
-                        local_address,
-                        runtime.take_exchange_listener(),
+                        listener,
                         directory.downgrade(),
                         self.layout.clone(),
                         self.exchange_uuid,
@@ -1763,20 +1762,18 @@ pub(crate) struct Exchange<T> {
 struct ExchangeListener(DropGuard);
 
 impl ExchangeListener {
-    /// Listens on `local_address`, or on `exchange_listener` if given, and
-    /// serves each connection from another host in a task of its own.
+    /// Accepts connections from other hosts on `listener` and serves each one
+    /// in a task of its own.
     ///
     /// # Arguments
     ///
-    /// * `local_address` - the address to listen on.
-    /// * `exchange_listener` - a socket already bound to the address.
+    /// * `listener` - the socket to accept connections on.
     /// * `directory` - the exchanges that receive the messages.
     /// * `layout` - the layout of the runtime's hosts.
     /// * `exchange_uuid` - the UUID that a client must send to connect.
-    /// * `runtime` - the runtime, to report a panic in a task to.
+    /// * `runtime` - the runtime, to report a failure or a panic in a task to.
     fn new(
-        local_address: SocketAddr,
-        exchange_listener: Option<std::net::TcpListener>,
+        listener: std::net::TcpListener,
         directory: WeakExchangeDirectory,
         layout: Layout,
         exchange_uuid: Uuid,
@@ -1786,15 +1783,19 @@ impl ExchangeListener {
         let token = CancellationToken::new();
         let drop = token.clone().drop_guard();
         TOKIO.spawn(async move {
-            info!("listening on {local_address}");
-            let listener = match exchange_listener {
-                Some(exchange_listener) => {
-                    exchange_listener
-                        .set_nonblocking(true)
-                        .expect("should be able to set nonblocking mode");
-                    TcpListener::from_std(exchange_listener).unwrap()
+            let listener = match Self::accept_on(listener) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    // Without a listener, the workers would wait forever for
+                    // the other hosts' messages.
+                    if let Some(runtime) = runtime.upgrade() {
+                        runtime.report_task_panic(
+                            "accepting connections for exchange with other hosts",
+                            &error.to_string(),
+                        );
+                    }
+                    return;
                 }
-                None => TcpListener::bind(local_address).await.unwrap(),
             };
 
             while let Some(stream) = tokio::select! {
@@ -1877,6 +1878,14 @@ impl ExchangeListener {
             }
         });
         Self(drop)
+    }
+
+    /// Converts `listener` for Tokio.  Must run in a Tokio runtime.
+    fn accept_on(listener: std::net::TcpListener) -> std::io::Result<TcpListener> {
+        listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        info!("accepting connections on {}", listener.local_addr()?);
+        Ok(listener)
     }
 }
 
@@ -3244,8 +3253,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let _listener = ExchangeListener::new(
-                addr,
-                Some(listener),
+                listener,
                 ExchangeDirectory::for_runtime(&runtime).downgrade(),
                 runtime.layout().clone(),
                 runtime.exchange_uuid(),
