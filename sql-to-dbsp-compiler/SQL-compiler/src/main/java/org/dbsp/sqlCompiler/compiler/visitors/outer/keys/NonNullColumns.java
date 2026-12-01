@@ -1,0 +1,363 @@
+package org.dbsp.sqlCompiler.compiler.visitors.outer.keys;
+
+import org.dbsp.sqlCompiler.circuit.OutputPort;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessRetainKeysOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperatorBase;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPNoopOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPPositiveOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPPrimitiveAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPRowNumberOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAntiJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPUnaryOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPViewBaseOperator;
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.NonNullExpressions.Tuple;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.NonNullExpressions.Value;
+import org.dbsp.sqlCompiler.ir.DBSPParameter;
+import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
+import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPFlatmap;
+import org.dbsp.sqlCompiler.ir.type.CollectionShape.Column;
+import org.dbsp.sqlCompiler.ir.type.CollectionShape.Part;
+import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
+import org.dbsp.util.Utilities;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Finds, for each output port, the columns of nullable type that never hold NULL.
+ * The analysis is conservative: "may be NULL" is always a safe answer. */
+public class NonNullColumns extends CircuitVisitor {
+    /** Key is a port, value is the abstract value of its rows */
+    final Map<OutputPort, Value> rows = new HashMap<>();
+
+    public NonNullColumns(DBSPCompiler compiler) {
+        super(compiler);
+    }
+
+    @Override
+    public Token startVisit(IDBSPOuterNode node) {
+        this.rows.clear();
+        return super.startVisit(node);
+    }
+
+    /** The abstract value of an (index, value) pair. */
+    private static Tuple pair(Value index, Value value) {
+        return new Tuple(true, List.of(index, value));
+    }
+
+    /** The abstract value of the rows of a port, from its type: an (index, value) pair for an indexed Z-set. */
+    private static Value typeValue(OutputPort port) {
+        DBSPType type = port.outputType();
+        if (type.is(DBSPTypeZSet.class))
+            return NonNullExpressions.fromType(type.to(DBSPTypeZSet.class).elementType);
+        if (type.is(DBSPTypeIndexedZSet.class)) {
+            DBSPTypeIndexedZSet indexed = type.to(DBSPTypeIndexedZSet.class);
+            return pair(NonNullExpressions.fromType(indexed.keyType), NonNullExpressions.fromType(indexed.elementType));
+        }
+        return NonNullExpressions.fromType(type);
+    }
+
+    /** The abstract value of the rows of a port: an (index, value) pair for an indexed Z-set. */
+    public Value rowValue(OutputPort port) {
+        Value value = this.rows.get(port);
+        return value != null ? value : typeValue(port);
+    }
+
+    /** True if {@code column} of the collection that {@code port} produces never holds NULL. */
+    public boolean neverNull(OutputPort port, Column column) {
+        boolean indexed = port.outputType().is(DBSPTypeIndexedZSet.class);
+        if (indexed == (column.part() == Part.NONE))
+            return false;
+        Value part = this.rowValue(port);
+        if (indexed)
+            part = ((Tuple) part).fields().get(column.part() == Part.INDEX ? 0 : 1);
+        if (!(part instanceof Tuple tuple) || column.field() >= tuple.fields().size())
+            return false;
+        return tuple.fields().get(column.field()).nonNull();
+    }
+
+    /** Record the abstract value of the rows of an operator's output. */
+    private void set(DBSPSimpleOperator operator, Value row) {
+        OutputPort port = operator.outputPort();
+        // The type and the analysis describe the same rows
+        this.rows.put(port, NonNullExpressions.union(row, typeValue(port)));
+    }
+
+    /** One half of the rows of an indexed Z-set.
+     * @param half 0 for the index, 1 for the value */
+    private Value half(OutputPort port, int half) {
+        Value row = this.rowValue(port);
+        Utilities.enforce(port.outputType().is(DBSPTypeIndexedZSet.class) && row instanceof Tuple);
+        return ((Tuple) row).fields().get(half);
+    }
+
+    private Value index(OutputPort port) {
+        return this.half(port, 0);
+    }
+
+    private Value value(OutputPort port) {
+        return this.half(port, 1);
+    }
+
+    /** The analysis of the expressions of a closure, given the abstract values of its parameters. */
+    private NonNullExpressions expressions(DBSPClosureExpression closure, List<Value> parameters) {
+        Utilities.enforce(closure.parameters.length == parameters.size());
+        Map<DBSPParameter, Value> known = new HashMap<>();
+        for (int i = 0; i < closure.parameters.length; i++)
+            known.put(closure.parameters[i], parameters.get(i));
+        return new NonNullExpressions(this.compiler(), known);
+    }
+
+    /** The abstract value of a closure's result, given the abstract values of its parameters. */
+    private Value analyze(DBSPClosureExpression closure, List<Value> parameters) {
+        return this.expressions(closure, parameters).analyze(closure);
+    }
+
+    /////////////////////// Operators that keep the rows of their input
+
+    /** The output has the rows of the only input. */
+    private void copy(DBSPUnaryOperator operator) {
+        this.set(operator, this.rowValue(operator.input()));
+    }
+
+    @Override
+    public void postorder(DBSPIntegrateOperator operator) {
+        this.copy(operator);
+    }
+
+    @Override
+    public void postorder(DBSPDifferentiateOperator operator) {
+        this.copy(operator);
+    }
+
+    @Override
+    public void postorder(DBSPDistinctOperator operator) {
+        this.copy(operator);
+    }
+
+    @Override
+    public void postorder(DBSPStreamDistinctOperator operator) {
+        this.copy(operator);
+    }
+
+    @Override
+    public void postorder(DBSPNoopOperator operator) {
+        this.copy(operator);
+    }
+
+    @Override
+    public void postorder(DBSPNegateOperator operator) {
+        this.copy(operator);
+    }
+
+    @Override
+    public void postorder(DBSPPositiveOperator operator) {
+        this.copy(operator);
+    }
+
+    @Override
+    public void postorder(DBSPViewBaseOperator operator) {
+        this.copy(operator);
+    }
+
+    /** The output rows are rows of the left input. */
+    @Override
+    public void postorder(DBSPAntiJoinOperator operator) {
+        this.set(operator, this.rowValue(operator.left()));
+    }
+
+    @Override
+    public void postorder(DBSPStreamAntiJoinOperator operator) {
+        this.set(operator, this.rowValue(operator.left()));
+    }
+
+    /** Every row of a sum or a difference is a row of one of its inputs. */
+    private void rowUnion(DBSPSimpleOperator operator) {
+        Value result = this.rowValue(operator.inputs.get(0));
+        for (OutputPort input : operator.inputs)
+            result = NonNullExpressions.intersect(result, this.rowValue(input));
+        this.set(operator, result);
+    }
+
+    @Override
+    public void postorder(DBSPSumOperator operator) {
+        this.rowUnion(operator);
+    }
+
+    @Override
+    public void postorder(DBSPAtomicSumOperator operator) {
+        this.rowUnion(operator);
+    }
+
+    @Override
+    public void postorder(DBSPSubtractOperator operator) {
+        this.rowUnion(operator);
+    }
+
+    /** The output rows are the values of the input. */
+    @Override
+    public void postorder(DBSPDeindexOperator operator) {
+        this.set(operator, this.value(operator.input()));
+    }
+
+    /** The output index is the input index; the output value is the aggregate. */
+    private void aggregate(DBSPSimpleOperator operator) {
+        OutputPort input = operator.inputs.get(0);
+        DBSPTypeIndexedZSet inputType = input.outputType().as(DBSPTypeIndexedZSet.class);
+        DBSPTypeIndexedZSet outputType = operator.outputType().as(DBSPTypeIndexedZSet.class);
+        if (inputType == null || outputType == null || !inputType.keyType.sameType(outputType.keyType))
+            return;
+        this.set(operator, pair(this.index(input), NonNullExpressions.fromType(outputType.elementType)));
+    }
+
+    @Override
+    public void postorder(DBSPAggregateOperatorBase operator) {
+        this.aggregate(operator);
+    }
+
+    @Override
+    public void postorder(DBSPAggregateLinearPostprocessOperator operator) {
+        this.aggregate(operator);
+    }
+
+    @Override
+    public void postorder(DBSPAggregateLinearPostprocessRetainKeysOperator operator) {
+        this.aggregate(operator);
+    }
+
+    @Override
+    public void postorder(DBSPPrimitiveAggregateOperator operator) {
+        this.aggregate(operator);
+    }
+
+    @Override
+    public void postorder(DBSPChainAggregateOperator operator) {
+        this.aggregate(operator);
+    }
+
+    /////////////////////// Operators with closures
+
+    /** The rows of the input for which the condition is true. */
+    @Override
+    public void postorder(DBSPFilterOperator operator) {
+        Value row = this.rowValue(operator.input());
+        DBSPClosureExpression closure = KeyAnalysis.closureOf(operator);
+        if (closure != null && closure.parameters.length == 1)
+            row = this.expressions(closure, List.of(row)).whenTrue(closure);
+        this.set(operator, row);
+    }
+
+    private void project(DBSPUnaryOperator operator) {
+        DBSPClosureExpression closure = KeyAnalysis.closureOf(operator);
+        if (closure == null || closure.parameters.length != 1)
+            return;
+        this.set(operator, this.analyze(closure, List.of(this.rowValue(operator.input()))));
+    }
+
+    @Override
+    public void postorder(DBSPMapOperator operator) {
+        this.project(operator);
+    }
+
+    @Override
+    public void postorder(DBSPMapIndexOperator operator) {
+        this.project(operator);
+    }
+
+    /** UNNEST: the fields of the input that pass through keep their abstract values. */
+    @Override
+    public void postorder(DBSPFlatMapOperator operator) {
+        DBSPFlatmap flatmap = operator.getFunction().as(DBSPFlatmap.class);
+        if (flatmap == null || !(this.rowValue(operator.input()) instanceof Tuple input))
+            return;
+        List<Integer> unshuffled = new ArrayList<>();
+        for (int i = 0; i < flatmap.shuffle.inputLength(); i++)
+            unshuffled.add(i);
+        List<Integer> outputs = flatmap.shuffle.shuffle(unshuffled);
+        DBSPTypeTupleBase outputType = operator.getOutputZSetElementType().to(DBSPTypeTupleBase.class);
+        List<Value> fields = new ArrayList<>();
+        for (int position = 0; position < outputs.size(); position++) {
+            int read = outputs.get(position);
+            boolean passthrough = read < flatmap.passthroughIndexes.size();
+            fields.add(passthrough ?
+                    input.fields().get(flatmap.passthroughIndexes.get(read)) :
+                    NonNullExpressions.fromType(outputType.getFieldType(position)));
+        }
+        this.set(operator, new Tuple(true, fields));
+    }
+
+    /** The index is the input index; the producer computes the value from (rank, input value). */
+    private void ranked(DBSPUnaryOperator operator, DBSPClosureExpression producer) {
+        OutputPort input = operator.input();
+        Value rank = NonNullExpressions.fromType(producer.parameters[0].getType());
+        Value value = this.analyze(producer, List.of(rank, this.value(input)));
+        this.set(operator, pair(this.index(input), value));
+    }
+
+    @Override
+    public void postorder(DBSPIndexedTopKOperator operator) {
+        this.ranked(operator, operator.outputProducer);
+    }
+
+    @Override
+    public void postorder(DBSPRowNumberOperator operator) {
+        this.ranked(operator, operator.outputProducer);
+    }
+
+    @Override
+    public void postorder(DBSPJoinBaseOperator operator) {
+        // The outputs of these joins get facts from their types only: a filter-map join filters and maps
+        // the results of its function, or drops the rows where the function returns None, and the function
+        // of an asof join receives the right value cast to a nullable type, or NULL
+        if (operator.is(DBSPAsofJoinOperator.class) || operator.is(DBSPConcreteAsofJoinOperator.class) ||
+                operator.is(DBSPJoinFilterMapOperator.class) || operator.is(DBSPLeftJoinFilterMapOperator.class))
+            return;
+        DBSPClosureExpression closure = KeyAnalysis.closureOf(operator);
+        if (closure == null || closure.parameters.length != 3)
+            return;
+        boolean leftJoin = operator.is(DBSPLeftJoinOperator.class) || operator.is(DBSPLeftJoinIndexOperator.class);
+        // Matched rows have equal indexes in both inputs; a left join also outputs the left rows without a match
+        Value index = this.index(operator.left());
+        if (!leftJoin)
+            index = NonNullExpressions.union(index, this.index(operator.right()));
+        Value left = this.value(operator.left());
+        // The right value of a left join is NULL in the rows without a match
+        Value right = leftJoin ?
+                NonNullExpressions.fromType(closure.parameters[2].getType()) :
+                this.value(operator.right());
+        // The join function receives (index, left value, right value)
+        this.set(operator, this.analyze(closure, List.of(index, left, right)));
+    }
+}
