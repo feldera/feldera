@@ -345,7 +345,7 @@ fn aliases_in_body(
         {
             continue;
         }
-        if state.follow_aliases && !matches!(kind, Op::Deindex | Op::Noop | Op::AggregateZero) {
+        if state.follow_aliases && stable_on_rewire(kind) {
             // Producers precede their consumers. A retained representative is
             // never itself an alias in this traversal. Constant and Delta
             // successors have separate visitation rules on subsequent rounds.
@@ -406,71 +406,68 @@ pub(super) fn share_before_field_pruning(
 }
 
 fn emission_state(circuit: &Circuit, preserve_source_filters: bool) -> Result<CseState, Error> {
-    let order = circuit.operator_order(BodyOrder::Preorder)?;
-    // Trace retention policies can change when their control inputs merge.
-    // Follow producer aliases only for the physical operators below. A Noop
-    // or Deindex rebuilds its projection and AggregateZero its type wrapper. Compare
-    // these at their original inputs until the next round.
-    let follow_aliases = order.into_iter().all(|id| {
-        matches!(
-            circuit.node(id).and_then(Node::operator_kind),
-            Some(
-                Op::SourceMultiset
-                    | Op::SourceMap
-                    | Op::SourceLazyMap
-                    | Op::Sink
-                    | Op::View
-                    | Op::Nested
-                    | Op::ViewDeclaration
-                    | Op::AggregateZero
-                    | Op::Noop
-                    | Op::Deindex
-                    | Op::Delta
-                    | Op::Differentiate
-                    | Op::Integrate
-                    | Op::Constant
-                    | Op::IncrementalConstant
-                    | Op::Map
-                    | Op::MapIndex
-                    | Op::Filter
-                    | Op::FlatMap
-                    | Op::FlatMapIndex
-                    | Op::Join
-                    | Op::LeftJoin
-                    | Op::JoinIndex
-                    | Op::LeftJoinIndex
-                    | Op::JoinFilterMap
-                    | Op::LeftJoinFilterMap
-                    | Op::StarJoin
-                    | Op::StarJoinIndex
-                    | Op::StarJoinFilterMap
-                    | Op::AntiJoin
-                    | Op::StreamAntiJoin
-                    | Op::StreamJoin
-                    | Op::StreamJoinIndex
-                    | Op::Sum
-                    | Op::Subtract
-                    | Op::Negate
-                    | Op::AtomicSum
-                    | Op::Distinct
-                    | Op::StreamDistinct
-                    | Op::Aggregate
-                    | Op::StreamAggregate
-                    | Op::ChainAggregate
-                    | Op::AggregateLinearPostprocess
-                    | Op::RowNumber
-                    | Op::IndexedTopK
-                    | Op::Waterline
-                    | Op::Window
-                    | Op::Apply
-            )
-        )
-    });
+    // Sharing control streams can change which trace collectors compare equal
+    // between rounds. Keep the reference visitation order for these circuits.
+    let follow_aliases = !circuit
+        .operator_order(BodyOrder::Preorder)?
+        .into_iter()
+        .any(|id| {
+            circuit
+                .node(id)
+                .and_then(Node::operator_kind)
+                .is_some_and(is_retainer)
+        });
     Ok(CseState {
         follow_aliases,
         preserve_source_filters,
         ..CseState::default()
     })
+}
+
+/// These operators keep their comparison payload when their inputs are rewired.
+/// Operators that synthesize a new projection or type are compared on their
+/// original inputs and can share in a subsequent round.
+fn stable_on_rewire(kind: Op) -> bool {
+    matches!(
+        kind,
+        Op::Delta
+            | Op::Differentiate
+            | Op::Integrate
+            | Op::Map
+            | Op::MapIndex
+            | Op::Filter
+            | Op::FlatMap
+            | Op::FlatMapIndex
+            | Op::Chain
+            | Op::Join
+            | Op::LeftJoin
+            | Op::JoinIndex
+            | Op::LeftJoinIndex
+            | Op::JoinFilterMap
+            | Op::LeftJoinFilterMap
+            | Op::StarJoin
+            | Op::StarJoinIndex
+            | Op::StarJoinFilterMap
+            | Op::AntiJoin
+            | Op::StreamAntiJoin
+            | Op::StreamJoin
+            | Op::StreamJoinIndex
+            | Op::Sum
+            | Op::Subtract
+            | Op::Negate
+            | Op::AtomicSum
+            | Op::Distinct
+            | Op::StreamDistinct
+            | Op::Aggregate
+            | Op::StreamAggregate
+            | Op::ChainAggregate
+            | Op::AggregateLinearPostprocess
+            | Op::RowNumber
+            | Op::IndexedTopK
+            | Op::Waterline
+            | Op::Window
+            | Op::Apply
+    )
 }
 
 /// One scheduled CSE instance can be invoked repeatedly by its enclosing optimizer.
@@ -661,14 +658,15 @@ mod tests {
     }
 
     #[test]
-    fn a_fused_filter_index_shares_its_transitive_readers_in_one_round() -> Result<(), Error> {
+    fn an_independent_operator_does_not_delay_sharing_a_fused_index_chain() -> Result<(), Error> {
         let graph = Circuit::from_json(json!({
             "class":"DBSPCircuit", "id":0, "declarations":[], "allOperators":[
                 operator(Op::SourceMultiset, 1, &[]),
                 operator(Op::FlatMapIndex, 2, &[1]), operator(Op::FlatMapIndex, 3, &[1]),
                 operator(Op::Map, 4, &[3]), operator(Op::Map, 5, &[2]),
                 operator(Op::MapIndex, 6, &[5]), operator(Op::MapIndex, 7, &[4]),
-                operator(Op::Sum, 8, &[6, 7])
+                operator(Op::Sum, 8, &[6, 7]),
+                operator(Op::Hop, 9, &[1])
             ]
         }))?;
         let reference = common_subexpressions_with_names(graph.clone(), &mut 9)?;

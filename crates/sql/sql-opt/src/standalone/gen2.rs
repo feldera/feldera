@@ -70,6 +70,7 @@ pub fn optimize_gen2(
     };
     warnings.extend(crate::state_bounds::report::warnings(&circuit)?);
     let circuit = crate::remove_deindex_operators(circuit, next)?;
+    let circuit = crate::remove_noops(circuit, next)?;
     let circuit = super::project_filtered_inputs(circuit, next, true, &mut warnings)?;
     let circuit = crate::remove_identity_operators(circuit, next)?;
     let filtered_join = circuit.operators().any(|(_, op)| {

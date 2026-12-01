@@ -28,6 +28,7 @@ pub(super) struct Condition {
     pub(super) sql: Option<QueryText>,
     pub(super) filters: Vec<JoinFilter>,
     pub(super) has_residual: bool,
+    pub(super) unique_right_key: bool,
 }
 
 impl Condition {
@@ -69,6 +70,7 @@ pub(super) fn bind(
             }),
             filters: vec![],
             has_residual: false,
+            unique_right_key: false,
         });
     };
     let mut terms = Vec::new();
@@ -159,6 +161,26 @@ pub(super) fn bind(
         intersect_bounds(&mut terms)?;
     }
     let has_residual = terms.iter().any(|term| term.columns.is_none());
+    // A projection of a LEFT JOIN may discard the right input only when its
+    // equality columns determine at most one row, including for composite keys.
+    let unique_right_key = optimize
+        && matches!(
+            clause,
+            Clause::On(feldera_sql_rel_model::relation_properties::JoinKind::Left)
+        )
+        && !has_residual
+        && filters.is_empty()
+        && match inputs[1].source {
+            super::JoinSource::Relation { id } => {
+                let left_width = inputs[0].columns.len() as u32;
+                let keys = columns
+                    .into_iter()
+                    .filter_map(|column| column.checked_sub(left_width))
+                    .collect();
+                crate::program::graph::groups_are_unique(program, id, keys)
+            }
+            super::JoinSource::Table { .. } => false,
+        };
     let values = terms.into_iter().map(|term| term.value).collect();
     let value = if optimize {
         conjunction::compose_for_match(&mut program.table.type_table, values)
@@ -170,6 +192,7 @@ pub(super) fn bind(
         sql: Some(text),
         filters,
         has_residual,
+        unique_right_key,
     };
     if optimize && condition.never_matches() {
         // A false ON conjunct makes the other ON predicates immaterial.

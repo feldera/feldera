@@ -452,7 +452,7 @@ fn bind_pair(
         right.discard(context);
         let output_row = projected_row(program, &output);
         append_values(program, output_row, 0, vec![])?
-    } else if empty_input == Some(1)
+    } else if (empty_input == Some(1) || condition.unique_right_key)
         && kind == JoinKind::Left
         && reduced == JoinKind::Left
         && selection
@@ -460,14 +460,14 @@ fn bind_pair(
             .iter()
             .all(|f| f.filters_input() && f.side == 0)
         && aggregate.is_none()
-        && projection.iter().all(|p| match p.value {
-            ProjectValue::Column(c) => (c.field as usize) < left_width,
-            ProjectValue::Call { .. } => false,
-            _ => true,
+        && projection.iter_mut().all(|p| {
+            let mut left_only = true;
+            p.value
+                .visit_columns(&mut |column| left_only &= (column.field as usize) < left_width);
+            left_only
         })
     {
-        // With no matches, a LEFT JOIN contributes exactly one row per left
-        // row. A project reading only that row can use the scan directly.
+        // With zero or one match, a left join preserves the left multiplicity.
         right.discard(context);
         let scan = left.scan(program, false, context)?;
         let input = selection.filters.iter().fold(scan, |input, filter| {

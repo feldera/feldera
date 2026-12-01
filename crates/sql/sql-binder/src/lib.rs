@@ -1443,6 +1443,35 @@ mod tests {
     }
 
     #[test]
+    fn prunes_a_left_join_only_when_the_equality_key_is_unique_and_the_right_row_is_unused() {
+        use feldera_sql_rel_model::relation_properties::Properties;
+
+        for (output, on, keep_join) in [
+            ("a.id", "a.id=d.k AND a.g=d.g", false),
+            ("a.id", "a.id=d.k", true),
+            ("d.k", "a.id=d.k AND a.g=d.g", true),
+            ("a.id + 1", "a.id=d.k AND a.g=d.g", false),
+            ("d.k + 1", "a.id=d.k AND a.g=d.g", true),
+        ] {
+            let sql = format!(
+                "CREATE TABLE a(id INT, g INT); CREATE TABLE b(k INT, g INT);
+                 CREATE VIEW v AS SELECT {output} FROM a
+                 LEFT JOIN (SELECT DISTINCT k, g FROM b) AS d ON {on};"
+            );
+            let program = bind_sql("unused join".into(), &sql).unwrap();
+            assert_eq!(
+                program
+                    .properties
+                    .relations
+                    .iter()
+                    .any(|relation| matches!(relation.fields, Properties::Join { .. })),
+                keep_join,
+                "{output} ON {on}"
+            );
+        }
+    }
+
+    #[test]
     fn lateral_unnest_keeps_left_fields_and_expands_the_selected_collection() {
         use feldera_sql_rel_model::relation_properties::Properties;
         let sql = "CREATE TABLE orders(id INT, tags VARCHAR ARRAY);
