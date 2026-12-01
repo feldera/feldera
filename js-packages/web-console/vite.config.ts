@@ -124,6 +124,14 @@ const browserTestProject = ({
   }
 })
 
+// A Monaco editor disposed soon after typing leaves async work that Monaco
+// never handles: its word highlighter rejects with `Canceled`, and its JSON
+// completion reads the disposed model.
+const isMonacoDisposeRace = (error: { name?: string; message?: string; stack?: string }) =>
+  (error.name === 'Canceled' && error.message === 'Canceled') ||
+  (error.message === 'TextModelPart is disposed!' &&
+    !!error.stack?.includes('lspLanguageFeatures'))
+
 // Optional injection point for closed-source triage plugins. When set, must be
 // an absolute filesystem path to a module exporting { default, createBundle,
 // TriageResults }. Resolved via a `resolve.alias` entry below so the OSS tree's
@@ -269,6 +277,7 @@ export default defineConfig(async () => {
       expect: { requireAssertions: true },
       watch: false,
       maxWorkers: testMaxWorkers,
+      onUnhandledError: (error) => !isMonacoDisposeRace(error),
       resolveSnapshotPath(testPath, snapExtension) {
         // Svelte component tests (client project) → playwright-snapshots/component/
         if (/\.svelte\.(test|spec)\.[jt]s$/.test(testPath)) {

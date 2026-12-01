@@ -37,7 +37,7 @@ async function startAndStopToCreateStorage() {
 
 /** Intercept the next PATCH to return a storage-not-cleared error, then open
  *  the config dialog, change `workers` and click Save. This triggers the
- *  clear-storage flow. */
+ *  clear-storage flow. Returns the new `workers` value. */
 async function triggerClearStorageDialog(page: import('@playwright/test').Page) {
   // Intercept the PATCH request to return a storage-not-cleared error.
   // This simulates what happens when the user changes workers/storage config
@@ -84,6 +84,7 @@ async function triggerClearStorageDialog(page: import('@playwright/test').Page) 
 
   // Remove the route interception so subsequent requests go to the real API
   await page.unrouteAll()
+  return changedRuntimeConfig.workers
 }
 
 test.describe('Clear storage dialog', () => {
@@ -140,13 +141,16 @@ test.describe('Clear storage dialog', () => {
     await page.goto(`/pipelines/${PIPELINE_NAME}/`)
     await page.waitForLoadState('networkidle')
 
-    await triggerClearStorageDialog(page)
+    const changedWorkers = await triggerClearStorageDialog(page)
 
     // Click "Back" to return to config dialog
     await page.getByTestId('btn-dialog-cancel').click()
 
-    // Should return to the config dialog (MultiJSONDialog with Save button)
-    await expect(page.getByRole('button', { name: 'Save' })).toBeVisible({ timeout: 5000 })
+    // The config dialog keeps the unsaved edit, so Save stays enabled.
+    await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled({ timeout: 5000 })
+    await expect(
+      page.getByTestId('box-generic-dialog').locator('.monaco-editor .view-lines').first()
+    ).toContainText(`"workers": ${changedWorkers}`)
     await expect(page.getByTestId('box-clear-storage-confirm')).not.toBeVisible()
   })
 })
