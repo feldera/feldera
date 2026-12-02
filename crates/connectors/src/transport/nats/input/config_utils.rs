@@ -105,7 +105,7 @@ async fn apply_auth(
     if let Some(creds) = auth.credentials.as_ref() {
         return Ok(match creds {
             cfg::Credentials::FromFile(path) => options.credentials_file(path).await?,
-            cfg::Credentials::FromString(c) => options.credentials(c)?,
+            cfg::Credentials::FromString(c) => options.credentials(c.expose_secret())?,
         });
     }
 
@@ -118,12 +118,12 @@ async fn apply_auth(
         // The Ed25519 signing goes through aws-lc-rs so that FIPS builds
         // (`--features fips`) execute only AWS-LC primitives on this path
         // (EdDSA is FIPS 186-5, included in the AWS-LC FIPS module).
-        let seed = decode_seed(seed)?;
+        let seed = decode_seed(seed.expose_secret())?;
         let key_pair = Arc::new(
             Ed25519KeyPair::from_seed_unchecked(&seed)
                 .map_err(|e| anyhow!("invalid NATS nkey seed: {e}"))?,
         );
-        return Ok(options.jwt(jwt.clone(), move |nonce| {
+        return Ok(options.jwt(jwt.expose_secret().to_owned(), move |nonce| {
             let key_pair = key_pair.clone();
             async move { Ok(key_pair.sign(&nonce).as_ref().to_vec()) }
         }));
@@ -132,16 +132,17 @@ async fn apply_auth(
     if let Some(seed) = auth.nkey.as_ref() {
         // Validated here for a precise error; the nonce signing itself
         // happens inside async-nats (which uses the nkeys crate).
+        let seed = seed.expose_secret();
         decode_seed(seed)?;
-        return Ok(options.nkey(seed.clone()));
+        return Ok(options.nkey(seed.to_owned()));
     }
 
     if let Some(token) = auth.token.as_ref() {
-        return Ok(options.token(token.clone()));
+        return Ok(options.token(token.expose_secret().to_owned()));
     }
 
     if let Some(cfg::UserAndPassword { user, password }) = auth.user_and_password.as_ref() {
-        return Ok(options.user_and_password(user.clone(), password.clone()));
+        return Ok(options.user_and_password(user.clone(), password.expose_secret().to_owned()));
     }
 
     Ok(options)

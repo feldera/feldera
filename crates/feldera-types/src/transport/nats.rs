@@ -8,6 +8,7 @@ use utoipa::ToSchema;
 use crate::{
     duration::{ConfigDuration, LegacyUnit},
     duration_setting, duration_struct_setting,
+    secret::Secret,
 };
 
 duration_setting!(
@@ -40,7 +41,8 @@ fn is_default<T: Default + Eq>(t: &T) -> bool {
 // TODO How does the user choose? Think about what "UI" you would prefer.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
 pub enum Credentials {
-    FromString(String),
+    #[schema(value_type = String)]
+    FromString(Secret),
     #[schema(value_type = String, example = "/path/to/credentials.json")]
     FromFile(PathBuf),
 }
@@ -48,7 +50,8 @@ pub enum Credentials {
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
 pub struct UserAndPassword {
     pub user: String,
-    pub password: String,
+    #[schema(value_type = String)]
+    pub password: Secret,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema, Default)]
@@ -63,17 +66,20 @@ pub struct Auth {
     /// that store the JWT and seed separately (e.g. as two secrets)
     /// rather than as one `.creds` file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jwt: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub jwt: Option<Secret>,
     /// NKey seed (`SU...`) for NKey challenge-response authentication.
     ///
     /// On its own, authenticates as a bare NKey user (a `nkey:` user in
     /// the server configuration). Combined with `jwt`, signs the
     /// connection nonce for decentralized authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nkey: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub nkey: Option<Secret>,
     /// Token for token-based authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub token: Option<Secret>,
     /// Username and password for password-based authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_and_password: Option<UserAndPassword>,
@@ -407,27 +413,30 @@ impl crate::sensitive::SensitiveValues for ConnectOptions {
         use crate::sensitive::{visit_optional, visit_url};
         visit_url("connection_config.server_url", &self.server_url, visit);
         if let Some(Credentials::FromString(value)) = &self.auth.credentials {
-            visit("connection_config.auth.credentials.FromString", value);
+            visit(
+                "connection_config.auth.credentials.FromString",
+                value.expose_secret(),
+            );
         }
         visit_optional(
             "connection_config.auth.jwt",
-            self.auth.jwt.as_deref(),
+            self.auth.jwt.as_ref().map(Secret::expose_secret),
             visit,
         );
         visit_optional(
             "connection_config.auth.nkey",
-            self.auth.nkey.as_deref(),
+            self.auth.nkey.as_ref().map(Secret::expose_secret),
             visit,
         );
         visit_optional(
             "connection_config.auth.token",
-            self.auth.token.as_deref(),
+            self.auth.token.as_ref().map(Secret::expose_secret),
             visit,
         );
         if let Some(auth) = &self.auth.user_and_password {
             visit(
                 "connection_config.auth.user_and_password.password",
-                &auth.password,
+                auth.password.expose_secret(),
             );
         }
     }
@@ -448,6 +457,27 @@ impl crate::sensitive::SensitiveValues for NatsOutputConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Each credential keeps its JSON spelling and stays out of debug output.
+    #[test]
+    fn credentials_round_trip_and_hide_from_debug() {
+        for value in ["nats-inline-credential", "${secret:kubernetes:name/key}"] {
+            for auth in [
+                json!({"jwt": value}),
+                json!({"nkey": value}),
+                json!({"token": value}),
+                json!({"user_and_password": {"user": "app", "password": value}}),
+                json!({"credentials": {"FromString": value}}),
+            ] {
+                let config: Auth = serde_json::from_value(auth.clone()).unwrap();
+                assert_eq!(serde_json::to_value(&config).unwrap(), auth);
+                let debug = format!("{config:?}");
+                assert!(!debug.contains(value), "{debug}");
+                assert!(debug.contains("[REDACTED]"), "{debug}");
+            }
+        }
+    }
 
     /// Wraps the fields under test in the keys `ConnectOptions` requires.
     fn connect_options_json(fields: &str) -> String {

@@ -45,6 +45,42 @@ fn config_from_value(value: serde_json::Value) -> NatsOutputConfig {
     serde_json::from_value(value).unwrap()
 }
 
+/// An invalid port reports the URL reference or, with userinfo, the host and a masked password.
+#[test]
+fn connect_redacts_invalid_server_url() {
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    let reference = "${secret:kubernetes:nats-output/server}";
+    let connect_error = |url: &str| {
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, url);
+        let config = config_from_value(json!({
+            "connection_config": {"server_url": url},
+            "subject": "orders",
+        }));
+        let mut endpoint =
+            NatsOutputEndpoint::new(config, CancellationToken::new(), redactor).unwrap();
+        let error = endpoint.connect(Arc::new(MockOutputCallbacks)).unwrap_err();
+        error.downcast::<ConnectorDiagnostic>().unwrap().to_string()
+    };
+    let reason =
+        "failed to parse server or server list: NATS server URL is invalid: invalid port number";
+    assert_eq!(
+        connect_error("nats://output.example:invalid"),
+        format!("error connecting to the NATS server at {reference}: {reason}")
+    );
+    let message = connect_error("nats://user:private-password@output.example:invalid");
+    assert!(!message.contains("private-password"), "{message}");
+    assert!(message.contains("output.example"), "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "error connecting to the NATS server at nats://user:[REDACTED]@output.example:invalid: {reason}"
+        )
+    );
+}
+
 #[test]
 fn rejects_zero_publish_timeout() {
     let config = config_from_value(json!({
@@ -54,7 +90,9 @@ fn rejects_zero_publish_timeout() {
         "subject": "sub",
         "publish_timeout": "500ms",
     }));
-    let error = NatsOutputEndpoint::new(config, CancellationToken::new()).unwrap_err();
+    let error = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())
+        .err()
+        .expect("invalid configuration");
     let text = format!("{error:#}");
     assert!(
         text.contains("publish_timeout"),
@@ -71,7 +109,9 @@ fn rejects_empty_header_key() {
         "subject": "sub",
         "headers": [{"key": "", "value": "v"}],
     }));
-    let error = NatsOutputEndpoint::new(config, CancellationToken::new()).unwrap_err();
+    let error = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())
+        .err()
+        .expect("invalid configuration");
     let text = format!("{error:#}");
     assert!(
         text.contains("empty key"),
@@ -89,7 +129,8 @@ fn push_buffer_before_connect_fails() {
         },
         "subject": "sub",
     }));
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new()).unwrap();
+    let mut endpoint =
+        NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default()).unwrap();
     let error = endpoint.push_buffer(b"{}").unwrap_err();
     let text = format!("{error:#}");
     assert!(
@@ -109,7 +150,8 @@ fn push_key_is_rejected() {
         },
         "subject": "sub",
     }));
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new()).unwrap();
+    let mut endpoint =
+        NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default()).unwrap();
     let error = endpoint.push_key(Some(b"k"), Some(b"v"), &[]).unwrap_err();
     let text = format!("{error:#}");
     assert!(
@@ -210,7 +252,8 @@ fn message_id_none_disables_ids() {
         "subject": "sub",
         "message_id": "none",
     }));
-    let endpoint = NatsOutputEndpoint::new(config, CancellationToken::new()).unwrap();
+    let endpoint =
+        NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default()).unwrap();
     assert!(endpoint.message_ids.is_none());
 }
 
@@ -239,7 +282,7 @@ fn publish_records(
         ..config.clone()
     };
 
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new())?;
+    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
     endpoint.connect(Arc::new(MockOutputCallbacks))?;
 
     for (step, record) in records {
@@ -327,7 +370,7 @@ fn test_nats_output_unbound_subject_fails_at_connect() -> anyhow::Result<()> {
         "subject": "sub",
     }));
 
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new())?;
+    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
     let error = endpoint.connect(Arc::new(MockOutputCallbacks)).unwrap_err();
     let text = format!("{error:#}");
     assert!(
@@ -438,7 +481,7 @@ fn test_nats_output_oversize_payload_rejected() -> anyhow::Result<()> {
     };
 
     use feldera_adapterlib::transport::OutputEndpoint;
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new())?;
+    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
     endpoint.connect(Arc::new(MockOutputCallbacks))?;
 
     // The stream's limit minus the `Nats-Msg-Id` header's overhead bounds
@@ -488,7 +531,7 @@ fn test_nats_output_max_message_size_override() -> anyhow::Result<()> {
     }));
 
     use feldera_adapterlib::transport::OutputEndpoint;
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new())?;
+    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
     endpoint.connect(Arc::new(MockOutputCallbacks))?;
     assert!(
         endpoint.max_buffer_size_bytes() <= 256,
