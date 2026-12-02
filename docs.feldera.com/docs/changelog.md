@@ -188,6 +188,7 @@ Source edition can be found on github.
   `input_transport_config_to_endpoint`, `output_transport_config_to_endpoint`,
   `create_integrated_input_endpoint`, and `create_integrated_output_endpoint`
   each take the endpoint secret redactor as a new argument.
+  `InputEndpointStatus::new` and `ControllerStatus::add_output` take it too.
   `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
   forward the message to `error` by default. This Rust API change needs no
   configuration change.

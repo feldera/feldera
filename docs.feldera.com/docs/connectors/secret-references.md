@@ -79,6 +79,8 @@ credentials in it is itself a declared credential: a diagnostic message that
 quotes the whole URL shows the URL's secret reference if it came from one,
 and `[REDACTED]` otherwise. Text that is already a secret reference is never
 rewritten.
+When two connectors read the same secret value through different references,
+each connector shows its own reference in errors and health descriptions.
 
 | Connector or format | Credential fields replaced in diagnostics | Stays visible |
 |---|---|---|

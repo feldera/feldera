@@ -58,7 +58,7 @@ use feldera_observability::system::process_rss_bytes;
 use feldera_samply::Event;
 use feldera_storage::disk::DiskUsage;
 use feldera_storage::histogram::SlidingHistogram;
-use feldera_types::secret_redaction::secret_redactor;
+use feldera_types::secret_redaction::{SecretRedactor, secret_redactor};
 use feldera_types::{
     adapter_stats::{
         CircuitInputWatermark, CompletedWatermark, ConnectorError, ConnectorHealth,
@@ -1008,6 +1008,7 @@ impl ControllerStatus {
         config: &OutputEndpointConfig,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
         caught_up: bool,
+        redactor: Arc<SecretRedactor>,
     ) {
         // A caught-up endpoint owes nothing for what the circuit has already committed, so it
         // starts out claiming exactly that, records and steps alike. Claiming fewer steps would
@@ -1028,7 +1029,13 @@ impl ControllerStatus {
         };
         self.outputs.write().insert(
             *endpoint_id,
-            OutputEndpointStatus::new(endpoint_name, config, committed, initial_statistics),
+            OutputEndpointStatus::new(
+                endpoint_name,
+                config,
+                committed,
+                initial_statistics,
+                redactor,
+            ),
         );
     }
 
@@ -2595,6 +2602,8 @@ pub(super) struct RequestedRemoval {
 pub struct InputEndpointStatus {
     pub endpoint_name: String,
 
+    redactor: Arc<SecretRedactor>,
+
     /// Endpoint configuration (doesn't change).
     pub config: InputEndpointConfig,
 
@@ -2758,6 +2767,7 @@ impl InputEndpointStatus {
         fault_tolerance: Option<FtModel>,
         initial_statistics: Option<&CheckpointInputEndpointMetrics>,
         preprocessor_watchdog: Option<PreprocessorWatchdog>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         let paused_by_user =
             config.connector_config.paused || config.connector_config.start_after.is_some();
@@ -2765,10 +2775,10 @@ impl InputEndpointStatus {
         // When resuming from a checkpoint, restore the recent error messages
         // alongside the counters.
         let transport_errors = initial_statistics
-            .map(|s| ConnectorErrorList::from_api_type(s.transport_errors.clone()))
+            .map(|s| ConnectorErrorList::from_api_type(s.transport_errors.clone(), &redactor))
             .unwrap_or_default();
         let parse_errors = initial_statistics
-            .map(|s| ConnectorErrorList::from_api_type(s.parse_errors.clone()))
+            .map(|s| ConnectorErrorList::from_api_type(s.parse_errors.clone(), &redactor))
             .unwrap_or_default();
 
         let configured_max_queued = BufferSize {
@@ -2784,6 +2794,7 @@ impl InputEndpointStatus {
                 .map_or(InputEndpointMetrics::default(), |initial_statistics| {
                     initial_statistics.into()
                 }),
+            redactor,
             fatal_error: Mutex::new(None),
             transport_errors: Mutex::new(transport_errors),
             parse_errors: Mutex::new(parse_errors),
@@ -2890,10 +2901,13 @@ impl InputEndpointStatus {
     fn parse_error(&self, tag: Option<&str>, error: &ParseError) {
         let last_error = self.metrics.num_parse_errors.fetch_add(1, Ordering::AcqRel);
 
-        self.parse_errors
-            .lock()
-            .unwrap()
-            .add_error(tag, error, last_error + 1, false);
+        self.parse_errors.lock().unwrap().add_error(
+            tag,
+            error,
+            last_error + 1,
+            false,
+            &self.redactor,
+        );
     }
 
     /// Increment transport error counter.  If this is the first fatal error,
@@ -2904,21 +2918,24 @@ impl InputEndpointStatus {
             .num_transport_errors
             .fetch_add(1, Ordering::AcqRel);
 
-        self.transport_errors
-            .lock()
-            .unwrap()
-            .add_error(tag, error, last_error + 1, fatal);
+        self.transport_errors.lock().unwrap().add_error(
+            tag,
+            error,
+            last_error + 1,
+            fatal,
+            &self.redactor,
+        );
 
         if fatal {
             let mut fatal_error = self.fatal_error.lock().unwrap();
             if fatal_error.is_none() {
-                *fatal_error = Some(stored_error_message(&error.to_string()));
+                *fatal_error = Some(stored_error_message(&error.to_string(), &self.redactor));
             }
         }
     }
 
     pub fn update_health(&self, health: ConnectorHealth) {
-        *self.health.lock().unwrap() = Some(health);
+        *self.health.lock().unwrap() = Some(stored_health(health, &self.redactor));
     }
 
     /// True if the endpoint's `paused_by_user` flag is set to `true`.
@@ -3261,8 +3278,17 @@ pub(crate) fn bound_error_message(message: &str) -> String {
 
 /// Prepares an error message for the endpoint status: a resolved secret value
 /// becomes its reference, then the message is capped.
-pub(crate) fn stored_error_message(message: &str) -> String {
-    bound_error_message(&secret_redactor().redact(message))
+pub(crate) fn stored_error_message(message: &str, redactor: &SecretRedactor) -> String {
+    let message = redactor.redact(message);
+    bound_error_message(&secret_redactor().redact(&message))
+}
+
+fn stored_health(mut health: ConnectorHealth, redactor: &SecretRedactor) -> ConnectorHealth {
+    if let Some(description) = &mut health.description {
+        let message = redactor.redact(description);
+        *description = secret_redactor().redact(&message).into_owned();
+    }
+    health
 }
 
 /// Recent connector errors.
@@ -3287,7 +3313,14 @@ impl ConnectorErrorList {
         }
     }
 
-    pub fn add_error<E: Display>(&mut self, tag: Option<&str>, error: E, index: u64, fatal: bool) {
+    pub fn add_error<E: Display>(
+        &mut self,
+        tag: Option<&str>,
+        error: E,
+        index: u64,
+        fatal: bool,
+        redactor: &SecretRedactor,
+    ) {
         let tag = tag.map(|tag| tag.to_string());
         let entry: &mut VecDeque<ConnectorError> = self.errors.entry(tag.clone()).or_default();
 
@@ -3295,7 +3328,7 @@ impl ConnectorErrorList {
             timestamp: Utc::now(),
             tag,
             index,
-            message: stored_error_message(&error.to_string()),
+            message: stored_error_message(&error.to_string(), redactor),
             fatal,
         });
         if entry.len() > MAX_CONNECTOR_ERRORS {
@@ -3330,13 +3363,13 @@ impl ConnectorErrorList {
     /// either bound, cannot make a list grow unbounded. If the input
     /// exceeds the count bound for any tag, the excess oldest entries are
     /// dropped and a warning is logged.
-    pub fn from_api_type(errors: Vec<ConnectorError>) -> Self {
+    pub fn from_api_type(errors: Vec<ConnectorError>, redactor: &SecretRedactor) -> Self {
         let mut list = Self::new();
         let mut dropped: usize = 0;
         for mut error in errors {
             let entry: &mut VecDeque<ConnectorError> =
                 list.errors.entry(error.tag.clone()).or_default();
-            error.message = stored_error_message(&error.message);
+            error.message = stored_error_message(&error.message, redactor);
             entry.push_back(error);
             if entry.len() > MAX_CONNECTOR_ERRORS {
                 entry.pop_front();
@@ -3360,6 +3393,8 @@ impl ConnectorErrorList {
 /// // Keep in sync with feldera_types::ExternalOutputEndpointStatus
 pub struct OutputEndpointStatus {
     pub endpoint_name: String,
+
+    redactor: Arc<SecretRedactor>,
 
     /// Endpoint configuration (doesn't change).
     pub config: OutputEndpointConfig,
@@ -3569,19 +3604,21 @@ impl OutputEndpointStatus {
         config: &OutputEndpointConfig,
         committed: ProcessedRecords,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         // error lists are restored from the checkpoint if present, empty otherwise
         let encode_errors = initial_statistics
-            .map(|s| ConnectorErrorList::from_api_type(s.encode_errors.clone()))
+            .map(|s| ConnectorErrorList::from_api_type(s.encode_errors.clone(), &redactor))
             .unwrap_or_default();
         let transport_errors = initial_statistics
-            .map(|s| ConnectorErrorList::from_api_type(s.transport_errors.clone()))
+            .map(|s| ConnectorErrorList::from_api_type(s.transport_errors.clone(), &redactor))
             .unwrap_or_default();
 
         Self {
             endpoint_name: endpoint_name.to_string(),
             config: config.clone(),
             metrics: OutputEndpointMetrics::new(committed, initial_statistics),
+            redactor,
             fatal_error: Mutex::new(None),
             encode_errors: Mutex::new(encode_errors),
             transport_errors: Mutex::new(transport_errors),
@@ -3694,10 +3731,13 @@ impl OutputEndpointStatus {
             .num_encode_errors
             .fetch_add(1, Ordering::AcqRel);
 
-        self.encode_errors
-            .lock()
-            .unwrap()
-            .add_error(tag, error, last_error + 1, false);
+        self.encode_errors.lock().unwrap().add_error(
+            tag,
+            error,
+            last_error + 1,
+            false,
+            &self.redactor,
+        );
     }
 
     /// Increment error counter.  If this is the first fatal error,
@@ -3708,21 +3748,24 @@ impl OutputEndpointStatus {
             .num_transport_errors
             .fetch_add(1, Ordering::AcqRel);
 
-        self.transport_errors
-            .lock()
-            .unwrap()
-            .add_error(tag, error, last_error + 1, fatal);
+        self.transport_errors.lock().unwrap().add_error(
+            tag,
+            error,
+            last_error + 1,
+            fatal,
+            &self.redactor,
+        );
 
         if fatal {
             let mut fatal_error = self.fatal_error.lock().unwrap();
             if fatal_error.is_none() {
-                *fatal_error = Some(stored_error_message(&error.to_string()));
+                *fatal_error = Some(stored_error_message(&error.to_string(), &self.redactor));
             }
         }
     }
 
     fn update_health(&self, health: ConnectorHealth) {
-        *self.health.lock().unwrap() = Some(health);
+        *self.health.lock().unwrap() = Some(stored_health(health, &self.redactor));
     }
 
     fn num_total_processed_input_records(&self) -> u64 {
@@ -3739,9 +3782,11 @@ impl OutputEndpointStatus {
 #[cfg(test)]
 mod test {
     use super::{
-        ConnectorError, ConnectorErrorList, ControllerStatus, GlobalControllerMetrics,
-        InputEndpointMetrics, InputEndpointStatus, MAX_CONNECTOR_ERROR_LEN, MAX_TRACKED_WATERMARKS,
-        StepResults, Watermark, WatermarkTracker, bound_error_message, secret_redactor,
+        CheckpointInputEndpointMetrics, CheckpointOutputEndpointMetrics, ConnectorError,
+        ConnectorErrorList, ConnectorHealth, ControllerStatus, GlobalControllerMetrics,
+        InputEndpointMetrics, InputEndpointStatus, MAX_CONNECTOR_ERROR_LEN, MAX_CONNECTOR_ERRORS,
+        MAX_TRACKED_WATERMARKS, OutputEndpointStatus, ParseError, SecretRedactor, StepResults,
+        Watermark, WatermarkTracker, bound_error_message, secret_redactor,
     };
     use crate::format::BufferSize;
     use anyhow::anyhow;
@@ -3768,7 +3813,8 @@ mod test {
             "transport": { "name": "file_input", "config": { "path": "unused" } },
         }))
         .unwrap();
-        let endpoint = InputEndpointStatus::new("test_endpoint", config, None, None, None);
+        let endpoint =
+            InputEndpointStatus::new("test_endpoint", config, None, None, None, Arc::default());
 
         // The connector buffers a request's 3 records.
         let amt = BufferSize {
@@ -3804,7 +3850,8 @@ mod test {
             "transport": { "name": "file_input", "config": { "path": "unused" } },
         }))
         .unwrap();
-        let endpoint = InputEndpointStatus::new("test_endpoint", config, None, None, None);
+        let endpoint =
+            InputEndpointStatus::new("test_endpoint", config, None, None, None, Arc::default());
         let latest = |endpoint: &InputEndpointStatus| {
             let metrics = endpoint.metrics.to_api_type();
             (metrics.latest_batch_records, metrics.latest_batch_bytes)
@@ -3842,7 +3889,8 @@ mod test {
         .unwrap();
 
         let solo =
-            InputEndpointStatus::new("solo", config.clone(), None, None, None).share_queue(1);
+            InputEndpointStatus::new("solo", config.clone(), None, None, None, Arc::default())
+                .share_queue(1);
         assert_eq!(
             solo.max_queued(),
             BufferSize {
@@ -3853,7 +3901,8 @@ mod test {
 
         // A share rounds up, so the hosts together allow at least the
         // configured thresholds.
-        let shared = InputEndpointStatus::new("shared", config, None, None, None).share_queue(4);
+        let shared = InputEndpointStatus::new("shared", config, None, None, None, Arc::default())
+            .share_queue(4);
         assert_eq!(
             shared.max_queued(),
             BufferSize {
@@ -3886,7 +3935,8 @@ mod test {
             "max_queued_size": 10_000,
         }))
         .unwrap();
-        let mut status = InputEndpointStatus::new("e", config, None, None, None).share_queue(4);
+        let mut status =
+            InputEndpointStatus::new("e", config, None, None, None, Arc::default()).share_queue(4);
         let mut share = |mine, total| {
             status.set_share(mine, total);
             status.max_queued()
@@ -3941,7 +3991,8 @@ mod test {
             "max_queued_size": 1_000_000,
         }))
         .unwrap();
-        let mut status = InputEndpointStatus::new("e", config, None, None, None).share_queue(4);
+        let mut status =
+            InputEndpointStatus::new("e", config, None, None, None, Arc::default()).share_queue(4);
         status.add_buffered(BufferSize {
             records: 300,
             bytes: 300,
@@ -3977,10 +4028,10 @@ mod test {
                 .unwrap()
                 .extend(endpoint.as_object().unwrap().clone());
             let config = serde_json::from_value(config).unwrap();
-            status
-                .inputs
-                .write()
-                .insert(id, InputEndpointStatus::new(name, config, None, None, None));
+            status.inputs.write().insert(
+                id,
+                InputEndpointStatus::new(name, config, None, None, None, Arc::default()),
+            );
         }
         let parker = Parker::new();
         status.eoi(0, parker.unparker(), parker.unparker());
@@ -4015,7 +4066,7 @@ mod test {
             .unwrap();
             status.inputs.write().insert(
                 0,
-                InputEndpointStatus::new("labeled", input_config, None, None, None),
+                InputEndpointStatus::new("labeled", input_config, None, None, None, Arc::default()),
             );
             let parker = Parker::new();
             let unparker = parker.unparker();
@@ -4223,7 +4274,13 @@ mod test {
             "transport": { "name": "file_output", "config": { "path": "unused" } },
         }))
         .unwrap();
-        let endpoint = super::OutputEndpointStatus::new("test", &config, Default::default(), None);
+        let endpoint = super::OutputEndpointStatus::new(
+            "test",
+            &config,
+            Default::default(),
+            None,
+            Arc::default(),
+        );
         endpoint.transport_error(false, None, &anyhow!("retry"));
         endpoint.transport_error(true, None, &anyhow!("stopped"));
 
@@ -4231,7 +4288,7 @@ mod test {
         assert!(!errors[0].fatal);
         assert!(errors[1].fatal);
 
-        let restored = ConnectorErrorList::from_api_type(errors.clone());
+        let restored = ConnectorErrorList::from_api_type(errors.clone(), &SecretRedactor::new());
         assert_eq!(restored.to_api_type(), errors);
     }
 
@@ -4242,7 +4299,7 @@ mod test {
             "transport": { "name": "file_input", "config": { "path": "unused" } },
         }))
         .unwrap();
-        let endpoint = InputEndpointStatus::new("test", config, None, None, None);
+        let endpoint = InputEndpointStatus::new("test", config, None, None, None, Arc::default());
         endpoint.transport_error(false, None, &anyhow!("retry"));
         endpoint.transport_error(true, None, &anyhow!("stopped"));
 
@@ -4257,7 +4314,13 @@ mod test {
         assert!(error.len() > 1024 * 1024, "test needs an oversized message");
 
         let mut list = ConnectorErrorList::new();
-        list.add_error(Some("pg_exec"), anyhow!("{error}"), 1, false);
+        list.add_error(
+            Some("pg_exec"),
+            anyhow!("{error}"),
+            1,
+            false,
+            &SecretRedactor::new(),
+        );
 
         let stored = list.to_api_type();
         assert_eq!(stored.len(), 1);
@@ -4274,7 +4337,13 @@ mod test {
         secret_redactor().register("${secret:kubernetes:pg/uri}", "stats-test-secret-value");
 
         let mut errors = ConnectorErrorList::new();
-        errors.add_error(None, "connect to stats-test-secret-value refused", 1, false);
+        errors.add_error(
+            None,
+            "connect to stats-test-secret-value refused",
+            1,
+            false,
+            &SecretRedactor::new(),
+        );
 
         let stored = errors.to_api_type();
         assert_eq!(
@@ -4289,17 +4358,210 @@ mod test {
     fn restored_error_shows_the_secret_reference_not_the_value() {
         secret_redactor().register("${secret:kubernetes:pg/uri}", "stats-restore-secret-value");
 
-        let restored = ConnectorErrorList::from_api_type(vec![ConnectorError {
-            timestamp: Utc::now(),
-            index: 1,
-            tag: None,
-            message: "connect to stats-restore-secret-value refused".to_string(),
-            fatal: false,
-        }]);
+        let restored = ConnectorErrorList::from_api_type(
+            vec![ConnectorError {
+                timestamp: Utc::now(),
+                index: 1,
+                tag: None,
+                message: "connect to stats-restore-secret-value refused".to_string(),
+                fatal: false,
+            }],
+            &SecretRedactor::new(),
+        );
         assert_eq!(
             restored.to_api_type()[0].message,
             "connect to ${secret:kubernetes:pg/uri} refused"
         );
+    }
+
+    fn endpoint_redactor(reference: &str, value: &str) -> Arc<SecretRedactor> {
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, value);
+        redactor
+    }
+
+    fn input_status(
+        redactor: Arc<SecretRedactor>,
+        checkpoint: Option<&CheckpointInputEndpointMetrics>,
+    ) -> InputEndpointStatus {
+        let config = serde_json::from_value(json!({
+            "stream": "input",
+            "transport": { "name": "file_input", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+        InputEndpointStatus::new("input", config, None, checkpoint, None, redactor)
+    }
+
+    fn output_status(
+        redactor: Arc<SecretRedactor>,
+        checkpoint: Option<&CheckpointOutputEndpointMetrics>,
+    ) -> OutputEndpointStatus {
+        let config = serde_json::from_value(json!({
+            "stream": "output",
+            "transport": { "name": "file_output", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+        OutputEndpointStatus::new("output", &config, Default::default(), checkpoint, redactor)
+    }
+
+    /// Input transport, fatal, and parse errors show the input's reference.
+    #[test]
+    fn input_errors_show_endpoint_reference() {
+        let reference = "${secret:kubernetes:input/key}";
+        let value = "input-error-test-value";
+        let input = input_status(endpoint_redactor(reference, value), None);
+
+        input.transport_error(true, None, &anyhow!(value));
+        input.parse_error(
+            None,
+            &ParseError::text_envelope_error(value.to_owned(), "", None),
+        );
+
+        let status = input.to_api_type(true);
+        assert_eq!(
+            (
+                status.transport_errors.unwrap()[0].message.as_str(),
+                status.fatal_error.as_deref()
+            ),
+            (reference, Some(reference))
+        );
+        assert_eq!(
+            status.parse_errors.unwrap()[0].message,
+            format!("Parse error: {reference}\nInvalid fragment: ''")
+        );
+    }
+
+    /// Output transport, fatal, and encode errors show the output's reference.
+    #[test]
+    fn output_errors_show_endpoint_reference() {
+        let reference = "${secret:kubernetes:output/key}";
+        let value = "output-error-test-value";
+        let output = output_status(endpoint_redactor(reference, value), None);
+
+        output.transport_error(true, None, &anyhow!(value));
+        output.encode_error(None, &anyhow!(value));
+
+        let status = output.to_api_type(true);
+        assert_eq!(
+            (
+                status.transport_errors.unwrap()[0].message.as_str(),
+                status.fatal_error.as_deref()
+            ),
+            (reference, Some(reference))
+        );
+        assert_eq!(status.encode_errors.unwrap()[0].message, reference);
+    }
+
+    /// Input and output health descriptions show the endpoint's reference.
+    #[test]
+    fn unhealthy_descriptions_show_endpoint_reference() {
+        let reference = "${secret:kubernetes:health/key}";
+        let value = "health-description-test-value";
+        let input = input_status(endpoint_redactor(reference, value), None);
+        let output = output_status(endpoint_redactor(reference, value), None);
+
+        input.update_health(ConnectorHealth::unhealthy(value));
+        output.update_health(ConnectorHealth::unhealthy(value));
+
+        let input_health = input.to_api_type(false).health.unwrap();
+        let output_health = output.to_api_type(false).health.unwrap();
+        assert_eq!(
+            (
+                input_health.description.as_deref(),
+                output_health.description.as_deref()
+            ),
+            (Some(reference), Some(reference))
+        );
+    }
+
+    /// Restored lists show the endpoint's reference and retain both limits.
+    #[test]
+    fn restored_errors_show_endpoint_reference_and_obey_limits() {
+        let reference = "${secret:kubernetes:checkpoint/key}";
+        let value = "restore-test-value";
+        let mut errors: Vec<_> = (0..=MAX_CONNECTOR_ERRORS as u64)
+            .map(|index| ConnectorError {
+                index,
+                message: value.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let padding = "x".repeat(MAX_CONNECTOR_ERROR_LEN - value.len() - 1);
+        errors.last_mut().unwrap().message = format!("{value} {padding}");
+
+        let input = input_status(
+            endpoint_redactor(reference, value),
+            Some(&CheckpointInputEndpointMetrics {
+                transport_errors: errors.clone(),
+                parse_errors: errors.clone(),
+                ..Default::default()
+            }),
+        )
+        .to_api_type(true);
+        let output = output_status(
+            endpoint_redactor(reference, value),
+            Some(&CheckpointOutputEndpointMetrics {
+                transport_errors: errors.clone(),
+                encode_errors: errors,
+                ..Default::default()
+            }),
+        )
+        .to_api_type(true);
+
+        let bounded = bound_error_message(&format!("{reference} {padding}"));
+        assert!(bounded.contains("bytes elided"));
+        for errors in [
+            input.transport_errors,
+            input.parse_errors,
+            output.transport_errors,
+            output.encode_errors,
+        ] {
+            let errors = errors.unwrap();
+            assert_eq!(errors.len(), MAX_CONNECTOR_ERRORS);
+            assert_eq!(errors[0].index, 1);
+            assert_eq!(errors[0].message, reference);
+            assert_eq!(errors.last().unwrap().message, bounded);
+        }
+    }
+
+    /// Two endpoints that read the same value each show their own reference.
+    #[test]
+    fn shared_value_shows_each_endpoint_reference() {
+        let value = "shared-endpoint-test-value";
+        let input_ref = "${secret:kubernetes:source/key}";
+        let output_ref = "${secret:kubernetes:sink/key}";
+        let input = input_status(endpoint_redactor(input_ref, value), None);
+        let output = output_status(endpoint_redactor(output_ref, value), None);
+        input.transport_error(true, None, &anyhow!(value));
+        output.transport_error(true, None, &anyhow!(value));
+        assert_eq!(
+            (
+                input.fatal_error().as_deref(),
+                output.fatal_error().as_deref()
+            ),
+            (Some(input_ref), Some(output_ref))
+        );
+    }
+
+    /// A secret spanning the truncation point is replaced before the message is capped.
+    #[test]
+    fn oversized_error_shows_endpoint_reference_before_truncation() {
+        let reference = "${secret:kubernetes:oversize/key}";
+        let value = "oversized-error-test-value".repeat(8);
+        let padding = "x".repeat((MAX_CONNECTOR_ERROR_LEN - reference.len() - 2) / 2);
+        let message = format!("{padding} {value} {padding}");
+        assert!(message.len() > MAX_CONNECTOR_ERROR_LEN);
+
+        let input = input_status(endpoint_redactor(reference, &value), None);
+        input.transport_error(true, None, &anyhow!(message));
+
+        let stored = input.fatal_error().unwrap();
+        assert!(
+            stored.contains(reference),
+            "missing reference in the middle"
+        );
+        assert!(!stored.contains(&value));
+        assert!(stored.len() <= MAX_CONNECTOR_ERROR_LEN);
     }
 
     /// Truncation must keep the root cause, which sits at the end of the chain.
@@ -4322,13 +4584,16 @@ mod test {
     /// unbounded message on restore.
     #[test]
     fn from_api_type_bounds_restored_messages() {
-        let restored = ConnectorErrorList::from_api_type(vec![ConnectorError {
-            timestamp: Utc::now(),
-            index: 1,
-            tag: Some("pg_exec".to_string()),
-            message: oversized_error(),
-            fatal: false,
-        }]);
+        let restored = ConnectorErrorList::from_api_type(
+            vec![ConnectorError {
+                timestamp: Utc::now(),
+                index: 1,
+                tag: Some("pg_exec".to_string()),
+                message: oversized_error(),
+                fatal: false,
+            }],
+            &SecretRedactor::new(),
+        );
 
         let stored = restored.to_api_type();
         assert_eq!(stored.len(), 1);

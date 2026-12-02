@@ -335,6 +335,7 @@ mod tests {
     use crate::controller::stats::{ConnectorErrorList, MAX_CONNECTOR_ERRORS};
     use chrono::{TimeZone, Utc};
     use feldera_types::adapter_stats::ConnectorError;
+    use feldera_types::secret_redaction::SecretRedactor;
 
     fn mk_error(index: u64, tag: Option<&str>, msg: &str) -> ConnectorError {
         ConnectorError {
@@ -373,8 +374,14 @@ mod tests {
         assert_eq!(restored.num_parse_errors, 1);
 
         // Replay into a ConnectorErrorList (what InputEndpointStatus::new does).
-        let transport = ConnectorErrorList::from_api_type(restored.transport_errors.clone());
-        let parse = ConnectorErrorList::from_api_type(restored.parse_errors.clone());
+        let transport = ConnectorErrorList::from_api_type(
+            restored.transport_errors.clone(),
+            &SecretRedactor::new(),
+        );
+        let parse = ConnectorErrorList::from_api_type(
+            restored.parse_errors.clone(),
+            &SecretRedactor::new(),
+        );
 
         assert_eq!(transport.to_api_type(), original.transport_errors);
         assert_eq!(parse.to_api_type(), original.parse_errors);
@@ -401,10 +408,14 @@ mod tests {
 
         let json = serde_json::to_string(&original).unwrap();
         let restored: CheckpointOutputEndpointMetrics = serde_json::from_str(&json).unwrap();
-        let encode = ConnectorErrorList::from_api_type(restored.encode_errors.clone());
+        let encode = ConnectorErrorList::from_api_type(
+            restored.encode_errors.clone(),
+            &SecretRedactor::new(),
+        );
 
         assert_eq!(encode.to_api_type(), original.encode_errors);
-        let transport = ConnectorErrorList::from_api_type(restored.transport_errors);
+        let transport =
+            ConnectorErrorList::from_api_type(restored.transport_errors, &SecretRedactor::new());
         assert_eq!(transport.to_api_type(), original.transport_errors);
     }
 
@@ -426,7 +437,7 @@ mod tests {
         assert!(m.transport_errors.is_empty());
         assert!(m.parse_errors.is_empty());
         assert!(
-            ConnectorErrorList::from_api_type(m.transport_errors)
+            ConnectorErrorList::from_api_type(m.transport_errors, &SecretRedactor::new())
                 .to_api_type()
                 .is_empty()
         );
@@ -532,7 +543,8 @@ mod tests {
             .map(|i| mk_error(i, Some("kafka"), &format!("err {i}")))
             .collect();
 
-        let restored = ConnectorErrorList::from_api_type(errors).to_api_type();
+        let restored =
+            ConnectorErrorList::from_api_type(errors, &SecretRedactor::new()).to_api_type();
 
         assert_eq!(restored.len(), MAX_CONNECTOR_ERRORS);
         // The first `overflow` entries must have been dropped; the oldest
