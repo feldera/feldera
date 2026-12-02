@@ -495,6 +495,8 @@ impl EngineRuntime for StaticRuntime {
                     memory_pressure: runtime.current_memory_pressure(),
                     memory_pressure_epoch: runtime.memory_pressure_epoch(),
                     bloom_filter_max_modules: runtime.bloom_filter_max_modules(),
+                    bloom_filter_memory_bytes: runtime.bloom_filter_memory_bytes(),
+                    bloom_filter_storage_bytes: runtime.bloom_filter_storage_bytes(),
                 }
             }),
         }

@@ -477,4 +477,14 @@ pub struct RuntimeGauges {
     /// Max number of Bloom filter modules a large filter may keep, or `None`
     /// when the experimental `bloom_filter_eviction` dev tweak is off.
     pub bloom_filter_max_modules: Option<u32>,
+
+    /// Bytes of the Bloom filter modules held in memory, for all filters in
+    /// the process. Modules that open cursors still hold after an eviction
+    /// are not counted.
+    pub bloom_filter_memory_bytes: usize,
+
+    /// Bytes of the Bloom filters in files on storage, with every module, for
+    /// all filters that batches in the process hold open. Evictions and
+    /// restores do not change this value.
+    pub bloom_filter_storage_bytes: usize,
 }

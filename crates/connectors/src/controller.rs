@@ -2024,6 +2024,18 @@ impl Controller {
                     max_modules,
                 );
             }
+            metrics.gauge(
+                "bloom_filter_memory_bytes",
+                "Bytes of Bloom filter modules held in memory, for all filters. This value does not include modules that open cursors still hold after an eviction.",
+                labels,
+                runtime.bloom_filter_memory_bytes,
+            );
+            metrics.gauge(
+                "bloom_filter_storage_bytes",
+                "Bytes of Bloom filters in files on storage, with every module, for the batches that the pipeline holds open. Evictions and restores do not change this value.",
+                labels,
+                runtime.bloom_filter_storage_bytes,
+            );
         }
 
         metrics.counter(
