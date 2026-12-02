@@ -10001,7 +10001,8 @@ impl ControllerInner {
             .clone();
 
         // Thread to run the output pipeline. We run it as an aux thread of the engine, so that it
-        // can use the storage backend to maintain the output buffer.
+        // can use the storage backend to maintain the output buffer. This fails only after the
+        // runtime stops, so the endpoint can stay registered without a thread.
         self.runtime.spawn_aux_thread(
             &format!("{endpoint_name_string}-output"),
             parker,
@@ -10017,7 +10018,7 @@ impl ControllerInner {
                     controller,
                 )
             }),
-        );
+        )?;
 
         if endpoint_config.connector_config.send_snapshot && !snapshot_already_sent {
             self.request_snapshot_delivery();

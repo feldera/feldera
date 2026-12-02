@@ -449,11 +449,18 @@ impl EngineRuntime for StaticRuntime {
     }
 
     /// The thread runs inside the runtime, so that it can use the runtime's storage.
-    fn spawn_aux_thread(&self, name: &str, parker: Parker, f: Box<dyn FnOnce(Parker) + Send>) {
+    fn spawn_aux_thread(
+        &self,
+        name: &str,
+        parker: Parker,
+        f: Box<dyn FnOnce(Parker) + Send>,
+    ) -> Result<(), ControllerError> {
+        // The runtime ends when another connector fails to start while this one starts.
         self.runtime
             .upgrade()
-            .expect("attempt to add an output connector after the runtime has terminated")
-            .spawn_aux_thread(name, parker, f);
+            .ok_or(ControllerError::ControllerExit)?
+            .spawn_aux_thread(name, parker, f)
+            .map_err(|_| ControllerError::ControllerExit)
     }
 
     fn memory_pressure(&self) -> Option<(MemoryPressure, u64)> {
@@ -503,11 +510,45 @@ impl EngineRuntime for StaticRuntime {
 
 #[cfg(test)]
 mod test {
-    use dbsp::profile::{DbspProfile, HostProfile, WorkerProfile};
-    use dbsp_connectors::engine::Engine;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{StaticEngine, StaticEngineArgs};
+    use crossbeam::sync::Parker;
+    use dbsp::Runtime;
+    use dbsp::profile::{DbspProfile, HostProfile, WorkerProfile};
+    use dbsp_connectors::engine::{Engine, EngineRuntime};
+
+    use super::{StaticEngine, StaticEngineArgs, StaticRuntime};
+    use crate::ControllerError;
     use feldera_types::circuit_profile::ProfileChunks;
+
+    /// An output connector that finishes its start after the runtime terminated (because
+    /// another connector failed to start) gets an error, not a panic (issue #8149). This
+    /// holds both after the runtime is gone and while it is still alive but killed.
+    #[test]
+    fn spawn_aux_thread_after_termination_is_an_error() {
+        for keep_alive in [false, true] {
+            let handle = Runtime::run(1, |_parker| {}).unwrap();
+            let runtime = StaticRuntime::new(handle.runtime());
+            let _alive = keep_alive.then(|| handle.runtime().clone());
+            handle.kill().unwrap();
+
+            let ran = Arc::new(AtomicBool::new(false));
+            let result = runtime.spawn_aux_thread(
+                "test-output",
+                Parker::new(),
+                Box::new({
+                    let ran = ran.clone();
+                    move |_parker| ran.store(true, Ordering::Relaxed)
+                }),
+            );
+            assert!(
+                matches!(result, Err(ControllerError::ControllerExit)),
+                "keep_alive={keep_alive}"
+            );
+            assert!(!ran.load(Ordering::Relaxed), "keep_alive={keep_alive}");
+        }
+    }
 
     /// The circuit is compiled into the binary, so the engine has no program loader, and
     /// its server refuses `--enable-program-load`.

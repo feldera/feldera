@@ -1090,7 +1090,7 @@ impl Runtime {
             .storage_path()
             .map(Path::to_path_buf)
             .zip(Cgroup::own());
-        runtime.spawn_aux_thread("rss-monitor", Parker::new(), move |parker| {
+        let rss_monitor = runtime.spawn_aux_thread("rss-monitor", Parker::new(), move |parker| {
             let runtime = Runtime::runtime().unwrap();
 
             let mut pressure_span = None;
@@ -1165,6 +1165,7 @@ impl Runtime {
             }
             drop(pressure_span);
         });
+        rss_monitor.expect("nothing can kill the runtime before its workers start");
 
         let workers = workers
             .map(|worker_index| {
@@ -1326,10 +1327,26 @@ impl Runtime {
     /// * `parker` - The thread will use this parker when waiting for work. The runtime
     ///   unparks the thread through it when terminating.
     /// * `f` - The function to execute in the thread.
-    pub fn spawn_aux_thread<F>(&self, thread_name: &str, parker: Parker, f: F)
+    ///
+    /// Returns [SchedulerError::Killed], and does not run `f`, if the runtime
+    /// has been killed.
+    pub fn spawn_aux_thread<F>(
+        &self,
+        thread_name: &str,
+        parker: Parker,
+        f: F,
+    ) -> Result<(), SchedulerError>
     where
         F: FnOnce(Parker) + Send + 'static,
     {
+        // [RuntimeHandle::join] raises the kill before it unparks and drains
+        // `aux_threads` under this lock, so a thread added here is always
+        // unparked and joined.
+        let mut aux_threads = self.inner().aux_threads.lock().unwrap();
+        if self.inner().kill_signal.is_raised() {
+            return Err(SchedulerError::Killed);
+        }
+
         let runtime = self.clone();
         let unparker = parker.unparker().clone();
         let handle = Builder::new()
@@ -1339,12 +1356,8 @@ impl Runtime {
                 f(parker)
             })
             .expect("failed to spawn auxiliary thread");
-
-        self.inner()
-            .aux_threads
-            .lock()
-            .unwrap()
-            .push((handle, unparker))
+        aux_threads.push((handle, unparker));
+        Ok(())
     }
 
     /// Makes the current thread run in this runtime.  [Runtime::runtime] will
@@ -2422,21 +2435,24 @@ pub(crate) mod tests {
 
     fn query_runtime_memory_state(runtime: &Runtime) -> (MemoryPressure, usize, usize, usize) {
         let (sender, receiver) = std::sync::mpsc::channel();
-        runtime.spawn_aux_thread(
-            "memory-pressure-test-query",
-            super::Parker::new(),
-            move |_parker| {
-                let runtime = Runtime::runtime().expect("query thread should run inside runtime");
-                let _ = sender.send((
-                    Runtime::memory_pressure().expect("query thread should run inside runtime"),
-                    Runtime::min_merge_storage_bytes().expect("runtime has storage configured"),
-                    runtime
-                        .min_insert_storage_bytes()
-                        .expect("runtime has storage configured"),
-                    Runtime::min_step_storage_bytes().expect("runtime has storage configured"),
-                ));
-            },
-        );
+        runtime
+            .spawn_aux_thread(
+                "memory-pressure-test-query",
+                super::Parker::new(),
+                move |_parker| {
+                    let runtime =
+                        Runtime::runtime().expect("query thread should run inside runtime");
+                    let _ = sender.send((
+                        Runtime::memory_pressure().expect("query thread should run inside runtime"),
+                        Runtime::min_merge_storage_bytes().expect("runtime has storage configured"),
+                        runtime
+                            .min_insert_storage_bytes()
+                            .expect("runtime has storage configured"),
+                        Runtime::min_step_storage_bytes().expect("runtime has storage configured"),
+                    ));
+                },
+            )
+            .unwrap();
         receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("failed to query memory state from runtime thread")
@@ -2860,9 +2876,11 @@ pub(crate) mod tests {
 
         // Blocks for the helper's answer, the way an output endpoint blocks
         // for its connector's worker threads.
-        runtime.spawn_aux_thread("waits-on-helper", Parker::new(), move |_parker| {
-            let _ = helper_finished.recv();
-        });
+        runtime
+            .spawn_aux_thread("waits-on-helper", Parker::new(), move |_parker| {
+                let _ = helper_finished.recv();
+            })
+            .unwrap();
 
         // Kill from a thread of its own, so that a regression fails this test
         // rather than hanging the whole run.

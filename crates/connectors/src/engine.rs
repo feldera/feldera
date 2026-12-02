@@ -392,8 +392,14 @@ pub trait EngineRuntime: Send + Sync {
     fn shutdown_token(&self) -> CancellationToken;
 
     /// Runs `f` on a thread named `name`, which the engine joins when the circuit stops. The
-    /// engine unparks `parker` then, so that a parked `f` sees the stop.
-    fn spawn_aux_thread(&self, name: &str, parker: Parker, f: Box<dyn FnOnce(Parker) + Send>);
+    /// engine unparks `parker` then, so that a parked `f` sees the stop. Returns
+    /// [ControllerError::ControllerExit], and does not run `f`, if the circuit has stopped.
+    fn spawn_aux_thread(
+        &self,
+        name: &str,
+        parker: Parker,
+        f: Box<dyn FnOnce(Parker) + Send>,
+    ) -> Result<(), ControllerError>;
 
     /// The memory pressure level, and the number of times it reached high or critical.
     fn memory_pressure(&self) -> Option<(MemoryPressure, u64)>;
