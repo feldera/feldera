@@ -6,6 +6,36 @@ mod tests {
     use feldera_types::transport::s2::{S2InputConfig, S2OutputConfig, S2StartFrom};
     use serde_json::{self, json};
 
+    /// The output reports the endpoint reference when the SDK rejects the endpoint scheme.
+    #[test]
+    fn new_redacts_basin_on_invalid_endpoint() {
+        use crate::transport::s2::S2OutputEndpoint;
+        use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+        use feldera_types::secret_redaction::SecretRedactor;
+        use std::sync::Arc;
+
+        let value = "private-output-basin";
+        let reference = "${secret:kubernetes:s2-output/basin}";
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, value);
+        let config = S2OutputConfig {
+            basin: value.to_string(),
+            stream: "stream".to_string(),
+            auth_token: "token".into(),
+            endpoint: Some("bad scheme://localhost".to_string()),
+        };
+        let error = S2OutputEndpoint::new(config, redactor)
+            .err()
+            .expect("invalid endpoint");
+        let diagnostic = error.downcast_ref::<ConnectorDiagnostic>().unwrap();
+        assert_eq!(
+            diagnostic.message(),
+            format!(
+                "S2 output initialization failed for stream 'stream' in basin '{reference}': invalid account endpoint scheme"
+            )
+        );
+    }
+
     #[test]
     fn config_serialization_roundtrip() {
         let config = S2InputConfig {
