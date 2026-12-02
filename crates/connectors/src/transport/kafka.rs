@@ -1,8 +1,11 @@
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
 use aws_msk_iam_sasl_signer::generate_auth_token;
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::display_url::REDACTED;
+use feldera_types::library_error::LibraryError;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::kafka::{KafkaHeader, KafkaLogLevel, KafkaOauthProvider};
 use google_cloud_auth::project::{
     Config as GcpAuthConfig, Project as GcpProject, create_token_source_from_project,
@@ -41,6 +44,10 @@ pub use nonft::KafkaOutputEndpoint;
 pub(crate) mod ft;
 pub(crate) mod metrics;
 mod nonft;
+
+fn diagnostic(error: AnyError, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
 
 /// Describes a client creation error without `value`, the rejected option's
 /// value, which can be a credential such as `sasl.password`. librdkafka
@@ -686,6 +693,7 @@ mod forbidden_option_tests {
     use feldera_types::transport::kafka::{KafkaOutputConfig, KafkaOutputFtConfig};
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
     /// An output configuration for a topic and a broker that does not answer,
@@ -745,9 +753,10 @@ mod forbidden_option_tests {
             let option_map = BTreeMap::from([(option.to_string(), value)]);
             let mut nonft = config();
             nonft.kafka_options.extend(option_map.clone());
-            let error = KafkaOutputEndpoint::new(nonft, "o", CancellationToken::new())
-                .err()
-                .unwrap_or_else(|| panic!("{option} accepted"));
+            let error =
+                KafkaOutputEndpoint::new(nonft, "o", CancellationToken::new(), Arc::default())
+                    .err()
+                    .unwrap_or_else(|| panic!("{option} accepted"));
             assert!(
                 format!("{error:#}").contains(&format!("Kafka option {option:?}")),
                 "{option}: {error:#}"
@@ -766,9 +775,14 @@ mod forbidden_option_tests {
                 ..Default::default()
             });
             for config in [in_options, in_producer, in_consumer] {
-                let error = KafkaFtOutputEndpoint::new(config, CancellationToken::new(), None)
-                    .err()
-                    .unwrap_or_else(|| panic!("{option} accepted"));
+                let error = KafkaFtOutputEndpoint::new(
+                    config,
+                    CancellationToken::new(),
+                    None,
+                    Arc::default(),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{option} accepted"));
                 assert!(
                     format!("{error:#}").contains(&format!("Kafka option {option:?}")),
                     "{option}: {error:#}"
