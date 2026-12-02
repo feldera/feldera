@@ -8,6 +8,7 @@ import org.dbsp.sqlCompiler.CompilerMain;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceLazyMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IInputMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IInputOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
@@ -24,9 +25,11 @@ import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.TestSerialize;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.util.HashString;
+import org.dbsp.util.Linq;
 import org.dbsp.util.NullPrintStream;
 import org.dbsp.util.Utilities;
 import org.junit.Assert;
@@ -841,11 +844,27 @@ public class MetadataTests extends BaseSQLTests {
                 "The per-connector property 'skip_unused_columns' is deprecated;"));
     }
 
+    private static final String TRIM_NESTED_ROW = """
+            CREATE TABLE t(a INT, b ROW(w INT, x VARCHAR), c BIGINT);
+            CREATE VIEW v AS SELECT t.b.x AS x FROM t;""";
+
+    private DBSPCircuit trimInputs(String sql) {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.options.ioOptions.trimInputs = true;
+        compiler.options.languageOptions.incrementalize = true;
+        compiler.submitStatementsForCompilation(sql);
+        return getCircuit(compiler);
+    }
+
+    private static DBSPTypeTuple inputType(DBSPCircuit circuit) {
+        IInputOperator input = circuit.getInput(new ProgramIdentifier("t", false));
+        Assert.assertNotNull(input);
+        return input.getDataOutputType().to(DBSPTypeZSet.class).elementType.to(DBSPTypeTuple.class);
+    }
+
     @Test
     public void trimInputWithNestedRow() {
-        DBSPTypeTuple input = this.trimmedInputType("""
-                CREATE TABLE t(a INT, b ROW(w INT, x VARCHAR), c BIGINT);
-                CREATE VIEW v AS SELECT t.b.x FROM t;""");
+        DBSPTypeTuple input = inputType(this.trimInputs(TRIM_NESTED_ROW));
         Assert.assertEquals(1, input.size());
         DBSPTypeTuple nested = input.getFieldType(0).to(DBSPTypeTuple.class);
         Assert.assertTrue(nested.mayBeNull);
@@ -853,21 +872,97 @@ public class MetadataTests extends BaseSQLTests {
     }
 
     @Test
+    public void trimDoublyNestedRow() {
+        DBSPTypeTuple input = inputType(this.trimInputs("""
+                CREATE TABLE t(a INT, b ROW(w INT, y ROW(p INT, q VARCHAR) NOT NULL), c BIGINT);
+                CREATE VIEW v AS SELECT t.b.y.q FROM t;"""));
+        Assert.assertEquals(1, input.size());
+        DBSPTypeTuple outer = input.getFieldType(0).to(DBSPTypeTuple.class);
+        Assert.assertEquals(2, outer.size());
+        DBSPTypeTuple inner = outer.getFieldType(1).to(DBSPTypeTuple.class);
+        Assert.assertFalse(inner.mayBeNull);
+        Assert.assertEquals(2, inner.size());
+    }
+
+    @Test
+    public void trimArrayOfRow() {
+        DBSPTypeTuple input = inputType(this.trimInputs("""
+                CREATE TABLE t(a INT, b ROW(w INT, x VARCHAR) ARRAY, c BIGINT);
+                CREATE VIEW v AS SELECT b[1].x FROM t;"""));
+        Assert.assertEquals(1, input.size());
+        DBSPTypeArray array = input.getFieldType(0).to(DBSPTypeArray.class);
+        Assert.assertEquals(2, array.getElementType().to(DBSPTypeTuple.class).size());
+    }
+
+    @Test
     public void trimAllInputsForCount() {
-        DBSPTypeTuple input = this.trimmedInputType("""
+        DBSPTypeTuple input = inputType(this.trimInputs("""
                 CREATE TABLE t(a INT, b BIGINT);
-                CREATE VIEW v AS SELECT COUNT(*) AS n FROM t;""");
+                CREATE VIEW v AS SELECT COUNT(*) AS n FROM t;"""));
         Assert.assertEquals(0, input.size());
     }
 
-    private DBSPTypeTuple trimmedInputType(String sql) {
-        DBSPCompiler compiler = this.testCompiler();
-        compiler.options.languageOptions.incrementalize = true;
-        compiler.submitStatementsForCompilation(sql);
-        DBSPCircuit circuit = getCircuit(compiler);
-        IInputOperator input = circuit.getInput(new ProgramIdentifier("t", false));
-        Assert.assertNotNull(input);
-        return input.getDataOutputType().to(DBSPTypeZSet.class).elementType.to(DBSPTypeTuple.class);
+    @Test
+    public void trimUnusedLatenessColumnForCount() {
+        DBSPCircuit circuit = this.trimInputs("""
+                CREATE TABLE t(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, b BIGINT);
+                CREATE VIEW v AS SELECT COUNT(*) AS n FROM t;""");
+        Assert.assertEquals(0, inputType(circuit).size());
+        Assert.assertFalse(Linq.any(circuit.getAllOperators(), op -> op.is(DBSPWaterlineOperator.class)));
+    }
+
+    @Test
+    public void trimKeepsUsedLatenessColumn() {
+        DBSPCircuit circuit = this.trimInputs("""
+                CREATE TABLE t(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, b BIGINT);
+                CREATE VIEW v AS SELECT ts, COUNT(*) AS n FROM t GROUP BY ts;""");
+        Assert.assertEquals(1, inputType(circuit).size());
+        Assert.assertTrue(Linq.any(circuit.getAllOperators(), op -> op.is(DBSPWaterlineOperator.class)));
+    }
+
+    @Test
+    public void trimNestedRowThroughCatalog() throws IOException, SQLException, InterruptedException {
+        assumeRustBackend();
+        File sql = createInputScript(TRIM_NESTED_ROW);
+        CompilerMessages messages = CompilerMain.execute("-i", "--trimInputs", "-o", TEST_FILE_PATH, sql.getPath());
+        Assert.assertEquals(messages.toString(), 0, messages.exitCode);
+        Files.writeString(Path.of(TEST_FILE_PATH), """
+                #[test]
+                fn trimmed_nested_row() {
+                    use static_connectors::{CircuitCatalog, RecordFormat};
+                    use serde_json::json;
+
+                    let (mut circuit, catalog) = circuit(CircuitConfig::with_workers(1)).unwrap();
+                    let format = || RecordFormat::Json(Default::default());
+                    let mut input = catalog.input_collection_handle(&SqlIdentifier::from("t")).unwrap()
+                        .handle.configure_deserializer(format()).unwrap();
+                    let output = catalog.output_handles(&SqlIdentifier::from("v")).unwrap();
+                    output.enable_count.enable();
+                    let row = br#"{"a":1,"b":{"w":2,"x":"kept"},"c":3}"#.as_slice();
+                    let null_row = br#"{"a":4,"b":null,"c":5}"#.as_slice();
+                    for (record, expected, weight) in [
+                        (row, json!({"x":"kept"}), 1),
+                        (null_row, json!({"x":null}), 1),
+                        (row, json!({"x":"kept"}), -1),
+                    ] {
+                        if weight > 0 {
+                            input.insert(record, &None).unwrap();
+                        } else {
+                            input.delete(record, &None).unwrap();
+                        }
+                        input.flush().unwrap();
+                        circuit.transaction().unwrap();
+                        let batch = output.delta_handle.take_readers().whole;
+                        let mut cursor = batch.cursor(format()).unwrap();
+                        assert!(cursor.key_valid());
+                        assert_eq!(cursor.key_to_json().unwrap(), expected);
+                        assert_eq!(cursor.weight(), weight);
+                        cursor.step_key().unwrap();
+                        assert!(!cursor.key_valid());
+                    }
+                }
+                """, StandardOpenOption.APPEND);
+        compileAndTestRust(true);
     }
 
     @Test

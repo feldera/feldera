@@ -257,7 +257,7 @@ public class Monotonicity extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPSourceMultisetOperator node) {
-        // Only LATENESS supplies a source waterline, even when trimming leaves a constant empty tuple.
+        // A source has no waterline if none of its remaining columns declares LATENESS.
         if (!Linq.any(node.metadata.getColumns(), column -> column.lateness != null))
             return;
         List<IMaybeMonotoneType> fields = new ArrayList<>();
