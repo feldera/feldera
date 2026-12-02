@@ -93,6 +93,8 @@ which Feldera is built.
 
 | Name | Type | Description |
 | :--- | :--- | :---------- |
+| <a name='bloom_filter_memory_bytes'>`bloom_filter_memory_bytes`</a> |gauge | Bytes of Bloom filter modules held in memory, for all filters. This value does not include modules that open cursors still hold after an eviction. |
+| <a name='bloom_filter_storage_bytes'>`bloom_filter_storage_bytes`</a> |gauge | Bytes of Bloom filters in files on storage, with every module, for the batches that the pipeline holds open. Evictions and restores do not change this value. |
 | <a name='compaction_stall_duration_seconds'>`compaction_stall_duration_seconds`</a> |counter | Time in seconds a worker was stalled waiting for more merges to complete. |
 | <a name='dbsp_operator_checkpoint_latency_seconds'>`dbsp_operator_checkpoint_latency_seconds`</a> |histogram | The time that individual operator checkpoint operations delayed the pipeline, in seconds. (Because checkpoints run in parallel across workers, these will add up to more than `feldera_checkpoint_delay_seconds`.) |
 | <a name='dbsp_runtime_elapsed_seconds_total'>`dbsp_runtime_elapsed_seconds_total`</a> |counter | Time elapsed while the pipeline is executing a step, multiplied by the number of foreground and background threads, in seconds. |
