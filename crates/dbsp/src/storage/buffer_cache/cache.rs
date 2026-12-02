@@ -22,6 +22,10 @@ use crate::circuit::metadata::{
 use crate::circuit::runtime::current_thread_type;
 use crate::storage::backend::{BlockLocation, FileId, FileReader};
 
+/// Hasher for block keys. Keys are internal, so a fast hash without DoS
+/// resistance is sufficient. SipHash was a large part of the cost of a hit.
+type CacheHasher = foldhash::fast::RandomState;
+
 /// A key for the block cache.
 ///
 /// The block size could be part of the key, but we'll never read a given offset
@@ -70,7 +74,9 @@ impl BufferCache {
     /// `max_cost` limits the size of the cache in terms of [CacheEntry::cost].
     pub fn new(max_cost: usize) -> Self {
         Self::from_inner(
-            BufferCacheBuilder::<CacheKey, Arc<dyn CacheEntry>>::new().build_single(max_cost),
+            BufferCacheBuilder::<CacheKey, Arc<dyn CacheEntry>>::new()
+                .with_hash_builder(CacheHasher::default())
+                .build_single(max_cost),
         )
     }
 
@@ -102,7 +108,7 @@ impl BufferCache {
         if let Some(lru) = self
             .inner
             .as_any()
-            .downcast_ref::<LruCache<CacheKey, Arc<dyn CacheEntry>>>()
+            .downcast_ref::<LruCache<CacheKey, Arc<dyn CacheEntry>, CacheHasher>>()
         {
             lru.remove_range(CacheKey::file_range(file_id));
         } else {
@@ -144,6 +150,7 @@ pub(crate) fn build_buffer_caches(
     allocation_strategy: BufferCacheAllocationStrategy,
 ) -> Vec<EnumMap<ThreadType, Arc<BufferCache>>> {
     BufferCacheBuilder::<CacheKey, Arc<dyn CacheEntry>>::new()
+        .with_hash_builder(CacheHasher::default())
         .with_buffer_cache_strategy(strategy)
         .with_buffer_max_buckets(max_buckets)
         .with_buffer_cache_allocation_strategy(allocation_strategy)

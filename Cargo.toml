@@ -206,6 +206,7 @@ feldera-ir = { version = "0.395.0", path = "crates/ir" }
 feldera-adapterlib = { version = "0.395.0", path = "crates/adapterlib" }
 feldera-samply = { version = "0.395.0", path = "crates/samply" }
 flate2 = "1.1.0"
+foldhash = "0.2.0"
 form_urlencoded = "1.2.0"
 fs_extra = "1.3.0"
 futures = "0.3.30"

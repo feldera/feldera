@@ -4330,6 +4330,7 @@ dependencies = [
  "feldera-size-of",
  "feldera-storage",
  "feldera-types",
+ "foldhash 0.2.0",
  "futures",
  "futures-util",
  "hashbrown 0.14.5",

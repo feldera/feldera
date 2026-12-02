@@ -107,6 +107,7 @@ smallvec = { workspace = true }
 async-stream = { workspace = true }
 futures-util = { workspace = true }
 feldera-buffer-cache = { workspace = true }
+foldhash = { workspace = true }
 nix = { workspace = true, features = ["process", "time", "fs", "feature"] }
 pin-project-lite = { workspace = true }
 
