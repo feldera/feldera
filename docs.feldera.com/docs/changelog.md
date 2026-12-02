@@ -177,6 +177,12 @@ Source edition can be found on github.
   a secret and `expose_secret()` to read it. The JSON configuration, the REST
   API, and the OpenAPI schema do not change.
 
+- Rust API change (`dbsp_connectors` and `feldera-adapterlib` crates):
+  `create_integrated_input_endpoint` takes one more argument, the secret
+  redactor of the endpoint. `InputConsumer` has a new method,
+  `report_diagnostic`, whose default implementation forwards the message to
+  `InputConsumer::error`. Pipeline behavior does not change.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

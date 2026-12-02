@@ -99,7 +99,8 @@ use feldera_types::format::json::JsonLines;
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::runtime_status::BootstrapPolicy;
-use feldera_types::secret_resolver::resolve_secret_references_in_connector_config;
+use feldera_types::secret_redaction::SecretRedactor;
+use feldera_types::secret_resolver::resolve_secret_references_in_connector_config_with;
 use feldera_types::size::ConfigSize;
 use feldera_types::suspend::{PermanentSuspendError, SuspendError, TemporarySuspendError};
 use feldera_types::time_series::SampleStatistics;
@@ -879,12 +880,14 @@ fn resolve_connector_config(
     endpoint_name: &str,
     config: &ConnectorConfig,
     refuse_local: bool,
-) -> Result<ConnectorConfig, ControllerError> {
+) -> Result<(ConnectorConfig, Arc<SecretRedactor>), ControllerError> {
     config
         .validate_queue_limits()
         .map_err(|e| ControllerError::invalid_queue_limits(endpoint_name, &e))?;
-    let resolved = resolve_secret_references_in_connector_config(secrets_dir, config)
-        .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
+    let redactor = Arc::new(SecretRedactor::new());
+    let resolved =
+        resolve_secret_references_in_connector_config_with(secrets_dir, config, &redactor)
+            .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
     if refuse_local && let Some((property, _)) = resolved.transport.local_file_uris(true).first() {
         return Err(ControllerError::invalid_transport_configuration(
             endpoint_name,
@@ -893,7 +896,7 @@ fn resolve_connector_config(
             ),
         ));
     }
-    Ok(resolved)
+    Ok((resolved, redactor))
 }
 
 /// Returns a copy of `input_handle` that ingests deletions as insertions.
@@ -9404,7 +9407,7 @@ impl ControllerInner {
 
         debug!("Adding input endpoint '{endpoint_name}'; config: {endpoint_config:?}");
 
-        let resolved_connector_config = resolve_connector_config(
+        let (resolved_connector_config, redactor) = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
             &endpoint_config.connector_config,
@@ -9574,6 +9577,7 @@ impl ControllerInner {
                     self.datafusion_runtime_env.clone(),
                     probe,
                     distributed,
+                    redactor,
                 )?;
                 let seek = check_features(seek, endpoint.as_ref())?;
 
@@ -9769,7 +9773,7 @@ impl ControllerInner {
         endpoint: Option<Box<dyn OutputEndpoint>>,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
     ) -> Result<EndpointId, ControllerError> {
-        let resolved_connector_config = resolve_connector_config(
+        let (resolved_connector_config, _) = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
             &endpoint_config.connector_config,
@@ -12757,7 +12761,7 @@ mod local_file_uri_tests {
             let config = serde_json::from_value(json!({"transport": {"name": "delta_table_output",
                 "config": {"uri": uri, "mode": "append"}}}))
             .unwrap();
-            resolve_connector_config(secrets.path(), "c", &config, refuse)
+            resolve_connector_config(secrets.path(), "c", &config, refuse).map(|_| ())
         };
         for uri in ["${secret:kubernetes:t/uri}", "${secret:kubernetes:t/ref}"] {
             let error = check(uri, true).unwrap_err().to_string();
@@ -12783,7 +12787,7 @@ mod local_file_uri_tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             let config = serde_json::from_value(value).unwrap();
-            resolve_connector_config(secrets.path(), "c", &config, false)
+            resolve_connector_config(secrets.path(), "c", &config, false).map(|_| ())
         };
         let error = check(json!({"max_queued_records": 0}))
             .unwrap_err()
@@ -12993,7 +12997,7 @@ mod credential_registration_tests {
             }))
             .unwrap();
             let original = config.clone();
-            let resolved =
+            let (resolved, _) =
                 resolve_connector_config(secrets.path(), "input", &config, false).unwrap();
             // Kafka input construction validates/stores the config without I/O.
             assert!(
