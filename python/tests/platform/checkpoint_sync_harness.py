@@ -22,7 +22,8 @@ crate writes::
     host<N>/<uuid>.zip          the same two, for each host of a multihost
     host<N>/checkpoints.feldera pipeline
     dependencies/<uuid>.json    the batch files a checkpoint needs
-    <name>.feldera              batch files, shared by checkpoints and hosts
+    <name>.feldera              batch files, shared by the checkpoints of one
+                                host
 
 The tests run in parallel, in the processes of pytest-xdist and next to other
 test runs on the same platform and object store:
@@ -713,6 +714,33 @@ def surely_older_at(created: float, age_s: float) -> float:
 
 # The default of `SyncConfig.gc_pass_new_files`.
 GC_PASS_NEW_FILES = 100_000
+
+
+def newest_common_checkpoint(catalogs: dict, host: str) -> Optional[str]:
+    """Returns `host`'s UUID for the newest checkpoint that the catalogs of all
+    hosts of a multihost pipeline name, as `choose_common_checkpoint` in the
+    `sync-checkpoint` crate finds it.
+
+    The hosts give a checkpoint different UUIDs, so the catalogs match on the
+    step and the fingerprint of the checkpoint.
+
+    :param catalogs: the entries of each catalog, by host (see
+        :attr:`Audit.catalogs`).
+    :param host: the host, as `host<N>`.
+    :return: a UUID, or None if a host has no catalog or the hosts name no
+        checkpoint in common.
+    """
+    hosts = [f"host{i}" for i in range(FELDERA_TEST_NUM_HOSTS)]
+    by_key: dict = {}
+    for h in hosts:
+        for entry in catalogs.get(h) or []:
+            if entry.get("steps") is not None:
+                key = (entry["steps"], entry.get("fingerprint"))
+                by_key.setdefault(key, {})[h] = str(entry.get("uuid"))
+    for key in sorted(by_key, reverse=True):
+        if len(by_key[key]) == len(hosts):
+            return by_key[key][host]
+    return None
 
 
 def gc_pass_batch(expired: list, batches: dict, pass_new_files: int) -> set:
@@ -1454,8 +1482,8 @@ class SyncPipeline:
         return [c for c in self.checkpoints if c.pushed]
 
     def expected_retention(self, gc_from: float, gc_to: float) -> tuple[set, set]:
-        """Computes which pushed checkpoints a remote GC must keep and which
-        it must remove.
+        """Computes which pushed checkpoints the remote GC of a single-host
+        pipeline must keep and which it must remove.
 
         The GC removes the oldest checkpoints beyond `retention_min_count`,
         but none younger than `min_retention`. It takes the creation time of
@@ -1469,14 +1497,22 @@ class SyncPipeline:
         :param gc_from: the earliest time the GC can have run, on the test's
             clock.
         :param gc_to: the latest such time.
-        :return: `(must_keep, must_remove)`, as sets of UUIDs. A multihost
-            pipeline has no remote GC and must keep everything.
+        :return: `(must_keep, must_remove)`, as sets of UUIDs.
+        """
+        return self._retention([c.uuid for c in self.pushed()], gc_from, gc_to)
+
+    def _retention(self, pushed: list, gc_from: float, gc_to: float) -> tuple[set, set]:
+        """Applies the retention settings to the checkpoints of one GC, as
+        :meth:`expected_retention` describes.
+
+        :param pushed: the UUIDs of the pushed checkpoints that the GC lists.
+        :param gc_from: the earliest time the GC can have run.
+        :param gc_to: the latest such time.
+        :return: `(must_keep, must_remove)`, as sets of UUIDs.
         """
         # The GC takes the oldest checkpoints by UUID, which is not the order
         # of the pushes if pipelines on hosts with different clocks made them.
-        pushed = sorted(c.uuid for c in self.pushed())
-        if MULTIHOST:
-            return set(pushed), set()
+        pushed = sorted(pushed)
         min_age = _seconds(self.options.min_retention)
         slack = CLOCK_SKEW_S + _GC_ROUNDING_S
         surely_old = [u for u in pushed if uuid_time(u) < gc_from - min_age - slack]
@@ -1485,6 +1521,64 @@ class SyncPipeline:
         must_remove = set(surely_old[: max(excess, 0)])
         may_remove = set(maybe_old[: max(excess, 0)])
         return set(pushed) - may_remove, must_remove
+
+    def expected_retention_multihost(
+        self, before: Audit, after: Audit, gc_from: float, gc_to: float
+    ) -> tuple[set, set]:
+        """Computes which pushed checkpoints the remote GC of a multihost
+        pipeline must keep and which it must remove.
+
+        Each host collects the checkpoints in its own `host<N>/` directory
+        with the retention settings, as :meth:`expected_retention` describes.
+        It also keeps its part of the newest checkpoint that all hosts
+        published, and every newer one, because a restore uses that
+        checkpoint. If it cannot find that checkpoint, it does not collect.
+
+        The hosts push at the same time, so when a host collects, the catalog
+        of another host can name this push's checkpoint or still the one
+        before. The catalogs before and after the push bound the checkpoint
+        that the host keeps.
+
+        :param before: the bucket before the push.
+        :param after: the bucket after the push.
+        :param gc_from: the earliest time the GC can have run.
+        :param gc_to: the latest such time.
+        :return: `(must_keep, must_remove)`, as sets of UUIDs of all hosts.
+        """
+        # A checkpoint that left the bucket before this push is gone from both
+        # audits. It was among the oldest, so leaving it out takes the same
+        # number off the excess of the retention count and off the oldest
+        # checkpoints, and changes nothing.
+        host_of = {
+            uuid: files.host
+            for audit in (before, after)
+            for uuid, files in audit.checkpoints.items()
+        }
+        must_keep: set = set()
+        must_remove: set = set()
+        for host in (f"host{i}" for i in range(FELDERA_TEST_NUM_HOSTS)):
+            pushed = [
+                uuid
+                for made in self.pushed()
+                for uuid in made.uuids | {made.uuid}
+                if host_of.get(uuid) == host
+            ]
+            keep, remove = self._retention(pushed, gc_from, gc_to)
+            newest = newest_common_checkpoint(after.catalogs, host)
+            oldest = newest_common_checkpoint(before.catalogs, host)
+            if newest is None:
+                # The GC cannot have run.
+                keep, remove = set(pushed), set()
+            elif oldest is None:
+                # The GC may have run or not.
+                keep |= {u for u in pushed if UUID(u) >= UUID(newest)}
+                remove = set()
+            else:
+                keep |= {u for u in pushed if UUID(u) >= UUID(newest)}
+                remove -= {u for u in pushed if UUID(u) >= UUID(oldest)}
+            must_keep |= keep
+            must_remove |= remove
+        return must_keep, must_remove
 
     def expected_retention_one_pass(
         self, before: Audit, made: Checkpoint, gc_from: float, gc_to: float
@@ -1542,18 +1636,24 @@ class SyncPipeline:
         """
         problems = audit.problems()
         budget = self.options.gc_time_budget
-        if not MULTIHOST and budget is not None and _seconds(budget) == 0:
+        one_pass = budget is not None and _seconds(budget) == 0
+        if MULTIHOST:
+            # The model of a GC of one pass is for a single host.
+            assert not one_pass, "a multihost scenario with a gc_time_budget of 0s"
+            must_keep, must_remove = self.expected_retention_multihost(
+                before, audit, gc_from, gc_to
+            )
+        elif one_pass:
             must_keep, must_remove = self.expected_retention_one_pass(
                 before, made, gc_from, gc_to
             )
         else:
             must_keep, must_remove = self.expected_retention(gc_from, gc_to)
-        on_host0 = {u for u, c in audit.checkpoints.items() if c.host == "host0"}
+        if missing := must_keep - audit.uuids():
+            problems.append(f"the GC removed checkpoints it had to keep: {missing}")
+        if left := must_remove & audit.uuids():
+            problems.append(f"the GC kept checkpoints it had to remove: {left}")
         if not MULTIHOST:
-            if missing := must_keep - audit.uuids():
-                problems.append(f"the GC removed checkpoints it had to keep: {missing}")
-            if left := must_remove & audit.uuids():
-                problems.append(f"the GC kept checkpoints it had to remove: {left}")
             if strangers := audit.uuids() - {c.uuid for c in self.checkpoints}:
                 problems.append(f"checkpoints of another pipeline: {strangers}")
             catalog = audit.catalogs.get("", [])
@@ -1573,11 +1673,6 @@ class SyncPipeline:
             expected_hosts = {f"host{i}" for i in range(FELDERA_TEST_NUM_HOSTS)}
             if hosts != expected_hosts:
                 problems.append(f"checkpoints of hosts {hosts}, not {expected_hosts}")
-            if len(on_host0) < len(self.pushed()):
-                problems.append(
-                    f"host0 has {len(on_host0)} checkpoints after {len(self.pushed())}"
-                    f" pushes, although a multihost pipeline has no remote GC"
-                )
         owner = (audit.owner or {}).get("pipeline_name")
         if owner != f"pipeline-{self.pipeline.id()}":
             problems.append(f"owner.json names {owner}, not this pipeline")

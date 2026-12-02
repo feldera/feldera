@@ -76,16 +76,17 @@ def test_push_gc_restore(scenario):
     # The scenario must exercise what it claims to: checkpoints that share
     # batch files, and a collected checkpoint with files of its own.
     assert c2.batches & c3.batches, "consecutive checkpoints share no batch file"
+    # In a multihost pipeline, each host collects its part of `c1`.
     audit = p.bucket.audit()
-    if not MULTIHOST:
-        own = c1.batches - c2.batches - c3.batches
-        assert len(own) >= 2, "the collected checkpoint had no batch files of its own"
-        assert not own & audit.batch_files, (
-            "the GC left files of the collected checkpoint"
-        )
-        assert c1.batches & c2.batches <= audit.batch_files, (
-            "the GC removed files that a retained checkpoint shares"
-        )
+    assert not (c1.uuids | {c1.uuid}) & audit.uuids(), (
+        "the GC kept the oldest checkpoint"
+    )
+    own = c1.batches - c2.batches - c3.batches
+    assert len(own) >= 2, "the collected checkpoint had no batch files of its own"
+    assert not own & audit.batch_files, "the GC left files of the collected checkpoint"
+    assert c1.batches & c2.batches <= audit.batch_files, (
+        "the GC removed files that a retained checkpoint shares"
+    )
 
     # Restore the newest checkpoint; the restored pipeline keeps pushing.
     p.wipe()
@@ -473,6 +474,10 @@ RESTORE_FAILURES = {
     # read it.
     "corrupt_catalog": r"failed to parse catalog file",
     "empty_catalog": r"no checkpoints found",
+    # The catalog names the latest checkpoint, so its zip must be there. A
+    # start from a UUID gets "not found" instead, as for a checkpoint that
+    # never existed.
+    "missing_zip": r"its zip file is not in the bucket",
 }
 
 
@@ -484,7 +489,7 @@ RESTORE_FAILURES = {
             (s, d)
             for d in RESTORE_FAILURES
             for s in ("latest", "uuid")
-            if not (s == "uuid" and d.endswith("_catalog"))
+            if not (s == "uuid" and (d.endswith("_catalog") or d == "missing_zip"))
         ]
     ),
 )
@@ -492,11 +497,9 @@ def test_restore_failure_does_not_start_fresh(scenario, golden, start_from, dama
     """A restore that fails for any reason but "there is no such checkpoint"
     fails the start, with `fail_if_no_checkpoint` off.
 
-    One kind of damage is no damage to a multihost pipeline: a host whose
-    catalog names no checkpoint. It reads like a host that has not pushed
-    yet, which is what a push that reached only some of the hosts leaves
-    behind. The bucket then has no checkpoint that every host published, and
-    `fail_if_no_checkpoint` decides.
+    In a multihost pipeline, the damage is to host 0. An empty catalog of a
+    host is damage, not a host that has not pushed yet: a push always writes
+    at least one entry.
     """
     wanted = golden.latest
     options: dict = {"start_from": _selector(start_from, wanted)}
@@ -525,17 +528,19 @@ def test_restore_failure_does_not_start_fresh(scenario, golden, start_from, dama
             ]
             for rel in zips:
                 bucket.write(rel, b"not a zip")
+        elif damage == "missing_zip":
+            # Host 0's part of the checkpoint; a solo pipeline has one part.
+            objects = bucket.objects()
+            zips = [f"{host}{u}.zip" for u in wanted.uuids | {wanted.uuid}]
+            bucket.delete(*[rel for rel in zips if rel in objects])
         elif damage == "corrupt_catalog":
             bucket.write(f"{host}{CATALOG_FILE}", b"not a catalog")
         else:
             bucket.write(f"{host}{CATALOG_FILE}", b"[]")
 
-    reader = scenario.pipeline("reader", bucket=bucket)
     if MULTIHOST and damage == "empty_catalog":
-        reader.expect_start_error(
-            r"no checkpoint published by all", strict=True, **options
-        )
-        return
+        pattern = r"the checkpoint catalog of host0 names no checkpoints"
+    reader = scenario.pipeline("reader", bucket=bucket)
     reader.expect_start_error(pattern, **options)
 
 
