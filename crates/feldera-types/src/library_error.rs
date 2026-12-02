@@ -1,7 +1,7 @@
 //! A library error as the pipeline may show it.
 
 use crate::credential_scrub::redact_connection_credentials;
-use crate::secret_redaction::secret_redactor;
+use crate::secret_redaction::{SecretRedactor, secret_redactor};
 use std::error::Error;
 use std::fmt;
 
@@ -59,6 +59,15 @@ impl LibraryError {
 
     /// The sanitized text: the error and its sources, joined by `: `.
     pub fn text(&self) -> String {
+        self.redacted_text(None)
+    }
+
+    /// Redacts the error and its sources using endpoint references first.
+    pub fn text_for(&self, redactor: &SecretRedactor) -> String {
+        self.redacted_text(Some(redactor))
+    }
+
+    fn redacted_text(&self, endpoint_redactor: Option<&SecretRedactor>) -> String {
         let raw = self.raw();
         let mut text = raw.to_string();
         let mut source = raw.source();
@@ -68,6 +77,10 @@ impl LibraryError {
             source = cause.source();
         }
         let text = redact_connection_credentials(&text);
+        let text = match endpoint_redactor {
+            Some(redactor) => redactor.redact(&text),
+            None => text,
+        };
         secret_redactor().redact(&text).into_owned()
     }
 }
@@ -98,7 +111,7 @@ impl From<anyhow::Error> for LibraryError {
 #[cfg(test)]
 mod tests {
     use super::LibraryError;
-    use crate::secret_redaction::secret_redactor;
+    use crate::secret_redaction::{SecretRedactor, secret_redactor};
     use std::fmt;
 
     /// A library error with a source, shaped like a driver's.
@@ -154,6 +167,23 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!("unauthorized: token {reference} rejected")
+        );
+    }
+
+    #[test]
+    fn text_for_prefers_the_endpoint_reference() {
+        let value = "library-shared-endpoint-token";
+        let global_reference = "${secret:kubernetes:global/token}";
+        let endpoint_reference = "${secret:kubernetes:local/token}";
+        secret_redactor().register(global_reference, value);
+        let redactor = SecretRedactor::new();
+        redactor.register(endpoint_reference, value);
+
+        let error = LibraryError::wrap(driver("rejected", Some(value)));
+        assert_eq!(error.text(), format!("rejected: {global_reference}"));
+        assert_eq!(
+            error.text_for(&redactor),
+            format!("rejected: {endpoint_reference}")
         );
     }
 
