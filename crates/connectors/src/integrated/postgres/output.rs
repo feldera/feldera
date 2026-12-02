@@ -2476,6 +2476,7 @@ pub mod tests {
                 &endpoint_config,
                 None,
                 true,
+                Arc::default(),
             );
             let mut endpoint = PostgresOutputEndpoint::new(
                 endpoint_id,
@@ -3181,7 +3182,7 @@ pub mod tests {
             .unwrap();
             controller
                 .status()
-                .add_output(&id, "pg", &output, None, true);
+                .add_output(&id, "pg", &output, None, true, Arc::default());
             let mut client = pg_client();
             setup_table(&mut client);
             let mut endpoint = PostgresOutputEndpoint::new(
