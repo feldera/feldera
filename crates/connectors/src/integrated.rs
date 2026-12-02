@@ -63,6 +63,7 @@ pub fn create_integrated_output_endpoint(
     continue_previous_state: bool,
     is_index: bool,
     part: Option<OutputPart>,
+    redactor: Arc<SecretRedactor>,
 ) -> Result<Box<dyn IntegratedOutputEndpoint>, ControllerError> {
     let ep: Box<dyn IntegratedOutputEndpoint> = match &connector_config.transport {
         #[cfg(feature = "with-deltalake")]

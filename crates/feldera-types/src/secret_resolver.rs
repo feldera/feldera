@@ -163,6 +163,18 @@ where
     resolve_via_json(secrets_dir, value, None)
 }
 
+/// Resolves secret references in `value` and registers them in the endpoint redactor.
+pub fn resolve_secret_references_via_json_with<T>(
+    secrets_dir: &Path,
+    value: &T,
+    endpoint_redactor: &SecretRedactor,
+) -> Result<T, SecretRefResolutionError>
+where
+    T: Serialize + DeserializeOwned,
+{
+    resolve_via_json(secrets_dir, value, Some(endpoint_redactor))
+}
+
 fn resolve_via_json<T>(
     secrets_dir: &Path,
     value: &T,

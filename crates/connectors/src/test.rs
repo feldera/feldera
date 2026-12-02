@@ -217,6 +217,7 @@ pub fn input_pipeline_into(
         "",
         default_secrets_directory(),
         None,
+        &Arc::default(),
     )?
     .unwrap();
     let reader = endpoint.open(
