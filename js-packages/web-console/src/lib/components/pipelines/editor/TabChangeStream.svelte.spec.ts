@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
-import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
+import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 
 vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
   usePipelineManager: () => ({ relationEgressStream: async () => new Error('no stream in test') })
@@ -33,7 +33,7 @@ describe('TabChangeStream.svelte', () => {
       pipeline: pipelineProp('id-old', 'p-recreate', 'Running')
     })
     await page.getByRole('checkbox').first().click()
-    expect(hasSelectedRelations('p-recreate')).toBe(true)
+    expect(hasSelectedRelations('id-old')).toBe(true)
     for (const callback of usePipelineActionCallbacks().getAll('', 'delete')) {
       await callback('p-recreate')
     }
@@ -41,6 +41,25 @@ describe('TabChangeStream.svelte', () => {
 
     render(TabChangeStream, { pipeline: pipelineProp('id-new', 'p-recreate', 'Running') })
     await page.getByRole('checkbox').first().click()
-    expect(hasSelectedRelations('p-recreate')).toBe(true)
+    expect(hasSelectedRelations('id-new')).toBe(true)
+  })
+
+  it('forgets a pipeline deleted without the delete callbacks when a new pipeline takes its name', async () => {
+    const first = render(TabChangeStream, {
+      pipeline: pipelineProp('id-stale', 'p-stale', 'Running')
+    })
+    await page.getByRole('checkbox').first().click()
+    expect(hasSelectedRelations('id-stale')).toBe(true)
+    // A delete from the home page or the API does not call the delete callbacks
+    await first.unmount()
+    const staleStartPaused = [...usePipelineActionCallbacks().getAll('p-stale', 'start_paused')]
+    expect(staleStartPaused).toHaveLength(1)
+
+    render(TabChangeStream, { pipeline: pipelineProp('id-fresh', 'p-stale', 'Running') })
+    await expect.element(page.getByText('t1')).toBeInTheDocument()
+    expect(hasSelectedRelations('id-stale')).toBe(false)
+    const startPaused = usePipelineActionCallbacks().getAll('p-stale', 'start_paused')
+    expect(startPaused).toHaveLength(1)
+    expect(startPaused).not.toContain(staleStartPaused[0])
   })
 })

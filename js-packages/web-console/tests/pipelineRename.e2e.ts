@@ -13,8 +13,6 @@ const OLD_NAME = `test-rename-${Date.now()}`
 const NEW_NAME = `${OLD_NAME}-renamed`
 const TABLE = 'transactions'
 const QUERY = 'SELECT 42 AS answer'
-// The name to clean up, which the test changes when it renames the pipeline
-let currentName = OLD_NAME
 
 // The generator keeps producing rows, so the change stream gets rows after each start
 const PROGRAM_CODE = `
@@ -42,8 +40,9 @@ test.describe('Pipeline rename', () => {
     await waitForCompilation(OLD_NAME)
   })
 
+  // The rename can succeed even when a later step fails, so clean up both names
   test.afterAll(async () => {
-    await cleanupPipeline(currentName)
+    await Promise.all([cleanupPipeline(OLD_NAME), cleanupPipeline(NEW_NAME)])
   })
 
   test('keeps the ad-hoc queries and the followed table, and streams under the new name', async ({
@@ -74,7 +73,6 @@ test.describe('Pipeline rename', () => {
     await nameInput.fill(NEW_NAME)
     await nameInput.press('Enter')
     await expect(page).toHaveURL(new RegExp(`/pipelines/${NEW_NAME}/?$`))
-    currentName = NEW_NAME
 
     await expect(followTable).toBeChecked()
     await expect(changeRows.first()).toBeVisible()

@@ -1,3 +1,19 @@
+<script module lang="ts">
+  import { goto as gotoUrl } from '$app/navigation'
+
+  let isGuardSkipped = false
+
+  /** Navigates with `goto` and does not show the unsaved changes dialog for this navigation. */
+  export const gotoWithoutUnsavedGuard = async (...args: Parameters<typeof gotoUrl>) => {
+    isGuardSkipped = true
+    try {
+      await gotoUrl(...args)
+    } finally {
+      isGuardSkipped = false
+    }
+  }
+</script>
+
 <script lang="ts">
   import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
   import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
@@ -24,7 +40,7 @@
     if (navigation.shallow && navigation.type === 'goto') {
       return
     }
-    if (!unsavedChanges || navigationResolve || suppressNavigationGuard) {
+    if (!unsavedChanges || navigationResolve || suppressNavigationGuard || isGuardSkipped) {
       return
     }
     const samePage = (() => {
@@ -64,7 +80,7 @@
         return
       }
       // Disposal of the pipeline's in-memory editor state is handled by the
-      // $effect cleanup in PipelineCodePanel when `pipelineName` changes or
+      // $effect cleanup in PipelineCodePanel when `pipelineId` changes or
       // the component unmounts as a result of the navigation below. Running
       // it synchronously here would race with Svelte's reactive flush: the
       // save() above mutates pipelineCache, which re-derives `files` with a

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import PipelineEditLayout from '#lib/components/layout/pipelines/PipelineEditLayout.svelte'
+  import { gotoWithoutUnsavedGuard } from '#lib/components/layout/pipelines/UnsavedPipelineChanges.svelte'
   import {
     usePipelineList,
     useUpdatePipelineList
@@ -10,6 +11,7 @@
     useRefreshPipeline,
     writablePipeline
   } from '#lib/compositions/useWritablePipeline.svelte.ts'
+  import { resolve } from '#lib/functions/svelte.ts'
   import type { ExtendedPipeline, PipelineThumb } from '#lib/services/pipelineManager.ts'
 
   const { data, params } = $props()
@@ -27,14 +29,18 @@
   let pipelineCache: { current: ExtendedPipeline | undefined } = $state({ current: undefined })
   const set = (pipeline: ExtendedPipeline | undefined) => {
     // Update both single pipeline cache and pipeline list cache
-    const previousName = pipelineCache.current?.name
+    const previous = pipelineCache.current
     pipelineCache.current = pipeline
     if (!pipeline) {
       return
     }
     // After a rename, the list entry has the old name until the list refreshes
-    updatePipeline(previousName ?? pipeline.name, () => pipeline)
-    if (previousName !== undefined && previousName !== pipeline.name) {
+    const listedName = pipelineList.pipelines?.find((p) => p.id === pipeline.id)?.name
+    if (listedName !== undefined) {
+      updatePipeline(listedName, () => pipeline)
+    }
+    const isRename = previous?.id === pipeline.id && previous.name !== pipeline.name
+    if (isRename) {
       // A list refresh that is in flight can return the old name and overwrite the entry
       discardPendingListRefresh()
       // Set the new name before the URL changes, so the list lookup below finds the pipeline
@@ -52,14 +58,14 @@
   const pipeline = $derived(writablePipeline({ api, pipeline: pipelineCache, set, update }))
   $effect.pre(() => {
     const { pending, abort } = data.pipelinePreload
-    // After a rename, the new URL names the cached pipeline. Keep that pipeline, so the layout
-    // stays mounted.
-    const isCached = untrack(
-      () => pipelineCache.current?.name === decodeURIComponent(params.pipelineName)
-    )
-    if (!isCached) {
-      set(undefined)
-    }
+    // Do not track the cache. A write to it would run this effect again and abort the request.
+    untrack(() => {
+      // After a rename, the new URL names the cached pipeline. Keep that pipeline, so the layout
+      // stays mounted.
+      if (pipelineCache.current?.name !== decodeURIComponent(params.pipelineName)) {
+        set(undefined)
+      }
+    })
     pending.then(set, () => {})
     // Abort the in-flight fetch if the effect re-runs (user navigated to a
     // different pipeline) or the component unmounts. An aborted request
@@ -76,7 +82,13 @@
   let lastSeenThumb = $state<PipelineThumb | undefined>(undefined)
   // Current thumb from the live pipeline list (undefined while the list is
   // loading OR once the pipeline has been removed from it).
-  const liveThumb = $derived(pipelineList.pipelines?.find((p) => p.name === pipelineName))
+  // Match by id, so a rename keeps the match. Before the first load, only the name is known.
+  const liveThumb = $derived.by(() => {
+    const id = pipelineCache.current?.id
+    return pipelineList.pipelines?.find((p) =>
+      id === undefined ? p.name === pipelineName : p.id === id
+    )
+  })
   // Snapshot the live thumb into `lastSeenThumb` so that, after the pipeline
   // is deleted and disappears from the list, the readonly view below can
   // still render the last-known metadata. Mutating state inside `$derived`
@@ -107,6 +119,13 @@
     getDeleted: () => deleted,
     onNotFound: () => {
       deleted = true
+    },
+    onRenamed: (newName) => {
+      // Another client renamed the pipeline. Follow it to the new URL.
+      pipelineName = newName
+      gotoWithoutUnsavedGuard(resolve(`/pipelines/${encodeURIComponent(newName)}/`), {
+        replaceState: true
+      })
     }
   })
 </script>

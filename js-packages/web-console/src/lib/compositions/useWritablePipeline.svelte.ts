@@ -30,6 +30,7 @@ export const writablePipeline = ({
     get current() {
       return pipeline.current
     },
+    /** Resolves to `undefined` if another pipeline is open when the response arrives */
     async patch(newPipeline: Partial<Pipeline>, optimistic?: boolean) {
       if (!pipeline.current) {
         return
@@ -37,11 +38,16 @@ export const writablePipeline = ({
       if (optimistic) {
         update(newPipeline)
       }
-      const request = api.patchPipeline(pipeline.current.name, newPipeline)
+      const { id, name } = pipeline.current
+      const request = api.patchPipeline(name, newPipeline)
       pendingPatches.add(request)
       const forget = () => pendingPatches.delete(request)
       request.then(forget, forget)
       const res = await request
+      // Do not apply the response if the user opened another pipeline meanwhile
+      if (pipeline.current?.id !== id) {
+        return undefined
+      }
       if (!optimistic) {
         set(res)
       }
@@ -71,7 +77,8 @@ export const useRefreshPipeline = ({
   getDeleted,
   set,
   update,
-  onNotFound
+  onNotFound,
+  onRenamed
 }: {
   getPipeline: () => { current: ExtendedPipeline | undefined }
   set: (p: ExtendedPipeline) => void
@@ -80,18 +87,20 @@ export const useRefreshPipeline = ({
   getPipelines: () => PipelineThumb[] | undefined
   getDeleted: () => boolean
   onNotFound?: () => void
+  /** Called when the pipeline list shows a new name for the open pipeline */
+  onRenamed?: (newName: string) => void
 }) => {
   const api = usePipelineManager()
-  const reload = async (requestedPipelineName: string) => {
-    const loaded = await api.getExtendedPipeline(requestedPipelineName, {
+  const reload = async (pipelineId: string, pipelineName: string) => {
+    const isStillOpen = () => getPipeline().current?.id === pipelineId
+    const loaded = await api.getExtendedPipeline(pipelineName, {
       onNotFound: () => {
-        if (requestedPipelineName !== getPipeline().current?.name) {
-          return
+        if (isStillOpen()) {
+          onNotFound?.()
         }
-        onNotFound?.()
       }
     })
-    if (requestedPipelineName !== getPipeline().current?.name) {
+    if (!isStillOpen()) {
       return
     }
     set(loaded)
@@ -117,15 +126,20 @@ export const useRefreshPipeline = ({
       if (!pipeline || !ps) {
         return
       }
-      const thumb = ps.find((p) => p.name === pipeline.name)
+      // Match by id, so a rename from another client keeps the match
+      const thumb = ps.find((p) => p.id === pipeline.id)
       if (!thumb) {
         onNotFound?.()
         return
       }
+      if (thumb.name !== pipeline.name) {
+        update({ name: thumb.name })
+        onRenamed?.(thumb.name)
+      }
       if (thumb.refreshVersion === pipeline.refreshVersion) {
         update(thumb)
       } else {
-        reload(pipeline.name)
+        reload(pipeline.id, thumb.name)
       }
     })
   })
