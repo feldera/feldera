@@ -12144,6 +12144,84 @@ fn test_one_oversized_output_batch_does_not_fill_the_queue() {
     }
 }
 
+/// Every batch that leaves an output queue must wake the circuit thread if the
+/// queue is then not full, even if the queue held fewer records than the limit
+/// before the batch left.
+///
+/// The circuit thread decides from two counters, the records and the non-empty
+/// batches, and the endpoint updates them in two steps. With a limit of 10,
+/// while the endpoint takes a 3-record batch, the circuit can add a 12-record
+/// batch between the two steps and see the queue as full (12 records in 2
+/// batches) and park. The endpoint then sees 3 records before its batch left,
+/// which is under the limit. If the endpoint wakes the circuit only when the
+/// queue was over the limit, the circuit sleeps until its park deadline.
+///
+/// That interleaving is too narrow to hit reliably, so this test checks the
+/// rule that prevents it: a dequeue that leaves the queue not full always wakes
+/// the circuit, whatever the queue held before.
+#[test]
+fn test_output_dequeue_under_the_limit_wakes_the_circuit() {
+    use super::stats::ProcessedRecords;
+    use crate::{ControllerStatus, OutputEndpointConfig};
+
+    const MAX_QUEUED: u64 = 10;
+    const SMALL: usize = 3;
+
+    let config = serde_json::from_value(json!({
+        "name": "test_output_dequeue_wakes",
+        "workers": 1,
+    }))
+    .unwrap();
+    let status = ControllerStatus::new(config, 0, None, Uuid::nil());
+
+    // Endpoint 0 sends batches directly, endpoint 1 buffers them.
+    for (id, name, buffered) in [(0, "direct", false), (1, "buffered", true)] {
+        let output_config: OutputEndpointConfig = serde_json::from_value(json!({
+            "stream": "v1",
+            "transport": { "name": "http_output", "config": {} },
+            "format": { "name": "json", "config": {} },
+            "max_queued_records": MAX_QUEUED,
+            "enable_output_buffer": buffered,
+        }))
+        .unwrap();
+        status.add_output(&id, name, &output_config, None, true);
+    }
+
+    let parker = Parker::new();
+    let unparker = parker.unparker().clone();
+    let processed = ProcessedRecords {
+        total_processed_input_records: 0,
+        total_processed_steps: 1,
+    };
+
+    for id in [0, 1] {
+        // Two small batches, so that the queue is not empty after one leaves.
+        // An empty queue wakes the circuit for another reason.
+        status.enqueue_batch(id, SMALL);
+        status.enqueue_batch(id, SMALL);
+
+        parker.park_timeout(Duration::ZERO);
+        if id == 0 {
+            status.output_batch(id, Some(processed), SMALL, &unparker);
+        } else {
+            status.buffer_batch(id, SMALL, &unparker);
+        }
+        let start = Instant::now();
+        parker.park_timeout(Duration::from_secs(10));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "endpoint {id}: a dequeue under the limit did not wake the circuit thread"
+        );
+
+        // Drain the rest, so the next endpoint starts from an empty queue.
+        if id == 0 {
+            status.output_batch(id, Some(processed), SMALL, &unparker);
+        } else {
+            status.buffer_batch(id, SMALL, &unparker);
+        }
+    }
+}
+
 /// Dropping an output endpoint that is behind must republish the pipeline's
 /// completion counters.
 ///

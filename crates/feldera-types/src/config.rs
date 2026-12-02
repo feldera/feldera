@@ -4047,8 +4047,8 @@ pub struct ConnectorConfig {
     /// waits only when these records are in two or more batches, so one batch
     /// bigger than the limit, such as the output of a large transaction, does
     /// not stop the circuit while the endpoint writes it.  The endpoint can then
-    /// hold up to two such batches in memory, the one that it is writing and
-    /// the next one.  With small batches, memory use does not change.
+    /// queue up to two such batches, the one that it is writing and the next
+    /// one.
     ///
     /// Note that this is not a hard bound: there can be a small delay between
     /// the backpressure mechanism is triggered and the endpoint is paused, during
