@@ -1,5 +1,5 @@
 use crate::config::ConnectorConfig;
-use crate::secret_redaction::secret_redactor;
+use crate::secret_redaction::{SecretRedactor, secret_redactor};
 use crate::secret_ref::{MaybeSecretRef, MaybeSecretRefParseError, SecretRef};
 use crate::sensitive::SensitiveValues;
 use serde::Serialize;
@@ -122,13 +122,33 @@ pub fn resolve_secret_references_in_connector_config(
     secrets_dir: &Path,
     connector_config: &ConnectorConfig,
 ) -> Result<ConnectorConfig, SecretRefResolutionError> {
+    resolve_connector_config(secrets_dir, connector_config, None)
+}
+
+/// Resolves references and registers secrets and credentials in both redactors.
+pub fn resolve_secret_references_in_connector_config_with(
+    secrets_dir: &Path,
+    connector_config: &ConnectorConfig,
+    endpoint_redactor: &SecretRedactor,
+) -> Result<ConnectorConfig, SecretRefResolutionError> {
+    resolve_connector_config(secrets_dir, connector_config, Some(endpoint_redactor))
+}
+
+fn resolve_connector_config(
+    secrets_dir: &Path,
+    connector_config: &ConnectorConfig,
+    endpoint_redactor: Option<&SecretRedactor>,
+) -> Result<ConnectorConfig, SecretRefResolutionError> {
     let connector_config = connector_config.clone();
     let resolved = ConnectorConfig {
-        transport: resolve_secret_references_via_json(secrets_dir, &connector_config.transport)?,
-        format: resolve_secret_references_via_json(secrets_dir, &connector_config.format)?,
+        transport: resolve_via_json(secrets_dir, &connector_config.transport, endpoint_redactor)?,
+        format: resolve_via_json(secrets_dir, &connector_config.format, endpoint_redactor)?,
         ..connector_config
     };
     resolved.register_sensitive_values();
+    if let Some(redactor) = endpoint_redactor {
+        resolved.register_sensitive_values_in(redactor);
+    }
     Ok(resolved)
 }
 
@@ -140,11 +160,23 @@ pub fn resolve_secret_references_via_json<T>(
 where
     T: Serialize + DeserializeOwned,
 {
+    resolve_via_json(secrets_dir, value, None)
+}
+
+fn resolve_via_json<T>(
+    secrets_dir: &Path,
+    value: &T,
+    endpoint_redactor: Option<&SecretRedactor>,
+) -> Result<T, SecretRefResolutionError>
+where
+    T: Serialize + DeserializeOwned,
+{
     let json_value =
         serde_json::to_value(value).map_err(|e| SecretRefResolutionError::SerializationFailed {
             error: e.to_string(),
         })?;
-    let resolved_json = resolve_secret_references_in_json(secrets_dir, json_value)?;
+    let resolved_json =
+        resolve_secret_references_in_json(secrets_dir, json_value, endpoint_redactor)?;
     serde_json::from_value(resolved_json)
         .map_err(|_e| SecretRefResolutionError::DeserializationFailed)
 }
@@ -153,25 +185,29 @@ where
 fn resolve_secret_references_in_json(
     secrets_dir: &Path,
     value: Value,
+    endpoint_redactor: Option<&SecretRedactor>,
 ) -> Result<Value, SecretRefResolutionError> {
     Ok(match value {
         Value::Null => Value::Null,
         Value::Bool(b) => Value::Bool(b),
         Value::Number(n) => Value::Number(n),
-        Value::String(s) => {
-            Value::String(resolve_potential_secret_reference_string(secrets_dir, s)?)
-        }
+        Value::String(s) => Value::String(resolve_potential_secret_reference_string(
+            secrets_dir,
+            s,
+            endpoint_redactor,
+        )?),
         Value::Array(seq) => Value::Array(
             seq.into_iter()
-                .map(|v| resolve_secret_references_in_json(secrets_dir, v))
+                .map(|v| resolve_secret_references_in_json(secrets_dir, v, endpoint_redactor))
                 .collect::<Result<Vec<Value>, SecretRefResolutionError>>()?,
         ),
         Value::Object(mapping) => {
             let mut new_mapping = Map::new();
             for (k, v) in mapping.into_iter() {
-                if let Some(_existing) =
-                    new_mapping.insert(k, resolve_secret_references_in_json(secrets_dir, v)?)
-                {
+                if let Some(_existing) = new_mapping.insert(
+                    k,
+                    resolve_secret_references_in_json(secrets_dir, v, endpoint_redactor)?,
+                ) {
                     return Err(SecretRefResolutionError::DuplicateKeyInMapping);
                 }
             }
@@ -184,6 +220,7 @@ fn resolve_secret_references_in_json(
 fn resolve_potential_secret_reference_string(
     secrets_dir: &Path,
     s: String,
+    endpoint_redactor: Option<&SecretRedactor>,
 ) -> Result<String, SecretRefResolutionError> {
     match MaybeSecretRef::new(s) {
         Ok(maybe_secret_ref) => match maybe_secret_ref {
@@ -198,6 +235,9 @@ fn resolve_potential_secret_reference_string(
                 let value = resolve_secret_reference(secrets_dir, secret_ref)?;
                 if is_secret {
                     secret_redactor().register(&reference, &value);
+                    if let Some(redactor) = endpoint_redactor {
+                        redactor.register(&reference, &value);
+                    }
                 }
                 Ok(value)
             }
@@ -279,12 +319,13 @@ fn resolve_secret_reference(
 #[cfg(test)]
 mod tests {
     use crate::config::{ConnectorConfig, TransportConfig};
-    use crate::secret_redaction::secret_redactor;
+    use crate::secret_redaction::{SecretRedactor, secret_redactor};
     use crate::secret_ref::{MaybeSecretRef, SecretRef};
     use crate::secret_resolver::{
         SecretRefResolutionError, discover_secret_references_in_connector_config,
         discover_secret_references_in_json, resolve_potential_secret_reference_string,
-        resolve_secret_references_in_connector_config, resolve_secret_references_in_json,
+        resolve_secret_references_in_connector_config,
+        resolve_secret_references_in_connector_config_with, resolve_secret_references_in_json,
     };
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -306,7 +347,8 @@ mod tests {
         assert_eq!(
             resolve_potential_secret_reference_string(
                 dir_path,
-                "${secret:kubernetes:a/b}".to_string()
+                "${secret:kubernetes:a/b}".to_string(),
+                None,
             )
             .unwrap(),
             "example"
@@ -328,7 +370,8 @@ mod tests {
         assert_eq!(
             resolve_potential_secret_reference_string(
                 dir.path(),
-                "${secret:kubernetes:registered/key}".to_string()
+                "${secret:kubernetes:registered/key}".to_string(),
+                None,
             )
             .unwrap(),
             value
@@ -337,6 +380,53 @@ mod tests {
             secret_redactor().redact(&format!("connect {value} failed")),
             "connect ${secret:kubernetes:registered/key} failed"
         );
+    }
+
+    fn s2_config(token: &str) -> ConnectorConfig {
+        serde_json::from_value(json!({
+            "transport": {
+                "name": "s2_input",
+                "config": {"basin": "basin", "stream": "stream", "auth_token": token}
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn endpoints_keep_their_own_secret_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let value = "shared-resolver-endpoint-token";
+        let secrets = dir.path().join("kubernetes/s2");
+        create_dir_all(&secrets).unwrap();
+        let first = SecretRedactor::new();
+        let second = SecretRedactor::new();
+        for (key, redactor) in [("first", &first), ("second", &second)] {
+            std::fs::write(secrets.join(key), value).unwrap();
+            let config = s2_config(&format!("${{secret:kubernetes:s2/{key}}}"));
+            resolve_secret_references_in_connector_config_with(dir.path(), &config, redactor)
+                .unwrap();
+        }
+        assert_eq!(first.redact(value), "${secret:kubernetes:s2/first}");
+        assert_eq!(second.redact(value), "${secret:kubernetes:s2/second}");
+        assert_eq!(
+            secret_redactor().redact(value),
+            "${secret:kubernetes:s2/first}"
+        );
+    }
+
+    #[test]
+    fn endpoint_registers_inline_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let redactor = SecretRedactor::new();
+        let value = "inline-resolver-endpoint-token";
+        resolve_secret_references_in_connector_config_with(
+            dir.path(),
+            &s2_config(value),
+            &redactor,
+        )
+        .unwrap();
+        assert_eq!(redactor.redact(value), "[REDACTED]");
+        assert_eq!(secret_redactor().redact(value), "[REDACTED]");
     }
 
     #[test]
@@ -358,7 +448,8 @@ mod tests {
                     "${{secret:kubernetes:{}/{}}}",
                     "a".repeat(63),
                     "b".repeat(255)
-                )
+                ),
+                None,
             )
             .unwrap(),
             "example"
@@ -382,7 +473,8 @@ mod tests {
         assert_eq!(
             resolve_potential_secret_reference_string(
                 dir_path,
-                "${secret:kubernetes:a/b}".to_string()
+                "${secret:kubernetes:a/b}".to_string(),
+                None,
             )
             .unwrap_err(),
             SecretRefResolutionError::SecretPathIsNotRegularFile {
@@ -410,7 +502,8 @@ mod tests {
         assert_eq!(
             resolve_potential_secret_reference_string(
                 dir_path,
-                "${secret:kubernetes:a/b}".to_string()
+                "${secret:kubernetes:a/b}".to_string(),
+                None,
             )
             .unwrap_err(),
             SecretRefResolutionError::SecretFileDoesNotExist {
@@ -440,7 +533,8 @@ mod tests {
         assert_eq!(
             resolve_potential_secret_reference_string(
                 dir_path,
-                "${secret:kubernetes:a/b}".to_string()
+                "${secret:kubernetes:a/b}".to_string(),
+                None,
             )
             .unwrap_err(),
             SecretRefResolutionError::CannotReadSecretFile {
@@ -530,7 +624,7 @@ mod tests {
             "s4": "secret-value-2"
         });
         assert_eq!(
-            resolve_secret_references_in_json(dir_path, input.clone()).unwrap(),
+            resolve_secret_references_in_json(dir_path, input.clone(), None).unwrap(),
             expectation
         );
         assert_eq!(
@@ -658,12 +752,18 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
+        let redactor = SecretRedactor::new();
         assert_eq!(
             resolve_potential_secret_reference_string(
                 dir.path(),
-                "${env:FELDERA_TEST_ENV_NOT_REGISTERED}".to_string()
+                "${env:FELDERA_TEST_ENV_NOT_REGISTERED}".to_string(),
+                Some(&redactor),
             )
             .unwrap(),
+            "env-word-not-redacted"
+        );
+        assert_eq!(
+            redactor.redact("env-word-not-redacted"),
             "env-word-not-redacted"
         );
         assert_eq!(
@@ -683,7 +783,8 @@ mod tests {
         assert_eq!(
             resolve_potential_secret_reference_string(
                 dir.path(),
-                "${env:FELDERA_TEST_ENV_VAR_ABC123}".to_string()
+                "${env:FELDERA_TEST_ENV_VAR_ABC123}".to_string(),
+                None,
             )
             .unwrap(),
             "my_value"
@@ -709,7 +810,7 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_potential_secret_reference_string(dir.path(), env_ref_str.to_string())
+            resolve_potential_secret_reference_string(dir.path(), env_ref_str.to_string(), None)
                 .unwrap_err(),
             SecretRefResolutionError::EnvVarNotSet {
                 env_ref: expected_ref,

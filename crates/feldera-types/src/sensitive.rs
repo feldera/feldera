@@ -6,7 +6,7 @@
 //! configuration itself does not change.
 
 use crate::config::{ConnectorConfig, FormatConfig, TransportConfig};
-use crate::secret_redaction::secret_redactor;
+use crate::secret_redaction::{SecretRedactor, secret_redactor};
 
 /// Visits known credential fields as (canonical field path, value).
 ///
@@ -19,7 +19,12 @@ pub trait SensitiveValues {
     /// Registers the credential fields for redaction. Call it before
     /// validation or construction, which can report a credential in an error.
     fn register_sensitive_values(&self) {
-        self.visit_sensitive_values(&mut |_, value| secret_redactor().register_credential(value));
+        self.register_sensitive_values_in(secret_redactor());
+    }
+
+    /// Registers the credential fields in the given redactor.
+    fn register_sensitive_values_in(&self, redactor: &SecretRedactor) {
+        self.visit_sensitive_values(&mut |_, value| redactor.register_credential(value));
     }
 }
 
