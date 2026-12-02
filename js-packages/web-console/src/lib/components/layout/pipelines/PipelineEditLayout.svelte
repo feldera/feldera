@@ -9,6 +9,7 @@
   import AppHeader from '#lib/components/layout/AppHeader.svelte'
   import NavigationExtras from '#lib/components/layout/NavigationExtras.svelte'
   import PipelineBreadcrumbs from '#lib/components/layout/PipelineBreadcrumbs.svelte'
+  import { gotoWithoutUnsavedGuard } from '#lib/components/layout/pipelines/UnsavedPipelineChanges.svelte'
   import BookADemo from '#lib/components/other/BookADemo.svelte'
   import CreatePipelineButton from '#lib/components/pipelines/CreatePipelineButton.svelte'
   import InteractionPanel from '#lib/components/pipelines/editor/InteractionPanel.svelte'
@@ -45,7 +46,6 @@
     type PipelineThumb,
     programStatusOf
   } from '#lib/services/pipelineManager.ts'
-  import { goto } from '$app/navigation'
   import { page } from '$app/state'
   import EditorOptionsPopup from './EditorOptionsPopup.svelte'
   import PipelineCodePanel from './PipelineCodePanel.svelte'
@@ -261,8 +261,12 @@
                   return
                 }
                 const newUrl = resolve(`/pipelines/${encodeURIComponent(name)}/`)
-                return pipeline.patch({ name }).then(() => {
-                  goto(newUrl, { replace: true })
+                // Editor state is keyed by id, so the drafts stay after a rename
+                return pipeline.patch({ name }).then((renamed) => {
+                  // Stay on the pipeline that the user opened before the response arrived
+                  if (renamed) {
+                    gotoWithoutUnsavedGuard(newUrl, { replaceState: true })
+                  }
                 })
               }}
               disabled={editNameDisabled}

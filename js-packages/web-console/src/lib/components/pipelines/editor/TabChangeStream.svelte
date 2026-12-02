@@ -271,6 +271,12 @@
     pipelineName: string
   ) => {
     pipelineNames[tenantName] ??= {}
+    // A delete or a rename outside this tab can leave an old id with this name
+    for (const [otherId, otherName] of Object.entries(pipelineNames[tenantName])) {
+      if (otherId !== pipelineId && otherName === pipelineName) {
+        forgetPipeline(tenantName, otherId)
+      }
+    }
     pipelineNames[tenantName][pipelineId] = pipelineName
     // Action callbacks are keyed by name, so move the callback when the pipeline is renamed
     startPausedCallbacks[tenantName] ??= {}
@@ -297,11 +303,10 @@
     }
     changeStream[tenantName][pipelineId] = { rows: [], headers: [], totalSkippedBytes: 0 }
   }
-  // Delete callbacks get the name of the deleted pipeline
-  const dropChangeStreamHistory = async (tenantName: string, pipelineName: string) => {
-    const pipelineId = findPipelineId(tenantName, pipelineName)
-    if (pipelineId === undefined) {
-      return
+  // Stop the streams of the pipeline and forget its state, its name and its callback
+  const forgetPipeline = (tenantName: string, pipelineId: string) => {
+    for (const relation of Object.values(pipelinesRelations[tenantName]?.[pipelineId] ?? {})) {
+      relation.cancelStream?.()
     }
     if (pipelinesRelations[tenantName]) {
       delete pipelinesRelations[tenantName][pipelineId]
@@ -309,7 +314,6 @@
     if (changeStream[tenantName]) {
       delete changeStream[tenantName][pipelineId]
     }
-    // A new pipeline can take the name, so forget the id and its callback
     delete pipelineNames[tenantName][pipelineId]
     const registered = startPausedCallbacks[tenantName]?.[pipelineId]
     if (registered) {
@@ -317,18 +321,22 @@
       delete startPausedCallbacks[tenantName][pipelineId]
     }
   }
+  // Delete callbacks get the name of the deleted pipeline
+  const dropChangeStreamHistory = async (tenantName: string, pipelineName: string) => {
+    const pipelineId = findPipelineId(tenantName, pipelineName)
+    if (pipelineId === undefined) {
+      return
+    }
+    forgetPipeline(tenantName, pipelineId)
+  }
 
   /**
    * Check if a pipeline has any selected relations in the Change Stream tab.
    * This is used to optimize pipeline start behavior - if no relations are selected,
    * we can skip the pause-unpause sequence.
    */
-  export const hasSelectedRelations = (pipelineName: string): boolean => {
+  export const hasSelectedRelations = (pipelineId: string): boolean => {
     const tenantName = getSelectedTenant() || ''
-    const pipelineId = findPipelineId(tenantName, pipelineName)
-    if (pipelineId === undefined) {
-      return false
-    }
     const relations = pipelinesRelations[tenantName]?.[pipelineId]
     if (!relations) {
       return false

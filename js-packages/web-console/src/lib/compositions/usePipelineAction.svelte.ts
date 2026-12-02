@@ -137,7 +137,9 @@ export const usePipelineAction = () => {
     // Handle 'start' action with hidden paused intermediate state
     if (action === 'start') {
       // Optimization: Skip pause-unpause sequence if no relations are selected in Change Stream tab
-      const needsPauseUnpause = hasSelectedRelations(pipeline_name)
+      // Use the id, because a deleted pipeline can leave selected relations under the same name
+      const pipelineId = pipelineList.pipelines?.find((p) => p.name === pipeline_name)?.id
+      const needsPauseUnpause = pipelineId !== undefined && hasSelectedRelations(pipelineId)
 
       if (needsPauseUnpause) {
         // Relations are selected, use pause-unpause sequence to allow callbacks to run

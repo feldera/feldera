@@ -78,6 +78,10 @@
       }
     })
     if (!isQueryKept) {
+      // The user deleted the query, so nothing reads the response. Close it.
+      if (!(result instanceof Error)) {
+        result.cancel()
+      }
       return
     }
     if (result instanceof Error) {

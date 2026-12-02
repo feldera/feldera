@@ -234,3 +234,27 @@ describe('TabAdHocQuery.svelte: rename', () => {
     expect(adHocQueryMock).toHaveBeenLastCalledWith('p-adhoc-after', 'SELECT 1')
   })
 })
+
+describe('TabAdHocQuery.svelte: delete', () => {
+  it('closes the response of a query that the user deleted before the response arrived', async () => {
+    renderTab('p-adhoc-delete')
+    await page.getByRole('textbox').first().fill('SELECT 1')
+    await page.getByRole('button', { name: 'Run query' }).first().click()
+    // A completed query adds a new box, so the first query can now be deleted
+    await expect.element(page.getByRole('button', { name: 'Delete query' })).toBeInTheDocument()
+
+    let respond = (_: Awaited<ReturnType<typeof adHocQueryMock>>) => {}
+    adHocQueryMock.mockImplementationOnce(() => new Promise((resolve) => (respond = resolve)))
+    const cancel = vi.fn()
+    // Newest queries are listed first, so the first query's Run button is the last one
+    await page.getByRole('button', { name: 'Run query' }).last().click()
+    await page.getByRole('button', { name: 'Delete query' }).click()
+    respond({
+      stream: new ReadableStream<Uint8Array>(),
+      cancel,
+      error: (): Error | undefined => undefined
+    })
+
+    await expect.poll(() => cancel).toHaveBeenCalled()
+  })
+})

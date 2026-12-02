@@ -67,17 +67,23 @@
 
   let getStreams = new Ref(streams)
   const pipelineActionCallbacks = usePipelineActionCallbacks()
+  // Stops the stream, a pending fetch or a pending retry, then forgets the log history
+  const dropStream = (pipelineId: string) => {
+    const stream = streams[pipelineId].stream
+    if ('open' in stream) {
+      stream.stop()
+    } else if ('cancelFetch' in stream) {
+      stream.cancelFetch()
+    } else if ('cancelRetry' in stream) {
+      stream.cancelRetry()
+    }
+    delete streams[pipelineId]
+  }
   // Delete callbacks get the name of the deleted pipeline
   const dropLogHistory = async (pipelineName: string) => {
-    for (const [pipelineId, entry] of Object.entries(streams)) {
-      if (entry.pipelineName !== pipelineName) {
-        continue
-      }
-      if ('open' in entry.stream) {
-        entry.stream.stop()
-      }
-      delete streams[pipelineId]
-    }
+    Object.keys(streams)
+      .filter((pipelineId) => streams[pipelineId].pipelineName === pipelineName)
+      .forEach(dropStream)
   }
 </script>
 
@@ -192,6 +198,10 @@
 
   const api = usePipelineManager()
   const startStream = (pipelineId: string, attempts: number) => {
+    // A retry timer can fire after the delete callback dropped the log history
+    if (!streams[pipelineId]) {
+      return
+    }
     if ('open' in streams[pipelineId].stream || 'cancelFetch' in streams[pipelineId].stream) {
       return
     }

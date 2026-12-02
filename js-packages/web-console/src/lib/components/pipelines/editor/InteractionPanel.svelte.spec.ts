@@ -31,16 +31,16 @@ vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
 import InteractionPanel from './InteractionPanel.svelte'
 
 let testCounter = 0
-const nextPipelineName = () => `interaction-gating-${++testCounter}`
+const nextPipelineId = () => `interaction-gating-${++testCounter}`
 
 let mounted: { unmount: () => Promise<void> } | undefined
 let mountTarget: HTMLDivElement | undefined
 
 function mountPanel(opts: { role: 'read' | 'write'; seedTab?: string }) {
   roleState.current = opts.role
-  const name = nextPipelineName()
+  const id = nextPipelineId()
   if (opts.seedTab) {
-    localStorage.setItem(`pipelines/${name}/currentInteractionTab`, JSON.stringify(opts.seedTab))
+    localStorage.setItem(`pipelines/${id}/currentInteractionTab`, JSON.stringify(opts.seedTab))
   }
 
   mountTarget = document.createElement('div')
@@ -50,7 +50,7 @@ function mountPanel(opts: { role: 'read' | 'write'; seedTab?: string }) {
   mounted = render(InteractionPanel, {
     target: mountTarget,
     props: {
-      pipeline: { current: { name, status: 'Stopped' } },
+      pipeline: { current: { id, name: 'interaction-gating', status: 'Stopped' } },
       metrics: { current: {} },
       deleted: false,
       currentTab: null
@@ -60,6 +60,9 @@ function mountPanel(opts: { role: 'read' | 'write'; seedTab?: string }) {
 
 const tabTexts = () =>
   Array.from(document.querySelectorAll('[role="tab"]')).map((t) => t.textContent ?? '')
+
+const selectedTabText = () =>
+  document.querySelector('[role="tab"][aria-selected="true"]')?.textContent ?? ''
 
 describe('InteractionPanel — exec:pipeline_data tab gating', () => {
   afterEach(async () => {
@@ -94,5 +97,6 @@ describe('InteractionPanel — exec:pipeline_data tab gating', () => {
     // saved Ad-Hoc selection survived the reset).
     expect(tabTexts().some((t) => t.includes('Ad-Hoc'))).toBe(false)
     expect(tabTexts().some((t) => t.includes('CPU Profile'))).toBe(true)
+    expect(selectedTabText()).toContain('CPU Profile')
   })
 })
