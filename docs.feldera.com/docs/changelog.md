@@ -10,6 +10,14 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): a map key can no longer be `NULL`.  A `MAP`
+  constructor such as `MAP[k, v]`, or a `MAP(sub-query)`, with a `NULL` key
+  now causes a runtime error, and a program with a map literal whose key is
+  `NULL`, such as `MAP[CAST(NULL AS VARCHAR), 1]`, fails to compile.
+  Before, the map stored the `NULL` key, which a lookup such as `m[NULL]`
+  did not return, and which the JSON and Arrow output formats do not
+  support.
+
 - Behavior change (Delta Lake input connector): the default
   [`transaction_mode`](/connectors/sources/delta#transactions) is now
   `always`. Before, it was `none`. A connector that does not set

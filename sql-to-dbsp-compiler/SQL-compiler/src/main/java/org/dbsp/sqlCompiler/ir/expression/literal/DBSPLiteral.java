@@ -46,6 +46,7 @@ import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.primitive.*;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeMap;
+import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 import java.util.Objects;
@@ -71,6 +72,16 @@ public abstract class DBSPLiteral extends DBSPExpression
     public static DBSPExpression none(DBSPType type) {
         if (!type.mayBeNull)
             throw new RuntimeException(type + " cannot represent NULL");
+        DBSPExpression result = noneIfSupported(type);
+        if (result == null)
+            throw new InternalCompilerError("Unexpected type for NULL literal " + type, type);
+        return result;
+    }
+
+    /** A "null" value of the nullable {@code type}; null if no expression represents one */
+    @Nullable
+    public static DBSPExpression noneIfSupported(DBSPType type) {
+        Utilities.enforce(type.mayBeNull);
         return switch (type.code) {
             case INT8 -> new DBSPI8Literal();
             case INT16 -> new DBSPI16Literal();
@@ -104,7 +115,7 @@ public abstract class DBSPLiteral extends DBSPExpression
             case UUID -> new DBSPUuidLiteral();
             case NULL -> new DBSPNullLiteral();
             case VOID -> new DBSPVoidLiteral();
-            default -> throw new InternalCompilerError("Unexpected type for NULL literal " + type, type);
+            default -> null;
         };
     }
 

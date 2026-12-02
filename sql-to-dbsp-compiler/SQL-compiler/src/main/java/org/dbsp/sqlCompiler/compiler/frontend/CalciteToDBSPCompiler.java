@@ -757,12 +757,30 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 Linq.list(uncollect.getPassthroughFieldIndices()),
                 null, ordinalityIndexType, uncollect.isOuter, new IdShuffle(shuffleSize));
 
-        DBSPTypeFunction functionType = new DBSPTypeFunction(type, inputRowType.ref());
-        Utilities.enforce(flatmap.getType().sameType(functionType),
-                () -> "Expected type to be\n" + functionType + "\nbut it is\n" + flatmap.getType());
+        DBSPTypeTuple flatmapType = flatmap.getType().to(DBSPTypeFunction.class).resultType.to(DBSPTypeTuple.class);
+        // The key column of a MAP is NOT NULL, where Calcite's type for it can be nullable
+        Utilities.enforce(flatmapType.size() == type.size());
+        for (int i = 0; i < type.size(); i++) {
+            DBSPType produced = flatmapType.getFieldType(i);
+            DBSPType expected = type.getFieldType(i);
+            Utilities.enforce(produced.sameType(expected) || produced.withMayBeNull(true).sameType(expected),
+                    () -> "Expected type to be\n" + type + "\nbut it is\n" + flatmapType);
+        }
+        LastRel last = new LastRel(uncollect, SourcePositionRange.INVALID);
+        boolean castFields = !flatmapType.sameType(type);
         DBSPSimpleOperator result = new DBSPFlatMapOperator(
-                new LastRel(uncollect, SourcePositionRange.INVALID),
-                flatmap, TypeCompiler.makeZSet(type), inputOperator.outputPort());
+                castFields ? last.intermediate() : last,
+                flatmap, TypeCompiler.makeZSet(flatmapType), inputOperator.outputPort());
+        if (castFields) {
+            this.addOperator(result);
+            DBSPVariablePath var = flatmapType.ref().var();
+            List<DBSPExpression> fields = new ArrayList<>();
+            for (int i = 0; i < type.size(); i++)
+                fields.add(var.deref().field(i).applyCloneIfNeeded()
+                        .nullabilityCast(type.getFieldType(i), DBSPCastExpression.CastType.SqlUnsafe));
+            result = new DBSPMapOperator(last, new DBSPTupleExpression(fields, false).closure(var),
+                    TypeCompiler.makeZSet(type), result.outputPort());
+        }
 
         Utilities.enforce(type.sameType(result.getOutputZSetElementType()));
         this.assignOperator(uncollect, result);
@@ -2211,7 +2229,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 DBSPType keyType = mapType.getKeyType();
                 DBSPType valueType = mapType.getValueType();
                 Utilities.enforce(inputRowType.size() == 2);
-                Utilities.enforce(keyType.sameType(inputRowType.getFieldType(0)));
+                Utilities.enforce(keyType.sameType(inputRowType.getFieldType(0).withMayBeNull(false)));
                 Utilities.enforce(valueType.sameType(inputRowType.getFieldType(1)));
                 DBSPTypeUser accumulatorType = mapType.innerType();
 
@@ -2221,10 +2239,12 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 DBSPVariablePath accumulator = accumulatorType.var();
                 String functionName;
                 functionName = "map_agg" + mapType.nullableSuffix();
+                DBSPExpression pair = row.deref();
+                DBSPExpression entry = new DBSPTupleExpression(
+                        ExpressionCompiler.mapKey(node, pair.field(0).applyCloneIfNeeded(), keyType),
+                        pair.field(1).applyCloneIfNeeded());
                 DBSPExpression increment = new DBSPApplyExpression(node, functionName, DBSPTypeVoid.INSTANCE,
-                        accumulator.borrow(true),
-                        ExpressionCompiler.expandTuple(node, row.deref()),
-                        this.compiler.weightVar);
+                        accumulator.borrow(true), entry, this.compiler.weightVar);
                 DBSPTypeUser semigroup = new DBSPTypeUser(
                         node, SEMIGROUP, "ConcatSemigroup", false, accumulatorType);
                 DBSPVariablePath p = accumulatorType.var();
@@ -2273,7 +2293,8 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     // so the nulls produced will have the wrong type.
                     DBSPLiteral lit = expr.to(DBSPLiteral.class);
                     if (lit.isNull())
-                        expr = DBSPLiteral.none(resultFieldType);
+                        // Nullable even for a NOT NULL column, which then gets a cast of NULL
+                        expr = DBSPLiteral.none(resultFieldType.withMayBeNull(true));
                 }
                 if (!expr.getType().sameType(resultFieldType)) {
                     DBSPExpression cast = expr.cast(expr.getNode(), resultFieldType, DBSPCastExpression.CastType.SqlUnsafe);
@@ -3030,6 +3051,12 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
     @Nullable
     DBSPNode compileModifyTable(TableModifyStatement modify) {
+        if (!this.options.ioOptions.testing) {
+            // Only tests read the table contents
+            this.compiler.reportWarning(modify.getPosition(), "Statement ignored",
+                    modify.getSqlOperationName() + " has no effect in a pipeline definition");
+            return null;
+        }
         // The type of the data must be extracted from the modified table
         boolean isInsert = modify.insert;
         SqlNodeList targetColumnList;
@@ -3039,10 +3066,6 @@ public class CalciteToDBSPCompiler extends RelVisitor
         } else {
             SqlRemove remove = (SqlRemove) modify.parsedStatement.statement();
             targetColumnList = remove.getTargetColumnList();
-        }
-        if (!this.options.ioOptions.testing) {
-            this.compiler.reportWarning(modify.getPosition(), "Statement ignored",
-                    modify.getSqlOperationName() + " has no effect in a pipeline definition");
         }
         CreateTableStatement def = this.tableContents.getTableDefinition(modify.tableName);
         this.modifyTableTranslation = new ModifyTableTranslation(
@@ -3095,9 +3118,10 @@ public class CalciteToDBSPCompiler extends RelVisitor
         // Every input is in target-list order until all rows have been collected.
         if (result != null)
             result = this.modifyTableTranslation.permuteColumns(result);
+        ModifyTableTranslation translation = this.modifyTableTranslation;
         this.modifyTableTranslation = null;
-        if (result == null)
-            return result;
+        if (result == null || translation.reportDisallowedNull(result, this.compiler))
+            return null;
         if (!isInsert)
             result = result.negate();
         this.tableContents.addToTable(modify.tableName, result, this.compiler);

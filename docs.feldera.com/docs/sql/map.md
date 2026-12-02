@@ -20,8 +20,15 @@ map's values are nullable `INT` values.
 
 ## Map literals
 
-Map literals have the syntax `MAP[`key `,` value ( `,` key `,` value )* `]`.
-Here is an example: `SELECT MAP['hi',2]`.
+A `MAP` constructor has the syntax `MAP[`key `,` value ( `,` key `,` value )* `]`.
+A `MAP` constructor whose keys and values are all constants is a map
+literal.  Here is an example: `SELECT MAP['hi',2]`.
+
+A map key cannot be `NULL`.  The compiler rejects a map literal with a
+`NULL` key.  A `MAP` constructor whose key is `NULL` at runtime, such as
+`MAP[k, 1]` when column `k` is `NULL`, causes a runtime error.  The same
+applies to a [`MAP(sub-query)`](aggregates.md#map) that returns a `NULL`
+key.
 
 ## Comparison Operations on Maps
 

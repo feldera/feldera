@@ -44,8 +44,8 @@ The compiler supports the following SQL data types:
   field types of a `ROW` type, which are not nullable by default.
   These suffixes do not work for types of elements of ARRAYs
   or MAPs.  ARRAY elements and MAP values are always nullable, while
-  MAP key types are never nullable.  (However, MAP values constructed at
-  runtime have nullable keys).
+  MAP keys are never nullable.  A MAP never has a `NULL` key (see
+  [MAP constructors](map.md#map-literals)).
 
 - The `FLOAT` type is not supported. Please use `REAL` or
   `DOUBLE` instead. Various SQL dialects do not agree on the size of

@@ -1126,6 +1126,13 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         }
     }
 
+    /** Convert {@code key} to the NOT NULL key type of a MAP; a NULL key is a runtime error */
+    public static DBSPExpression mapKey(CalciteObject node, DBSPExpression key, DBSPType keyType) {
+        Utilities.enforce(!keyType.mayBeNull);
+        return key.cast(node, keyType.withMayBeNull(key.getType().mayBeNull), DBSPCastExpression.CastType.SqlUnsafe)
+                .unwrapIfNullable(node, "MAP key cannot be NULL");
+    }
+
     @Override
     public DBSPExpression visitCall(RexCall call) {
         CalciteObject node = CalciteObject.create(this.context, call);
@@ -2078,9 +2085,23 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 return this.arrayConstructor(node, type, ops);
             case MAP_VALUE_CONSTRUCTOR: {
                 DBSPTypeMap map = type.to(DBSPTypeMap.class);
-                List<DBSPExpression> keys = DBSPMapExpression.getKeys(ops);
-                keys = Linq.map(keys, o -> o.cast(node, map.getKeyType(),
-                        DBSPCastExpression.CastType.SqlUnsafe));
+                // A MAP literal has only constant keys and values
+                boolean literal = call.operands.stream().allMatch(RexUtil::isConstant);
+                List<DBSPExpression> keys = new ArrayList<>();
+                for (DBSPExpression key : DBSPMapExpression.getKeys(ops)) {
+                    SourcePositionRange keyPosition = argumentPosition(node, key);
+                    CalciteObject keyNode = key.getSourcePosition().isValid() ? key.getNode() : node;
+                    keys.add(mapKey(keyNode, key, map.getKeyType()));
+                    DBSPExpression source = key;
+                    while (source.is(DBSPCastExpression.class))
+                        source = source.to(DBSPCastExpression.class).source;
+                    if (!source.isNone())
+                        continue;
+                    if (literal)
+                        throw new CompilationError("MAP key cannot be NULL", keyPosition);
+                    this.compiler.reportWarning(keyPosition, "NULL MAP key",
+                            "MAP key is NULL, so this MAP constructor fails at runtime");
+                }
                 List<DBSPExpression> values = DBSPMapExpression.getValues(ops);
                 values = Linq.map(values, o -> o.cast(node, map.getValueType(),
                         DBSPCastExpression.CastType.SqlUnsafe));
@@ -2116,8 +2137,10 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     Utilities.enforce(name.equals("ITEM"));
                     this.checkFloatingPointEquality(node, "MAP[key]", call.operands.get(0).getType().getKeyType());
                     DBSPTypeMap map = collectionType.to(DBSPTypeMap.class);
+                    // A NULL index gives a NULL result
+                    DBSPType indexType = map.getKeyType().withMayBeNull(index.getType().mayBeNull);
                     index = index.applyCloneIfNeeded()
-                            .cast(node, map.getKeyType(), DBSPCastExpression.CastType.SqlUnsafe);
+                            .cast(node, indexType, DBSPCastExpression.CastType.SqlUnsafe);
                     opcode = DBSPOpcode.MAP_INDEX;
                     elementType = map.getValueType();
                 } else if (collectionType.is(DBSPTypeVariant.class)) {
@@ -2506,7 +2529,16 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 }
                 return next;
             }
-            case MAP_KEYS:
+            case MAP_KEYS: {
+                validateArgCount(node, operationName, ops.size(), 1);
+                DBSPExpression arg0 = ops.get(0);
+                String method = getArrayOrMapCallName(call, arg0);
+                // Calcite's element type can be nullable, but MAP keys are never NULL
+                DBSPType keyType = arg0.getType().to(DBSPTypeMap.class).getKeyType();
+                DBSPType keysType = new DBSPTypeArray(keyType, type.mayBeNull);
+                return new DBSPApplyExpression(node, method, keysType, arg0)
+                        .cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
+            }
             case MAP_VALUES: {
                 validateArgCount(node, operationName, ops.size(), 1);
                 DBSPExpression arg0 = ops.get(0);

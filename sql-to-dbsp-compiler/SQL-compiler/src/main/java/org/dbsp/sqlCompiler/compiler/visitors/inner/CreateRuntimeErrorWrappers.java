@@ -8,15 +8,20 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.expandCasts.ExpandUnsafeCast
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPFailExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapExpression;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
+import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.util.Utilities;
 
 import java.util.HashMap;
 import java.util.Map;
 
 /** Creates {@link DBSPHandleErrorExpression}
- * expressions from {@link DBSPCastExpression}s that are unwrapping an error.
+ * expressions from {@link DBSPCastExpression}s that are unwrapping an error,
+ * from {@link DBSPUnwrapExpression}s that can fail, and from
+ * {@link DBSPFailExpression}s with a source position.
  * Allocates an index for each such expression.  Each index
  * represents a different source position within the same operator. */
 public class CreateRuntimeErrorWrappers extends ExpressionTranslator {
@@ -115,6 +120,29 @@ public class CreateRuntimeErrorWrappers extends ExpressionTranslator {
         DBSPHandleErrorExpression handler = new DBSPHandleErrorExpression(
                 expression.getNode(), this.getIndex(pos.start),
                 behavior, unwrap, hasSourcePosition);
+        this.map(expression, handler);
+    }
+
+    @Override
+    public void postorder(DBSPFailExpression expression) {
+        if (this.translationMap.containsKey(expression))
+            return;
+        SourcePositionRange pos = expression.getSourcePosition();
+        DBSPType nullable = expression.getType().withMayBeNull(true);
+        DBSPExpression none = DBSPLiteral.noneIfSupported(nullable);
+        if (!pos.isValid() || this.operatorContext == null || none == null || !none.getType().sameType(nullable)) {
+            this.map(expression, expression);
+            return;
+        }
+        // An unwrap of NULL fails with the same message, and the handler adds the source position
+        DBSPExpression unwrap = new DBSPUnwrapExpression(expression.getNode(), expression.message, none);
+        DBSPExpression handler = new DBSPHandleErrorExpression(
+                expression.getNode(), this.getIndex(pos.start),
+                DBSPHandleErrorExpression.RuntimeBehavior.PanicWithSource, unwrap, true);
+        // The handler is NOT NULL; a fail can have a nullable type
+        if (expression.getType().mayBeNull)
+            handler = handler.some();
+        Utilities.enforce(handler.getType().sameType(expression.getType()));
         this.map(expression, handler);
     }
 

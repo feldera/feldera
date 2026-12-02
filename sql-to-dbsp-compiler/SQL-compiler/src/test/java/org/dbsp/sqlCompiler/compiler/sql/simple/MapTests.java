@@ -208,6 +208,85 @@ public class MapTests extends SqlIoTest {
     }
 
     @Test
+    public void testSafeCastNotNullMap() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(m MAP<VARCHAR, INT> NOT NULL);
+                CREATE MATERIALIZED VIEW v AS SELECT SAFE_CAST(m AS MAP<INT, VARCHAR>) AS m FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES(MAP['1', 2])", """
+                 m
+                ---
+                 {1: 2}""");
+        ccs.stepWeightOne("INSERT INTO t VALUES(MAP['a', 2])", """
+                 m
+                ---
+                NULL""");
+    }
+
+    @Test
+    public void nullMapKeyLiteral() {
+        // Constant folding keeps the MAP literal, so the compiler sees its NULL key
+        this.queryFailingInCompilation("SELECT CARDINALITY(MAP[CAST(NULL AS VARCHAR), 1])",
+                "MAP key cannot be NULL");
+    }
+
+    @Test
+    public void nullMapKeyConstant() {
+        // A MAP constructor that is not a literal fails at runtime
+        String table = "CREATE TABLE T(x INT);\n";
+        String view = "CREATE VIEW V AS SELECT CARDINALITY(MAP[CAST(NULL AS VARCHAR), x]) AS c FROM T";
+        var compiler = this.compileQuery(table, view);
+        TestUtil.assertMessagesContain(compiler,
+                "warning: NULL MAP key: MAP key is NULL, so this MAP constructor fails at runtime");
+        compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation(table + view);
+        this.runtimeFail(compiler, "INSERT INTO T VALUES(1)", "line 2 column 37: MAP key cannot be NULL");
+    }
+
+    @Test
+    public void mapSubqueryNullKey() {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE T(k VARCHAR, x INT);
+                CREATE VIEW V AS SELECT MAP(SELECT * FROM T);""");
+        this.runtimeFail(compiler, "INSERT INTO T VALUES('a', 1), (NULL, 2)", "MAP key cannot be NULL");
+    }
+
+    @Test
+    public void nullableKeyTypeFunctions() {
+        // The keys have a nullable type, but no key is NULL
+        var ccs = this.getCCS("""
+                CREATE TABLE T(k VARCHAR, x INT);
+                CREATE VIEW V AS SELECT MAP[k, x][k] AS v, MAP_CONTAINS_KEY(MAP[k, x], k) AS c,
+                MAP_KEYS(MAP[k, x]) AS ks FROM T;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES('a', 1)", """
+                 v | c    | ks
+                ----------------
+                 1 | true | { a}""");
+    }
+
+    @Test
+    public void nullableKeyTypeUnnest() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(k VARCHAR, x INT);
+                CREATE VIEW V AS SELECT u.value, u.key FROM T, UNNEST(MAP[T.k, T.x]) AS u(key, value);""");
+        ccs.stepWeightOne("INSERT INTO T VALUES('a', 1)", """
+                 value | key
+                -------------
+                 1     | a""");
+    }
+
+    @Test
+    public void mapIndexNull() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(m MAP<VARCHAR, INT>, k VARCHAR);
+                CREATE VIEW V AS SELECT m[k] AS v FROM T;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES(MAP['a', 1], NULL)", """
+                 v
+                ---
+                NULL""");
+    }
+
+    @Test
     public void testMapConcat() {
         this.qst("""
                 SELECT MAP_CONCAT(

@@ -854,6 +854,18 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
                     && (from == SqlTypeName.DECIMAL || SqlTypeName.APPROX_TYPES.contains(from));
         }
 
+        /** True for a MAP constructor with a key that may be NULL: Calcite builds a map with
+         * a NULL key, where Feldera reports a runtime error */
+        private static boolean mapKeyMayBeNull(RexCall call) {
+            if (call.getKind() != SqlKind.MAP_VALUE_CONSTRUCTOR)
+                return false;
+            List<RexNode> operands = call.getOperands();
+            for (int i = 0; i < operands.size(); i += 2)
+                if (operands.get(i).getType().isNullable())
+                    return true;
+            return false;
+        }
+
         private final boolean treatDynamicCallsAsConstant;
 
         private final List<ReducibleExprLocator.Constancy> stack = new ArrayList<>();
@@ -1041,7 +1053,7 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
                 if (SqlTypeName.APPROX_TYPES.contains(operandType))
                     callConstancy = Constancy.NON_CONSTANT;
             }
-            if (castNotEvaluated(call))
+            if (castNotEvaluated(call) || mapKeyMayBeNull(call))
                 callConstancy = Constancy.NON_CONSTANT;
 
             if (callConstancy == ReducibleExprLocator.Constancy.NON_CONSTANT) {

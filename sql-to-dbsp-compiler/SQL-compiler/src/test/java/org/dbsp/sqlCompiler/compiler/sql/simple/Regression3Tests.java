@@ -818,15 +818,12 @@ public class Regression3Tests extends SqlIoTest {
 
     @Test
     public void testMapNullable() {
-        var ccs = this.getCCS("""
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation("""
                 CREATE TABLE T(id INT);
                 CREATE MATERIALIZED VIEW V AS SELECT
                 MAP[id, id] as m FROM T;""");
-        ccs.stepWeightOne("INSERT INTO T VALUES(NULL);", """
-                 m
-                -------------
-                 {NULL: NULL}
-                """);
+        this.runtimeFail(compiler, "INSERT INTO T VALUES(NULL);", "MAP key cannot be NULL");
     }
 
     @Test
