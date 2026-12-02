@@ -38,7 +38,7 @@ use uuid::Uuid;
 pub use input::KafkaFtInputEndpoint;
 pub use output::KafkaOutputEndpoint as KafkaFtOutputEndpoint;
 
-use super::rdkafka_loglevel_from;
+use super::{START_CALL_TIMEOUT, StartRetry, rdkafka_loglevel_from, retry_while_starting};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod test;
@@ -388,34 +388,42 @@ where
 /// Returns the number of partitions in `topic`.  A topic that exists always has
 /// at least one partition.
 ///
-/// This function doesn't retry failed calls because it is currently used
-/// only early on in endpoint initialization.  Limiting retries at
-/// initialization time is useful to make sure that the configuration is
-/// correct.
+/// This function is used early on in endpoint initialization.  It retries
+/// transient errors only until `start.deadline`, so that a bad configuration
+/// still shows up quickly.
 fn count_partitions_in_topic<C: ConsumerContext>(
     consumer: &impl Consumer<C>,
     topic: &str,
+    start: &StartRetry,
 ) -> AnyResult<usize> {
-    let metadata = consumer
-        .fetch_metadata(Some(topic), Duration::from_secs(10))
-        .with_context(|| format!("Failed to read metadata for topic {topic}"))?;
-    let Some(metadata_topic) = metadata.topics().first() else {
-        // Should not happen: if `topic` doesn't exist, the server should
-        // tell us that.
+    let n_partitions = retry_while_starting(
+        &format!("reading metadata for Kafka topic '{topic}'"),
+        start,
+        |remaining| {
+            let metadata =
+                consumer.fetch_metadata(Some(topic), remaining.min(START_CALL_TIMEOUT))?;
+            // `None` should not happen: if `topic` doesn't exist, the server
+            // should tell us that.
+            let Some(metadata_topic) = metadata.topics().first() else {
+                return Ok(None);
+            };
+            // A topic error such as `LeaderNotAvailable` can be transient
+            // too, so it goes through the retry.
+            if let Some(error) = metadata_topic.error() {
+                return Err(KafkaError::MetadataFetch(error.into()));
+            }
+            Ok(Some(metadata_topic.partitions().len()))
+        },
+    )
+    .with_context(|| format!("Failed to read metadata for topic {topic}"))?;
+    let Some(n_partitions) = n_partitions else {
         bail!("Kafka server returned no results for {topic}")
     };
-    if let Some(error) = metadata_topic.error() {
-        Err(KafkaError::MetadataFetch(error.into()))
-            .with_context(|| format!("Error reading metadata for topic {topic}"))?;
-    }
-    if metadata_topic.partitions().is_empty() {
+    if n_partitions == 0 {
         bail!("Kafka server reports {topic} has zero partitions but it should have at least one");
     }
-    debug!(
-        "{topic} has {} partitions",
-        metadata_topic.partitions().len()
-    );
-    Ok(metadata_topic.partitions().len())
+    debug!("{topic} has {n_partitions} partitions");
+    Ok(n_partitions)
 }
 
 /// Returns a `TopicPartitionList` that contains `elements`.

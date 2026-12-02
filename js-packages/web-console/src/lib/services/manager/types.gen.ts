@@ -3616,6 +3616,13 @@ export type KafkaInputConfig = {
    */
   include_topic?: boolean | null
   /**
+   * Maximum time to wait for the endpoint to reach a Kafka broker while it
+   * starts, for example `60s`. The endpoint retries transient broker
+   * errors until then. Unset selects the default,
+   * `DEFAULT_INITIALIZATION_TIMEOUT`.
+   */
+  initialization_timeout?: string | null
+  /**
    * With `synchronize_partitions`, the number of milliseconds in one unit
    * of an integer column with `LATENESS` in the table, if the column's
    * values follow the Kafka event timestamps in those units.  For example,
@@ -3743,6 +3750,8 @@ export type KafkaInputConfig = {
     | boolean
     | null
     | boolean
+    | null
+    | string
     | null
     | number
     | null
