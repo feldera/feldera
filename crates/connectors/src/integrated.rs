@@ -79,6 +79,7 @@ pub fn create_integrated_output_endpoint(
             is_index,
             connector_config.output_buffer_config.enable_output_buffer,
             part,
+            redactor,
         )?),
         #[cfg(feature = "with-iceberg")]
         TransportConfig::IcebergOutput(config) => Box::new(iceberg::IcebergOutputEndpoint::new(
@@ -92,6 +93,7 @@ pub fn create_integrated_output_endpoint(
             continue_previous_state,
             is_index,
             connector_config.output_buffer_config.enable_output_buffer,
+            redactor,
         )?),
         TransportConfig::PostgresOutput(config) => Box::new(PostgresOutputEndpoint::new(
             endpoint_id,
@@ -162,6 +164,7 @@ pub fn create_integrated_input_endpoint(
                 runtime_env,
                 consumer,
                 distributed,
+                redactor,
             ))
         }
         #[cfg(feature = "with-iceberg")]
@@ -173,6 +176,7 @@ pub fn create_integrated_input_endpoint(
                 runtime_env,
                 consumer,
                 distributed,
+                redactor,
             ))
         }
         TransportConfig::PostgresInput(config) => Box::new(PostgresInputEndpoint::new(
@@ -206,4 +210,78 @@ pub fn create_integrated_input_endpoint(
     }
 
     Ok(ep)
+}
+
+#[cfg(all(
+    any(test, feature = "testing"),
+    any(feature = "with-deltalake", feature = "with-iceberg")
+))]
+pub(crate) mod tests {
+    use super::*;
+    use feldera_adapterlib::test::{ConnectorTestEngine, MockInputConsumer};
+    use feldera_adapterlib::utils::datafusion::create_runtime_env;
+    use serde_json::{Value, json};
+
+    fn config(
+        transport: Value,
+        reference: &str,
+        value: &str,
+    ) -> (ConnectorConfig, Arc<SecretRedactor>) {
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, value);
+        let config = serde_json::from_value(json!({"transport": transport})).unwrap();
+        (config, redactor)
+    }
+
+    pub(crate) fn input_open_error(
+        engine: &dyn ConnectorTestEngine,
+        relation: &Relation,
+        transport: Value,
+        reference: &str,
+        value: &str,
+    ) -> String {
+        let (config, redactor) = config(transport, reference, value);
+        let pipeline = serde_json::from_value(json!({"workers": 1})).unwrap();
+        let endpoint = create_integrated_input_endpoint(
+            "test_input",
+            &config,
+            &pipeline,
+            create_runtime_env(&pipeline).unwrap(),
+            Box::new(MockInputConsumer::new()),
+            None,
+            redactor,
+        )
+        .unwrap();
+        let collection = engine
+            .input_collection(relation, &Default::default())
+            .unwrap();
+        endpoint
+            .open(&collection.input_handle(), None)
+            .err()
+            .unwrap()
+            .downcast::<ControllerError>()
+            .unwrap()
+            .to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn output_open_error(transport: Value, reference: &str, value: &str) -> String {
+        let (config, redactor) = config(transport, reference, value);
+        create_integrated_output_endpoint(
+            0,
+            "test_output",
+            &config,
+            &None,
+            &crate::test::relations::basic("v"),
+            Weak::new(),
+            CancellationToken::new(),
+            false,
+            false,
+            None,
+            redactor,
+        )
+        .err()
+        .unwrap()
+        .to_string()
+    }
 }
