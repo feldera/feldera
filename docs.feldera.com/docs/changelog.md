@@ -20,6 +20,17 @@ Source edition can be found on github.
   and the first restart after the upgrade writes all of the index to the
   topic again.
 
+- The exactly-once Kafka output connector now recovers from a fatal producer
+  error, such as a fenced producer, without a pipeline restart. A broker fences
+  the producer when it expires a transaction that was open longer than
+  `transaction.timeout.ms`, for example during a network outage. Before, the
+  connector stopped its output with a "fenced by a newer instance" error until
+  the pipeline restarted. Now it does what a restart does, and retries until
+  it succeeds: it creates a new producer, reads the last committed position
+  from the topic, and sends the transaction again, or skips it if another
+  producer already committed it. See
+  [Exactly-once delivery and recovery](/connectors/sinks/kafka#exactly-once-delivery-and-recovery).
+
 ## v0.394.0
 
 - Behavior change (Delta Lake input connector): the default
