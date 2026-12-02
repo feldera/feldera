@@ -210,6 +210,27 @@ fn headers(pairs: &[(&str, Option<&[u8]>)]) -> Option<BTreeMap<String, Option<Ve
     )
 }
 
+/// The metadata error for a topic containing NUL uses the input endpoint's reference.
+#[test]
+fn open_redacts_invalid_topic() {
+    use super::KafkaFtInputEndpoint;
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    let topic = "private-input\0topic";
+    let reference = "${secret:kubernetes:kafka-input/topic}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, topic);
+    let config = serde_json::from_value(json!({"topic": topic, "bootstrap.servers": ""})).unwrap();
+    let endpoint = KafkaFtInputEndpoint::new(config, None, redactor).unwrap();
+    let error = crate::transport::tests::input_open_error(&endpoint);
+    let diagnostic = error.downcast::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!("Failed to read metadata for topic {reference}: FFI nul error")
+    );
+}
+
 #[test]
 fn single_input() {
     test_input("single_input_ft", &[10]);
@@ -3744,8 +3765,10 @@ mod distributed {
     #[test]
     fn synchronize_partitions_is_accepted() {
         let sync = config(json!({"synchronize_partitions": true}));
-        assert!(KafkaFtInputEndpoint::new(sync.clone(), Some(shard(0, 2, 0))).is_ok());
-        assert!(KafkaFtInputEndpoint::new(sync, None).is_ok());
+        assert!(
+            KafkaFtInputEndpoint::new(sync.clone(), Some(shard(0, 2, 0)), Arc::default()).is_ok()
+        );
+        assert!(KafkaFtInputEndpoint::new(sync, None, Arc::default()).is_ok());
     }
 
     fn key(timestamp: i64) -> InputFloor {
@@ -4548,6 +4571,7 @@ fn input_reader_rejects_forbidden_options() {
         let endpoint = crate::transport::kafka::KafkaFtInputEndpoint::new(
             KafkaInputConfig::default(options, "t"),
             None,
+            Arc::default(),
         )
         .unwrap();
         let receiver = DummyInputReceiver::new();

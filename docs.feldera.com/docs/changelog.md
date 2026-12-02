@@ -194,7 +194,7 @@ Source edition can be found on github.
   `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
   forward the message to `error` by default. `ConnectorDiagnostic::from_library`
   keeps the error and its causes and applies the endpoint redactor.
-  S2, Pub/Sub, and NATS transport errors now show the full cause chain in the controller message and error details.
+  S2, Pub/Sub, NATS, and Kafka transport errors now show the full cause chain in the controller message and error details.
   This Rust API change needs no configuration change.
 
 - Connectors: if a Postgres query fails after startup, the message shows

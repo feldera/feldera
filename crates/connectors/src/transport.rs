@@ -147,7 +147,9 @@ pub fn input_transport_config_to_endpoint(
     let endpoint: Box<dyn TransportInputEndpoint> = match config {
         TransportConfig::FileInput(config) => Box::new(FileInputEndpoint::new(config)),
         #[cfg(feature = "with-kafka")]
-        TransportConfig::KafkaInput(config) => Box::new(KafkaFtInputEndpoint::new(config, shard)?),
+        TransportConfig::KafkaInput(config) => {
+            Box::new(KafkaFtInputEndpoint::new(config, shard, redactor.clone())?)
+        }
         #[cfg(not(feature = "with-kafka"))]
         TransportConfig::KafkaInput(_) => return Ok(None),
         #[cfg(feature = "with-nats")]
@@ -235,11 +237,13 @@ pub fn output_transport_config_to_endpoint(
                 config,
                 endpoint_name,
                 shutdown,
+                redactor.clone(),
             )?))),
             true => Ok(Some(Box::new(KafkaFtOutputEndpoint::new(
                 config,
                 shutdown,
                 storage_path.map(Path::to_owned),
+                redactor.clone(),
             )?))),
         },
         #[cfg(feature = "with-redis")]
@@ -274,7 +278,7 @@ mod tests {
     };
 
     /// Opens an input that must fail before it uses the parser.
-    #[cfg(any(feature = "with-s2", feature = "with-pubsub"))]
+    #[cfg(any(feature = "with-kafka", feature = "with-s2", feature = "with-pubsub"))]
     pub(super) fn input_open_error(endpoint: &dyn super::TransportInputEndpoint) -> anyhow::Error {
         use feldera_adapterlib::ConnectorMetadata;
         use feldera_adapterlib::catalog::StagedBuffers;
