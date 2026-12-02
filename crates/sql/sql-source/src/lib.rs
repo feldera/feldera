@@ -12,6 +12,65 @@ pub use decimal::{ascii_decimal_characters, java_decimal_digit};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
+/// Strict and reserved identifiers in the Rust editions used by generated pipelines.
+pub fn is_rust_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "_" | "as"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "async"
+            | "await"
+            | "dyn"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "try"
+            | "gen"
+    )
+}
+
 /// Source lines used by the SQL parser. Keep an empty final line for EOF anchors.
 pub fn source_lines(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(text);

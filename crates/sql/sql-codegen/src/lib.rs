@@ -7,7 +7,9 @@ mod handles;
 mod native_udf;
 pub use handles::{
     rust_handles,
-    workspace::{compile as compile_workspace, compile_with_report as compile_workspace_with_report},
+    workspace::{
+        compile as compile_workspace, compile_with_report as compile_workspace_with_report,
+    },
 };
 pub use native_udf::native_udf_bindings;
 mod persistent_ids;
@@ -47,62 +49,11 @@ fn identifier(name: &str) -> Result<String, Error> {
         )));
     }
     // Raw identifiers preserve the external symbol when SQL uses a Rust keyword.
-    Ok(
-        if matches!(
-            name,
-            "as" | "async"
-                | "await"
-                | "break"
-                | "const"
-                | "continue"
-                | "dyn"
-                | "else"
-                | "enum"
-                | "extern"
-                | "false"
-                | "fn"
-                | "for"
-                | "if"
-                | "impl"
-                | "in"
-                | "let"
-                | "loop"
-                | "match"
-                | "mod"
-                | "move"
-                | "mut"
-                | "pub"
-                | "ref"
-                | "return"
-                | "static"
-                | "struct"
-                | "trait"
-                | "true"
-                | "type"
-                | "unsafe"
-                | "use"
-                | "where"
-                | "while"
-                | "abstract"
-                | "become"
-                | "box"
-                | "do"
-                | "final"
-                | "gen"
-                | "macro"
-                | "override"
-                | "priv"
-                | "try"
-                | "typeof"
-                | "unsized"
-                | "virtual"
-                | "yield"
-        ) {
-            format!("r#{name}")
-        } else {
-            name.to_owned()
-        },
-    )
+    Ok(if feldera_sql_source::is_rust_reserved(name) {
+        format!("r#{name}")
+    } else {
+        name.to_owned()
+    })
 }
 
 /// Emit a typed DBSP circuit from the front end's snapshot graph in memory.

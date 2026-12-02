@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 chrono = { workspace = true, features = ["alloc"] }
+feldera-sql-source = { path = "../sql-source" }
 feldera-sql-opt = { path = "../sql-opt" }
 feldera-sql-expr = { path = "../sql-expr" }
 feldera-sql-ir = { path = "../sql-ir" }

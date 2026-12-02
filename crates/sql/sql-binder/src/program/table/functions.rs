@@ -4,7 +4,7 @@ use super::{
     StatementText, TableColumn, TypeSpelling, Upstream, bind_field, declare_type, identifier,
 };
 use crate::program::{diagnostic_source, graph};
-use crate::{DataType, Failure, SelectItem, local_name, parse_failure, unsupported};
+use crate::{DataType, Failure, SelectItem, parse_failure, relation_ident, unsupported};
 use feldera_sql_rel_model::{
     TypeId, ValidationLimits,
     diagnostics::DiagnosticBoundary,
@@ -15,7 +15,30 @@ use feldera_sql_rel_model::{
     types::{SqlType, StructKind, TypeKind},
 };
 use sqlparser_064::ast::{CreateFunction, CreateFunctionBody, FunctionReturnType};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
+
+fn validate_name(
+    kind: &str,
+    ident: &crate::Ident,
+    tokens: &DeclarationTokens,
+) -> Result<(), Failure> {
+    // Calcite resolves SQL identifier casing before applying Java's letter/digit rule.
+    static LEGAL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\A[\p{L}_][\p{L}\p{Nd}_]*\z").unwrap());
+    let name = crate::resolved_name(ident);
+    let reason = if feldera_sql_source::is_rust_reserved(&name) {
+        "is reserved in Rust"
+    } else if !LEGAL.is_match(&name) {
+        "can contain only letters, digits, and '_', and must start with a letter or '_'"
+    } else {
+        return Ok(());
+    };
+    Err(tokens.located_error(
+        tokens.coordinates(ident.span)?,
+        "Illegal name",
+        format!("{kind} name '{name}' {reason}"),
+    ))
+}
 
 pub(super) fn register(
     program: &mut Program,
@@ -26,13 +49,22 @@ pub(super) fn register(
     let mut names = HashSet::new();
     let mut statements = Vec::new();
     for (parsed, tokens) in parsed.iter().zip(declarations) {
+        if let ParsedStatement::CreateAggregate(aggregate) = parsed {
+            if !aggregate.or_replace && !aggregate.signature.if_not_exists {
+                validate_name("Aggregate", &aggregate.signature.name, tokens)?;
+                for parameter in &aggregate.signature.parameters {
+                    validate_name("Parameter", &parameter.name, tokens)?;
+                }
+            }
+            continue;
+        }
         let ParsedStatement::Upstream(statement) = parsed else {
             continue;
         };
         let Upstream::CreateFunction(function) = statement.as_ref() else {
             continue;
         };
-        let id = local_name(&function.name)?;
+        let id = relation_ident(&function.name)?;
         if !names.insert(crate::resolved_name(id)) {
             return Err(unsupported(format!("duplicate function {}", id.value)));
         }
@@ -93,7 +125,8 @@ fn bind(
     if function.or_replace || function.if_not_exists {
         return Err(unsupported("conditional SQL function declaration"));
     }
-    let ident = local_name(&function.name)?;
+    let ident = relation_ident(&function.name)?;
+    validate_name("Function", ident, tokens)?;
     let (name, spelling) = identifier(ident);
     let Some(FunctionReturnType::DataType(result)) = &function.return_type else {
         return Err(unsupported("expected a scalar return type"));
@@ -110,6 +143,7 @@ fn bind(
         if arg.default_expr.is_some() || arg.mode.is_some() {
             return Err(unsupported("function parameter default or mode"));
         }
+        validate_name("Parameter", ident, tokens)?;
         let (arg_name, arg_sql) = identifier(ident);
         if columns
             .iter()

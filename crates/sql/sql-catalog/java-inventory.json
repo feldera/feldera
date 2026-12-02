@@ -344,7 +344,7 @@
         {
           "name": "transaction_mode",
           "java_type": "org.dbsp.sqlCompiler.compiler.frontend.connectors.config.DeltaTableTransactionMode",
-          "default": "none",
+          "default": "always",
           "enum_values": [
             "none",
             "snapshot",

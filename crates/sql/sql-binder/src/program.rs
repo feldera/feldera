@@ -293,7 +293,9 @@ fn bind_statements(
             table::bind_parsed_table(id, prelude, statements, starts, sql, many)
         }
         [
-            ParsedStatement::CreateType(_) | ParsedStatement::DeclareRecursiveView { .. },
+            ParsedStatement::CreateType(_)
+            | ParsedStatement::DeclareRecursiveView { .. }
+            | ParsedStatement::CreateAggregate(_),
             ..,
         ] => table::bind_parsed_table(id, prelude, statements, starts, sql, many),
         _ => Err(unsupported(

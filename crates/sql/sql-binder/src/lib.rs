@@ -1832,6 +1832,65 @@ mod tests {
     }
 
     #[test]
+    fn routine_name_errors_point_to_the_offending_identifier() {
+        for (signature, token, kind, name, reason) in [
+            (
+                "FUNCTION f(TYPE INT)",
+                "TYPE",
+                "Parameter",
+                "type",
+                "is reserved in Rust",
+            ),
+            (
+                r#"FUNCTION "type"(x INT)"#,
+                r#""type""#,
+                "Function",
+                "type",
+                "is reserved in Rust",
+            ),
+            (
+                r#"LINEAR AGGREGATE "bad-name"(x INT)"#,
+                r#""bad-name""#,
+                "Aggregate",
+                "bad-name",
+                "can contain only letters",
+            ),
+            (
+                r#"LINEAR AGGREGATE a("9bad" INT)"#,
+                r#""9bad""#,
+                "Parameter",
+                "9bad",
+                "can contain only letters",
+            ),
+        ] {
+            let sql = format!("CREATE {signature} RETURNS INT;");
+            let message = bind_sql("test".into(), &sql)
+                .unwrap_err()
+                .compiler_diagnostic
+                .unwrap();
+            assert_eq!(message.error_type, "Illegal name");
+            assert!(
+                message
+                    .message
+                    .starts_with(&format!("{kind} name '{name}' {reason}")),
+                "{message:?}"
+            );
+            let start = sql.find(token).unwrap() + 1;
+            assert_eq!(
+                (message.start_column, message.end_column),
+                (start, start + token.len() - 1)
+            );
+        }
+        assert!(
+            bind_sql(
+                "test".into(),
+                r#"CREATE FUNCTION "TYPE"("é2" INT) RETURNS INT;"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn resolves_column_and_preserves_literal_null_and_coercion() {
         let bound = bind_generated_projection(
             "CREATE TABLE t(a CHAR(5) NOT NULL);\nCREATE VIEW v AS SELECT NULLIF(a, CAST(NULL AS CHAR(1))) AS result FROM t",
