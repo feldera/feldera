@@ -1484,7 +1484,7 @@ impl ExchangeClients {
         self.listener
             .get_or_init(|| async {
                 if let Some(runtime) = self.runtime.upgrade()
-                    && let Some(listener) = runtime.take_exchange_listener()
+                    && let Some(listener) = runtime.take_exchange_listener().await
                 {
                     let directory = ExchangeDirectory::for_runtime(&runtime);
                     Some(ExchangeListener::new(
@@ -1771,9 +1771,9 @@ impl ExchangeListener {
     /// * `directory` - the exchanges that receive the messages.
     /// * `layout` - the layout of the runtime's hosts.
     /// * `exchange_uuid` - the UUID that a client must send to connect.
-    /// * `runtime` - the runtime, to report a failure or a panic in a task to.
+    /// * `runtime` - the runtime, to report a panic in a task to.
     fn new(
-        listener: std::net::TcpListener,
+        listener: TcpListener,
         directory: WeakExchangeDirectory,
         layout: Layout,
         exchange_uuid: Uuid,
@@ -1782,22 +1782,10 @@ impl ExchangeListener {
     ) -> Self {
         let token = CancellationToken::new();
         let drop = token.clone().drop_guard();
+        if let Ok(address) = listener.local_addr() {
+            info!("accepting connections on {address}");
+        }
         TOKIO.spawn(async move {
-            let listener = match Self::accept_on(listener) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    // Without a listener, the workers would wait forever for
-                    // the other hosts' messages.
-                    if let Some(runtime) = runtime.upgrade() {
-                        runtime.report_task_panic(
-                            "accepting connections for exchange with other hosts",
-                            &error.to_string(),
-                        );
-                    }
-                    return;
-                }
-            };
-
             while let Some(stream) = tokio::select! {
                 stream = listener.accept() => Some(stream),
                 _ = token.cancelled() => None,
@@ -1878,14 +1866,6 @@ impl ExchangeListener {
             }
         });
         Self(drop)
-    }
-
-    /// Converts `listener` for Tokio.  Must run in a Tokio runtime.
-    fn accept_on(listener: std::net::TcpListener) -> std::io::Result<TcpListener> {
-        listener.set_nonblocking(true)?;
-        let listener = TcpListener::from_std(listener)?;
-        info!("accepting connections on {}", listener.local_addr()?);
-        Ok(listener)
     }
 }
 
@@ -3250,7 +3230,9 @@ mod tests {
 
         Runtime::run(1, move |_parker| {
             let runtime = Runtime::runtime().unwrap();
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = TOKIO
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap();
             let addr = listener.local_addr().unwrap();
             let _listener = ExchangeListener::new(
                 listener,

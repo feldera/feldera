@@ -35,6 +35,7 @@ use feldera_observability::system::Cgroup;
 use feldera_samply::{LongSpanBuilder, Span};
 use feldera_storage::fbuf::FBuf;
 use feldera_storage::fbuf::slab::{FBufSlabs, FBufSlabsStats, set_thread_slab_pool};
+use feldera_storage::tokio::TOKIO;
 use feldera_types::config::{DevTweaks, StorageCompression, StorageConfig, StorageOptions};
 use feldera_types::memory_pressure::{
     CRITICAL_MEMORY_PRESSURE_THRESHOLD, HIGH_MEMORY_PRESSURE_THRESHOLD,
@@ -73,7 +74,7 @@ use std::{
 use tokio::runtime::Builder as TokioBuilder;
 use tokio::runtime::Runtime as TokioRuntime;
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info, warn};
 use typedmap::TypedDashMap;
 use uuid::Uuid;
@@ -447,7 +448,7 @@ struct RuntimeInner {
     /// before we start the circuit, so without this feature we couldn't be
     /// sure that we'd have a set of available ports.  Otherwise, the runtime
     /// opens the socket when it starts (see [listen_for_exchange]).
-    exchange_listener: Mutex<Option<TcpListener>>,
+    exchange_listener: Mutex<Option<EarlyExchangeListener>>,
 
     /// TLS for exchange, if any.
     exchange_tls: Option<ExchangeTls>,
@@ -494,8 +495,8 @@ fn display_core_ids<'a>(iter: impl Iterator<Item = &'a CoreId>) -> String {
 /// IPv6.
 ///
 /// Exchange accepts connections on the socket only when the circuit first
-/// sends to another host (see `ExchangeListener`).  Until then, a host that
-/// connects waits in the socket's backlog.
+/// sends to another host (see `ExchangeListener`).  Until then, an
+/// [EarlyExchangeListener] closes them.
 fn listen_for_exchange(local_address: SocketAddr) -> std::io::Result<TcpListener> {
     let ip: IpAddr = match local_address.ip().to_canonical() {
         IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -513,6 +514,60 @@ fn listen_for_exchange(local_address: SocketAddr) -> std::io::Result<TcpListener
             format!("listening on {address} for exchange with other hosts: {error}{hint}"),
         )
     })
+}
+
+/// Accepts connections on the exchange socket and closes each one at once,
+/// until exchange takes the socket.
+///
+/// A host that connects before this host is ready for exchange then fails its
+/// handshake and retries after a short wait.  Without this, its connection
+/// would wait in the socket's backlog until the handshake times out, and after
+/// enough of those the backlog would fill, which makes connecting stall on SYN
+/// retransmissions even after exchange starts.
+struct EarlyExchangeListener {
+    /// Stops the task when dropped.
+    stop: DropGuard,
+    /// The task, which returns the socket when it stops.
+    task: tokio::task::JoinHandle<tokio::net::TcpListener>,
+}
+
+impl EarlyExchangeListener {
+    fn new(listener: TcpListener) -> std::io::Result<Self> {
+        let _guard = TOKIO.enter();
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        info!(
+            "closing connections on {} until exchange starts",
+            listener.local_addr()?
+        );
+        let token = CancellationToken::new();
+        let stop = token.clone().drop_guard();
+        let task = TOKIO.spawn(async move {
+            token
+                .run_until_cancelled(async {
+                    loop {
+                        // Dropping the stream closes the connection.  An error,
+                        // such as running out of file descriptors, can repeat
+                        // at once, so wait before the next try.
+                        if let Err(error) = listener.accept().await {
+                            warn!("closing an early exchange connection failed ({error})");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                })
+                .await;
+            listener
+        });
+        Ok(Self { stop, task })
+    }
+
+    /// Stops closing connections and returns the socket.
+    async fn into_listener(self) -> tokio::net::TcpListener {
+        drop(self.stop);
+        self.task
+            .await
+            .expect("the early exchange listener does not panic")
+    }
 }
 
 /// Map CPU IDs to core IDs for foreground and background workers.
@@ -788,7 +843,9 @@ impl RuntimeInner {
             (Some(listener), _) => Some(listener),
             (None, Some(local_address)) => Some(listen_for_exchange(local_address)?),
             (None, None) => None,
-        };
+        }
+        .map(EarlyExchangeListener::new)
+        .transpose()?;
 
         Ok(Self {
             pin_cpus_fg,
@@ -1977,8 +2034,12 @@ impl Runtime {
     /// if the socket was already taken.
     ///
     /// [CircuitConfig]: crate::circuit::dbsp_handle::CircuitConfig
-    pub(crate) fn take_exchange_listener(&self) -> Option<TcpListener> {
-        self.inner().exchange_listener.lock().unwrap().take()
+    pub(crate) async fn take_exchange_listener(&self) -> Option<tokio::net::TcpListener> {
+        let early = self.inner().exchange_listener.lock().unwrap().take();
+        match early {
+            Some(early) => Some(early.into_listener().await),
+            None => None,
+        }
     }
 
     /// Returns the exchange TLS configuration from [CircuitConfig], if any.
@@ -3363,13 +3424,34 @@ pub(crate) mod tests {
         // lets the kernel choose a free port.
         let layout = two_host_layout([192, 0, 2, 1], 0);
         let hruntime = Runtime::run(layout, |_parker| {}).expect("failed to start runtime");
-        let listener = hruntime
-            .runtime()
-            .take_exchange_listener()
+        let listener = super::TOKIO
+            .block_on(hruntime.runtime().take_exchange_listener())
             .expect("the runtime should have an exchange socket");
         let port = listener.local_addr().unwrap().port();
         std::net::TcpStream::connect(("127.0.0.1", port))
             .expect("the runtime should listen on the exchange port");
+        hruntime.join().unwrap();
+    }
+
+    /// Until exchange starts, the runtime closes each connection to its
+    /// exchange port at once, so that a host that connects early retries
+    /// instead of waiting in the socket's backlog.
+    #[test]
+    fn exchange_closes_connections_until_it_starts() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = crate::circuit::CircuitConfig::from(two_host_layout([127, 0, 0, 1], port))
+            .with_exchange_listener(listener);
+        let hruntime = Runtime::run(config, |_parker| {}).expect("failed to start runtime");
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .read_to_end(&mut Vec::new())
+            .expect("the runtime should close the connection");
         hruntime.join().unwrap();
     }
 
