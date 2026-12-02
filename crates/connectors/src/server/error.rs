@@ -528,6 +528,7 @@ mod tests {
                         "invalid.option":"${secret:kubernetes:registration/free}", "bootstrap.servers":"127.0.0.1:1"
                     }})).unwrap();
                     let original = config.clone();
+                    let redactor = Arc::default();
                     if name == "kafka_input" {
                         // This constructor only validates/stores the config; it
                         // does not contact Kafka until its reader is opened.
@@ -536,7 +537,8 @@ mod tests {
                                 &config,
                                 "registered",
                                 secrets.path(),
-                                None
+                                None,
+                                &redactor,
                             )
                             .unwrap()
                             .is_some()
@@ -550,12 +552,14 @@ mod tests {
                             secrets.path(),
                             None,
                             CancellationToken::new(),
+                            &redactor,
                         )
                         .err()
                         .expect("invalid option must fail");
                         assert!(error.to_string().contains("invalid.option"), "{error}");
                     }
                     assert_eq!(config, original);
+                    assert_eq!(redactor.redact(&field_password), "[REDACTED]");
                     let error = ConnectError {
                         uri: format!("{field_password} {topic} {free_form}"),
                     };

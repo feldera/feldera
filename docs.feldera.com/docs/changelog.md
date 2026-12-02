@@ -35,10 +35,18 @@ Source edition can be found on github.
   API, and the OpenAPI schema do not change.
 
 - Rust API change (`dbsp_connectors` and `feldera-adapterlib` crates):
-  `create_integrated_input_endpoint` takes one more argument, the secret
-  redactor of the endpoint. `InputConsumer` has a new method,
-  `report_diagnostic`, whose default implementation forwards the message to
-  `InputConsumer::error`. Pipeline behavior does not change.
+  `input_transport_config_to_endpoint`, `output_transport_config_to_endpoint`,
+  `create_integrated_input_endpoint`, and `create_integrated_output_endpoint`
+  each take the endpoint secret redactor as a new argument.
+  `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
+  forward the message to `error` by default. This Rust API change needs no
+  configuration change.
+
+- Connectors: if a Postgres query fails after startup, the message shows
+  `FATAL error on input endpoint '<name>'` only once. If TLS setup fails,
+  the Postgres connector lists each cause. If a driver reports a full URL
+  from a secret reference, the message shows the reference. Before, it showed
+  `postgres://user:[REDACTED]@...`.
 
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The

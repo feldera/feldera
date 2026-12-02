@@ -5,6 +5,7 @@ use async_nats::jetstream;
 use feldera_types::config::InputEndpointConfig;
 use feldera_types::secret_resolver::default_secrets_directory;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -43,6 +44,7 @@ fn validate_config_with(key: &str, value: serde_json::Value) -> Result<(), Strin
         "",
         default_secrets_directory(),
         None,
+        &Arc::default(),
     )
     .map(|_| ())
     .map_err(|err| format!("{err:#}"))

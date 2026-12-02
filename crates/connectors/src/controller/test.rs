@@ -1230,6 +1230,7 @@ pub fn fault_tolerance_mismatch_unregisters_the_endpoint(engine: &dyn PipelineTe
         "weak_ft",
         tempdir.path(),
         None,
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -1323,6 +1324,7 @@ pub fn closed_reader_seek_cursor_is_not_journaled(engine: &dyn PipelineTestEngin
         "closed",
         tempdir.path(),
         None,
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
