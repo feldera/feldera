@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import fcntl
 import json
 import logging
@@ -252,6 +253,32 @@ class ObjectStore:
             endpoint_override=parsed_endpoint.netloc,
         )
 
+    def obstore(self):
+        """``obstore`` client for this store; keys are relative to ``bucket``.
+
+        Used where a write must be conditional (create-only, or replace only an
+        unchanged object), which ``pyarrow.fs`` cannot express.
+        """
+        from obstore.store import GCSStore, S3Store
+
+        name, _, prefix = self.bucket.partition("/")
+        if self.scheme == "gs":
+            # Credentials come from the GKE metadata server, as for pyarrow.
+            return GCSStore(name, prefix=prefix or None)
+        assert self.endpoint and self.access_key and self.secret_key
+        return S3Store(
+            name,
+            prefix=prefix or None,
+            endpoint=self.endpoint,
+            region=self.region,
+            access_key_id=self.access_key,
+            secret_access_key=self.secret_key,
+            virtual_hosted_style_request=False,
+            # Replace-if-unchanged uses `If-Match`; create-only always works.
+            conditional_put="etag",
+            client_options={"allow_http": urlparse(self.endpoint).scheme == "http"},
+        )
+
 
 def inputs_store() -> ObjectStore | None:
     """Store holding long-lived datasets the tests only read, or None where the
@@ -274,6 +301,10 @@ class DeltaTestLocation:
     stable: bool = False
     # The remote store behind ``uri``; None for a local directory.
     store: ObjectStore | None = None
+    # Key of a stable fixture in ``store`` (``_fixtures/<suite>/<subpath>``).
+    # :func:`ensure_delta_spark_fixture` keeps its builds under this key and
+    # points ``uri`` at one of them. None for a local or non-stable location.
+    fixture_key: str | None = None
 
     # Written last by ``_place_tree``: a builder killed mid-upload leaves a
     # tree that already satisfies ``delta_log_exists``.
@@ -300,10 +331,11 @@ class DeltaTestLocation:
             stable path only for fixtures whose contents are deterministic
             across runs.
 
-            The cache spans runs locally, but not in CI: MinIO and its volume
-            are created fresh per integration-test run, so each suite rebuilds
-            every fixture once per run. See :func:`fixture_suite_dir` for why
-            suites must not share the path.
+            The cache spans runs. In CI the store can be a bucket that
+            concurrent runs on other hosts share; for a Spark-built fixture,
+            :func:`ensure_delta_spark_fixture` then moves ``uri`` to one
+            complete build under this path. See :func:`fixture_suite_dir` for
+            why suites do not share the path.
         """
 
         if runs_in_ci():
@@ -322,6 +354,7 @@ class DeltaTestLocation:
                 root_path=f"{store.bucket}/{prefix}",
                 stable=stable_subpath is not None,
                 store=store,
+                fixture_key=prefix if stable_subpath is not None else None,
             )
 
         if stable_subpath is not None:
@@ -641,6 +674,24 @@ class DeltaTestLocation:
         with fs.open_output_stream(f"{self.root_path}/{self.READY_MARKER}") as out:
             out.write(b"")
 
+    def _at_key(self, key: str) -> "DeltaTestLocation":
+        """This remote location, moved to ``key`` in the same store."""
+        assert self.store is not None, "only a remote location has keys"
+        uri = self.store.uri(key)
+        return dataclasses.replace(
+            self,
+            uri=uri,
+            connector_config={**self.connector_config, "uri": uri},
+            root_path=f"{self.store.bucket}/{key}",
+        )
+
+    def _move_to(self, other: "DeltaTestLocation") -> None:
+        """Point this location where ``other`` points, in place, so that a
+        caller holding it reads the build ``other`` names."""
+        self.uri = other.uri
+        self.connector_config = other.connector_config
+        self.root_path = other.root_path
+
     def fetch_tree(self, dest: pathlib.Path) -> pathlib.Path:
         """Copy this location's Delta table to a local directory and return it.
 
@@ -889,9 +940,11 @@ def _deletion_vector_file(path_or_inline_dv: str) -> str:
 def _fixture_build_lock(key: str) -> Iterator[None]:
     """Serialize the check-then-build of the fixture at ``key`` across processes.
 
-    :func:`fixture_suite_dir` keeps the other suite off this path, so every
-    contender is an xdist worker on this host and a local ``flock`` suffices
-    even for a remote fixture. The kernel drops it if a builder dies.
+    This is a local ``flock``: it serializes the xdist workers on this host
+    only. For a remote fixture, hosts that share the bucket coordinate through
+    the ``CURRENT`` pointer of :class:`_SharedFixture`; the lock here only
+    keeps this host from running the same Spark build twice. The kernel drops
+    the lock if a builder dies.
     """
     lock_dir = LOCAL_FIXTURE_ROOT / ".locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
@@ -1026,15 +1079,20 @@ def ensure_delta_spark_fixture(
     can only be written by Delta Spark, not by delta-rs or the ``deltalake``
     wheel. This builds such a fixture once and reuses it:
 
-    * If the fixture is already present (the completion marker is there and
-      ``is_present``, defaulting to :meth:`DeltaTestLocation.delta_log_exists`,
-      agrees), do nothing, so every test needing it shares one build.
+    * If the fixture is already present and ``is_present`` agrees, do
+      nothing, so every test needing it shares one build.
     * Otherwise run ``builder_script`` in an isolated environment
       (``uv run --no-project --with <delta_spark_spec> python <builder_script>
       <staging> *builder_args``), staging into a temp dir so a half-finished
       build can never leak into the upload, then place the tree onto ``loc``'s
       backend. ``--no-project`` keeps the builder hermetic: it depends only on
       ``delta_spark_spec``, never on building the enclosing project.
+
+    A local fixture is present when its completion marker is there. A remote
+    stable fixture is kept as immutable builds that hosts sharing the bucket
+    publish through a pointer (see :class:`_SharedFixture`); this function then
+    moves ``loc`` to the build in use. A remote build is present only when
+    every file its log names exists, so a build that lost files is rebuilt.
 
     The heavy PySpark + JVM stack is pulled only on this rare rebuild path.
 
@@ -1045,8 +1103,8 @@ def ensure_delta_spark_fixture(
         primitives; ``None`` would become the literal string ``"None"``.
     :param is_present: Predicate deciding whether the fixture already holds the
         content this caller wants; also re-checked after upload. It is ANDed
-        with :meth:`DeltaTestLocation.fixture_is_complete`, which is what rules
-        out a partially placed tree or one that lost files.
+        with the completeness check above. Defaults to
+        :meth:`DeltaTestLocation.delta_log_exists`.
     :param max_attempts: How many times to run the builder before giving up.
         Spark resolves the delta-spark dependency tree from Maven Central on
         this path; that download is prone to transient failures (0-byte
@@ -1057,43 +1115,59 @@ def ensure_delta_spark_fixture(
         is_present if is_present is not None else DeltaTestLocation.delta_log_exists
     )
 
+    def build() -> contextlib.AbstractContextManager[pathlib.Path]:
+        if shutil.which("uv") is None:
+            raise RuntimeError(
+                "`uv` is required on PATH to build the PySpark Delta fixture "
+                f"(builder runs via `uv run --with {delta_spark_spec}`)."
+            )
+        return _spark_fixture_build(
+            builder_script,
+            builder_args,
+            delta_spark_spec=delta_spark_spec,
+            max_attempts=max_attempts,
+        )
+
+    if loc.fixture_key is not None:
+        assert loc.store is not None
+        # A whole build has a log by definition, so the default check adds
+        # nothing here.
+        _SharedFixture(loc.store.obstore(), loc.fixture_key).ensure(
+            loc, build, is_present or (lambda _location: True)
+        )
+        return
+
     def present(location: DeltaTestLocation) -> bool:
         return location.fixture_is_complete() and matches(location)
 
     if present(loc):
         return
 
-    if shutil.which("uv") is None:
-        raise RuntimeError(
-            "`uv` is required on PATH to build the PySpark Delta fixture "
-            f"(builder runs via `uv run --with {delta_spark_spec}`)."
-        )
-
     with _fixture_build_lock(loc.root_path):
-        _build_delta_spark_fixture(
-            loc,
-            builder_script,
-            builder_args,
-            delta_spark_spec=delta_spark_spec,
-            present=present,
-            max_attempts=max_attempts,
-        )
+        # Whoever held the lock before us may have built it already.
+        if present(loc):
+            return
+        with build() as staging:
+            loc._place_tree(staging)
+        if not present(loc):
+            raise RuntimeError(
+                f"Delta fixture at {loc.uri} is still absent after the builder "
+                "ran and the tree was placed."
+            )
 
 
-def _build_delta_spark_fixture(
-    loc: DeltaTestLocation,
+@contextlib.contextmanager
+def _spark_fixture_build(
     builder_script: str | os.PathLike[str],
     builder_args: Sequence[object],
     *,
     delta_spark_spec: str,
-    present: Callable[[DeltaTestLocation], bool],
     max_attempts: int,
-) -> None:
-    """Build and place the fixture at ``loc``. Call under the build lock."""
-    # Whoever held the lock before us may have built it already.
-    if present(loc):
-        return
+) -> Iterator[pathlib.Path]:
+    """Run the Spark builder into a fresh staging directory and yield it.
 
+    The directory is removed afterwards.
+    """
     for attempt in range(1, max_attempts + 1):
         # Fresh staging each attempt: a builder that died mid-write must not
         # leak a partial tree into the next attempt or the upload.
@@ -1106,9 +1180,8 @@ def _build_delta_spark_fixture(
                 max_attempts=1,
                 capture_output=False,
             )
-            loc._place_tree(staging)
-            break
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            shutil.rmtree(staging, ignore_errors=True)
             if attempt == max_attempts:
                 raise
             logging.warning(
@@ -1119,13 +1192,188 @@ def _build_delta_spark_fixture(
                 e,
             )
             time.sleep(5 * attempt)
+            continue
+        try:
+            yield staging
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+        return
 
-    if not present(loc):
+
+@dataclass(frozen=True)
+class _FixturePointer:
+    """What ``CURRENT`` of a :class:`_SharedFixture` said when it was read."""
+
+    build_id: str
+    # obstore ``PutMode`` that replaces ``CURRENT`` only if it is unchanged.
+    replace_mode: dict
+
+
+class _SharedFixture:
+    """The builds of one stable fixture in a bucket that several hosts share.
+
+    Layout under ``key``::
+
+        builds/<build-id>/   one complete Spark build; never changed after upload
+        CURRENT              text: the build id to use
+
+    A build is uploaded whole before ``CURRENT`` names it, and two builds never
+    share a directory, so a reader never sees a mix of builds. Hosts that
+    build at the same time all upload, then race to create ``CURRENT``; the
+    store accepts only the first, and the others delete their builds. A build
+    found damaged is replaced by swapping ``CURRENT`` only if no other host
+    changed it since it was read. A replaced build stays, because a run that
+    read the old pointer can still be reading it.
+    """
+
+    POINTER = "CURRENT"
+    # Rounds of build-and-publish before giving up, when other hosts keep
+    # publishing builds that this host then finds unusable.
+    MAX_ROUNDS = 3
+
+    def __init__(self, store, key: str):
+        self.store = store
+        self.key = key
+
+    def build_key(self, build_id: str) -> str:
+        return f"{self.key}/builds/{build_id}"
+
+    def read_pointer(self) -> _FixturePointer | None:
+        import obstore
+
+        try:
+            result = obstore.get(self.store, f"{self.key}/{self.POINTER}")
+        except FileNotFoundError:
+            return None
+        meta = result.meta
+        mode = {"e_tag": meta["e_tag"]}
+        if meta.get("version"):
+            mode["version"] = meta["version"]
+        return _FixturePointer(bytes(result.bytes()).decode().strip(), mode)
+
+    def missing_files(self, build_id: str) -> set[str] | None:
+        """Files the build's Delta log names that are not in the store, or
+        None when the build has no log at all."""
+        import obstore
+
+        prefix = self.build_key(build_id)
+        present = {
+            meta["path"][len(prefix) + 1 :]
+            for batch in obstore.list(self.store, prefix)
+            for meta in batch
+        }
+        logs = sorted(
+            path
+            for path in present
+            if path.startswith("_delta_log/") and path.endswith(".json")
+        )
+        if not logs:
+            return None
+        texts = (
+            bytes(obstore.get(self.store, f"{prefix}/{log}").bytes()).decode()
+            for log in logs
+        )
+        return _files_named_by_delta_log(texts) - present
+
+    def is_whole(self, build_id: str) -> bool:
+        missing = self.missing_files(build_id)
+        if missing:
+            logging.warning(
+                "Delta fixture build %s is missing %d file(s) its log names, e.g. %s",
+                self.build_key(build_id),
+                len(missing),
+                sorted(missing)[0],
+            )
+        return missing is not None and not missing
+
+    def upload(self, staging: pathlib.Path, build_id: str) -> None:
+        import obstore
+
+        prefix = self.build_key(build_id)
+        for path in sorted(staging.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(staging).as_posix()
+                obstore.put(self.store, f"{prefix}/{rel}", path.read_bytes())
+
+    def publish(self, build_id: str, replacing: _FixturePointer | None) -> bool:
+        """Point ``CURRENT`` at ``build_id``. Create it when ``replacing`` is
+        None, else replace it only if it is still as ``replacing`` saw it.
+        Return False when another host changed ``CURRENT`` first."""
+        import obstore
+        from obstore.exceptions import AlreadyExistsError, PreconditionError
+
+        mode = "create" if replacing is None else replacing.replace_mode
+        try:
+            obstore.put(
+                self.store, f"{self.key}/{self.POINTER}", build_id.encode(), mode=mode
+            )
+        except (AlreadyExistsError, PreconditionError):
+            return False
+        return True
+
+    def discard(self, build_id: str) -> None:
+        import obstore
+
+        paths = [
+            meta["path"]
+            for batch in obstore.list(self.store, self.build_key(build_id))
+            for meta in batch
+        ]
+        if paths:
+            obstore.delete(self.store, paths)
+
+    def ensure(
+        self,
+        loc: DeltaTestLocation,
+        build: Callable[[], contextlib.AbstractContextManager[pathlib.Path]],
+        matches: Callable[[DeltaTestLocation], bool],
+    ) -> None:
+        """Make ``CURRENT`` name a whole build that ``matches``, building one
+        if needed, and move ``loc`` to it."""
+
+        def usable(pointer: _FixturePointer | None) -> DeltaTestLocation | None:
+            if pointer is None or not self.is_whole(pointer.build_id):
+                return None
+            candidate = loc._at_key(self.build_key(pointer.build_id))
+            return candidate if matches(candidate) else None
+
+        pointer = self.read_pointer()
+        if (found := usable(pointer)) is not None:
+            loc._move_to(found)
+            return
+
+        with _fixture_build_lock(loc.root_path):
+            for _ in range(self.MAX_ROUNDS):
+                # Another worker on this host, or another host, may have
+                # published a build since the last read.
+                pointer = self.read_pointer()
+                if (found := usable(pointer)) is not None:
+                    loc._move_to(found)
+                    return
+
+                build_id = uuid.uuid4().hex
+                with build() as staging:
+                    self.upload(staging, build_id)
+                candidate = loc._at_key(self.build_key(build_id))
+                if not (self.is_whole(build_id) and matches(candidate)):
+                    self.discard(build_id)
+                    raise RuntimeError(
+                        f"Delta fixture build at {candidate.uri} is incomplete "
+                        "or not what the test wants, right after its upload."
+                    )
+                if self.publish(build_id, pointer):
+                    loc._move_to(candidate)
+                    return
+                logging.info(
+                    "another host published Delta fixture %s first; using its build",
+                    self.key,
+                )
+                self.discard(build_id)
+
         raise RuntimeError(
-            f"Delta fixture at {loc.uri} is still absent after the builder "
-            "ran and the tree was uploaded."
+            f"no usable build of Delta fixture {self.key} after "
+            f"{self.MAX_ROUNDS} rounds: other hosts keep publishing builds "
+            "that this host finds incomplete"
         )
 
 
