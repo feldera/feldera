@@ -4,12 +4,14 @@ use crate::transport::{
 use crate::{ControllerError, InputConsumer, InputReader, PipelineState, RecordFormat};
 use anyhow::{Result as AnyResult, anyhow};
 use feldera_adapterlib::catalog::{DeCollectionStream, InputCollectionHandle};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::ParseError;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
 use feldera_types::format::json::JsonFlavor;
 use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::postgres::PostgresReaderConfig;
 
 use super::tls::make_tls_connector;
@@ -38,12 +40,14 @@ impl PostgresInputEndpoint {
         endpoint_name: &str,
         config: &PostgresReaderConfig,
         consumer: Box<dyn InputConsumer>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         Self {
             inner: Arc::new(PostgresInputEndpointInner::new(
                 endpoint_name,
                 config.clone(),
                 consumer,
+                redactor,
             )),
         }
     }
@@ -82,7 +86,7 @@ impl PostgresInputReader {
 
         // Used to communicate the status of connector initialization.
         let (init_status_sender, mut init_status_receiver) =
-            mpsc::channel::<Result<(), ControllerError>>(1);
+            mpsc::channel::<Result<(), ConnectorDiagnostic>>(1);
 
         let input_stream = input_handle
             .handle
@@ -100,13 +104,21 @@ impl PostgresInputReader {
             })
             .expect("failed to create Postgres input connector tokio wrapper thread");
 
-        init_status_receiver.blocking_recv().ok_or_else(|| {
-            ControllerError::input_transport_error(
-                &endpoint.endpoint_name,
-                true,
-                anyhow!("worker thread terminated unexpectedly during initialization"),
-            )
-        })??;
+        init_status_receiver
+            .blocking_recv()
+            .ok_or_else(|| {
+                ControllerError::input_transport_error(
+                    &endpoint.endpoint_name,
+                    true,
+                    anyhow!("worker thread terminated unexpectedly during initialization"),
+                )
+            })?
+            .map_err(|diagnostic| {
+                ControllerError::invalid_transport_configuration(
+                    &endpoint.endpoint_name,
+                    diagnostic.message(),
+                )
+            })?;
 
         Ok(Self {
             sender,
@@ -147,6 +159,7 @@ impl Drop for PostgresInputReader {
 struct PostgresInputEndpointInner {
     endpoint_name: String,
     config: PostgresReaderConfig,
+    redactor: Arc<SecretRedactor>,
     consumer: Box<dyn InputConsumer>,
     queue: InputQueue,
 }
@@ -156,12 +169,14 @@ impl PostgresInputEndpointInner {
         endpoint_name: &str,
         config: PostgresReaderConfig,
         consumer: Box<dyn InputConsumer>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         let queue = InputQueue::new(consumer.clone());
 
         Self {
             endpoint_name: endpoint_name.to_string(),
             config,
+            redactor,
             consumer,
             queue,
         }
@@ -172,7 +187,7 @@ impl PostgresInputEndpointInner {
         input_stream: Box<dyn DeCollectionStream>,
         schema: Relation,
         receiver: Receiver<PipelineState>,
-        init_status_sender: mpsc::Sender<Result<(), ControllerError>>,
+        init_status_sender: mpsc::Sender<Result<(), ConnectorDiagnostic>>,
     ) {
         let mut receiver_clone = receiver.clone();
         select! {
@@ -194,7 +209,7 @@ impl PostgresInputEndpointInner {
         mut input_stream: Box<dyn DeCollectionStream>,
         schema: Relation,
         mut receiver: Receiver<PipelineState>,
-        init_status_sender: mpsc::Sender<Result<(), ControllerError>>,
+        init_status_sender: mpsc::Sender<Result<(), ConnectorDiagnostic>>,
     ) {
         let client = match self.connect_to_postgres().await {
             Err(e) => {
@@ -211,21 +226,18 @@ impl PostgresInputEndpointInner {
             .query(self.config.query.as_str(), &[])
             .await
             .map_err(LibraryError::wrap)
-            .map_err(|e| {
-                ControllerError::input_transport_error(
-                    &self.endpoint_name,
-                    true,
-                    anyhow!("error executing query: {e}"),
-                )
-            }) {
+        {
             Ok(rows) => rows,
             Err(e) => {
-                // Initialization already succeeded, so nobody is receiving on
-                // `init_status_sender` anymore.  Report the failure to the
-                // controller instead; sending it on the init channel would
-                // leave the pipeline stalled without an error.
-                self.consumer
-                    .error(true, anyhow!("error reading from Postgres: {e}"), None);
+                // Startup is over: nobody reads `init_status_sender` now.
+                self.consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::fixed(
+                        "error reading from Postgres: error executing query",
+                    )
+                    .library(&e, &self.redactor),
+                    None,
+                );
                 return;
             }
         };
@@ -420,8 +432,8 @@ impl PostgresInputEndpointInner {
     }
 
     /// Open a postgres connection, optionally with TLS.
-    async fn connect_to_postgres(&self) -> Result<Client, ControllerError> {
-        connect(&self.endpoint_name, &self.config).await
+    async fn connect_to_postgres(&self) -> Result<Client, ConnectorDiagnostic> {
+        connect(&self.endpoint_name, &self.config, &self.redactor).await
     }
 }
 
@@ -457,27 +469,27 @@ fn connection_target(uri: &str) -> Option<String> {
 async fn connect(
     endpoint_name: &str,
     config: &PostgresReaderConfig,
-) -> Result<Client, ControllerError> {
+    redactor: &SecretRedactor,
+) -> Result<Client, ConnectorDiagnostic> {
     // Shown instead of the URI, which can hold the password.
-    let target = connection_target(&config.uri)
+    let address = connection_target(&config.uri);
+    let target = address
+        .as_ref()
         .map(|target| format!(" at '{target}'"))
         .unwrap_or_default();
     debug!("postgres {endpoint_name}: opening connection{target}");
 
     let connector = make_tls_connector(&config.tls, endpoint_name).map_err(|e| {
-        ControllerError::invalid_transport_configuration(
-            endpoint_name,
-            &format!("failed to configure TLS: {e}"),
-        )
+        ConnectorDiagnostic::fixed("failed to configure TLS")
+            .library(&LibraryError::from(e), redactor)
     })?;
 
-    // The driver error is wrapped where it enters our code: whatever a
-    // message or a log line interpolates from it is already sanitized.
     let make_conn_err = |e: LibraryError| {
-        ControllerError::invalid_transport_configuration(
-            endpoint_name,
-            &format!("Unable to connect to postgres instance{target}: {e}"),
-        )
+        let mut diagnostic = ConnectorDiagnostic::fixed("Unable to connect to postgres instance");
+        if let Some(target) = &address {
+            diagnostic = diagnostic.config_value("at", target, redactor);
+        }
+        diagnostic.library(&e, redactor)
     };
 
     fn spawn_pg_connection_monitor<E>(
@@ -527,9 +539,13 @@ async fn wait_running(receiver: &mut Receiver<PipelineState>) {
         .await;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 mod tests {
     use super::*;
+    use crate::integrated::postgres::test::basic_relation;
+    use crate::test::{MockInputConsumer, engine_test};
+    use feldera_adapterlib::test::{ConnectorTestEngine, InputOptions};
+    use feldera_types::error::DetailedError;
     use feldera_types::transport::postgres::PostgresTlsConfig;
 
     const PASSWORD: &str = "hunter2-do-not-print";
@@ -546,44 +562,76 @@ mod tests {
         }
     }
 
-    /// A failed connection names the endpoint and the host but not the
-    /// password, in the message and in the serialized error alike.
+    fn failing_uri() -> String {
+        format!("postgresql://reader:{PASSWORD}@/orders?host={NO_SOCKET_DIR}&port=5432")
+    }
+
+    fn connection_failure() -> String {
+        format!(
+            "Unable to connect to postgres instance at '{NO_SOCKET_DIR}:5432/orders': error connecting to server"
+        )
+    }
+
+    /// The diagnostic of a failed connection, before any global filter,
+    /// names the host and the database but not the password or the URI.
     #[test]
     fn connect_error_omits_the_password() {
-        let uri = format!("postgresql://alice:{PASSWORD}@/orders?host={NO_SOCKET_DIR}");
-        let error = TOKIO
-            .block_on(connect("pg_in", &config(&uri)))
+        let uri = failing_uri();
+        let diagnostic = TOKIO
+            .block_on(connect("pg_in", &config(&uri), &SecretRedactor::new()))
             .expect_err("the connection is refused");
 
+        let text = diagnostic.message();
+        assert!(text.starts_with(&connection_failure()), "{text}");
+        assert!(!text.contains(PASSWORD), "{text}");
+        assert!(!text.contains("postgresql://"), "{text}");
+    }
+
+    /// The error that `open()` returns names the endpoint and the reason.
+    #[engine_test]
+    pub fn reader_reports_the_connection_failure(engine: &dyn ConnectorTestEngine) {
+        let collection = engine
+            .input_collection(&basic_relation(), &InputOptions::default())
+            .unwrap();
+        let endpoint = PostgresInputEndpoint::new(
+            "pg_in",
+            &config(&failing_uri()),
+            Box::new(MockInputConsumer::new()),
+            Arc::new(SecretRedactor::new()),
+        );
+        let error = Box::new(endpoint)
+            .open(&collection.input_handle(), None)
+            .err()
+            .expect("the connection is refused")
+            .downcast::<ControllerError>()
+            .unwrap();
+        assert_eq!(error.error_code(), "ConfigError.InvalidTransportConfig");
+        let reason = connection_failure();
         for text in [error.to_string(), serde_json::to_string(&error).unwrap()] {
-            assert!(!text.contains(PASSWORD), "password in error: {text}");
-            assert!(!text.contains(&uri), "URI in error: {text}");
-            assert!(text.contains("pg_in"), "endpoint missing: {text}");
-            assert!(text.contains(NO_SOCKET_DIR), "host missing: {text}");
-            assert!(text.contains("orders"), "database missing: {text}");
+            assert!(text.contains("pg_in"), "{text}");
+            assert!(text.contains(&reason), "{text}");
+            assert!(!text.contains(PASSWORD), "{text}");
+            assert!(!text.contains("postgresql://"), "{text}");
         }
     }
 
-    /// The driver echoes an unknown option name, so a password pasted in
-    /// place of an option name shows in its message. The registered value
-    /// shows as its reference.
+    /// The driver echoes an unknown option name. A value that only the
+    /// endpoint redactor knows shows as its reference.
     #[test]
     fn a_password_the_driver_echoes_is_redacted() {
-        let value = "input-typo-pw-2136";
+        let value = "postgres-input-endpoint-only-option";
         let reference = "${secret:kubernetes:pg/input-typo}";
-        feldera_types::secret_redaction::secret_redactor().register(reference, value);
+        let redactor = SecretRedactor::new();
+        redactor.register(reference, value);
         let uri = format!("postgresql://alice@/orders?host={NO_SOCKET_DIR}&{value}=1");
-        let error = TOKIO
-            .block_on(connect("pg_in", &config(&uri)))
+        let diagnostic = TOKIO
+            .block_on(connect("pg_in", &config(&uri), &redactor))
             .expect_err("the option is unknown");
 
-        for text in [error.to_string(), serde_json::to_string(&error).unwrap()] {
-            assert!(!text.contains(value), "password in error: {text}");
-            assert!(
-                text.contains("unknown option"),
-                "driver text missing: {text}"
-            );
-        }
+        let text = diagnostic.message();
+        assert!(text.contains(reference), "{text}");
+        assert!(!text.contains(value), "{text}");
+        assert!(text.contains("unknown option"), "{text}");
     }
 
     /// The target summary never holds the password, for either URI syntax.
