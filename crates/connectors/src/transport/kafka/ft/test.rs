@@ -1333,6 +1333,232 @@ fn output_test() {
     );
 }
 
+/// How long [`late_broker_proxy`] refuses connections: longer than one
+/// broker call waits, [`START_CALL_TIMEOUT`](crate::transport::kafka::START_CALL_TIMEOUT), and as long as the longest
+/// network fault that issue #8150 reports.
+#[cfg(test)]
+const LATE_BROKER_DELAY: Duration = Duration::from_secs(12);
+
+/// Returns the address of a TCP proxy to the Kafka broker that refuses
+/// connections for `delay` and then forwards them.  A connector that starts
+/// with the proxy as `bootstrap.servers` sees a broker that is not reachable
+/// for a short time (issue #8150).  librdkafka reconnects on its own until a
+/// call's timeout, so only a `delay` longer than the timeout fails the call.
+/// The proxy covers only the first contact: after it, the client connects to
+/// the address that the broker advertises.
+#[cfg(test)]
+fn late_broker_proxy(delay: Duration) -> String {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    let broker = default_redpanda_server();
+    let broker = broker.split(',').next().unwrap().to_string();
+    let broker = if broker.contains(':') {
+        broker
+    } else {
+        format!("{broker}:9092")
+    };
+
+    // Take a free port and close it again, so that connections are refused.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::thread::spawn(move || {
+        sleep(delay);
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for client in listener.incoming() {
+            let Ok(client) = client else { continue };
+            let Ok(server) = TcpStream::connect(&broker) else {
+                continue;
+            };
+            let pairs = [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ];
+            for (mut from, mut to) in pairs {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    format!("127.0.0.1:{port}")
+}
+
+/// A fault-tolerant input connector starts when the broker comes back
+/// before `initialization_timeout` (issue #8150).
+#[test]
+fn input_late_broker() {
+    init_test_logger();
+    let topic = "ft_input_late_broker_topic";
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+
+    let start = Instant::now();
+    let proxy = late_broker_proxy(LATE_BROKER_DELAY);
+    let (_endpoint, _receiver, _reader) =
+        create_reader_config(topic, None, false, json!({"bootstrap.servers": proxy}));
+    assert!(start.elapsed() >= LATE_BROKER_DELAY);
+}
+
+/// An output connector starts when the broker comes back before
+/// `initialization_timeout` (issue #8150).
+#[cfg(test)]
+fn check_output_late_broker(topic: &str, fault_tolerant: bool) {
+    init_test_logger();
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+
+    let start = Instant::now();
+    let proxy = late_broker_proxy(LATE_BROKER_DELAY);
+    let config = serde_json::from_value(json!({
+      "name": "kafka_output",
+      "config": {
+        "topic": topic,
+        "bootstrap.servers": proxy
+      }
+    }))
+    .unwrap();
+    let mut endpoint = output_transport_config_to_endpoint(
+        &config,
+        "",
+        fault_tolerant,
+        default_secrets_directory(),
+        None,
+        CancellationToken::new(),
+        &Arc::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(endpoint.is_fault_tolerant(), fault_tolerant);
+    endpoint.connect(Arc::new(MockOutputCallbacks)).unwrap();
+    assert!(start.elapsed() >= LATE_BROKER_DELAY);
+}
+
+/// See [`check_output_late_broker`].  This covers `init_transactions`.
+#[test]
+fn output_late_broker_fault_tolerant() {
+    check_output_late_broker("ft_output_late_broker_topic", true);
+}
+
+/// See [`check_output_late_broker`].
+#[test]
+fn output_late_broker() {
+    check_output_late_broker("output_late_broker_topic", false);
+}
+
+/// The kinds of Kafka connector, for [`start_error`].
+#[cfg(test)]
+#[derive(Copy, Clone, Debug)]
+enum ConnectorKind {
+    FtInput,
+    FtOutput,
+    Output,
+}
+
+/// Starts a connector of `kind` for `topic` with the extra librdkafka
+/// `options` and returns the error that the start fails with and the time
+/// it took.
+#[cfg(test)]
+fn start_error(kind: ConnectorKind, topic: &str, options: JsonValue) -> (AnyError, Duration) {
+    init_test_logger();
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+    let mut inner = json!({"topic": topic, "initialization_timeout": "30s"});
+    for (key, value) in options.as_object().unwrap() {
+        inner[key] = value.clone();
+    }
+    let start = Instant::now();
+    let error = match kind {
+        ConnectorKind::FtInput => {
+            let config =
+                serde_json::from_value(json!({"name": "kafka_input", "config": inner})).unwrap();
+            let endpoint = input_transport_config_to_endpoint(
+                &config,
+                "",
+                default_secrets_directory(),
+                None,
+                &Arc::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let receiver = DummyInputReceiver::new();
+            endpoint
+                .open(
+                    receiver.consumer(),
+                    Box::new(DummyParser::new(&receiver)),
+                    Relation::empty(),
+                    None,
+                )
+                .map(|_| ())
+                .expect_err("the connector started")
+        }
+        ConnectorKind::FtOutput | ConnectorKind::Output => {
+            let config =
+                serde_json::from_value(json!({"name": "kafka_output", "config": inner})).unwrap();
+            output_transport_config_to_endpoint(
+                &config,
+                "",
+                matches!(kind, ConnectorKind::FtOutput),
+                default_secrets_directory(),
+                None,
+                CancellationToken::new(),
+                &Arc::default(),
+            )
+            .and_then(|endpoint| endpoint.unwrap().connect(Arc::new(MockOutputCallbacks)))
+            .expect_err("the connector started")
+        }
+    };
+    (error, start.elapsed())
+}
+
+/// A connector that uses TLS to reach a broker listener without TLS fails
+/// with the cause that librdkafka reports only through the error callback.
+#[test]
+fn misconfigured_tls_error() {
+    for (kind, topic) in [
+        (ConnectorKind::FtInput, "ft_input_tls_error_topic"),
+        (ConnectorKind::FtOutput, "ft_output_tls_error_topic"),
+        (ConnectorKind::Output, "output_tls_error_topic"),
+    ] {
+        let (error, _) = start_error(
+            kind,
+            topic,
+            json!({"security.protocol": "SSL", "initialization_timeout": "3s"}),
+        );
+        let error = format!("{error:#}");
+        assert!(error.contains("SSL handshake failed"), "{kind:?}: {error}");
+    }
+}
+
+/// A connector whose SASL authentication fails does not retry until
+/// `initialization_timeout`.
+#[test]
+fn misconfigured_sasl_fails_fast() {
+    for (kind, topic) in [
+        (ConnectorKind::FtInput, "ft_input_sasl_error_topic"),
+        (ConnectorKind::FtOutput, "ft_output_sasl_error_topic"),
+        (ConnectorKind::Output, "output_sasl_error_topic"),
+    ] {
+        // The test broker has no SASL, so the SASL handshake fails.
+        let (error, elapsed) = start_error(
+            kind,
+            topic,
+            json!({
+                "security.protocol": "SASL_PLAINTEXT",
+                "sasl.mechanism": "SCRAM-SHA-256",
+                "sasl.username": "user",
+                "sasl.password": "password"
+            }),
+        );
+        let error = format!("{error:#}");
+        assert!(error.contains("SASL"), "{kind:?}: {error}");
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "{kind:?}: took {elapsed:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 fn kafka_output_test(
     test_name: &str,
@@ -2225,9 +2451,12 @@ fn check_output_errors(
     start_from: bool,
 ) {
     init_test_logger();
+    // The connector retries until `initialization_timeout`, because the
+    // broker could be down only for a short time.
     let mut transport = json!({
         "bootstrap.servers": "localhost:11111",
         "topic": topic,
+        "initialization_timeout": "5s",
     });
     if start_from {
         transport["start_from"] = json!("earliest");
@@ -3093,7 +3322,8 @@ fn check_input(
                 "topic": topic,
                 "log_level": "debug",
                 "bootstrap.servers": "localhost:11111",
-                "auto.offset.reset": "earliest"
+                "auto.offset.reset": "earliest",
+                "initialization_timeout": "5s"
             }),
             None
         )

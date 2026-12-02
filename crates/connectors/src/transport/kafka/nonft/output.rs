@@ -1,8 +1,10 @@
 use crate::transport::kafka::metrics::KafkaOutputMetrics;
-use crate::transport::kafka::producer_creation_error;
 use crate::transport::kafka::{
     DeferredLogging, OauthbearerAuth, PemToLocation, buffered_bytes, build_headers,
     generate_oauthbearer_token, kafka_send, rdkafka_loglevel_from, resolve_oauthbearer_auth,
+};
+use crate::transport::kafka::{
+    START_CALL_TIMEOUT, StartErrors, StartRetry, producer_creation_error, retry_while_starting,
 };
 use crate::util::MemoryUseReporter;
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
@@ -83,6 +85,9 @@ struct KafkaOutputContext {
     memory_use_reporter: Mutex<MemoryUseReporter>,
 
     topic: String,
+
+    /// Errors reported while the connector starts.
+    start_errors: StartErrors,
 }
 
 impl KafkaOutputContext {
@@ -103,6 +108,7 @@ impl KafkaOutputContext {
             redactor,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
+            start_errors: StartErrors::new(&kafka_config.kafka_options),
         })
     }
 
@@ -208,10 +214,12 @@ impl ClientContext for KafkaOutputContext {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: rdkafka::config::RDKafkaLogLevel, fac: &str, log_message: &str) {
+        self.start_errors.record_log(fac, log_message);
         self.deferred_logging.log(level, fac, log_message);
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
+        self.start_errors.record(&error, reason);
         if matches!(
             error.rdkafka_error_code(),
             Some(RDKafkaErrorCode::AllBrokersDown | RDKafkaErrorCode::BrokerTransportFailure)
@@ -435,27 +443,32 @@ impl OutputEndpoint for KafkaOutputEndpoint {
     fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()> {
         // Retrieve metadata for our producer.  This makes first contact with
         // the broker, which allows us to limit the time for initialization to
-        // make sure that the configuration is correct.  After this, Kafka will
-        // retry indefinitely.
+        // make sure that the configuration is correct.  Transient errors are
+        // retried until then, so that a short broker outage does not stop the
+        // pipeline.  After this, Kafka will retry indefinitely.
         //
         // We don't actually care about the metadata.
         let _guard = span(&self.config.topic);
         let context = self.kafka_producer.context();
-        context
-            .deferred_logging
-            .with_deferred_logging(|| {
-                self.kafka_producer.client().fetch_metadata(
-                    Some(&self.config.topic),
-                    Duration::from(self.config.initialization_timeout()),
-                )
-            })
-            .map_err(|e| {
-                let error = anyhow!(
-                    "error retrieving metadata for topic '{}': {e}",
-                    self.config.topic
-                );
-                AnyError::new(ConnectorDiagnostic::from_anyhow(error, &context.redactor))
-            })?;
+        let deadline = Instant::now() + Duration::from(self.config.initialization_timeout());
+        retry_while_starting(
+            &format!("reading metadata for Kafka topic '{}'", self.config.topic),
+            &StartRetry::new(deadline, &context.start_errors),
+            |remaining| {
+                context.deferred_logging.with_deferred_logging(|| {
+                    self.kafka_producer
+                        .client()
+                        .fetch_metadata(Some(&self.config.topic), remaining.min(START_CALL_TIMEOUT))
+                })
+            },
+        )
+        .map_err(|e| {
+            let error = anyhow!(
+                "error retrieving metadata for topic '{}': {e}",
+                self.config.topic
+            );
+            AnyError::new(ConnectorDiagnostic::from_anyhow(error, &context.redactor))
+        })?;
         callbacks.set_custom_metrics(context.metrics.clone());
         *context.callbacks.write().unwrap() = Some(callbacks);
         Ok(())

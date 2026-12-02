@@ -66,6 +66,18 @@ pub struct KafkaInputConfig {
     #[schema(value_type = Option<String>, default = default_group_join_timeout)]
     pub group_join_timeout: Option<ConfigDuration>,
 
+    /// Maximum time to wait for the endpoint to reach a Kafka broker while it
+    /// starts, for example `60s`. The endpoint retries transient broker
+    /// errors until then. Unset selects the default,
+    /// `DEFAULT_INITIALIZATION_TIMEOUT`.
+    #[serde(
+        default,
+        deserialize_with = "duration_initialization_timeout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, default = default_initialization_timeout)]
+    pub initialization_timeout: Option<ConfigDuration>,
+
     /// Set to 1 or more to fix the number of threads used to poll
     /// `rdkafka`. Multiple threads can increase performance with small Kafka
     /// messages; for large messages, one thread is enough. In either case, too
@@ -240,6 +252,7 @@ impl KafkaInputConfig {
             topic: topic.into(),
             log_level: None,
             group_join_timeout: None,
+            initialization_timeout: None,
             poller_threads: None,
             start_from: KafkaStartFromConfig::default(),
             region: None,
@@ -540,6 +553,13 @@ impl KafkaInputConfig {
     pub fn group_join_timeout(&self) -> ConfigDuration {
         self.group_join_timeout
             .unwrap_or(DEFAULT_GROUP_JOIN_TIMEOUT)
+    }
+
+    /// The broker connection timeout in effect, or
+    /// [`DEFAULT_INITIALIZATION_TIMEOUT`].
+    pub fn initialization_timeout(&self) -> ConfigDuration {
+        self.initialization_timeout
+            .unwrap_or(DEFAULT_INITIALIZATION_TIMEOUT)
     }
 }
 
@@ -1093,6 +1113,10 @@ mod compat {
         group_join_timeout: Option<ConfigDuration>,
 
         /// Current configuration option.
+        #[serde(default, deserialize_with = "super::duration_initialization_timeout")]
+        initialization_timeout: Option<ConfigDuration>,
+
+        /// Current configuration option.
         poller_threads: Option<usize>,
 
         /// Current configuration option, which changed type in an incompatible
@@ -1219,6 +1243,7 @@ mod compat {
                 kafka_options: compat.kafka_options,
                 log_level: compat.log_level,
                 group_join_timeout: compat.group_join_timeout,
+                initialization_timeout: compat.initialization_timeout,
                 poller_threads: compat.poller_threads,
                 start_from,
                 region: compat.region,
@@ -1253,6 +1278,7 @@ impl std::fmt::Debug for KafkaInputConfig {
             topic,
             log_level,
             group_join_timeout,
+            initialization_timeout,
             poller_threads,
             start_from,
             region,
@@ -1273,6 +1299,7 @@ impl std::fmt::Debug for KafkaInputConfig {
             .field("topic", topic)
             .field("log_level", log_level)
             .field("group_join_timeout", group_join_timeout)
+            .field("initialization_timeout", initialization_timeout)
             .field("poller_threads", poller_threads)
             .field("start_from", start_from)
             .field("region", region)
@@ -1695,6 +1722,23 @@ mod timeout_tests {
         ] {
             let json = config_json(fields);
             let config: KafkaOutputConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.initialization_timeout(), expected, "parsing {json}");
+        }
+    }
+
+    /// The input connector reads `initialization_timeout` too, through the
+    /// compat path, which rejects an unknown key without a `.`.
+    #[test]
+    fn input_initialization_timeout() {
+        for (fields, expected) in [
+            ("", DEFAULT_INITIALIZATION_TIMEOUT),
+            (
+                r#""initialization_timeout": "5s""#,
+                ConfigDuration::from_secs(5),
+            ),
+        ] {
+            let json = config_json(fields);
+            let config: KafkaInputConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(config.initialization_timeout(), expected, "parsing {json}");
         }
     }
