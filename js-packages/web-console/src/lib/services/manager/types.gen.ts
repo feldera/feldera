@@ -3558,6 +3558,13 @@ export type KafkaInputConfig = {
    * See <https://docs.feldera.com/connectors/sources/kafka#metadata> for details.
    */
   include_topic?: boolean | null
+  /**
+   * Maximum time to wait for the endpoint to reach a Kafka broker while it
+   * starts, for example `60s`. The endpoint retries transient broker
+   * errors until then. Unset selects the default,
+   * `DEFAULT_INITIALIZATION_TIMEOUT`.
+   */
+  initialization_timeout?: string | null
   log_level?: KafkaLogLevel | null
   oauth_provider?: KafkaOauthProvider | null
   /**
@@ -3667,6 +3674,8 @@ export type KafkaInputConfig = {
     | boolean
     | null
     | boolean
+    | null
+    | string
     | null
     | KafkaLogLevel
     | null
