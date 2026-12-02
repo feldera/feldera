@@ -50,6 +50,36 @@ fn validate_config_with(key: &str, value: serde_json::Value) -> Result<(), Strin
     .map_err(|err| format!("{err:#}"))
 }
 
+/// Input validation reports the endpoint reference for a timeout below one second.
+#[test]
+fn new_redacts_invalid_inactivity_timeout() {
+    use crate::transport::nats::NatsInputEndpoint;
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    let timeout = "125ms345us";
+    let reference = "${secret:kubernetes:nats-input/inactivity}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, timeout);
+    let config = serde_json::from_value(json!({
+        "connection_config": {"server_url": "nats://localhost"},
+        "stream_name": "orders",
+        "consumer_config": {"deliver_policy": "All"},
+        "inactivity_timeout": timeout,
+    }))
+    .unwrap();
+    let error = NatsInputEndpoint::new(config, redactor)
+        .err()
+        .expect("invalid timeout");
+    let diagnostic = error.downcast_ref::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!(
+            "Invalid NATS input configuration: `inactivity_timeout` is {reference}, but it must be at least 1 second; raise it, for example to `30s`"
+        )
+    );
+}
+
 /// An inactivity timeout below one second is rejected early by configuration
 /// validation, whether written as `inactivity_timeout` or as the bare number
 /// of seconds its `inactivity_timeout_secs` spelling took.

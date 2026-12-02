@@ -180,7 +180,9 @@ Source edition can be found on github.
 - Rust API change (`feldera-types` crate): `S2InputConfig.auth_token` and
   `S2OutputConfig.auth_token` now have type `Secret`.
   `PostgresTlsConfig.ssl_client_key` and `PubSubInputConfig.credentials` have
-  type `Option<Secret>`. The debug output of a `Secret` shows `[REDACTED]`.
+  type `Option<Secret>`. NATS uses `Option<Secret>` for `Auth.jwt`, `Auth.nkey`,
+  and `Auth.token`, and `Secret` for `UserAndPassword.password` and
+  `Credentials::FromString`. The debug output of a `Secret` shows `[REDACTED]`.
   Use `Secret::new(value)` to create a secret and `expose_secret()` to read it.
   The JSON configuration, the REST API, and the OpenAPI schema do not change.
 
@@ -192,7 +194,7 @@ Source edition can be found on github.
   `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
   forward the message to `error` by default. `ConnectorDiagnostic::from_library`
   keeps the error and its causes and applies the endpoint redactor.
-  S2 and Pub/Sub transport errors now show the full cause chain in the controller message and error details.
+  S2, Pub/Sub, and NATS transport errors now show the full cause chain in the controller message and error details.
   This Rust API change needs no configuration change.
 
 - Connectors: if a Postgres query fails after startup, the message shows

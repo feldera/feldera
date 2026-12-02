@@ -35,6 +35,7 @@ mod retry;
 #[cfg(any(test, feature = "testing"))]
 pub mod test;
 
+use super::{diagnostic, display_server_url};
 use crate::{
     InputConsumer, InputEndpoint, InputReader, Parser, TransportInputEndpoint,
     transport::{InputQueue, InputReaderCommand},
@@ -47,6 +48,7 @@ use async_nats::{
 
 use chrono::Utc;
 use config_utils::{translate_connect_options, translate_consumer_options};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::metrics::ConnectorMetrics;
 use feldera_adapterlib::transport::{InputCommandReceiver, Resume, Watermark};
@@ -54,6 +56,7 @@ use feldera_storage::tokio::TOKIO;
 use feldera_types::{
     config::FtModel,
     program_schema::Relation,
+    secret_redaction::SecretRedactor,
     transport::nats::{self as cfg, NatsInputConfig},
 };
 use futures::StreamExt;
@@ -87,7 +90,14 @@ struct StreamContext {
     /// Prefix for the names of consumers this connector creates.
     /// See [`consumer_name_prefix`].
     consumer_name_prefix: String,
+    redactor: Arc<SecretRedactor>,
     metrics: Arc<NatsInputMetrics>,
+}
+
+impl StreamContext {
+    fn diagnostic(&self, error: AnyError) -> ConnectorDiagnostic {
+        diagnostic(error, &self.redactor)
+    }
 }
 
 /// Upper bound on how long teardown waits for the server to acknowledge a
@@ -168,12 +178,22 @@ impl Metadata {
     }
 }
 
+#[derive(Clone)]
 pub struct NatsInputEndpoint {
     config: Arc<NatsInputConfig>,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl NatsInputEndpoint {
-    pub fn new(config: NatsInputConfig) -> Result<Self, AnyError> {
+    pub fn new(config: NatsInputConfig, redactor: Arc<SecretRedactor>) -> Result<Self, AnyError> {
+        Self::validate(&config).map_err(|e| AnyError::new(diagnostic(e, &redactor)))?;
+        Ok(Self {
+            config: Arc::new(config),
+            redactor,
+        })
+    }
+
+    fn validate(config: &NatsInputConfig) -> AnyResult<()> {
         if config.inactivity_timeout() < Duration::from_secs(1) {
             return Err(anyhow!(
                 "Invalid NATS input configuration: `inactivity_timeout` is {}, but it must be at least 1 second; raise it, for example to `30s`",
@@ -198,9 +218,7 @@ impl NatsInputEndpoint {
                 "Invalid NATS input configuration: retry_max_attempts must be at least 1 when set"
             ));
         }
-        Ok(Self {
-            config: Arc::new(config),
-        })
+        Ok(())
     }
 }
 
@@ -218,47 +236,50 @@ impl TransportInputEndpoint for NatsInputEndpoint {
         schema: Relation,
         resume_info: Option<JsonValue>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        let resume_info = Metadata::from_resume_info(resume_info)?;
-        info!("Resume info: {:?}", resume_info);
-
-        let metrics = Arc::new(NatsInputMetrics::default());
-        consumer.set_custom_metrics(Arc::clone(&metrics) as Arc<dyn ConnectorMetrics>);
-
-        Ok(Box::new(NatsReader::new(
-            self.config.clone(),
+        let reader = NatsReader::new(
+            self.clone(),
             resume_info,
             consumer,
             parser,
             &schema.name.name(),
-            metrics,
-        )?))
+        )
+        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        Ok(Box::new(reader))
     }
 }
 
 struct NatsReader {
+    redactor: Arc<SecretRedactor>,
     command_sender: UnboundedSender<InputReaderCommand>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl NatsReader {
     fn new(
-        config: Arc<NatsInputConfig>,
-        resume_info: Metadata,
+        endpoint: NatsInputEndpoint,
+        resume_info: Option<JsonValue>,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         table_name: &str,
-        metrics: Arc<NatsInputMetrics>,
     ) -> AnyResult<Self> {
+        let resume_info = Metadata::from_resume_info(resume_info)?;
+        info!("Resume info: {:?}", resume_info);
+
+        let metrics = Arc::new(NatsInputMetrics::default());
+        consumer.set_custom_metrics(Arc::clone(&metrics) as Arc<dyn ConnectorMetrics>);
+
+        let config = &endpoint.config;
+        let redactor = endpoint.redactor.clone();
         let span = info_span!(
             "nats_input",
-            table = %table_name,
-            server_url = %config.connection_config.server_url,
-            stream_name = %config.stream_name,
+            table = %redactor.redact(table_name),
+            server_url = %display_server_url(&config.connection_config.server_url, &redactor),
+            stream_name = %redactor.redact(&config.stream_name),
             // Note: this is consumer_name from config, not the created name with unique suffix.
-            consumer_name = config.consumer_config.name.as_deref().unwrap_or(""),
-            consumer_description = config.consumer_config.description.as_deref().unwrap_or(""),
-            pipeline = config.consumer_config.metadata.get("pipeline").map(|s| s.as_str()).unwrap_or(""),
-            filter_subjects = ?config.consumer_config.filter_subjects,
+            consumer_name = %redactor.redact(config.consumer_config.name.as_deref().unwrap_or("")),
+            consumer_description = %redactor.redact(config.consumer_config.description.as_deref().unwrap_or("")),
+            pipeline = %redactor.redact(config.consumer_config.metadata.get("pipeline").map(|s| s.as_str()).unwrap_or("")),
+            filter_subjects = ?config.consumer_config.filter_subjects.iter().map(|subject| redactor.redact(subject)).collect::<Vec<_>>(),
         );
         let (command_sender, command_receiver) = unbounded_channel();
         let consumer_name_prefix = consumer_name_prefix(&config.consumer_config, table_name);
@@ -266,7 +287,7 @@ impl NatsReader {
         let consumer_clone = consumer.clone();
         let worker = TOKIO.spawn(async move {
             Self::worker_task(
-                config,
+                &endpoint,
                 resume_info,
                 consumer_clone,
                 parser,
@@ -276,12 +297,19 @@ impl NatsReader {
             )
             .instrument(span)
             .await
-            .unwrap_or_else(|e| consumer.error(true, e, Some("nats-input")));
+            .unwrap_or_else(|e| {
+                consumer.report_diagnostic(
+                    true,
+                    diagnostic(e, &endpoint.redactor),
+                    Some("nats-input"),
+                )
+            });
         });
 
         Ok(Self {
             command_sender,
             worker: Mutex::new(Some(worker)),
+            redactor,
         })
     }
 
@@ -402,7 +430,7 @@ impl NatsReader {
     }
 
     async fn worker_task(
-        config: Arc<NatsInputConfig>,
+        endpoint: &NatsInputEndpoint,
         resume_info: Metadata,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
@@ -410,6 +438,14 @@ impl NatsReader {
         consumer_name_prefix: String,
         metrics: Arc<NatsInputMetrics>,
     ) -> Result<(), AnyError> {
+        let config = &endpoint.config;
+        let report_error = |fatal, error| {
+            consumer.report_diagnostic(
+                fatal,
+                diagnostic(error, &endpoint.redactor),
+                Some("nats-input"),
+            )
+        };
         let mut state = ReaderLifecycleState::Paused;
         let mut canceller: Option<Canceller> = None;
         // Deletes detached by `cancel_and_join` (e.g. on `Pause`): the worker
@@ -436,6 +472,7 @@ impl NatsReader {
             inactivity_timeout,
             consumer_name_prefix,
             metrics: metrics.clone(),
+            redactor: endpoint.redactor.clone(),
         };
         let live_state = ReaderState {
             next_sequence: next_sequence.clone(),
@@ -522,7 +559,7 @@ impl NatsReader {
                         replay_failures += 1;
                         if retry_policy.exhausted(replay_failures) {
                             metrics.set_retry_state(RetryState::Stopped);
-                            consumer.error(
+                            report_error(
                                 true,
                                 retry_exhausted_error(
                                     &retry_policy,
@@ -530,19 +567,17 @@ impl NatsReader {
                                     "replay",
                                     error,
                                 ),
-                                Some("nats-input"),
                             );
                             return Ok(());
                         }
                         let retry_delay = retry_policy.delay(replay_failures);
                         metrics.set_retry_state(RetryState::Retrying);
                         metrics.retry_attempt(replay_failures);
-                        consumer.error(
+                        report_error(
                             false,
                             anyhow!(
                                 "NATS replay entered ERROR state (failure #{replay_failures}), retrying in {retry_delay:?}: {error:#}"
                             ),
-                            Some("nats-input"),
                         );
                         // Wait out the backoff, but notice a Disconnect
                         // during it instead of only checking once up front:
@@ -576,7 +611,7 @@ impl NatsReader {
                     }
                     Err(ConnectorError::Fatal(error)) => {
                         metrics.set_retry_state(RetryState::Stopped);
-                        consumer.error(true, error, Some("nats-input"));
+                        report_error(true, error);
                         return Ok(());
                     }
                 }
@@ -625,20 +660,20 @@ impl NatsReader {
                                                 state = ReaderLifecycleState::Stopped;
                                                 next_retry_at = None;
                                                 metrics.set_retry_state(RetryState::Stopped);
-                                                consumer.error(true, retry_exhausted_error(&retry_policy, retry_count, "input", error), Some("nats-input"));
+                                                report_error(true, retry_exhausted_error(&retry_policy, retry_count, "input", error));
                                             } else {
                                                 state = ReaderLifecycleState::ErrorRetrying;
                                                 let retry_delay = retry_policy.delay(retry_count);
                                                 next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
                                                 metrics.set_retry_state(RetryState::Retrying);
-                                                consumer.error(false, anyhow!("NATS input entered ERROR state, will retry in {retry_delay:?}: {error:#}"), Some("nats-input"));
+                                                report_error(false, anyhow!("NATS input entered ERROR state, will retry in {retry_delay:?}: {error:#}"));
                                             }
                                         }
                                         ConnectorError::Fatal(error) => {
                                             state = ReaderLifecycleState::Stopped;
                                             next_retry_at = None;
                                             metrics.set_retry_state(RetryState::Stopped);
-                                            consumer.error(true, error, Some("nats-input"));
+                                            report_error(true, error);
                                         }
                                     }
                                 }
@@ -654,13 +689,13 @@ impl NatsReader {
                                         state = ReaderLifecycleState::Stopped;
                                         next_retry_at = None;
                                         metrics.set_retry_state(RetryState::Stopped);
-                                        consumer.error(true, retry_exhausted_error(&retry_policy, retry_count, "input", anyhow!("NATS reader task exited unexpectedly without reporting an error")), Some("nats-input"));
+                                        report_error(true, retry_exhausted_error(&retry_policy, retry_count, "input", anyhow!("NATS reader task exited unexpectedly without reporting an error")));
                                     } else {
                                         state = ReaderLifecycleState::ErrorRetrying;
                                         let retry_delay = retry_policy.delay(retry_count);
                                         next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
                                         metrics.set_retry_state(RetryState::Retrying);
-                                        consumer.error(false, anyhow!("NATS reader task exited unexpectedly without reporting an error, will retry in {retry_delay:?}"), Some("nats-input"));
+                                        report_error(false, anyhow!("NATS reader task exited unexpectedly without reporting an error, will retry in {retry_delay:?}"));
                                     }
                                 }
                             }
@@ -684,7 +719,7 @@ impl NatsReader {
                                 }
                                 Some(ConnectorError::Fatal(error)) => {
                                     metrics.set_retry_state(RetryState::Stopped);
-                                    consumer.error(true, error, Some("nats-input"));
+                                    report_error(true, error);
                                     state = ReaderLifecycleState::Stopped;
                                     next_retry_at = None;
                                 }
@@ -736,27 +771,24 @@ impl NatsReader {
                                         state = ReaderLifecycleState::Stopped;
                                         next_retry_at = None;
                                         metrics.set_retry_state(RetryState::Stopped);
-                                        consumer.error(
+                                        report_error(
                                             true,
                                             retry_exhausted_error(&retry_policy, failed_attempt, "input", error),
-                                            Some("nats-input"),
                                         );
                                     } else {
                                         let retry_delay = retry_policy.delay(retry_count);
-                                        consumer.error(
+                                        report_error(
                                             false,
                                             anyhow!("NATS input retry #{failed_attempt} failed, next attempt in {retry_delay:?}: {}", error.root_cause()),
-                                            Some("nats-input"),
                                         );
                                         next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
                                     }
                                 }
                                 Err(ConnectorError::Fatal(error)) => {
                                     metrics.set_retry_state(RetryState::Stopped);
-                                    consumer.error(
+                                    report_error(
                                         true,
                                         anyhow!("NATS input encountered a non-retryable startup error: {error:#}"),
-                                        Some("nats-input"),
                                     );
                                     state = ReaderLifecycleState::Stopped;
                                     next_retry_at = None;
@@ -873,7 +905,7 @@ impl NatsReader {
                                 state = ReaderLifecycleState::Stopped;
                                 next_retry_at = None;
                                 metrics.set_retry_state(RetryState::Stopped);
-                                consumer.error(
+                                report_error(
                                     true,
                                     retry_exhausted_error(
                                         &retry_policy,
@@ -881,22 +913,27 @@ impl NatsReader {
                                         "input",
                                         error,
                                     ),
-                                    Some("nats-input"),
                                 );
                             } else {
                                 state = ReaderLifecycleState::ErrorRetrying;
                                 let retry_delay = retry_policy.delay(retry_count);
                                 next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
                                 metrics.set_retry_state(RetryState::Retrying);
-                                consumer.error(false, anyhow!("NATS input entered ERROR state, will retry in {retry_delay:?}: {error:#}"), Some("nats-input"));
+                                report_error(
+                                    false,
+                                    anyhow!(
+                                        "NATS input entered ERROR state, will retry in {retry_delay:?}: {error:#}"
+                                    ),
+                                );
                             }
                         }
                         Err(ConnectorError::Fatal(error)) => {
                             metrics.set_retry_state(RetryState::Stopped);
-                            consumer.error(
+                            report_error(
                                 true,
-                                anyhow!("NATS input encountered a non-retryable startup error: {error:#}"),
-                                Some("nats-input"),
+                                anyhow!(
+                                    "NATS input encountered a non-retryable startup error: {error:#}"
+                                ),
                             );
                             state = ReaderLifecycleState::Stopped;
                             next_retry_at = None;
@@ -1032,8 +1069,9 @@ async fn create_nats_consumer(
     })?;
     stream_ctx.metrics.consumer_created();
     debug!(
-        "Created consumer '{}' on stream '{stream_name}' (start_sequence={message_start_sequence})",
-        consumer.cached_info().name
+        "Created consumer '{}' on stream '{}' (start_sequence={message_start_sequence})",
+        stream_ctx.redactor.redact(&consumer.cached_info().name),
+        stream_ctx.redactor.redact(stream_name)
     );
     Ok(consumer)
 }
@@ -1079,18 +1117,27 @@ async fn delete_nats_consumer(
     {
         Ok(Ok(_)) => {
             stream_ctx.metrics.consumer_deleted();
-            debug!("Deleted consumer '{consumer_name}' on stream '{stream_name}'");
+            debug!(
+                "Deleted consumer '{}' on stream '{}'",
+                stream_ctx.redactor.redact(consumer_name),
+                stream_ctx.redactor.redact(stream_name)
+            );
         }
         Ok(Err(error)) => {
             stream_ctx.metrics.consumer_delete_failed();
             warn!(
-                "Failed to delete consumer '{consumer_name}' on stream '{stream_name}', it will expire on its own: {error}"
+                "Failed to delete consumer '{}' on stream '{}', it will expire on its own: {}",
+                stream_ctx.redactor.redact(consumer_name),
+                stream_ctx.redactor.redact(stream_name),
+                stream_ctx.diagnostic(anyhow!("{error}"))
             );
         }
         Err(_) => {
             stream_ctx.metrics.consumer_delete_failed();
             warn!(
-                "Timed out after {CONSUMER_DELETE_TIMEOUT:?} deleting consumer '{consumer_name}' on stream '{stream_name}', it will expire on its own"
+                "Timed out after {CONSUMER_DELETE_TIMEOUT:?} deleting consumer '{}' on stream '{}', it will expire on its own",
+                stream_ctx.redactor.redact(consumer_name),
+                stream_ctx.redactor.redact(stream_name)
             );
         }
     }
@@ -1139,7 +1186,9 @@ async fn delete_consumer_family(
         Ok(Ok(family)) => {
             if family.is_empty() {
                 debug!(
-                    "No consumer named '{consumer_name}' or recreated from it is left on stream '{stream_name}'"
+                    "No consumer named '{}' or recreated from it is left on stream '{}'",
+                    stream_ctx.redactor.redact(consumer_name),
+                    stream_ctx.redactor.redact(stream_name)
                 );
             }
             for name in family {
@@ -1148,13 +1197,18 @@ async fn delete_consumer_family(
         }
         Ok(Err(error)) => {
             warn!(
-                "Failed to list the consumers of stream '{stream_name}', deleting only '{consumer_name}': {error:#}"
+                "Failed to list the consumers of stream '{}', deleting only '{}': {}",
+                stream_ctx.redactor.redact(stream_name),
+                stream_ctx.redactor.redact(consumer_name),
+                stream_ctx.diagnostic(error)
             );
             delete_nats_consumer(jetstream, stream_ctx, consumer_name).await;
         }
         Err(_) => {
             warn!(
-                "Timed out after {CONSUMER_DELETE_TIMEOUT:?} listing the consumers of stream '{stream_name}', deleting only '{consumer_name}'"
+                "Timed out after {CONSUMER_DELETE_TIMEOUT:?} listing the consumers of stream '{}', deleting only '{}'",
+                stream_ctx.redactor.redact(stream_name),
+                stream_ctx.redactor.redact(consumer_name)
             );
             delete_nats_consumer(jetstream, stream_ctx, consumer_name).await;
         }
@@ -1270,9 +1324,10 @@ async fn consume_nats_messages_until(
                 let info = match message.info() {
                     Ok(info) => info,
                     Err(error) => {
-                        consumer.error(
+                        consumer.report_diagnostic(
                             false,
-                            anyhow!("Failed to get NATS message info: {error}"),
+                            stream_ctx
+                                .diagnostic(anyhow!("Failed to get NATS message info: {error}")),
                             Some("nats-input"),
                         );
                         continue;
@@ -1283,7 +1338,9 @@ async fn consume_nats_messages_until(
                 consumer.parse_errors(errors);
                 if let Some(mut buffer) = buffer {
                     buffer.hash(&mut hasher);
-                    consumer.check_flush(buffer.flush());
+                    if let Err(e) = buffer.flush() {
+                        consumer.report_diagnostic(true, stream_ctx.diagnostic(e), None);
+                    }
                 }
                 let amt = BufferSize {
                     records: 1,
@@ -1368,7 +1425,7 @@ async fn spawn_nats_reader(
                                 let info = match message.info() {
                                     Ok(info) => info,
                                     Err(error) => {
-                                        consumer.error(false, anyhow!("Failed to get NATS message info: {error}"), Some("nats-input"));
+                                        consumer.report_diagnostic(false, stream_ctx.diagnostic(anyhow!("Failed to get NATS message info: {error}")), Some("nats-input"));
                                         continue;
                                     }
                                 };
@@ -1614,9 +1671,13 @@ impl InputReader for NatsReader {
 
     fn take_completion(&self) -> Option<futures::future::BoxFuture<'static, ()>> {
         let worker = self.worker.lock().unwrap().take()?;
+        let redactor = self.redactor.clone();
         Some(Box::pin(async move {
             if let Err(error) = worker.await {
-                warn!("NATS input worker failed during shutdown: {error}");
+                warn!(
+                    "NATS input worker failed during shutdown: {}",
+                    diagnostic(anyhow!("{error}"), &redactor)
+                );
             }
         }))
     }

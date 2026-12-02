@@ -28,15 +28,18 @@ use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
 use async_nats::jetstream::context::PublishErrorKind;
 use async_nats::jetstream::{self, message::PublishMessage};
 use async_nats::{HeaderMap, HeaderName, HeaderValue};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, Step};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::duration::ConfigDuration;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::nats as cfg;
 use tokio_util::sync::CancellationToken;
 use tracing::span::EnteredSpan;
 use tracing::{debug, info_span, warn};
 use xxhash_rust::xxh3::xxh3_128;
 
+use super::{diagnostic, display_server_url};
 use crate::transport::nats::input::config_utils::translate_connect_options;
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 
@@ -160,6 +163,7 @@ impl NatsOutputConnection {
         message_id: Option<&str>,
         publish_timeout: Duration,
         shutdown: &CancellationToken,
+        redactor: &SecretRedactor,
     ) -> AnyResult<()> {
         // A payload over the limit is not rejected before it reaches the wire
         // on the JetStream publish path: the server's refusal comes back as an
@@ -200,9 +204,9 @@ impl NatsOutputConnection {
                 let failure = match tokio::time::timeout(publish_timeout, outcome).await {
                     Ok(Ok(ack)) => {
                         if ack.duplicate {
-                            debug!("NATS publish to '{subject}' was deduplicated by the server");
+                            debug!("NATS publish to '{}' was deduplicated by the server", redactor.redact(&subject));
                         } else {
-                            debug!("NATS publish to '{subject}' acknowledged");
+                            debug!("NATS publish to '{}' acknowledged", redactor.redact(&subject));
                         }
                         return Ok(());
                     }
@@ -217,7 +221,8 @@ impl NatsOutputConnection {
                 attempt += 1;
                 if attempt % 100 == 1 {
                     warn!(
-                        "Attempts to publish to NATS subject '{subject}' are failing (attempt {attempt}: {failure:#}); will keep retrying"
+                        "Attempts to publish to NATS subject '{}' are failing (attempt {attempt}: {}); will keep retrying",
+                        redactor.redact(&subject), diagnostic(failure, redactor)
                     );
                 }
                 tokio::time::sleep(delay).await;
@@ -228,8 +233,8 @@ impl NatsOutputConnection {
 }
 
 /// Handles output to a NATS subject.
-#[derive(Debug)]
 pub struct NatsOutputEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: cfg::NatsOutputConfig,
     connection: Option<NatsOutputConnection>,
     /// `Some` under `message_id: content_hash`.
@@ -240,7 +245,26 @@ pub struct NatsOutputEndpoint {
 }
 
 impl NatsOutputEndpoint {
-    pub fn new(config: cfg::NatsOutputConfig, shutdown: CancellationToken) -> AnyResult<Self> {
+    pub fn new(
+        config: cfg::NatsOutputConfig,
+        shutdown: CancellationToken,
+        redactor: Arc<SecretRedactor>,
+    ) -> AnyResult<Self> {
+        Self::validate(&config).map_err(|e| AnyError::new(diagnostic(e, &redactor)))?;
+        let message_ids = match config.message_id {
+            cfg::NatsMessageId::ContentHash => Some(MessageIdGenerator::default()),
+            cfg::NatsMessageId::None => None,
+        };
+        Ok(Self {
+            config,
+            redactor,
+            connection: None,
+            message_ids,
+            shutdown,
+        })
+    }
+
+    fn validate(config: &cfg::NatsOutputConfig) -> AnyResult<()> {
         if config.publish_timeout() < ConfigDuration::from_secs(1) {
             bail!(
                 "Invalid NATS output configuration: `publish_timeout` is {}, but it must be at \
@@ -253,26 +277,36 @@ impl NatsOutputEndpoint {
                 bail!("Invalid NATS output configuration: a header has an empty key");
             }
         }
-        let message_ids = match config.message_id {
-            cfg::NatsMessageId::ContentHash => Some(MessageIdGenerator::default()),
-            cfg::NatsMessageId::None => None,
-        };
-        Ok(Self {
-            config,
-            connection: None,
-            message_ids,
-            shutdown,
-        })
+        Ok(())
     }
 
     fn span(&self) -> EnteredSpan {
         info_span!(
             "nats_output",
             ft = false,
-            subject = %self.config.subject,
-            server_url = %self.config.connection_config.server_url,
+            subject = %self.redactor.redact(&self.config.subject),
+            server_url = %display_server_url(&self.config.connection_config.server_url, &self.redactor),
         )
         .entered()
+    }
+
+    fn publish_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
+        let _guard = self.span();
+        let Some(connection) = self.connection.as_ref() else {
+            bail!("NATS output: pushing data before the endpoint is connected: unreachable");
+        };
+        let message_id = self
+            .message_ids
+            .as_mut()
+            .map(|message_ids| message_ids.next_id(buffer));
+        connection.publish(
+            &self.config.subject,
+            buffer,
+            message_id,
+            self.config.publish_timeout().into(),
+            &self.shutdown,
+            &self.redactor,
+        )
     }
 }
 
@@ -383,11 +417,14 @@ impl OutputEndpoint for NatsOutputEndpoint {
                 overhead_bytes,
                 max_message_size,
             })
-        })?;
+        })
+        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
 
         debug!(
-            "Connected NATS output endpoint to subject '{subject}' (max message size: {} bytes, overhead: {} bytes)",
-            connection.max_message_size, connection.overhead_bytes
+            "Connected NATS output endpoint to subject '{}' (max message size: {} bytes, overhead: {} bytes)",
+            self.redactor.redact(&subject),
+            connection.max_message_size,
+            connection.overhead_bytes
         );
 
         self.connection = Some(connection);
@@ -412,21 +449,8 @@ impl OutputEndpoint for NatsOutputEndpoint {
     }
 
     fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
-        let _guard = self.span();
-        let Some(connection) = self.connection.as_ref() else {
-            bail!("NATS output: pushing data before the endpoint is connected: unreachable");
-        };
-        let message_id = self
-            .message_ids
-            .as_mut()
-            .map(|message_ids| message_ids.next_id(buffer));
-        connection.publish(
-            &self.config.subject,
-            buffer,
-            message_id,
-            self.config.publish_timeout().into(),
-            &self.shutdown,
-        )
+        self.publish_buffer(buffer)
+            .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))
     }
 
     fn push_key(
@@ -435,7 +459,9 @@ impl OutputEndpoint for NatsOutputEndpoint {
         _val: Option<&[u8]>,
         _headers: &[(&str, Option<&[u8]>)],
     ) -> AnyResult<()> {
-        bail!("NATS output: key/value formats are not supported by the NATS connector")
+        Err(AnyError::new(ConnectorDiagnostic::fixed(
+            "NATS output: key/value formats are not supported by the NATS connector",
+        )))
     }
 
     fn is_fault_tolerant(&self) -> bool {
