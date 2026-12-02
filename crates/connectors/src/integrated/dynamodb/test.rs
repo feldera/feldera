@@ -2688,6 +2688,33 @@ mod retry_tests {
     }
 
     #[test]
+    fn a_resubmit_after_a_condition_failure_carries_a_new_token() {
+        let server = mock_server();
+        mount_sequence(
+            &server,
+            TRANSACT_TARGET,
+            vec![cancelled(&["ConditionalCheckFailed", "None"])],
+        );
+        mount_rest(&server, TRANSACT_TARGET, ok());
+        let harness = Harness::new();
+
+        // The SDK would give both requests the same token, and DynamoDB
+        // refuses a token that comes back with other items.
+        let outcome = finish(harness.write_transact(
+            client_with_sdk_token(&server, "sdk-token"),
+            transact_puts(&[1, 2]),
+            policy(Some(3)),
+        ))
+        .unwrap();
+
+        assert_eq!(outcome.retries, 0);
+        let requests = received(&server, TRANSACT_TARGET);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(item_count(&requests[1]), 1);
+        assert_ne!(request_token(&requests[0]), request_token(&requests[1]));
+    }
+
+    #[test]
     fn a_token_that_dynamodb_refuses_is_replaced_and_the_items_land() {
         let server = mock_server();
         mount_sequence(
