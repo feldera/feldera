@@ -154,6 +154,8 @@ pub(crate) enum Tick {
 struct StepDown {
     rss: usize,
     freed: usize,
+    /// The part of `freed` that open cursors held when the step was taken.
+    pinned: usize,
 }
 
 /// When the module limit last changed, since when pressure has been low, and
@@ -382,14 +384,17 @@ impl BloomFilterManager {
         // is trimmed too.
         let live = self.live_filters();
         let resident = || live.iter().map(|f| f.resident_bytes()).sum::<usize>();
-        let before = resident();
+        let pinned = || live.iter().map(|f| f.pinned_bytes()).sum::<usize>();
+        let (resident_before, pinned_before) = (resident(), pinned());
         for filter in &live {
             filter.evict_to(self.target(filter, max_modules));
         }
-        let freed = before.saturating_sub(resident());
+        let freed = resident_before.saturating_sub(resident());
+        let pinned = pinned().saturating_sub(pinned_before);
         memory.map(|memory| StepDown {
             rss: memory.rss,
             freed,
+            pinned,
         })
     }
 
@@ -456,9 +461,11 @@ impl BloomFilterManager {
         }
         // At critical pressure, evicting still helps even if other memory
         // grew, so only below it does a step wait for the last one to show in
-        // RSS. Modules that open cursors hold are not expected to show yet.
+        // RSS. Modules of that step that open cursors hold are not expected to
+        // show yet. Modules of earlier steps, and old copies of restored
+        // modules, are not part of what that step freed.
         if !critical && let Some(last) = last_step_down {
-            let freed = last.freed.saturating_sub(pinned);
+            let freed = last.freed.saturating_sub(last.pinned.min(pinned));
             let dropped = last.rss.saturating_sub(memory.rss);
             if dropped < freed / STEP_HELPED_DIVISOR {
                 return Some(Hold::StepDidNotHelp { freed, dropped });
@@ -1346,6 +1353,40 @@ mod tests {
         assert_eq!(
             e.tick(High, over(2 * module), now),
             Tick::Step { from: 3, to: 2 }
+        );
+    }
+
+    /// Modules that a cursor holds from an earlier step do not count against
+    /// the last step. Here one filter has a cursor and the other has none, so
+    /// the last step freed one module that RSS must show.
+    #[test]
+    fn modules_of_earlier_steps_do_not_excuse_the_last_step() {
+        let e = BloomFilterManager::new(true, 1e-4);
+        let (held, _) = enrolled(&e, false);
+        let (_free, _) = enrolled(&e, false);
+        let module = held.layout().bytes_per_module();
+        let mut now = Instant::now();
+        let _cursor = held.snapshot();
+        assert_eq!(
+            e.tick(High, over(4 * module), now),
+            Tick::Step { from: 4, to: 3 }
+        );
+        now += STEP_INTERVAL;
+        assert_eq!(
+            e.tick(High, over(3 * module), now),
+            Tick::Step { from: 3, to: 2 }
+        );
+
+        // RSS did not move. The cursor holds 2 modules, but only 1 of them is
+        // from the last step.
+        now += STEP_INTERVAL;
+        assert_eq!(held.pinned_bytes(), 2 * module);
+        assert_eq!(
+            e.tick(High, over(3 * module), now),
+            Tick::Held(Hold::StepDidNotHelp {
+                freed: module,
+                dropped: 0
+            })
         );
     }
 
