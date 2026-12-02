@@ -896,7 +896,7 @@ pub(crate) fn client_config(config: &DynamoDBWriterConfig) -> aws_sdk_dynamodb::
     {
         let credentials = aws_sdk_dynamodb::config::Credentials::new(
             access_key,
-            secret_key,
+            secret_key.expose_secret(),
             None,
             None,
             "credential-provider",

@@ -1,5 +1,9 @@
 //! A datagen input adapter that generates random data based on a schema and config.
 
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_types::library_error::LibraryError;
+use feldera_types::secret_redaction::SecretRedactor;
+
 use std::cmp::min;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
@@ -374,13 +378,18 @@ fn decimal_min(p: u32, s: u32) -> DynamicDecimal {
     -decimal_max(p, s)
 }
 
+fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
+
 pub struct GeneratorEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: DatagenInputConfig,
 }
 
 impl GeneratorEndpoint {
-    pub fn new(config: DatagenInputConfig) -> Self {
-        Self { config }
+    pub fn new(config: DatagenInputConfig, redactor: Arc<SecretRedactor>) -> Self {
+        Self { config, redactor }
     }
 }
 
@@ -398,13 +407,17 @@ impl TransportInputEndpoint for GeneratorEndpoint {
         schema: Relation,
         seek: Option<Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(InputGenerator::new(
-            consumer,
-            parser,
-            self.config.clone(),
-            schema,
-            seek,
-        )?))
+        Ok(Box::new(
+            InputGenerator::new(
+                consumer,
+                parser,
+                self.config.clone(),
+                schema,
+                seek,
+                self.redactor.clone(),
+            )
+            .map_err(|e| diagnostic(e, &self.redactor))?,
+        ))
     }
 }
 
@@ -420,6 +433,7 @@ impl InputGenerator {
         mut config: DatagenInputConfig,
         schema: Relation,
         seek: Option<Value>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         let (command_sender, command_receiver) = unbounded_channel();
 
@@ -457,8 +471,9 @@ impl InputGenerator {
                     schema,
                     seek,
                     datagen_parker,
+                    &redactor,
                 ) {
-                    consumer.error(true, error, None);
+                    consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
                 }
             })
             .expect("failed to spawn datagen thread");
@@ -469,6 +484,7 @@ impl InputGenerator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn datagen_thread(
         command_receiver: UnboundedReceiver<InputReaderCommand>,
         consumer: Box<dyn InputConsumer>,
@@ -477,6 +493,7 @@ impl InputGenerator {
         schema: Relation,
         seek: Option<Value>,
         parker: Parker,
+        redactor: &Arc<SecretRedactor>,
     ) -> AnyResult<()> {
         let rate_limiters = Arc::new(
             config
@@ -525,6 +542,7 @@ impl InputGenerator {
                 rate_limiters,
                 parker.unparker().clone(),
                 hash_enabled,
+                redactor.clone(),
             );
             if needs_blocking_tasks {
                 thread::Builder::new()
@@ -577,6 +595,7 @@ impl InputGenerator {
                 in_flight: &mut [RowRangeSet],
                 consumer: &dyn InputConsumer,
                 hasher: &mut Xxh3Default,
+                redactor: &SecretRedactor,
             ) -> BufferSize {
                 let Completion {
                     batch,
@@ -588,7 +607,9 @@ impl InputGenerator {
                 let size = buffer.len();
                 consumer.buffered(size);
                 hasher.write(&hash_data);
-                consumer.check_flush(buffer.flush());
+                if let Err(error) = buffer.flush() {
+                    consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                }
                 size
             }
 
@@ -596,14 +617,26 @@ impl InputGenerator {
             while let Some(work) = assign_work(&mut rows, &mut in_flight, &config, seed, false) {
                 let _ = work_sender.send_blocking(work);
                 while let Ok(completion) = completion_receiver.try_recv() {
-                    total += complete_replay(completion, &mut in_flight, &*consumer, &mut hasher);
+                    total += complete_replay(
+                        completion,
+                        &mut in_flight,
+                        &*consumer,
+                        &mut hasher,
+                        redactor,
+                    );
                 }
             }
             while !in_flight.iter().all(|set| set.is_empty()) {
                 let Some(completion) = completion_receiver.blocking_recv() else {
                     unreachable!()
                 };
-                total += complete_replay(completion, &mut in_flight, &*consumer, &mut hasher);
+                total += complete_replay(
+                    completion,
+                    &mut in_flight,
+                    &*consumer,
+                    &mut hasher,
+                    redactor,
+                );
             }
             consumer.replayed(total, hasher.finish());
         }
@@ -684,7 +717,9 @@ impl InputGenerator {
                                 hasher.write(&hash_data);
                             }
                             consumed[plan_idx].insert_range(rows.start..=rows.end - 1);
-                            consumer.check_flush(buffer.flush());
+                            if let Err(error) = buffer.flush() {
+                                consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                            }
                         }
                     }
                     let mut metadata_todo = unassigned.clone();
@@ -766,6 +801,7 @@ impl InputGenerator {
         rate_limiters: Arc<Vec<RateLimiter<NotKeyed, InMemoryState, DefaultClock, NoOpMiddleware>>>,
         datagen_unparker: Unparker,
         hash_enabled: bool,
+        redactor: Arc<SecretRedactor>,
     ) {
         let mut buffer = Vec::new();
         let mut buffer_start = 0;
@@ -838,7 +874,7 @@ impl InputGenerator {
                         }
                     }
                     Err(e) => {
-                        consumer.error(true, e, None);
+                        consumer.report_diagnostic(true, diagnostic(e, &redactor), None);
                         return;
                     }
                 }

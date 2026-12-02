@@ -7,10 +7,13 @@ use crate::{InputBuffer, Parser};
 use anyhow::{Error as AnyError, Result as AnyResult, bail};
 use chrono::Utc;
 use crossbeam::sync::{Parker, Unparker};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{Resume, Watermark, parse_resume_info};
 use feldera_types::config::FtModel;
+use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::size::ConfigSize;
 use feldera_types::transport::file::{FileInputConfig, FileOutputConfig};
 use serde::{Deserialize, Serialize};
@@ -27,6 +30,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{error, info_span};
 use url::Url;
 use xxhash_rust::xxh3::Xxh3Default;
+
+fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
 
 const SLEEP: Duration = Duration::from_millis(200);
 
@@ -70,12 +77,13 @@ pub fn set_failure(name: &str) {
 }
 
 pub(crate) struct FileInputEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: FileInputConfig,
 }
 
 impl FileInputEndpoint {
-    pub(crate) fn new(config: FileInputConfig) -> Self {
-        Self { config }
+    pub(crate) fn new(config: FileInputConfig, redactor: Arc<SecretRedactor>) -> Self {
+        Self { config, redactor }
     }
 }
 
@@ -97,12 +105,10 @@ impl TransportInputEndpoint for FileInputEndpoint {
         _schema: Relation,
         resume_info: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(FileInputReader::new(
-            self,
-            consumer,
-            parser,
-            resume_info,
-        )?))
+        Ok(Box::new(
+            FileInputReader::new(self, consumer, parser, resume_info)
+                .map_err(|e| diagnostic(e, &self.redactor))?,
+        ))
     }
 }
 
@@ -147,6 +153,7 @@ impl FileInputReader {
         thread::Builder::new()
             .name("file-input".to_string())
             .spawn({
+                let redactor = endpoint.redactor.clone();
                 let follow = config.follow;
                 let path = config.path.clone();
                 let buffer_size = match config.buffer_size.map(ConfigSize::as_usize) {
@@ -165,8 +172,9 @@ impl FileInputReader {
                         follow,
                         resume_info,
                         parker,
+                        &redactor,
                     ) {
-                        consumer.error(true, error, None);
+                        consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
                     }
                 }
             })
@@ -186,6 +194,7 @@ impl FileInputReader {
         follow: bool,
         resume_info: Option<Metadata>,
         parker: Parker,
+        redactor: &SecretRedactor,
     ) -> AnyResult<()> {
         let mut splitter = StreamSplitter::new(parser.splitter());
 
@@ -240,7 +249,9 @@ impl FileInputReader {
                         })
                         .unwrap();
 
-                        consumer.check_flush(staged_buffers.flush());
+                        if let Err(error) = staged_buffers.flush() {
+                            consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                        }
                         let resume = match get_barrier(&path) {
                             None => Resume::new_metadata_only(seek, hash),
                             Some(barrier) => {
@@ -274,7 +285,13 @@ impl FileInputReader {
                                 consumer.buffered(buffer.len());
                                 total += buffer.len();
                                 buffer.hash(&mut hasher);
-                                consumer.check_flush(buffer.flush());
+                                if let Err(error) = buffer.flush() {
+                                    consumer.report_diagnostic(
+                                        true,
+                                        diagnostic(error, redactor),
+                                        None,
+                                    );
+                                }
                             }
                         }
                         consumer.replayed(total, hasher.finish());
@@ -367,18 +384,21 @@ impl Drop for FileInputReader {
 }
 
 pub(crate) struct FileOutputEndpoint {
+    redactor: Arc<SecretRedactor>,
     file: File,
 }
 
 impl FileOutputEndpoint {
-    pub(crate) fn new(config: FileOutputConfig) -> AnyResult<Self> {
-        let file = File::create(&config.path).map_err(|e| {
-            AnyError::msg(format!(
-                "Failed to create output file '{}': {e}",
-                config.path
-            ))
-        })?;
-        Ok(Self { file })
+    pub(crate) fn new(config: FileOutputConfig, redactor: Arc<SecretRedactor>) -> AnyResult<Self> {
+        let file = File::create(&config.path)
+            .map_err(|e| {
+                AnyError::msg(format!(
+                    "Failed to create output file '{}': {e}",
+                    config.path
+                ))
+            })
+            .map_err(|e| diagnostic(e, &redactor))?;
+        Ok(Self { file, redactor })
     }
 }
 
@@ -392,9 +412,10 @@ impl OutputEndpoint for FileOutputEndpoint {
     }
 
     fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
-        self.file.write_all(buffer)?;
-        self.file.sync_all()?;
-        Ok(())
+        self.file
+            .write_all(buffer)
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| diagnostic(e.into(), &self.redactor).into())
     }
 
     fn push_key(
@@ -403,11 +424,12 @@ impl OutputEndpoint for FileOutputEndpoint {
         _val: Option<&[u8]>,
         _headers: &[(&str, Option<&[u8]>)],
     ) -> AnyResult<()> {
-        bail!(
+        Err(ConnectorDiagnostic::fixed(
             "File output transport does not support key-value pairs. \
 This output endpoint was configured with a data format that produces outputs as key-value pairs; \
-however the File transport does not support this representation."
-        );
+however the File transport does not support this representation.",
+        )
+        .into())
     }
 
     fn is_fault_tolerant(&self) -> bool {
