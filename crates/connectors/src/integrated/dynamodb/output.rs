@@ -1,3 +1,6 @@
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_types::library_error::LibraryError;
+use feldera_types::secret_redaction::SecretRedactor;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -73,7 +76,12 @@ enum WorkerResult {
     Err(anyhow::Error),
 }
 
+fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
+
 pub(crate) struct DynamoDBWorker {
+    redactor: Arc<SecretRedactor>,
     endpoint_id: EndpointId,
     endpoint_name: String,
     controller: Weak<ControllerInner>,
@@ -171,6 +179,7 @@ impl DynamoDBWorker {
             CancellationToken::new(),
             policy,
             health,
+            Arc::default(),
         )
     }
 
@@ -189,8 +198,10 @@ impl DynamoDBWorker {
         shutdown: CancellationToken,
         policy: RetryPolicy,
         health: Arc<RetryHealth>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         Self {
+            redactor,
             endpoint_id,
             endpoint_name: endpoint_name.to_string(),
             controller,
@@ -420,13 +431,13 @@ impl DynamoDBWorker {
                             self.endpoint_id,
                             &self.endpoint_name,
                             false,
-                            e,
+                            anyhow::Error::new(diagnostic(e, &self.redactor)),
                             Some("dynamodb_uniqueness_violation"),
                         );
                     } else {
                         warn!(
                             endpoint = %self.endpoint_name,
-                            "dynamodb: skipping non-unique output key: {e:#}"
+                            "dynamodb: skipping non-unique output key: {}", self.redactor.redact(&format!("{e:#}"))
                         );
                     }
                     None
@@ -490,11 +501,11 @@ impl DynamoDBWorker {
                             self.endpoint_id,
                             &self.endpoint_name,
                             false,
-                            error,
+                            anyhow::Error::new(diagnostic(error, &self.redactor)),
                             Some("dynamodb_item_too_large"),
                         );
                     } else {
-                        warn!(endpoint = %self.endpoint_name, "dynamodb: {error:#}");
+                        warn!(endpoint = %self.endpoint_name, "dynamodb: {}", self.redactor.redact(&format!("{error:#}")));
                     }
                 } else {
                     self.push_request(request, bytes)?;
@@ -559,7 +570,7 @@ impl DynamoDBWorker {
                     if let Some(error) = self.take_write_errors() {
                         warn!(
                             endpoint = %self.endpoint_name,
-                            "dynamodb: write error(s) on shutdown (data may be lost): {error:#}"
+                            "dynamodb: write error(s) on shutdown (data may be lost): {}", self.redactor.redact(&format!("{error:#}"))
                         );
                     }
                     break;
@@ -576,6 +587,7 @@ pub(crate) struct WorkerHandle {
 }
 
 pub struct DynamoDBOutputEndpoint {
+    pub(super) redactor: Arc<SecretRedactor>,
     pub(crate) endpoint_id: EndpointId,
     pub(crate) endpoint_name: String,
     pub(crate) config: DynamoDBWriterConfig,
@@ -618,6 +630,7 @@ impl DynamoDBOutputEndpoint {
         controller: Weak<ControllerInner>,
         shutdown: CancellationToken,
         is_index: bool,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<Self, ControllerError> {
         Self::new_with_metrics(
             endpoint_id,
@@ -629,6 +642,7 @@ impl DynamoDBOutputEndpoint {
             shutdown,
             is_index,
             Arc::new(DynamoDBOutputMetrics::default()),
+            redactor,
         )
     }
 
@@ -647,6 +661,7 @@ impl DynamoDBOutputEndpoint {
         shutdown: CancellationToken,
         is_index: bool,
         metrics: Arc<DynamoDBOutputMetrics>,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<Self, ControllerError> {
         let publisher = Box::new(ControllerHealthPublisher {
             controller: controller.clone(),
@@ -664,6 +679,7 @@ impl DynamoDBOutputEndpoint {
             metrics,
             RetryPolicy::new(config.max_retries),
             publisher,
+            redactor,
         )
     }
 
@@ -683,14 +699,18 @@ impl DynamoDBOutputEndpoint {
         metrics: Arc<DynamoDBOutputMetrics>,
         policy: RetryPolicy,
         publisher: Box<dyn HealthPublisher>,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<Self, ControllerError> {
-        config
-            .validate()
-            .map_err(|e| ControllerError::invalid_transport_configuration(endpoint_name, &e))?;
+        config.validate().map_err(|e| {
+            ControllerError::invalid_transport_configuration(
+                endpoint_name,
+                diagnostic(anyhow!(e), &redactor).message(),
+            )
+        })?;
 
         if !is_index || key_schema.is_none() {
             return Err(ControllerError::not_supported(
-                "DynamoDB output connector requires the view to have a unique key. Please specify the `index` property in the connector configuration. For more details, see: https://docs.feldera.com/connectors/unique_keys",
+                ConnectorDiagnostic::fixed("DynamoDB output connector requires the view to have a unique key. Please specify the `index` property in the connector configuration. For more details, see: https://docs.feldera.com/connectors/unique_keys").message(),
             ));
         }
 
@@ -724,6 +744,7 @@ impl DynamoDBOutputEndpoint {
                 shutdown.clone(),
                 policy.clone(),
                 health.clone(),
+                redactor.clone(),
             );
 
             let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(1);
@@ -736,7 +757,10 @@ impl DynamoDBOutputEndpoint {
                     ControllerError::output_transport_error(
                         endpoint_name,
                         true,
-                        anyhow!("failed to spawn worker thread: {e}"),
+                        anyhow::Error::new(diagnostic(
+                            anyhow!("failed to spawn worker thread: {e}"),
+                            &redactor,
+                        )),
                     )
                 })?;
 
@@ -748,6 +772,7 @@ impl DynamoDBOutputEndpoint {
         }
 
         Ok(Self {
+            redactor,
             endpoint_id,
             endpoint_name: endpoint_name.to_string(),
             config: config.clone(),
@@ -812,7 +837,7 @@ impl OutputConsumer for DynamoDBOutputEndpoint {
                 self.endpoint_id,
                 &self.endpoint_name,
                 true,
-                error,
+                anyhow::Error::new(diagnostic(error, &self.redactor)),
                 None,
             );
         }
@@ -886,7 +911,7 @@ impl OutputConsumer for DynamoDBOutputEndpoint {
                         self.endpoint_id,
                         &self.endpoint_name,
                         false,
-                        error,
+                        anyhow::Error::new(diagnostic(error, &self.redactor)),
                         None,
                     );
                 }
@@ -898,12 +923,8 @@ impl OutputConsumer for DynamoDBOutputEndpoint {
     }
 }
 
-impl Encoder for DynamoDBOutputEndpoint {
-    fn consumer(&mut self) -> &mut dyn OutputConsumer {
-        self
-    }
-
-    fn encode(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
+impl DynamoDBOutputEndpoint {
+    fn encode_inner(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
         let _span = info_span!(
             "dynamodb_output",
             endpoint = &*self.endpoint_name,
@@ -945,6 +966,17 @@ impl Encoder for DynamoDBOutputEndpoint {
         }
 
         Ok(())
+    }
+}
+
+impl Encoder for DynamoDBOutputEndpoint {
+    fn consumer(&mut self) -> &mut dyn OutputConsumer {
+        self
+    }
+
+    fn encode(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
+        self.encode_inner(batch)
+            .map_err(|e| diagnostic(e, &self.redactor).into())
     }
 }
 

@@ -1,3 +1,11 @@
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_types::library_error::LibraryError;
+use feldera_types::secret_redaction::SecretRedactor;
+
+fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
+
 mod input;
 mod output;
 

@@ -8,12 +8,15 @@ use anyhow::{Result as AnyResult, bail};
 use async_channel::{Receiver, SendError, Sender, bounded, unbounded};
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, list_objects_v2::ListObjectsV2Error};
 use chrono::{DateTime, Utc};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::{
     PipelineState,
     format::BufferSize,
     transport::{Resume, Watermark, parse_resume_info},
 };
 use feldera_storage::tokio::TOKIO;
+use feldera_types::library_error::LibraryError;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::s3::S3InputConfig;
 use feldera_types::{config::FtModel, program_schema::Relation};
 use futures::future::join_all;
@@ -45,12 +48,25 @@ fn retry_backoff(retries: u32) -> Duration {
 /// written as part of step metadata.
 const OBJECT_QUEUE_LEN: usize = 8;
 
+fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
+
 pub struct S3InputEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: Arc<S3InputConfig>,
 }
 
 impl S3InputEndpoint {
-    pub fn new(config: S3InputConfig) -> AnyResult<Self> {
+    pub fn new(config: S3InputConfig, redactor: Arc<SecretRedactor>) -> AnyResult<Self> {
+        Self::validate(&config).map_err(|e| diagnostic(e, &redactor))?;
+        Ok(Self {
+            config: Arc::new(config),
+            redactor,
+        })
+    }
+
+    fn validate(config: &S3InputConfig) -> AnyResult<()> {
         if !config.no_sign_request {
             match (&config.aws_access_key_id, &config.aws_secret_access_key) {
                 (None, None) => {
@@ -84,9 +100,7 @@ impl S3InputEndpoint {
             );
         }
 
-        Ok(Self {
-            config: Arc::new(config),
-        })
+        Ok(())
     }
 }
 
@@ -246,12 +260,10 @@ impl TransportInputEndpoint for S3InputEndpoint {
         _schema: Relation,
         seek: Option<serde_json::Value>,
     ) -> anyhow::Result<Box<dyn crate::InputReader>> {
-        Ok(Box::new(S3InputReader::new(
-            &self.config,
-            consumer,
-            parser,
-            seek,
-        )?))
+        Ok(Box::new(
+            S3InputReader::new(&self.config, consumer, parser, seek, self.redactor.clone())
+                .map_err(|e| diagnostic(e, &self.redactor))?,
+        ))
     }
 }
 
@@ -385,6 +397,7 @@ impl S3InputReader {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         seek: Option<serde_json::Value>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<S3InputReader> {
         let resume_info = if let Some(resume_info) = seek {
             Some(parse_resume_info::<Metadata>(&resume_info)?)
@@ -402,6 +415,7 @@ impl S3InputReader {
             parser,
             client,
             resume_info,
+            redactor,
         ))
     }
 
@@ -411,6 +425,7 @@ impl S3InputReader {
         parser: Box<dyn Parser>,
         s3_client: Arc<dyn S3Api>,
         resume_info: Option<Metadata>,
+        redactor: Arc<SecretRedactor>,
     ) -> S3InputReader {
         let (sender, receiver) = unbounded();
         thread::Builder::new()
@@ -427,6 +442,7 @@ impl S3InputReader {
                             parser,
                             receiver,
                             resume_info,
+                            redactor,
                         )
                         .instrument(span)
                         .await;
@@ -444,6 +460,7 @@ impl S3InputReader {
         parser: Box<dyn Parser>,
         command_receiver: Receiver<InputReaderCommand>,
         resume_info: Option<Metadata>,
+        redactor: Arc<SecretRedactor>,
     ) -> anyhow::Result<()> {
         let mut command_receiver = BufferedReceiver::new(command_receiver);
         let mut partially_processed_keys = PartiallyProcessedKeys::new();
@@ -457,6 +474,7 @@ impl S3InputReader {
         let config_clone = config.clone();
         let client_clone = client.clone();
         let consumer_clone = consumer.clone();
+        let list_redactor = redactor.clone();
 
         let partially_processed_keys_clone = partially_processed_keys.clone();
 
@@ -478,15 +496,24 @@ impl S3InputReader {
                         match result {
                             Ok(ret) => ret,
                             Err(e) => {
-                                error!("Could not fetch object keys (Error: {e:?}).");
+                                error!(
+                                    "Could not fetch object keys (Error: {}).",
+                                    list_redactor.redact(&format!("{e:?}"))
+                                );
                                 match e.downcast_ref::<ListObjectsV2Error>() {
                                     // We consider a missing bucket a fatal error
-                                    Some(ListObjectsV2Error::NoSuchBucket(_)) => {
-                                        consumer_clone.error(true, e, None)
-                                    }
-                                    _ => consumer_clone.error(
+                                    Some(ListObjectsV2Error::NoSuchBucket(_)) => consumer_clone
+                                        .report_diagnostic(
+                                            true,
+                                            diagnostic(e, &list_redactor),
+                                            None,
+                                        ),
+                                    _ => consumer_clone.report_diagnostic(
                                         false,
-                                        anyhow!("error retrieving object list: {e:?}"),
+                                        diagnostic(
+                                            anyhow!("error retrieving object list: {e:?}"),
+                                            &list_redactor,
+                                        ),
                                         None,
                                     ),
                                 }
@@ -529,6 +556,7 @@ impl S3InputReader {
             let bucket_name = bucket_name.clone();
             let mut parser = parser.fork();
             let consumer = consumer.clone();
+            let redactor = redactor.clone();
             let queue = queue.clone();
             let mut status_receiver = status_receiver.clone();
             let partially_processed_keys = partially_processed_keys.clone();
@@ -549,9 +577,12 @@ impl S3InputReader {
                             let Some(partially_processed_key) =
                                 partially_processed_keys.get_key(key_index).await
                             else {
-                                consumer.error(
+                                consumer.report_diagnostic(
                                     true,
-                                    anyhow!("internal error: invalid key index {key_index}"),
+                                    diagnostic(
+                                        anyhow!("internal error: invalid key index {key_index}"),
+                                        &redactor,
+                                    ),
                                     Some("s3-key"),
                                 );
                                 continue;
@@ -640,11 +671,14 @@ impl S3InputReader {
                                         {
                                             Ok(obj) => object = Some(obj),
                                             Err(e) => {
-                                                consumer.error(
+                                                consumer.report_diagnostic(
                                                     false,
-                                                    anyhow!(
-                                                        "could not fetch object '{}': {e:?}",
-                                                        partially_processed_key.key
+                                                    diagnostic(
+                                                        anyhow!(
+                                                            "could not fetch object '{}': {e:?}",
+                                                            partially_processed_key.key
+                                                        ),
+                                                        &redactor,
                                                     ),
                                                     Some("s3-obj-fetch"),
                                                 );
@@ -668,17 +702,18 @@ impl S3InputReader {
                                             let error_offset =
                                                 latest_start_offset + latest_buf.len() as u64;
                                             tracing::warn!(
-                                                "error reading object '{}' at offset '{error_offset}': {e:?}; retrying: ({reading_errors}/{max_retries})",
-                                                &partially_processed_key.key
+                                                "error reading object '{}' at offset '{error_offset}': {}; retrying: ({reading_errors}/{max_retries})",
+                                                &partially_processed_key.key,
+                                                redactor.redact(&format!("{e:?}"))
                                             );
 
                                             if reading_errors > max_retries {
-                                                consumer.error(
+                                                consumer.report_diagnostic(
                                                     false,
-                                                    anyhow!(
+                                                    diagnostic(anyhow!(
                                                         "error reading object '{}' at offset '{error_offset}': {e:?}; max retries '{max_retries}' exceeded, this object is partially processed",
                                                         partially_processed_key.key,
-                                                    ),
+                                                    ), &redactor),
                                                     Some("s3-obj-read"),
                                                 );
 
@@ -707,13 +742,13 @@ impl S3InputReader {
                                             if reconnected {
                                                 let min = latest_len.min(bytes.len());
                                                 if latest_buf[..min] != bytes[..min] {
-                                                    consumer.error(
+                                                    consumer.report_diagnostic(
                                                             false,
-                                                            anyhow!(
+                                                            diagnostic(anyhow!(
                                                                 "error when reading object after prior failure; object '{}': bytes at offset `{latest_start_offset}..{}` do not match after reconnection; did the object change?",
                                                                 partially_processed_key.key,
                                                                 latest_start_offset + min as u64
-                                                            ),
+                                                            ), &redactor),
                                                             Some("s3-obj-read"),
                                                         );
 
@@ -863,7 +898,9 @@ impl S3InputReader {
                         if let Some(hasher) = hasher.as_mut() {
                             prefix.hash(hasher);
                         }
-                        consumer.check_flush(prefix.flush());
+                        if let Err(error) = prefix.flush() {
+                            consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
+                        }
                         watermarks.push(Watermark::new(timestamp, None));
 
                         if buffer.is_empty() {
@@ -953,7 +990,7 @@ fn to_s3_config(config: &Arc<S3InputConfig>) -> aws_sdk_s3::Config {
     {
         let credentials = aws_sdk_s3::config::Credentials::new(
             access_key,
-            secret_key,
+            secret_key.expose_secret(),
             None,
             None,
             "credential-provider",
@@ -1135,6 +1172,7 @@ pub mod test {
             endpoint_parser,
             Arc::new(mock),
             None,
+            Arc::default(),
         ));
         Setup {
             reader,
@@ -1399,6 +1437,7 @@ pub mod test {
                 Box::new(parser),
                 receiver,
                 None,
+                Arc::default(),
             ));
 
             reader.extend();

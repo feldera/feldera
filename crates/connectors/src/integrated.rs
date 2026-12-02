@@ -114,6 +114,7 @@ pub fn create_integrated_output_endpoint(
             controller,
             shutdown,
             is_index,
+            redactor.clone(),
         )?),
         transport => {
             return Err(ControllerError::unknown_output_transport(

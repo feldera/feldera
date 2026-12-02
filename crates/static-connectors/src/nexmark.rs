@@ -4,6 +4,10 @@
 //! [`InputTransportFactory`], through which
 //! the shared transport factory builds its endpoints.
 
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_types::library_error::LibraryError;
+use feldera_types::secret_redaction::SecretRedactor;
+
 use chrono::{DateTime, Utc};
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{InputReaderCommand, Resume, Watermark, parse_resume_info};
@@ -37,13 +41,18 @@ use serde::{Deserialize, Serialize};
 
 use feldera_adapterlib::transport::InputCommandReceiver;
 
+fn diagnostic(error: &LibraryError, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(error, redactor)
+}
+
 pub(crate) struct NexmarkEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: NexmarkInputConfig,
 }
 
 impl NexmarkEndpoint {
-    pub(crate) fn new(config: NexmarkInputConfig) -> Self {
-        Self { config }
+    pub(crate) fn new(config: NexmarkInputConfig, redactor: Arc<SecretRedactor>) -> Self {
+        Self { config, redactor }
     }
 }
 
@@ -61,12 +70,16 @@ impl TransportInputEndpoint for NexmarkEndpoint {
         _schema: Relation,
         resume_info: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(InputGenerator::new(
-            &self.config,
-            consumer,
-            parser,
-            resume_info,
-        )?))
+        Ok(Box::new(
+            InputGenerator::new(
+                &self.config,
+                consumer,
+                parser,
+                resume_info,
+                self.redactor.clone(),
+            )
+            .map_err(|e| diagnostic(&LibraryError::from(e), &self.redactor))?,
+        ))
     }
 }
 
@@ -82,6 +95,7 @@ impl InputGenerator {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         resume_info: Option<serde_json::Value>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         let resume_info = if config.table != NexmarkTable::Bid {
             None
@@ -98,7 +112,7 @@ impl InputGenerator {
         });
         drop(guard);
 
-        inner.configure(config, consumer.clone(), parser, resume_info)?;
+        inner.configure(config, consumer.clone(), parser, resume_info, redactor)?;
 
         Ok(Self {
             table: config.table,
@@ -155,6 +169,8 @@ struct Metadata {
 
 static INNER: Mutex<Weak<Inner>> = Mutex::new(Weak::new());
 
+type TableConsumer = (Box<dyn InputConsumer>, Arc<SecretRedactor>);
+
 struct InnerInit {
     /// Options, which can be set from any of the tables but only from one of them.
     options: Option<NexmarkInputOptions>,
@@ -163,7 +179,7 @@ struct InnerInit {
     parsers: EnumMap<NexmarkTable, Option<Box<dyn Parser>>>,
 
     /// The per-table consumers.
-    consumers: EnumMap<NexmarkTable, Option<Box<dyn InputConsumer>>>,
+    consumers: EnumMap<NexmarkTable, Option<TableConsumer>>,
 
     command_receiver: UnboundedReceiver<InputReaderCommand>,
 }
@@ -182,6 +198,7 @@ impl InnerInit {
         config: &NexmarkInputConfig,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<()> {
         if self.parsers[config.table].is_some() {
             return Err(anyhow!(
@@ -190,7 +207,7 @@ impl InnerInit {
             ));
         }
         self.parsers[config.table] = Some(parser);
-        self.consumers[config.table] = Some(consumer);
+        self.consumers[config.table] = Some((consumer, redactor));
 
         if config.options.is_some() {
             if self.options.is_some() {
@@ -230,8 +247,9 @@ impl InnerInit {
                         command_receiver,
                         resume_info,
                     ) {
-                        for consumer in consumers.values() {
-                            consumer.error(true, anyhow!("{error}"), None);
+                        let error = LibraryError::from(error);
+                        for (consumer, redactor) in consumers.values() {
+                            consumer.report_diagnostic(true, diagnostic(&error, redactor), None);
                         }
                     }
                 }
@@ -264,6 +282,7 @@ impl Inner {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         resume_info: Option<Metadata>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<()> {
         let mut status = self.status.lock().unwrap();
         match &mut *status {
@@ -272,7 +291,7 @@ impl Inner {
                 config.table
             )),
             InnerStatus::Initializing(init) => {
-                init.configure(config, consumer, parser)?;
+                init.configure(config, consumer, parser, redactor)?;
                 if init.fully_configured() {
                     let InnerStatus::Initializing(init) =
                         mem::replace(&mut *status, InnerStatus::Running)
@@ -298,11 +317,13 @@ fn make_csv_writer(inner: Vec<u8>) -> CsvWriter<Cursor<Vec<u8>>> {
 fn worker_thread(
     options: NexmarkInputOptions,
     parsers: EnumMap<NexmarkTable, Box<dyn Parser>>,
-    consumers: EnumMap<NexmarkTable, Box<dyn InputConsumer>>,
+    consumers: EnumMap<NexmarkTable, TableConsumer>,
     command_receiver: UnboundedReceiver<InputReaderCommand>,
     resume_info: Option<Metadata>,
 ) -> AnyResult<()> {
     let mut command_receiver = InputCommandReceiver::<Metadata, ()>::new(command_receiver);
+
+    let (bid_consumer, redactor) = &consumers[NexmarkTable::Bid];
 
     // Start all the generator threads.
     let barrier = Arc::new(Barrier::new(options.threads + 1));
@@ -312,7 +333,7 @@ fn worker_thread(
         .map(|index| {
             let options = options.clone();
             let parsers = EnumMap::from_fn(|table| parsers[table].fork());
-            let consumer = consumers[NexmarkTable::Bid].clone();
+            let consumer = bid_consumer.clone();
             let queue = queue.clone();
             let barrier = barrier.clone();
             let bcast_receiver = bcast_sender.subscribe();
@@ -348,9 +369,15 @@ fn worker_thread(
         for (_events, mut buffer, _timestamp) in queue.lock().unwrap().drain(..) {
             total += buffer.len();
             buffer.hash(&mut hasher);
-            consumers[NexmarkTable::Bid].check_flush(buffer.flush());
+            if let Err(error) = buffer.flush() {
+                bid_consumer.report_diagnostic(
+                    true,
+                    diagnostic(&LibraryError::from(error), redactor),
+                    None,
+                );
+            }
         }
-        consumers[NexmarkTable::Bid].replayed(total, hasher.finish());
+        bid_consumer.replayed(total, hasher.finish());
         next_event_id = event_ids.end;
     }
 
@@ -371,7 +398,7 @@ fn worker_thread(
             Some(InputReaderCommand::Pause) => running = false,
             Some(InputReaderCommand::Queue { .. }) => {
                 let mut total = BufferSize::empty();
-                let mut hasher = consumers[NexmarkTable::Bid].hasher();
+                let mut hasher = bid_consumer.hasher();
                 let n = options.max_step_size_per_thread as usize * options.threads;
                 let mut events: Option<Range<u64>> = None;
                 let mut watermarks = Vec::new();
@@ -392,7 +419,13 @@ fn worker_thread(
                         if let Some(hasher) = hasher.as_mut() {
                             buffer.hash(hasher);
                         }
-                        consumers[NexmarkTable::Bid].check_flush(buffer.flush());
+                        if let Err(error) = buffer.flush() {
+                            bid_consumer.report_diagnostic(
+                                true,
+                                diagnostic(&LibraryError::from(error), redactor),
+                                None,
+                            );
+                        }
                     }
                 }
                 let resume = Resume::new_metadata_only(
@@ -402,7 +435,7 @@ fn worker_thread(
                     .unwrap(),
                     hasher.map(|h| h.finish()),
                 );
-                consumers[NexmarkTable::Bid].extended(total, Some(resume), watermarks);
+                bid_consumer.extended(total, Some(resume), watermarks);
             }
             Some(InputReaderCommand::Disconnect) => break,
             None => (),
@@ -416,7 +449,7 @@ fn worker_thread(
                 barrier.wait();
             } else if !eoi {
                 eoi = true;
-                for consumer in consumers.values() {
+                for (consumer, _) in consumers.values() {
                     consumer.eoi();
                 }
             }
@@ -497,10 +530,11 @@ impl InputTransportFactory for NexmarkFactory {
     fn endpoint(
         &self,
         config: &TransportConfig,
+        redactor: Arc<SecretRedactor>,
     ) -> Option<AnyResult<Box<dyn TransportInputEndpoint>>> {
         match config {
             TransportConfig::Nexmark(config) => {
-                Some(Ok(Box::new(NexmarkEndpoint::new(config.clone()))))
+                Some(Ok(Box::new(NexmarkEndpoint::new(config.clone(), redactor))))
             }
             _ => None,
         }
@@ -572,10 +606,13 @@ mod tests {
                 let errors = errors.clone();
                 move |fatal, error| errors.lock().unwrap().push((fatal, error.to_string()))
             })));
-            NexmarkEndpoint::new(NexmarkInputConfig {
-                table,
-                options: None,
-            })
+            NexmarkEndpoint::new(
+                NexmarkInputConfig {
+                    table,
+                    options: None,
+                },
+                Arc::default(),
+            )
             .open(
                 Box::new(consumer),
                 Box::new(UnusedParser),
