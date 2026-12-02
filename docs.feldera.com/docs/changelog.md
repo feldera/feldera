@@ -10,6 +10,14 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): a map key can no longer be `NULL`, as
+  announced by the deprecation in v0.396.0.  A `MAP` constructor such as
+  `MAP[k, v]`, or a `MAP(sub-query)`, with a `NULL` key now causes a
+  runtime error, and a program with a map literal whose key is `NULL`,
+  such as `MAP[CAST(NULL AS VARCHAR), 1]`, fails to compile.  Before, the
+  map stored the `NULL` key, which a lookup such as `m[NULL]` did not
+  return, and which the JSON and Arrow output formats do not support.
+
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
   compiler server images move from Ubuntu to Wolfi base images.
   - The API server and Kubernetes runner images have no shell and run as user

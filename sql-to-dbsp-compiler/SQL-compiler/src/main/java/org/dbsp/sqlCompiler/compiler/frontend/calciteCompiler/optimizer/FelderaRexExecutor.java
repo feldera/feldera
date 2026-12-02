@@ -61,6 +61,18 @@ public class FelderaRexExecutor extends RexExecutorImpl {
                 && (from == SqlTypeName.DECIMAL || SqlTypeName.APPROX_TYPES.contains(from));
     }
 
+    /** True for a MAP constructor with a key that may be NULL: Calcite builds a map with
+     * a NULL key, where Feldera reports a runtime error */
+    static boolean mapKeyMayBeNull(RexCall call) {
+        if (call.getKind() != SqlKind.MAP_VALUE_CONSTRUCTOR)
+            return false;
+        List<RexNode> operands = call.getOperands();
+        for (int i = 0; i < operands.size(); i += 2)
+            if (operands.get(i).getType().isNullable())
+                return true;
+        return false;
+    }
+
     /** True if Calcite evaluates the call differently from Feldera, given the values of its operands */
     static boolean callNotEvaluated(RexCall call) {
         if (notEvaluated(call.getType().getSqlTypeName()))
@@ -84,7 +96,7 @@ public class FelderaRexExecutor extends RexExecutorImpl {
             if (SqlTypeName.APPROX_TYPES.contains(operandType))
                 return true;
         }
-        return castNotEvaluated(call);
+        return castNotEvaluated(call) || mapKeyMayBeNull(call);
     }
 
     /** True if Calcite evaluates the expression and all its sub-expressions as Feldera does */
