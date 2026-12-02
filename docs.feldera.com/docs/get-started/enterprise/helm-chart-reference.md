@@ -288,7 +288,9 @@ The coordinator and the hosts of a multihost pipeline connect to each other on p
 | The pods of the same pipeline | 8080 and 9000 |
 | The rules in `pipeline.networkPolicy.extraIngress` | As the rules give |
 
-Egress is not limited. The isolation needs a network plugin that enforces NetworkPolicy.
+The isolation needs a network plugin that enforces NetworkPolicy.
+
+The policy does not limit egress. A network plugin that denies traffic by default, such as the AWS VPC CNI in strict mode, also needs a policy that admits the pipeline's egress, for example to DNS, to the compiler server and to the connectors.
 
 The runner creates the policy when the pipeline starts and deletes it when the pipeline stops. For a pipeline that was already running, it creates or replaces the policy at its next check. This also applies a changed template, because a change to `pipeline.networkPolicy` restarts the runner.
 
