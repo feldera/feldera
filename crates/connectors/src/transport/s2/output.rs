@@ -1,7 +1,9 @@
+use super::{diagnostic, log_diagnostic};
 use anyhow::{Context, Error as AnyError, Result as AnyResult, anyhow};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputEndpoint, OutputEndpointCallbacks};
 use feldera_storage::tokio::TOKIO;
-use feldera_types::transport::s2::S2OutputConfig;
+use feldera_types::{secret_redaction::SecretRedactor, transport::s2::S2OutputConfig};
 use s2_sdk::{
     S2, S2Stream,
     types::{
@@ -16,11 +18,12 @@ use tracing::{Instrument, error, info_span, span::EnteredSpan};
 
 pub struct S2OutputEndpoint {
     config: S2OutputConfig,
+    redactor: Arc<SecretRedactor>,
     s2_stream: Arc<S2Stream>,
 }
 
 impl S2OutputEndpoint {
-    pub fn new(config: S2OutputConfig) -> Result<Self, AnyError> {
+    pub fn new(config: S2OutputConfig, redactor: Arc<SecretRedactor>) -> Result<Self, AnyError> {
         let s2_stream = TOKIO
             .block_on(
                 async {
@@ -29,10 +32,11 @@ impl S2OutputEndpoint {
                         .with_min_base_delay(Duration::from_millis(100))
                         .with_max_base_delay(Duration::from_secs(10));
 
-                    let mut s2_config = S2Config::new(config.auth_token.expose_secret().to_string())
-                        .with_connection_timeout(Duration::from_secs(10))
-                        .with_request_timeout(Duration::from_secs(30))
-                        .with_retry(retry_config);
+                    let mut s2_config =
+                        S2Config::new(config.auth_token.expose_secret().to_string())
+                            .with_connection_timeout(Duration::from_secs(10))
+                            .with_request_timeout(Duration::from_secs(30))
+                            .with_retry(retry_config);
 
                     if let Some(ref endpoint) = config.endpoint {
                         let endpoints = S2Endpoints::new(
@@ -50,20 +54,26 @@ impl S2OutputEndpoint {
                 }
                 .instrument(info_span!(
                     "s2_output_init",
-                    basin = %config.basin,
-                    stream = %config.stream,
+                    basin = %redactor.redact(&config.basin),
+                    stream = %redactor.redact(&config.stream),
                 )),
             )
             .map_err(|e| {
-                error!(basin = %config.basin, stream = %config.stream, "S2 output init failed: {e:#}");
-                e.context(format!(
+                error!(
+                    basin = %redactor.redact(&config.basin),
+                    stream = %redactor.redact(&config.stream),
+                    "S2 output init failed: {}", log_diagnostic(&e, &redactor)
+                );
+                let error = e.context(format!(
                     "S2 output initialization failed for stream '{}' in basin '{}'",
                     config.stream, config.basin,
-                ))
+                ));
+                AnyError::new(diagnostic(error, &redactor))
             })?;
 
         Ok(Self {
             config,
+            redactor,
             s2_stream: Arc::new(s2_stream),
         })
     }
@@ -71,25 +81,13 @@ impl S2OutputEndpoint {
     fn span(&self) -> EnteredSpan {
         info_span!(
             "s2_output",
-            basin = %self.config.basin,
-            stream = %self.config.stream,
+            basin = %self.redactor.redact(&self.config.basin),
+            stream = %self.redactor.redact(&self.config.stream),
         )
         .entered()
     }
-}
 
-impl OutputEndpoint for S2OutputEndpoint {
-    fn connect(&mut self, _callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()> {
-        Ok(())
-    }
-
-    fn max_buffer_size_bytes(&self) -> usize {
-        // S2 enforces a 1MB metered size limit per AppendRecordBatch.
-        // Use a conservative limit to leave room for framing overhead.
-        1_000_000
-    }
-
-    fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
+    fn append_buffer(&self, buffer: &[u8]) -> AnyResult<()> {
         // TODO: each batch is appended and awaited synchronously (one round-trip
         // per batch). For higher throughput, pipeline appends and drain acks at
         // flush/disconnect. Not a correctness issue for the non-FT output path.
@@ -124,10 +122,29 @@ impl OutputEndpoint for S2OutputEndpoint {
                 }
                 Ok::<_, AnyError>(())
             })
-            .map_err(|e| {
-                error!("S2 push_buffer failed: {e:#}");
-                e
+            .inspect_err(|e| {
+                error!(
+                    "S2 push_buffer failed: {}",
+                    log_diagnostic(e, &self.redactor)
+                );
             })
+    }
+}
+
+impl OutputEndpoint for S2OutputEndpoint {
+    fn connect(&mut self, _callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()> {
+        Ok(())
+    }
+
+    fn max_buffer_size_bytes(&self) -> usize {
+        // S2 enforces a 1MB metered size limit per AppendRecordBatch.
+        // Use a conservative limit to leave room for framing overhead.
+        1_000_000
+    }
+
+    fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
+        self.append_buffer(buffer)
+            .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))
     }
 
     fn push_key(
@@ -136,7 +153,9 @@ impl OutputEndpoint for S2OutputEndpoint {
         _val: Option<&[u8]>,
         _headers: &[(&str, Option<&[u8]>)],
     ) -> AnyResult<()> {
-        anyhow::bail!("s2: push_key is not supported; S2 is not a key-value store")
+        Err(AnyError::new(ConnectorDiagnostic::fixed(
+            "s2: push_key is not supported; S2 is not a key-value store",
+        )))
     }
 
     fn is_fault_tolerant(&self) -> bool {

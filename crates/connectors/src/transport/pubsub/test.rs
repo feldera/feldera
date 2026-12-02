@@ -1,16 +1,10 @@
 use crate::test::{
     engine_test, init_test_logger, input_pipeline, published_schema, relations, render, rows,
 };
-#[cfg(feature = "pubsub-gcp-test")]
-use crate::test::{engine_test, init_test_logger, input_pipeline, published_schema, rows};
 use arrow::array::AsArray;
 use feldera_adapterlib::test::{
     ConnectorTestEngine, InputOptions, TestCollection, Updates, wait_for_rows,
 };
-#[cfg(feature = "pubsub-gcp-test")]
-use feldera_adapterlib::test::{ConnectorTestEngine, InputOptions, Updates};
-#[cfg(feature = "pubsub-gcp-test")]
-use feldera_storage::tokio::TOKIO;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::program_schema::Relation;
 use google_cloud_gax::conn::Environment;
@@ -21,11 +15,7 @@ use google_cloud_pubsub::{
     subscription::SubscriptionConfig,
     topic::Topic,
 };
-#[cfg(feature = "pubsub-gcp-test")]
 use proptest::prelude::*;
-use proptest::prelude::*;
-#[cfg(feature = "pubsub-gcp-test")]
-use serde_json::json;
 use serde_json::{Map, json};
 use std::{
     collections::HashMap,
@@ -34,11 +24,34 @@ use std::{
     thread::sleep,
     time::Duration,
 };
-#[cfg(feature = "pubsub-gcp-test")]
-use tracing::info;
 use tracing::info;
 
 pub(super) static EMULATOR_PROJECT_ID: &str = "feldera-test";
+
+/// The credentials parser echoes a JSON number when it expects an object.
+#[test]
+fn open_redacts_invalid_credentials() {
+    use super::PubSubInputEndpoint;
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+    use feldera_types::secret_redaction::SecretRedactor;
+    use std::sync::Arc;
+
+    let value = "9876543210";
+    let reference = "${secret:kubernetes:pubsub/credentials}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, value);
+    let config =
+        serde_json::from_value(json!({"subscription": "orders", "credentials": value})).unwrap();
+    let endpoint = PubSubInputEndpoint::new(config, redactor).unwrap();
+    let error = crate::transport::tests::input_open_error(&endpoint);
+    let diagnostic = error.downcast_ref::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!(
+            "error parsing credentials: invalid type: integer `{reference}`, expected struct CredentialsFile at line 1 column 10"
+        )
+    );
+}
 
 /// The table that the cases read into, with the columns of [`relations::basic`].
 pub fn relation() -> Relation {
