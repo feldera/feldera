@@ -13082,3 +13082,30 @@ pub fn multihost_keeps_two_checkpoints_until_complete(engine: &dyn PipelineTestE
     .expect("the host kept its older checkpoint");
     controller.stop().unwrap();
 }
+
+/// An exactly-once sink must not use the output buffer (issue #8145), and
+/// other sinks keep their output buffer configuration.
+#[test]
+fn exactly_once_sink_ignores_output_buffer() {
+    use super::exactly_once_output_buffer_config;
+    use feldera_types::config::OutputBufferConfig;
+
+    let buffered: OutputBufferConfig = serde_json::from_value(serde_json::json!({
+        "enable_output_buffer": true,
+        "max_output_buffer_time_millis": 10_000,
+        "max_output_buffer_size_records": 100,
+    }))
+    .unwrap();
+
+    let exactly_once = exactly_once_output_buffer_config("sink", &buffered, true);
+    assert!(!exactly_once.enable_output_buffer);
+    assert_eq!(
+        exactly_once.max_output_buffer_size_records,
+        buffered.max_output_buffer_size_records
+    );
+
+    assert_eq!(
+        exactly_once_output_buffer_config("sink", &buffered, false),
+        buffered
+    );
+}

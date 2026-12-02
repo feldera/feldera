@@ -7731,6 +7731,31 @@ impl OutputEndpoints {
     }
 }
 
+/// Returns the output buffer configuration to use for an output endpoint.
+///
+/// An exactly-once sink drops a batch whose transaction it already wrote, so
+/// each batch must hold the same transactions on every run. The output buffer
+/// flushes on a timer and a size limit, so a replay can join transactions in a
+/// different way, and the sink then writes rows two times and loses deletes
+/// (see issue #8145). Thus, for `exactly_once_sink`, this turns the buffer off.
+fn exactly_once_output_buffer_config(
+    endpoint_name: &str,
+    config: &OutputBufferConfig,
+    exactly_once_sink: bool,
+) -> OutputBufferConfig {
+    if exactly_once_sink && config.enable_output_buffer {
+        warn!(
+            "{endpoint_name}: 'enable_output_buffer' is ignored because the connector gives exactly-once output, which the output buffer does not support"
+        );
+        OutputBufferConfig {
+            enable_output_buffer: false,
+            ..config.clone()
+        }
+    } else {
+        config.clone()
+    }
+}
+
 /// Buffer used by the output endpoint thread to accumulate outputs.
 struct OutputBuffer {
     #[allow(unused)]
@@ -9575,6 +9600,13 @@ impl ControllerInner {
             ));
         }
 
+        let output_buffer_config = exactly_once_output_buffer_config(
+            endpoint_name,
+            &endpoint_config.connector_config.output_buffer_config,
+            self.fault_tolerance == Some(FtModel::ExactlyOnce)
+                && endpoint.as_ref().is_some_and(|e| e.is_fault_tolerant()),
+        );
+
         // Create output pipeline, consisting of an encoder, output probe and
         // transport endpoint; run the pipeline in a separate thread.
         //
@@ -9897,10 +9929,6 @@ impl ControllerInner {
         guard.commit();
 
         let endpoint_name_string = endpoint_name.to_string();
-        let output_buffer_config = endpoint_config
-            .connector_config
-            .output_buffer_config
-            .clone();
 
         // Thread to run the output pipeline. We run it as an aux thread of the engine, so that it
         // can use the storage backend to maintain the output buffer.
