@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from feldera.testutils import suite_tag
 
@@ -558,14 +558,53 @@ class DeltaTestLocation:
         """Return True when a fully placed fixture tree is present here.
 
         A half-placed tree lacks the ``READY_MARKER`` and so reads as absent.
+        A tree that lost a file its log names (for example to a bucket
+        lifecycle rule) also reads as absent, so that it is rebuilt.
         """
         if self.local_dir is not None:
-            return (self.local_dir / self.READY_MARKER).is_file()
+            if not (self.local_dir / self.READY_MARKER).is_file():
+                return False
+        else:
+            import pyarrow.fs as pafs
+
+            marker = f"{self.root_path}/{self.READY_MARKER}"
+            if self._filesystem().get_file_info(marker).type != pafs.FileType.File:
+                return False
+
+        missing = self.missing_files()
+        if missing:
+            logging.warning(
+                "Delta fixture at %s is missing %d file(s) its log names, e.g. %s",
+                self.uri,
+                len(missing),
+                sorted(missing)[0],
+            )
+        return not missing
+
+    def _tree_files(self) -> set[str]:
+        """Paths of all files here, relative to the table root."""
+        if self.local_dir is not None:
+            return {
+                path.relative_to(self.local_dir).as_posix()
+                for path in self.local_dir.rglob("*")
+                if path.is_file()
+            }
 
         import pyarrow.fs as pafs
 
-        info = self._filesystem().get_file_info(f"{self.root_path}/{self.READY_MARKER}")
-        return info.type == pafs.FileType.File
+        infos = self._filesystem().get_file_info(
+            pafs.FileSelector(self.root_path, recursive=True, allow_not_found=True)
+        )
+        return {
+            info.path[len(self.root_path) + 1 :]
+            for info in infos
+            if info.type == pafs.FileType.File
+        }
+
+    def missing_files(self) -> set[str]:
+        """Files the Delta log here names that are not here."""
+        logs = [self._read_text(path) for path in self.log_json_paths()]
+        return _files_named_by_delta_log(logs) - self._tree_files()
 
     def _place_tree(self, staging: pathlib.Path) -> None:
         """Copy a locally-built Delta table tree to where this location stores
@@ -797,6 +836,55 @@ class IcebergTestLocation:
             self.cleanup_dir = None
 
 
+def _files_named_by_delta_log(logs: Iterable[str]) -> set[str]:
+    """Files, relative to the table root, that the Delta log commits in
+    ``logs`` (JSON text) name.
+
+    Follow and CDC reads open the files of every commit, so this takes the
+    ``add``, ``remove`` and ``cdc`` actions of all commits, not only the files
+    of the latest snapshot, plus their deletion vector files.
+    """
+    named = set()
+    for text in logs:
+        for line in text.splitlines():
+            action = json.loads(line)
+            for kind in ("add", "remove", "cdc"):
+                file = action.get(kind)
+                if file is None:
+                    continue
+                if "://" not in file["path"]:
+                    named.add(unquote(file["path"]))
+                vector = file.get("deletionVector")
+                if vector is not None and vector["storageType"] == "u":
+                    named.add(_deletion_vector_file(vector["pathOrInlineDv"]))
+    return named
+
+
+# Alphabet of Z85, the base-85 encoding the Delta protocol uses for the UUID of
+# a deletion vector file.
+_Z85_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+
+
+def _z85_decode(text: str) -> bytes:
+    """Decode Z85 text (a multiple of 5 characters) to bytes."""
+    out = bytearray()
+    for i in range(0, len(text), 5):
+        value = 0
+        for char in text[i : i + 5]:
+            value = value * 85 + _Z85_ALPHABET.index(char)
+        out += value.to_bytes(4, "big")
+    return bytes(out)
+
+
+def _deletion_vector_file(path_or_inline_dv: str) -> str:
+    """Path, relative to the table root, of a deletion vector file stored with
+    ``storageType`` ``u``: an optional random prefix, then a Z85-encoded UUID
+    in the last 20 characters."""
+    prefix, encoded = path_or_inline_dv[:-20], path_or_inline_dv[-20:]
+    name = f"deletion_vector_{uuid.UUID(bytes=_z85_decode(encoded))}.bin"
+    return f"{prefix}/{name}" if prefix else name
+
+
 @contextlib.contextmanager
 def _fixture_build_lock(key: str) -> Iterator[None]:
     """Serialize the check-then-build of the fixture at ``key`` across processes.
@@ -958,7 +1046,7 @@ def ensure_delta_spark_fixture(
     :param is_present: Predicate deciding whether the fixture already holds the
         content this caller wants; also re-checked after upload. It is ANDed
         with :meth:`DeltaTestLocation.fixture_is_complete`, which is what rules
-        out a partially placed tree.
+        out a partially placed tree or one that lost files.
     :param max_attempts: How many times to run the builder before giving up.
         Spark resolves the delta-spark dependency tree from Maven Central on
         this path; that download is prone to transient failures (0-byte
