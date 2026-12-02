@@ -12783,6 +12783,12 @@
             "description": "Whether to include Kafka topic in the record metadata.\n\nWhen `true`, Kafka topic from which the message was read is available via the `CONNECTOR_METADATA()` function.\nSee <https://docs.feldera.com/connectors/sources/kafka#metadata> for details.",
             "nullable": true
           },
+          "initialization_timeout": {
+            "type": "string",
+            "description": "Maximum time to wait for the endpoint to reach a Kafka broker while it\nstarts, for example `60s`. The endpoint retries transient broker\nerrors until then. Unset selects the default,\n`DEFAULT_INITIALIZATION_TIMEOUT`.",
+            "default": "1m",
+            "nullable": true
+          },
           "lateness_unit_ms": {
             "type": "integer",
             "format": "int64",
