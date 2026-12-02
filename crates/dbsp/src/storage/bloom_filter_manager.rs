@@ -119,7 +119,7 @@ pub(crate) enum Hold {
     /// than `excess`, so freeing it all would not get RSS below the line, and
     /// evicting would cost lookups and not help.
     FiltersTooSmall { filter_bytes: usize, excess: usize },
-    /// Modules that earlier steps dropped, and that open cursors still hold,
+    /// Modules that open cursors still hold, but the filters no longer hold,
     /// will end the pressure when those cursors close. Not at critical
     /// pressure: a cursor can stay open for minutes, and memory is too close
     /// to its limit to wait.
@@ -424,8 +424,8 @@ impl BloomFilterManager {
         }
         let memory = memory?;
         let excess = memory.excess();
-        // Open cursors keep the modules that earlier steps dropped until they
-        // close. That memory goes without another step. At critical pressure,
+        // Open cursors keep modules that the filters dropped, or replaced with
+        // a restore, until they close. That memory goes without another step. At critical pressure,
         // do not wait for it: a long merge can keep a cursor open for minutes,
         // and a step too many costs less than running out of memory.
         let pinned: usize = filters.iter().map(|filter| filter.pinned_bytes()).sum();
@@ -1347,6 +1347,72 @@ mod tests {
             e.tick(High, over(2 * module), now),
             Tick::Step { from: 3, to: 2 }
         );
+    }
+
+    /// When the oldest cursor closes first, the modules that a newer cursor
+    /// holds are still waited for, and the module limit stays.
+    #[test]
+    fn a_newer_cursor_is_waited_for_after_the_oldest_closes() {
+        let e = BloomFilterManager::new(true, 1e-4);
+        let (filter, _) = enrolled(&e, false);
+        let module = filter.layout().bytes_per_module();
+        let mut now = Instant::now();
+        let oldest = filter.snapshot();
+        assert_eq!(
+            e.tick(High, over(2 * module), now),
+            Tick::Step { from: 4, to: 3 }
+        );
+        let newer = filter.snapshot();
+        now += STEP_INTERVAL;
+        assert_eq!(
+            e.tick(High, over(2 * module), now),
+            Tick::Step { from: 3, to: 2 }
+        );
+
+        // The newer cursor still holds module 2.
+        drop(oldest);
+        now += STEP_INTERVAL;
+        assert_eq!(
+            e.tick(High, over(module / 2), now),
+            Tick::Held(Hold::Releasing {
+                pinned: module,
+                excess: module / 2
+            })
+        );
+        assert_eq!(filter.resident_modules(), 2);
+        drop(newer);
+    }
+
+    /// A restore reads a module into a new allocation, so the old allocation
+    /// that an open cursor holds is still waited for, and the module limit
+    /// stays.
+    #[test]
+    fn a_cursor_is_waited_for_after_a_restore() {
+        let e = BloomFilterManager::new(true, 1e-4);
+        let (filter, _) = enrolled(&e, false);
+        let module = filter.layout().bytes_per_module();
+        let mut now = Instant::now();
+        let snapshot = filter.snapshot();
+        down_to_two_then_low_pressure(&e, &mut now);
+        now += Duration::from_secs(1);
+        assert_eq!(
+            e.tick(Low, room(LIMIT / 2), now),
+            Tick::Step { from: 2, to: 3 }
+        );
+        assert_eq!(filter.resident_modules(), 3);
+
+        // The cursor still holds the old modules 2 and 3.
+        now += STEP_INTERVAL;
+        let excess = module * 3 / 2;
+        assert_eq!(
+            e.tick(High, over(excess), now),
+            Tick::Held(Hold::Releasing {
+                pinned: 2 * module,
+                excess
+            })
+        );
+        assert_eq!(filter.resident_modules(), 3);
+        drop(snapshot);
     }
 
     /// With a configured rate between two table entries, a filter keeps what

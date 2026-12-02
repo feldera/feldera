@@ -8,6 +8,7 @@ use arc_swap::ArcSwap;
 use feldera_modular_bloom::{
     LoadError, ModularBloomFilter, ModularBloomFilterBuilder, ModuleLayout,
 };
+use smallvec::SmallVec;
 use thiserror::Error as ThisError;
 
 /// A handle to a Bloom filter's modules on storage, for reading dropped
@@ -146,10 +147,11 @@ pub struct TrackingBloomFilter {
     /// resets it. At [`MAX_RESTORE_FAILURES`] the filter stops trying, so a
     /// broken handle is not retried forever.
     restore_failures: AtomicU8,
-    /// The filter as it was before the oldest eviction whose dropped modules
-    /// a snapshot still holds, so the manager can tell how much memory open
+    /// Filters that an eviction or a restore replaced while something, such
+    /// as a snapshot, still held them. A replaced filter keeps its modules in
+    /// memory until it drops, so the manager can tell how much memory open
     /// cursors keep. See [`Self::pinned_bytes`].
-    released: Mutex<Weak<ModularBloomFilter>>,
+    released: Mutex<Vec<Weak<ModularBloomFilter>>>,
 }
 
 impl TrackingBloomFilter {
@@ -175,7 +177,7 @@ impl TrackingBloomFilter {
             tracking: TrackingFilterStats::new(0),
             module_handle: None,
             restore_failures: AtomicU8::new(0),
-            released: Mutex::new(Weak::new()),
+            released: Mutex::new(Vec::new()),
         }
     }
 
@@ -334,23 +336,58 @@ impl TrackingBloomFilter {
                 }
             });
             if previous.resident_modules() > modules {
-                let mut released = self.released.lock().unwrap();
-                // Keep the oldest filter a snapshot still holds, since it holds
-                // the most modules.
-                if released.strong_count() == 0 {
-                    *released = Arc::downgrade(&previous);
-                }
+                self.release(&previous);
             }
         }
     }
 
-    /// Bytes of modules this filter dropped that open snapshots, and so open
-    /// cursors, still hold. They are freed when those cursors close.
+    /// Records `replaced`, a filter that was current until now, if something
+    /// other than the caller still holds it.
+    ///
+    /// A filter that a restore replaced must be recorded too: it shares its
+    /// modules with the new filter at first, but a later eviction can drop
+    /// them from the new filter.
+    fn release(&self, replaced: &Arc<ModularBloomFilter>) {
+        if Arc::strong_count(replaced) > 1 {
+            let mut released = self.released.lock().unwrap();
+            released.retain(|filter| filter.strong_count() > 0);
+            released.push(Arc::downgrade(replaced));
+        }
+    }
+
+    /// Bytes of modules that open snapshots, and so open cursors, still hold
+    /// but the current filter does not. They are freed when those cursors
+    /// close.
+    ///
+    /// Counts each module allocation once, by address, because replaced
+    /// filters share modules with each other. A module that a restore read
+    /// back is a new allocation, so the old one counts while a snapshot holds
+    /// it.
     pub(crate) fn pinned_bytes(&self) -> usize {
-        let Some(old) = self.released.lock().unwrap().upgrade() else {
+        let State::Evictable(filter) = &self.state else {
             return 0;
         };
-        old.resident_bytes().saturating_sub(self.resident_bytes())
+        let mut released = self.released.lock().unwrap();
+        released.retain(|filter| filter.strong_count() > 0);
+        if released.is_empty() {
+            return 0;
+        }
+        let current = filter.load();
+        let mut pinned: SmallVec<[*const u64; 8]> = SmallVec::new();
+        for old in released.iter().filter_map(Weak::upgrade) {
+            for index in 0..old.resident_modules() {
+                let Some(words) = old.module(index).map(<[u64]>::as_ptr) else {
+                    continue;
+                };
+                let in_current = current
+                    .module(index)
+                    .is_some_and(|module| module.as_ptr() == words);
+                if !in_current && !pinned.contains(&words) {
+                    pinned.push(words);
+                }
+            }
+        }
+        pinned.len() * self.layout.bytes_per_module()
     }
 
     /// Lets the filter read its modules back through `handle` after dropping
@@ -439,6 +476,8 @@ impl TrackingBloomFilter {
         // read no longer follows the last resident one, so keep what is there.
         let previous = filter.compare_and_swap(&current, Arc::new(restored));
         Ok(if Arc::ptr_eq(&previous, &current) {
+            drop(previous);
+            self.release(&current);
             self.layout.bytes_per_module()
         } else {
             0
@@ -632,7 +671,7 @@ mod tests {
     }
 
     /// Modules that an open snapshot still holds count as pinned until it
-    /// drops. Over two evictions, the oldest filter it holds counts.
+    /// drops. Over two evictions, each module it holds counts once.
     #[test]
     fn a_snapshot_pins_the_modules_it_holds() {
         let (filter, _) = evictable(false, |_| {});
@@ -643,6 +682,71 @@ mod tests {
         assert_eq!(filter.pinned_bytes(), 2 * module);
         drop(snapshot);
         assert_eq!(filter.pinned_bytes(), 0);
+    }
+
+    /// When the oldest snapshot closes first, the modules that a newer
+    /// snapshot holds stay pinned.
+    #[test]
+    fn a_newer_snapshot_pins_after_the_oldest_closes() {
+        let (filter, _) = evictable(false, |_| {});
+        let module = layout().bytes_per_module();
+        let oldest = filter.snapshot();
+        filter.evict_to(3);
+        let newer = filter.snapshot();
+        filter.evict_to(2);
+        assert_eq!(filter.pinned_bytes(), 2 * module);
+        drop(oldest);
+        assert_eq!(filter.pinned_bytes(), module);
+        drop(newer);
+        assert_eq!(filter.pinned_bytes(), 0);
+    }
+
+    /// A restore reads a module into a new allocation, so the old allocation
+    /// that a snapshot holds stays pinned. This is also true for a snapshot of
+    /// a filter that a restore replaced and an eviction then dropped from.
+    #[test]
+    fn a_snapshot_pins_modules_that_a_restore_replaced() {
+        let (filter, _) = evictable(false, |_| {});
+        let module = layout().bytes_per_module();
+        let snapshot = filter.snapshot();
+        filter.evict_to(1);
+        assert!(filter.restore_one().unwrap() > 0);
+        assert_eq!(filter.pinned_bytes(), 3 * module);
+        while filter.restore_one().unwrap() > 0 {}
+        assert_eq!(filter.pinned_bytes(), 3 * module);
+        drop(snapshot);
+        assert_eq!(filter.pinned_bytes(), 0);
+
+        filter.evict_to(2);
+        let snapshot = filter.snapshot();
+        assert!(filter.restore_one().unwrap() > 0);
+        filter.evict_to(1);
+        assert_eq!(filter.pinned_bytes(), module);
+        drop(snapshot);
+        assert_eq!(filter.pinned_bytes(), 0);
+    }
+
+    /// Over many evict and restore cycles, the list of replaced filters stays
+    /// short: an entry goes once nothing holds its filter. A filter that two
+    /// snapshots hold counts once.
+    #[test]
+    fn replaced_filters_do_not_accumulate() {
+        let (filter, _) = evictable(false, |_| {});
+        let module = layout().bytes_per_module();
+        let (a, b) = (filter.snapshot(), filter.snapshot());
+        for _ in 0..50 {
+            let cursor = filter.snapshot();
+            filter.evict_to(1);
+            drop(cursor);
+            while filter.restore_one().unwrap() > 0 {}
+        }
+        assert!(filter.released.lock().unwrap().len() <= 2);
+        assert_eq!(filter.pinned_bytes(), 3 * module);
+        drop(a);
+        assert_eq!(filter.pinned_bytes(), 3 * module);
+        drop(b);
+        assert_eq!(filter.pinned_bytes(), 0);
+        assert!(filter.released.lock().unwrap().is_empty());
     }
 
     #[test]
