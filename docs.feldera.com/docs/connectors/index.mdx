@@ -125,8 +125,8 @@ The following attributes are common to all connectors:
   share of them.
 
   For an output connector, `max_queued_records` is the maximum number
-  that the endpoint will hold in memory waiting for the output
-  endpoint to send them, before the circuit pauses execution until the
+  that the endpoint will queue waiting for the output endpoint to
+  send them, before the circuit pauses execution until the
   backlog subsides.  The circuit pauses only when the backlog is in
   two or more batches, so one batch bigger than the limit, such as the
   output of a large transaction, does not pause the circuit while the
