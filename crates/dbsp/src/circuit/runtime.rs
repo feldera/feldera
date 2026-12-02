@@ -1597,6 +1597,20 @@ impl Runtime {
         self.inner().bloom_filter_manager.max_modules()
     }
 
+    /// Bytes of the Bloom filter modules held in memory, for all filters in
+    /// the process. Modules that open cursors still hold after an eviction
+    /// are not counted (see the Bloom filter manager's pinned bytes).
+    pub fn bloom_filter_memory_bytes(&self) -> usize {
+        crate::storage::tracking_bloom_filter::BLOOM_FILTER_BYTES.memory()
+    }
+
+    /// Bytes of the Bloom filters in files on storage, with every module, for
+    /// all filters that batches in the process hold open. Evictions and
+    /// restores do not change this value.
+    pub fn bloom_filter_storage_bytes(&self) -> usize {
+        crate::storage::tracking_bloom_filter::BLOOM_FILTER_BYTES.storage()
+    }
+
     pub(crate) fn bloom_filter_manager(&self) -> &BloomFilterManager {
         &self.inner().bloom_filter_manager
     }

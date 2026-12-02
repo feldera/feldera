@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::storage::backend::{BlockLocation, FileReader};
@@ -83,6 +83,64 @@ impl BloomFilterModuleHandle {
     }
 }
 
+/// Bytes that a set of Bloom filters hold.
+///
+/// [`BLOOM_FILTER_BYTES`] counts every filter in the process. A filter changes
+/// the counts only at these events: it is made, it is finalized, it evicts or
+/// restores modules, it gets a file on storage, or it drops. A lookup does
+/// not change the counts.
+#[derive(Debug, Default)]
+pub(crate) struct BloomFilterBytes {
+    /// Bytes of the modules that the filters hold in memory. A filter that is
+    /// still building counts all of its modules.
+    memory: AtomicUsize,
+    /// Bytes of the filters in files on storage, with every module.
+    storage: AtomicUsize,
+}
+
+impl BloomFilterBytes {
+    const fn new() -> Self {
+        Self {
+            memory: AtomicUsize::new(0),
+            storage: AtomicUsize::new(0),
+        }
+    }
+
+    fn add_memory(&self, bytes: usize) {
+        self.memory.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn sub_memory(&self, bytes: usize) {
+        self.memory.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn add_storage(&self, bytes: usize) {
+        self.storage.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn sub_storage(&self, bytes: usize) {
+        self.storage.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes of the modules that the filters hold in memory.
+    ///
+    /// Modules that open cursors still hold after an eviction are not in this
+    /// count. See [`TrackingBloomFilter::pinned_bytes`].
+    pub(crate) fn memory(&self) -> usize {
+        self.memory.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of the filters in files on storage, with every module. Evictions
+    /// and restores do not change this count. Only filters that a batch holds
+    /// open are counted.
+    pub(crate) fn storage(&self) -> usize {
+        self.storage.load(Ordering::Relaxed)
+    }
+}
+
+/// Bytes that all Bloom filters in the process hold.
+pub(crate) static BLOOM_FILTER_BYTES: BloomFilterBytes = BloomFilterBytes::new();
+
 /// Attempts in a row to restore a module that may fail before a filter stops
 /// trying.
 pub(crate) const MAX_RESTORE_FAILURES: u8 = 3;
@@ -152,6 +210,18 @@ pub struct TrackingBloomFilter {
     /// memory until it drops, so the manager can tell how much memory open
     /// cursors keep. See [`Self::pinned_bytes`].
     released: Mutex<Vec<Weak<ModularBloomFilter>>>,
+    /// The counts that this filter adds its bytes to. Always
+    /// [`BLOOM_FILTER_BYTES`], except in tests.
+    bytes: &'static BloomFilterBytes,
+}
+
+impl Drop for TrackingBloomFilter {
+    fn drop(&mut self) {
+        self.bytes.sub_memory(self.resident_bytes());
+        if self.module_handle.is_some() {
+            self.bytes.sub_storage(self.layout.total_bytes());
+        }
+    }
 }
 
 impl TrackingBloomFilter {
@@ -170,15 +240,40 @@ impl TrackingBloomFilter {
         Self::new(State::Fixed(Arc::new(filter)), layout)
     }
 
+    /// Like [`Self::building`], but adds its bytes to `bytes`.
+    #[cfg(test)]
+    fn building_with_bytes(layout: ModuleLayout, bytes: &'static BloomFilterBytes) -> Self {
+        Self::with_bytes(
+            State::Building(ModularBloomFilterBuilder::new(layout)),
+            layout,
+            bytes,
+        )
+    }
+
+    /// Like [`Self::loaded`], but adds its bytes to `bytes`.
+    #[cfg(test)]
+    fn loaded_with_bytes(filter: ModularBloomFilter, bytes: &'static BloomFilterBytes) -> Self {
+        let layout = *filter.layout();
+        Self::with_bytes(State::Fixed(Arc::new(filter)), layout, bytes)
+    }
+
     fn new(state: State, layout: ModuleLayout) -> Self {
-        Self {
+        Self::with_bytes(state, layout, &BLOOM_FILTER_BYTES)
+    }
+
+    /// Makes a filter that adds its bytes to `bytes`.
+    fn with_bytes(state: State, layout: ModuleLayout, bytes: &'static BloomFilterBytes) -> Self {
+        let filter = Self {
             state,
             layout,
             tracking: TrackingFilterStats::new(0),
             module_handle: None,
             restore_failures: AtomicU8::new(0),
             released: Mutex::new(Vec::new()),
-        }
+            bytes,
+        };
+        bytes.add_memory(filter.resident_bytes());
+        filter
     }
 
     /// Shape the filter was written with, whatever is resident.
@@ -231,6 +326,7 @@ impl TrackingBloomFilter {
     /// Stops accepting keys, so the filter can be queried and serialized.
     pub fn finalize(&mut self) {
         if matches!(self.state, State::Building(_)) {
+            let before = self.resident_bytes();
             // A filter with no module holds the place while the builder moves
             // out, so finishing allocates nothing more.
             let empty = ModularBloomFilter::from_modules(self.layout, &[])
@@ -241,6 +337,11 @@ impl TrackingBloomFilter {
                 unreachable!()
             };
             self.state = State::Fixed(Arc::new(builder.finish()));
+            // Today the builder keeps every module, so the count stays the
+            // same. Count again in case a later version of the builder drops
+            // modules.
+            self.bytes.sub_memory(before);
+            self.bytes.add_memory(self.resident_bytes());
         }
     }
 
@@ -335,7 +436,13 @@ impl TrackingBloomFilter {
                     current.clone()
                 }
             });
+            // The swap that worked replaced `previous` with the filter that
+            // the closure made from it, which keeps `modules` modules.
             if previous.resident_modules() > modules {
+                self.bytes.sub_memory(
+                    (previous.resident_modules() - modules) as usize
+                        * self.layout.bytes_per_module(),
+                );
                 self.release(&previous);
             }
         }
@@ -392,7 +499,13 @@ impl TrackingBloomFilter {
 
     /// Lets the filter read its modules back through `handle` after dropping
     /// them.
+    ///
+    /// The filter counts as on storage from now on. A writer's filter gets its
+    /// handle when the reader for its file opens, so it counts once.
     pub(crate) fn set_module_handle(&mut self, handle: BloomFilterModuleHandle) {
+        if self.module_handle.is_none() {
+            self.bytes.add_storage(self.layout.total_bytes());
+        }
         self.module_handle = Some(handle);
     }
 
@@ -474,12 +587,18 @@ impl TrackingBloomFilter {
 
         // Eviction may have run while the module was read. Then the module
         // read no longer follows the last resident one, so keep what is there.
+        //
+        // Count the module before it becomes visible, so that an eviction on
+        // another thread cannot subtract it before it is added.
+        let added = self.layout.bytes_per_module();
+        self.bytes.add_memory(added);
         let previous = filter.compare_and_swap(&current, Arc::new(restored));
         Ok(if Arc::ptr_eq(&previous, &current) {
             drop(previous);
             self.release(&current);
-            self.layout.bytes_per_module()
+            added
         } else {
+            self.bytes.sub_memory(added);
             0
         })
     }
@@ -549,8 +668,8 @@ impl BloomFilterSnapshot<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BloomFilterModuleHandle, DURING_MEMORY_READ, MAX_RESTORE_FAILURES, RestoreError,
-        TrackingBloomFilter,
+        BLOOM_FILTER_BYTES, BloomFilterBytes, BloomFilterModuleHandle, DURING_MEMORY_READ,
+        MAX_RESTORE_FAILURES, RestoreError, TrackingBloomFilter,
     };
     use crate::storage::file::FilterStats;
     use feldera_modular_bloom::ModuleLayout;
@@ -575,7 +694,16 @@ mod tests {
         fail: bool,
         edit: impl FnOnce(&mut [Arc<[u64]>]),
     ) -> (Arc<TrackingBloomFilter>, Arc<AtomicUsize>) {
-        let mut filter = TrackingBloomFilter::building(layout());
+        evictable_with_bytes(fail, edit, &BLOOM_FILTER_BYTES)
+    }
+
+    /// Like [`evictable`], but the filter adds its bytes to `bytes`.
+    fn evictable_with_bytes(
+        fail: bool,
+        edit: impl FnOnce(&mut [Arc<[u64]>]),
+        bytes: &'static BloomFilterBytes,
+    ) -> (Arc<TrackingBloomFilter>, Arc<AtomicUsize>) {
+        let mut filter = TrackingBloomFilter::building_with_bytes(layout(), bytes);
         for i in 0..KEYS {
             filter.insert_hash(key(i));
         }
@@ -896,6 +1024,148 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         readers.into_iter().for_each(|r| r.join().unwrap());
+    }
+
+    /// Counts of bytes for the filters of one test only. Tests run in
+    /// parallel, so they cannot check [`BLOOM_FILTER_BYTES`].
+    fn test_bytes() -> &'static BloomFilterBytes {
+        Box::leak(Box::default())
+    }
+
+    /// A filter counts all of its modules in memory from the start, and on
+    /// storage once it has a module handle. Evictions and restores change
+    /// the memory count but not the storage count, and dropping the filter
+    /// removes both.
+    #[test]
+    fn a_filter_counts_its_bytes_over_its_life() {
+        let bytes = test_bytes();
+        let (total, module) = (layout().total_bytes(), layout().bytes_per_module());
+        let (filter, _) = evictable_with_bytes(false, |_| {}, bytes);
+        assert_eq!((bytes.memory(), bytes.storage()), (total, total));
+
+        filter.evict_to(1);
+        assert_eq!((bytes.memory(), bytes.storage()), (module, total));
+        filter.evict_to(1);
+        assert_eq!(bytes.memory(), module, "nothing more to evict");
+        assert!(filter.restore_one().unwrap() > 0);
+        assert_eq!(bytes.memory(), 2 * module);
+        while filter.restore_one().unwrap() > 0 {}
+        assert_eq!((bytes.memory(), bytes.storage()), (total, total));
+
+        // Modules that a snapshot holds after an eviction are not counted.
+        let snapshot = filter.snapshot();
+        filter.evict_to(0);
+        assert_eq!(bytes.memory(), 0);
+        assert_eq!(filter.pinned_bytes(), total);
+        drop(snapshot);
+        assert!(filter.restore_one().unwrap() > 0);
+        assert_eq!(bytes.memory(), module);
+
+        drop(filter);
+        assert_eq!((bytes.memory(), bytes.storage()), (0, 0));
+    }
+
+    /// A filter that is still building counts in memory but not on storage,
+    /// and finalizing it does not change the counts.
+    #[test]
+    fn a_building_filter_counts_in_memory_only() {
+        let bytes = test_bytes();
+        let total = layout().total_bytes();
+        let mut filter = TrackingBloomFilter::building_with_bytes(layout(), bytes);
+        assert_eq!((bytes.memory(), bytes.storage()), (total, 0));
+        filter.insert_hash(key(0));
+        filter.finalize();
+        assert_eq!((bytes.memory(), bytes.storage()), (total, 0));
+        drop(filter);
+        assert_eq!((bytes.memory(), bytes.storage()), (0, 0));
+
+        let filter = TrackingBloomFilter::building_with_bytes(layout(), bytes);
+        drop(filter);
+        assert_eq!(bytes.memory(), 0, "dropped while building");
+    }
+
+    /// A filter loaded with fewer modules counts the modules it holds in
+    /// memory, and every module on storage. A second module handle does not
+    /// count it on storage again.
+    #[test]
+    fn a_loaded_filter_counts_resident_and_stored_bytes() {
+        let bytes = test_bytes();
+        let layout = layout();
+        let mut full = TrackingBloomFilter::building_with_bytes(layout, bytes);
+        full.finalize();
+        let modules: Vec<Arc<[u64]>> = full.built().modules().into_iter().map(Arc::from).collect();
+        drop(full);
+        assert_eq!(bytes.memory(), 0);
+
+        let words = modules[..2].concat();
+        let mut filter = TrackingBloomFilter::loaded_with_bytes(
+            feldera_modular_bloom::ModularBloomFilter::from_modules(layout, &words).unwrap(),
+            bytes,
+        );
+        assert_eq!(
+            (bytes.memory(), bytes.storage()),
+            (2 * layout.bytes_per_module(), 0)
+        );
+        for _ in 0..2 {
+            filter.set_module_handle(BloomFilterModuleHandle::Memory {
+                modules: modules.clone(),
+                fail: false,
+                reads: Arc::new(AtomicUsize::new(0)),
+            });
+            assert_eq!(bytes.storage(), layout.total_bytes());
+        }
+        drop(filter);
+        assert_eq!((bytes.memory(), bytes.storage()), (0, 0));
+    }
+
+    /// A restore that loses the race with an eviction adds no bytes.
+    #[test]
+    fn a_restore_that_loses_a_race_counts_nothing() {
+        let bytes = test_bytes();
+        let module = layout().bytes_per_module();
+        let (filter, _) = evictable_with_bytes(false, |_| {}, bytes);
+        filter.evict_to(2);
+        let evicting = filter.clone();
+        DURING_MEMORY_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || evicting.evict_to(1)));
+        });
+        assert_eq!(filter.restore_one().unwrap(), 0);
+        assert_eq!(filter.resident_modules(), 1);
+        assert_eq!(bytes.memory(), module);
+    }
+
+    /// Filters that tests do not give their own counts add their bytes to
+    /// [`BLOOM_FILTER_BYTES`].
+    #[test]
+    fn filters_use_the_process_wide_counts_by_default() {
+        let mut filter = TrackingBloomFilter::building(layout());
+        assert!(std::ptr::eq(filter.bytes, &BLOOM_FILTER_BYTES));
+        filter.finalize();
+        let loaded = TrackingBloomFilter::loaded(filter.built().as_ref().clone());
+        assert!(std::ptr::eq(loaded.bytes, &BLOOM_FILTER_BYTES));
+    }
+
+    /// When evictions and restores run on different threads at the same
+    /// time, the memory count still agrees with the modules in memory.
+    #[test]
+    fn concurrent_evict_and_restore_count_correctly() {
+        let bytes = test_bytes();
+        let (filter, _) = evictable_with_bytes(false, |_| {}, bytes);
+        let evicting = {
+            let filter = filter.clone();
+            std::thread::spawn(move || {
+                for round in 0..2_000u32 {
+                    filter.evict_to(round % 4);
+                }
+            })
+        };
+        for _ in 0..2_000 {
+            let _ = filter.restore_one().unwrap();
+        }
+        evicting.join().unwrap();
+        assert_eq!(bytes.memory(), filter.resident_bytes());
+        while filter.restore_one().unwrap() > 0 {}
+        assert_eq!(bytes.memory(), layout().total_bytes());
     }
 
     #[test]
