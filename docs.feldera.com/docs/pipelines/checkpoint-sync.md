@@ -566,8 +566,8 @@ read: nothing keeps that checkpoint's files. Each push can make another
 checkpoint expire, so with a small `gc_time_budget`, such as `0s`, a backlog
 shrinks only if a pass removes more than one checkpoint.
 
-Multihost pipelines have no garbage collection yet; see
-[Limitations](#limitations).
+In a multihost pipeline, each host collects its own checkpoints in this way;
+see [Multihost garbage collection](#multihost-garbage-collection).
 
 ## Multihost pipelines
 
@@ -611,7 +611,7 @@ The remote bucket must contain checkpoints written by a pipeline with the
 will cause the pipeline to fail.
 :::
 
-### Garbage collection
+### Multihost garbage collection
 
 At the end of each push, each host removes its own old checkpoints. It uses
 the same retention settings (`retention_min_count` and `min_retention`) as a
@@ -620,7 +620,8 @@ directory. When a host removes a checkpoint, it also removes the files of that
 checkpoint at the bucket root: its manifest in `dependencies/`, and the
 `w*-[UUID].feldera` files that it refers to and that none of the checkpoints
 that the host keeps refer to. Because the hosts do not share these files, the
-bucket root does not grow without limit.
+bucket root does not grow without limit. The passes and the `gc_*` limits
+work as for a single-host pipeline.
 
 The older checkpoints that retention keeps are not yet useful for a restore,
 because a multihost pipeline can restore only from the latest checkpoint (see
