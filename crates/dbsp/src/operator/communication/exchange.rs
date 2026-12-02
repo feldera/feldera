@@ -1861,7 +1861,12 @@ impl ExchangeListener {
                         });
                         let _ = tx.send(handle);
                     }
-                    Err(error) => warn!("Error accepting connection: {error}"),
+                    Err(error) => {
+                        // An error, such as running out of file descriptors,
+                        // can repeat at once, so wait before the next try.
+                        warn!("Error accepting connection: {error}");
+                        sleep(Duration::from_secs(1)).await;
+                    }
                 }
             }
         });
