@@ -159,7 +159,8 @@ the Postgres connector checks SQLSTATE there to decide whether to retry. This
 proposal extends its `LibraryError` wrapper to apply the endpoint redactor
 when it scrubs the details of an error, including nested causes. If the
 connector cannot interpret a driver's message, it reports which operation
-failed, any stable error code, and what the user can do next. [LibraryError](https://github.com/feldera/feldera/pull/7857)
+failed, the error code that the driver documents, if there is one (for
+example SQLSTATE), and what the user can do next. [LibraryError](https://github.com/feldera/feldera/pull/7857)
 
 Example: a sketch of a Postgres connector after the change. The constructor
 names are not final.
