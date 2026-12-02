@@ -1895,7 +1895,7 @@ impl Controller {
             status.global_metrics.total_output_stall_duration().as_secs_f64());
         metrics.gauge(
             "output_stall_seconds",
-            "If the pipeline is currently stalled because one or more output connectors' output buffers were full, this is the time in seconds for which it has been stalled.\n\nIf the pipeline is not currently stalled, this is zero.\n\nIf this is nonzero, then the output connectors causing the stall can be identified by observing which values of `output_connector_queued_records` are greater than or equal to the configured maximum (which defaults to 1,000,000).",
+            "If the pipeline is currently stalled because one or more output connectors' output buffers were full, this is the time in seconds for which it has been stalled.\n\nIf the pipeline is not currently stalled, this is zero.\n\nIf this is nonzero, then the output connectors causing the stall are among those whose `output_connector_queued_records` is greater than or equal to the configured maximum (which defaults to 1,000,000).  A connector stalls the pipeline only if these records are in two or more non-empty batches, so a connector over the maximum with one large batch does not cause a stall.",
             labels,
             status.global_metrics.current_output_stall_duration().as_secs_f64());
         metrics.counter(

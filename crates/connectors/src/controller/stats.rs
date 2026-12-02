@@ -1533,11 +1533,8 @@ impl ControllerStatus {
         circuit_thread_unparker: &Unparker,
     ) {
         if let Some(endpoint_stats) = self.output_status().get(&endpoint_id) {
-            let max = endpoint_stats.config.connector_config.max_queued_records();
-            let old = endpoint_stats.buffer_batch(num_records);
-            if old >= max && !endpoint_stats.is_buffer_full() {
-                circuit_thread_unparker.unpark();
-            }
+            endpoint_stats.buffer_batch(num_records);
+            endpoint_stats.wake_circuit_if_not_full(circuit_thread_unparker);
         };
     }
 
@@ -1552,13 +1549,13 @@ impl ControllerStatus {
         circuit_thread_unparker: &Unparker,
     ) {
         if let Some(endpoint_stats) = self.output_status().get(&endpoint_id) {
-            let threshold = endpoint_stats.config.connector_config.max_queued_records();
-
             let old = endpoint_stats.output_batch(processed, num_records);
 
             let new = old - (num_records as u64);
-            if (old >= threshold && !endpoint_stats.is_buffer_full()) || new == 0 {
+            if new == 0 {
                 circuit_thread_unparker.unpark();
+            } else {
+                endpoint_stats.wake_circuit_if_not_full(circuit_thread_unparker);
             }
         };
         self.update_total_completed_records();
@@ -3444,6 +3441,22 @@ impl OutputEndpointStatus {
             && self.queued_nonempty_batches.load(Ordering::Acquire) >= 2
     }
 
+    /// Wakes the circuit thread if the queue is not full, after a batch left the
+    /// queue.
+    ///
+    /// This does not test whether the queue was full before the batch left,
+    /// because [`Self::is_buffer_full`] reads two counters that the circuit
+    /// thread and this thread update at the same time. The circuit can see the
+    /// queue as full from a state that no single counter value here shows, so
+    /// the only safe test is the state after both counters are updated. An
+    /// extra wake-up costs little: the circuit thread checks the queue again
+    /// and parks again.
+    fn wake_circuit_if_not_full(&self, circuit_thread_unparker: &Unparker) {
+        if !self.is_buffer_full() {
+            circuit_thread_unparker.unpark();
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.metrics.buffered_records.load(Ordering::Relaxed) != 0
             || self.metrics.queued_records.load(Ordering::Relaxed) != 0
@@ -3585,7 +3598,7 @@ impl OutputEndpointStatus {
     }
 
     /// A batch has been read from a queue into the buffer.
-    fn buffer_batch(&self, num_records: usize) -> u64 {
+    fn buffer_batch(&self, num_records: usize) {
         self.metrics
             .buffered_records
             .fetch_add(num_records as u64, Ordering::AcqRel);
@@ -3594,16 +3607,13 @@ impl OutputEndpointStatus {
             self.metrics.buffered_batches.fetch_add(1, Ordering::AcqRel);
         }
 
-        let old = self
-            .metrics
+        self.metrics
             .queued_records
             .fetch_sub(num_records as u64, Ordering::AcqRel);
         self.metrics.queued_batches.fetch_sub(1, Ordering::AcqRel);
         if num_records > 0 {
             self.queued_nonempty_batches.fetch_sub(1, Ordering::AcqRel);
         }
-
-        old
     }
 
     /// The content of the buffer has been pushed to the transport endpoint.
