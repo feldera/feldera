@@ -10,6 +10,18 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Enterprise (multihost): the Kafka output connector supports
+  `distributed: true` when it has an `index` and no `postprocessor`.  Each
+  host writes the part of the output on its own workers, divided by the index
+  key, so all of the updates to one key come from one host.  See
+  [Distributed connectors](/connectors/sinks/kafka#distributed-connectors).
+  Before, `distributed` had no effect on a Kafka output connector.  A
+  connector that already sets it, with an `index`, now runs on every host,
+  and the first restart after the upgrade writes all of the index to the
+  topic again.
+
+## v0.394.0
+
 - Behavior change (Delta Lake input connector): the default
   [`transaction_mode`](/connectors/sources/delta#transactions) is now
   `always`. Before, it was `none`. A connector that does not set
@@ -24,16 +36,6 @@ Source edition can be found on github.
   the old behavior, or `"catchup"` to batch several table commits into one
   transaction. A distributed connector in `snapshot_and_follow` mode no
   longer has to set `transaction_mode`.
-
-- Enterprise (multihost): the Kafka output connector supports
-  `distributed: true` when it has an `index` and no `postprocessor`.  Each
-  host writes the part of the output on its own workers, divided by the index
-  key, so all of the updates to one key come from one host.  See
-  [Distributed connectors](/connectors/sinks/kafka#distributed-connectors).
-  Before, `distributed` had no effect on a Kafka output connector.  A
-  connector that already sets it, with an `index`, now runs on every host,
-  and the first restart after the upgrade writes all of the index to the
-  topic again.
 
 ## v0.393.0
 
