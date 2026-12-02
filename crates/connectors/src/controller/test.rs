@@ -14285,3 +14285,88 @@ pub fn multihost_keeps_two_checkpoints_until_complete(engine: &dyn PipelineTestE
     .expect("the host kept its older checkpoint");
     controller.stop().unwrap();
 }
+
+/// An exactly-once sink must not use the output buffer (issue #8145), and
+/// other sinks keep their output buffer configuration.
+#[test]
+fn exactly_once_sink_ignores_output_buffer() {
+    use super::exactly_once_output_buffer_config;
+    use feldera_types::config::OutputBufferConfig;
+
+    let buffered: OutputBufferConfig = serde_json::from_value(serde_json::json!({
+        "enable_output_buffer": true,
+        "max_output_buffer_time_millis": 10_000,
+        "max_output_buffer_size_records": 100,
+    }))
+    .unwrap();
+
+    let exactly_once = exactly_once_output_buffer_config("sink", &buffered, true);
+    assert!(!exactly_once.enable_output_buffer);
+    assert_eq!(
+        exactly_once.max_output_buffer_size_records,
+        buffered.max_output_buffer_size_records
+    );
+
+    assert_eq!(
+        exactly_once_output_buffer_config("sink", &buffered, false),
+        buffered
+    );
+}
+
+/// Under `exactly_once`, the controller ignores `enable_output_buffer` on a
+/// fault-tolerant sink (here `null_output`) but keeps it on a sink that is not
+/// fault tolerant (`file_output`).  The limits are too large to flush, so a
+/// buffered connector holds every record.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn exactly_once_controller_ignores_output_buffer(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let storage_dir = tempdir.path().join("storage");
+    create_dir(&storage_dir).unwrap();
+    let input_path = tempdir.path().join("input.csv");
+    let output_path = tempdir.path().join("output.csv");
+    File::create_new(&input_path).unwrap();
+
+    let mut config =
+        output_pause_config(&input_path, &output_path, &output_path, &storage_dir, false);
+    assert_eq!(
+        config.global.fault_tolerance.model,
+        Some(FtModel::ExactlyOnce)
+    );
+    for (name, transport) in [
+        ("test_output1", json!({ "name": "null_output" })),
+        (
+            "test_output2",
+            json!({ "name": "file_output", "config": { "path": output_path.display().to_string() } }),
+        ),
+    ] {
+        let ep = config.outputs.get_mut(name).unwrap();
+        ep.connector_config.transport = serde_json::from_value(transport).unwrap();
+        ep.connector_config.output_buffer_config = serde_json::from_value(json!({
+            "enable_output_buffer": true,
+            "max_output_buffer_time_millis": 3_600_000,
+            "max_output_buffer_size_records": 1_000_000,
+        }))
+        .unwrap();
+    }
+
+    append_input(&input_path, 0..100);
+    let controller = start_output_pause_controller(engine, &config);
+    wait(
+        || {
+            output_endpoint_metrics(&controller, "test_output1").transmitted_records == 100
+                && output_endpoint_metrics(&controller, "test_output2").buffered_records == 100
+        },
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(
+        output_endpoint_metrics(&controller, "test_output1").buffered_records,
+        0
+    );
+    assert_eq!(
+        output_endpoint_metrics(&controller, "test_output2").transmitted_records,
+        0
+    );
+    controller.stop().unwrap();
+}
