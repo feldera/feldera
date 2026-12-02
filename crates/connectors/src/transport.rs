@@ -151,7 +151,9 @@ pub fn input_transport_config_to_endpoint(
         #[cfg(not(feature = "with-kafka"))]
         TransportConfig::KafkaInput(_) => return Ok(None),
         #[cfg(feature = "with-nats")]
-        TransportConfig::NatsInput(config) => Box::new(NatsInputEndpoint::new(*config)?),
+        TransportConfig::NatsInput(config) => {
+            Box::new(NatsInputEndpoint::new(*config, redactor.clone())?)
+        }
         #[cfg(not(feature = "with-nats"))]
         TransportConfig::NatsInput(_) => return Ok(None),
         #[cfg(feature = "with-s2")]
@@ -250,9 +252,11 @@ pub fn output_transport_config_to_endpoint(
             redactor.clone(),
         )?))),
         #[cfg(feature = "with-nats")]
-        TransportConfig::NatsOutput(config) => {
-            Ok(Some(Box::new(NatsOutputEndpoint::new(config, shutdown)?)))
-        }
+        TransportConfig::NatsOutput(config) => Ok(Some(Box::new(NatsOutputEndpoint::new(
+            config,
+            shutdown,
+            redactor.clone(),
+        )?))),
         TransportConfig::NullOutput => Ok(Some(Box::new(NullOutputEndpoint))),
         _ => Ok(None),
     }
