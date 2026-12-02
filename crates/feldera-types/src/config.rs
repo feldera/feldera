@@ -4327,6 +4327,11 @@ pub struct OutputBufferConfig {
     /// * buffer size exceeds `max_output_buffer_size_records` records.
     ///
     /// This flag is `false` by default.
+    ///
+    /// The pipeline ignores this flag on a connector that gives exactly-once
+    /// output, such as `kafka_output` with the `exactly_once` fault tolerance
+    /// model, because the buffer can join the output of transactions in a
+    /// different way after a restart.
     // TODO: on-demand output triggered via the API.
     pub enable_output_buffer: bool,
 

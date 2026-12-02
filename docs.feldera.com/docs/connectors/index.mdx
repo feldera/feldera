@@ -351,6 +351,12 @@ output buffer:
 
 * `enable_output_buffer` - Enable output buffer.
 
+   The pipeline ignores this option on a `kafka_output` connector when the
+   pipeline uses the `exactly_once` fault tolerance model, and logs a
+   warning. With exactly-once output, the buffer can join the output of
+   transactions in a different way after a restart, and the sink then gets
+   duplicate records and loses deletes.
+
 * `max_output_buffer_time` - Maximum time data is kept in the output
    buffer, for example `"500ms"` or `"10s"`. Replaces the deprecated
    `max_output_buffer_time_millis` (integer milliseconds).
