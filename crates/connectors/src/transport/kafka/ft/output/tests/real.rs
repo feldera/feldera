@@ -25,7 +25,8 @@ fn endpoint(
         }
     }))
     .unwrap();
-    let mut endpoint = KafkaOutputEndpoint::new(config, CancellationToken::new(), None).unwrap();
+    let mut endpoint =
+        KafkaOutputEndpoint::new(config, CancellationToken::new(), None, Arc::default()).unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
     (endpoint, callbacks)

@@ -25,6 +25,33 @@ mod real;
 
 const TOPIC: &str = "ft_test_topic";
 
+/// The producer reports the endpoint reference for an unsupported SASL mechanism.
+#[test]
+fn new_redacts_unsupported_sasl_mechanism() {
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+
+    let mechanism = "PRIVATE-MECHANISM";
+    let reference = "${secret:kubernetes:kafka-ft-output/mechanism}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, mechanism);
+    let config = serde_json::from_value(json!({
+        "topic": TOPIC,
+        "security.protocol": "SASL_PLAINTEXT",
+        "sasl.mechanism": mechanism,
+    }))
+    .unwrap();
+    let error = KafkaOutputEndpoint::new(config, CancellationToken::new(), None, redactor)
+        .err()
+        .expect("unsupported SASL mechanism");
+    let diagnostic = error.downcast::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!(
+            "error creating Kafka producer: Client creation error: Unsupported SASL mechanism: {reference}"
+        )
+    );
+}
+
 /// A connected sink on `cluster` with a one second transaction timeout, so
 /// that a delivery failure turns into an abortable transaction quickly. The
 /// statistics interval is 100 ms, so the producer queue part of `memory()` is
@@ -48,7 +75,8 @@ fn endpoint(
     }))
     .unwrap();
     let shutdown = CancellationToken::new();
-    let mut endpoint = KafkaOutputEndpoint::new(config, shutdown.clone(), None).unwrap();
+    let mut endpoint =
+        KafkaOutputEndpoint::new(config, shutdown.clone(), None, Arc::default()).unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
     (endpoint, callbacks, shutdown)
@@ -382,7 +410,8 @@ fn proxy_passes_end_txn_errors_and_holds_the_success() {
         }
     }))
     .unwrap();
-    let mut endpoint = KafkaOutputEndpoint::new(config, CancellationToken::new(), None).unwrap();
+    let mut endpoint =
+        KafkaOutputEndpoint::new(config, CancellationToken::new(), None, Arc::default()).unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
