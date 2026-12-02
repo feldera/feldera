@@ -207,19 +207,23 @@ Source edition can be found on github.
   `PostgresTlsConfig.ssl_client_key` and `PubSubInputConfig.credentials` have
   type `Option<Secret>`. NATS uses `Option<Secret>` for `Auth.jwt`, `Auth.nkey`,
   and `Auth.token`, and `Secret` for `UserAndPassword.password` and
-  `Credentials::FromString`. The debug output of a `Secret` shows `[REDACTED]`.
+  `Credentials::FromString`. Iceberg uses `Option<Secret>` for `secret_access_key` and
+  `session_token` in `GlueCatalogConfig` and `S3TablesCatalogConfig`, and for
+  `credential` and `token` in `RestCatalogConfig`. The debug output of a `Secret` shows `[REDACTED]`.
   Use `Secret::new(value)` to create a secret and `expose_secret()` to read it.
   The JSON configuration, the REST API, and the OpenAPI schema do not change.
 
-- Rust API change (`dbsp_connectors` and `feldera-adapterlib` crates):
+- Rust API change (`dbsp_connectors`, `feldera-adapterlib`, and `feldera-iceberg` crates):
   `input_transport_config_to_endpoint`, `output_transport_config_to_endpoint`,
   `create_integrated_input_endpoint`, and `create_integrated_output_endpoint`
   each take the endpoint secret redactor as a new argument.
   `InputEndpointStatus::new` and `ControllerStatus::add_output` take it too.
+  So do the constructors for `DeltaTableInputEndpoint`, `DeltaTableWriter`,
+  `IcebergInputEndpoint`, and `IcebergOutputEndpoint`.
   `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
   forward the message to `error` by default. `ConnectorDiagnostic::from_library`
   keeps the error and its causes and applies the endpoint redactor.
-  S2, Pub/Sub, NATS, and Kafka transport errors now show the full cause chain in the controller message and error details.
+  S2, Pub/Sub, NATS, Kafka, Delta Lake, and Iceberg transport errors now show the full cause chain in the controller message and error details.
   This Rust API change needs no configuration change.
 
 - Connectors: if a Postgres query fails after startup, the message shows
