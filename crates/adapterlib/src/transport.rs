@@ -22,6 +22,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::PipelineState;
 use crate::catalog::InputCollectionHandle;
+use crate::diagnostic::ConnectorDiagnostic;
 use crate::format::{BufferSize, InputBuffer, ParseError, Parser};
 use crate::metrics::ConnectorMetrics;
 use crate::utils::long_operation::LongOperationWarning;
@@ -1501,6 +1502,18 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// e.g. for rate limiting
     fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>);
 
+    /// Reports an endpoint failure as a diagnostic.
+    ///
+    /// The default forwards the message to [`Self::error`].
+    fn report_diagnostic(
+        &self,
+        fatal: bool,
+        diagnostic: ConnectorDiagnostic,
+        tag: Option<&'static str>,
+    ) {
+        self.error(fatal, AnyError::new(diagnostic), tag)
+    }
+
     /// Checks `result`, the outcome of flushing input to the circuit.
     ///
     /// A failed flush is a fatal error of the endpoint: this reports it with
@@ -2210,6 +2223,8 @@ mod transaction_boundary_tests {
         /// Fatal errors that the connector reported.
         fatal_errors: Vec<String>,
 
+        last_error_tag: Option<&'static str>,
+
         /// The number of requests that every host makes.
         on_all_hosts: usize,
 
@@ -2275,8 +2290,9 @@ mod transaction_boundary_tests {
         fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
             None
         }
-        fn error(&self, fatal: bool, error: AnyError, _tag: Option<&'static str>) {
+        fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>) {
             let mut state = self.0.lock().unwrap();
+            state.last_error_tag = tag;
             let errors = if fatal {
                 &mut state.fatal_errors
             } else {
@@ -2285,6 +2301,22 @@ mod transaction_boundary_tests {
             errors.push(error.to_string());
         }
         fn update_connector_health(&self, _health: ConnectorHealth) {}
+    }
+
+    #[test]
+    fn report_diagnostic_forwards_message_fatal_and_tag() {
+        let consumer = Pipeline::default();
+        let diagnostic = crate::diagnostic::ConnectorDiagnostic::fixed("read failed");
+        consumer.report_diagnostic(true, diagnostic.clone(), Some("read"));
+        {
+            let state = consumer.0.lock().unwrap();
+            assert_eq!(state.fatal_errors, [diagnostic.message()]);
+            assert_eq!(state.last_error_tag, Some("read"));
+        }
+        consumer.report_diagnostic(false, diagnostic.clone(), None);
+        let state = consumer.0.lock().unwrap();
+        assert_eq!(state.errors, [diagnostic.message()]);
+        assert_eq!(state.last_error_tag, None);
     }
 
     /// Records with consecutive IDs.
