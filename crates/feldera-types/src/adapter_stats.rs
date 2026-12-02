@@ -322,6 +322,9 @@ pub struct ExternalInputEndpointStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_errors: Option<Vec<ConnectorError>>,
     /// Health status of the connector.
+    ///
+    /// Unhealthy if the endpoint has a fatal error, whatever the connector
+    /// reported last.
     #[serde(default)]
     pub health: Option<ConnectorHealth>,
     /// Endpoint has been paused by the user.  A distributed connector in a
@@ -655,6 +658,9 @@ pub struct ExternalOutputEndpointStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_errors: Option<Vec<ConnectorError>>,
     /// Health status of the connector.
+    ///
+    /// Unhealthy if the endpoint has a fatal error, whatever the connector
+    /// reported last.
     #[serde(default)]
     pub health: Option<ConnectorHealth>,
     /// Endpoint has been paused by the user.
