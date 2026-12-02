@@ -11,7 +11,7 @@ mod tests {
         let config = S2InputConfig {
             basin: "my-basin".to_string(),
             stream: "my-stream".to_string(),
-            auth_token: "tok_test123".to_string(),
+            auth_token: "tok_test123".into(),
             endpoint: None,
             start_from: S2StartFrom::SeqNum(42),
         };
@@ -100,7 +100,7 @@ mod tests {
         let config = TransportConfig::S2Input(S2InputConfig {
             basin: "b".to_string(),
             stream: "s".to_string(),
-            auth_token: "t".to_string(),
+            auth_token: "t".into(),
             endpoint: None,
             start_from: S2StartFrom::default(),
         });
@@ -113,7 +113,7 @@ mod tests {
         let config = TransportConfig::S2Input(S2InputConfig {
             basin: "test-basin".to_string(),
             stream: "test-stream".to_string(),
-            auth_token: "tok_abc".to_string(),
+            auth_token: "tok_abc".into(),
             endpoint: None,
             start_from: S2StartFrom::Tail,
         });
@@ -127,7 +127,7 @@ mod tests {
         let config = S2InputConfig {
             basin: "b".to_string(),
             stream: "s".to_string(),
-            auth_token: "t".to_string(),
+            auth_token: "t".into(),
             endpoint: Some("http://localhost:8080".to_string()),
             start_from: S2StartFrom::default(),
         };
@@ -142,7 +142,7 @@ mod tests {
         let config = S2InputConfig {
             basin: "b".to_string(),
             stream: "s".to_string(),
-            auth_token: "t".to_string(),
+            auth_token: "t".into(),
             endpoint: None,
             start_from: S2StartFrom::default(),
         };
@@ -156,7 +156,7 @@ mod tests {
             TransportConfig::S2Input(S2InputConfig {
                 basin: "test-basin".to_string(),
                 stream: "test-stream".to_string(),
-                auth_token: "tok_test123".to_string(),
+                auth_token: "tok_test123".into(),
                 endpoint: Some("http://localhost:8080".to_string()),
                 start_from: S2StartFrom::Beginning,
             }),
@@ -180,7 +180,7 @@ mod tests {
         let config = S2OutputConfig {
             basin: "my-basin".to_string(),
             stream: "my-stream".to_string(),
-            auth_token: "tok_test123".to_string(),
+            auth_token: "tok_test123".into(),
             endpoint: None,
         };
         let json = serde_json::to_string(&config).unwrap();
@@ -193,7 +193,7 @@ mod tests {
         let config = TransportConfig::S2Output(S2OutputConfig {
             basin: "b".to_string(),
             stream: "s".to_string(),
-            auth_token: "t".to_string(),
+            auth_token: "t".into(),
             endpoint: None,
         });
         assert_eq!(config.name(), "s2_output");
@@ -204,7 +204,7 @@ mod tests {
         let config = TransportConfig::S2Output(S2OutputConfig {
             basin: "test-basin".to_string(),
             stream: "test-stream".to_string(),
-            auth_token: "tok_abc".to_string(),
+            auth_token: "tok_abc".into(),
             endpoint: None,
         });
         let json = serde_json::to_value(&config).unwrap();
@@ -217,7 +217,7 @@ mod tests {
         let config = S2OutputConfig {
             basin: "b".to_string(),
             stream: "s".to_string(),
-            auth_token: "t".to_string(),
+            auth_token: "t".into(),
             endpoint: Some("http://localhost:8080".to_string()),
         };
         let json = serde_json::to_string(&config).unwrap();
@@ -231,7 +231,7 @@ mod tests {
         let config = S2OutputConfig {
             basin: "b".to_string(),
             stream: "s".to_string(),
-            auth_token: "t".to_string(),
+            auth_token: "t".into(),
             endpoint: None,
         };
         let json = serde_json::to_string(&config).unwrap();

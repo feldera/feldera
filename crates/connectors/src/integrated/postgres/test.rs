@@ -311,7 +311,9 @@ pub(super) fn postgres_ssl_config() -> (String, PostgresTlsConfig) {
     let ssl_ca_location = std::env::var("POSTGRES_SSL_CA_LOCATION").ok();
     let ssl_client_pem = std::env::var("POSTGRES_SSL_CLIENT_CERT_PEM").ok();
     let ssl_client_location = std::env::var("POSTGRES_SSL_CLIENT_LOCATION").ok();
-    let ssl_client_key = std::env::var("POSTGRES_SSL_CLIENT_KEY_PEM").ok();
+    let ssl_client_key = std::env::var("POSTGRES_SSL_CLIENT_KEY_PEM")
+        .ok()
+        .map(Into::into);
     let ssl_client_key_location = std::env::var("POSTGRES_SSL_CLIENT_KEY_LOCATION").ok();
     let ssl_certificate_chain_location =
         std::env::var("POSTGRES_SSL_CERTIFICATE_CHAIN_LOCATION").ok();
