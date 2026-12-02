@@ -7,6 +7,7 @@ pub use feldera_adapterlib::transport::DistributedInput;
 use feldera_adapterlib::utils::datafusion::with_private_object_store_registry;
 use feldera_types::config::{ConnectorConfig, PipelineConfig, TransportConfig};
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
@@ -142,6 +143,7 @@ pub fn create_integrated_input_endpoint(
     runtime_env: Arc<RuntimeEnv>,
     consumer: Box<dyn InputConsumer>,
     distributed: Option<DistributedInput>,
+    redactor: Arc<SecretRedactor>,
 ) -> Result<Box<dyn IntegratedInputEndpoint>, ControllerError> {
     debug_assert!(distributed.is_none() || config.transport.supports_distribution());
     // Every connector gets its own object store registry: DataFusion keys stores
@@ -172,9 +174,12 @@ pub fn create_integrated_input_endpoint(
                 distributed,
             ))
         }
-        TransportConfig::PostgresInput(config) => {
-            Box::new(PostgresInputEndpoint::new(endpoint_name, config, consumer))
-        }
+        TransportConfig::PostgresInput(config) => Box::new(PostgresInputEndpoint::new(
+            endpoint_name,
+            config,
+            consumer,
+            redactor,
+        )),
         #[cfg(feature = "with-postgres-cdc")]
         TransportConfig::PostgresCdcInput(config) => Box::new(PostgresCdcInputEndpoint::new(
             endpoint_name,
