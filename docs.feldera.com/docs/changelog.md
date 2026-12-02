@@ -20,6 +20,20 @@ Source edition can be found on github.
   and the first restart after the upgrade writes all of the index to the
   topic again.
 
+- A Kafka input or output connector that starts while the broker is not
+  reachable for a short time now retries until `initialization_timeout`
+  (default `60s`) passes. Before, a fault longer than a 10 s broker call
+  failed the pipeline start. The Kafka input connector has the new
+  `initialization_timeout` setting.
+  - An unknown topic still fails at once, and a SASL authentication error
+    fails after one attempt (10 s at most).
+  - A wrong `bootstrap.servers` address or TLS setting looks like an
+    unreachable broker, so the input connector now fails after
+    `initialization_timeout` instead of 10 s. The output connectors already
+    waited that long.
+  - The error now includes the cause that librdkafka reports, for example
+    `SSL handshake failed`. Before, it said only `BrokerTransportFailure`.
+
 ## v0.394.0
 
 - Behavior change (Delta Lake input connector): the default
