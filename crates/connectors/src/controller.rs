@@ -9560,7 +9560,7 @@ impl ControllerInner {
                     self.datafusion_runtime_env.clone(),
                     probe,
                     distributed,
-                    redactor,
+                    redactor.clone(),
                 )?;
                 let seek = check_features(seek, endpoint.as_ref())?;
 
@@ -9592,6 +9592,7 @@ impl ControllerInner {
                 fault_tolerance,
                 initial_statistics.as_ref(),
                 preprocessor_watchdog,
+                redactor,
             )
             .with_resume_features(resume_features)
             .share_queue(queue_hosts),
@@ -9903,6 +9904,7 @@ impl ControllerInner {
             endpoint_config,
             initial_statistics,
             caught_up,
+            redactor.clone(),
         );
 
         /// A guard to remove `endpoint` from `status` unless canceled.
