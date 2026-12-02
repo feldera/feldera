@@ -4,9 +4,11 @@ use crate::{
 };
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
 use chrono::{DateTime, Utc};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
-    config::FtModel, program_schema::Relation, transport::pubsub::PubSubInputConfig,
+    config::FtModel, library_error::LibraryError, program_schema::Relation,
+    secret_redaction::SecretRedactor, transport::pubsub::PubSubInputConfig,
 };
 use futures::StreamExt;
 use google_cloud_gax::conn::Environment;
@@ -24,16 +26,20 @@ use tracing::{Instrument, debug, info_span};
 
 pub struct PubSubInputEndpoint {
     config: Arc<PubSubInputConfig>,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl PubSubInputEndpoint {
-    pub fn new(config: PubSubInputConfig) -> Result<Self, AnyError> {
+    pub fn new(config: PubSubInputConfig, redactor: Arc<SecretRedactor>) -> Result<Self, AnyError> {
         // Validation.
         if config.snapshot.is_some() && config.timestamp.is_some() {
-            bail!("'snapshot' and 'timestamp' config options cannot be set at the same time",);
+            return Err(AnyError::new(ConnectorDiagnostic::fixed(
+                "'snapshot' and 'timestamp' config options cannot be set at the same time",
+            )));
         }
         Ok(Self {
             config: Arc::new(config),
+            redactor,
         })
     }
 }
@@ -52,12 +58,15 @@ impl TransportInputEndpoint for PubSubInputEndpoint {
         _schema: Relation,
         _seek: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(PubSubReader::new(
-            self.config.clone(),
-            consumer,
-            parser,
-        )?))
+        let reader =
+            PubSubReader::new(self.config.clone(), self.redactor.clone(), consumer, parser)
+                .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        Ok(Box::new(reader))
     }
+}
+
+fn diagnostic(error: AnyError, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
 }
 
 struct PubSubReader {
@@ -67,22 +76,35 @@ struct PubSubReader {
 impl PubSubReader {
     fn new(
         config: Arc<PubSubInputConfig>,
+        redactor: Arc<SecretRedactor>,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
     ) -> AnyResult<Self> {
-        let span = info_span!("pub_sub_input", subscription = config.subscription.clone());
+        let span = info_span!(
+            "pub_sub_input",
+            subscription = redactor.redact(&config.subscription).as_ref()
+        );
         let (state_sender, state_receiver) = unbounded_channel();
-        let subscription = TOKIO.block_on(Self::subscribe(&config).instrument(span.clone()))?;
+        let subscription =
+            TOKIO.block_on(Self::subscribe(&config, &redactor).instrument(span.clone()))?;
         thread::Builder::new()
             .name("pubsub-input-tokio-wrapper".to_string())
             .spawn({
                 move || {
                     let consumer_clone = consumer.clone();
                     TOKIO.block_on(async {
-                        Self::worker_task(subscription, consumer_clone, parser, state_receiver)
-                            .instrument(span)
-                            .await
-                            .unwrap_or_else(|e| consumer.error(true, e, None));
+                        Self::worker_task(
+                            subscription,
+                            consumer_clone,
+                            parser,
+                            state_receiver,
+                            &redactor,
+                        )
+                        .instrument(span)
+                        .await
+                        .unwrap_or_else(|e| {
+                            consumer.report_diagnostic(true, diagnostic(e, &redactor), None)
+                        });
                     })
                 }
             })
@@ -91,7 +113,10 @@ impl PubSubReader {
         Ok(Self { state_sender })
     }
 
-    async fn subscribe(config: &PubSubInputConfig) -> Result<Subscription, AnyError> {
+    async fn subscribe(
+        config: &PubSubInputConfig,
+        redactor: &SecretRedactor,
+    ) -> Result<Subscription, AnyError> {
         let client_config = pubsub_config(config).await?;
 
         let client = Client::new(client_config)
@@ -100,7 +125,7 @@ impl PubSubReader {
 
         debug!(
             "Pub/Sub input endpoint: connecting to subscription {}",
-            &config.subscription
+            redactor.redact(&config.subscription)
         );
 
         let subscription = client.subscription(&config.subscription);
@@ -130,6 +155,7 @@ impl PubSubReader {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         mut state_receiver: UnboundedReceiver<NonFtInputReaderCommand>,
+        redactor: &Arc<SecretRedactor>,
     ) -> Result<(), AnyError> {
         let mut cancel: Option<(CancellationToken, JoinHandle<()>)> = None;
         let queue = Arc::new(InputQueue::new(consumer.clone()));
@@ -158,6 +184,7 @@ impl PubSubReader {
                                 let token_clone = token.clone();
                                 let handle = tokio::spawn({
                                     let queue = queue.clone();
+                                    let redactor = redactor.clone();
                                     async move {
                                         // None if the stream is cancelled
                                         while let Some(message) = tokio::select! {
@@ -170,7 +197,14 @@ impl PubSubReader {
                                             let timestamp = Utc::now();
                                             queue.push(parser.parse(data, None), timestamp);
                                             message.ack().await.unwrap_or_else(|e| {
-                                                consumer.error(false, anyhow!("gRPC error acknowledging Pub/Sub message: {e}"), Some("pubsub"))
+                                                let error = anyhow!(
+                                                    "gRPC error acknowledging Pub/Sub message: {e}"
+                                                );
+                                                consumer.report_diagnostic(
+                                                    false,
+                                                    diagnostic(error, &redactor),
+                                                    Some("pubsub"),
+                                                )
                                             });
                                         }
                                     }
@@ -233,7 +267,7 @@ async fn pubsub_config(config: &PubSubInputConfig) -> Result<ClientConfig, AnyEr
     // Use credentials file if specified.
     // Otherwise, use application default credentials, unless emulator is configured.
     if let Some(credentials) = &config.credentials {
-        let credentials_file = serde_json::from_str::<CredentialsFile>(credentials)
+        let credentials_file = serde_json::from_str::<CredentialsFile>(credentials.expose_secret())
             .map_err(|e| anyhow!("error parsing credentials: {e}"))?;
 
         debug!("Pub/Sub input endpoint: authenticating using provided credentials");

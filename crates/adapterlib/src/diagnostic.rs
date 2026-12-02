@@ -10,6 +10,7 @@ use std::fmt::{self, Write};
 /// A diagnostic is built from safe parts only: a fixed message, counts,
 /// codes, configuration values and library errors. The last two go through
 /// the redactor of the endpoint, which replaces known secret values.
+/// Use [`Self::from_library`] for a library error that needs no prefix.
 ///
 /// ```
 /// use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
@@ -39,6 +40,13 @@ pub struct ConnectorDiagnostic {
 }
 
 impl ConnectorDiagnostic {
+    /// Starts a diagnostic from a library error. Its text goes through `redactor`.
+    pub fn from_library(error: &LibraryError, redactor: &SecretRedactor) -> Self {
+        Self {
+            message: error.text_for_endpoint(redactor),
+        }
+    }
+
     /// Starts a diagnostic with a fixed message.
     pub fn fixed(message: &'static str) -> Self {
         Self {
@@ -108,6 +116,18 @@ impl std::error::Error for ConnectorDiagnostic {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A library error keeps its context and uses the endpoint reference.
+    #[test]
+    fn from_library_redacts_the_endpoint_value() {
+        let value = "diagnostic-library-start-token";
+        let reference = "${secret:kubernetes:library/option}";
+        let redactor = SecretRedactor::new();
+        redactor.register(reference, value);
+        let error = LibraryError::from(anyhow::anyhow!(value).context("unknown option"));
+        let diagnostic = ConnectorDiagnostic::from_library(&error, &redactor);
+        assert_eq!(diagnostic.message(), format!("unknown option: {reference}"));
+    }
 
     #[test]
     fn config_value_redacts_the_endpoint_value() {

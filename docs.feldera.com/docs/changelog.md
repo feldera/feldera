@@ -178,11 +178,11 @@ Source edition can be found on github.
   stops the other partitions.
 
 - Rust API change (`feldera-types` crate): `S2InputConfig.auth_token` and
-  `S2OutputConfig.auth_token` now have type `Secret`, and
-  `PostgresTlsConfig.ssl_client_key` has type `Option<Secret>`. The debug
-  output of a `Secret` shows `[REDACTED]`. Use `Secret::new(value)` to create
-  a secret and `expose_secret()` to read it. The JSON configuration, the REST
-  API, and the OpenAPI schema do not change.
+  `S2OutputConfig.auth_token` now have type `Secret`.
+  `PostgresTlsConfig.ssl_client_key` and `PubSubInputConfig.credentials` have
+  type `Option<Secret>`. The debug output of a `Secret` shows `[REDACTED]`.
+  Use `Secret::new(value)` to create a secret and `expose_secret()` to read it.
+  The JSON configuration, the REST API, and the OpenAPI schema do not change.
 
 - Rust API change (`dbsp_connectors` and `feldera-adapterlib` crates):
   `input_transport_config_to_endpoint`, `output_transport_config_to_endpoint`,
@@ -190,8 +190,10 @@ Source edition can be found on github.
   each take the endpoint secret redactor as a new argument.
   `InputEndpointStatus::new` and `ControllerStatus::add_output` take it too.
   `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
-  forward the message to `error` by default. This Rust API change needs no
-  configuration change.
+  forward the message to `error` by default. `ConnectorDiagnostic::from_library`
+  keeps the error and its causes and applies the endpoint redactor.
+  S2 and Pub/Sub transport errors now show the full cause chain in the controller message and error details.
+  This Rust API change needs no configuration change.
 
 - Connectors: if a Postgres query fails after startup, the message shows
   `FATAL error on input endpoint '<name>'` only once. If TLS setup fails,

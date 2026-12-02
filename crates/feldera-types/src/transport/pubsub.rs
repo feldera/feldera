@@ -4,6 +4,7 @@ use utoipa::ToSchema;
 use crate::{
     duration::{ConfigDuration, LegacyUnit},
     duration_setting,
+    secret::Secret,
 };
 
 duration_setting!(duration_timeout, "timeout", LegacyUnit::Secs);
@@ -36,7 +37,8 @@ pub struct PubSubInputConfig {
     /// [`gcloud auth application-default login`](https://cloud.google.com/pubsub/docs/authentication#client-libs)
     /// command for authentication in your local development environment, ADC are stored in the
     /// `.config/gcloud/application_default_credentials.json` file in your home directory.
-    pub credentials: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub credentials: Option<Secret>,
 
     /// Override the default service endpoint 'pubsub.googleapis.com'
     pub endpoint: Option<String>,
@@ -90,13 +92,42 @@ pub struct PubSubInputConfig {
 
 impl crate::sensitive::SensitiveValues for PubSubInputConfig {
     fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
-        crate::sensitive::visit_optional("credentials", self.credentials.as_deref(), visit);
+        crate::sensitive::visit_optional(
+            "credentials",
+            self.credentials.as_ref().map(Secret::expose_secret),
+            visit,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Credentials and references survive a JSON round trip and stay out of debug output.
+    #[test]
+    fn credentials_round_trip_and_hide_from_debug() {
+        for credentials in [
+            r#"{"type":"service_account"}"#,
+            "${secret:kubernetes:name/key}",
+        ] {
+            let json = json!({
+                "subscription": "test_subscription",
+                "credentials": credentials,
+            });
+            let config: PubSubInputConfig = serde_json::from_value(json).unwrap();
+            let serialized = serde_json::to_value(&config).unwrap();
+            assert_eq!(serialized["credentials"], credentials);
+            assert_eq!(
+                serde_json::from_value::<PubSubInputConfig>(serialized).unwrap(),
+                config
+            );
+            let debug = format!("{config:?}");
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+            assert!(!debug.contains(credentials), "{debug}");
+        }
+    }
 
     /// Wraps the fields under test in the `subscription` key the config
     /// requires.

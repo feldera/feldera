@@ -155,11 +155,15 @@ pub fn input_transport_config_to_endpoint(
         #[cfg(not(feature = "with-nats"))]
         TransportConfig::NatsInput(_) => return Ok(None),
         #[cfg(feature = "with-s2")]
-        TransportConfig::S2Input(config) => Box::new(S2InputEndpoint::new(config)?),
+        TransportConfig::S2Input(config) => {
+            Box::new(S2InputEndpoint::new(config, redactor.clone())?)
+        }
         #[cfg(not(feature = "with-s2"))]
         TransportConfig::S2Input(_) => return Ok(None),
         #[cfg(feature = "with-pubsub")]
-        TransportConfig::PubSubInput(config) => Box::new(PubSubInputEndpoint::new(config)?),
+        TransportConfig::PubSubInput(config) => {
+            Box::new(PubSubInputEndpoint::new(config, redactor.clone())?)
+        }
         #[cfg(not(feature = "with-pubsub"))]
         TransportConfig::PubSubInput(_) => return Ok(None),
         TransportConfig::UrlInput(config) => Box::new(UrlInputEndpoint::new(config)),
@@ -241,7 +245,10 @@ pub fn output_transport_config_to_endpoint(
             Ok(Some(Box::new(RedisOutputEndpoint::new(config)?)))
         }
         #[cfg(feature = "with-s2")]
-        TransportConfig::S2Output(config) => Ok(Some(Box::new(S2OutputEndpoint::new(config)?))),
+        TransportConfig::S2Output(config) => Ok(Some(Box::new(S2OutputEndpoint::new(
+            config,
+            redactor.clone(),
+        )?))),
         #[cfg(feature = "with-nats")]
         TransportConfig::NatsOutput(config) => {
             Ok(Some(Box::new(NatsOutputEndpoint::new(config, shutdown)?)))
@@ -261,6 +268,46 @@ mod tests {
         Arc, CancellationToken, SecretRedactor, input_transport_config_to_endpoint,
         output_transport_config_to_endpoint,
     };
+
+    /// Opens an input that must fail before it uses the parser.
+    #[cfg(any(feature = "with-s2", feature = "with-pubsub"))]
+    pub(super) fn input_open_error(endpoint: &dyn super::TransportInputEndpoint) -> anyhow::Error {
+        use feldera_adapterlib::ConnectorMetadata;
+        use feldera_adapterlib::catalog::StagedBuffers;
+        use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
+        use feldera_adapterlib::test::MockInputConsumer;
+        use feldera_types::program_schema::Relation;
+
+        struct UnusedParser;
+        impl Parser for UnusedParser {
+            fn parse(
+                &mut self,
+                _: &[u8],
+                _: Option<ConnectorMetadata>,
+            ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+                unreachable!()
+            }
+            fn stage(&self, _: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+                unreachable!()
+            }
+            fn splitter(&self) -> Box<dyn Splitter> {
+                unreachable!()
+            }
+            fn fork(&self) -> Box<dyn Parser> {
+                unreachable!()
+            }
+        }
+
+        endpoint
+            .open(
+                Box::new(MockInputConsumer::new()),
+                Box::new(UnusedParser),
+                Relation::empty(),
+                None,
+            )
+            .err()
+            .expect("input must fail to open")
+    }
 
     /// The input factory registers a referenced file path in the endpoint redactor.
     #[test]
