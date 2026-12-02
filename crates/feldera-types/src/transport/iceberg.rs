@@ -1,3 +1,4 @@
+use crate::secret::Secret;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt::Display};
 use utoipa::ToSchema;
@@ -104,7 +105,8 @@ pub struct GlueCatalogConfig {
 
     /// Secret access key used to access the Glue catalog.
     #[serde(rename = "glue.secret-access-key")]
-    pub secret_access_key: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub secret_access_key: Option<Secret>,
 
     /// Profile used to access the Glue catalog.
     #[serde(rename = "glue.profile-name")]
@@ -116,7 +118,8 @@ pub struct GlueCatalogConfig {
 
     // Static session token used to access the Glue catalog.
     #[serde(rename = "glue.session-token")]
-    pub session_token: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub session_token: Option<Secret>,
 
     /// The 12-digit ID of the Glue catalog.
     #[serde(rename = "glue.id")]
@@ -142,11 +145,13 @@ pub struct RestCatalogConfig {
     ///
     /// A key and secret pair separated by ":" (key is optional).
     #[serde(rename = "rest.credential")]
-    pub credential: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub credential: Option<Secret>,
 
     /// Bearer token value to use for `Authorization` header.
     #[serde(rename = "rest.token")]
-    pub token: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub token: Option<Secret>,
 
     // Desired scope of the requested security token (default: catalog).
     #[serde(rename = "rest.scope")]
@@ -196,11 +201,13 @@ pub struct S3TablesCatalogConfig {
 
     /// Secret access key used to access the S3 Tables catalog.
     #[serde(rename = "s3tables.secret-access-key")]
-    pub secret_access_key: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub secret_access_key: Option<Secret>,
 
     /// Static session token used to access the S3 Tables catalog.
     #[serde(rename = "s3tables.session-token")]
-    pub session_token: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub session_token: Option<Secret>,
 
     /// Profile used to access the S3 Tables catalog.
     #[serde(rename = "s3tables.profile-name")]
@@ -670,24 +677,15 @@ fn visit_catalog_sensitive_values(
     visit: &mut dyn FnMut(&str, &str),
 ) {
     use crate::sensitive::{credential_header, visit_optional, visit_url};
-    visit_optional(
-        "glue.secret-access-key",
-        glue.secret_access_key.as_deref(),
-        visit,
-    );
-    visit_optional("glue.session-token", glue.session_token.as_deref(), visit);
-    visit_optional(
-        "s3tables.secret-access-key",
-        s3tables.secret_access_key.as_deref(),
-        visit,
-    );
-    visit_optional(
-        "s3tables.session-token",
-        s3tables.session_token.as_deref(),
-        visit,
-    );
-    visit_optional("rest.credential", rest.credential.as_deref(), visit);
-    visit_optional("rest.token", rest.token.as_deref(), visit);
+    let mut visit_secret = |name: &str, secret: &Option<Secret>| {
+        visit_optional(name, secret.as_ref().map(Secret::expose_secret), visit);
+    };
+    visit_secret("glue.secret-access-key", &glue.secret_access_key);
+    visit_secret("glue.session-token", &glue.session_token);
+    visit_secret("s3tables.secret-access-key", &s3tables.secret_access_key);
+    visit_secret("s3tables.session-token", &s3tables.session_token);
+    visit_secret("rest.credential", &rest.credential);
+    visit_secret("rest.token", &rest.token);
     if let Some(uri) = &rest.uri {
         visit_url("rest.uri", uri, visit);
     }
@@ -734,6 +732,48 @@ mod test {
         serde_json::from_value(value).unwrap()
     }
 
+    fn check_credentials<T>(fields: [&str; 2])
+    where
+        T: serde::de::DeserializeOwned + Serialize + std::fmt::Debug + Eq,
+    {
+        for value in ["iceberg-catalog-secret", "${secret:kubernetes:name/key}"] {
+            let config: T = serde_json::from_value(json!({
+                (fields[0]): value,
+                (fields[1]): value,
+            }))
+            .unwrap();
+            let serialized = serde_json::to_value(&config).unwrap();
+            for field in fields {
+                assert_eq!(serialized[field], value);
+            }
+            assert_eq!(serde_json::from_value::<T>(serialized).unwrap(), config);
+            let debug = format!("{config:?}");
+            assert!(!debug.contains(value), "{debug}");
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+        }
+    }
+
+    /// Glue credentials keep their JSON values and stay hidden in Debug.
+    #[test]
+    fn glue_credentials_round_trip_and_hide_from_debug() {
+        check_credentials::<GlueCatalogConfig>(["glue.secret-access-key", "glue.session-token"]);
+    }
+
+    /// Rest credentials keep their JSON values and stay hidden in Debug.
+    #[test]
+    fn rest_credentials_round_trip_and_hide_from_debug() {
+        check_credentials::<RestCatalogConfig>(["rest.credential", "rest.token"]);
+    }
+
+    /// S3Tables credentials keep their JSON values and stay hidden in Debug.
+    #[test]
+    fn s3tables_credentials_round_trip_and_hide_from_debug() {
+        check_credentials::<S3TablesCatalogConfig>([
+            "s3tables.secret-access-key",
+            "s3tables.session-token",
+        ]);
+    }
+
     #[test]
     fn s3tables_config_deserializes() {
         let config = config(json!({
@@ -758,8 +798,8 @@ mod test {
         );
         assert_eq!(s3tables.region.as_deref(), Some("us-east-2"));
         assert_eq!(s3tables.access_key_id.as_deref(), Some("key"));
-        assert_eq!(s3tables.secret_access_key.as_deref(), Some("secret"));
-        assert_eq!(s3tables.session_token.as_deref(), Some("token"));
+        assert_eq!(s3tables.secret_access_key, Some(Secret::from("secret")));
+        assert_eq!(s3tables.session_token, Some(Secret::from("token")));
         assert_eq!(s3tables.profile_name.as_deref(), Some("profile"));
         assert_eq!(s3tables.endpoint.as_deref(), Some("http://localhost:4566"));
         assert!(config.fileio_config.is_empty());

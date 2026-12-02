@@ -30,7 +30,7 @@ use deltalake::{
 };
 use feldera_adapterlib::{
     errors::controller::ControllerError,
-    test::{Capability, Updates, ZSet, default_timeout_ms, wait},
+    test::{Capability, ConnectorTestEngine, Updates, ZSet, default_timeout_ms, wait},
 };
 #[cfg(feature = "delta-unity-test")]
 use feldera_storage::tokio::TOKIO;
@@ -68,6 +68,28 @@ use tokio::{
 };
 use tracing::{debug, info};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+/// A Delta table path below a regular file is redacted when the reader opens.
+#[engine_test]
+pub fn delta_table_input_redacts_local_path(engine: &dyn ConnectorTestEngine) {
+    let file = NamedTempFile::new().unwrap();
+    let path = file.path().join("table");
+    let value = path.to_str().unwrap();
+    let reference = "${secret:kubernetes:delta_table/path}";
+    let transport = json!({"name": "delta_table_input", "config": {"mode": "snapshot", "uri": value, "max_retries": 0}});
+    let text = crate::integrated::tests::input_open_error(
+        engine,
+        &basic_relation(),
+        transport,
+        reference,
+        value,
+    );
+    assert!(
+        text.contains(&format!("invalid Delta table uri '{reference}'")),
+        "{text}"
+    );
+    assert!(!text.contains(value), "{text}");
+}
 
 /// Returns the rows that a file output connector wrote to `file` in the `insert_delete`
 /// format, as a Z-set of rows of `relation`.

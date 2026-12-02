@@ -10,7 +10,7 @@ use crate::{
 };
 use chrono::{NaiveDateTime, TimeDelta};
 use crossbeam::channel::Receiver;
-use feldera_adapterlib::test::{Updates, ZSet, wait};
+use feldera_adapterlib::test::{ConnectorTestEngine, Updates, ZSet, wait};
 use feldera_types::{
     adapter_stats::{ConnectorHealthStatus, TransactionStatus},
     program_schema::{ColumnType, Field, Relation},
@@ -24,6 +24,28 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use tracing::info;
+
+/// Opening a missing Iceberg metadata file reports the registered path through the endpoint.
+#[engine_test]
+pub fn iceberg_input_redacts_local_path(engine: &dyn ConnectorTestEngine) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-metadata.json");
+    let value = path.to_str().unwrap();
+    let reference = "${secret:kubernetes:iceberg/path}";
+    let transport = json!({"name": "iceberg_input", "config": {"mode": "snapshot", "metadata_location": value, "max_retries": 0}});
+    let text = crate::integrated::tests::input_open_error(
+        engine,
+        &crate::integrated::iceberg::tests::basic_relation(),
+        transport,
+        reference,
+        value,
+    );
+    assert!(
+        text.contains(&format!("error opening Iceberg table at '{reference}'")),
+        "{text}"
+    );
+    assert!(!text.contains(value), "{text}");
+}
 
 /// Store test dataset in an ndjson file
 pub(super) fn data_to_ndjson(data: &[Value]) -> NamedTempFile {

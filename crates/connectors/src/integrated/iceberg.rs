@@ -9,13 +9,16 @@ use crate::{
 };
 use anyhow::{Result as AnyResult, anyhow};
 use chrono::Utc;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_iceberg::{
     DataFile, IcebergSink, Layout, PendingCommit, SinkError, iceberg_output_serde_config,
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::iceberg::IcebergWriterConfig;
 use std::cmp::min;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +27,10 @@ use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info, info_span, warn};
+
+fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
 
 /// Rows that each thread encodes at a time.
 const CHUNK_SIZE: usize = 100_000;
@@ -36,6 +43,7 @@ const DEFAULT_OPEN_TIME: Duration = Duration::from_secs(5 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 
 struct Inner {
+    redactor: Arc<SecretRedactor>,
     endpoint_id: EndpointId,
     endpoint_name: String,
     config: IcebergWriterConfig,
@@ -76,8 +84,9 @@ impl IcebergOutputEndpoint {
         continue_previous_state: bool,
         is_index: bool,
         output_buffered: bool,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<Self, ControllerError> {
-        Self::check_config(endpoint_name, config, is_index)?;
+        Self::check_config(endpoint_name, config, is_index, &redactor)?;
         if !output_buffered {
             warn!(
                 "iceberg {endpoint_name}: without 'enable_output_buffer', each step with output \
@@ -107,10 +116,13 @@ impl IcebergOutputEndpoint {
                 ControllerError::output_transport_error(
                     endpoint_name,
                     true,
-                    anyhow!(
-                        "error creating or opening Iceberg table '{}': {e:#}",
-                        config.table_name
-                    ),
+                    anyhow::Error::new(diagnostic(
+                        anyhow!(
+                            "error creating or opening Iceberg table '{}': {e:#}",
+                            config.table_name
+                        ),
+                        &redactor,
+                    )),
                 )
             })?;
 
@@ -124,6 +136,7 @@ impl IcebergOutputEndpoint {
             shutdown,
             is_index,
             sink,
+            redactor,
         ))
     }
 
@@ -131,17 +144,24 @@ impl IcebergOutputEndpoint {
         endpoint_name: &str,
         config: &IcebergWriterConfig,
         is_index: bool,
+        redactor: &SecretRedactor,
     ) -> Result<(), ControllerError> {
-        config
-            .validate()
-            .map_err(|e| ControllerError::invalid_transport_configuration(endpoint_name, &e))?;
+        config.validate().map_err(|e| {
+            ControllerError::invalid_transport_configuration(
+                endpoint_name,
+                diagnostic(anyhow!(e), redactor).message(),
+            )
+        })?;
         if config.threads.unwrap_or(1) > 1 && !is_index {
             return Err(ControllerError::invalid_transport_configuration(
                 endpoint_name,
-                "Parallel writes (threads > 1) require the view to have a unique key to \
+                ConnectorDiagnostic::fixed(
+                    "Parallel writes (threads > 1) require the view to have a unique key to \
                  ensure correct ordering of inserts and deletes. Please specify the `index` \
                  property in the connector configuration. For more details, see: \
                  https://docs.feldera.com/connectors/unique_keys",
+                )
+                .message(),
             ));
         }
         Ok(())
@@ -159,8 +179,10 @@ impl IcebergOutputEndpoint {
         shutdown: CancellationToken,
         is_index: bool,
         sink: IcebergSink,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         let inner = Arc::new(Inner {
+            redactor,
             endpoint_id,
             endpoint_name: endpoint_name.to_string(),
             config: config.clone(),
@@ -309,6 +331,7 @@ impl Inner {
                         "{description} failed (attempt {retries}, retrying in {backoff:?}): {e:#}"
                     );
                     self.set_health(self.retry_health(&message));
+                    let message = self.redactor.redact(&message);
                     warn!("iceberg {}: {message}", self.endpoint_name);
                     sleep(backoff).await;
                     backoff = min(backoff * 2, MAX_BACKOFF);
@@ -378,8 +401,9 @@ impl Inner {
                     // Ends the retry text, if the commit was retried before the table changed.
                     self.set_health(self.health());
                     warn!(
-                        "iceberg {}: {e:#}. Writing the batch again.",
-                        self.endpoint_name
+                        "iceberg {}: {}. Writing the batch again.",
+                        self.endpoint_name,
+                        self.redactor.redact(&format!("{e:#}"))
                     );
                     earlier = Some(pending);
                 }
@@ -391,7 +415,7 @@ impl Inner {
                             self.endpoint_id,
                             &self.endpoint_name,
                             false,
-                            e,
+                            anyhow::Error::new(diagnostic(e, &self.redactor)),
                             Some("iceberg_commit"),
                         );
                     }
@@ -490,7 +514,7 @@ async fn write_range(
                 inner.endpoint_id,
                 &inner.endpoint_name,
                 false,
-                e,
+                anyhow::Error::new(diagnostic(e, &inner.redactor)),
                 Some("iceberg_uniqueness_violation"),
             );
         }
@@ -555,6 +579,7 @@ impl Encoder for IcebergOutputEndpoint {
                     "writing to the Iceberg table was aborted: the pipeline is shutting down"
                 ))
             })
+            .map_err(|e| anyhow::Error::new(diagnostic(e, &inner.redactor)))
     }
 }
 
@@ -639,6 +664,20 @@ pub mod tests {
     /// View with a column of every SQL type.
     pub fn value_relation() -> Relation {
         relations::every_type("iceberg_output")
+    }
+
+    /// The output constructor reports an invalid table_name with its endpoint reference.
+    #[test]
+    fn iceberg_output_redacts_table_name() {
+        let value = "invalid-table-literal";
+        let reference = "${secret:kubernetes:iceberg/table_name}";
+        let transport = json!({"name": "iceberg_output", "config": {"catalog_type": "rest", "table_name": value}});
+        assert_eq!(
+            crate::integrated::tests::output_open_error(transport, reference, value),
+            format!(
+                r#"invalid controller configuration: invalid transport configuration for endpoint 'test_output': invalid 'table_name' '{reference}': expected the "namespace.table" format"#
+            )
+        );
     }
 
     /// The index of [`value_relation`] on `bigint`.
@@ -738,6 +777,7 @@ pub mod tests {
             shutdown,
             indexed,
             sink,
+            Default::default(),
         );
         (endpoint, catalog)
     }
@@ -1408,6 +1448,7 @@ pub mod tests {
             CancellationToken::new(),
             false,
             sink,
+            Default::default(),
         );
         // The Glue client converts every schema of the table, and fails on this column.
         TOKIO.block_on(warehouse.add_column("t", "at", PrimitiveType::Timestamptz));
@@ -1590,10 +1631,11 @@ pub mod tests {
             "threads": 2,
         }))
         .unwrap();
-        let error = IcebergOutputEndpoint::check_config("test_endpoint", &config, false)
+        let redactor = SecretRedactor::new();
+        let error = IcebergOutputEndpoint::check_config("test_endpoint", &config, false, &redactor)
             .unwrap_err()
             .to_string();
         assert!(error.contains("unique key"), "{error}");
-        IcebergOutputEndpoint::check_config("test_endpoint", &config, true).unwrap();
+        IcebergOutputEndpoint::check_config("test_endpoint", &config, true, &redactor).unwrap();
     }
 }

@@ -1,3 +1,4 @@
+use super::diagnostic;
 use crate::catalog::{ArrowStream, InputCollectionHandle};
 use crate::format::InputBuffer;
 use crate::integrated::DistributedInput;
@@ -73,6 +74,7 @@ use deltalake::table::builder::ensure_table_uri;
 use deltalake::table::config::TablePropertiesExt;
 use deltalake::table::state::DeltaTableState;
 use deltalake::{DeltaTable, DeltaTableBuilder, DeltaTableError, Path, datafusion};
+use feldera_adapterlib::errors::controller::ConfigError;
 use feldera_adapterlib::format::{ParseError, StagedInputBuffer};
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::transport::{InputQueueEntry, Resume, Watermark, parse_resume_info};
@@ -93,6 +95,7 @@ use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::{FtModel, PipelineConfig};
 use feldera_types::coordination::{InputFloor, InputShard};
 use feldera_types::program_schema::{Field, Relation};
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::delta_table::{
     DeltaTableIngestMode, DeltaTableReaderConfig, DeltaTableTransactionMode,
 };
@@ -911,6 +914,7 @@ pub struct DeltaTableInputEndpoint {
     datafusion: SessionContext,
     consumer: Box<dyn InputConsumer>,
     distributed: Option<DistributedInput>,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl DeltaTableInputEndpoint {
@@ -921,6 +925,7 @@ impl DeltaTableInputEndpoint {
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         consumer: Box<dyn InputConsumer>,
         distributed: Option<DistributedInput>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         register_storage_handlers();
 
@@ -971,6 +976,7 @@ impl DeltaTableInputEndpoint {
             datafusion,
             consumer,
             distributed,
+            redactor,
         }
     }
 }
@@ -980,13 +986,34 @@ impl InputEndpoint for DeltaTableInputEndpoint {
         Some(FtModel::AtLeastOnce)
     }
 }
+fn open_error(error: AnyError, redactor: &SecretRedactor) -> AnyError {
+    let report = |error| AnyError::new(diagnostic(error, redactor));
+    match error.downcast::<ControllerError>() {
+        Ok(ControllerError::InputTransportError {
+            endpoint_name,
+            fatal,
+            error,
+        }) => ControllerError::input_transport_error(&endpoint_name, fatal, report(error)).into(),
+        Ok(ControllerError::Config { mut config_error }) => {
+            if let ConfigError::InvalidTransportConfig { error, .. } = &mut *config_error {
+                *error = diagnostic(anyhow!(std::mem::take(error)), redactor)
+                    .message()
+                    .to_owned();
+            }
+            ControllerError::Config { config_error }.into()
+        }
+        Ok(other) => other.into(),
+        Err(error) => report(error),
+    }
+}
+
 impl IntegratedInputEndpoint for DeltaTableInputEndpoint {
     fn open(
         self: Box<Self>,
         input_handle: &InputCollectionHandle,
         resume_info: Option<JsonValue>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(DeltaTableInputReader::new(
+        let reader = DeltaTableInputReader::new(
             self.endpoint_name,
             self.config,
             self.datafusion,
@@ -994,7 +1021,10 @@ impl IntegratedInputEndpoint for DeltaTableInputEndpoint {
             input_handle,
             resume_info,
             self.distributed,
-        )?))
+            self.redactor.clone(),
+        )
+        .map_err(|e| open_error(e, &self.redactor))?;
+        Ok(Box::new(reader))
     }
 }
 
@@ -1072,6 +1102,7 @@ fn validate_distributed(config: &DeltaTableReaderConfig) -> AnyResult<()> {
 }
 
 impl DeltaTableInputReader {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint_name: String,
         mut config: DeltaTableReaderConfig,
@@ -1080,6 +1111,7 @@ impl DeltaTableInputReader {
         input_handle: &InputCollectionHandle,
         resume_info: Option<JsonValue>,
         distributed: Option<DistributedInput>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         let (sender, receiver) = channel(PipelineState::Paused);
 
@@ -1241,6 +1273,7 @@ impl DeltaTableInputReader {
             schema,
             resume_info.clone(),
             distributed,
+            redactor,
         ));
 
         // This is needed to initialize completed_frontier for the connector. It's not ideal, as the completion
@@ -1912,6 +1945,7 @@ struct DeltaTableInputEndpointInner {
     /// For a distributed connector, this host's part of the input and the
     /// table version that host 0 chose.
     distributed: Option<DistributedInput>,
+    redactor: Arc<SecretRedactor>,
 
     /// On host 0 of a distributed connector, the table version that it opened,
     /// for the other hosts to read the snapshot at (see
@@ -1940,6 +1974,7 @@ enum QueueEntry {
 }
 
 impl DeltaTableInputEndpointInner {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint_name: &str,
         config: DeltaTableReaderConfig,
@@ -1948,6 +1983,7 @@ impl DeltaTableInputEndpointInner {
         schema: Relation,
         resume_info: Option<DeltaResumeInfo>,
         distributed: Option<DistributedInput>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         // A distributed connector that reads its snapshot in timestamp order
         // on more than one host orders its input with the other hosts.
@@ -1986,6 +2022,7 @@ impl DeltaTableInputEndpointInner {
             schema_table: Mutex::new(None),
             change_data_feed_enabled: AtomicBool::new(false),
             distributed,
+            redactor,
             startup_choice: Mutex::new(None),
             started_snapshot_transaction: Mutex::new(None),
         }
@@ -2679,8 +2716,8 @@ impl DeltaTableInputEndpointInner {
             .timestamp_bounds_from_log(table, timestamp_field)
             .unwrap_or_else(|e| {
                 warn!(
-                    "delta_table {}: cannot read the timestamp bounds from the Delta log, so querying the table instead: {e}",
-                    &self.endpoint_name
+                    "delta_table {}: cannot read the timestamp bounds from the Delta log, so querying the table instead: {}",
+                    &self.endpoint_name, self.redactor.redact(&e.to_string())
                 );
                 None
             });
@@ -2959,7 +2996,7 @@ impl DeltaTableInputEndpointInner {
     ///
     /// On failure before the limit: sets connector health to unhealthy, logs a warning with
     /// `description` as the message prefix, sleeps using [`calculate_backoff_delay`], then retries.
-    /// On final failure: updates health, invokes [`InputConsumer::error`], and returns `Err`.
+    /// On final failure it updates health, reports a diagnostic, and returns `Err`.
     async fn retry<F, Fut, T, E>(
         &self,
         description: &str,
@@ -2986,8 +3023,11 @@ impl DeltaTableInputEndpointInner {
                         let message = format!("{description} after {retry_count} attempts: {e}");
                         self.consumer
                             .update_connector_health(ConnectorHealth::unhealthy(&message));
-                        self.consumer
-                            .error(true, anyhow!(message.clone()), error_tag);
+                        self.consumer.report_diagnostic(
+                            true,
+                            diagnostic(anyhow!(message.clone()), &self.redactor),
+                            error_tag,
+                        );
                         return Err(anyhow!(message));
                     }
                     let backoff_delay = calculate_backoff_delay(retry_count - 1);
@@ -2997,6 +3037,7 @@ impl DeltaTableInputEndpointInner {
                     );
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
+                    let message = self.redactor.redact(&message);
                     warn!("delta_table {}: {message}", &self.endpoint_name);
                     sleep(backoff_delay).await;
                 }
@@ -3105,7 +3146,8 @@ impl DeltaTableInputEndpointInner {
         let snapshot_record_count = match snapshot_record_count {
             Ok(snapshot_record_count) => snapshot_record_count,
             Err(e) => {
-                self.consumer.error(true, e, None);
+                self.consumer
+                    .report_diagnostic(true, diagnostic(e, &self.redactor), None);
                 return;
             }
         };
@@ -3203,11 +3245,11 @@ impl DeltaTableInputEndpointInner {
                         let actions = match logstore::get_actions(new_version as u64, &bytes) {
                             Ok(actions) => actions,
                             Err(e) => {
-                                self.consumer.error(
+                                self.consumer.report_diagnostic(
                                     true,
-                                    anyhow!(
+                                    diagnostic(anyhow!(
                                         "error parsing log entry for table version {new_version}: {e}"
-                                    ),
+                                    ), &self.redactor),
                                     None,
                                 );
                                 break;
@@ -3269,7 +3311,11 @@ impl DeltaTableInputEndpointInner {
                             if self.config.transaction_mode == DeltaTableTransactionMode::Catchup {
                                 self.reset_catchup_follow_state();
                             }
-                            self.consumer.error(true, e, None);
+                            self.consumer.report_diagnostic(
+                                true,
+                                diagnostic(e, &self.redactor),
+                                None,
+                            );
                             break;
                         };
 
@@ -3428,11 +3474,11 @@ impl DeltaTableInputEndpointInner {
                             warn!(
                                 "delta_table {}: {} after {retry_count} attempts (retrying in {backoff_ms} ms)",
                                 &self.endpoint_name,
-                                table_error_text(
+                                self.redactor.redact(&table_error_text(
                                     "error loading delta table",
                                     &self.config.uri,
                                     &format!("{e:?}")
-                                ),
+                                )),
                             );
 
                             sleep(Duration::from_millis(backoff_ms)).await;
@@ -3698,8 +3744,8 @@ impl DeltaTableInputEndpointInner {
         };
         predicate().unwrap_or_else(|e| {
             info!(
-                "delta_table {}: the snapshot reads every file, because the snapshot filter '{filter}' cannot be prepared for file skipping: {e}",
-                &self.endpoint_name,
+                "delta_table {}: the snapshot reads every file, because the snapshot filter '{filter}' cannot be prepared for file skipping: {}",
+                &self.endpoint_name, self.redactor.redact(&e.to_string()),
             );
             None
         })
@@ -4015,8 +4061,9 @@ impl DeltaTableInputEndpointInner {
                     displayable(plan.as_ref()).indent(true)
                 ),
                 Err(e) => warn!(
-                    "delta_table {}: failed to compute physical plan for {descr}: {e}",
+                    "delta_table {}: failed to compute physical plan for {descr}: {}",
                     &self.endpoint_name,
+                    self.redactor.redact(&e.to_string()),
                 ),
             }
         }
@@ -4121,6 +4168,7 @@ impl DeltaTableInputEndpointInner {
                     );
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
+                    let message = self.redactor.redact(&message);
                     warn!("delta_table {}: {message}", &self.endpoint_name);
                     sleep(backoff_delay).await;
                 }
@@ -7393,6 +7441,7 @@ mod cdc_projection_tests {
             relation(skip_unused_columns),
             None,
             None,
+            Default::default(),
         )
     }
 
@@ -7425,6 +7474,7 @@ mod cdc_projection_tests {
                 ),
                 None,
                 None,
+                Default::default(),
             )
         };
         let table_schema = ArrowSchema::new(vec![
@@ -7599,6 +7649,7 @@ mod object_store_routing_tests {
             with_private_object_store_registry(shared_env).unwrap(),
             Box::new(MockInputConsumer::new()),
             None,
+            Default::default(),
         )
     }
 
@@ -7843,6 +7894,7 @@ pub mod distributed_snapshot_tests {
             relation,
             resume_info,
             shard.map(|shard| DistributedInput { shard, choice }),
+            Default::default(),
         )
     }
 
@@ -8125,6 +8177,7 @@ pub mod distributed_snapshot_tests {
                 shard,
                 choice: None,
             }),
+            Arc::default(),
         ));
         *endpoint.schema_table.lock().unwrap() = Some(table.clone());
         endpoint.register_snapshot_table(&table).await.unwrap();
@@ -9080,6 +9133,7 @@ mod timestamp_bounds_tests {
             ),
             None,
             None,
+            Default::default(),
         );
         let field = endpoint.schema.field(column).unwrap();
         let bounds = endpoint.timestamp_bounds_from_log(&table, field).unwrap()?;
@@ -9275,6 +9329,7 @@ mod snapshot_skipping_tests {
             ),
             None,
             None,
+            Default::default(),
         );
         let predicate = endpoint.snapshot_skipping_predicate(table.snapshot().unwrap())?;
         let mut kept = table

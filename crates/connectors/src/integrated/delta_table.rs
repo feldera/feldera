@@ -13,13 +13,20 @@ pub mod test;
 use arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef,
 };
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_types::display_url::{text_without_url, url_without_credentials};
+use feldera_types::library_error::LibraryError;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::serde_with_context::serde_config::{DecimalFormat, UuidFormat};
 use feldera_types::serde_with_context::{DateFormat, SqlSerdeConfig, TimestampFormat};
 pub use input::DeltaTableInputEndpoint;
 pub use output::DeltaTableWriter;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::sync::{Arc, Once};
+
+fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
+    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
+}
 
 /// Error classification for Delta table write operations.
 ///
