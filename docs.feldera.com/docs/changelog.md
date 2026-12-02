@@ -10,6 +10,15 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (Kafka output connector): when the pipeline uses the
+  `exactly_once` fault tolerance model, the pipeline now ignores
+  [`enable_output_buffer`](/connectors#configuring-the-output-buffer) on a
+  `kafka_output` connector and logs a warning. Before, a restart could cause
+  the sink to get duplicate records and lose deletes
+  ([#8145](https://github.com/feldera/feldera/issues/8145)). Thus, the
+  connector now writes one Kafka transaction for each step that has output,
+  which can increase the transaction and message rate.
+
 - Behavior change (Delta Lake input connector): the default
   [`transaction_mode`](/connectors/sources/delta#transactions) is now
   `always`. Before, it was `none`. A connector that does not set
