@@ -5188,7 +5188,8 @@ fn get_or_create_http_input_endpoint(
     };
 
     let guard = controller.register_api_connection()?;
-    let endpoint = HttpInputEndpoint::new(config.clone()).with_api_connection_guard(guard);
+    let endpoint = HttpInputEndpoint::with_redactor(config.clone(), Arc::default())
+        .with_api_connection_guard(guard);
     // Create endpoint config.
     let config = InputEndpointConfig::new(
         table_name,
@@ -5484,6 +5485,7 @@ async fn output_endpoint(
         format,
         http_output_config.backpressure,
         controller.shutdown_token().clone(),
+        Arc::default(),
     );
     // Pre-connect the streaming receiver before `add_output_endpoint` so the
     // initial snapshot (when `send_snapshot` is enabled) is captured rather
@@ -7129,9 +7131,12 @@ mod test_program_load {
     #[test]
     fn ingress_endpoint_cache_follows_the_program_generation() {
         let endpoint = || {
-            HttpInputEndpoint::new(HttpInputConfig {
-                name: "t".to_string(),
-            })
+            HttpInputEndpoint::with_redactor(
+                HttpInputConfig {
+                    name: "t".to_string(),
+                },
+                Arc::default(),
+            )
         };
         let mut cache = IngressEndpointCache::new();
         assert!(cache.get(0, "t").is_none());
@@ -11273,7 +11278,10 @@ pub mod test_http {
                     endpoint_name,
                     endpoint_config,
                     Box::new(StepsDuringOpenEndpoint {
-                        inner: crate::transport::http::HttpInputEndpoint::new(http_config),
+                        inner: crate::transport::http::HttpInputEndpoint::with_redactor(
+                            http_config,
+                            Arc::default(),
+                        ),
                         controller: controller.clone(),
                         min_steps_while_opening: 2,
                         has_stepped_while_opening: has_stepped_while_opening.clone(),
