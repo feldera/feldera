@@ -56,6 +56,34 @@ impl KeyPositions {
     }
 }
 
+/// Keys whose bit positions are computed and prefetched before any of their
+/// bits are set, so that their cache misses overlap.
+const PREFETCH_BATCH: usize = 16;
+
+/// Smallest filter that inserts keys in batches. A smaller filter stays in
+/// cache, where batching costs more than the prefetch saves. In a
+/// microbenchmark, batches were 0.8x as fast at 240 KB, and 1.28x to 2.5x as
+/// fast from 9.6 MB.
+const PREFETCH_MIN_BYTES: usize = 8 << 20;
+
+/// Starts to load the word that holds `bit` into the cache.
+///
+/// Only x86-64 has a stable prefetch intrinsic. On other targets this does
+/// nothing, and the builder does not batch.
+#[inline(always)]
+fn prefetch(words: &[u64], bit: u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let word = words.as_ptr().wrapping_add((bit >> 6) as usize);
+        // SAFETY: a prefetch is only a hint. It does not read memory or fault,
+        // whatever the address.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(word.cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (words, bit);
+}
+
 /// Accumulates keys into every module of a filter.
 ///
 /// Keys can only be added here, before [`Self::finish`]. A finished filter may
@@ -68,6 +96,13 @@ pub struct ModularBloomFilterBuilder {
     /// each one, and gives none out.
     modules: Vec<Arc<[u64]>>,
     layout: ModuleLayout,
+    /// Whether keys are inserted in batches of [`PREFETCH_BATCH`].
+    batched: bool,
+    /// Hashes not inserted yet. Always empty unless `batched`. On the heap,
+    /// so the builder stays small inside the enums that hold it.
+    pending: Vec<u64>,
+    /// Bit positions of the pending keys, kept to reuse the allocation.
+    positions: Vec<u64>,
 }
 
 impl Clone for ModularBloomFilterBuilder {
@@ -76,6 +111,9 @@ impl Clone for ModularBloomFilterBuilder {
         Self {
             modules: self.modules.iter().map(|m| Arc::from(&m[..])).collect(),
             layout: self.layout,
+            batched: self.batched,
+            pending: self.pending.clone(),
+            positions: Vec::new(),
         }
     }
 }
@@ -83,6 +121,11 @@ impl Clone for ModularBloomFilterBuilder {
 impl ModularBloomFilterBuilder {
     /// Allocates every module of `layout`, zeroed.
     pub fn new(layout: ModuleLayout) -> Self {
+        let batched = cfg!(target_arch = "x86_64") && layout.total_bytes() >= PREFETCH_MIN_BYTES;
+        Self::with_batching(layout, batched)
+    }
+
+    fn with_batching(layout: ModuleLayout, batched: bool) -> Self {
         let words = layout.words_per_module() as usize;
         Self {
             modules: (0..layout.total_modules())
@@ -90,6 +133,9 @@ impl ModularBloomFilterBuilder {
                 .map(|_| unsafe { Arc::<[u64]>::new_zeroed_slice(words).assume_init() })
                 .collect(),
             layout,
+            batched,
+            pending: Vec::with_capacity(if batched { PREFETCH_BATCH } else { 0 }),
+            positions: Vec::new(),
         }
     }
 
@@ -104,23 +150,53 @@ impl ModularBloomFilterBuilder {
     // Callers drive this one key at a time from another crate. Inline to avoid call overhead.
     #[inline]
     pub fn insert_hash(&mut self, hash: u64) {
-        let mut positions = KeyPositions::new(&self.layout, hash);
-        for module in &mut self.modules {
-            // SAFETY: the builder holds the only handle to `module`, and
-            // `&mut self` keeps any other reference to it from being live.
-            // `Arc::get_mut` would check this with an atomic operation per
-            // module, which makes building up to several times slower.
-            let words = unsafe {
-                std::slice::from_raw_parts_mut(Arc::as_ptr(module) as *mut u64, module.len())
-            };
-            for bit in positions.next_module() {
-                set(words, bit);
+        if self.batched {
+            self.pending.push(hash);
+            if self.pending.len() == PREFETCH_BATCH {
+                self.flush();
+            }
+        } else {
+            let mut positions = KeyPositions::new(&self.layout, hash);
+            for module in &mut self.modules {
+                let words = module_words(module);
+                for bit in positions.next_module() {
+                    set(words, bit);
+                }
+            }
+        }
+    }
+
+    /// Inserts the pending keys. It computes and prefetches all of their bit
+    /// positions first, then sets the bits, so the cache misses overlap. The
+    /// bits are the same as one key at a time would set.
+    fn flush(&mut self) {
+        self.positions.clear();
+        for &hash in &self.pending {
+            let mut positions = KeyPositions::new(&self.layout, hash);
+            for module in &self.modules {
+                for bit in positions.next_module() {
+                    prefetch(module, bit);
+                    self.positions.push(bit);
+                }
+            }
+        }
+        self.pending.clear();
+
+        let per_module = self.layout.hashes_per_module() as usize;
+        let per_key = per_module * self.modules.len();
+        for key in self.positions.chunks_exact(per_key) {
+            for (module, bits) in self.modules.iter_mut().zip(key.chunks_exact(per_module)) {
+                let words = module_words(module);
+                for &bit in bits {
+                    set(words, bit);
+                }
             }
         }
     }
 
     /// Completes the filter with all modules resident, without copying them.
-    pub fn finish(self) -> ModularBloomFilter {
+    pub fn finish(mut self) -> ModularBloomFilter {
+        self.flush();
         let density = ModuleDensity::new(self.modules.iter().map(|m| count_set_bits(m)).collect());
         ModularBloomFilter {
             modules: self.modules.into_iter().collect(),
@@ -128,6 +204,16 @@ impl ModularBloomFilterBuilder {
             layout: self.layout,
         }
     }
+}
+
+/// The words of a module that a builder owns, for writing.
+#[inline(always)]
+fn module_words(module: &mut Arc<[u64]>) -> &mut [u64] {
+    // SAFETY: the builder holds the only handle to `module`, and `&mut` keeps
+    // any other reference to it from being live. `Arc::get_mut` would check
+    // this with an atomic operation per module, which makes building up to
+    // several times slower.
+    unsafe { std::slice::from_raw_parts_mut(Arc::as_ptr(module) as *mut u64, module.len()) }
 }
 
 /// A Bloom filter whose accuracy can be traded for memory by dropping modules.
@@ -402,6 +488,39 @@ mod tests {
     /// insertion wrote for them. One chain serves every module, so a mistake in
     /// how it is advanced would silently shift a truncated filter's bits and
     /// turn every stored key into a false negative.
+    /// Batched insertion must set the same bits as insertion one key at a
+    /// time. This includes a last batch that is not full, and a builder that
+    /// is cloned while keys wait.
+    #[test]
+    fn batched_insertion_sets_the_same_bits() {
+        let bits = |f: ModularBloomFilter| -> Vec<Vec<u64>> {
+            f.modules.iter().map(|m| m.to_vec()).collect()
+        };
+        for (modules, hashes) in [(1u32, 1u32), (4, 3), (8, 2), (5, 4)] {
+            let layout = ModuleLayout::new(modules, 64, hashes).unwrap();
+            for keys in [0u64, 1, 15, 16, 17, 1_000] {
+                let mut single = ModularBloomFilterBuilder::with_batching(layout, false);
+                let mut batched = ModularBloomFilterBuilder::with_batching(layout, true);
+                for i in 0..keys {
+                    single.insert_hash(sample(i));
+                    batched.insert_hash(sample(i));
+                }
+                let cloned = batched.clone();
+                let expected = bits(single.finish());
+                assert_eq!(
+                    bits(batched.finish()),
+                    expected,
+                    "{modules}x{hashes}, {keys} keys"
+                );
+                assert_eq!(
+                    bits(cloned.finish()),
+                    expected,
+                    "clone, {modules}x{hashes}, {keys} keys"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_prefix_walk_reproduces_the_full_walk() {
         for (modules, hashes) in [(1u32, 1u32), (4, 3), (8, 2), (13, 1), (5, 4)] {
