@@ -27,6 +27,13 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Rust API change (`feldera-types` crate): `S2InputConfig.auth_token` and
+  `S2OutputConfig.auth_token` now have type `Secret`, and
+  `PostgresTlsConfig.ssl_client_key` has type `Option<Secret>`. The debug
+  output of a `Secret` shows `[REDACTED]`. Use `Secret::new(value)` to create
+  a secret and `expose_secret()` to read it. The JSON configuration, the REST
+  API, and the OpenAPI schema do not change.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

@@ -1,3 +1,4 @@
+use crate::secret::Secret;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -25,7 +26,8 @@ pub struct S2InputConfig {
     /// S2 stream name.
     pub stream: String,
     /// S2 authentication token.
-    pub auth_token: String,
+    #[schema(value_type = String)]
+    pub auth_token: Secret,
     /// Custom S2 endpoint URL (e.g., "http://localhost:8080").
     /// If not set, uses the default S2 cloud endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,7 +45,8 @@ pub struct S2OutputConfig {
     /// S2 stream name.
     pub stream: String,
     /// S2 authentication token.
-    pub auth_token: String,
+    #[schema(value_type = String)]
+    pub auth_token: Secret,
     /// Custom S2 endpoint URL (e.g., "http://localhost:8080").
     /// If not set, uses the default S2 cloud endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,12 +55,51 @@ pub struct S2OutputConfig {
 
 impl crate::sensitive::SensitiveValues for S2InputConfig {
     fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
-        visit("auth_token", &self.auth_token);
+        visit("auth_token", self.auth_token.expose_secret());
     }
 }
 
 impl crate::sensitive::SensitiveValues for S2OutputConfig {
     fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
-        visit("auth_token", &self.auth_token);
+        visit("auth_token", self.auth_token.expose_secret());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn input_auth_token_round_trips_and_hides_from_debug() {
+        for token in ["s2-input-token", "${secret:kubernetes:name/key}"] {
+            let json = json!({
+                "basin": "test-basin",
+                "stream": "test-stream",
+                "auth_token": token,
+                "start_from": "Beginning",
+            });
+            let config: S2InputConfig = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&config).unwrap(), json);
+            let debug = format!("{config:?}");
+            assert!(!debug.contains(token));
+            assert!(debug.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn output_auth_token_round_trips_and_hides_from_debug() {
+        for token in ["s2-output-token", "${secret:kubernetes:name/key}"] {
+            let json = json!({
+                "basin": "test-basin",
+                "stream": "test-stream",
+                "auth_token": token,
+            });
+            let config: S2OutputConfig = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&config).unwrap(), json);
+            let debug = format!("{config:?}");
+            assert!(!debug.contains(token));
+            assert!(debug.contains("[REDACTED]"));
+        }
     }
 }
