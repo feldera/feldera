@@ -606,9 +606,14 @@ mod tests {
         let config: TransportConfig =
             serde_json::from_value(json!({ "name": "nexmark", "config": { "table": "bid" } }))
                 .unwrap();
-        let endpoint =
-            input_transport_config_to_endpoint(&config, "test", default_secrets_directory(), None)
-                .unwrap();
+        let endpoint = input_transport_config_to_endpoint(
+            &config,
+            "test",
+            default_secrets_directory(),
+            None,
+            &Arc::default(),
+        )
+        .unwrap();
         assert!(endpoint.is_some());
     }
 }

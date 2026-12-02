@@ -1779,6 +1779,16 @@ pub trait OutputEndpointCallbacks: Send + Sync {
     /// `tag` groups errors of one kind, e.g., for rate limiting.
     fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>);
 
+    /// Reports an endpoint diagnostic through [`Self::error`] by default.
+    fn report_diagnostic(
+        &self,
+        fatal: bool,
+        diagnostic: ConnectorDiagnostic,
+        tag: Option<&'static str>,
+    ) {
+        self.error(fatal, AnyError::new(diagnostic), tag)
+    }
+
     /// Updates the health status of the connector.
     ///
     /// An endpoint that retries an operation for a long time, such as a sink
@@ -2096,6 +2106,37 @@ impl<M, D> InputCommandReceiver<M, D> {
 mod test {
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
+
+    /// Output diagnostics forward the message, fatal flag, and tag to the error callback.
+    #[test]
+    fn output_diagnostic_forwards_message_fatal_and_tag() {
+        #[derive(Default)]
+        struct Callbacks(Mutex<Vec<(String, bool, Option<&'static str>)>>);
+
+        impl OutputEndpointCallbacks for Callbacks {
+            fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>) {
+                self.0.lock().unwrap().push((error.to_string(), fatal, tag));
+            }
+
+            fn update_connector_health(&self, _health: ConnectorHealth) {}
+            fn set_custom_metrics(&self, _metrics: Arc<dyn ConnectorMetrics>) {}
+        }
+
+        let callbacks = Callbacks::default();
+        callbacks.report_diagnostic(
+            true,
+            ConnectorDiagnostic::fixed("write failed"),
+            Some("write"),
+        );
+        callbacks.report_diagnostic(false, ConnectorDiagnostic::fixed("retrying"), None);
+        assert_eq!(
+            *callbacks.0.lock().unwrap(),
+            [
+                ("write failed".to_string(), true, Some("write")),
+                ("retrying".to_string(), false, None)
+            ]
+        );
+    }
 
     /// Resume info keeps its required features through a round trip, and
     /// passes the check only if every one of them is known.
