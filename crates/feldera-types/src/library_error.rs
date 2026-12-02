@@ -72,8 +72,12 @@ impl LibraryError {
         let mut text = raw.to_string();
         let mut source = raw.source();
         while let Some(cause) = source {
-            text.push_str(": ");
-            text.push_str(&cause.to_string());
+            let cause_text = cause.to_string();
+            // Some errors print their source in their own text.
+            if !text.ends_with(&cause_text) {
+                text.push_str(": ");
+                text.push_str(&cause_text);
+            }
             source = cause.source();
         }
         let text = match endpoint_redactor {
@@ -263,6 +267,19 @@ mod tests {
         assert_eq!(
             error.text_for_endpoint(&redactor),
             format!("rejected: {endpoint_reference}")
+        );
+    }
+
+    /// A source that the error already prints at its end is not repeated.
+    #[test]
+    fn a_source_that_the_error_prints_is_not_repeated() {
+        let error = LibraryError::wrap(driver(
+            "Message production error: MessageSizeTooLarge",
+            Some("MessageSizeTooLarge"),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Message production error: MessageSizeTooLarge"
         );
     }
 
