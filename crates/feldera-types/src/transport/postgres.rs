@@ -1,3 +1,4 @@
+use crate::secret::Secret;
 use crate::size::{ConfigSize, LegacySizeUnit};
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
@@ -47,7 +48,8 @@ pub struct PostgresTlsConfig {
     pub ssl_client_location: Option<String>,
 
     /// The client certificate key in PEM format.
-    pub ssl_client_key: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub ssl_client_key: Option<Secret>,
 
     /// Path to the client certificate key.
     pub ssl_client_key_location: Option<String>,
@@ -570,7 +572,7 @@ impl crate::sensitive::SensitiveValues for PostgresReaderConfig {
         crate::sensitive::visit_connection_string("uri", &self.uri, visit);
         crate::sensitive::visit_optional(
             "ssl_client_key",
-            self.tls.ssl_client_key.as_deref(),
+            self.tls.ssl_client_key.as_ref().map(Secret::expose_secret),
             visit,
         );
     }
@@ -582,7 +584,7 @@ impl crate::sensitive::SensitiveValues for PostgresCdcReaderConfig {
         crate::sensitive::visit_connection_string("uri", &self.uri, visit);
         crate::sensitive::visit_optional(
             "ssl_client_key",
-            self.tls.ssl_client_key.as_deref(),
+            self.tls.ssl_client_key.as_ref().map(Secret::expose_secret),
             visit,
         );
     }
@@ -594,7 +596,7 @@ impl crate::sensitive::SensitiveValues for PostgresWriterConfig {
         crate::sensitive::visit_connection_string("uri", &self.uri, visit);
         crate::sensitive::visit_optional(
             "ssl_client_key",
-            self.tls.ssl_client_key.as_deref(),
+            self.tls.ssl_client_key.as_ref().map(Secret::expose_secret),
             visit,
         );
     }
@@ -604,6 +606,29 @@ impl crate::sensitive::SensitiveValues for PostgresWriterConfig {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ssl_client_key_round_trips_and_hides_from_debug() {
+        for key in ["test-private-key", "${secret:kubernetes:name/key}"] {
+            let json = json!({
+                "uri": "postgres://localhost/db",
+                "query": "SELECT 1",
+                "ssl_ca_pem": null,
+                "ssl_ca_location": null,
+                "ssl_client_pem": null,
+                "ssl_client_location": null,
+                "ssl_client_key": key,
+                "ssl_client_key_location": null,
+                "ssl_certificate_chain_location": null,
+                "verify_hostname": null,
+            });
+            let config: PostgresReaderConfig = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&config).unwrap(), json);
+            let debug = format!("{config:?}");
+            assert!(!debug.contains(key));
+            assert!(debug.contains("[REDACTED]"));
+        }
+    }
 
     fn postgres_cdc_config(tls: PostgresTlsConfig) -> PostgresCdcReaderConfig {
         PostgresCdcReaderConfig {

@@ -573,7 +573,7 @@ fn basic_config(start_from: S2StartFrom) -> S2InputConfig {
     S2InputConfig {
         basin: "basin".to_string(),
         stream: "stream".to_string(),
-        auth_token: "token".to_string(),
+        auth_token: "token".into(),
         endpoint: None,
         start_from,
     }

@@ -29,7 +29,7 @@ impl S2OutputEndpoint {
                         .with_min_base_delay(Duration::from_millis(100))
                         .with_max_base_delay(Duration::from_secs(10));
 
-                    let mut s2_config = S2Config::new(config.auth_token.clone())
+                    let mut s2_config = S2Config::new(config.auth_token.expose_secret().to_string())
                         .with_connection_timeout(Duration::from_secs(10))
                         .with_request_timeout(Duration::from_secs(30))
                         .with_retry(retry_config);

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result as AnyResult};
+use feldera_types::secret::Secret;
 use feldera_types::transport::postgres::PostgresTlsConfig;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -57,7 +58,7 @@ fn resolve_client_cert_pem(config: &PostgresTlsConfig) -> AnyResult<Option<Strin
 }
 
 /// Resolves the client private key, preferring inline PEM over a path.
-fn resolve_client_key_pem(config: &PostgresTlsConfig) -> AnyResult<Option<String>> {
+fn resolve_client_key_pem(config: &PostgresTlsConfig) -> AnyResult<Option<Secret>> {
     match (&config.ssl_client_key, &config.ssl_client_key_location) {
         (Some(key), Some(_)) => {
             tracing::warn!(
@@ -68,7 +69,8 @@ fn resolve_client_key_pem(config: &PostgresTlsConfig) -> AnyResult<Option<String
         (Some(key), None) => Ok(Some(key.clone())),
         (None, Some(location)) => Ok(Some(
             std::fs::read_to_string(location)
-                .with_context(|| format!("failed to read client private key at '{location}'"))?,
+                .with_context(|| format!("failed to read client private key at '{location}'"))?
+                .into(),
         )),
         (None, None) => Ok(None),
     }
@@ -147,7 +149,7 @@ pub(crate) fn make_tls_connector(
                     .with_context(|| format!("failed to read certificate chain at '{location}'"))?;
                 chain.extend(parse_certs(&chain_pem, "certificate chain")?);
             }
-            let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+            let key = rustls_pemfile::private_key(&mut key_pem.expose_secret().as_bytes())
                 .context("failed to parse client private key as PEM")?
                 .context("client private key PEM contains no key")?;
             builder
