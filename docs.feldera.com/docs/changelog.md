@@ -27,6 +27,10 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: when the PostgreSQL output connector cannot encode a row, it
+  now drops the batch.  Before, it could write a part of that batch, or write
+  rows of that batch together with the next batch.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

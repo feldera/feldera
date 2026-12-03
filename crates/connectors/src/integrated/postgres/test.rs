@@ -1551,7 +1551,7 @@ fn statements_on(table: &str) -> String {
 /// Finding and terminating are one statement on purpose. The window is a matter
 /// of milliseconds, so checking first and terminating in a second round trip
 /// leaves a gap the batch can commit in.
-fn terminate_batch_backends(client: &mut postgres::Client, table: &str) -> bool {
+pub(super) fn terminate_batch_backends(client: &mut postgres::Client, table: &str) -> bool {
     let terminated: i64 = client
         .query_one(
             &format!(
