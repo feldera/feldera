@@ -2023,6 +2023,9 @@ enum DriverCall {
     /// `start_commit_transaction`, with the state that the controller handed
     /// over.
     StartCommit(Option<Box<TransactionCommitMetadata>>),
+
+    /// `prepare_checkpoint`.
+    Checkpoint,
 }
 
 /// The driver of an engine, which also records the calls that start and commit
@@ -2109,6 +2112,7 @@ impl CircuitDriver for RecordingDriver {
         processed_records: u64,
         multihost_uuid: Option<Uuid>,
     ) -> Result<Box<dyn CheckpointCommitter>, ControllerError> {
+        self.record(DriverCall::Checkpoint);
         self.engine
             .prepare_checkpoint(steps, processed_records, multihost_uuid)
     }
@@ -2214,6 +2218,9 @@ struct CommitStateTest {
     /// starts a transaction and commits it, as by default, or runs a
     /// transaction that starts and commits at once.
     auto_transactions: bool,
+
+    /// More settings of the pipeline, as a JSON object.
+    settings: serde_json::Value,
 }
 
 impl CommitStateTest {
@@ -2224,6 +2231,7 @@ impl CommitStateTest {
             takes_state: true,
             refuses: false,
             auto_transactions: true,
+            settings: json!({}),
         }
     }
 }
@@ -2243,15 +2251,19 @@ fn start_commit_state_test(
         takes_state,
         refuses,
         auto_transactions,
+        settings,
     } = test;
-    let mut config: PipelineConfig = serde_json::from_value(json!({
+    let mut config = json!({
         "name": "test",
         "workers": 4,
         "min_batch_size_records": 1,
         "clock_resolution_usecs": null,
         "dev_tweaks": { "disable_auto_transaction": !auto_transactions },
-    }))
-    .unwrap();
+    });
+    for (setting, value) in settings.as_object().unwrap() {
+        config[setting] = value.clone();
+    }
+    let mut config: PipelineConfig = serde_json::from_value(config).unwrap();
     // A program IR, which the state of a commit leaves out.
     config.program_ir = Some(feldera_types::config::ProgramIr {
         mir: Default::default(),
@@ -2654,6 +2666,10 @@ pub fn the_driver_gets_the_state_of_a_transaction_that_commits_at_once(
     assert_eq!(first.state.step, 1);
     assert_eq!(first.state.transaction_number, 1);
 
+    // The transaction is committed when its call returns, so its step counts
+    // as checkpointed.
+    assert!(*controller.status().checkpoint_notifier.borrow() >= commit.state.step);
+
     let recorded = calls.lock().unwrap().clone();
     assert!(
         !recorded
@@ -2803,6 +2819,212 @@ pub fn a_stop_during_a_step_commits_nothing(engine: &dyn PipelineTestEngine) {
             "{case}: a commit started after the stop: {after:?}"
         );
     }
+}
+
+/// Makes a storage directory in `storage`, and returns the settings of a
+/// pipeline that keeps its state there.
+fn commit_state_storage(storage: &TempDir) -> serde_json::Value {
+    let path = storage.path().join("storage");
+    create_dir(&path).unwrap();
+    json!({
+        "storage_config": { "path": path },
+        "storage": true,
+    })
+}
+
+/// Whether the driver was asked for a checkpoint of the circuit.
+fn driver_checkpointed(calls: &Mutex<Vec<DriverCall>>) -> bool {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|call| matches!(call, DriverCall::Checkpoint))
+}
+
+/// For a driver that stores the controller's state with each transaction, a
+/// checkpoint is the last transaction that committed.  A request gets the
+/// state of that transaction at once, also while a transaction is open, and
+/// the driver writes no checkpoint of the circuit.
+#[engine_test(requires(Storage))]
+pub fn a_checkpoint_of_a_driver_that_takes_the_state_is_its_last_transaction(
+    engine: &dyn PipelineTestEngine,
+) {
+    let storage = TempDir::new().unwrap();
+    let test = CommitStateTest {
+        settings: commit_state_storage(&storage),
+        ..CommitStateTest::new()
+    };
+    let (controller, manual, calls) =
+        start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
+    commit_state_after_record(&controller, &manual, &calls, 1);
+
+    // Between transactions: a state that the driver was handed, with the
+    // record.
+    let checkpoint = controller.checkpoint().unwrap();
+    assert_eq!(checkpoint.processed_records, 1);
+    assert!(checkpoint.circuit.is_none());
+    assert!(
+        commit_states(&calls)
+            .iter()
+            .any(|commit| commit.state.step == checkpoint.step
+                && commit.state.transaction_number == checkpoint.transaction_number),
+        "the checkpoint is not the state of a transaction"
+    );
+
+    // In an open transaction: the transaction before it, at once.
+    let number = start_api_transaction(&controller);
+    manual.push("2,true,,foo\n");
+    wait(
+        || controller.status().num_total_processed_records() == 2,
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the open transaction did not take a record");
+    let before = controller.checkpoint().unwrap();
+    assert!(controller.inner.get_transaction_state().is_started());
+    assert!(before.transaction_number < number);
+    assert_eq!(before.processed_records, 1);
+
+    // After its commit: the transaction, or one after it.
+    commit_api_transaction(&controller);
+    let after = controller.checkpoint().unwrap();
+    assert!(after.transaction_number >= number);
+    assert_eq!(after.processed_records, 2);
+
+    assert!(
+        !driver_checkpointed(&calls),
+        "the driver wrote a checkpoint"
+    );
+    controller.stop().unwrap();
+}
+
+/// The count of checkpointed steps, which connectors wait on, follows the
+/// transactions that such a driver commits, and stays while a transaction is
+/// open.
+#[engine_test]
+pub fn the_checkpointed_steps_follow_the_commits_of_a_driver_that_takes_the_state(
+    engine: &dyn PipelineTestEngine,
+) {
+    let (controller, manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest::new(),
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    let status = controller.status();
+    let checkpointed = || *status.checkpoint_notifier.borrow();
+
+    let commit = commit_state_after_record(&controller, &manual, &calls, 1);
+    assert!(checkpointed() >= commit.state.step);
+
+    // The steps of an open transaction are no checkpoints.
+    let number = start_api_transaction(&controller);
+    let at_start = checkpointed();
+    manual.push("2,true,,foo\n");
+    wait(
+        || status.num_total_processed_records() == 2,
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the open transaction did not take a record");
+    assert_eq!(checkpointed(), at_start);
+
+    // Its commit is one.
+    commit_api_transaction(&controller);
+    let commit = commit_states(&calls)
+        .into_iter()
+        .find(|commit| commit.state.transaction_number == number)
+        .expect("the driver got the state of the transaction");
+    assert!(commit.state.step > at_start);
+    assert!(checkpointed() >= commit.state.step);
+    controller.stop().unwrap();
+}
+
+/// A suspend of such a pipeline ends it at its last transaction, with no
+/// checkpoint of the circuit.
+#[engine_test(requires(Storage))]
+pub fn a_suspend_of_a_driver_that_takes_the_state_writes_no_checkpoint(
+    engine: &dyn PipelineTestEngine,
+) {
+    let storage = TempDir::new().unwrap();
+    let test = CommitStateTest {
+        settings: commit_state_storage(&storage),
+        ..CommitStateTest::new()
+    };
+    let (controller, manual, calls) =
+        start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
+    commit_state_after_record(&controller, &manual, &calls, 1);
+
+    controller.suspend().unwrap();
+    assert!(controller.status().global_metrics.suspended());
+    assert!(
+        !driver_checkpointed(&calls),
+        "the driver wrote a checkpoint"
+    );
+    let _ = controller.stop();
+}
+
+/// Such a pipeline needs storage for a checkpoint, as any pipeline does, and
+/// nothing of its input endpoints: an endpoint at a barrier does not delay it.
+#[engine_test]
+pub fn a_checkpoint_of_a_driver_that_takes_the_state_needs_storage(
+    engine: &dyn PipelineTestEngine,
+) {
+    let test = CommitStateTest {
+        settings: json!({ "storage": false }),
+        ..CommitStateTest::new()
+    };
+    let (controller, manual, calls) =
+        start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
+    commit_state_after_record(&controller, &manual, &calls, 1);
+
+    use feldera_types::suspend::{PermanentSuspendError, SuspendError};
+    let error = controller.checkpoint().unwrap_err();
+    assert!(
+        matches!(
+            &*error,
+            ControllerError::SuspendError(SuspendError::Permanent(reasons))
+                if reasons == &[PermanentSuspendError::StorageRequired]
+        ),
+        "the checkpoint failed with {error}"
+    );
+    assert!(
+        !driver_checkpointed(&calls),
+        "the driver wrote a checkpoint"
+    );
+    controller.stop().unwrap();
+}
+
+/// A scheduled checkpoint of such a pipeline does nothing, and the one after
+/// it is one interval later.
+#[engine_test(requires(Storage))]
+pub fn a_scheduled_checkpoint_of_a_driver_that_takes_the_state_does_nothing(
+    engine: &dyn PipelineTestEngine,
+) {
+    let storage = TempDir::new().unwrap();
+    let mut settings = commit_state_storage(&storage);
+    settings["fault_tolerance"] = json!({ "model": "at_least_once", "checkpoint_interval": "1s" });
+    let test = CommitStateTest {
+        settings,
+        ..CommitStateTest::new()
+    };
+    let (controller, manual, calls) =
+        start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
+    let scheduled = || controller.inner.last_checkpoint().timestamp;
+    let start = scheduled();
+    commit_state_after_record(&controller, &manual, &calls, 1);
+
+    // The checkpoint falls due after one interval, and again after one more.
+    wait(|| scheduled() > start, API_TRANSACTION_TIMEOUT_MS).expect("no checkpoint was scheduled");
+    let first = scheduled();
+    assert!(first - start >= Duration::from_secs(1));
+    wait(|| scheduled() > first, API_TRANSACTION_TIMEOUT_MS)
+        .expect("no second checkpoint was scheduled");
+    assert!(scheduled() - first >= Duration::from_secs(1));
+
+    assert!(
+        !driver_checkpointed(&calls),
+        "the driver wrote a checkpoint"
+    );
+    assert!(controller.inner.last_checkpoint().id.is_none());
+    controller.stop().unwrap();
 }
 
 /// The step status reports how many input records the host has committed, so

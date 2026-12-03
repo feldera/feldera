@@ -174,7 +174,9 @@ pub trait CircuitDriver {
     /// Whether the driver stores the controller's state with each transaction that it commits,
     /// so that a restart resumes from the last one. The controller hands such a driver the
     /// state with each call that starts a commit: [`Self::start_commit_transaction`] and
-    /// [`Self::transaction`].
+    /// [`Self::transaction`]. The last transaction that committed is then the pipeline's
+    /// checkpoint: the controller answers a checkpoint request with its state, and never calls
+    /// [`Self::prepare_checkpoint`].
     fn takes_commit_state(&self) -> bool {
         false
     }
