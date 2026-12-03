@@ -237,8 +237,8 @@ describe('drawn edges', () => {
         expect(graph.edges[0]!.getDefinition().data.label).toBe('950 rows')
     })
 
-    /** The label of each drawn edge by id, with all regions collapsed. */
-    const labels = (workerProfiles: unknown[], nodes: unknown[], edges: { from_node: string, to_node: string }[]) => {
+    /** The value `key` of the data of each drawn edge by id, with all regions collapsed. */
+    const edgeData = (key: string, workerProfiles: unknown[], nodes: unknown[], edges: { from_node: string, to_node: string }[]) => {
         const p = CircuitProfile.fromJson({
             metrics: [],
             worker_profiles: workerProfiles,
@@ -246,8 +246,15 @@ describe('drawn edges', () => {
         } as never).profile
         const selection = new CircuitSelection(new ExplicitSubSet(new Set(p.complexNodes.keys()), new Set()))
         return Object.fromEntries(Cytograph.fromProfile(p, selection).edges
-            .map((e) => [e.getId(), e.getDefinition().data.label]))
+            .map((e) => [e.getId(), e.getDefinition().data[key]]))
     }
+    /** The label of each drawn edge by id, with all regions collapsed. */
+    const labels = (workerProfiles: unknown[], nodes: unknown[], edges: { from_node: string, to_node: string }[]) =>
+        edgeData('label', workerProfiles, nodes, edges)
+    /** The label hint of each drawn edge by id, with all regions collapsed. */
+    const hints = (workerProfiles: unknown[], nodes: unknown[], edges: { from_node: string, to_node: string }[]) =>
+        edgeData('labelHint', workerProfiles, nodes, edges)
+    const MULTI_STREAM_HINT = 'Expand the connected regions to see each stream'
     const regionToSink = {
         nodes: [simple('n1', 'sink'), cluster('region', 'region', [simple('n2', 'map'), simple('n3', 'filter')])],
         edges: [{ from_node: 'n2', to_node: 'n1' }, { from_node: 'n3', to_node: 'n1' }]
@@ -280,5 +287,26 @@ describe('drawn edges', () => {
             [simple('n1', 'map'), simple('z', 'Z^-1'), simple('zo', 'Z^-1 (output)')],
             [{ from_node: 'zo', to_node: 'z' }, { from_node: 'n1', to_node: 'z' }, { from_node: 'zo', to_node: 'n1' }]
         )).toEqual({ 'n1->zo:back': '42 rows', 'zo->n1': undefined })
+    })
+
+    it('hints at the streams of an edge with two streams and no row counts', () => {
+        expect(hints([{ metadata: {} }], regionToSink.nodes, regionToSink.edges))
+            .toEqual({ 'region->n1': MULTI_STREAM_HINT })
+    })
+
+    it('gives no hint for an edge with one stream', () => {
+        expect(hints(
+            [{ metadata: { n1: outputRows(950) } }],
+            [simple('n1', 'source'), simple('n2', 'sink')],
+            [{ from_node: 'n1', to_node: 'n2' }]
+        )).toEqual({ 'n1->n2': undefined })
+    })
+
+    it('gives no hint for one stream that feeds several operators of a collapsed region', () => {
+        expect(hints(
+            [{ metadata: { n1: outputRows(950) } }],
+            [simple('n1', 'source'), cluster('region', 'region', [simple('n2', 'map'), simple('n3', 'filter')])],
+            [{ from_node: 'n1', to_node: 'n2' }, { from_node: 'n1', to_node: 'n3' }]
+        )).toEqual({ 'n1->region': undefined })
     })
 })

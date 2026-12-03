@@ -40,6 +40,53 @@ const CHAIN = {
   }
 }
 
+const simple = (id: string, label: string) => ({ Simple: { id, label } })
+const cluster = (id: string, label: string, nodes: unknown[]) => ({ Cluster: { id, label, nodes } })
+
+/** `region -> sink -> out`. The two operators of the collapsed region both feed `sink`, so the edge
+ *  `region->sink` stands for two streams. The edge `sink->out` stands for one stream. */
+const TWO_STREAMS = {
+  metrics: [],
+  worker_profiles: [{ metadata: { sink: outputRows(7) } }],
+  graph: {
+    nodes: {
+      id: 'n',
+      label: 'circuit',
+      nodes: [
+        simple('sink', 'sink'),
+        simple('out', 'output'),
+        cluster('region', 'region', [simple('a', 'map'), simple('b', 'filter')])
+      ]
+    },
+    edges: [
+      { from_node: 'a', to_node: 'sink' },
+      { from_node: 'b', to_node: 'sink' },
+      { from_node: 'sink', to_node: 'out' }
+    ]
+  }
+}
+
+/** `a -> b` inside the region `outer`. Only top-level regions collapse, so an edge inside an expanded
+ *  region joins two operators and stands for one stream. */
+const IN_REGION = {
+  metrics: [],
+  worker_profiles: [{ metadata: { a: outputRows(5) } }],
+  graph: {
+    nodes: {
+      id: 'n',
+      label: 'circuit',
+      nodes: [cluster('outer', 'outer', [simple('a', 'map'), simple('b', 'filter')])]
+    },
+    edges: [{ from_node: 'a', to_node: 'b' }]
+  }
+}
+
+const MULTI_STREAM_HINT = 'Expand the connected regions to see each stream'
+
+/** The tooltip of the diagram, or null if it has none. */
+// biome-ignore lint/suspicious/noExplicitAny: the cytoscape instance the harness hands back
+const tooltip = (cy: any): string | null => cy.container().getAttribute('title')
+
 /** The rendered center of the label of the edge `id`. */
 // biome-ignore lint/suspicious/noExplicitAny: the cytoscape instance the harness hands back
 const labelCenter = (cy: any, id: string) => {
@@ -72,6 +119,84 @@ describe('edge label hover', () => {
     pointer('mousemove', 2, 2)
     await settle()
     expect(reported.attributes.at(-1)).toEqual({ nodeId: null, isSticky: false })
+    cleanup()
+  })
+
+  it('shows a hint on the label of an edge with two streams, until the pointer leaves the label', async () => {
+    const { cy, pointer, cleanup } = await mountDiagram('light', TWO_STREAMS)
+    cy.fit(cy.elements(), 20)
+    await settle()
+    expect(cy.$id('region->sink').data('label')).toBe('2 streams')
+
+    const label = labelCenter(cy, 'region->sink')
+    pointer('mousemove', label.x, label.y)
+    await settle()
+    expect(tooltip(cy)).toBe(MULTI_STREAM_HINT)
+
+    pointer('mousemove', 2, 2)
+    await settle()
+    expect(tooltip(cy)).toBeNull()
+    cleanup()
+  })
+
+  it('shows no hint on the label of an edge with one stream', async () => {
+    const { cy, pointer, cleanup } = await mountDiagram('light', TWO_STREAMS)
+    cy.fit(cy.elements(), 20)
+    await settle()
+    expect(cy.$id('sink->out').data('label')).toBe('7 rows')
+
+    // From the label with the hint directly to the label without one.
+    const multi = labelCenter(cy, 'region->sink')
+    pointer('mousemove', multi.x, multi.y)
+    await settle()
+    const single = labelCenter(cy, 'sink->out')
+    pointer('mousemove', single.x, single.y)
+    await settle()
+    expect(tooltip(cy)).toBeNull()
+    cleanup()
+  })
+
+  it('shows no hint when the pointer moves from the label onto an operator', async () => {
+    const { cy, pointer, cleanup } = await mountDiagram('light', TWO_STREAMS)
+    cy.fit(cy.elements(), 20)
+    await settle()
+    const label = labelCenter(cy, 'region->sink')
+    pointer('mousemove', label.x, label.y)
+    await settle()
+
+    const sink = cy.$id('sink').renderedPosition()
+    pointer('mousemove', sink.x, sink.y)
+    await settle()
+    expect(tooltip(cy)).toBeNull()
+    cleanup()
+  })
+
+  it('shows no hint on a label inside an expanded region, and hovers the source', async () => {
+    const { cy, pointer, toggle, reported, cleanup } = await mountDiagram('light', IN_REGION)
+    await toggle('outer')
+    cy.fit(cy.elements(), 20)
+    await settle()
+    expect(cy.$id('a->b').data('label')).toBe('5 rows')
+
+    const label = labelCenter(cy, 'a->b')
+    pointer('mousemove', label.x, label.y)
+    await settle()
+    expect(reported.attributes.at(-1)).toEqual({ nodeId: 'a', isSticky: false })
+    expect(tooltip(cy)).toBeNull()
+    cleanup()
+  })
+
+  it('removes the hint when the application loads a new profile into the diagram', async () => {
+    const { cy, pointer, reload, cleanup } = await mountDiagram('light', TWO_STREAMS)
+    cy.fit(cy.elements(), 20)
+    await settle()
+    const label = labelCenter(cy, 'region->sink')
+    pointer('mousemove', label.x, label.y)
+    await settle()
+    expect(tooltip(cy)).toBe(MULTI_STREAM_HINT)
+
+    const reloaded = await reload()
+    expect(tooltip(reloaded)).toBeNull()
     cleanup()
   })
 })

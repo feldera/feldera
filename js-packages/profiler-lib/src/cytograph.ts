@@ -1,6 +1,6 @@
 // A cytograph is a graph representation suitable for the cytoscape graph layout and rendering tool
 
-import cytoscape, { type EdgeCollection, type EdgeDefinition, type ElementsDefinition, type EventObject, type NodeCollection, type NodeDefinition, type NodeSingular } from 'cytoscape';
+import cytoscape, { type EdgeCollection, type EdgeDefinition, type ElementsDefinition, type EdgeSingular, type EventObject, type NodeCollection, type NodeDefinition, type NodeSingular } from 'cytoscape';
 import dblclick from 'cytoscape-dblclick';
 import { formatQty } from 'common-lib/format';
 import { assert, Graph, OMap, Option, type EncodableAsString, NumericRange, Edge } from './util.js';
@@ -181,6 +181,9 @@ class GraphEdge implements EncodableAsString {
      *  looks like the full count. It starts at 0, the sum of no streams. */
     private rowCount: number | undefined = 0;
 
+    /** The tooltip of the label of an edge with more than one stream. The label shows only the sum. */
+    private static readonly MULTI_STREAM_HINT = "Expand the connected regions to see each stream";
+
     constructor(readonly source: string, readonly target: string, readonly id: string, readonly backedge: boolean) { }
 
     /** Adds the output stream of `operator` to the stream count and the row count of this edge.
@@ -214,6 +217,8 @@ class GraphEdge implements EncodableAsString {
         const label = this.label();
         if (label !== undefined)
             def.data["label"] = label;
+        if (this.streamSources.size > 1)
+            def.data["labelHint"] = GraphEdge.MULTI_STREAM_HINT;
         if (this.backedge)
             def["classes"] = "back";
         return def;
@@ -941,9 +946,9 @@ export class CytographRendering {
             //.on('render', () => console.log("rendering"))
             //.on('layoutstart', () => console.log("start layout"))
             .on('layoutstop', () => this.layoutComplete())
-            .on('mouseover', 'node', event => this.setHoveredNode(this.hoverTarget(event)))
+            .on('mouseover', 'node', event => this.hoverPointerTarget(event))
             .on('mouseout', 'node', () => this.setHoveredNode(null))
-            .on('mousemove', event => this.setHoveredNode(this.hoverTarget(event)))
+            .on('mousemove', event => this.hoverPointerTarget(event))
             .on('click', 'node', (e) => this.pinNodeInformation(e.target.id()))
             .on('dblclick', 'node', (e) => {
                 let node = e.target as NodeSingular;
@@ -1037,22 +1042,42 @@ export class CytographRendering {
         return result;
     }
 
-    /** The node that a pointer event hovers. The first match in this list wins:
+    /** Hovers the node that a pointer event targets, and shows the hint of the edge label it targets. */
+    private hoverPointerTarget(event: EventObject) {
+        const { node, label } = this.hoverTarget(event);
+        this.setHoveredNode(node);
+        this.showLabelHint(label);
+    }
+
+    /** The node that a pointer event hovers, and the edge label that the node comes from, if any.
+     *  The first match in this list wins:
      *  1. the operator or collapsed region under the pointer,
      *  2. the source of the edge label under the pointer,
      *  3. the expanded region under the pointer, which can be the root node.
      *  So a label inside an expanded region hovers the source of its edge, not the region. */
-    private hoverTarget(event: EventObject): NodeSingular | null {
+    private hoverTarget(event: EventObject): { node: NodeSingular | null, label: EdgeSingular | null } {
         const target = event.target;
         const node: NodeSingular | null = target !== this.cy && target.isNode() ? target : null;
         if (node?.isParent() === false) {
-            return node;
+            return { node, label: null };
         }
         // An event that `emit` sends has no position.
         const label = event.position === undefined
             ? null
             : this.edgeLabels.edgeAt(event.position.x, event.position.y);
-        return label?.source() ?? node;
+        return label === null ? { node, label } : { node: label.source(), label };
+    }
+
+    /** Shows the hint of the edge label `label` as the tooltip of the graph, or no tooltip if `label`
+     *  is null or has no hint. */
+    private showLabelHint(label: EdgeSingular | null) {
+        const hint: string | undefined = label?.data('labelHint');
+        const container = this.cy.container();
+        if (hint === undefined) {
+            container?.removeAttribute('title');
+        } else {
+            container?.setAttribute('title', hint);
+        }
     }
 
     /** Ends the hover of the last hovered node, and starts the hover of `node`. Does nothing if `node`
@@ -1294,6 +1319,8 @@ export class CytographRendering {
         }
         document.removeEventListener('keyup', this.onDocumentKeyup);
         this.removeChipButtonListeners();
+
+        this.showLabelHint(null);
 
         // Destroy the Cytoscape instance
         if (this.cy) {
