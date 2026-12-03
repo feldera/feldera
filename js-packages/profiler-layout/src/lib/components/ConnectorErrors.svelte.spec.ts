@@ -272,6 +272,35 @@ describe('ConnectorErrors', () => {
     expect(document.querySelectorAll('.fd-circle-x')).toHaveLength(1)
   })
 
+  it('marks a restored fatal error when the current run has no fatal error', async () => {
+    render(ConnectorErrors, {
+      ...baseProps,
+      status: inputStatus({
+        fatal_error: null,
+        transport_errors: [{ ...error(0, 'broker down', 'transport'), fatal: true }]
+      })
+    })
+    await expect.element(text('broker down')).toBeInTheDocument()
+    expect(document.querySelectorAll('.fd-circle-x')).toHaveLength(1)
+  })
+
+  it('marks only the fatal row when two errors have the same message', async () => {
+    render(ConnectorErrors, {
+      ...baseProps,
+      status: inputStatus({
+        fatal_error: 'broker down',
+        transport_errors: [
+          { ...error(0, 'broker down', 'transport'), fatal: true },
+          { ...error(1, 'broker down', 'transport'), fatal: false }
+        ]
+      })
+    })
+    const rows = page.getByRole('presentation').filter({ hasText: 'broker down' })
+    await expect.element(rows.nth(1)).toBeInTheDocument()
+    expect(rows.nth(0).element().querySelector('.fd-circle-x')).toBeNull()
+    expect(rows.nth(1).element().querySelector('.fd-circle-x')).not.toBeNull()
+  })
+
   it('calls onClose from the close button', async () => {
     const onClose = vi.fn()
     render(ConnectorErrors, { ...baseProps, status: inputStatus(), onClose })

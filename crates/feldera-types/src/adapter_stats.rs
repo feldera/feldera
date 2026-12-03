@@ -214,6 +214,9 @@ pub struct ConnectorError {
     pub message: String,
 
     /// The connector reported this error as fatal.
+    ///
+    /// An error that a checkpoint of an older version stored has no flag, and
+    /// reads as not fatal.
     #[serde(default)]
     pub fatal: bool,
 }
