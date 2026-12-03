@@ -13487,7 +13487,7 @@
           "batch_records_written": {
             "type": "integer",
             "format": "int64",
-            "description": "Number of records written so far while the connector is processing a\nbatch of updates.  Resets to 0 after the batch is committed.\n\n`None` when the connector does not support batch-progress reporting.",
+            "description": "Number of records written so far in the current output batch.\nThe count resets to 0 after commit.\nThe count can drop, and can be 0, while the batch is still in\nprogress: a connector can take the records of a failed write attempt\nout of the count.\n\n`None` when the connector does not support batch-progress reporting.",
             "nullable": true,
             "minimum": 0
           },

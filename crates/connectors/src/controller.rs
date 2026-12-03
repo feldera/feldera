@@ -2519,7 +2519,7 @@ impl Controller {
         // connectors that support it), so it can't use write_output_metric.
         metrics.values(
             "output_connector_batch_records_written",
-            "Number of records written so far in the current output batch. Non-zero while a batch write is in progress. Resets to 0 after the batch is committed.",
+            "Number of records written so far in the current output batch. The count resets to 0 after commit. The count can drop, and can be 0, while the batch is still in progress: a connector can take the records of a failed write attempt out of the count.",
             ValueType::Gauge,
             |w| {
                 for output in status.output_status().values() {
