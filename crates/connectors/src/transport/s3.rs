@@ -15,7 +15,6 @@ use feldera_adapterlib::{
     transport::{Resume, Watermark, parse_resume_info},
 };
 use feldera_storage::tokio::TOKIO;
-use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::s3::S3InputConfig;
 use feldera_types::{config::FtModel, program_schema::Relation};
@@ -39,10 +38,6 @@ use tracing::{Instrument, error, info_span};
 /// written as part of step metadata.
 const OBJECT_QUEUE_LEN: usize = 8;
 
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
-}
-
 pub struct S3InputEndpoint {
     redactor: Arc<SecretRedactor>,
     config: Arc<S3InputConfig>,
@@ -50,7 +45,7 @@ pub struct S3InputEndpoint {
 
 impl S3InputEndpoint {
     pub fn new(config: S3InputConfig, redactor: Arc<SecretRedactor>) -> AnyResult<Self> {
-        Self::validate(&config).map_err(|e| diagnostic(e, &redactor))?;
+        Self::validate(&config).map_err(|e| ConnectorDiagnostic::from_anyhow(e, &redactor))?;
         Ok(Self {
             config: Arc::new(config),
             redactor,
@@ -253,7 +248,7 @@ impl TransportInputEndpoint for S3InputEndpoint {
     ) -> anyhow::Result<Box<dyn crate::InputReader>> {
         Ok(Box::new(
             S3InputReader::new(&self.config, consumer, parser, seek, self.redactor.clone())
-                .map_err(|e| diagnostic(e, &self.redactor))?,
+                .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?,
         ))
     }
 }
@@ -498,12 +493,12 @@ impl S3InputReader {
                                     Some(ListObjectsV2Error::NoSuchBucket(_)) => consumer_clone
                                         .report_diagnostic(
                                             true,
-                                            diagnostic(e, &list_redactor),
+                                            ConnectorDiagnostic::from_anyhow(e, &list_redactor),
                                             None,
                                         ),
                                     _ => consumer_clone.report_diagnostic(
                                         false,
-                                        diagnostic(
+                                        ConnectorDiagnostic::from_anyhow(
                                             anyhow!("error retrieving object list: {e:?}"),
                                             &list_redactor,
                                         ),
@@ -572,7 +567,7 @@ impl S3InputReader {
                             else {
                                 consumer.report_diagnostic(
                                     true,
-                                    diagnostic(
+                                    ConnectorDiagnostic::from_anyhow(
                                         anyhow!("internal error: invalid key index {key_index}"),
                                         &redactor,
                                     ),
@@ -670,7 +665,7 @@ impl S3InputReader {
                                             Err(e) => {
                                                 consumer.report_diagnostic(
                                                     false,
-                                                    diagnostic(
+                                                    ConnectorDiagnostic::from_anyhow(
                                                         anyhow!(
                                                             "could not fetch object '{}': {e:?}",
                                                             partially_processed_key.key
@@ -709,7 +704,7 @@ impl S3InputReader {
                                             if reading_errors > max_retries {
                                                 consumer.report_diagnostic(
                                                     false,
-                                                    diagnostic(anyhow!(
+                                                    ConnectorDiagnostic::from_anyhow(anyhow!(
                                                         "error reading object '{}' at offset '{error_offset}': {e:?}; max retries '{max_retries}' exceeded, this object is partially processed",
                                                         partially_processed_key.key,
                                                     ), &redactor),
@@ -743,7 +738,7 @@ impl S3InputReader {
                                                 if latest_buf[..min] != bytes[..min] {
                                                     consumer.report_diagnostic(
                                                             false,
-                                                            diagnostic(anyhow!(
+                                                            ConnectorDiagnostic::from_anyhow(anyhow!(
                                                                 "error when reading object after prior failure; object '{}': bytes at offset `{latest_start_offset}..{}` do not match after reconnection; did the object change?",
                                                                 partially_processed_key.key,
                                                                 latest_start_offset + min as u64
@@ -896,7 +891,11 @@ impl S3InputReader {
                             prefix.hash(hasher);
                         }
                         if let Err(error) = prefix.flush() {
-                            consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
+                            consumer.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_anyhow(error, &redactor),
+                                None,
+                            );
                         }
                         watermarks.push(Watermark::new(timestamp, None));
 

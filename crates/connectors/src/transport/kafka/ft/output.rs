@@ -1,11 +1,12 @@
 use crate::transport::kafka::metrics::KafkaOutputMetrics;
 use crate::transport::kafka::{
-    OauthbearerAuth, SendError, buffered_bytes, diagnostic, generate_oauthbearer_token, kafka_send,
+    OauthbearerAuth, SendError, buffered_bytes, generate_oauthbearer_token, kafka_send,
     resolve_oauthbearer_auth,
 };
 use crate::util::MemoryUseReporter;
 use crate::{OutputEndpoint, OutputEndpointCallbacks, transport::kafka::DeferredLogging};
 use anyhow::{Context, Error as AnyError, Result as AnyResult, anyhow, bail};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_types::adapter_stats::ConnectorHealth;
@@ -392,7 +393,7 @@ impl KafkaOutputEndpoint {
         redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         Self::create(config, shutdown, spill_dir, redactor.clone())
-            .map_err(|e| AnyError::new(diagnostic(e, &redactor)))
+            .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &redactor)))
     }
 
     fn create(
@@ -689,7 +690,7 @@ impl KafkaOutputEndpoint {
         if let Some(cb) = self.context().callbacks.read().unwrap().as_ref() {
             cb.report_diagnostic(
                 false,
-                diagnostic(anyhow!(description), &self.context().redactor),
+                ConnectorDiagnostic::from_anyhow(anyhow!(description), &self.context().redactor),
                 Some("kafka_ft_replay"),
             );
         }
@@ -1018,13 +1019,21 @@ impl OutputEndpoint for KafkaOutputEndpoint {
         val: Option<&[u8]>,
         headers: &[(&str, Option<&[u8]>)],
     ) -> AnyResult<()> {
-        self.send_key(key, val, headers)
-            .map_err(|e| AnyError::new(diagnostic(e, &self.context().redactor)))
+        self.send_key(key, val, headers).map_err(|e| {
+            AnyError::new(ConnectorDiagnostic::from_anyhow(
+                e,
+                &self.context().redactor,
+            ))
+        })
     }
 
     fn batch_end(&mut self) -> AnyResult<()> {
-        self.finish_batch()
-            .map_err(|e| AnyError::new(diagnostic(e, &self.context().redactor)))
+        self.finish_batch().map_err(|e| {
+            AnyError::new(ConnectorDiagnostic::from_anyhow(
+                e,
+                &self.context().redactor,
+            ))
+        })
     }
 
     fn batch_start(&mut self, transaction: u64, _batch_type: OutputBatchType) -> AnyResult<()> {
@@ -1059,7 +1068,12 @@ impl OutputEndpoint for KafkaOutputEndpoint {
             }
             self.clear_spool();
             self.drive(transaction, Phase::Begin { replay: false })
-                .map_err(|e| AnyError::new(diagnostic(e, &self.context().redactor)))?;
+                .map_err(|e| {
+                    AnyError::new(ConnectorDiagnostic::from_anyhow(
+                        e,
+                        &self.context().redactor,
+                    ))
+                })?;
         } else if first_transaction {
             info!(
                 "dropping transactions {transaction}..{} that were already output in a previous run",
@@ -1167,7 +1181,7 @@ impl DataProducerContext {
             );
             cb.report_diagnostic(
                 false,
-                diagnostic(error, &self.redactor),
+                ConnectorDiagnostic::from_anyhow(error, &self.redactor),
                 Some("kafka_ft_replay"),
             );
         }
@@ -1212,7 +1226,7 @@ impl DataProducerContext {
         if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
             cb.report_diagnostic(
                 true,
-                diagnostic(anyhow!("{description}"), &self.redactor),
+                ConnectorDiagnostic::from_anyhow(anyhow!("{description}"), &self.redactor),
                 Some("kafka_ft_fatal"),
             );
         }
@@ -1254,7 +1268,7 @@ impl ClientContext for DataProducerContext {
         } else if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
             cb.report_diagnostic(
                 false,
-                diagnostic(
+                ConnectorDiagnostic::from_anyhow(
                     anyhow!("Kafka producer error: {error}; Reason: {reason}"),
                     &self.redactor,
                 ),

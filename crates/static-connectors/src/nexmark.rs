@@ -41,10 +41,6 @@ use serde::{Deserialize, Serialize};
 
 use feldera_adapterlib::transport::InputCommandReceiver;
 
-fn diagnostic(error: &LibraryError, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(error, redactor)
-}
-
 pub(crate) struct NexmarkEndpoint {
     redactor: Arc<SecretRedactor>,
     config: NexmarkInputConfig,
@@ -78,7 +74,7 @@ impl TransportInputEndpoint for NexmarkEndpoint {
                 resume_info,
                 self.redactor.clone(),
             )
-            .map_err(|e| diagnostic(&LibraryError::from(e), &self.redactor))?,
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?,
         ))
     }
 }
@@ -249,7 +245,11 @@ impl InnerInit {
                     ) {
                         let error = LibraryError::from(error);
                         for (consumer, redactor) in consumers.values() {
-                            consumer.report_diagnostic(true, diagnostic(&error, redactor), None);
+                            consumer.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_library(&error, redactor),
+                                None,
+                            );
                         }
                     }
                 }
@@ -372,7 +372,7 @@ fn worker_thread(
             if let Err(error) = buffer.flush() {
                 bid_consumer.report_diagnostic(
                     true,
-                    diagnostic(&LibraryError::from(error), redactor),
+                    ConnectorDiagnostic::from_anyhow(error, redactor),
                     None,
                 );
             }
@@ -422,7 +422,7 @@ fn worker_thread(
                         if let Err(error) = buffer.flush() {
                             bid_consumer.report_diagnostic(
                                 true,
-                                diagnostic(&LibraryError::from(error), redactor),
+                                ConnectorDiagnostic::from_anyhow(error, redactor),
                                 None,
                             );
                         }

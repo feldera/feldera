@@ -1,4 +1,3 @@
-use super::diagnostic;
 use crate::catalog::{ArrowStream, InputCollectionHandle};
 use crate::format::InputBuffer;
 use crate::integrated::DistributedInput;
@@ -74,6 +73,7 @@ use deltalake::table::builder::ensure_table_uri;
 use deltalake::table::config::TablePropertiesExt;
 use deltalake::table::state::DeltaTableState;
 use deltalake::{DeltaTable, DeltaTableBuilder, DeltaTableError, Path, datafusion};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::errors::controller::ConfigError;
 use feldera_adapterlib::format::{ParseError, StagedInputBuffer};
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
@@ -987,7 +987,7 @@ impl InputEndpoint for DeltaTableInputEndpoint {
     }
 }
 fn open_error(error: AnyError, redactor: &SecretRedactor) -> AnyError {
-    let report = |error| AnyError::new(diagnostic(error, redactor));
+    let report = |error| AnyError::new(ConnectorDiagnostic::from_anyhow(error, redactor));
     match error.downcast::<ControllerError>() {
         Ok(ControllerError::InputTransportError {
             endpoint_name,
@@ -996,7 +996,7 @@ fn open_error(error: AnyError, redactor: &SecretRedactor) -> AnyError {
         }) => ControllerError::input_transport_error(&endpoint_name, fatal, report(error)).into(),
         Ok(ControllerError::Config { mut config_error }) => {
             if let ConfigError::InvalidTransportConfig { error, .. } = &mut *config_error {
-                *error = diagnostic(anyhow!(std::mem::take(error)), redactor)
+                *error = ConnectorDiagnostic::from_anyhow(anyhow!(std::mem::take(error)), redactor)
                     .message()
                     .to_owned();
             }
@@ -3025,7 +3025,10 @@ impl DeltaTableInputEndpointInner {
                             .update_connector_health(ConnectorHealth::unhealthy(&message));
                         self.consumer.report_diagnostic(
                             true,
-                            diagnostic(anyhow!(message.clone()), &self.redactor),
+                            ConnectorDiagnostic::from_anyhow(
+                                anyhow!(message.clone()),
+                                &self.redactor,
+                            ),
                             error_tag,
                         );
                         return Err(anyhow!(message));
@@ -3146,8 +3149,11 @@ impl DeltaTableInputEndpointInner {
         let snapshot_record_count = match snapshot_record_count {
             Ok(snapshot_record_count) => snapshot_record_count,
             Err(e) => {
-                self.consumer
-                    .report_diagnostic(true, diagnostic(e, &self.redactor), None);
+                self.consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::from_anyhow(e, &self.redactor),
+                    None,
+                );
                 return;
             }
         };
@@ -3247,7 +3253,7 @@ impl DeltaTableInputEndpointInner {
                             Err(e) => {
                                 self.consumer.report_diagnostic(
                                     true,
-                                    diagnostic(anyhow!(
+                                    ConnectorDiagnostic::from_anyhow(anyhow!(
                                         "error parsing log entry for table version {new_version}: {e}"
                                     ), &self.redactor),
                                     None,
@@ -3313,7 +3319,7 @@ impl DeltaTableInputEndpointInner {
                             }
                             self.consumer.report_diagnostic(
                                 true,
-                                diagnostic(e, &self.redactor),
+                                ConnectorDiagnostic::from_anyhow(e, &self.redactor),
                                 None,
                             );
                             break;

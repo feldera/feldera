@@ -16,7 +16,6 @@ use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{Resume, Watermark};
 use feldera_types::config::FtModel;
-use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::adhoc::AdHocInputConfig;
@@ -59,10 +58,6 @@ struct AdHocInputEndpointDetails {
     consumer: Box<dyn InputConsumer>,
     parser: Box<dyn Parser>,
     queue: InputQueue<Vec<u8>>,
-}
-
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
 }
 
 struct AdHocInputEndpointInner {
@@ -176,7 +171,11 @@ impl AdHocInputEndpoint {
             .as_mut()
             .unwrap()
             .consumer
-            .report_diagnostic(fatal, diagnostic(error, &self.redactor), tag);
+            .report_diagnostic(
+                fatal,
+                ConnectorDiagnostic::from_anyhow(error, &self.redactor),
+                tag,
+            );
     }
 
     fn queue_len(&self) -> usize {
@@ -299,7 +298,7 @@ impl InputReader for AdHocInputEndpoint {
                     if let Err(error) = buffer.flush() {
                         details.consumer.report_diagnostic(
                             true,
-                            diagnostic(error, &self.redactor),
+                            ConnectorDiagnostic::from_anyhow(error, &self.redactor),
                             None,
                         );
                     }

@@ -1,5 +1,4 @@
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
-use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,10 +73,6 @@ enum WorkerCommand {
 enum WorkerResult {
     Ok { num_retries: u64 },
     Err(anyhow::Error),
-}
-
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
 }
 
 pub(crate) struct DynamoDBWorker {
@@ -431,7 +426,7 @@ impl DynamoDBWorker {
                             self.endpoint_id,
                             &self.endpoint_name,
                             false,
-                            anyhow::Error::new(diagnostic(e, &self.redactor)),
+                            anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)),
                             Some("dynamodb_uniqueness_violation"),
                         );
                     } else {
@@ -501,7 +496,10 @@ impl DynamoDBWorker {
                             self.endpoint_id,
                             &self.endpoint_name,
                             false,
-                            anyhow::Error::new(diagnostic(error, &self.redactor)),
+                            anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
+                                error,
+                                &self.redactor,
+                            )),
                             Some("dynamodb_item_too_large"),
                         );
                     } else {
@@ -704,7 +702,7 @@ impl DynamoDBOutputEndpoint {
         config.validate().map_err(|e| {
             ControllerError::invalid_transport_configuration(
                 endpoint_name,
-                diagnostic(anyhow!(e), &redactor).message(),
+                ConnectorDiagnostic::from_anyhow(anyhow!(e), &redactor).message(),
             )
         })?;
 
@@ -757,7 +755,7 @@ impl DynamoDBOutputEndpoint {
                     ControllerError::output_transport_error(
                         endpoint_name,
                         true,
-                        anyhow::Error::new(diagnostic(
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
                             anyhow!("failed to spawn worker thread: {e}"),
                             &redactor,
                         )),
@@ -837,7 +835,7 @@ impl OutputConsumer for DynamoDBOutputEndpoint {
                 self.endpoint_id,
                 &self.endpoint_name,
                 true,
-                anyhow::Error::new(diagnostic(error, &self.redactor)),
+                anyhow::Error::new(ConnectorDiagnostic::from_anyhow(error, &self.redactor)),
                 None,
             );
         }
@@ -911,7 +909,7 @@ impl OutputConsumer for DynamoDBOutputEndpoint {
                         self.endpoint_id,
                         &self.endpoint_name,
                         false,
-                        anyhow::Error::new(diagnostic(error, &self.redactor)),
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(error, &self.redactor)),
                         None,
                     );
                 }
@@ -976,7 +974,7 @@ impl Encoder for DynamoDBOutputEndpoint {
 
     fn encode(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
         self.encode_inner(batch)
-            .map_err(|e| diagnostic(e, &self.redactor).into())
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 }
 

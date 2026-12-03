@@ -11,7 +11,6 @@ use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{Resume, Watermark, parse_resume_info};
 use feldera_types::config::FtModel;
-use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::size::ConfigSize;
@@ -30,10 +29,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{error, info_span};
 use url::Url;
 use xxhash_rust::xxh3::Xxh3Default;
-
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
-}
 
 const SLEEP: Duration = Duration::from_millis(200);
 
@@ -107,7 +102,7 @@ impl TransportInputEndpoint for FileInputEndpoint {
     ) -> AnyResult<Box<dyn InputReader>> {
         Ok(Box::new(
             FileInputReader::new(self, consumer, parser, resume_info)
-                .map_err(|e| diagnostic(e, &self.redactor))?,
+                .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?,
         ))
     }
 }
@@ -174,7 +169,11 @@ impl FileInputReader {
                         parker,
                         &redactor,
                     ) {
-                        consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
+                        consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(error, &redactor),
+                            None,
+                        );
                     }
                 }
             })
@@ -250,7 +249,11 @@ impl FileInputReader {
                         .unwrap();
 
                         if let Err(error) = staged_buffers.flush() {
-                            consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                            consumer.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_anyhow(error, redactor),
+                                None,
+                            );
                         }
                         let resume = match get_barrier(&path) {
                             None => Resume::new_metadata_only(seek, hash),
@@ -288,7 +291,7 @@ impl FileInputReader {
                                 if let Err(error) = buffer.flush() {
                                     consumer.report_diagnostic(
                                         true,
-                                        diagnostic(error, redactor),
+                                        ConnectorDiagnostic::from_anyhow(error, redactor),
                                         None,
                                     );
                                 }
@@ -397,7 +400,7 @@ impl FileOutputEndpoint {
                     config.path
                 ))
             })
-            .map_err(|e| diagnostic(e, &redactor))?;
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &redactor))?;
         Ok(Self { file, redactor })
     }
 }
@@ -415,7 +418,7 @@ impl OutputEndpoint for FileOutputEndpoint {
         self.file
             .write_all(buffer)
             .and_then(|()| self.file.sync_all())
-            .map_err(|e| diagnostic(e.into(), &self.redactor).into())
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e.into(), &self.redactor).into())
     }
 
     fn push_key(
