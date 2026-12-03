@@ -15,11 +15,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result as AnyResult;
-use crossbeam::sync::Parker;
+use crossbeam::sync::{Parker, Unparker};
 use feldera_adapterlib::bootstrap::{BootstrapInfo, ConcurrentRestoreOutcome};
-use feldera_adapterlib::catalog::CircuitCatalog;
+use feldera_adapterlib::catalog::{CircuitCatalog, SerBatchReader};
 use feldera_adapterlib::errors::journal::StepError;
-use feldera_adapterlib::transport::Step;
+use feldera_adapterlib::transport::{OutputBatchType, Step};
 use feldera_ir::LirCircuit;
 use feldera_mtls::PipelinePeerTls;
 use feldera_storage::fbuf::slab::FBufSlabsStats;
@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::ControllerError;
-pub use crate::controller::{Checkpoint, CheckpointOffsets, StepMetadata};
+pub use crate::controller::{Checkpoint, CheckpointOffsets, ProcessedRecords, StepMetadata};
 pub use crate::server::StoredStatus;
 
 /// What the controller passes to the circuit factory.
@@ -420,6 +420,119 @@ pub trait EngineRuntime: Send + Sync {
     fn has_wall_clock(&self) -> bool {
         true
     }
+
+    /// Returns the source of the output of `connector`, if the engine keeps the output of its
+    /// transactions for the output connectors to read.
+    ///
+    /// With a source from the engine, the controller queues none of the circuit's output for
+    /// the connector, and the source alone decides what the connector sends and when: the
+    /// controller applies none of the connector's output buffer settings, and does not tell the
+    /// source when the connector is paused. The controller refuses a connector that asks for an
+    /// initial snapshot, because the source sends none. If the controller refuses or fails to
+    /// add the connector, it calls [`OutputSource::disconnected`] and nothing else on the
+    /// source, so the engine can record the connector when it supplies the source.
+    ///
+    /// By default the engine supplies no source, and the controller queues the output of each
+    /// step for the connector, from the handles of the connector's stream.
+    ///
+    /// An error, such as a failure to record the connector, makes the controller refuse the
+    /// connector.
+    fn output_source(
+        &self,
+        _connector: &OutputConnector<'_>,
+    ) -> Result<Option<Box<dyn OutputSource>>, ControllerError> {
+        Ok(None)
+    }
+}
+
+/// An output connector, as the engine sees it when the controller asks for the source of the
+/// connector's output.
+#[non_exhaustive]
+pub struct OutputConnector<'a> {
+    /// The name of the connector's endpoint.
+    pub endpoint_name: &'a str,
+
+    /// The name of the handles that the connector reads, in canonical form: its stream, or its
+    /// index for a connector on an index with handles of its own.
+    pub stream: &'a str,
+
+    /// Wakes the connector's thread. The engine calls it when a source that told the thread
+    /// to wait has something for it.
+    pub wake: Unparker,
+}
+
+/// One batch that the thread of an output connector sends, and the progress that the connector
+/// reports after it.
+pub struct OutputBatch {
+    /// The records to send; `None` when the connector has nothing to send and only its
+    /// progress moves.
+    pub data: Option<Arc<dyn SerBatchReader>>,
+
+    /// Whether `data` holds changes or a snapshot.
+    pub batch_type: OutputBatchType,
+
+    /// The last transaction that the batch covers. Fault-tolerant output connectors key their
+    /// exactly-once dedup on it.
+    pub transaction: u64,
+
+    /// The records that the pipeline had processed when it produced the last output of the
+    /// batch; `None` while a transaction is open, when the connector's count does not move.
+    pub processed_records: Option<ProcessedRecords>,
+}
+
+/// What an [`OutputSource`] has for the thread of its connector.
+pub enum NextOutput {
+    /// A batch to send.
+    Batch(OutputBatch),
+
+    /// No batch is due at this call, and the thread calls again at once: the source has moved
+    /// output forward on its own, or output that it holds back has just fallen due.
+    Again,
+
+    /// No batch is due. The thread waits for a wakeup, and then calls again. With a time, it
+    /// waits no longer than that, because output that the source holds back falls due then.
+    Wait(Option<Duration>),
+}
+
+/// API that the output connector thread uses to obtain output batches and to acknowledge
+/// batches that have been delivered to the destination.
+///
+/// The thread calls [`Self::next`] in a loop. It sends each batch that the source returns, and
+/// then calls [`Self::delivered`], so one batch is on its way at a time; or
+/// [`Self::interrupted`], if the pipeline stopped while the connector sent it. A source does not
+/// wait: it tells the thread to, so that the thread checks between any two calls whether it
+/// must exit. When the controller removes the connector, the thread calls
+/// [`Self::disconnected`] before it exits.
+///
+/// The controller has a source of its own, for the output that the circuit thread queues after
+/// each step. An engine supplies another from [`EngineRuntime::output_source`].
+pub trait OutputSource: Send {
+    /// Does the next piece of the source's work, and says what the thread does next.
+    fn next(&mut self) -> NextOutput;
+
+    /// Records that the connector has sent the batch that [`Self::next`] returned last. For a
+    /// batch with records, the connector's
+    /// [`OutputEndpoint::batch_end`](feldera_adapterlib::transport::OutputEndpoint::batch_end)
+    /// has returned.
+    fn delivered(&mut self);
+
+    /// Records that the pipeline stopped while the connector sent the batch that [`Self::next`]
+    /// returned last, so the stop may have cut the send short; the thread exits next. By default
+    /// the batch counts as sent ([`Self::delivered`]). A source that keeps a cursor for the
+    /// connector can keep the cursor before the batch instead, so that the connector sends the
+    /// batch again after a restart. An error of the encoder or of the endpoint does not hold a
+    /// batch back.
+    fn interrupted(&mut self) {
+        self.delivered();
+    }
+
+    /// Records that the controller removed the connector, or refused or failed to add it, so
+    /// that the source can let go of what it keeps for the connector. It is the last call to
+    /// the source. A thread that exits because the pipeline stops does not call it, so the
+    /// source keeps what the connector resumes from after a restart.
+    ///
+    /// By default it does nothing.
+    fn disconnected(&mut self) {}
 }
 
 /// A JSON profile, in order, one chunk at a time.

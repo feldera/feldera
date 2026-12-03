@@ -1,6 +1,7 @@
 use super::{
-    Action, BatchQueue, BatchQueueEntry, ControllerInner, FtState, IDLE_STEP_INTERVAL,
-    LastCheckpoint, OutputEndpointDescr, StepSelection, StepTrigger, TransactionState,
+    Action, BatchQueue, BatchQueueEntry, ControllerInner, EndpointId, FtState, IDLE_STEP_INTERVAL,
+    LastCheckpoint, OutputEndpointDescr, QueuedOutput, StepSelection, StepTrigger,
+    TransactionState,
     journal::{InputChecksums, InputLog, StepMetadata},
     stats::CompletionToken,
 };
@@ -17,7 +18,10 @@ use crate::{
         ArrowStream, CircuitCatalog, DeCollectionHandle, DeCollectionStream, InputCollectionHandle,
         OutputCollectionHandles,
     },
-    engine::{CircuitFactory, PipelineStorage},
+    engine::{
+        CircuitFactory, EngineMetrics, EngineRuntime, NextOutput, OutputBatch, OutputConnector,
+        OutputSource, PipelineStorage,
+    },
     format::{LineSplitter, SpongeSplitter},
     preprocess::{DecryptionPreprocessorFactory, PassthroughPreprocessorFactory},
     test::{
@@ -37,7 +41,7 @@ use anyhow::anyhow;
 use arrow::array::{Array, Int64Array};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
-use crossbeam::sync::Parker;
+use crossbeam::sync::{Parker, Unparker};
 use csv::{ReaderBuilder as CsvReaderBuilder, WriterBuilder as CsvWriterBuilder};
 use feldera_adapterlib::{
     catalog::{RecordFormat, SerBatch, SerBatchReader, SerCursor, SerKeyRange, SerTrace},
@@ -74,7 +78,7 @@ use serde_json::json;
 use std::{
     borrow::Cow,
     cmp::min,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{File, create_dir},
     io::Write,
     iter::repeat_n,
@@ -83,7 +87,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, sleep},
@@ -91,6 +95,7 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 use uuid::Uuid;
 
@@ -1382,6 +1387,626 @@ pub fn a_refused_flush_report_fails_the_endpoint(engine: &dyn PipelineTestEngine
         "FATAL error on input endpoint 'test_input1.endpoint1': the engine cannot take the report";
     assert!(errors.iter().all(|error| error == refusal), "{errors:?}");
     assert_eq!(reported_records(&reports.lock().unwrap()), others);
+}
+
+/// What the endpoint of a scripted output source and the endpoint's thread
+/// did, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutputEvent {
+    /// The endpoint started a batch of this kind for this transaction.
+    Start(u64, OutputBatchType),
+
+    /// The endpoint ended its batch.
+    End,
+
+    /// The thread told the source that the endpoint has sent the batch that
+    /// the source handed out last.
+    Delivered,
+
+    /// The thread told the source that the pipeline stopped while the
+    /// endpoint sent the batch that the source handed out last.
+    Interrupted,
+
+    /// The thread told the source that the controller removed the endpoint.
+    Disconnected,
+}
+
+/// An output source that hands out the batches that a test gives it, and the
+/// output endpoint that sends them.  Both record what happens to them.
+#[derive(Clone, Default)]
+struct OutputScript {
+    /// The batches that the source has yet to hand out.
+    batches: Arc<Mutex<VecDeque<OutputBatch>>>,
+
+    /// What the endpoint and its thread did.
+    events: Arc<Mutex<Vec<OutputEvent>>>,
+
+    /// The bytes that the endpoint got.
+    bytes: Arc<Mutex<Vec<u8>>>,
+
+    /// Wakes the endpoint's thread, once the controller has asked for the
+    /// source.
+    wake: Arc<Mutex<Option<Unparker>>>,
+
+    /// Whether the engine fails to supply the source.
+    fails: Arc<AtomicBool>,
+
+    /// How many of the next batches the endpoint fails to end.
+    fails_batch_ends: Arc<AtomicUsize>,
+
+    /// The token of a stop of the pipeline: if set, the endpoint ends a batch
+    /// only once the pipeline stops, as one that waits for its destination.
+    ends_at_stop: Arc<Mutex<Option<CancellationToken>>>,
+
+    /// Whether the endpoint waits in the end of a batch.
+    waits_to_end: Arc<AtomicBool>,
+}
+
+impl OutputScript {
+    /// Gives the source `batch` to hand out, and wakes the endpoint's thread.
+    fn hand_out(&self, batch: OutputBatch) {
+        self.batches.lock().unwrap().push_back(batch);
+        self.wake
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the controller did not ask the engine for the endpoint's source")
+            .unpark();
+    }
+
+    /// Waits until the thread has reported `batches` batches as sent, and
+    /// returns what happened since the test started.
+    fn events_after(&self, batches: usize) -> Vec<OutputEvent> {
+        let delivered = || {
+            let events = self.events.lock().unwrap();
+            events
+                .iter()
+                .filter(|event| **event == OutputEvent::Delivered)
+                .count()
+        };
+        wait(|| delivered() >= batches, default_timeout_ms())
+            .unwrap_or_else(|()| panic!("the source heard of {} batches", delivered()));
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl OutputSource for OutputScript {
+    fn next(&mut self) -> NextOutput {
+        match self.batches.lock().unwrap().pop_front() {
+            Some(batch) => NextOutput::Batch(batch),
+            None => NextOutput::Wait(None),
+        }
+    }
+
+    fn delivered(&mut self) {
+        self.events.lock().unwrap().push(OutputEvent::Delivered);
+    }
+
+    fn interrupted(&mut self) {
+        self.events.lock().unwrap().push(OutputEvent::Interrupted);
+    }
+
+    fn disconnected(&mut self) {
+        self.events.lock().unwrap().push(OutputEvent::Disconnected);
+    }
+}
+
+impl OutputEndpoint for OutputScript {
+    fn connect(
+        &mut self,
+        _callbacks: Arc<dyn OutputEndpointCallbacks>,
+    ) -> Result<(), anyhow::Error> {
+        Ok(())
+    }
+
+    fn max_buffer_size_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    fn batch_start(&mut self, step: u64, batch_type: OutputBatchType) -> Result<(), anyhow::Error> {
+        let event = OutputEvent::Start(step, batch_type);
+        self.events.lock().unwrap().push(event);
+        Ok(())
+    }
+
+    fn push_buffer(&mut self, buffer: &[u8]) -> Result<(), anyhow::Error> {
+        self.bytes.lock().unwrap().extend_from_slice(buffer);
+        Ok(())
+    }
+
+    fn push_key(
+        &mut self,
+        _key: Option<&[u8]>,
+        _val: Option<&[u8]>,
+        _headers: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), anyhow::Error> {
+        unreachable!("the test uses a format that pushes buffers, not keys")
+    }
+
+    fn batch_end(&mut self) -> Result<(), anyhow::Error> {
+        let stop = self.ends_at_stop.lock().unwrap().clone();
+        if let Some(stop) = stop {
+            self.waits_to_end.store(true, Ordering::Release);
+            while !stop.is_cancelled() {
+                sleep(Duration::from_millis(10));
+            }
+        }
+        self.events.lock().unwrap().push(OutputEvent::End);
+        // Only the endpoint's thread ends batches.
+        let fails = self.fails_batch_ends.load(Ordering::Acquire);
+        if fails > 0 {
+            self.fails_batch_ends.store(fails - 1, Ordering::Release);
+            anyhow::bail!("the destination refused the batch");
+        }
+        Ok(())
+    }
+
+    fn is_fault_tolerant(&self) -> bool {
+        false
+    }
+}
+
+/// The runtime of an engine, which also supplies a scripted output source.
+struct ScriptedRuntime {
+    /// The engine's own runtime.
+    engine: Arc<dyn EngineRuntime>,
+
+    /// The endpoint that gets the scripted source.
+    endpoint: &'static str,
+
+    /// The source that the endpoint gets.
+    script: OutputScript,
+}
+
+impl EngineRuntime for ScriptedRuntime {
+    fn shutdown_token(&self) -> CancellationToken {
+        self.engine.shutdown_token()
+    }
+
+    fn spawn_aux_thread(
+        &self,
+        name: &str,
+        parker: Parker,
+        f: Box<dyn FnOnce(Parker) + Send>,
+    ) -> Result<(), ControllerError> {
+        self.engine.spawn_aux_thread(name, parker, f)
+    }
+
+    fn memory_pressure(&self) -> Option<(MemoryPressure, u64)> {
+        self.engine.memory_pressure()
+    }
+
+    fn set_memory_limit(&self, max_rss: Option<u64>, container_limit: Option<u64>) {
+        self.engine.set_memory_limit(max_rss, container_limit)
+    }
+
+    fn metrics(&self) -> EngineMetrics {
+        self.engine.metrics()
+    }
+
+    fn has_wall_clock(&self) -> bool {
+        self.engine.has_wall_clock()
+    }
+
+    fn output_source(
+        &self,
+        connector: &OutputConnector<'_>,
+    ) -> Result<Option<Box<dyn OutputSource>>, ControllerError> {
+        if connector.endpoint_name != self.endpoint {
+            return self.engine.output_source(connector);
+        }
+        if self.script.fails.load(Ordering::Acquire) {
+            return Err(ControllerError::output_transport_error(
+                connector.endpoint_name,
+                true,
+                anyhow!("the engine cannot record the endpoint"),
+            ));
+        }
+        *self.script.wake.lock().unwrap() = Some(connector.wake.clone());
+        Ok(Some(Box::new(self.script.clone())))
+    }
+}
+
+/// The endpoint that takes its output from an [`OutputScript`].
+const SCRIPTED: &str = "test_output1.scripted";
+
+/// A pipeline whose endpoint [`SCRIPTED`] takes its output from a script.
+struct ScriptedPipeline {
+    /// The pipeline's controller, not started.
+    controller: Controller,
+
+    /// The id of the endpoint [`SCRIPTED`].
+    endpoint_id: EndpointId,
+
+    /// The source of the endpoint's output, which is also the endpoint.
+    script: OutputScript,
+
+    /// The files of the pipeline's three input records, which live as long
+    /// as the pipeline.
+    _input_files: Vec<NamedTempFile>,
+}
+
+/// The controller of a pipeline on `engine` whose endpoint [`SCRIPTED`], once
+/// added, takes its output from `script`, and the files of the pipeline's three
+/// input records, which live as long as the controller.
+fn scripted_controller(
+    engine: &dyn PipelineTestEngine,
+    script: &OutputScript,
+) -> (Controller, Vec<NamedTempFile>) {
+    scripted_controller_reporting(engine, script, Box::new(|e, _| panic!("error: {e}")))
+}
+
+/// The controller of [`scripted_controller`], which reports each error to `error_cb`.
+fn scripted_controller_reporting(
+    engine: &dyn PipelineTestEngine,
+    script: &OutputScript,
+    error_cb: ControllerErrorCallback,
+) -> (Controller, Vec<NamedTempFile>) {
+    let (input_files, inputs) = multiple_input_files(3);
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "inputs": inputs,
+    }))
+    .unwrap();
+
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let scripted: CircuitFactory = Box::new({
+        let script = script.clone();
+        move |params| {
+            let mut circuit = factory(params)?;
+            circuit.runtime = Arc::new(ScriptedRuntime {
+                engine: circuit.runtime.clone(),
+                endpoint: SCRIPTED,
+                script,
+            });
+            Ok(circuit)
+        }
+    });
+    let controller =
+        Controller::with_test_config(scripted, &engine.open_storage(), &config, error_cb).unwrap();
+    (controller, input_files)
+}
+
+/// The configuration of endpoint [`SCRIPTED`], which asks for an initial
+/// snapshot if `send_snapshot`.
+fn scripted_endpoint_config(send_snapshot: bool) -> OutputEndpointConfig {
+    serde_json::from_value(json!({
+        "stream": "test_output1",
+        "send_snapshot": send_snapshot,
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+    }))
+    .unwrap()
+}
+
+impl ScriptedPipeline {
+    /// Builds the pipeline on `engine`, with endpoint [`SCRIPTED`].
+    fn new(engine: &dyn PipelineTestEngine) -> Self {
+        let script = OutputScript::default();
+        let (controller, input_files) = scripted_controller(engine, &script);
+        let endpoint_config = scripted_endpoint_config(false);
+        let endpoint_id = controller
+            .add_output_endpoint(SCRIPTED, &endpoint_config, Box::new(script.clone()), None)
+            .unwrap();
+        Self {
+            controller,
+            endpoint_id,
+            script,
+            _input_files: input_files,
+        }
+    }
+
+    /// Starts the pipeline, and waits until the endpoint's thread has sent a
+    /// batch with no records from the script.
+    fn start_and_deliver(&self) {
+        self.controller.start();
+        self.script.hand_out(OutputBatch {
+            data: None,
+            batch_type: OutputBatchType::Delta,
+            transaction: 1,
+            processed_records: None,
+        });
+        self.script.events_after(1);
+    }
+}
+
+/// An engine can supply the source of an endpoint's output.  The endpoint
+/// then sends what the source hands out and nothing that the circuit thread
+/// queues, the source hears of each batch once the endpoint has ended it, and
+/// the endpoint's progress follows the batches.
+#[engine_test]
+pub fn an_engine_supplies_the_output_source_of_an_endpoint(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let ScriptedPipeline {
+        controller,
+        endpoint_id,
+        script,
+        _input_files,
+    } = ScriptedPipeline::new(engine);
+    let batch = |ids: Range<usize>| {
+        let rows = for_ids(ids);
+        let batch = engine.output_batch(&relation(), rows.rows(), rows.weights());
+        Some(batch.unwrap())
+    };
+
+    // The circuit processes its three records.  Their output is not the
+    // endpoint's to send, and the endpoint's progress waits for its source.
+    controller.start();
+    wait(
+        || {
+            controller
+                .status()
+                .committed()
+                .total_processed_input_records
+                == 3
+        },
+        default_timeout_ms(),
+    )
+    .expect("the circuit did not process its input");
+    assert!(!controller.pipeline_complete());
+
+    // Changes: the source hears of the batch after the endpoint has ended it.
+    script.hand_out(OutputBatch {
+        data: batch(10..12),
+        batch_type: OutputBatchType::Delta,
+        transaction: 7,
+        processed_records: None,
+    });
+    assert_eq!(
+        script.events_after(1),
+        [
+            OutputEvent::Start(7, OutputBatchType::Delta),
+            OutputEvent::End,
+            OutputEvent::Delivered
+        ]
+    );
+
+    // Progress with nothing to send: the endpoint catches up with the
+    // pipeline, which is then complete.
+    assert!(!controller.pipeline_complete());
+    script.hand_out(OutputBatch {
+        data: None,
+        batch_type: OutputBatchType::Delta,
+        transaction: 8,
+        processed_records: Some(controller.status().committed()),
+    });
+    assert_eq!(script.events_after(2)[3..], [OutputEvent::Delivered]);
+    wait(|| controller.pipeline_complete(), default_timeout_ms())
+        .expect("the endpoint's progress did not follow its source");
+
+    let sent = read::csv_updates(&relation(), &script.bytes.lock().unwrap()).unwrap();
+    assert_eq!(
+        sent.zset().unwrap(),
+        for_ids([10, 11]).zset().unwrap(),
+        "the endpoint sends what its source hands out, and none of the circuit's output"
+    );
+    let queued = {
+        let outputs = controller.status().output_status();
+        let metrics = &outputs.get(&endpoint_id).unwrap().metrics;
+        metrics.queued_records.load(Ordering::Acquire)
+    };
+    assert_eq!(
+        queued, 0,
+        "the circuit thread queued output for the endpoint"
+    );
+    controller.stop().unwrap();
+}
+
+/// An error of the endpoint does not hold a batch of an engine's source back:
+/// the thread reports the error, and the source hears that the batch was sent.
+#[engine_test]
+pub fn an_error_of_the_endpoint_does_not_hold_a_batch_back(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let script = OutputScript::default();
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (controller, _input_files) = scripted_controller_reporting(
+        engine,
+        &script,
+        Box::new({
+            let errors = errors.clone();
+            move |error, _| errors.lock().unwrap().push(error.to_string())
+        }),
+    );
+    controller
+        .add_output_endpoint(
+            SCRIPTED,
+            &scripted_endpoint_config(false),
+            Box::new(script.clone()),
+            None,
+        )
+        .unwrap();
+    script.fails_batch_ends.store(1, Ordering::Release);
+    controller.start();
+
+    let rows = for_ids(10..12);
+    let data = engine
+        .output_batch(&relation(), rows.rows(), rows.weights())
+        .unwrap();
+    script.hand_out(OutputBatch {
+        data: Some(data),
+        batch_type: OutputBatchType::Delta,
+        transaction: 7,
+        processed_records: None,
+    });
+    assert_eq!(
+        script.events_after(1),
+        [
+            OutputEvent::Start(7, OutputBatchType::Delta),
+            OutputEvent::End,
+            OutputEvent::Delivered,
+        ]
+    );
+    assert!(
+        errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|error| error.contains("the destination refused the batch")),
+        "{:?}",
+        errors.lock().unwrap()
+    );
+    controller.stop().unwrap();
+}
+
+/// A batch whose end a stop cuts short is not counted as sent: the source
+/// hears that the stop interrupted it, so that a source that keeps a cursor
+/// sends it again after a restart.
+#[engine_test]
+pub fn a_batch_that_a_stop_cuts_short_is_not_sent(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    let script = pipeline.script.clone();
+    *script.ends_at_stop.lock().unwrap() = Some(pipeline.controller.shutdown_token().clone());
+    pipeline.controller.start();
+    let rows = for_ids(10..12);
+    let data = engine
+        .output_batch(&relation(), rows.rows(), rows.weights())
+        .unwrap();
+    script.hand_out(OutputBatch {
+        data: Some(data),
+        batch_type: OutputBatchType::Delta,
+        transaction: 7,
+        processed_records: None,
+    });
+    wait(
+        || script.waits_to_end.load(Ordering::Acquire),
+        default_timeout_ms(),
+    )
+    .expect("the endpoint never ended the batch");
+
+    // The stop joins the endpoint's thread, so the thread is done with the
+    // source when it returns.
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        *script.events.lock().unwrap(),
+        [
+            OutputEvent::Start(7, OutputBatchType::Delta),
+            OutputEvent::End,
+            OutputEvent::Interrupted,
+        ]
+    );
+}
+
+/// The controller refuses an endpoint that asks for an initial snapshot, when
+/// the engine supplies the endpoint's source, which sends none.
+#[engine_test]
+pub fn an_engine_source_refuses_an_initial_snapshot(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let script = OutputScript::default();
+    let (controller, _input_files) = scripted_controller(engine, &script);
+    let endpoint_config = scripted_endpoint_config(true);
+    let error = controller
+        .add_output_endpoint(SCRIPTED, &endpoint_config, Box::new(script.clone()), None)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid controller configuration: invalid transport configuration for endpoint 'test_output1.scripted': 'send_snapshot: true' is not supported by this pipeline's engine"
+    );
+    assert!(controller.status().output_status().is_empty());
+    controller.stop().unwrap();
+    assert_eq!(
+        *script.events.lock().unwrap(),
+        [OutputEvent::Disconnected],
+        "the refused source did not hear that its endpoint is gone"
+    );
+}
+
+/// The source of an endpoint that the controller fails to add hears that its
+/// endpoint is gone, and the endpoint of the same name that runs hears of no
+/// removal.
+#[engine_test]
+pub fn an_output_source_hears_that_its_endpoint_failed_to_start(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    pipeline.start_and_deliver();
+
+    let endpoint_config = scripted_endpoint_config(false);
+    let error = pipeline
+        .controller
+        .add_output_endpoint(
+            SCRIPTED,
+            &endpoint_config,
+            Box::new(pipeline.script.clone()),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        ControllerError::duplicate_output_endpoint(SCRIPTED).to_string()
+    );
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        *pipeline.script.events.lock().unwrap(),
+        [OutputEvent::Delivered, OutputEvent::Disconnected]
+    );
+}
+
+/// The controller refuses an endpoint whose source the engine fails to supply,
+/// with the engine's error.
+#[engine_test]
+pub fn an_engine_that_fails_to_supply_a_source_refuses_the_endpoint(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let script = OutputScript::default();
+    script.fails.store(true, Ordering::Release);
+    let (controller, _input_files) = scripted_controller(engine, &script);
+    let endpoint_config = scripted_endpoint_config(false);
+    let error = controller
+        .add_output_endpoint(SCRIPTED, &endpoint_config, Box::new(script.clone()), None)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the engine cannot record the endpoint"),
+        "{error}"
+    );
+    assert!(controller.status().output_status().is_empty());
+    controller.stop().unwrap();
+    assert!(script.events.lock().unwrap().is_empty());
+}
+
+/// The source of an endpoint that the controller removes hears of the removal,
+/// as the last call of the endpoint's thread.
+#[engine_test]
+pub fn an_output_source_hears_that_its_endpoint_is_removed(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    pipeline.start_and_deliver();
+
+    pipeline.controller.disconnect_output(&pipeline.endpoint_id);
+    let events = || pipeline.script.events.lock().unwrap().clone();
+    wait(
+        || events().contains(&OutputEvent::Disconnected),
+        default_timeout_ms(),
+    )
+    .expect("the source did not hear that its endpoint is removed");
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        events(),
+        [OutputEvent::Delivered, OutputEvent::Disconnected],
+        "the thread called the source after the removal"
+    );
+}
+
+/// The source of an endpoint hears of no removal when the pipeline stops, so
+/// that it keeps what the endpoint resumes from after a restart.
+#[engine_test]
+pub fn an_output_source_hears_of_no_removal_when_the_pipeline_stops(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    pipeline.start_and_deliver();
+
+    // The stop joins the endpoint's thread, so the thread is done with the
+    // source when it returns.
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        *pipeline.script.events.lock().unwrap(),
+        [OutputEvent::Delivered]
+    );
 }
 
 /// The step status reports how many input records the host has committed, so
@@ -6716,6 +7341,7 @@ pub fn output_endpoint_records_transaction_after_enable(engine: &dyn PipelineTes
         false,
         false,
         false,
+        false,
         None,
         Parker::new().unparker().clone(),
     );
@@ -7118,13 +7744,20 @@ impl SlowFreeOutput {
             let disconnect = disconnect.clone();
             let inner = controller.inner.clone();
             move || {
+                let source = QueuedOutput::new(
+                    endpoint_id,
+                    "slow_free",
+                    buffer_config,
+                    queue,
+                    inner.status.clone(),
+                    inner.circuit_thread_unparker.clone(),
+                );
                 ControllerInner::output_thread_func(
                     endpoint_id,
                     "slow_free".to_string(),
-                    buffer_config,
+                    Box::new(source),
                     Box::new(NullEncoder),
                     parker,
-                    queue,
                     disconnect,
                     inner,
                 )
@@ -14921,6 +15554,475 @@ pub fn exactly_once_controller_ignores_output_buffer(engine: &dyn PipelineTestEn
         0
     );
     controller.stop().unwrap();
+}
+
+// Tests for the output source of the queue that the circuit thread fills.
+#[cfg(test)]
+mod queued_output_tests {
+    use super::super::stats::ProcessedRecords;
+    use super::super::{BatchQueue, BatchQueueEntry, EndpointId, QueuedOutput};
+    use super::*;
+    use crate::ControllerStatus;
+    use crate::catalog::{SerBatch, SerBatchReader, SerCursor, SerKeyRange, SerTrace};
+    use anyhow::Result as AnyResult;
+    use crossbeam::queue::SegQueue;
+    use feldera_types::config::OutputBufferConfig;
+    use std::any::Any;
+    use uuid::Uuid;
+
+    /// The endpoint that the source under test serves.
+    const ENDPOINT: EndpointId = 0;
+
+    /// A batch of this many rows.  The source counts and moves batches, and
+    /// never reads their rows.
+    struct Rows(usize);
+
+    impl SerBatchReader for Rows {
+        fn key_count(&self) -> usize {
+            self.0
+        }
+
+        fn len(&self) -> usize {
+            self.0
+        }
+
+        fn cursor<'a>(
+            &'a self,
+            _record_format: RecordFormat,
+        ) -> Result<Box<dyn SerCursor + Send + 'a>, ControllerError> {
+            unimplemented!("the source reads no rows")
+        }
+
+        fn batches(&self) -> Vec<Arc<dyn SerBatch>> {
+            vec![Arc::new(Rows(self.0))]
+        }
+
+        fn snapshot(&self) -> Arc<dyn SerBatchReader> {
+            Arc::new(Rows(self.0))
+        }
+
+        fn split(
+            self: Arc<Self>,
+            _num_ranges: usize,
+            _record_format: RecordFormat,
+        ) -> AnyResult<Vec<Box<dyn SerKeyRange>>> {
+            unimplemented!("the source reads no rows")
+        }
+    }
+
+    impl SerBatch for Rows {
+        fn as_any(self: Arc<Self>) -> Arc<dyn Any + Sync + Send> {
+            self
+        }
+
+        fn merge(self: Arc<Self>, other: Vec<Arc<dyn SerBatch>>) -> Arc<dyn SerBatch> {
+            Arc::new(Rows(
+                self.0 + other.iter().map(|batch| batch.len()).sum::<usize>(),
+            ))
+        }
+
+        fn concat(self: Arc<Self>, other: Vec<Arc<dyn SerBatch>>) -> Arc<dyn SerBatchReader> {
+            Arc::new(Rows(
+                self.0 + other.iter().map(|batch| batch.len()).sum::<usize>(),
+            ))
+        }
+
+        fn as_batch_reader(&self) -> &dyn SerBatchReader {
+            self
+        }
+
+        fn arc_as_batch_reader(self: Arc<Self>) -> Arc<dyn SerBatchReader> {
+            self
+        }
+
+        fn into_trace(self: Arc<Self>) -> Box<dyn SerTrace> {
+            Box::new(Rows(self.0))
+        }
+    }
+
+    impl SerTrace for Rows {
+        fn insert(&mut self, batch: Arc<dyn SerBatch>) {
+            self.0 += batch.len();
+        }
+
+        fn insert_without_blocking(&mut self, batch: Arc<dyn SerBatch>) -> bool {
+            self.0 += batch.len();
+            true
+        }
+
+        fn backpressure_wait(&self) {}
+
+        fn as_batch_reader(&self) -> &dyn SerBatchReader {
+            self
+        }
+    }
+
+    /// The progress of a pipeline that has processed `records` records in as
+    /// many steps.
+    fn progress(records: u64) -> ProcessedRecords {
+        ProcessedRecords {
+            total_processed_input_records: records,
+            total_processed_steps: records,
+        }
+    }
+
+    /// The settings of an output buffer that is on, with these limits.
+    fn buffer(max_records: usize, max_time: Option<Duration>) -> OutputBufferConfig {
+        let mut config = json!({
+            "enable_output_buffer": true,
+            "max_output_buffer_size_records": max_records,
+        });
+        if let Some(max_time) = max_time {
+            config["max_output_buffer_time_millis"] = json!(max_time.as_millis() as u64);
+        }
+        serde_json::from_value(config).unwrap()
+    }
+
+    /// A source, the queue that feeds it, and the statistics of its endpoint.
+    struct Fixture {
+        /// The source under test.
+        source: QueuedOutput,
+
+        /// The queue that the source reads.
+        queue: Arc<BatchQueue>,
+
+        /// Holds the statistics of the endpoint.
+        status: Arc<ControllerStatus>,
+
+        /// Stands in for the circuit thread, which the source wakes.
+        circuit_thread: Parker,
+    }
+
+    impl Fixture {
+        /// A source whose output buffer follows `config`.
+        fn new(config: OutputBufferConfig) -> Self {
+            let pipeline_config = serde_json::from_value(json!({
+                "name": "test",
+                "workers": 1,
+            }))
+            .unwrap();
+            let status = Arc::new(ControllerStatus::new(pipeline_config, 0, None, Uuid::nil()));
+            let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+                "stream": "test_output",
+                "transport": {
+                    "name": "file_output",
+                    "config": { "path": "/dev/null" }
+                },
+                "format": { "name": "csv" },
+            }))
+            .unwrap();
+            status.add_output(
+                &ENDPOINT,
+                "test_endpoint",
+                &endpoint_config,
+                None,
+                true,
+                Arc::default(),
+            );
+
+            let queue: Arc<BatchQueue> = Arc::new(SegQueue::new());
+            let circuit_thread = Parker::new();
+            let source = QueuedOutput::new(
+                ENDPOINT,
+                "test_endpoint",
+                config,
+                queue.clone(),
+                status.clone(),
+                circuit_thread.unparker().clone(),
+            );
+            Self {
+                source,
+                queue,
+                status,
+                circuit_thread,
+            }
+        }
+
+        /// Queues an entry of `rows` rows, as the circuit thread does:
+        /// `None` is an entry with no batch.  `processed` is the progress of
+        /// the pipeline at the entry, or `None` for a step of an open
+        /// transaction.
+        fn queue(
+            &self,
+            batch_type: OutputBatchType,
+            transaction: u64,
+            rows: Option<usize>,
+            processed: Option<u64>,
+        ) {
+            self.status.enqueue_batch(ENDPOINT, rows.unwrap_or(0));
+            self.queue.push(BatchQueueEntry {
+                step: transaction,
+                transaction,
+                batch_type,
+                data: rows.map(|rows| Arc::new(Rows(rows)) as Arc<dyn SerBatchReader>),
+                processed_records: processed.map(progress),
+            });
+        }
+
+        /// The batch that the source has for the endpoint now.
+        fn batch(&mut self) -> OutputBatch {
+            match self.source.next() {
+                NextOutput::Batch(batch) => batch,
+                NextOutput::Again => panic!("the source has no batch and asks for another call"),
+                NextOutput::Wait(time) => panic!("the source has no batch and waits {time:?}"),
+            }
+        }
+
+        /// Whether the source has no batch now and asks for another call at
+        /// once.
+        fn again(&mut self) -> bool {
+            matches!(self.source.next(), NextOutput::Again)
+        }
+
+        /// The records that the endpoint's queue, its buffer, and its
+        /// progress count, in this order.
+        fn counts(&self) -> (u64, u64, u64) {
+            let outputs = self.status.output_status();
+            let metrics = &outputs.get(&ENDPOINT).unwrap().metrics;
+            (
+                metrics.queued_records.load(Ordering::Acquire),
+                metrics.buffered_records.load(Ordering::Acquire),
+                metrics
+                    .total_processed_input_records
+                    .load(Ordering::Acquire),
+            )
+        }
+
+        /// Waits up to `limit` for a wakeup of the circuit thread, and
+        /// returns whether one came.  A test that expects a wakeup gives a
+        /// long limit, and a test that expects none a short one, so that a
+        /// slow host fails neither.
+        fn circuit_thread_woken_within(&self, limit: Duration) -> bool {
+            let start = Instant::now();
+            self.circuit_thread.park_timeout(limit);
+            start.elapsed() < limit
+        }
+    }
+
+    /// The rows of the batch that `batch` sends, if it sends one.
+    fn rows_of(batch: &OutputBatch) -> Option<usize> {
+        batch.data.as_ref().map(|data| data.len())
+    }
+
+    /// The records that the pipeline had processed at `batch`, if it says.
+    fn progress_of(batch: &OutputBatch) -> Option<u64> {
+        batch
+            .processed_records
+            .map(|processed| processed.total_processed_input_records)
+    }
+
+    /// With the buffer off, an entry goes to the endpoint as the circuit
+    /// thread queued it, and leaves the queue's count once it is sent.
+    #[test]
+    fn an_entry_goes_to_the_endpoint_as_it_was_queued() {
+        let mut fixture = Fixture::new(OutputBufferConfig::default());
+        fixture.queue(OutputBatchType::Delta, 7, Some(3), Some(10));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(3));
+        assert_eq!(batch.batch_type, OutputBatchType::Delta);
+        assert_eq!(batch.transaction, 7);
+        assert_eq!(progress_of(&batch), Some(10));
+        assert_eq!(
+            fixture.counts(),
+            (3, 0, 0),
+            "the entry is sent, not yet delivered"
+        );
+
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+    }
+
+    /// An entry with no rows sends no batch, and the endpoint's progress
+    /// still moves.
+    #[test]
+    fn an_entry_with_no_rows_sends_no_batch() {
+        for rows in [None, Some(0)] {
+            let mut fixture = Fixture::new(OutputBufferConfig::default());
+            fixture.queue(OutputBatchType::Delta, 7, rows, Some(10));
+
+            let batch = fixture.batch();
+            assert_eq!(rows_of(&batch), None, "an entry of {rows:?} rows");
+            fixture.source.delivered();
+            assert_eq!(fixture.counts(), (0, 0, 10), "an entry of {rows:?} rows");
+        }
+    }
+
+    /// A step of an open transaction carries no progress, so the endpoint's
+    /// progress stays where it was.
+    #[test]
+    fn a_step_of_an_open_transaction_leaves_the_progress() {
+        let mut fixture = Fixture::new(OutputBufferConfig::default());
+        fixture.queue(OutputBatchType::Delta, 7, Some(3), None);
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(3));
+        assert_eq!(progress_of(&batch), None);
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
+
+    /// A source with nothing queued and nothing buffered waits for a wakeup.
+    #[test]
+    fn an_idle_source_waits_for_a_wakeup() {
+        for config in [OutputBufferConfig::default(), buffer(5, None)] {
+            let mut fixture = Fixture::new(config);
+            assert!(matches!(fixture.source.next(), NextOutput::Wait(None)));
+        }
+    }
+
+    /// The buffer folds the queued changes and holds them back until it
+    /// reaches its size.  The endpoint then gets them as one batch, with the
+    /// transaction and the progress of the last entry.
+    #[test]
+    fn the_buffer_holds_changes_until_it_reaches_its_size() {
+        let mut fixture = Fixture::new(buffer(5, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        fixture.queue(OutputBatchType::Delta, 8, Some(2), Some(20));
+
+        assert!(fixture.again());
+        assert_eq!(fixture.counts(), (2, 2, 0));
+        assert!(fixture.again());
+        assert_eq!(fixture.counts(), (0, 4, 0));
+        assert!(
+            matches!(fixture.source.next(), NextOutput::Wait(Some(_))),
+            "a buffer below its size is not due"
+        );
+
+        fixture.queue(OutputBatchType::Delta, 9, Some(1), Some(30));
+        assert!(fixture.again());
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(5));
+        assert_eq!(batch.batch_type, OutputBatchType::Delta);
+        assert_eq!(batch.transaction, 9);
+        assert_eq!(progress_of(&batch), Some(30));
+        assert_eq!(
+            fixture.counts(),
+            (0, 5, 0),
+            "the buffer is sent, not yet delivered"
+        );
+        assert!(
+            fixture.circuit_thread_woken_within(Duration::from_secs(60)),
+            "an entry that leaves a queue with room wakes the circuit thread"
+        );
+
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 30));
+        assert!(
+            fixture.circuit_thread_woken_within(Duration::from_secs(60)),
+            "the circuit thread may wait for the buffer to empty"
+        );
+        assert!(matches!(fixture.source.next(), NextOutput::Wait(None)));
+    }
+
+    /// The buffer keeps the progress of the last committed step that it
+    /// took: a later step of an open transaction does not move it.
+    #[test]
+    fn the_buffer_reports_the_progress_of_the_last_committed_step() {
+        let mut fixture = Fixture::new(buffer(4, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        fixture.queue(OutputBatchType::Delta, 8, Some(2), None);
+        assert!(fixture.again());
+        assert!(fixture.again());
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(4));
+        assert_eq!(batch.transaction, 8);
+        assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// While the buffer holds no rows, an entry with no rows moves the
+    /// endpoint's progress at once, with nothing to send.
+    #[test]
+    fn an_empty_buffer_moves_the_progress_at_once() {
+        let mut fixture = Fixture::new(buffer(5, None));
+        fixture.queue(OutputBatchType::Delta, 7, None, Some(10));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), None);
+        assert_eq!(batch.transaction, 7);
+        assert_eq!(progress_of(&batch), Some(10));
+        assert!(
+            fixture.circuit_thread_woken_within(Duration::from_secs(60)),
+            "an entry that leaves a queue with room wakes the circuit thread"
+        );
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+        assert!(
+            !fixture.circuit_thread_woken_within(Duration::from_millis(100)),
+            "the endpoint held no output"
+        );
+    }
+
+    /// A snapshot goes past the buffer, which folds changes only.
+    #[test]
+    fn a_snapshot_goes_past_the_buffer() {
+        let mut fixture = Fixture::new(buffer(5, None));
+        fixture.queue(OutputBatchType::Snapshot, 7, Some(3), Some(10));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(3));
+        assert_eq!(batch.batch_type, OutputBatchType::Snapshot);
+        assert_eq!(fixture.counts(), (3, 0, 0));
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+    }
+
+    /// The buffer is due once it has held changes for longer than its time.
+    #[test]
+    fn the_buffer_is_due_when_its_time_is_up() {
+        let max_time = Duration::from_millis(1);
+        let mut fixture = Fixture::new(buffer(1_000, Some(max_time)));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+
+        std::thread::sleep(max_time * 20);
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2));
+        assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// A buffer that is not due tells the thread to wait no longer than the
+    /// rest of the buffer's time.
+    #[test]
+    fn a_buffer_that_is_not_due_says_how_long_to_wait() {
+        let max_time = Duration::from_secs(3_600);
+        let mut fixture = Fixture::new(buffer(1_000, Some(max_time)));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+
+        let NextOutput::Wait(Some(wait)) = fixture.source.next() else {
+            panic!("a buffer that holds changes within its time is not due");
+        };
+        assert!(
+            wait <= max_time,
+            "the wait of {wait:?} passes the buffer's time"
+        );
+        assert!(
+            wait > max_time / 2,
+            "the wait of {wait:?} ends long before the buffer's time"
+        );
+    }
+
+    /// A paused endpoint gets no more output, so the buffer cannot reach its
+    /// size: the endpoint gets what the buffer holds.
+    #[test]
+    fn a_paused_endpoint_gets_what_the_buffer_holds() {
+        let mut fixture = Fixture::new(buffer(1_000, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+        assert!(matches!(fixture.source.next(), NextOutput::Wait(Some(_))));
+
+        fixture.status.set_output_endpoint_paused(&ENDPOINT, true);
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2));
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+        assert!(
+            matches!(fixture.source.next(), NextOutput::Wait(None)),
+            "a paused endpoint with an empty buffer has nothing to send"
+        );
+    }
 }
 
 // Tests for the decision of what an output endpoint gets for a step.

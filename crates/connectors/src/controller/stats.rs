@@ -1613,6 +1613,16 @@ impl ControllerStatus {
         self.update_total_completed_records();
     }
 
+    /// The endpoint has sent output that neither its queue nor its buffer
+    /// held: its output is now up to speed with the output of the circuit
+    /// after `processed`.
+    pub fn output_progress(&self, endpoint_id: EndpointId, processed: ProcessedRecords) {
+        if let Some(endpoint_stats) = self.output_status().get(&endpoint_id) {
+            endpoint_stats.output_progress(processed);
+        }
+        self.update_total_completed_records();
+    }
+
     pub fn output_buffer(&self, endpoint_id: EndpointId, num_bytes: usize, num_records: usize) {
         if let Some(endpoint_stats) = self.output_status().get(&endpoint_id) {
             endpoint_stats.output_buffer(num_bytes, num_records);
@@ -3255,7 +3265,7 @@ pub struct ProcessedRecords {
     ///
     /// When the records represented by these statistics are fully processed by
     /// the output endpoint, this value becomes the output endpoint's new
-    /// [OutputEndpointMetrics::total_processed_input_records].
+    /// `OutputEndpointMetrics::total_processed_input_records`.
     pub total_processed_input_records: u64,
 
     /// The number of steps whose input records have been processed by the
@@ -3263,7 +3273,7 @@ pub struct ProcessedRecords {
     ///
     /// When the records represented by these statistics are fully processed by
     /// the output endpoint, this value becomes the output endpoint's new
-    /// [OutputEndpointMetrics::total_processed_steps].
+    /// `OutputEndpointMetrics::total_processed_steps`.
     pub total_processed_steps: Step,
 }
 
@@ -3656,13 +3666,7 @@ impl OutputEndpointStatus {
     /// bypassing the buffer.
     fn output_batch(&self, processed: Option<ProcessedRecords>, num_records: usize) -> u64 {
         if let Some(processed) = processed {
-            self.metrics
-                .total_processed_input_records
-                .store(processed.total_processed_input_records, Ordering::Release);
-            self.metrics
-                .total_processed_steps
-                .store(processed.total_processed_steps, Ordering::Release);
-            self.note_checkpoint_progress();
+            self.output_progress(processed);
         }
 
         let old = self
@@ -3705,7 +3709,12 @@ impl OutputEndpointStatus {
     fn output_buffered_batches(&self, processed: ProcessedRecords) {
         self.metrics.buffered_records.store(0, Ordering::Release);
         self.metrics.buffered_batches.store(0, Ordering::Release);
+        self.output_progress(processed);
+    }
 
+    /// The output of the endpoint is now up to speed with the output of the
+    /// circuit after `processed`.
+    fn output_progress(&self, processed: ProcessedRecords) {
         self.metrics
             .total_processed_input_records
             .store(processed.total_processed_input_records, Ordering::Release);
