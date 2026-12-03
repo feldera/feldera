@@ -173,5 +173,9 @@ name = "delta_parse"
 harness = false
 
 [[bench]]
+name = "json_parse"
+harness = false
+
+[[bench]]
 name = "delta_pipeline"
 harness = false
