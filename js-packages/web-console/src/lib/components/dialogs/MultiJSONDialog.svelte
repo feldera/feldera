@@ -33,8 +33,10 @@
 
   // The editor text on each keystroke. `current` updates only on Ctrl+S and blur.
   const editorText: Record<string, string> = $state({ ...values })
-  // The text of the last save that `onSave` started.
+  // The text of the last save that `onSave` started. It is `null` after a failed save.
   let sentText: Record<string, string> | null = null
+  // The text that a refresh wrote into the editors after the last save started.
+  let refreshedText: Record<string, string> = {}
   // Unchanged text, or text that is already saved, is safe to replace.
   const hasUnsavedEdits = (key: string, previousValue: string) =>
     editorText[key] !== previousValue && editorText[key] !== sentText?.[key]
@@ -55,6 +57,7 @@
           // A refresh during or after a save must not replace the edits typed meanwhile.
           if (!hasUnsavedEdits(key, original[key])) {
             current[key] = values[key]
+            refreshedText[key] = values[key]
           }
           original[key] = values[key]
         })
@@ -87,10 +90,12 @@
     isSaving = true
     const text = { ...editorText }
     sentText = text
+    refreshedText = {}
     try {
       await onSave(text)
     } catch {
       // `onSave` reports the error to the user.
+      sentText = null
       return null
     } finally {
       isSaving = false
@@ -101,10 +106,14 @@
 
   // The Save button closes the dialog after a save. Ctrl+S calls `save` and keeps the dialog open.
   // Edits typed during the save keep the dialog open, so that they are not lost.
+  // Text that the refresh wrote is not an edit, also if its format is different.
   const saveAndClose = async () => {
     const text = await save()
     const isEditedDuringSave =
-      text && Object.keys(text).some((key) => editorText[key] !== text[key])
+      text &&
+      Object.keys(text).some(
+        (key) => editorText[key] !== text[key] && editorText[key] !== refreshedText[key]
+      )
     if (text && !isEditedDuringSave) {
       globalDialog.dialog = null
     }
@@ -123,7 +132,8 @@
           inProgress: isSaving
         }
       : undefined,
-    onCancel: onSave ? undefined : { name: 'Close' }
+    // "Cancel" only when it discards changes.
+    onCancel: { name: onSave && hasChanges ? 'Cancel' : 'Close' }
   }}
   disabled={disabled || !hasChanges}
 >
