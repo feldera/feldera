@@ -358,6 +358,7 @@ impl PostgresWorker {
             } else {
                 TransactionState::Rejected
             };
+            self.discard_attempt_counts();
 
             return Err(error);
         }
@@ -2851,6 +2852,73 @@ pub mod tests {
 
             endpoint.consumer().batch_end();
             assert_eq!(records_written(&endpoint), 0);
+        }
+
+        /// A writer that loses its transaction takes its rows out of the live
+        /// count at once, while another writer still waits for a lock.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn progress_counter_discards_lost_attempt_before_batch_end(
+            engine: &dyn ConnectorTestEngine,
+        ) {
+            use super::super::{JsonFlavor, RecordFormat, WorkerCommand};
+            use feldera_adapterlib::test::wait;
+
+            let mut client = pg_client();
+            setup_table(&mut client);
+            let mut endpoint = make_endpoint_flush_every(2, 1);
+            endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+            let mut lock = client.transaction().unwrap();
+            lock.execute(
+                &format!(
+                    r#"INSERT INTO "{TEST_TABLE}" (id, b, s) VALUES (1, true, ''), (4, true, '')"#
+                ),
+                &[],
+            )
+            .unwrap();
+
+            // Give each writer one successful statement before it waits on its second key.
+            for (handle, start) in endpoint.handles.iter().zip([0, 3]) {
+                let rows: Vec<_> = (start..start + 3).map(numbered_record).collect();
+                let batch = build_insert_batch(engine, &rows);
+                let range = batch
+                    .split(1, RecordFormat::Json(JsonFlavor::Postgres))
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                handle.cmd_tx.send(WorkerCommand::Encode(range)).unwrap();
+            }
+
+            let mut waiters = Vec::new();
+            wait(
+                || {
+                    waiters = lock
+                        .query(
+                            "SELECT pid FROM pg_locks WHERE NOT granted \
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                            &[],
+                        )
+                        .unwrap();
+                    waiters.len() == 2
+                },
+                60_000,
+            )
+            .expect("both writers must reach their locked keys");
+            assert_eq!(records_written(&endpoint), 2);
+            let pid: i32 = waiters[0].get(0);
+            let terminated: bool = lock
+                .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+                .unwrap()
+                .get(0);
+            assert!(terminated);
+
+            // Only the writer that lost its transaction can finish encoding.
+            crossbeam::channel::select! {
+                recv(endpoint.handles[0].result_rx) -> reply => reply.unwrap(),
+                recv(endpoint.handles[1].result_rx) -> reply => reply.unwrap(),
+                default(std::time::Duration::from_secs(60)) => panic!("the failed writer did not finish encoding"),
+            };
+            assert_eq!(records_written(&endpoint), 1);
+            lock.rollback().unwrap();
         }
 
         #[test]

@@ -13483,7 +13483,7 @@
           "batch_records_written": {
             "type": "integer",
             "format": "int64",
-            "description": "Number of records written so far while the connector is processing a\nbatch of updates.  Resets to 0 after the batch is committed.\n\n`None` when the connector does not support batch-progress reporting.",
+            "description": "Number of records written so far in the current output batch.\nThe count resets to 0 after commit.\nThe PostgreSQL connector subtracts the rows of each failed attempt.\nThe count can be 0 while the batch is still in progress.\n\n`None` when the connector does not support batch-progress reporting.",
             "nullable": true,
             "minimum": 0
           },
