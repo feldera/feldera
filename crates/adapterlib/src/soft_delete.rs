@@ -30,6 +30,7 @@ use crate::catalog::{ArrowStream, DeCollectionHandle, DeCollectionStream, Record
 use crate::catalog::{AvroSchemaRefs, AvroStream};
 use crate::errors::controller::ControllerError;
 use crate::format::{BufferSize, InputBuffer};
+use crate::transport::Resume;
 
 /// Metadata attribute that reports the original polarity of a record ingested
 /// by a connector with soft deletes enabled: `true` for a deleted record,
@@ -120,6 +121,14 @@ impl DeCollectionHandle for SoftDeleteHandle {
 
     fn fork(&self) -> Box<dyn DeCollectionHandle> {
         Box::new(Self::new(self.inner.fork()))
+    }
+
+    fn connector_handle(&self, endpoint_name: &str) -> Box<dyn DeCollectionHandle> {
+        Box::new(Self::new(self.inner.connector_handle(endpoint_name)))
+    }
+
+    fn flushed(&self, records: u64, resume: Option<&Resume>) -> AnyResult<()> {
+        self.inner.flushed(records, resume)
     }
 }
 
@@ -363,9 +372,160 @@ impl InputBuffer for SoftDeleteAvroStream {
 
 #[cfg(test)]
 mod test {
-    use super::{DeleteMetadata, IS_DELETE_ATTRIBUTE};
+    use std::sync::{Arc, Mutex};
+
+    use super::{DeleteMetadata, IS_DELETE_ATTRIBUTE, SoftDeleteHandle};
     use crate::ConnectorMetadata;
+    #[cfg(feature = "with-avro")]
+    use crate::catalog::AvroStream;
+    use crate::catalog::{ArrowStream, DeCollectionHandle, DeCollectionStream, RecordFormat};
+    use crate::errors::controller::ControllerError;
+    use crate::transport::Resume;
+    use anyhow::Result as AnyResult;
+    use feldera_types::serde_with_context::SqlSerdeConfig;
     use feldera_types::variant::VariantValue;
+    use serde_json::{Value as JsonValue, json};
+
+    /// One flush report: the connector that the handle belongs to, the records, and the
+    /// position to resume from.
+    type Report = (Option<String>, u64, Option<JsonValue>);
+
+    /// A handle of an engine that keeps its connectors apart: it records the flush reports
+    /// that its connectors' handles receive, and how often it is forked.
+    #[derive(Clone, Default)]
+    struct Recorded {
+        /// The connector that the handle belongs to; `None` for the table's own handle.
+        connector: Option<String>,
+        reports: Arc<Mutex<Vec<Report>>>,
+        forks: Arc<Mutex<usize>>,
+        /// Whether the engine cannot take a flush report.
+        refuses_reports: bool,
+    }
+
+    impl DeCollectionHandle for Recorded {
+        fn configure_deserializer(
+            &self,
+            _record_format: RecordFormat,
+        ) -> Result<Box<dyn DeCollectionStream>, ControllerError> {
+            unimplemented!("the tests push no records")
+        }
+
+        fn configure_arrow_deserializer(
+            &self,
+            _config: SqlSerdeConfig,
+        ) -> Result<Box<dyn ArrowStream>, ControllerError> {
+            unimplemented!("the tests push no records")
+        }
+
+        #[cfg(feature = "with-avro")]
+        fn configure_avro_deserializer(&self) -> Result<Box<dyn AvroStream>, ControllerError> {
+            unimplemented!("the tests push no records")
+        }
+
+        fn fork(&self) -> Box<dyn DeCollectionHandle> {
+            *self.forks.lock().unwrap() += 1;
+            Box::new(self.clone())
+        }
+
+        fn connector_handle(&self, endpoint_name: &str) -> Box<dyn DeCollectionHandle> {
+            Box::new(Recorded {
+                connector: Some(endpoint_name.to_string()),
+                ..self.clone()
+            })
+        }
+
+        fn flushed(&self, records: u64, resume: Option<&Resume>) -> AnyResult<()> {
+            if self.refuses_reports {
+                anyhow::bail!("the engine cannot take the report");
+            }
+            let seek = resume.and_then(Resume::seek).cloned();
+            let report = (self.connector.clone(), records, seek);
+            self.reports.lock().unwrap().push(report);
+            Ok(())
+        }
+    }
+
+    /// A handle of an engine that does not tell its connectors apart: it implements only
+    /// what it must.
+    struct Plain(Arc<Mutex<usize>>);
+
+    impl DeCollectionHandle for Plain {
+        fn configure_deserializer(
+            &self,
+            _record_format: RecordFormat,
+        ) -> Result<Box<dyn DeCollectionStream>, ControllerError> {
+            unimplemented!("the tests push no records")
+        }
+
+        fn configure_arrow_deserializer(
+            &self,
+            _config: SqlSerdeConfig,
+        ) -> Result<Box<dyn ArrowStream>, ControllerError> {
+            unimplemented!("the tests push no records")
+        }
+
+        #[cfg(feature = "with-avro")]
+        fn configure_avro_deserializer(&self) -> Result<Box<dyn AvroStream>, ControllerError> {
+            unimplemented!("the tests push no records")
+        }
+
+        fn fork(&self) -> Box<dyn DeCollectionHandle> {
+            *self.0.lock().unwrap() += 1;
+            Box::new(Plain(self.0.clone()))
+        }
+    }
+
+    /// A connector with soft deletes feeds its table through the engine's handle of that
+    /// connector: the flush reports of the wrapped handle, and of its forks, reach it with
+    /// their records and their positions.
+    #[test]
+    fn flush_reports_reach_the_connectors_handle() {
+        let table = Recorded::default();
+        let reports = table.reports.clone();
+        let connector = SoftDeleteHandle::new(Box::new(table)).connector_handle("orders_in");
+
+        let position = Resume::Seek {
+            seek: json!({"offset": 7}),
+        };
+        connector.flushed(3, Some(&position)).unwrap();
+        connector.fork().flushed(2, None).unwrap();
+        connector.flushed(1, Some(&Resume::Barrier)).unwrap();
+
+        let orders_in = || Some("orders_in".to_string());
+        assert_eq!(
+            *reports.lock().unwrap(),
+            vec![
+                (orders_in(), 3, Some(json!({"offset": 7}))),
+                (orders_in(), 2, None),
+                (orders_in(), 1, None),
+            ]
+        );
+    }
+
+    /// By default, a connector's handle is a fork of the table's handle, and a flush report
+    /// does nothing.
+    #[test]
+    fn a_connectors_handle_is_a_fork_by_default() {
+        let forks = Arc::new(Mutex::new(0));
+        let table = Plain(forks.clone());
+        let connector = table.connector_handle("orders_in");
+        assert_eq!(*forks.lock().unwrap(), 1);
+        connector.flushed(3, None).unwrap();
+        assert_eq!(*forks.lock().unwrap(), 1);
+    }
+
+    /// A flush report that the engine cannot take fails at the connector's handle, so the
+    /// controller can fail the connector.
+    #[test]
+    fn a_refused_flush_report_fails_at_the_connectors_handle() {
+        let table = Recorded {
+            refuses_reports: true,
+            ..Recorded::default()
+        };
+        let connector = SoftDeleteHandle::new(Box::new(table)).connector_handle("orders_in");
+        let error = connector.flushed(3, None).unwrap_err();
+        assert_eq!(error.to_string(), "the engine cannot take the report");
+    }
 
     fn is_delete(metadata: &Option<ConnectorMetadata>) -> Option<&VariantValue> {
         metadata.as_ref().unwrap().get_by_name(IS_DELETE_ATTRIBUTE)

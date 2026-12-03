@@ -17,7 +17,7 @@
 //! the controller expects transports to report the number of bytes and records
 //! buffered via `InputConsumer::buffered`.
 
-use crate::catalog::{InputCollectionHandle, OutputCollectionHandles};
+use crate::catalog::{DeCollectionHandle, InputCollectionHandle, OutputCollectionHandles};
 use crate::controller::checkpoint::{
     CheckpointInputEndpointMetrics, CheckpointOutputEndpointMetrics, ViewIntegrals,
 };
@@ -9245,27 +9245,36 @@ impl ControllerInner {
 
         // Create input pipeline, consisting of a transport endpoint and parser.
 
-        let input_handle = self
+        let table_handle = self
             .catalog
             .input_collection_handle(&SqlIdentifier::from(&endpoint_config.stream))
             .ok_or_else(|| {
                 ControllerError::unknown_input_stream(endpoint_name, &endpoint_config.stream)
             })?;
 
+        // The endpoint feeds the table through a handle of its own, through
+        // which the controller reports each of the endpoint's flushes to the
+        // engine.
+        let connector_handle = InputCollectionHandle {
+            schema: table_handle.schema.clone(),
+            handle: table_handle.handle.connector_handle(endpoint_name),
+            persistent_id: table_handle.persistent_id.clone(),
+        };
+
         // With soft deletes enabled, the endpoint pushes records through a
-        // wrapper that turns deletions into insertions.  Wrapping the table
+        // wrapper that turns deletions into insertions.  Wrapping the endpoint's
         // handle covers every data format as well as integrated connectors,
         // which bypass the parser.
         let soft_delete_handle = if resolved_connector_config.soft_delete {
             Some(soft_delete_input_handle(
                 endpoint_name,
                 &endpoint_config.stream,
-                input_handle,
+                &connector_handle,
             )?)
         } else {
             None
         };
-        let input_handle = soft_delete_handle.as_ref().unwrap_or(input_handle);
+        let input_handle = soft_delete_handle.as_ref().unwrap_or(&connector_handle);
 
         let endpoint_id = self.next_input_id.fetch_add(1, Ordering::AcqRel);
 
@@ -9274,6 +9283,7 @@ impl ControllerInner {
             endpoint_name,
             &endpoint_config.connector_config,
             self.clone(),
+            input_handle.handle.fork(),
         ));
         let (fault_tolerance, open): (_, OpenInputReaderFn<'_>) = match endpoint {
             Some(endpoint) => {
@@ -11119,6 +11129,10 @@ struct InputProbe {
     controller: Arc<ControllerInner>,
     max_batch_size: usize,
     transaction_in_progress: AtomicBool,
+
+    /// The endpoint's handle to its table, through which the probe reports the
+    /// endpoint's flushes to the engine.
+    input_handle: Box<dyn DeCollectionHandle>,
 }
 
 impl Clone for InputProbe {
@@ -11129,6 +11143,7 @@ impl Clone for InputProbe {
             controller: self.controller.clone(),
             max_batch_size: self.max_batch_size,
             transaction_in_progress: AtomicBool::new(false),
+            input_handle: self.input_handle.fork(),
         }
     }
 }
@@ -11139,6 +11154,7 @@ impl InputProbe {
         endpoint_name: &str,
         connector_config: &ConnectorConfig,
         controller: Arc<ControllerInner>,
+        input_handle: Box<dyn DeCollectionHandle>,
     ) -> Self {
         let max_batch_size = controller.max_connector_batch_size(connector_config);
 
@@ -11148,6 +11164,7 @@ impl InputProbe {
             controller,
             max_batch_size,
             transaction_in_progress: AtomicBool::new(false),
+            input_handle,
         }
     }
 }
@@ -11241,6 +11258,13 @@ impl InputConsumer for InputProbe {
                 self.endpoint_name
             );
         }
+        // The engine hears of the flush before the controller counts it, so
+        // that a step that waits for this flush finds the report delivered.
+        // An engine that cannot take the report fails the endpoint.
+        self.check_flush(
+            self.input_handle
+                .flushed(amt.records as u64, resume.as_ref()),
+        );
         self.controller.status.extended(
             self.endpoint_id,
             StepResults { amt, resume },
