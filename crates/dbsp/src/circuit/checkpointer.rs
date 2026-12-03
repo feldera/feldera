@@ -424,6 +424,7 @@ impl Checkpointer {
         identifier: Option<String>,
         steps: Option<u64>,
         processed_records: Option<u64>,
+        multihost_uuid: Option<Uuid>,
     ) -> Result<CheckpointMetadata, Error> {
         // Write marker file to ensure that this directory is detected as a
         // checkpoint. Explicitly commit it so the durability guarantee
@@ -439,6 +440,7 @@ impl Checkpointer {
             size: None,
             processed_records,
             steps,
+            multihost_uuid,
         };
 
         let batches = self.gather_batches_for_checkpoint(&md)?;
@@ -520,7 +522,14 @@ impl Checkpointer {
         steps: Option<u64>,
         processed_records: Option<u64>,
     ) -> Result<CheckpointMetadata, Error> {
-        let md = self.commit(uuid, fingerprint, identifier, steps, processed_records)?;
+        let md = self.commit(
+            uuid,
+            fingerprint,
+            identifier,
+            steps,
+            processed_records,
+            None,
+        )?;
         self.publish(&md)?;
         Ok(md)
     }
