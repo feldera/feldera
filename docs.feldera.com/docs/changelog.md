@@ -27,6 +27,10 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: the metric `batch_records_written` of the PostgreSQL output
+  connector no longer keeps the records of an attempt that failed, when the
+  connector writes a batch again.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.
