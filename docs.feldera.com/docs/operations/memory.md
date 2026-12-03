@@ -155,6 +155,24 @@ This section breaks down pipelines' memory usage in more detail.
   afterwards, including the ones background merges produce, are written
   at the new rate, so a pipeline that keeps ingesting converges on it.
 
+  Experimental: set `adaptive_bloom_filter` to `true` in `dev_tweaks`
+  in the pipeline [Runtime configuration] to use adaptive Bloom
+  filters.  Adaptive Bloom filters evict and restore Bloom filters
+  while the pipeline runs, without a restart.  This setting is off by
+  default.
+
+  With this setting on, the pipeline evicts parts of large Bloom
+  filters from memory at high memory pressure.  An evicted filter uses
+  less memory, but its false-positive rate is higher, so more lookups
+  read storage.  When pressure is low again, the pipeline restores the
+  evicted parts from storage, and the false-positive rate goes back
+  down.
+
+  The `bloom_filter_max_modules` metric shows how much the pipeline
+  evicts, as one value for all large filters.  A lower value means
+  that more is evicted.  The pipeline reports it only when this
+  setting is on.
+
 - **Index batches in memory**.  The pipeline’s internal state is maintained as
   a set of indexes that are continuously updated as new data is processed. Updates
   are first accumulated in in-memory batches, which are then merged into larger
@@ -206,7 +224,7 @@ This section breaks down pipelines' memory usage in more detail.
 | Output buffering | Records produced by the circuit but not yet consumed by output connectors; can be buffered in memory or storage. | [`output_buffered_batches`], [`output_connector_buffered_records`] | Connector [`max_queued_records`] |
 | Index batches in memory | Index batches kept in memory before background merges and eventual flush to storage. |  | Runtime config `storage.min_spill_size`, [`max_rss`](#max_rss) |
 | Storage cache | In-memory cache of index batches stored on disk; decouples working memory from total state size. | [`storage_cache_usage_bytes`], [`storage_cache_usage_limit_bytes_total`] | Runtime config `storage.cache_size` |
-| Bloom filters | In-memory bloom filters for batches on storage; can become significant at large state sizes. | Visible in circuit profiles. | Runtime config `storage.bloom_false_positive_rate` |
+| Bloom filters | In-memory bloom filters for batches on storage; can become significant at large state sizes. | Visible in circuit profiles. | Runtime config `storage.bloom_false_positive_rate`; experimental `dev_tweaks.adaptive_bloom_filter` |
 | In-flight batches | Transient batches moving between operators during execution; usually short-lived but workload-dependent. |  | Connector [`max_batch_size`], runtime config `storage.min_step_spill_size` |
 
 
