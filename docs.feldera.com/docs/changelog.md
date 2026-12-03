@@ -31,6 +31,11 @@ Source edition can be found on github.
   now drops the batch.  Before, it could write a part of that batch, or write
   rows of that batch together with the next batch.
 
+- Connectors: when a PostgreSQL output writer thread cannot encode a row, it
+  reports an error and writes no rows from its part of the batch. The other
+  writer threads commit their parts. Before, the thread that had the row could
+  write some of its rows in that batch or in the next batch.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

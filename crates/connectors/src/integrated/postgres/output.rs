@@ -2217,7 +2217,10 @@ pub mod tests {
         mod encode_failure {
             use super::*;
             use crate::ControllerError;
-            use crate::integrated::postgres::test::{pg::test_circuit, terminate_batch_backends};
+            use crate::integrated::postgres::test::{
+                pg::{TempPgTable, test_circuit},
+                terminate_batch_backends, unique_pg_name,
+            };
             use crate::test::pipeline::PipelineTestEngine;
             use anyhow::Result as AnyResult;
             #[cfg(feature = "with-avro")]
@@ -2234,6 +2237,7 @@ pub mod tests {
 
             struct FailingBatch {
                 batch: Arc<dyn SerBatchReader>,
+                range_index: usize,
                 fail_on_cursor: usize,
                 fail_on_row: usize,
             }
@@ -2274,13 +2278,17 @@ pub mod tests {
                     let ranges = self.batch.clone().split(num_ranges, format)?;
                     Ok(ranges
                         .into_iter()
-                        .map(|range| {
+                        .enumerate()
+                        .map(|(index, range)| {
+                            if index != self.range_index {
+                                return range;
+                            }
                             Box::new(FailingRange {
                                 range,
                                 cursors_opened: AtomicUsize::new(0),
                                 fail_on_cursor: self.fail_on_cursor,
                                 fail_on_row: self.fail_on_row,
-                            }) as Box<dyn SerKeyRange>
+                            })
                         })
                         .collect())
                 }
@@ -2435,26 +2443,91 @@ pub mod tests {
                 }
             }
 
+            /// Runs one batch whose encode fails at `fail_on_row` (from 1) in the
+            /// part `range_index` of the split.
+            fn fail_first_encode(
+                endpoint: &mut PostgresOutputEndpoint,
+                batch: Arc<dyn SerBatchReader>,
+                range_index: usize,
+                fail_on_row: usize,
+            ) {
+                endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+                let err = endpoint
+                    .encode(Arc::new(FailingBatch {
+                        batch,
+                        range_index,
+                        fail_on_cursor: 1,
+                        fail_on_row,
+                    }))
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("injected encode failure at row {fail_on_row}")
+                );
+                endpoint.consumer().batch_end();
+            }
+
             #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
             pub fn first_encode_rolls_back_partial_batch(engine: &dyn ConnectorTestEngine) {
                 let mut client = pg_client();
                 setup_table(&mut client);
                 let mut endpoint = make_endpoint_flush_every(1, 1, Weak::new());
                 let rows = make_records(5);
-                endpoint.consumer().batch_start(0, OutputBatchType::Delta);
-                let err = endpoint
-                    .encode(Arc::new(FailingBatch {
-                        batch: build_insert_batch(engine, &rows[..3]),
-                        fail_on_cursor: 1,
-                        fail_on_row: 3,
-                    }))
-                    .unwrap_err();
-                assert_eq!(err.to_string(), "injected encode failure at row 3");
-                endpoint.consumer().batch_end();
+                fail_first_encode(&mut endpoint, build_insert_batch(engine, &rows[..3]), 0, 3);
                 assert_eq!(query_all(&mut client), Vec::<Value>::new());
 
                 encode_batch(&mut endpoint, &build_insert_batch(engine, &rows[3..]));
                 assert_eq!(query_all(&mut client), rows[3..]);
+            }
+
+            /// With two threads, only the thread whose encode failed drops its part.
+            #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+            pub fn other_worker_commits_after_encode_failure(engine: &dyn ConnectorTestEngine) {
+                let mut client = pg_client();
+                setup_table(&mut client);
+                let mut endpoint = make_endpoint_flush_every(2, 1, Weak::new());
+                // Four distinct keys give each writer two rows.
+                let rows = make_records(4);
+                fail_first_encode(&mut endpoint, build_insert_batch(engine, &rows), 1, 2);
+                assert_eq!(query_all(&mut client), rows[..2]);
+            }
+
+            /// In `cdc` mode, a batch whose encode failed adds no event.
+            #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+            pub fn first_encode_rolls_back_partial_cdc_batch(engine: &dyn ConnectorTestEngine) {
+                let mut config = make_config_with_extra_columns(1, Vec::new());
+                config.table = unique_pg_name("test_pg_cdc_encode_failure");
+                config.mode = PostgresWriteMode::Cdc;
+                config.max_records_in_buffer = Some(1);
+                let mut table = TempPgTable::new_with_extra_columns(
+                    &config.table,
+                    config.uri.clone(),
+                    false,
+                    &None,
+                    "id INT, b BOOL, i BIGINT, s VARCHAR",
+                );
+                let mut endpoint = PostgresOutputEndpoint::new(
+                    EndpointId::default(),
+                    "test_endpoint",
+                    &config,
+                    &Some(key_relation()),
+                    &value_relation(),
+                    Weak::new(),
+                    true,
+                )
+                .unwrap();
+                let rows = make_records(5);
+                fail_first_encode(&mut endpoint, build_insert_batch(engine, &rows[..3]), 0, 3);
+                assert!(table.query().is_empty());
+
+                encode_batch(&mut endpoint, &build_insert_batch(engine, &rows[3..]));
+                let mut inserts = Vec::new();
+                for event in table.query() {
+                    assert_eq!(event.get::<_, String>("__feldera_op"), "i");
+                    inserts.push(event.get::<_, i32>("id"));
+                }
+                inserts.sort_unstable();
+                assert_eq!(inserts, [3, 4]);
             }
 
             #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
@@ -2475,6 +2548,7 @@ pub mod tests {
                 endpoint
                     .encode(Arc::new(FailingBatch {
                         batch: build_insert_batch(engine, &rows[..2]),
+                        range_index: 0,
                         fail_on_cursor: 2,
                         fail_on_row: 2,
                     }))

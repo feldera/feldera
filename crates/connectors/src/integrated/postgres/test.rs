@@ -6059,7 +6059,7 @@ pub mod pg {
         pub(crate) s: Option<String>,
     }
 
-    pub(super) struct TempPgTable {
+    pub(in crate::integrated::postgres) struct TempPgTable {
         pub(crate) client: postgres::Client,
         pub(crate) name: String,
     }
