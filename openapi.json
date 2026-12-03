@@ -10049,6 +10049,13 @@
             "type": "string",
             "description": "Error message."
           },
+          "step": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The last step of the batch that the output connector was writing when\nit reported the error.\n\nNot set for an input connector, and for an error that an output\nconnector reported while it had no batch.",
+            "nullable": true,
+            "minimum": 0
+          },
           "tag": {
             "type": "string",
             "description": "Optional tag for the error.\n\nThe tag is used to group errors by their type.",
@@ -11144,6 +11151,28 @@
             ]
           }
         ]
+      },
+      "DroppedSteps": {
+        "type": "object",
+        "description": "A range of steps whose output an output connector did not write completely.\n\nThe connector reported an encode error or a fatal transport error while it\nwrote a batch with the output of these steps.",
+        "required": [
+          "first_step",
+          "last_step"
+        ],
+        "properties": {
+          "first_step": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first step of the range.",
+            "minimum": 0
+          },
+          "last_step": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The last step of the range, included in the range.",
+            "minimum": 0
+          }
+        }
       },
       "DynamicConfig": {
         "type": "object",
@@ -13570,6 +13599,13 @@
         "properties": {
           "config": {
             "$ref": "#/components/schemas/ShortEndpointConfig"
+          },
+          "dropped_steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DroppedSteps"
+            },
+            "description": "The steps whose output the connector did not write completely, in\nascending order.\n\nThe list covers the current run of the pipeline and keeps the 100\nranges with the highest steps. Compare the ranges with the `step` of a\ncompletion token to find the input whose output can be missing."
           },
           "encode_errors": {
             "type": "array",

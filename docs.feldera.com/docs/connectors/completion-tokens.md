@@ -76,6 +76,44 @@ of a token does not report such errors. For each output connector, use the
 `fatal_error` for the current run, and the error list, which keeps its `fatal`
 flags after a resume.
 
+## Find requests with dropped output
+
+The status of each output connector has the list `dropped_steps`. Each entry
+is a range of steps, from `first_step` to `last_step` (both included), whose
+output the connector did not write completely. The status of a completion
+token has the `step` in which the pipeline processed the last input of the
+token. Compare the two to find the requests whose output can be missing:
+
+1. When the token of a request is complete, read its `step` from
+   `/completion_status` and keep it. Call it `S`.
+2. Call `P` the `step` that you kept for the previous request on the same
+   input connector. Use 0 for the first request. The pipeline processed the
+   input of the request in the steps from `P` to `S`.
+3. Read `dropped_steps` of each output connector from the
+   [connector status](/api/get-output-status) endpoint or from `/stats`.
+4. If a range has `first_step <= S` and `last_step >= P`, output of the
+   request can be missing in the data sink of that connector.
+
+Read the `step` of a token soon after the token is complete. The pipeline
+keeps only the newest complete token of each input connector. For an older
+token, `/completion_status` returns the step of the next token that the
+pipeline still has, which can be a later step.
+
+| Limit | Effect |
+|---|---|
+| A step can have input of more than one request | The check can name a request whose output was written. |
+| The `step` of the previous token was read late | `P` can be too high, and the check can then miss a dropped step. |
+| The list has at most 100 ranges, and only of the current run | The oldest ranges are removed first. A restart of the pipeline clears the list. |
+| Transactions | The output of a transaction leaves at its commit. If the connector drops that output, the range has all the steps of the transaction. |
+| Output buffer | If the connector drops a flush of its output buffer, the range has all the steps since the previous flush. |
+| Initial snapshot | If the connector drops its initial snapshot, the range starts at step 0, because a snapshot has the output of all earlier input. |
+| The connector reports the failure after the batch ended | The steps are not in the list. The Kafka output connectors can report a delivery failure in this way. |
+| Kind of error | An encode error or a fatal transport error puts the steps of the batch in the list. An error that is not fatal does not. |
+
+Each error in the error list of an output connector also has the `step` of
+the batch that the connector was writing, which is the `last_step` of the
+range.
+
 ## Waiting for output on an HTTP stream
 
 For an [HTTP output connector](/connectors/sinks/http), "written to the

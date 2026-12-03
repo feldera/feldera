@@ -84,7 +84,7 @@ use feldera_storage::metrics::{
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::{
-    ConnectorHealth, ExternalControllerStatus, ExternalInputEndpointStatus,
+    ConnectorHealth, DroppedSteps, ExternalControllerStatus, ExternalInputEndpointStatus,
     ExternalOutputEndpointStatus,
 };
 use feldera_types::checkpoint::{CheckpointActivity, HostInfo};
@@ -7866,6 +7866,48 @@ impl OutputEndpoints {
     }
 }
 
+/// The steps whose output an output endpoint has not delivered yet.
+///
+/// The output thread uses it to give each batch the range of steps that the
+/// batch carries, for [`DroppedSteps`].
+#[derive(Default)]
+struct PendingSteps {
+    /// The highest `total_processed_steps` that the thread reported for the endpoint.
+    settled: Option<Step>,
+    /// The step of the first queue entry, used until a step is settled.
+    first_popped: Option<Step>,
+}
+
+impl PendingSteps {
+    /// The thread took the queue entry of `step`.
+    fn popped(&mut self, step: Step) {
+        self.first_popped.get_or_insert(step);
+    }
+
+    /// The steps of a batch whose last step is `last_step`.
+    fn range(&self, batch_type: OutputBatchType, last_step: Step) -> DroppedSteps {
+        let first_step = match batch_type {
+            // A snapshot has the output of all earlier steps.
+            OutputBatchType::Snapshot => 0,
+            OutputBatchType::Delta => self
+                .settled
+                .map(|step| step.saturating_add(1))
+                .or(self.first_popped)
+                .unwrap_or(last_step)
+                .min(last_step),
+        };
+        DroppedSteps {
+            first_step,
+            last_step,
+        }
+    }
+
+    /// The thread reported `step` as processed. A lower value than before has no effect.
+    fn settle(&mut self, step: Step) {
+        self.settled = self.settled.max(Some(step));
+    }
+}
+
 /// Buffer used by the output endpoint thread to accumulate outputs.
 struct OutputBuffer {
     #[allow(unused)]
@@ -10270,15 +10312,20 @@ impl ControllerInner {
         endpoint.unparker.unpark();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_batch_to_encoder(
         batch: &Arc<dyn SerBatchReader>,
         batch_type: OutputBatchType,
         endpoint_id: EndpointId,
         endpoint_name: &str,
         encoder: &mut dyn Encoder,
+        steps: DroppedSteps,
         transaction: u64,
         controller: &ControllerInner,
     ) {
+        if let Some(endpoint) = controller.status.output_status().get(&endpoint_id) {
+            endpoint.batch_start(steps);
+        }
         encoder.consumer().batch_start(transaction, batch_type);
         // Clone, so this function never frees the batch.  A large free can take
         // seconds, and a free here can stop the circuit from making progress.
@@ -10295,6 +10342,9 @@ impl ControllerInner {
             }
         });
         encoder.consumer().batch_end();
+        if let Some(endpoint) = controller.status.output_status().get(&endpoint_id) {
+            endpoint.batch_end();
+        }
     }
 
     /// Main loop for the output thread. Drains batches from the endpoint's
@@ -10318,6 +10368,7 @@ impl ControllerInner {
         let mut output_buffer = OutputBuffer::new(&endpoint_name);
         // The buffer must not report older counts than the endpoint status.
         output_buffer.record_unbuffered(controller.status.output_processed_records(&endpoint_id));
+        let mut pending = PendingSteps::default();
 
         loop {
             // This thread is an aux thread of the engine, which joins its aux
@@ -10365,6 +10416,8 @@ impl ControllerInner {
                     endpoint_id,
                     &endpoint_name,
                     encoder.as_mut(),
+                    // The range has the steps of an open transaction too: the flush cannot tell them apart.
+                    pending.range(OutputBatchType::Delta, output_buffer.buffered_step),
                     output_buffer.buffered_transaction,
                     &controller,
                 );
@@ -10378,6 +10431,11 @@ impl ControllerInner {
                 controller
                     .status
                     .output_buffered_batches(endpoint_id, output_buffer.buffered_processed_records);
+                pending.settle(
+                    output_buffer
+                        .buffered_processed_records
+                        .total_processed_steps,
+                );
                 controller.circuit_thread_unparker.unpark();
 
                 // Guard (no effect): fails to compile if `snapshot` is moved
@@ -10395,6 +10453,7 @@ impl ControllerInner {
                 // buffer; we will check if the buffer needs to be flushed at the next iteration of
                 // the loop.  If buffering is disabled, push the buffer directly to the encoder.
 
+                pending.popped(step);
                 let num_records = data.as_ref().map_or(0, |b| b.len());
 
                 // trace!("Pushing {num_records} records to output endpoint {endpoint_name}");
@@ -10421,6 +10480,11 @@ impl ControllerInner {
                             endpoint_id,
                             output_buffer.buffered_processed_records,
                         );
+                        pending.settle(
+                            output_buffer
+                                .buffered_processed_records
+                                .total_processed_steps,
+                        );
                     }
                 } else {
                     // Skip empty batches: each transaction must open exactly one
@@ -10436,6 +10500,7 @@ impl ControllerInner {
                             endpoint_id,
                             &endpoint_name,
                             encoder.as_mut(),
+                            pending.range(batch_type, step),
                             transaction,
                             &controller,
                         );
@@ -10459,6 +10524,9 @@ impl ControllerInner {
                         &controller.circuit_thread_unparker,
                     );
                     output_buffer.record_unbuffered(processed_records);
+                    if let Some(processed) = processed_records {
+                        pending.settle(processed.total_processed_steps);
+                    }
 
                     // Guard (no effect): fails to compile if `data` is moved
                     // earlier.  Free the batch after `output_batch`.

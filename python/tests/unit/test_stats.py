@@ -2,7 +2,11 @@
 (Pipeline.wait_for_completion, testutils.wait_end_of_input) report whether a
 long wait is stalled or just slow."""
 
-from feldera.stats import CommitProgressSummary, GlobalPipelineMetrics
+from feldera.stats import (
+    CommitProgressSummary,
+    GlobalPipelineMetrics,
+    OutputEndpointStatus,
+)
 
 BASE_METRICS_DICT = {
     "state": "running",
@@ -72,3 +76,21 @@ def test_progress_summary_prefers_commit_progress_during_transaction():
     summary = metrics.progress_summary()
     assert "0/169 changes processed" in summary
     assert "records processed" not in summary
+
+
+def test_output_dropped_steps_and_error_step():
+    data = {"endpoint_name": "sink", "config": {}, "metrics": {}}
+    error = {"timestamp": "2026-01-01T00:00:00Z", "index": 1, "message": "write failed"}
+    old = OutputEndpointStatus.from_dict({**data, "transport_errors": [error]})
+    assert old.dropped_steps == []
+    assert old.transport_errors[0].step is None
+
+    status = OutputEndpointStatus.from_dict(
+        {
+            **data,
+            "dropped_steps": [{"first_step": 3, "last_step": 5}],
+            "transport_errors": [{**error, "step": 5}],
+        }
+    )
+    assert [(r.first_step, r.last_step) for r in status.dropped_steps] == [(3, 5)]
+    assert status.transport_errors[0].step == 5
