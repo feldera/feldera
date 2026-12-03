@@ -1077,6 +1077,10 @@ export type ConnectorConfig = OutputBufferConfig & {
 
 export type ConnectorError = {
   /**
+   * The connector reported this error as fatal.
+   */
+  fatal?: boolean
+  /**
    * Sequence number of the error.
    *
    * The client can use this field to detect gaps in the error list reported

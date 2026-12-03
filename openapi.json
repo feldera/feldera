@@ -10035,6 +10035,10 @@
           "message"
         ],
         "properties": {
+          "fatal": {
+            "type": "boolean",
+            "description": "The connector reported this error as fatal."
+          },
           "index": {
             "type": "integer",
             "format": "int64",

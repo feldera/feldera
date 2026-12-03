@@ -2880,7 +2880,7 @@ impl InputEndpointStatus {
         self.parse_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, false);
     }
 
     /// Increment transport error counter.  If this is the first fatal error,
@@ -2894,7 +2894,7 @@ impl InputEndpointStatus {
         self.transport_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, fatal);
 
         if fatal {
             let mut fatal_error = self.fatal_error.lock().unwrap();
@@ -3271,7 +3271,7 @@ impl ConnectorErrorList {
         }
     }
 
-    pub fn add_error<E: Display>(&mut self, tag: Option<&str>, error: E, index: u64) {
+    pub fn add_error<E: Display>(&mut self, tag: Option<&str>, error: E, index: u64, fatal: bool) {
         let tag = tag.map(|tag| tag.to_string());
         let entry: &mut VecDeque<ConnectorError> = self.errors.entry(tag.clone()).or_default();
 
@@ -3280,6 +3280,7 @@ impl ConnectorErrorList {
             tag,
             index,
             message: stored_error_message(&error.to_string()),
+            fatal,
         });
         if entry.len() > MAX_CONNECTOR_ERRORS {
             entry.pop_front();
@@ -3680,7 +3681,7 @@ impl OutputEndpointStatus {
         self.encode_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, false);
     }
 
     /// Increment error counter.  If this is the first fatal error,
@@ -3694,7 +3695,7 @@ impl OutputEndpointStatus {
         self.transport_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, fatal);
 
         if fatal {
             let mut fatal_error = self.fatal_error.lock().unwrap();
@@ -4200,12 +4201,47 @@ mod test {
     }
 
     #[test]
+    fn transport_error_preserves_fatal_flag() {
+        let config = serde_json::from_value(json!({
+            "stream": "test_output",
+            "transport": { "name": "file_output", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+        let endpoint = super::OutputEndpointStatus::new("test", &config, Default::default(), None);
+        endpoint.transport_error(false, None, &anyhow!("retry"));
+        endpoint.transport_error(true, None, &anyhow!("stopped"));
+
+        let errors = endpoint.to_api_type(true).transport_errors.unwrap();
+        assert!(!errors[0].fatal);
+        assert!(errors[1].fatal);
+
+        let restored = ConnectorErrorList::from_api_type(errors.clone());
+        assert_eq!(restored.to_api_type(), errors);
+    }
+
+    #[test]
+    fn input_transport_error_preserves_fatal_flag() {
+        let config: InputEndpointConfig = serde_json::from_value(json!({
+            "stream": "test_input",
+            "transport": { "name": "file_input", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+        let endpoint = InputEndpointStatus::new("test", config, None, None, None);
+        endpoint.transport_error(false, None, &anyhow!("retry"));
+        endpoint.transport_error(true, None, &anyhow!("stopped"));
+
+        let errors = endpoint.transport_errors.lock().unwrap().to_api_type();
+        assert!(!errors[0].fatal);
+        assert!(errors[1].fatal);
+    }
+
+    #[test]
     fn add_error_bounds_the_message() {
         let error = oversized_error();
         assert!(error.len() > 1024 * 1024, "test needs an oversized message");
 
         let mut list = ConnectorErrorList::new();
-        list.add_error(Some("pg_exec"), anyhow!("{error}"), 1);
+        list.add_error(Some("pg_exec"), anyhow!("{error}"), 1, false);
 
         let stored = list.to_api_type();
         assert_eq!(stored.len(), 1);
@@ -4222,7 +4258,7 @@ mod test {
         secret_redactor().register("${secret:kubernetes:pg/uri}", "stats-test-secret-value");
 
         let mut errors = ConnectorErrorList::new();
-        errors.add_error(None, "connect to stats-test-secret-value refused", 1);
+        errors.add_error(None, "connect to stats-test-secret-value refused", 1, false);
 
         let stored = errors.to_api_type();
         assert_eq!(
@@ -4242,6 +4278,7 @@ mod test {
             index: 1,
             tag: None,
             message: "connect to stats-restore-secret-value refused".to_string(),
+            fatal: false,
         }]);
         assert_eq!(
             restored.to_api_type()[0].message,
@@ -4274,6 +4311,7 @@ mod test {
             index: 1,
             tag: Some("pg_exec".to_string()),
             message: oversized_error(),
+            fatal: false,
         }]);
 
         let stored = restored.to_api_type();

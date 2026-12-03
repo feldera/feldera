@@ -212,6 +212,10 @@ pub struct ConnectorError {
 
     /// Error message.
     pub message: String,
+
+    /// The connector reported this error as fatal.
+    #[serde(default)]
+    pub fatal: bool,
 }
 
 /// Performance metrics for an input endpoint.
@@ -964,10 +968,18 @@ mod tests {
             index: 1,
             tag: None,
             message: "boom".to_string(),
+            fatal: false,
         };
 
         let json = serde_json::to_string(&error).unwrap();
         assert!(json.contains(r#""timestamp":"2026-03-08T05:26:42.442438Z""#));
+    }
+
+    #[test]
+    fn connector_error_without_fatal_defaults_to_false() {
+        let json = r#"{"timestamp":"2026-03-08T05:26:42Z","index":1,"message":"boom"}"#;
+        let error: ConnectorError = serde_json::from_str(json).unwrap();
+        assert!(!error.fatal);
     }
 
     #[test]
@@ -1016,6 +1028,7 @@ mod tests {
                 index: 0,
                 tag: None,
                 message: message.into(),
+                fatal: false,
             }
         }
 
