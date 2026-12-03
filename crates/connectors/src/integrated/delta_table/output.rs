@@ -5988,6 +5988,25 @@ pub mod parallel {
         multiple_batches_test(engine, 4);
     }
 
+    /// Replacing the opened table directory with a file makes the writer report its path.
+    #[engine_test]
+    pub fn delta_table_output_redacts_failed_write_path(engine: &dyn ConnectorTestEngine) {
+        let dir = TempDir::new().unwrap();
+        let table = dir.path().join("private-delta-table");
+        let uri = table.to_str().unwrap();
+        let mut endpoint = make_endpoint(1, uri, true);
+        let reference = "${secret:kubernetes:delta/output_path}";
+        endpoint.inner.redactor.register(reference, uri);
+        std::fs::remove_dir_all(&table).unwrap();
+        std::fs::write(&table, b"").unwrap();
+
+        endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+        let batch = build_insert_batch(engine, &make_records(1));
+        let text = endpoint.encode(batch).unwrap_err().to_string();
+        assert!(text.contains("write task(s) failed"), "{text}");
+        assert!(text.contains(reference) && !text.contains(uri), "{text}");
+    }
+
     /// Write to a read-only directory should fail with no retries.
     #[engine_test]
     pub fn write_failure_readonly_dir(engine: &dyn ConnectorTestEngine) {
