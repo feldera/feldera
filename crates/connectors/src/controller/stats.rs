@@ -58,6 +58,7 @@ use feldera_observability::system::process_rss_bytes;
 use feldera_samply::Event;
 use feldera_storage::disk::DiskUsage;
 use feldera_storage::histogram::SlidingHistogram;
+use feldera_types::credential_scrub::redact_connection_credentials;
 use feldera_types::secret_redaction::{SecretRedactor, secret_redactor};
 use feldera_types::{
     adapter_stats::{
@@ -3286,7 +3287,8 @@ pub(crate) fn stored_error_message(message: &str, redactor: &SecretRedactor) -> 
 fn stored_health(mut health: ConnectorHealth, redactor: &SecretRedactor) -> ConnectorHealth {
     if let Some(description) = &mut health.description {
         let message = redactor.redact(description);
-        *description = secret_redactor().redact(&message).into_owned();
+        let message = secret_redactor().redact(&message);
+        *description = redact_connection_credentials(&message).into_owned();
     }
     health
 }
@@ -4471,6 +4473,22 @@ mod test {
                 output_health.description.as_deref()
             ),
             (Some(reference), Some(reference))
+        );
+    }
+
+    /// A health description keeps a registered URL's reference and hides other passwords.
+    #[test]
+    fn unhealthy_descriptions_scrub_connection_passwords() {
+        let reference = "${secret:kubernetes:health/url}";
+        let url = "postgres://u:health-password@health.example/db";
+        let input = input_status(endpoint_redactor(reference, url), None);
+        input.update_health(ConnectorHealth::unhealthy(&format!(
+            "{url} or postgres://u:pw@host/db"
+        )));
+        let health = input.to_api_type(false).health.unwrap();
+        assert_eq!(
+            health.description.unwrap(),
+            format!("{reference} or postgres://u:[REDACTED]@host/db")
         );
     }
 
