@@ -854,6 +854,17 @@ macro_rules! deserialize_table_record {
                 }
 
                 thread_local! {
+                    // Key order of the last record. Slot 0 is the start, slot i + 1 is
+                    // after field i. A slot holds the field to try next; it starts in column order.
+                    static NEXT_FIELD: [std::cell::Cell<usize>; $num_cols + 1] = const {
+                        let mut next = [const { std::cell::Cell::new(0) }; $num_cols + 1];
+                        let mut i = 0;
+                        while i < next.len() {
+                            next[i] = std::cell::Cell::new(i);
+                            i += 1;
+                        }
+                        next
+                    };
                     // maps LOWERCASE column names to field indexes.
                     static FIELD_MAP: LazyCell<HashMap<String, usize>> = LazyCell::new(|| {
                         let mut map = HashMap::new();
@@ -924,21 +935,26 @@ macro_rules! deserialize_table_record {
                             ),*
                         ];
 
-                        let mut hint = 0;
-                        let mut spelling = None;
-                        while let Some(idx) = map.next_key_seed(ColumnIndexSeed::new(&COLUMNS, &FIELD_MAP, hint, &mut spelling))? {
-                            let Some(idx) = idx else {
-                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                                continue;
-                            };
-                            let res = map.next_value_seed(ErasedDeserializationContext::new(deserializers[idx], &self.context));
+                        // One thread-local access per record, not per key.
+                        NEXT_FIELD.with(|next| {
+                            let mut slot = 0;
+                            let mut spelling = None;
+                            while let Some(idx) = map.next_key_seed(ColumnIndexSeed::new(&COLUMNS, &FIELD_MAP, next[slot].get(), &mut spelling))? {
+                                let Some(idx) = idx else {
+                                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                                    continue;
+                                };
+                                let res = map.next_value_seed(ErasedDeserializationContext::new(deserializers[idx], &self.context));
 
-                            if let Err(e) = res {
-                                return Err(field_parse_error(spelling.as_deref().unwrap_or(COLUMNS[idx].0), e));
+                                if let Err(e) = res {
+                                    return Err(field_parse_error(spelling.as_deref().unwrap_or(COLUMNS[idx].0), e));
+                                }
+                                spelling = None;
+                                next[slot].set(idx);
+                                slot = idx + 1;
                             }
-                            spelling = None;
-                            hint = idx + 1;
-                        }
+                            Ok(())
+                        })?;
 
                         $(
                             self.$field_name()?;
@@ -1290,6 +1306,52 @@ mod test {
         };
         assert_eq!(deserialize(r#"{"a": 1, "b": 0}"#), lower);
         assert_eq!(deserialize(r#"{"b": 0, "a": 1}"#), lower);
+    }
+
+    /// The key order of one record is only a hint for the next.
+    #[test]
+    fn key_order_changes_between_records() {
+        let deserialize = |json| deserialize_with_default_context::<SameNames>(json).unwrap();
+        for _ in 0..2 {
+            let upper = SameNames {
+                A: Some(1),
+                a: None,
+                b: Some(0),
+            };
+            assert_eq!(deserialize(r#"{"b": 0, "A": 1}"#), upper);
+            let lower = SameNames {
+                A: None,
+                a: Some(1),
+                b: Some(0),
+            };
+            assert_eq!(deserialize(r#"{"b": 0, "a": 1}"#), lower);
+            let unknown = SameNames {
+                A: None,
+                a: Some(2),
+                b: Some(3),
+            };
+            assert_eq!(deserialize(r#"{"x": 9, "a": 2, "b": 3}"#), unknown);
+        }
+    }
+
+    /// A failed record, a case-insensitive key, or a duplicate key leaves no wrong hint.
+    #[test]
+    fn key_order_hint_after_error_and_spelling() {
+        let ok = |json| deserialize_with_default_context::<SameNames>(json).unwrap();
+        let row = |upper, a, b| SameNames { A: upper, a, b };
+        assert_eq!(ok(r#"{"b": 0, "a": 1}"#), row(None, Some(1), Some(0)));
+        assert!(deserialize_with_default_context::<SameNames>(r#"{"b": 0, "a": "x"}"#).is_err());
+        assert_eq!(ok(r#"{"b": 5, "A": 6}"#), row(Some(6), None, Some(5)));
+        assert_eq!(ok(r#"{"B": 7, "a": 8}"#), row(None, Some(8), Some(7)));
+        assert_eq!(
+            ok(r#"{"A": 1, "a": 2, "b": 3}"#),
+            row(Some(1), Some(2), Some(3))
+        );
+        assert_eq!(
+            ok(r#"{"b": 3, "a": 2, "A": 1}"#),
+            row(Some(1), Some(2), Some(3))
+        );
+        assert_eq!(ok(r#"{"b": 1, "b": 2}"#), row(None, None, Some(2)));
     }
 
     #[derive(Debug, Eq, PartialEq)]
