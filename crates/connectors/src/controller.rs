@@ -7845,6 +7845,258 @@ impl OutputBuffer {
     }
 }
 
+/// One batch that the thread of an output endpoint sends, and the progress
+/// that the endpoint reports after it.
+struct OutputBatch {
+    /// The records to send; `None` when the endpoint has nothing to send and
+    /// only its progress moves.
+    data: Option<Arc<dyn SerBatchReader>>,
+
+    /// Whether `data` holds changes or a snapshot.
+    batch_type: OutputBatchType,
+
+    /// The last transaction that the batch covers.  Fault-tolerant output
+    /// connectors key their exactly-once dedup on it.
+    transaction: u64,
+
+    /// The records that the pipeline had processed when it produced the last
+    /// output of the batch; `None` while a transaction is open, when the
+    /// endpoint's count does not move.
+    processed_records: Option<ProcessedRecords>,
+}
+
+/// What an [`OutputSource`] has for the thread of its endpoint.
+enum NextOutput {
+    /// A batch to send.
+    Batch(OutputBatch),
+
+    /// No batch is due at this call, and the thread calls again at once: the
+    /// source has moved output forward on its own, or output that it holds
+    /// back has just fallen due.
+    Again,
+
+    /// No batch is due.  The thread waits for a wakeup, and then calls again.
+    /// With a time, it waits no longer than that, because output that the
+    /// source holds back falls due then.
+    Wait(Option<Duration>),
+}
+
+/// Where the thread of an output endpoint takes what it sends.
+///
+/// The thread calls [`Self::next`] in a loop.  It sends each batch that the
+/// source returns, and then calls [`Self::delivered`], so one batch is on its
+/// way at a time.  A source does not wait: it tells the thread to, so that
+/// the thread checks between any two calls whether it must exit.
+trait OutputSource {
+    /// Does the next piece of the source's work, and says what the thread
+    /// does next.
+    fn next(&mut self) -> NextOutput;
+
+    /// Records that the endpoint has sent the batch that [`Self::next`]
+    /// returned last.
+    fn delivered(&mut self);
+}
+
+/// The batch that a [`QueuedOutput`] handed out, as far as the endpoint's
+/// statistics need it once the endpoint has sent the batch.
+enum InFlight {
+    /// The contents of the output buffer, with the progress that the buffer
+    /// had reached.  `flushed` is `false` for a buffer that held no record,
+    /// whose progress moves with nothing to send.
+    Buffer {
+        flushed: bool,
+        processed_records: ProcessedRecords,
+    },
+
+    /// One entry of the queue, with its number of records and its progress.
+    Entry {
+        num_records: usize,
+        processed_records: Option<ProcessedRecords>,
+    },
+}
+
+/// The output source of an endpoint whose output the circuit thread queues
+/// step by step: the queue, and the output buffer that folds the queued
+/// changes when the endpoint's configuration asks for it.
+struct QueuedOutput {
+    /// The endpoint that the output is for.
+    endpoint_id: EndpointId,
+
+    /// The endpoint's settings for the output buffer.
+    config: OutputBufferConfig,
+
+    /// The batches that the circuit thread queued for the endpoint.
+    queue: Arc<BatchQueue>,
+
+    /// The changes that wait for the buffer's size or age condition.
+    buffer: OutputBuffer,
+
+    /// The batch that the endpoint is sending, from [`OutputSource::next`]
+    /// to [`OutputSource::delivered`].
+    in_flight: Option<InFlight>,
+
+    /// The endpoint's statistics, which follow its output through the queue
+    /// and the buffer.
+    status: Arc<ControllerStatus>,
+
+    /// Wakes the circuit thread, which waits while the endpoints hold more
+    /// output than their limits allow.
+    circuit_thread_unparker: Unparker,
+}
+
+impl QueuedOutput {
+    /// Creates the source of endpoint `endpoint_id`, named `endpoint_name`,
+    /// over `queue`, with an empty output buffer that follows `config`.
+    fn new(
+        endpoint_id: EndpointId,
+        endpoint_name: &str,
+        config: OutputBufferConfig,
+        queue: Arc<BatchQueue>,
+        status: Arc<ControllerStatus>,
+        circuit_thread_unparker: Unparker,
+    ) -> Self {
+        Self {
+            endpoint_id,
+            config,
+            queue,
+            buffer: OutputBuffer::new(endpoint_name),
+            in_flight: None,
+            status,
+            circuit_thread_unparker,
+        }
+    }
+}
+
+impl OutputSource for QueuedOutput {
+    fn next(&mut self) -> NextOutput {
+        // A paused endpoint receives no more output, so nothing will ever
+        // satisfy the buffer's size condition, and its time condition may
+        // not be configured at all. Flush what the buffer holds instead of
+        // stranding it there: those updates were produced before the pause
+        // and are still owed to the sink, and the pipeline's progress waits
+        // on them.
+        let paused = self
+            .status
+            .is_output_endpoint_paused(&self.endpoint_id)
+            .unwrap_or(false);
+
+        if self.buffer.flush_needed(&self.config) || (paused && !self.buffer.is_empty()) {
+            // One of the triggering conditions for flushing the output buffer is satisfied:
+            // go ahead and flush the buffer; we will check for more messages at the next call.
+            // There is no point in continue to merge batches in the output buffer at this point,
+            // so we convert the spine to a snapshot to avoid wasting CPU, I/O, and memory on
+            // background merging.
+            let processed_records = self.buffer.buffered_processed_records;
+            self.in_flight = Some(InFlight::Buffer {
+                flushed: true,
+                processed_records,
+            });
+            return NextOutput::Batch(OutputBatch {
+                data: Some(self.buffer.take_buffer().unwrap().snapshot()),
+                batch_type: OutputBatchType::Delta,
+                transaction: self.buffer.buffered_transaction,
+                processed_records: Some(processed_records),
+            });
+        }
+
+        let Some(BatchQueueEntry {
+            step,
+            transaction,
+            batch_type,
+            data,
+            processed_records,
+        }) = self.queue.pop()
+        else {
+            trace!(
+                "Queue is empty -- wait for the circuit thread to wake us up when more data is available"
+            );
+            let Some(buffer_since) = self.buffer.buffer_since() else {
+                return NextOutput::Wait(None);
+            };
+            // Buffering is enabled: wake us up when the buffer timeout has expired.
+            let timeout = self.config.max_output_buffer_time().as_millis() as i128
+                - buffer_since.elapsed().as_millis() as i128;
+            if timeout <= 0 {
+                return NextOutput::Again;
+            }
+            let timeout = u64::try_from(timeout).unwrap_or(u64::MAX);
+            return NextOutput::Wait(Some(Duration::from_millis(timeout)));
+        };
+
+        // The next queued batch. If output buffering is enabled, it goes into the
+        // buffer; the next call checks if the buffer needs to be flushed.  If buffering
+        // is disabled, the batch goes straight to the endpoint.
+        let num_records = data.as_ref().map_or(0, |b| b.len());
+
+        if self.config.enable_output_buffer && batch_type == OutputBatchType::Delta {
+            self.buffer
+                .insert(data, step, transaction, processed_records);
+            self.status
+                .buffer_batch(self.endpoint_id, num_records, &self.circuit_thread_unparker);
+
+            // If the buffer is empty, report it as flushed to update processed record count
+            // on the endpoint without actually flushing it.
+            if !self.buffer.is_empty() {
+                return NextOutput::Again;
+            }
+            let processed_records = self.buffer.buffered_processed_records;
+            self.in_flight = Some(InFlight::Buffer {
+                flushed: false,
+                processed_records,
+            });
+            return NextOutput::Batch(OutputBatch {
+                data: None,
+                batch_type,
+                transaction,
+                processed_records: Some(processed_records),
+            });
+        }
+
+        // Skip empty batches: each transaction must open exactly one
+        // output batch, because fault-tolerant output dedup keys on
+        // the transaction and requires strictly increasing ids. Empty
+        // in-progress steps of a transaction produce no output.
+        self.in_flight = Some(InFlight::Entry {
+            num_records,
+            processed_records,
+        });
+        NextOutput::Batch(OutputBatch {
+            data: data.filter(|_| num_records > 0),
+            batch_type,
+            transaction,
+            processed_records,
+        })
+    }
+
+    fn delivered(&mut self) {
+        match self.in_flight.take() {
+            Some(InFlight::Buffer {
+                flushed,
+                processed_records,
+            }) => {
+                self.status
+                    .output_buffered_batches(self.endpoint_id, processed_records);
+                if flushed {
+                    self.circuit_thread_unparker.unpark()
+                }
+            }
+            // `num_records` output records have been transmitted --
+            // update output stats, wake up the circuit thread if the
+            // number of queued records drops below high watermark.
+            Some(InFlight::Entry {
+                num_records,
+                processed_records,
+            }) => self.status.output_batch(
+                self.endpoint_id,
+                processed_records,
+                num_records,
+                &self.circuit_thread_unparker,
+            ),
+            None => {}
+        }
+    }
+}
+
 pub type ConsistentSnapshot = Arc<BTreeMap<SqlIdentifier, SnapshotReaders>>;
 
 /// Current state of transaction processing.
@@ -10050,9 +10302,9 @@ impl ControllerInner {
         encoder.consumer().batch_end();
     }
 
-    /// Main loop for the output thread. Drains batches from the endpoint's
-    /// queue, optionally buffers them, and encodes them via the endpoint's
-    /// encoder.
+    /// Main loop for the output thread. Takes each batch that is due from the
+    /// endpoint's output source, encodes it via the endpoint's encoder, and
+    /// tells the source that the endpoint has sent it.
     ///
     /// This runs as an aux thread of the DBSP runtime, which a teardown joins,
     /// so nothing it calls may wait past [ControllerInner::shutdown_token].  See the
@@ -10068,7 +10320,14 @@ impl ControllerInner {
         disconnect_flag: Arc<AtomicBool>,
         controller: Arc<ControllerInner>,
     ) {
-        let mut output_buffer = OutputBuffer::new(&endpoint_name);
+        let mut source = QueuedOutput::new(
+            endpoint_id,
+            &endpoint_name,
+            output_buffer_config,
+            queue,
+            controller.status.clone(),
+            controller.circuit_thread_unparker.clone(),
+        );
 
         loop {
             // This thread is an aux thread of the engine, which joins its aux
@@ -10089,138 +10348,39 @@ impl ControllerInner {
                 .status
                 .update_output_memory(endpoint_id, encoder.consumer().memory());
 
-            // A paused endpoint receives no more output, so nothing will ever
-            // satisfy the buffer's size condition, and its time condition may
-            // not be configured at all. Flush what the buffer holds instead of
-            // stranding it there: those updates were produced before the pause
-            // and are still owed to the sink, and the pipeline's progress waits
-            // on them.
-            let paused = controller
-                .status
-                .is_output_endpoint_paused(&endpoint_id)
-                .unwrap_or(false);
-
-            if output_buffer.flush_needed(&output_buffer_config)
-                || (paused && !output_buffer.is_empty())
-            {
-                // One of the triggering conditions for flushing the output buffer is satisfied:
-                // go ahead and flush the buffer; we will check for more messages at the next iteration
-                // of the loop.
-                // There is no point in continue to merge batches in the output buffer at this point,
-                // so we convert the spine to a snapshot to avoid wasting CPU, I/O, and memory on
-                // background merging.
+            let batch = match source.next() {
+                NextOutput::Batch(batch) => batch,
+                NextOutput::Again => continue,
+                NextOutput::Wait(Some(timeout)) => {
+                    parker.park_timeout(timeout);
+                    continue;
+                }
+                NextOutput::Wait(None) => {
+                    parker.park();
+                    continue;
+                }
+            };
+            if let Some(data) = batch.data {
                 Self::push_batch_to_encoder(
-                    output_buffer.take_buffer().unwrap().snapshot(),
-                    OutputBatchType::Delta,
+                    data,
+                    batch.batch_type,
                     endpoint_id,
                     &endpoint_name,
                     encoder.as_mut(),
-                    output_buffer.buffered_transaction,
+                    batch.transaction,
                     &controller,
                 );
-
-                // After the output and before the count that completes tokens moves.
-                encoder.consumer().steps_processed(
-                    output_buffer
-                        .buffered_processed_records
-                        .total_processed_steps,
-                );
-                controller
-                    .status
-                    .output_buffered_batches(endpoint_id, output_buffer.buffered_processed_records);
-                controller.circuit_thread_unparker.unpark()
-            } else if let Some(BatchQueueEntry {
-                step,
-                transaction,
-                batch_type,
-                data,
-                processed_records,
-            }) = queue.pop()
-            {
-                // Dequeue the next output batch. If output buffering is enabled, push it to the
-                // buffer; we will check if the buffer needs to be flushed at the next iteration of
-                // the loop.  If buffering is disabled, push the buffer directly to the encoder.
-
-                let num_records = data.as_ref().map_or(0, |b| b.len());
-
-                // trace!("Pushing {num_records} records to output endpoint {endpoint_name}");
-
-                // Buffer the new output if buffering is enabled.
-                if output_buffer_config.enable_output_buffer && batch_type == OutputBatchType::Delta
-                {
-                    output_buffer.insert(data, step, transaction, processed_records);
-                    controller.status.buffer_batch(
-                        endpoint_id,
-                        num_records,
-                        &controller.circuit_thread_unparker,
-                    );
-
-                    // If the buffer is empty, report it as flushed to update processed record count
-                    // on the endpoint without actually flushing it.
-                    if output_buffer.is_empty() {
-                        encoder.consumer().steps_processed(
-                            output_buffer
-                                .buffered_processed_records
-                                .total_processed_steps,
-                        );
-                        controller.status.output_buffered_batches(
-                            endpoint_id,
-                            output_buffer.buffered_processed_records,
-                        );
-                    }
-                } else {
-                    // Skip empty batches: each transaction must open exactly one
-                    // output batch, because fault-tolerant output dedup keys on
-                    // the transaction and requires strictly increasing ids. Empty
-                    // in-progress steps of a transaction produce no output.
-                    if let Some(data) = data
-                        && num_records > 0
-                    {
-                        Self::push_batch_to_encoder(
-                            data,
-                            batch_type,
-                            endpoint_id,
-                            &endpoint_name,
-                            encoder.as_mut(),
-                            transaction,
-                            &controller,
-                        );
-                    }
-
-                    // The steps of an open transaction carry no count; they
-                    // are reported with the commit, after its output.
-                    if let Some(processed) = &processed_records {
-                        encoder
-                            .consumer()
-                            .steps_processed(processed.total_processed_steps);
-                    }
-
-                    // `num_records` output records have been transmitted --
-                    // update output stats, wake up the circuit thread if the
-                    // number of queued records drops below high watermark.
-                    controller.status.output_batch(
-                        endpoint_id,
-                        processed_records,
-                        num_records,
-                        &controller.circuit_thread_unparker,
-                    );
-                }
-            } else {
-                trace!(
-                    "Queue is empty -- wait for the circuit thread to wake us up when more data is available"
-                );
-                if let Some(buffer_since) = output_buffer.buffer_since() {
-                    // Buffering is enabled: wake us up when the buffer timeout has expired.
-                    let timeout = output_buffer_config.max_output_buffer_time().as_millis() as i128
-                        - buffer_since.elapsed().as_millis() as i128;
-                    if timeout > 0 {
-                        let timeout = u64::try_from(timeout).unwrap_or(u64::MAX);
-                        parker.park_timeout(Duration::from_millis(timeout));
-                    }
-                } else {
-                    parker.park();
-                }
             }
+
+            // After the output and before the count that completes tokens
+            // moves.  The steps of an open transaction carry no count; they
+            // are reported with the commit, after its output.
+            if let Some(processed) = &batch.processed_records {
+                encoder
+                    .consumer()
+                    .steps_processed(processed.total_processed_steps);
+            }
+            source.delivered();
         }
     }
 

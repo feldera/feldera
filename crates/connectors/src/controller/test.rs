@@ -13055,3 +13055,465 @@ pub fn multihost_keeps_two_checkpoints_until_complete(engine: &dyn PipelineTestE
     .expect("the host kept its older checkpoint");
     controller.stop().unwrap();
 }
+
+// Tests for the output source of the queue that the circuit thread fills.
+#[cfg(test)]
+mod queued_output_tests {
+    use super::super::stats::ProcessedRecords;
+    use super::super::{
+        BatchQueue, BatchQueueEntry, EndpointId, NextOutput, OutputBatch, OutputSource,
+        QueuedOutput,
+    };
+    use super::*;
+    use crate::ControllerStatus;
+    use crate::catalog::{SerBatch, SerBatchReader, SerCursor, SerKeyRange, SerTrace};
+    use anyhow::Result as AnyResult;
+    use crossbeam::queue::SegQueue;
+    use feldera_adapterlib::transport::OutputBatchType;
+    use feldera_types::config::OutputBufferConfig;
+    use std::any::Any;
+    use uuid::Uuid;
+
+    /// The endpoint that the source under test serves.
+    const ENDPOINT: EndpointId = 0;
+
+    /// A batch of this many rows.  The source counts and moves batches, and
+    /// never reads their rows.
+    struct Rows(usize);
+
+    impl SerBatchReader for Rows {
+        fn key_count(&self) -> usize {
+            self.0
+        }
+
+        fn len(&self) -> usize {
+            self.0
+        }
+
+        fn cursor<'a>(
+            &'a self,
+            _record_format: RecordFormat,
+        ) -> Result<Box<dyn SerCursor + Send + 'a>, ControllerError> {
+            unimplemented!("the source reads no rows")
+        }
+
+        fn batches(&self) -> Vec<Arc<dyn SerBatch>> {
+            vec![Arc::new(Rows(self.0))]
+        }
+
+        fn snapshot(&self) -> Arc<dyn SerBatchReader> {
+            Arc::new(Rows(self.0))
+        }
+
+        fn split(
+            self: Arc<Self>,
+            _num_ranges: usize,
+            _record_format: RecordFormat,
+        ) -> AnyResult<Vec<Box<dyn SerKeyRange>>> {
+            unimplemented!("the source reads no rows")
+        }
+    }
+
+    impl SerBatch for Rows {
+        fn as_any(self: Arc<Self>) -> Arc<dyn Any + Sync + Send> {
+            self
+        }
+
+        fn merge(self: Arc<Self>, other: Vec<Arc<dyn SerBatch>>) -> Arc<dyn SerBatch> {
+            Arc::new(Rows(
+                self.0 + other.iter().map(|batch| batch.len()).sum::<usize>(),
+            ))
+        }
+
+        fn concat(self: Arc<Self>, other: Vec<Arc<dyn SerBatch>>) -> Arc<dyn SerBatchReader> {
+            Arc::new(Rows(
+                self.0 + other.iter().map(|batch| batch.len()).sum::<usize>(),
+            ))
+        }
+
+        fn as_batch_reader(&self) -> &dyn SerBatchReader {
+            self
+        }
+
+        fn arc_as_batch_reader(self: Arc<Self>) -> Arc<dyn SerBatchReader> {
+            self
+        }
+
+        fn into_trace(self: Arc<Self>) -> Box<dyn SerTrace> {
+            Box::new(Rows(self.0))
+        }
+    }
+
+    impl SerTrace for Rows {
+        fn insert(&mut self, batch: Arc<dyn SerBatch>) {
+            self.0 += batch.len();
+        }
+
+        fn insert_without_blocking(&mut self, batch: Arc<dyn SerBatch>) -> bool {
+            self.0 += batch.len();
+            true
+        }
+
+        fn backpressure_wait(&self) {}
+
+        fn as_batch_reader(&self) -> &dyn SerBatchReader {
+            self
+        }
+    }
+
+    /// The progress of a pipeline that has processed `records` records in as
+    /// many steps.
+    fn progress(records: u64) -> ProcessedRecords {
+        ProcessedRecords {
+            total_processed_input_records: records,
+            total_processed_steps: records,
+        }
+    }
+
+    /// The settings of an output buffer that is on, with these limits.
+    fn buffer(max_records: usize, max_time: Option<Duration>) -> OutputBufferConfig {
+        let mut config = json!({
+            "enable_output_buffer": true,
+            "max_output_buffer_size_records": max_records,
+        });
+        if let Some(max_time) = max_time {
+            config["max_output_buffer_time_millis"] = json!(max_time.as_millis() as u64);
+        }
+        serde_json::from_value(config).unwrap()
+    }
+
+    /// A source, the queue that feeds it, and the statistics of its endpoint.
+    struct Fixture {
+        /// The source under test.
+        source: QueuedOutput,
+
+        /// The queue that the source reads.
+        queue: Arc<BatchQueue>,
+
+        /// Holds the statistics of the endpoint.
+        status: Arc<ControllerStatus>,
+
+        /// Stands in for the circuit thread, which the source wakes.
+        circuit_thread: Parker,
+    }
+
+    impl Fixture {
+        /// A source whose output buffer follows `config`.
+        fn new(config: OutputBufferConfig) -> Self {
+            let pipeline_config = serde_json::from_value(json!({
+                "name": "test",
+                "workers": 1,
+            }))
+            .unwrap();
+            let status = Arc::new(ControllerStatus::new(pipeline_config, 0, None, Uuid::nil()));
+            let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+                "stream": "test_output",
+                "transport": {
+                    "name": "file_output",
+                    "config": { "path": "/dev/null" }
+                },
+                "format": { "name": "csv" },
+            }))
+            .unwrap();
+            status.add_output(&ENDPOINT, "test_endpoint", &endpoint_config, None, true);
+
+            let queue: Arc<BatchQueue> = Arc::new(SegQueue::new());
+            let circuit_thread = Parker::new();
+            let source = QueuedOutput::new(
+                ENDPOINT,
+                "test_endpoint",
+                config,
+                queue.clone(),
+                status.clone(),
+                circuit_thread.unparker().clone(),
+            );
+            Self {
+                source,
+                queue,
+                status,
+                circuit_thread,
+            }
+        }
+
+        /// Queues an entry of `rows` rows, as the circuit thread does:
+        /// `None` is an entry with no batch.  `processed` is the progress of
+        /// the pipeline at the entry, or `None` for a step of an open
+        /// transaction.
+        fn queue(
+            &self,
+            batch_type: OutputBatchType,
+            transaction: u64,
+            rows: Option<usize>,
+            processed: Option<u64>,
+        ) {
+            self.status.enqueue_batch(ENDPOINT, rows.unwrap_or(0));
+            self.queue.push(BatchQueueEntry {
+                step: transaction,
+                transaction,
+                batch_type,
+                data: rows.map(|rows| Arc::new(Rows(rows)) as Arc<dyn SerBatchReader>),
+                processed_records: processed.map(progress),
+            });
+        }
+
+        /// The batch that the source has for the endpoint now.
+        fn batch(&mut self) -> OutputBatch {
+            match self.source.next() {
+                NextOutput::Batch(batch) => batch,
+                NextOutput::Again => panic!("the source has no batch and asks for another call"),
+                NextOutput::Wait(time) => panic!("the source has no batch and waits {time:?}"),
+            }
+        }
+
+        /// Whether the source has no batch now and asks for another call at
+        /// once.
+        fn again(&mut self) -> bool {
+            matches!(self.source.next(), NextOutput::Again)
+        }
+
+        /// The records that the endpoint's queue, its buffer, and its
+        /// progress count, in this order.
+        fn counts(&self) -> (u64, u64, u64) {
+            let outputs = self.status.output_status();
+            let metrics = &outputs.get(&ENDPOINT).unwrap().metrics;
+            (
+                metrics.queued_records.load(Ordering::Acquire),
+                metrics.buffered_records.load(Ordering::Acquire),
+                metrics
+                    .total_processed_input_records
+                    .load(Ordering::Acquire),
+            )
+        }
+
+        /// Waits up to `limit` for a wakeup of the circuit thread, and
+        /// returns whether one came.  A test that expects a wakeup gives a
+        /// long limit, and a test that expects none a short one, so that a
+        /// slow host fails neither.
+        fn circuit_thread_woken_within(&self, limit: Duration) -> bool {
+            let start = Instant::now();
+            self.circuit_thread.park_timeout(limit);
+            start.elapsed() < limit
+        }
+    }
+
+    /// The rows of the batch that `batch` sends, if it sends one.
+    fn rows_of(batch: &OutputBatch) -> Option<usize> {
+        batch.data.as_ref().map(|data| data.len())
+    }
+
+    /// The records that the pipeline had processed at `batch`, if it says.
+    fn progress_of(batch: &OutputBatch) -> Option<u64> {
+        batch
+            .processed_records
+            .map(|processed| processed.total_processed_input_records)
+    }
+
+    /// With the buffer off, an entry goes to the endpoint as the circuit
+    /// thread queued it, and leaves the queue's count once it is sent.
+    #[test]
+    fn an_entry_goes_to_the_endpoint_as_it_was_queued() {
+        let mut fixture = Fixture::new(OutputBufferConfig::default());
+        fixture.queue(OutputBatchType::Delta, 7, Some(3), Some(10));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(3));
+        assert_eq!(batch.batch_type, OutputBatchType::Delta);
+        assert_eq!(batch.transaction, 7);
+        assert_eq!(progress_of(&batch), Some(10));
+        assert_eq!(
+            fixture.counts(),
+            (3, 0, 0),
+            "the entry is sent, not yet delivered"
+        );
+
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+    }
+
+    /// An entry with no rows sends no batch, and the endpoint's progress
+    /// still moves.
+    #[test]
+    fn an_entry_with_no_rows_sends_no_batch() {
+        for rows in [None, Some(0)] {
+            let mut fixture = Fixture::new(OutputBufferConfig::default());
+            fixture.queue(OutputBatchType::Delta, 7, rows, Some(10));
+
+            let batch = fixture.batch();
+            assert_eq!(rows_of(&batch), None, "an entry of {rows:?} rows");
+            fixture.source.delivered();
+            assert_eq!(fixture.counts(), (0, 0, 10), "an entry of {rows:?} rows");
+        }
+    }
+
+    /// A step of an open transaction carries no progress, so the endpoint's
+    /// progress stays where it was.
+    #[test]
+    fn a_step_of_an_open_transaction_leaves_the_progress() {
+        let mut fixture = Fixture::new(OutputBufferConfig::default());
+        fixture.queue(OutputBatchType::Delta, 7, Some(3), None);
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(3));
+        assert_eq!(progress_of(&batch), None);
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
+
+    /// A source with nothing queued and nothing buffered waits for a wakeup.
+    #[test]
+    fn an_idle_source_waits_for_a_wakeup() {
+        for config in [OutputBufferConfig::default(), buffer(5, None)] {
+            let mut fixture = Fixture::new(config);
+            assert!(matches!(fixture.source.next(), NextOutput::Wait(None)));
+        }
+    }
+
+    /// The buffer folds the queued changes and holds them back until it
+    /// reaches its size.  The endpoint then gets them as one batch, with the
+    /// transaction and the progress of the last entry.
+    #[test]
+    fn the_buffer_holds_changes_until_it_reaches_its_size() {
+        let mut fixture = Fixture::new(buffer(5, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        fixture.queue(OutputBatchType::Delta, 8, Some(2), Some(20));
+
+        assert!(fixture.again());
+        assert_eq!(fixture.counts(), (2, 2, 0));
+        assert!(fixture.again());
+        assert_eq!(fixture.counts(), (0, 4, 0));
+        assert!(
+            matches!(fixture.source.next(), NextOutput::Wait(Some(_))),
+            "a buffer below its size is not due"
+        );
+
+        fixture.queue(OutputBatchType::Delta, 9, Some(1), Some(30));
+        assert!(fixture.again());
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(5));
+        assert_eq!(batch.batch_type, OutputBatchType::Delta);
+        assert_eq!(batch.transaction, 9);
+        assert_eq!(progress_of(&batch), Some(30));
+        assert_eq!(
+            fixture.counts(),
+            (0, 5, 0),
+            "the buffer is sent, not yet delivered"
+        );
+        assert!(
+            !fixture.circuit_thread_woken_within(Duration::from_millis(100)),
+            "nothing left the endpoint yet"
+        );
+
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 30));
+        assert!(
+            fixture.circuit_thread_woken_within(Duration::from_secs(60)),
+            "the circuit thread may wait for the buffer to empty"
+        );
+        assert!(matches!(fixture.source.next(), NextOutput::Wait(None)));
+    }
+
+    /// The buffer keeps the progress of the last committed step that it
+    /// took: a later step of an open transaction does not move it.
+    #[test]
+    fn the_buffer_reports_the_progress_of_the_last_committed_step() {
+        let mut fixture = Fixture::new(buffer(4, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        fixture.queue(OutputBatchType::Delta, 8, Some(2), None);
+        assert!(fixture.again());
+        assert!(fixture.again());
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(4));
+        assert_eq!(batch.transaction, 8);
+        assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// While the buffer holds no rows, an entry with no rows moves the
+    /// endpoint's progress at once, with nothing to send.
+    #[test]
+    fn an_empty_buffer_moves_the_progress_at_once() {
+        let mut fixture = Fixture::new(buffer(5, None));
+        fixture.queue(OutputBatchType::Delta, 7, None, Some(10));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), None);
+        assert_eq!(batch.transaction, 7);
+        assert_eq!(progress_of(&batch), Some(10));
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+        assert!(
+            !fixture.circuit_thread_woken_within(Duration::from_millis(100)),
+            "the endpoint held no output"
+        );
+    }
+
+    /// A snapshot goes past the buffer, which folds changes only.
+    #[test]
+    fn a_snapshot_goes_past_the_buffer() {
+        let mut fixture = Fixture::new(buffer(5, None));
+        fixture.queue(OutputBatchType::Snapshot, 7, Some(3), Some(10));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(3));
+        assert_eq!(batch.batch_type, OutputBatchType::Snapshot);
+        assert_eq!(fixture.counts(), (3, 0, 0));
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+    }
+
+    /// The buffer is due once it has held changes for longer than its time.
+    #[test]
+    fn the_buffer_is_due_when_its_time_is_up() {
+        let max_time = Duration::from_millis(1);
+        let mut fixture = Fixture::new(buffer(1_000, Some(max_time)));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+
+        std::thread::sleep(max_time * 20);
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2));
+        assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// A buffer that is not due tells the thread to wait no longer than the
+    /// rest of the buffer's time.
+    #[test]
+    fn a_buffer_that_is_not_due_says_how_long_to_wait() {
+        let max_time = Duration::from_secs(3_600);
+        let mut fixture = Fixture::new(buffer(1_000, Some(max_time)));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+
+        let NextOutput::Wait(Some(wait)) = fixture.source.next() else {
+            panic!("a buffer that holds changes within its time is not due");
+        };
+        assert!(
+            wait <= max_time,
+            "the wait of {wait:?} passes the buffer's time"
+        );
+        assert!(
+            wait > max_time / 2,
+            "the wait of {wait:?} ends long before the buffer's time"
+        );
+    }
+
+    /// A paused endpoint gets no more output, so the buffer cannot reach its
+    /// size: the endpoint gets what the buffer holds.
+    #[test]
+    fn a_paused_endpoint_gets_what_the_buffer_holds() {
+        let mut fixture = Fixture::new(buffer(1_000, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+        assert!(matches!(fixture.source.next(), NextOutput::Wait(Some(_))));
+
+        fixture.status.set_output_endpoint_paused(&ENDPOINT, true);
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2));
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (0, 0, 10));
+        assert!(
+            matches!(fixture.source.next(), NextOutput::Wait(None)),
+            "a paused endpoint with an empty buffer has nothing to send"
+        );
+    }
+}
