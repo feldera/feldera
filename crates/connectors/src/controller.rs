@@ -32,7 +32,7 @@ use crate::controller::sync::{
 use crate::engine::{
     CheckpointCommitter, CircuitDriver, CircuitFactory, CircuitParams, EngineCircuit,
     EngineRuntime, JournalMode, JsonProfileChunks, NextOutput, OpenStorageFn, OutputBatch,
-    OutputConnector, OutputSource, PipelineStorage, StepJournal,
+    OutputConnector, OutputSource, PipelineStorage, StepJournal, TransactionCommitMetadata,
 };
 use crate::panic::N_PANICS;
 use crate::server::metrics::{HistogramDiv, LabelStack, MetricsFormatter, MetricsWriter, Value};
@@ -3210,6 +3210,14 @@ struct CircuitThread {
     /// record into an endpoint we first need to seek that endpoint.
     input_metadata: HashMap<String, Option<Resume>>,
 
+    /// Where each input endpoint that has reported input can resume, by the
+    /// endpoint's name, for a driver that takes the controller's state
+    /// ([CircuitDriver::takes_commit_state]); empty for any other driver.
+    /// Unlike `input_metadata`, it keeps the position of an endpoint that is
+    /// at a barrier, and it loses the entry of an endpoint at the endpoint's
+    /// removal.
+    input_positions: HashMap<String, InputPosition>,
+
     commit_updates: Option<CommitUpdates>,
 
     /// Throttles concurrent-bootstrap progress logging/metric updates, reusing
@@ -3721,6 +3729,16 @@ impl CircuitThread {
 
         controller.status.set_bootstrap_in_progress(bootstrapping);
 
+        // Only the state of a commit reads the positions.
+        let input_positions = if circuit.takes_commit_state() {
+            input_metadata
+                .iter()
+                .flatten()
+                .map(|(name, seek)| (name.clone(), InputPosition::at(seek.clone())))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let input_metadata = input_metadata.map(|input_metadata| {
             input_metadata
                 .into_iter()
@@ -3798,6 +3816,7 @@ impl CircuitThread {
             step_request_seq: None,
             checkpoint_sender,
             input_metadata: input_metadata.unwrap_or_default(),
+            input_positions,
             commit_updates: None,
             concurrent_bootstrap_updates: None,
             bootstrapping,
@@ -4263,7 +4282,7 @@ impl CircuitThread {
         // Wake up the backpressure thread to unpause endpoints blocked due to
         // backpressure.
         self.controller.unpark_backpressure();
-        self.step_circuit();
+        self.step_circuit(total_consumed);
 
         // This step's view of which output connectors are paused. The journal
         // entry below and `push_output` further down both read it, so a
@@ -4402,8 +4421,9 @@ impl CircuitThread {
     }
 
     /// Starts or commits a transaction in the circuit, if the controller's
-    /// transaction state calls for it.
-    fn advance_transaction(&mut self) -> Result<(), ControllerError> {
+    /// transaction state calls for it.  `total_consumed` is the input that
+    /// this step fed.
+    fn advance_transaction(&mut self, total_consumed: BufferSize) -> Result<(), ControllerError> {
         match self
             .controller
             .advance_transaction_state(self.step_feed.as_ref())
@@ -4412,14 +4432,144 @@ impl CircuitThread {
                 self.controller.increment_transaction_number();
                 self.circuit.start_transaction()
             }
-            Some(AdvanceTransaction::Commit) => self.circuit.start_commit_transaction(),
+            Some(AdvanceTransaction::Commit) => {
+                if let Some(commit) = self.get_commit_metadata_for_engine(total_consumed) {
+                    self.circuit.start_commit_transaction(commit)?;
+                }
+                Ok(())
+            }
             Some(AdvanceTransaction::StartAndCommit) => {
                 self.controller.increment_transaction_number();
                 self.circuit.start_transaction()?;
-                self.circuit.start_commit_transaction()
+                if let Some(commit) = self.get_commit_metadata_for_engine(total_consumed) {
+                    self.circuit.start_commit_transaction(commit)?;
+                }
+                Ok(())
             }
             None => Ok(()),
         }
+    }
+
+    /// What the driver takes with the commit of the transaction that commits
+    /// now: the controller's state after the transaction, for a driver that
+    /// takes it.
+    ///
+    /// The commit cannot start after a stop: the stop removed the input
+    /// endpoints, so the state would hold none of their positions, and a
+    /// restart would read their input again.  The transaction stays open, as
+    /// at any stop that comes before a commit.
+    ///
+    /// # Arguments
+    ///
+    /// * `total_consumed` - The input that this step fed, which is the last
+    ///   input of the transaction.
+    ///
+    /// # Returns
+    ///
+    /// `None` if the commit cannot start, and otherwise what the commit
+    /// takes: the state, or `None` if the driver does not take it.
+    fn get_commit_metadata_for_engine(
+        &self,
+        total_consumed: BufferSize,
+    ) -> Option<Option<TransactionCommitMetadata>> {
+        if !self.circuit.takes_commit_state() {
+            return Some(None);
+        }
+        let commit = self.get_commit_metadata(total_consumed)?;
+        Some(Some(commit))
+    }
+
+    /// The controller's state after the transaction whose commit starts now,
+    /// in the step that fed `total_consumed`, without the program's IR, or
+    /// `None` after a stop, which removed the input endpoints.
+    ///
+    /// The controller feeds no input while a transaction commits, so the
+    /// positions and the counts of this step are those of the whole
+    /// transaction.  The statistics of the output endpoints are the current
+    /// readings: the endpoints have not sent the transaction's output yet.
+    fn get_commit_metadata(&self, total_consumed: BufferSize) -> Option<TransactionCommitMetadata> {
+        let controller = &self.controller;
+        let (inputs, input_statistics) = controller.running_inputs()?;
+        // Every field is named, so that the program's IR, megabytes of it, is
+        // not copied at each commit.
+        let pipeline_config = &controller.status.pipeline_config;
+        let config = PipelineConfig {
+            global: pipeline_config.global.clone(),
+            multihost: pipeline_config.multihost.clone(),
+            name: pipeline_config.name.clone(),
+            given_name: pipeline_config.given_name.clone(),
+            storage_config: pipeline_config.storage_config.clone(),
+            secrets_dir: pipeline_config.secrets_dir.clone(),
+            inputs,
+            outputs: controller.checkpoint_outputs(),
+            program_ir: None,
+        };
+
+        let mut input_metadata = HashMap::new();
+        let mut repeating_inputs = BTreeSet::new();
+        for name in config.inputs.keys() {
+            // An endpoint with no entry has reported no input, so it has no
+            // position and repeats no row.
+            let Some(position) = self.input_positions.get(name.as_ref()) else {
+                continue;
+            };
+            if let Some(last) = &position.last {
+                input_metadata.insert(name.to_string(), last.clone());
+            }
+            if position.behind {
+                repeating_inputs.insert(name.to_string());
+            }
+        }
+
+        let state = Checkpoint {
+            circuit: None,
+            // The step is counted before it starts or commits a transaction.
+            step: self.step,
+            config,
+            processed_records: controller
+                .status
+                .global_metrics
+                .num_total_processed_records()
+                + total_consumed.records as u64,
+            transaction_number: controller.get_transaction_number(),
+            initial_start_time: controller.status.global_metrics.initial_start_time,
+            input_metadata: CheckpointOffsets(input_metadata),
+            input_statistics,
+            output_statistics: controller.checkpoint_output_statistics(),
+            input_distribution: controller.input_distribution.clone(),
+            output_assignment: controller.output_assignment_for_checkpoint(),
+            view_integrals: controller.view_integrals,
+            runtime_version: Some(runtime_version().to_string()),
+        };
+        Some(TransactionCommitMetadata {
+            state: Arc::new(state),
+            repeating_inputs,
+            skipping_outputs: self.skipping_outputs(),
+        })
+    }
+
+    /// The output endpoints that get none of the output of the transaction
+    /// whose commit starts now.
+    fn skipping_outputs(&self) -> BTreeSet<String> {
+        let silent_bootstrap =
+            self.silent_bootstrap && self.controller.status.bootstrap_in_progress();
+        let paused = self.controller.status.paused_output_endpoints();
+        let transaction = self.controller.get_transaction_number();
+        let outputs = self.controller.outputs.read().unwrap();
+        outputs
+            .by_id
+            .iter()
+            .filter(|(endpoint_id, endpoint)| {
+                step_output_type(
+                    paused.contains(endpoint_id),
+                    silent_bootstrap,
+                    endpoint.created_during_transaction_number == transaction,
+                    endpoint.control.is_snapshot_pending(),
+                )
+                .is_none()
+            })
+            .map(|(_, endpoint)| endpoint.endpoint_name.clone())
+            .collect()
     }
 
     /// Evaluate the circuit for a single step or a single transaction.
@@ -4430,11 +4580,11 @@ impl CircuitThread {
     ///
     /// When not processing a transaction, call `circuit.transaction` to start and
     /// instantly commit a transaction.
-    fn step_circuit(&mut self) {
+    fn step_circuit(&mut self, total_consumed: BufferSize) {
         // A worker that died, e.g. on a full disk, fails these calls.  Report
         // its error rather than panicking, so the pipeline fails with the
         // worker's explanation instead of a bare controller panic.
-        if let Err(error) = self.advance_transaction() {
+        if let Err(error) = self.advance_transaction(total_consumed) {
             self.controller.error(Arc::new(error), None);
             return;
         }
@@ -4526,11 +4676,13 @@ impl CircuitThread {
         } else {
             debug!("circuit thread: calling 'circuit.transaction'");
             self.controller.increment_transaction_number();
-            Span::new("step")
-                .with_category("Step")
-                .with_tooltip(|| format!("step {}", self.step))
-                .in_scope(|| self.circuit.transaction())
-                .unwrap_or_else(|e| self.controller.error(Arc::new(e), None));
+            if let Some(commit) = self.get_commit_metadata_for_engine(total_consumed) {
+                Span::new("step")
+                    .with_category("Step")
+                    .with_tooltip(|| format!("step {}", self.step))
+                    .in_scope(|| self.circuit.transaction(commit))
+                    .unwrap_or_else(|e| self.controller.error(Arc::new(e), None));
+            }
             debug!("circuit thread: 'circuit.transaction' returned");
         }
     }
@@ -4596,6 +4748,8 @@ impl CircuitThread {
         if !removed.is_empty() {
             for endpoint in &removed {
                 debug!("Removed input endpoint '{}'", endpoint.endpoint_name);
+                // An endpoint that takes the name later starts with no position.
+                self.input_positions.remove(&endpoint.endpoint_name);
             }
             self.controller.unpark_backpressure();
         }
@@ -5273,6 +5427,10 @@ impl CircuitThread {
                 return Err(error);
             }
             for endpoint_id in failed {
+                // An endpoint that takes the name later starts with no position.
+                if let Some(status) = self.controller.status.input_status().get(&endpoint_id) {
+                    self.input_positions.remove(&status.endpoint_name);
+                }
                 self.controller.remove_input_endpoint(&endpoint_id);
             }
 
@@ -5320,12 +5478,25 @@ impl CircuitThread {
                         .values()
                         .any(|status| status.endpoint_name == *name)
                 });
+                // Likewise the positions, whichever way their endpoints left.
+                self.input_positions.retain(|name, _| {
+                    statuses
+                        .values()
+                        .any(|status| status.endpoint_name == *name)
+                });
+                let keeps_positions = self.circuit.takes_commit_state();
                 for (&endpoint_id, (_name, results)) in step_metadata.iter() {
                     let Some(endpoint) = statuses.get(&endpoint_id) else {
                         // The endpoint has been removed, so there's nothing to record
                         // in the checkpoint.
                         continue;
                     };
+                    if keeps_positions {
+                        self.input_positions
+                            .entry(endpoint.endpoint_name.clone())
+                            .or_default()
+                            .report(results.resume.as_ref());
+                    }
                     input_metadata.insert(endpoint.endpoint_name.clone(), results.resume.clone());
                     let barrier = results
                         .resume
@@ -7603,6 +7774,37 @@ impl Drop for StatisticsThread {
     }
 }
 
+/// Where an input endpoint can resume, as its reports said so far.
+#[derive(Clone, Debug, Default)]
+struct InputPosition {
+    /// The last position that the endpoint recorded, if any.
+    last: Option<JsonValue>,
+
+    /// Whether the endpoint reported input after `last` with no position: it
+    /// is at a barrier, or it records no position at all.  A restart reads
+    /// that input again.
+    behind: bool,
+}
+
+impl InputPosition {
+    /// An endpoint that is at `position`.
+    fn at(position: JsonValue) -> Self {
+        Self {
+            last: Some(position),
+            behind: false,
+        }
+    }
+
+    /// Takes the endpoint's report of one step, which names where the
+    /// endpoint can resume after the step, if anywhere.
+    fn report(&mut self, resume: Option<&Resume>) {
+        match resume.and_then(Resume::seek) {
+            Some(position) => *self = Self::at(position.clone()),
+            None => self.behind = true,
+        }
+    }
+}
+
 /// Decides what an output endpoint gets for one step of the circuit.
 ///
 /// The first rule that holds decides: a paused endpoint, an endpoint during
@@ -9203,6 +9405,13 @@ type JournalStepHook = Box<dyn FnMut(&ControllerInner, &[&str]) -> bool + Send>;
 #[cfg(any(test, feature = "testing"))]
 type StepSelectionHook = Box<dyn FnMut(&StepSelection) -> bool + Send>;
 
+/// The configuration and the statistics of the input endpoints, by name, as a
+/// [Checkpoint] records them.
+type CheckpointInputs = (
+    BTreeMap<Cow<'static, str>, InputEndpointConfig>,
+    HashMap<String, CheckpointInputEndpointMetrics>,
+);
+
 /// Returns `lir`, the result of [`CircuitDriver::lir`], as the controller keeps it: an engine
 /// that keeps no LIR returns `NotImplemented`, which leaves the controller without one, so that
 /// `GET /lir` reports the error and the pipeline still starts. Fails on any other error.
@@ -9230,6 +9439,118 @@ impl ControllerInner {
         self.layout
             .is_multihost()
             .then(|| self.output_assignment.clone())
+    }
+
+    /// The configuration and the statistics of the input endpoints, as a
+    /// [Checkpoint] records them: those of the current endpoints, because
+    /// HTTP input connectors come and go, each with its paused state.
+    fn checkpoint_inputs(&self) -> CheckpointInputs {
+        Self::checkpoint_inputs_of(&self.status.input_status())
+    }
+
+    /// The configuration and the statistics of the input endpoints, as
+    /// [ControllerInner::checkpoint_inputs] returns them, unless the pipeline
+    /// has stopped.
+    ///
+    /// Returns `None` after a stop, which removes the endpoints.
+    fn running_inputs(&self) -> Option<CheckpointInputs> {
+        let input_status = self.status.input_status();
+        // A stop marks the pipeline terminated before it takes this lock to
+        // remove the endpoints, so under the lock a pipeline that is not
+        // terminated still has all of them.
+        if self.state() == PipelineState::Terminated {
+            return None;
+        }
+        Some(Self::checkpoint_inputs_of(&input_status))
+    }
+
+    /// The configuration and the statistics of the input endpoints in
+    /// `input_status`, as a [Checkpoint] records them.
+    fn checkpoint_inputs_of(
+        input_status: &BTreeMap<EndpointId, InputEndpointStatus>,
+    ) -> CheckpointInputs {
+        let inputs = input_status
+            .values()
+            .map(|status| {
+                (Cow::from(status.endpoint_name.clone()), {
+                    let mut config = status.config.clone();
+                    config.connector_config.paused = status.is_paused_by_user();
+                    config
+                })
+            })
+            .collect();
+        let statistics = input_status
+            .values()
+            .map(|status| {
+                (
+                    status.endpoint_name.clone(),
+                    CheckpointInputEndpointMetrics::from_endpoint_status(status),
+                )
+            })
+            .collect();
+        (inputs, statistics)
+    }
+
+    /// The statistics of the output endpoints, as a [Checkpoint] records
+    /// them, with whether each endpoint has sent its initial snapshot.
+    fn checkpoint_output_statistics(&self) -> HashMap<String, CheckpointOutputEndpointMetrics> {
+        let outputs_by_name: HashMap<String, bool> = self
+            .outputs
+            .read()
+            .unwrap()
+            .by_id
+            .values()
+            .map(|descr| {
+                (
+                    descr.endpoint_name.clone(),
+                    descr.control.initial_snapshot_sent(),
+                )
+            })
+            .collect();
+        self.status
+            .output_status()
+            .values()
+            .map(|endpoint| {
+                let snapshot_sent = outputs_by_name
+                    .get(&endpoint.endpoint_name)
+                    .copied()
+                    .unwrap_or(false);
+                (
+                    endpoint.endpoint_name.clone(),
+                    CheckpointOutputEndpointMetrics::from_endpoint_status(endpoint, snapshot_sent),
+                )
+            })
+            .collect()
+    }
+
+    /// The configuration of the output endpoints, as a [Checkpoint] records
+    /// it.
+    ///
+    /// Unlike the inputs, the outputs are taken from the pipeline
+    /// configuration rather than from the live endpoints, so that an output
+    /// endpoint created through the API (an `/egress` stream) is not written
+    /// into the checkpoint and resurrected by a restart. The live endpoints
+    /// supply only the paused state, so that the checkpoint restores the
+    /// state the user left each connector in.
+    fn checkpoint_outputs(&self) -> BTreeMap<Cow<'static, str>, OutputEndpointConfig> {
+        let output_status = self.status.output_status();
+        let output_paused: HashMap<&str, bool> = output_status
+            .values()
+            .map(|status| (status.endpoint_name.as_str(), status.is_paused_by_user()))
+            .collect();
+
+        self.status
+            .pipeline_config
+            .outputs
+            .iter()
+            .map(|(endpoint_name, config)| {
+                let mut config = config.clone();
+                if let Some(paused) = output_paused.get(endpoint_name.as_ref()) {
+                    config.connector_config.paused = *paused;
+                }
+                (endpoint_name.clone(), config)
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12197,29 +12518,7 @@ impl RunningCheckpoint {
         // Replace the input connector configuration in the pipeline
         // configuration by the current inputs.  (HTTP input connectors might
         // have been added or removed.)
-        let (inputs, input_statistics) = {
-            let input_status = circuit.controller.status.input_status();
-            let inputs = input_status
-                .values()
-                .map(|status| {
-                    (Cow::from(status.endpoint_name.clone()), {
-                        let mut config = status.config.clone();
-                        config.connector_config.paused = status.is_paused_by_user();
-                        config
-                    })
-                })
-                .collect();
-            let statistics = input_status
-                .values()
-                .map(|status| {
-                    (
-                        status.endpoint_name.clone(),
-                        CheckpointInputEndpointMetrics::from_endpoint_status(status),
-                    )
-                })
-                .collect();
-            (inputs, statistics)
-        };
+        let (inputs, input_statistics) = circuit.controller.checkpoint_inputs();
         #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = circuit
             .controller
@@ -12231,34 +12530,7 @@ impl RunningCheckpoint {
             hook();
         }
 
-        // Unlike the inputs, the outputs are taken from the pipeline
-        // configuration rather than from the live endpoints, so that an output
-        // endpoint created through the API (an `/egress` stream) is not written
-        // into the checkpoint and resurrected by a restart. The live endpoints
-        // supply only the paused state, so that the checkpoint restores the
-        // state the user left each connector in.
-        let outputs = {
-            let output_status = circuit.controller.status.output_status();
-            let output_paused: HashMap<&str, bool> = output_status
-                .values()
-                .map(|status| (status.endpoint_name.as_str(), status.is_paused_by_user()))
-                .collect();
-
-            circuit
-                .controller
-                .status
-                .pipeline_config
-                .outputs
-                .iter()
-                .map(|(endpoint_name, config)| {
-                    let mut config = config.clone();
-                    if let Some(paused) = output_paused.get(endpoint_name.as_ref()) {
-                        config.connector_config.paused = *paused;
-                    }
-                    (endpoint_name.clone(), config)
-                })
-                .collect()
-        };
+        let outputs = circuit.controller.checkpoint_outputs();
 
         let config = PipelineConfig {
             inputs,
@@ -12294,41 +12566,7 @@ impl RunningCheckpoint {
             .status
             .arm_output_checkpoint(processed_records);
 
-        let output_statistics = {
-            let outputs_by_name: HashMap<String, bool> = circuit
-                .controller
-                .outputs
-                .read()
-                .unwrap()
-                .by_id
-                .values()
-                .map(|descr| {
-                    (
-                        descr.endpoint_name.clone(),
-                        descr.control.initial_snapshot_sent(),
-                    )
-                })
-                .collect();
-            circuit
-                .controller
-                .status
-                .output_status()
-                .values()
-                .map(|endpoint| {
-                    let snapshot_sent = outputs_by_name
-                        .get(&endpoint.endpoint_name)
-                        .copied()
-                        .unwrap_or(false);
-                    (
-                        endpoint.endpoint_name.clone(),
-                        CheckpointOutputEndpointMetrics::from_endpoint_status(
-                            endpoint,
-                            snapshot_sent,
-                        ),
-                    )
-                })
-                .collect()
-        };
+        let output_statistics = circuit.controller.checkpoint_output_statistics();
         let written_before = WRITE_BLOCKS_BYTES.sum();
         let start_checkpoint = Instant::now();
         // One checkpoint satisfies all the pending requests.  The newest

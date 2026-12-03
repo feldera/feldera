@@ -37,7 +37,7 @@ use dbsp::Error as DbspError;
 use dbsp_connectors::engine::{
     Checkpoint, CheckpointCommitter, CheckpointPublisher, CircuitDriver, CircuitFactory,
     CircuitParams, Engine, EngineCircuit, EngineMetrics, EngineRuntime, JsonProfileChunks,
-    OpenStorageFn, PipelineStorage, ProgramLoader, RuntimeGauges,
+    OpenStorageFn, PipelineStorage, ProgramLoader, RuntimeGauges, TransactionCommitMetadata,
 };
 
 /// Builds the circuit of a pipeline that the SQL compiler compiled, from dbsp's configuration,
@@ -206,7 +206,11 @@ struct StaticCircuitDriver {
 }
 
 impl CircuitDriver for StaticCircuitDriver {
-    fn transaction(&mut self) -> Result<(), ControllerError> {
+    /// The static engine takes no commit state, so `commit` is `None`.
+    fn transaction(
+        &mut self,
+        _commit: Option<TransactionCommitMetadata>,
+    ) -> Result<(), ControllerError> {
         self.handle
             .transaction()
             .map_err(ControllerError::dbsp_error)
@@ -218,7 +222,11 @@ impl CircuitDriver for StaticCircuitDriver {
             .map_err(ControllerError::dbsp_error)
     }
 
-    fn start_commit_transaction(&mut self) -> Result<(), ControllerError> {
+    /// The static engine takes no commit state, so `commit` is `None`.
+    fn start_commit_transaction(
+        &mut self,
+        _commit: Option<TransactionCommitMetadata>,
+    ) -> Result<(), ControllerError> {
         self.handle
             .start_commit_transaction()
             .map_err(ControllerError::dbsp_error)

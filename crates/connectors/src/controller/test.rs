@@ -1,7 +1,7 @@
 use super::{
     Action, BatchQueue, BatchQueueEntry, ControllerInner, EndpointId, FtState, IDLE_STEP_INTERVAL,
     LastCheckpoint, OutputEndpointDescr, QueuedOutput, StepSelection, StepTrigger,
-    TransactionState,
+    TransactionPhase, TransactionState,
     journal::{InputChecksums, InputLog, StepMetadata},
     stats::CompletionToken,
 };
@@ -19,8 +19,9 @@ use crate::{
         OutputCollectionHandles,
     },
     engine::{
-        CircuitFactory, EngineMetrics, EngineRuntime, NextOutput, OutputBatch, OutputConnector,
-        OutputSource, PipelineStorage,
+        CheckpointCommitter, CircuitDriver, CircuitFactory, EngineCircuit, EngineMetrics,
+        EngineRuntime, JsonProfileChunks, NextOutput, OutputBatch, OutputConnector, OutputSource,
+        PipelineStorage, TransactionCommitMetadata,
     },
     format::{LineSplitter, SpongeSplitter},
     preprocess::{DecryptionPreprocessorFactory, PassthroughPreprocessorFactory},
@@ -78,7 +79,7 @@ use serde_json::json;
 use std::{
     borrow::Cow,
     cmp::min,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{File, create_dir},
     io::Write,
     iter::repeat_n,
@@ -2007,6 +2008,801 @@ pub fn an_output_source_hears_of_no_removal_when_the_pipeline_stops(
         *pipeline.script.events.lock().unwrap(),
         [OutputEvent::Delivered]
     );
+}
+
+/// A call that a [`RecordingDriver`] saw, of those that start and commit
+/// transactions.
+#[derive(Clone, Debug)]
+enum DriverCall {
+    /// `transaction`, with the state that the controller handed over.
+    Transaction(Option<Box<TransactionCommitMetadata>>),
+
+    /// `start_transaction`.
+    Start,
+
+    /// `start_commit_transaction`, with the state that the controller handed
+    /// over.
+    StartCommit(Option<Box<TransactionCommitMetadata>>),
+}
+
+/// The driver of an engine, which also records the calls that start and commit
+/// transactions, with the state that the controller hands over.
+struct RecordingDriver {
+    /// The engine's own driver.
+    engine: Box<dyn CircuitDriver>,
+
+    /// The calls so far, in order.
+    calls: Arc<Mutex<Vec<DriverCall>>>,
+
+    /// Whether the driver takes the controller's state.
+    takes_state: bool,
+
+    /// Whether the driver refuses the state that it is handed.
+    refuses: bool,
+}
+
+impl RecordingDriver {
+    /// Records `call`.
+    fn record(&self, call: DriverCall) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    /// Fails if the driver refuses the state that it is handed, and is
+    /// handed `commit`.
+    fn refuse(&self, commit: Option<&TransactionCommitMetadata>) -> Result<(), ControllerError> {
+        if self.refuses && commit.is_some() {
+            return Err(ControllerError::not_supported(
+                "the driver refuses the state",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A call that the driver refuses is not recorded.  The engine's own driver
+/// takes no state.
+impl CircuitDriver for RecordingDriver {
+    fn transaction(
+        &mut self,
+        commit: Option<TransactionCommitMetadata>,
+    ) -> Result<(), ControllerError> {
+        self.refuse(commit.as_ref())?;
+        self.record(DriverCall::Transaction(commit.map(Box::new)));
+        self.engine.transaction(None)
+    }
+
+    fn start_transaction(&mut self) -> Result<(), ControllerError> {
+        self.record(DriverCall::Start);
+        self.engine.start_transaction()
+    }
+
+    fn start_commit_transaction(
+        &mut self,
+        commit: Option<TransactionCommitMetadata>,
+    ) -> Result<(), ControllerError> {
+        self.refuse(commit.as_ref())?;
+        self.record(DriverCall::StartCommit(commit.map(Box::new)));
+        self.engine.start_commit_transaction(None)
+    }
+
+    fn takes_commit_state(&self) -> bool {
+        self.takes_state
+    }
+
+    fn step(&mut self, max_wait: Duration) -> Result<bool, ControllerError> {
+        self.engine.step(max_wait)
+    }
+
+    fn commit_progress(
+        &mut self,
+    ) -> Result<feldera_types::transaction::CommitProgressSummary, ControllerError> {
+        self.engine.commit_progress()
+    }
+
+    fn runtime_elapsed(&self) -> Duration {
+        self.engine.runtime_elapsed()
+    }
+
+    fn prepare_checkpoint(
+        &mut self,
+        steps: u64,
+        processed_records: u64,
+        multihost_uuid: Option<Uuid>,
+    ) -> Result<Box<dyn CheckpointCommitter>, ControllerError> {
+        self.engine
+            .prepare_checkpoint(steps, processed_records, multihost_uuid)
+    }
+
+    fn gc_checkpoint(
+        &mut self,
+        keep: HashSet<Uuid>,
+        multihost: bool,
+    ) -> Result<(), ControllerError> {
+        self.engine.gc_checkpoint(keep, multihost)
+    }
+
+    fn gc_checkpoints_before(
+        &mut self,
+        keep: HashSet<Uuid>,
+        uuid: Uuid,
+    ) -> Result<(), ControllerError> {
+        self.engine.gc_checkpoints_before(keep, uuid)
+    }
+
+    fn bootstrap_in_progress(&self) -> bool {
+        self.engine.bootstrap_in_progress()
+    }
+
+    fn bootstrap_info(&self) -> Option<feldera_adapterlib::bootstrap::BootstrapInfo> {
+        self.engine.bootstrap_info()
+    }
+
+    fn start_concurrent_bootstrap(
+        &mut self,
+        base: Uuid,
+    ) -> Result<feldera_adapterlib::bootstrap::ConcurrentRestoreOutcome, ControllerError> {
+        self.engine.start_concurrent_bootstrap(base)
+    }
+
+    fn step_bootstrap_circuit(&mut self) -> Result<bool, ControllerError> {
+        self.engine.step_bootstrap_circuit()
+    }
+
+    fn sync_concurrent_bootstrap(&mut self) -> Result<(), ControllerError> {
+        self.engine.sync_concurrent_bootstrap()
+    }
+
+    fn complete_concurrent_bootstrap(&mut self) -> Result<(), ControllerError> {
+        self.engine.complete_concurrent_bootstrap()
+    }
+
+    fn destroy_bootstrap_circuit(&mut self) -> Result<(), ControllerError> {
+        self.engine.destroy_bootstrap_circuit()
+    }
+
+    fn bootstrap_commit_progress(
+        &mut self,
+    ) -> Result<feldera_types::transaction::CommitProgressSummary, ControllerError> {
+        self.engine.bootstrap_commit_progress()
+    }
+
+    fn lir(&mut self) -> Result<feldera_ir::LirCircuit, ControllerError> {
+        self.engine.lir()
+    }
+
+    fn json_profile(&mut self) -> Result<JsonProfileChunks, ControllerError> {
+        self.engine.json_profile()
+    }
+
+    fn enable_cpu_profiler(&mut self) -> Result<(), ControllerError> {
+        self.engine.enable_cpu_profiler()
+    }
+
+    fn set_auto_rebalance(&mut self, enable: bool) -> Result<(), ControllerError> {
+        self.engine.set_auto_rebalance(enable)
+    }
+
+    fn rebalance(&mut self) -> Result<(), ControllerError> {
+        self.engine.rebalance()
+    }
+
+    fn start_compaction(&mut self) -> Result<(), ControllerError> {
+        self.engine.start_compaction()
+    }
+
+    fn inject_fatal_error(&mut self) -> Result<(), ControllerError> {
+        self.engine.inject_fatal_error()
+    }
+
+    fn kill(self: Box<Self>) -> Result<(), ControllerError> {
+        self.engine.kill()
+    }
+}
+
+/// The name of the input endpoint that the tests of the commit state feed.
+const COMMIT_STATE_INPUT: &str = "manual";
+
+/// How a test of the commit state sets up its pipeline.
+struct CommitStateTest {
+    /// Whether the driver takes the controller's state.
+    takes_state: bool,
+
+    /// Whether the driver refuses the state that it is handed.
+    refuses: bool,
+
+    /// Whether a step without a transaction of the API or of a connector
+    /// starts a transaction and commits it, as by default, or runs a
+    /// transaction that starts and commits at once.
+    auto_transactions: bool,
+}
+
+impl CommitStateTest {
+    /// A driver that takes the state, in a pipeline with the default
+    /// settings.
+    fn new() -> Self {
+        Self {
+            takes_state: true,
+            refuses: false,
+            auto_transactions: true,
+        }
+    }
+}
+
+/// Starts a pipeline whose driver is a [`RecordingDriver`], and adds the input
+/// endpoint [`COMMIT_STATE_INPUT`], which starts at a barrier and numbers its
+/// positions.
+///
+/// Returns the controller, the endpoint, and the driver's calls.
+fn start_commit_state_test(
+    engine: &dyn PipelineTestEngine,
+    test: CommitStateTest,
+    error_cb: ControllerErrorCallback,
+) -> (Controller, ManualInputEndpoint, Arc<Mutex<Vec<DriverCall>>>) {
+    init_test_logger();
+    let CommitStateTest {
+        takes_state,
+        refuses,
+        auto_transactions,
+    } = test;
+    let mut config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "min_batch_size_records": 1,
+        "clock_resolution_usecs": null,
+        "dev_tweaks": { "disable_auto_transaction": !auto_transactions },
+    }))
+    .unwrap();
+    // A program IR, which the state of a commit leaves out.
+    config.program_ir = Some(feldera_types::config::ProgramIr {
+        mir: Default::default(),
+        program_schema: json!({ "inputs": [], "outputs": [] }),
+        circuit_ir: None,
+        udf_library: None,
+    });
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let recording: CircuitFactory = Box::new({
+        let calls = calls.clone();
+        move |params| {
+            let EngineCircuit {
+                driver,
+                runtime,
+                catalog,
+            } = factory(params)?;
+            Ok(EngineCircuit {
+                driver: Box::new(RecordingDriver {
+                    engine: driver,
+                    calls,
+                    takes_state,
+                    refuses,
+                }),
+                runtime,
+                catalog,
+            })
+        }
+    });
+    let controller =
+        Controller::with_test_config(recording, &engine.open_storage(), &config, error_cb).unwrap();
+    controller.start();
+
+    let manual = ManualInputEndpoint::with_numbered_positions();
+    controller
+        .add_input_endpoint(
+            COMMIT_STATE_INPUT,
+            commit_state_input_config(),
+            Box::new(manual.clone()),
+            None,
+        )
+        .unwrap();
+    (controller, manual, calls)
+}
+
+/// The configuration of the input endpoint [`COMMIT_STATE_INPUT`].
+fn commit_state_input_config() -> InputEndpointConfig {
+    serde_json::from_value(json!({
+        "stream": "test_input1",
+        "transport": {"name": "file_input", "config": {"path": "unused"}},
+        "format": {"name": "csv"}
+    }))
+    .unwrap()
+}
+
+/// The states that the driver was handed, in order.
+fn commit_states(calls: &Mutex<Vec<DriverCall>>) -> Vec<TransactionCommitMetadata> {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| match call {
+            DriverCall::Transaction(Some(commit)) | DriverCall::StartCommit(Some(commit)) => {
+                Some((**commit).clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Asks for steps until the last state that the driver was handed satisfies
+/// `holds`, and returns that state.  A step that is under way when a test
+/// changes something can miss the change, and the step after it cannot.
+fn commit_state_where(
+    controller: &Controller,
+    calls: &Mutex<Vec<DriverCall>>,
+    what: &str,
+    holds: impl Fn(&TransactionCommitMetadata) -> bool,
+) -> TransactionCommitMetadata {
+    wait(
+        || {
+            controller.request_step();
+            commit_states(calls).last().is_some_and(&holds)
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .unwrap_or_else(|()| panic!("no commit state in which {what}"));
+    commit_states(calls).pop().unwrap()
+}
+
+/// Pushes one record to `manual`, waits until the controller has processed
+/// `processed` records in committed transactions, and returns the state of the
+/// transaction that took the record: the first one that counts `processed`
+/// records.
+fn commit_state_after_record(
+    controller: &Controller,
+    manual: &ManualInputEndpoint,
+    calls: &Mutex<Vec<DriverCall>>,
+    processed: u64,
+) -> TransactionCommitMetadata {
+    manual.push(&format!("{processed},true,,foo\n"));
+    wait(
+        || {
+            controller.status().num_total_processed_records() == processed
+                && controller.inner.get_transaction_state() == TransactionState::None
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .unwrap_or_else(|()| panic!("the controller did not process record {processed}"));
+    commit_states(calls)
+        .into_iter()
+        .find(|commit| commit.state.processed_records == processed)
+        .unwrap_or_else(|| panic!("no commit state counts {processed} records"))
+}
+
+/// Starts a transaction of the API, waits until a step has opened it, and
+/// returns its number.  A step that was asked for earlier can run a
+/// transaction of its own first, so the number is read while the
+/// transaction of the API is open.
+fn start_api_transaction(controller: &Controller) -> u64 {
+    controller.start_transaction().unwrap();
+    controller.request_step();
+    wait(
+        || controller.inner.get_transaction_state().is_started(),
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction never started");
+    controller.inner.get_transaction_number()
+}
+
+/// Commits the open transaction of the API, and waits for the commit to end.
+fn commit_api_transaction(controller: &Controller) {
+    controller
+        .start_commit_transaction(TransactionToCommit::Open)
+        .unwrap();
+    wait(
+        || controller.inner.get_transaction_state() == TransactionState::None,
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the commit never finished");
+}
+
+/// The position of [`COMMIT_STATE_INPUT`] in `commit`.
+fn commit_position(commit: &TransactionCommitMetadata) -> Option<&serde_json::Value> {
+    commit.state.input_metadata.0.get(COMMIT_STATE_INPUT)
+}
+
+/// A driver that stores the controller's state with each transaction gets the
+/// state with the call that starts each commit.  The state counts the records
+/// of the transaction as processed.  An input endpoint at a barrier contributes
+/// the last position that it recorded, and is named as one whose rows may
+/// repeat.
+#[engine_test]
+pub fn the_driver_gets_the_controllers_state_with_each_commit(engine: &dyn PipelineTestEngine) {
+    let (controller, manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest::new(),
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    let repeats =
+        |commit: &TransactionCommitMetadata| commit.repeating_inputs.contains(COMMIT_STATE_INPUT);
+
+    // At a barrier from the start: no position, and its rows may repeat.
+    let first = commit_state_after_record(&controller, &manual, &calls, 1);
+    assert_eq!(commit_position(&first), None);
+    assert!(repeats(&first));
+    assert!(first.state.circuit.is_none());
+    assert!(first.state.config.program_ir.is_none());
+    assert!(first.state.config.inputs.contains_key(COMMIT_STATE_INPUT));
+
+    // Past the barrier: the position after the record, and no repeat.
+    manual.release_barrier();
+    commit_state_where(&controller, &calls, "the input has a position", |commit| {
+        !repeats(commit)
+    });
+    let second = commit_state_after_record(&controller, &manual, &calls, 2);
+    assert!(!repeats(&second));
+    let position = |commit: &TransactionCommitMetadata| {
+        commit_position(commit).expect("the input has a position")["position"]
+            .as_u64()
+            .unwrap()
+    };
+    let second_position = position(&second);
+
+    // At a barrier again: the last position that the input recorded stays, and
+    // the rows after it may repeat.
+    manual.hold_barrier();
+    commit_state_where(&controller, &calls, "the input is at a barrier", |commit| {
+        repeats(commit)
+    });
+    let last_position = manual.positions_reported() - 1;
+    let third = commit_state_after_record(&controller, &manual, &calls, 3);
+    assert!(repeats(&third));
+    assert_eq!(position(&third), last_position);
+    assert!(last_position >= second_position);
+
+    // Each state counts more steps and transactions than the one before, and
+    // every call that starts a commit carries one.
+    let states = commit_states(&calls);
+    for pair in states.windows(2) {
+        assert!(pair[0].state.step < pair[1].state.step);
+        assert!(pair[0].state.transaction_number < pair[1].state.transaction_number);
+        assert!(pair[0].state.processed_records <= pair[1].state.processed_records);
+    }
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|call| matches!(
+            call,
+            DriverCall::Transaction(None) | DriverCall::StartCommit(None)
+        )),
+        "a commit started without the controller's state: {recorded:?}"
+    );
+
+    // A transaction of the API: one state, at its commit, with the records
+    // that every step of the transaction fed.
+    let number = start_api_transaction(&controller);
+    for processed in [4, 5] {
+        manual.push(&format!("{processed},true,,foo\n"));
+        wait(
+            || controller.status().num_total_processed_records() == processed,
+            API_TRANSACTION_TIMEOUT_MS,
+        )
+        .expect("the open transaction did not take a record");
+    }
+    commit_api_transaction(&controller);
+    let recorded = calls.lock().unwrap().clone();
+    let states: Vec<usize> = (0..recorded.len())
+        .filter(|&index| {
+            matches!(
+                &recorded[index],
+                DriverCall::Transaction(Some(commit)) | DriverCall::StartCommit(Some(commit))
+                    if commit.state.transaction_number == number
+            )
+        })
+        .collect();
+    let [index] = states[..] else {
+        panic!("the transaction has {} states", states.len());
+    };
+    match &recorded[index - 1..=index] {
+        [DriverCall::Start, DriverCall::StartCommit(Some(commit))] => {
+            assert_eq!(commit.state.processed_records, 5)
+        }
+        other => panic!("the driver saw {other:?}"),
+    }
+
+    // An input endpoint that takes the name of one that is gone has no
+    // position until it records one.
+    let gone = controller
+        .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
+        .unwrap();
+    controller.disconnect_input(&gone);
+    wait(
+        || {
+            controller.request_step();
+            controller
+                .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
+                .is_err()
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the input endpoint was not removed");
+    let replacement = ManualInputEndpoint::with_numbered_positions();
+    controller
+        .add_input_endpoint(
+            COMMIT_STATE_INPUT,
+            commit_state_input_config(),
+            Box::new(replacement.clone()),
+            None,
+        )
+        .unwrap();
+    let sixth = commit_state_after_record(&controller, &replacement, &calls, 6);
+    assert_eq!(commit_position(&sixth), None);
+    assert!(repeats(&sixth));
+    controller.stop().unwrap();
+}
+
+/// An input endpoint that closes with no error while a step waits for its input leaves with
+/// its position: an endpoint that takes its name later has no position until it records one.
+#[engine_test]
+pub fn an_endpoint_that_closes_leaves_its_name_no_position(engine: &dyn PipelineTestEngine) {
+    let (controller, manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest::new(),
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    manual.release_barrier();
+    commit_state_where(&controller, &calls, "the input has a position", |commit| {
+        commit_position(commit).is_some()
+    });
+    let first = commit_state_after_record(&controller, &manual, &calls, 1);
+    assert!(commit_position(&first).is_some());
+
+    manual.close_when_polled();
+    wait(
+        || {
+            controller.request_step();
+            controller
+                .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
+                .is_err()
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the closed input endpoint was not removed");
+
+    // At a barrier from the start, so only a position of the endpoint that is gone could
+    // show.
+    let replacement = ManualInputEndpoint::with_numbered_positions();
+    controller
+        .add_input_endpoint(
+            COMMIT_STATE_INPUT,
+            commit_state_input_config(),
+            Box::new(replacement.clone()),
+            None,
+        )
+        .unwrap();
+    let second = commit_state_after_record(&controller, &replacement, &calls, 2);
+    assert_eq!(commit_position(&second), None);
+    assert!(second.repeating_inputs.contains(COMMIT_STATE_INPUT));
+    controller.stop().unwrap();
+}
+
+/// The state that a driver gets with a commit names the output endpoints that
+/// send none of the transaction's output: a paused endpoint, and an endpoint
+/// that was created during the transaction.
+#[engine_test]
+pub fn the_commit_state_names_the_outputs_that_skip_the_transaction(
+    engine: &dyn PipelineTestEngine,
+) {
+    let (controller, _manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest::new(),
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+    }))
+    .unwrap();
+    let add_output = |name: &str| {
+        controller
+            .add_output_endpoint(
+                name,
+                &endpoint_config,
+                Box::new(OutputScript::default()),
+                None,
+            )
+            .unwrap();
+    };
+    let skipping = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    };
+    add_output("kept");
+    add_output("paused");
+
+    // An endpoint skips the transactions that commit while it is paused.
+    controller.pause_output_endpoint("paused").unwrap();
+    commit_state_where(&controller, &calls, "the paused output skips", |commit| {
+        commit.skipping_outputs == skipping(&["paused"])
+    });
+    controller.start_output_endpoint("paused").unwrap();
+    commit_state_where(&controller, &calls, "no output skips", |commit| {
+        commit.skipping_outputs.is_empty()
+    });
+
+    // An endpoint skips the transaction that it was created during, and not
+    // the one after it.
+    let number = start_api_transaction(&controller);
+    add_output("late");
+    commit_api_transaction(&controller);
+    let commit = commit_states(&calls)
+        .into_iter()
+        .find(|commit| commit.state.transaction_number == number)
+        .expect("the driver got the state of the transaction");
+    assert_eq!(commit.skipping_outputs, skipping(&["late"]));
+    commit_state_where(&controller, &calls, "the new output sends", |commit| {
+        commit.state.transaction_number > number && commit.skipping_outputs.is_empty()
+    });
+    controller.stop().unwrap();
+}
+
+/// A transaction that starts and commits at once has its state too, in the
+/// call that runs it.
+#[engine_test]
+pub fn the_driver_gets_the_state_of_a_transaction_that_commits_at_once(
+    engine: &dyn PipelineTestEngine,
+) {
+    let test = CommitStateTest {
+        auto_transactions: false,
+        ..CommitStateTest::new()
+    };
+    let (controller, manual, calls) =
+        start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
+    let commit = commit_state_after_record(&controller, &manual, &calls, 1);
+    assert!(commit.repeating_inputs.contains(COMMIT_STATE_INPUT));
+
+    // The first state counts the first step and the first transaction.
+    let first = commit_states(&calls).remove(0);
+    assert_eq!(first.state.step, 1);
+    assert_eq!(first.state.transaction_number, 1);
+
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|call| matches!(call, DriverCall::Start | DriverCall::StartCommit(_))),
+        "the pipeline ran a transaction in two calls: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|call| matches!(call, DriverCall::Transaction(Some(_)))),
+        "a transaction ran without the controller's state: {recorded:?}"
+    );
+    controller.stop().unwrap();
+}
+
+/// A driver that does not store the controller's state gets none.
+#[engine_test]
+pub fn a_driver_that_takes_no_commit_state_gets_none(engine: &dyn PipelineTestEngine) {
+    let test = CommitStateTest {
+        takes_state: false,
+        ..CommitStateTest::new()
+    };
+    let (controller, manual, calls) =
+        start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
+    manual.push("1,true,,foo\n");
+    wait(
+        || {
+            controller.status().num_total_processed_records() == 1
+                && controller.inner.get_transaction_state() == TransactionState::None
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the controller did not process the record");
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|call| matches!(
+            call,
+            DriverCall::Transaction(_) | DriverCall::StartCommit(_)
+        )),
+        "the driver committed no transaction"
+    );
+    assert!(commit_states(&calls).is_empty());
+    controller.stop().unwrap();
+}
+
+/// A driver's refusal of the controller's state is an error of the pipeline,
+/// and the transaction that the state was for does not commit.
+#[engine_test]
+pub fn a_refused_commit_state_fails_the_pipeline(engine: &dyn PipelineTestEngine) {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let error_cb: ControllerErrorCallback = Box::new({
+        let errors = errors.clone();
+        move |error, _| errors.lock().unwrap().push(error.to_string())
+    });
+    let test = CommitStateTest {
+        refuses: true,
+        ..CommitStateTest::new()
+    };
+    let (controller, manual, calls) = start_commit_state_test(engine, test, error_cb);
+    manual.push("1,true,,foo\n");
+    wait(
+        || !errors.lock().unwrap().is_empty(),
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the pipeline reported no error");
+    assert!(
+        errors.lock().unwrap()[0].contains("the driver refuses the state"),
+        "the pipeline reported {:?}",
+        errors.lock().unwrap()
+    );
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|call| matches!(
+            call,
+            DriverCall::Transaction(_) | DriverCall::StartCommit(_)
+        )),
+        "a transaction committed although the driver refused its state: {recorded:?}"
+    );
+    let _ = controller.stop();
+}
+
+/// A stop in the middle of a step ends the step without a commit: the stop
+/// removes the input endpoints, so the state of a commit after it would hold no
+/// position of theirs, and a restart would read their input again.  This holds
+/// for an automatic transaction, for a transaction that starts and commits in
+/// one call, and for the commit of a transaction of the API.
+#[engine_test]
+pub fn a_stop_during_a_step_commits_nothing(engine: &dyn PipelineTestEngine) {
+    for case in ["automatic", "one call", "api"] {
+        let test = CommitStateTest {
+            auto_transactions: case == "automatic",
+            ..CommitStateTest::new()
+        };
+        let (controller, manual, calls) = start_commit_state_test(
+            engine,
+            test,
+            Box::new(move |e, _| panic!("{case}: error: {e}")),
+        );
+        commit_state_after_record(&controller, &manual, &calls, 1);
+        if case == "api" {
+            start_api_transaction(&controller);
+        }
+
+        // The stop comes while a step waits for the endpoint's input, once the
+        // commit of the transaction of the API was asked for.
+        let stopped_at = Arc::new(Mutex::new(None));
+        *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
+            let (stopped_at, calls) = (stopped_at.clone(), calls.clone());
+            move |inner, names| {
+                let commit_asked = inner
+                    .transaction_info
+                    .lock()
+                    .unwrap()
+                    .initiators
+                    .initiated_by_api
+                    == Some(TransactionPhase::Committed);
+                if !names.contains(&COMMIT_STATE_INPUT) || (case == "api" && !commit_asked) {
+                    return false;
+                }
+                inner.stop();
+                *stopped_at.lock().unwrap() = Some(calls.lock().unwrap().len());
+                true
+            }
+        }));
+        manual.push("2,true,,foo\n");
+        if case == "api" {
+            controller
+                .start_commit_transaction(TransactionToCommit::Open)
+                .unwrap();
+        }
+        controller.request_step();
+        wait(
+            || stopped_at.lock().unwrap().is_some(),
+            API_TRANSACTION_TIMEOUT_MS,
+        )
+        .unwrap_or_else(|()| panic!("{case}: no step asked the endpoint for input"));
+        controller.stop().unwrap();
+
+        let stopped_at = stopped_at.lock().unwrap().unwrap();
+        let after = calls.lock().unwrap()[stopped_at..].to_vec();
+        assert!(
+            !after.iter().any(|call| matches!(
+                call,
+                DriverCall::StartCommit(_) | DriverCall::Transaction(..)
+            )),
+            "{case}: a commit started after the stop: {after:?}"
+        );
+    }
 }
 
 /// The step status reports how many input records the host has committed, so
@@ -5584,6 +6380,14 @@ struct ManualInputEndpoint {
     /// If set, the endpoint supports suspend, and each `Queue` reports a
     /// checkpoint barrier if this is true and a seekable position otherwise.
     barrier: Option<Arc<AtomicBool>>,
+
+    /// If set, each position that the endpoint reports holds the count of the
+    /// positions that it reported before, so that a test can tell them apart.
+    positions: Option<Arc<AtomicU64>>,
+
+    /// If true, the endpoint closes at its next `Queue` with no answer, as a
+    /// connector that exits between a step's request and its reply does.
+    closes_when_polled: Arc<AtomicBool>,
 }
 
 struct ManualInputEndpointDetails {
@@ -5598,6 +6402,8 @@ impl ManualInputEndpoint {
             closed: Arc::new(AtomicBool::new(false)),
             polled: false,
             barrier: None,
+            positions: None,
+            closes_when_polled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -5611,6 +6417,15 @@ impl ManualInputEndpoint {
         }
     }
 
+    /// A polled endpoint that holds a checkpoint barrier until
+    /// [Self::release_barrier], and whose positions are numbered from 0.
+    fn with_numbered_positions() -> Self {
+        Self {
+            positions: Some(Arc::new(AtomicU64::new(0))),
+            ..Self::with_barrier()
+        }
+    }
+
     /// Makes the next `Queue` report a seekable position, which releases the
     /// barrier.
     fn release_barrier(&self) {
@@ -5618,6 +6433,25 @@ impl ManualInputEndpoint {
             .as_ref()
             .unwrap()
             .store(false, Ordering::Release);
+    }
+
+    /// Makes the next `Queue` report a barrier again.
+    fn hold_barrier(&self) {
+        self.barrier
+            .as_ref()
+            .unwrap()
+            .store(true, Ordering::Release);
+    }
+
+    /// Makes the endpoint close at its next `Queue`, with no answer and no
+    /// error, so that the step that polls it removes it.
+    fn close_when_polled(&self) {
+        self.closes_when_polled.store(true, Ordering::Release);
+    }
+
+    /// The count of the positions that the endpoint has reported.
+    fn positions_reported(&self) -> u64 {
+        self.positions.as_ref().unwrap().load(Ordering::Acquire)
     }
 
     /// Flushes the queued records and reports a barrier or a seekable
@@ -5629,7 +6463,11 @@ impl ManualInputEndpoint {
         let resume = if barrier.load(Ordering::Acquire) {
             super::Resume::Barrier
         } else {
-            super::Resume::Seek { seek: json!({}) }
+            let seek = match &self.positions {
+                Some(positions) => json!({ "position": positions.fetch_add(1, Ordering::AcqRel) }),
+                None => json!({}),
+            };
+            super::Resume::Seek { seek }
         };
         queue.consumer.extended(amt, Some(resume), Vec::new());
     }
@@ -6065,6 +6903,9 @@ impl InputReader for ManualInputEndpoint {
             return;
         }
         match command {
+            InputReaderCommand::Queue { .. } if self.closes_when_polled.load(Ordering::Acquire) => {
+                self.closed.store(true, Ordering::Release)
+            }
             InputReaderCommand::Queue { .. } if self.polled => match &self.barrier {
                 Some(barrier) => self.queue_with_barrier(barrier),
                 None => self.release(),
