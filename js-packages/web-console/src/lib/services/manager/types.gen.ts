@@ -265,6 +265,15 @@ export type CheckpointMetadata = {
    */
   identifier?: string | null
   /**
+   * The UUID of the multihost checkpoint that this checkpoint is part of.
+   *
+   * The coordinator gives the same value to each host of a multihost
+   * pipeline, so this identifies the checkpoints of the hosts that go
+   * together.  `None` for a single-host pipeline, and for a checkpoint that
+   * a legacy coordinator or pipeline made.
+   */
+  multihost_uuid?: string | null
+  /**
    * Total number of records processed.
    */
   processed_records?: number | null

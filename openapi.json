@@ -9089,6 +9089,12 @@
             "description": "An optional name for the checkpoint.",
             "nullable": true
           },
+          "multihost_uuid": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The UUID of the multihost checkpoint that this checkpoint is part of.\n\nThe coordinator gives the same value to each host of a multihost\npipeline, so this identifies the checkpoints of the hosts that go\ntogether.  `None` for a single-host pipeline, and for a checkpoint that\na legacy coordinator or pipeline made.",
+            "nullable": true
+          },
           "processed_records": {
             "type": "integer",
             "format": "int64",
