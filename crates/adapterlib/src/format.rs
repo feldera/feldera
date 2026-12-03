@@ -755,6 +755,10 @@ pub trait OutputConsumer: Send {
         headers: &[(&str, Option<&[u8]>)],
         num_records: usize,
     );
+
+    /// See OutputEndpoint::batch_end.  A consumer that is its own endpoint
+    /// returns once its destination holds the batch, or once it has reported
+    /// that it could not send the batch.
     fn batch_end(&mut self);
 
     /// See OutputEndpoint::steps_processed.

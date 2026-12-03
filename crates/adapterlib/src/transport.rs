@@ -1874,6 +1874,28 @@ pub enum OutputBatchType {
 /// * A non-fault-tolerant endpoint does not have a concept of steps and ignores
 ///   them.
 ///
+/// # A batch ends when its destination holds it
+///
+/// The controller counts a batch as sent when [`OutputEndpoint::batch_end`]
+/// has returned, and after it [`OutputEndpoint::steps_processed`] for a batch
+/// that completes steps: the pipeline's progress moves, and a checkpoint can
+/// cover the batch.  So an endpoint must not return from `batch_end` while a
+/// part of the batch is still on its way.  An endpoint keeps this rule in one
+/// of two ways.  Each `push_buffer` or `push_key` returns once the
+/// destination has what it was given, as in the file, NATS, and S2
+/// endpoints.  Or `batch_end` waits for everything that the batch sent: the
+/// Kafka endpoints wait there for their acknowledgements or commit their
+/// transaction, and the Redis, Delta, DynamoDB, and Postgres endpoints have
+/// committed the batch when it returns.  Two endpoints differ.  A part of a
+/// distributed Delta connector commits through its leader, in
+/// `steps_processed`.  The destination of the HTTP endpoint is a client that
+/// reads at its own pace, so the endpoint waits for the client only when the
+/// client asked for backpressure.
+///
+/// An endpoint that cannot get a part of the batch to its destination returns
+/// an error, or reports one through [`OutputEndpointCallbacks::error`].  The
+/// controller reports the error, and does not send the batch again.
+///
 /// # Every wait must end when the pipeline goes down
 ///
 /// Every method here runs on the controller's output thread for the endpoint.
@@ -1957,6 +1979,9 @@ pub trait OutputEndpoint: Send {
 
     /// Notifies the output endpoint that output for the current step is
     /// complete.
+    ///
+    /// Returns once the destination holds the batch, or with an error; see
+    /// the rule on [`OutputEndpoint`].
     ///
     /// A fault-tolerant output endpoint may now make the output batch visible
     /// to readers.

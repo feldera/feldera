@@ -513,7 +513,8 @@ pub trait OutputSource: Send {
     /// Records that the connector has sent the batch that [`Self::next`] returned last. For a
     /// batch with records, the connector's
     /// [`OutputEndpoint::batch_end`](feldera_adapterlib::transport::OutputEndpoint::batch_end)
-    /// has returned.
+    /// has returned: the destination holds the batch, unless the connector reported that it
+    /// could not send it.
     fn delivered(&mut self);
 
     /// Records that the pipeline stopped while the connector sent the batch that [`Self::next`]
