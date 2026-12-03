@@ -22,6 +22,7 @@ use std::time::Instant;
 
 mod proxy;
 mod real;
+mod unknown_tail;
 
 const TOPIC: &str = "ft_test_topic";
 const TOPIC_REFERENCE: &str = "${secret:kubernetes:kafka-replay/topic}";
