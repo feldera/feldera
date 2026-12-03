@@ -3313,11 +3313,6 @@ mod tests {
     // A client finds out while it connects that the server refused its
     // certificate, so that it waits before it tries again.  In TLS 1.3, the
     // client's handshake finishes before the server checks the certificate.
-    //
-    // The client usually reads the server's TLS alert, which gives
-    // `InvalidData`.  But the server closes the socket with the client's data
-    // still unread, so the kernel sends a reset, and if the reset arrives
-    // first, the client gets `BrokenPipe` or `ConnectionReset` instead.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn client_connect_fails_when_server_refuses_certificate() {
@@ -3348,7 +3343,11 @@ mod tests {
                 assert!(
                     matches!(
                         error.kind(),
+                        // The server's TLS alert.
                         std::io::ErrorKind::InvalidData
+                            // The server closes the socket with the client's
+                            // data still unread, so the kernel sends a reset,
+                            // which can arrive before the alert.
                             | std::io::ErrorKind::BrokenPipe
                             | std::io::ErrorKind::ConnectionReset
                     ),
