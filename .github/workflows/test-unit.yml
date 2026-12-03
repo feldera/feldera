@@ -38,7 +38,7 @@ jobs:
       - name: Download Test Binaries
         uses: ./.github/actions/download-artifact-retry
         with:
-          name: feldera-test-binaries-${{ matrix.target }}
+          name: feldera-unit-test-binaries-${{ matrix.target }}
           path: build
           run-id: ${{ github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
