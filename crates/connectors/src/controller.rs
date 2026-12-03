@@ -5471,106 +5471,80 @@ impl CircuitThread {
                     processed_records
                 };
 
-                // A paused endpoint drops this step's output on the floor.
-                // The empty entry marks it processed all the same: the endpoint
-                // owes the pipeline nothing once it has discarded the batch.
-                //
-                // An endpoint that still owes its initial snapshot keeps owing
-                // it: dropping the snapshot would leave the endpoint with no
-                // way to ever learn the state it is supposed to start from, so
-                // the snapshot waits here until the endpoint is started.
-                if paused_outputs.contains(endpoint_id) {
-                    self.controller.enqueue_empty_batch(
-                        *endpoint_id,
-                        endpoint,
-                        self.step,
-                        transaction,
-                        processed_records,
-                    );
-                    continue;
+                let created_in_transaction =
+                    endpoint.created_during_transaction_number == transaction;
+                let output = step_output_type(
+                    paused_outputs.contains(endpoint_id),
+                    silent_bootstrap,
+                    created_in_transaction,
+                    endpoint.control.is_snapshot_pending(),
+                );
+                match output {
+                    // The entry carries `processed_records` and no records, so
+                    // that the endpoint's progress keeps up with the pipeline.
+                    None => {
+                        if created_in_transaction {
+                            trace!(
+                                "Output endpoint '{}' was created during the current transaction (seq. number {}) and will not receive any outputs until the next transaction.",
+                                endpoint.endpoint_name, endpoint.created_during_transaction_number
+                            );
+                        }
+                        self.controller.enqueue_empty_batch(
+                            *endpoint_id,
+                            endpoint,
+                            self.step,
+                            transaction,
+                            processed_records,
+                        );
+                    }
+                    Some(OutputBatchType::Snapshot) => {
+                        // A snapshot reflects the state as of the last committed
+                        // transaction, so an endpoint that receives one is up to
+                        // date with the pipeline's own count even mid-transaction,
+                        // where the delta path has no figure to report. An endpoint
+                        // still owed a re-emission is the exception: it gets the
+                        // pre-cutover snapshot, so its counter has to keep waiting.
+                        let processed_records = if owed_reemission {
+                            None
+                        } else {
+                            processed_records.or_else(|| Some(self.controller.status.committed()))
+                        };
+
+                        self.controller.enqueue_latest_snapshot(
+                            *endpoint_id,
+                            &endpoint.stream_name,
+                            &endpoint.queue,
+                            &endpoint.control,
+                            &endpoint.unparker,
+                            processed_records,
+                            Some(self.step),
+                        );
+                    }
+                    Some(OutputBatchType::Delta) => {
+                        self.controller
+                            .status
+                            .enqueue_batch(*endpoint_id, num_delta_records);
+
+                        let batch = if i == endpoints.len() - 1 {
+                            delta_batch.take().unwrap()
+                        } else {
+                            delta_batch.as_ref().unwrap().clone()
+                        };
+
+                        endpoint.queue.push(BatchQueueEntry {
+                            step: self.step,
+                            transaction,
+                            batch_type: OutputBatchType::Delta,
+                            data: Some(batch),
+                            processed_records,
+                        });
+
+                        // Wake up the output thread.  We're not trying to be smart here and
+                        // wake up the thread conditionally if it was previously idle, as I
+                        // don't expect this to make any real difference.
+                        endpoint.unparker.unpark();
+                    }
                 }
-
-                // Silent bootstrap: send empty batch for progress tracking only.
-                if silent_bootstrap {
-                    self.controller.enqueue_empty_batch(
-                        *endpoint_id,
-                        endpoint,
-                        self.step,
-                        transaction,
-                        processed_records,
-                    );
-                    continue;
-                }
-
-                if endpoint.created_during_transaction_number
-                    == self.controller.get_transaction_number()
-                {
-                    trace!(
-                        "Output endpoint '{}' was created during the current transaction (seq. number {}) and will not receive any outputs until the next transaction.",
-                        endpoint.endpoint_name, endpoint.created_during_transaction_number
-                    );
-                    // We need to propagate processed_records to the connector for progress tracking.
-                    self.controller.enqueue_empty_batch(
-                        *endpoint_id,
-                        endpoint,
-                        self.step,
-                        transaction,
-                        processed_records,
-                    );
-                    continue;
-                }
-
-                // `is_snapshot_pending` is `true` when the connector was
-                // configured with `send_snapshot: true` and has not yet
-                // delivered its initial snapshot. Deliver the snapshot and
-                // skip the normal delta path.
-                if endpoint.control.is_snapshot_pending() {
-                    // A snapshot reflects the state as of the last committed
-                    // transaction, so an endpoint that receives one is up to
-                    // date with the pipeline's own count even mid-transaction,
-                    // where the delta path has no figure to report. An endpoint
-                    // still owed a re-emission is the exception: it gets the
-                    // pre-cutover snapshot, so its counter has to keep waiting.
-                    let processed_records = if owed_reemission {
-                        None
-                    } else {
-                        processed_records.or_else(|| Some(self.controller.status.committed()))
-                    };
-
-                    self.controller.enqueue_latest_snapshot(
-                        *endpoint_id,
-                        &endpoint.stream_name,
-                        &endpoint.queue,
-                        &endpoint.control,
-                        &endpoint.unparker,
-                        processed_records,
-                        Some(self.step),
-                    );
-                    continue;
-                }
-
-                self.controller
-                    .status
-                    .enqueue_batch(*endpoint_id, num_delta_records);
-
-                let batch = if i == endpoints.len() - 1 {
-                    delta_batch.take().unwrap()
-                } else {
-                    delta_batch.as_ref().unwrap().clone()
-                };
-
-                endpoint.queue.push(BatchQueueEntry {
-                    step: self.step,
-                    transaction,
-                    batch_type: OutputBatchType::Delta,
-                    data: Some(batch),
-                    processed_records,
-                });
-
-                // Wake up the output thread.  We're not trying to be smart here and
-                // wake up the thread conditionally if it was previously idle, as I
-                // don't expect this to make any real difference.
-                endpoint.unparker.unpark();
             }
         }
         drop(outputs);
@@ -7616,6 +7590,60 @@ impl Drop for StatisticsThread {
             join_handle.thread().unpark();
             let _ = join_handle.join();
         }
+    }
+}
+
+/// Decides what an output endpoint gets for one step of the circuit.
+///
+/// The first rule that holds decides: a paused endpoint, an endpoint during
+/// a bootstrap that sends no output, and an endpoint created during the
+/// step's transaction get no records; an endpoint that awaits a snapshot of
+/// its stream gets the snapshot; any other endpoint gets the step's changes.
+/// An endpoint that gets no records still moves its progress.
+///
+/// # Arguments
+///
+/// * `paused` - The endpoint is paused.
+/// * `silent_bootstrap` - A bootstrap that sends no output is in progress.
+/// * `created_in_transaction` - The endpoint was created during the
+///   transaction that the step is part of.
+/// * `snapshot_pending` - The endpoint asked for a snapshot of its stream and
+///   has not received it.
+///
+/// # Returns
+///
+/// `None` if the endpoint gets no records,
+/// `Some(OutputBatchType::Snapshot)` if it gets the contents of its stream
+/// as of the last committed transaction in place of the step's changes, and
+/// `Some(OutputBatchType::Delta)` if it gets the step's changes.
+fn step_output_type(
+    paused: bool,
+    silent_bootstrap: bool,
+    created_in_transaction: bool,
+    snapshot_pending: bool,
+) -> Option<OutputBatchType> {
+    // A paused endpoint drops this step's output on the floor.
+    // The empty entry marks it processed all the same: the endpoint
+    // owes the pipeline nothing once it has discarded the batch.
+    //
+    // An endpoint that still owes its initial snapshot keeps owing
+    // it: dropping the snapshot would leave the endpoint with no
+    // way to ever learn the state it is supposed to start from, so
+    // the snapshot waits here until the endpoint is started.
+    //
+    // The transaction that creates an endpoint might lack some workers'
+    // rows for it; see `OutputEndpointDescr::created_during_transaction_number`.
+    if paused || silent_bootstrap || created_in_transaction {
+        return None;
+    }
+
+    // The connector was configured with `send_snapshot: true` and has
+    // not yet delivered its initial snapshot. Deliver the snapshot and
+    // skip the normal delta path.
+    if snapshot_pending {
+        Some(OutputBatchType::Snapshot)
+    } else {
+        Some(OutputBatchType::Delta)
     }
 }
 

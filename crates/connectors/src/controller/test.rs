@@ -14922,3 +14922,52 @@ pub fn exactly_once_controller_ignores_output_buffer(engine: &dyn PipelineTestEn
     );
     controller.stop().unwrap();
 }
+
+// Tests for the decision of what an output endpoint gets for a step.
+#[cfg(test)]
+mod step_output_tests {
+    use super::super::step_output_type;
+    use feldera_adapterlib::transport::OutputBatchType::{Delta, Snapshot};
+
+    /// What an endpoint gets for a step follows from its state by the first
+    /// rule that holds: paused, silent bootstrap, new endpoint, snapshot,
+    /// and the changes otherwise.
+    #[test]
+    fn the_first_rule_that_holds_decides() {
+        // Paused, silent bootstrap, created in the transaction, snapshot
+        // pending, and what the endpoint gets.
+        let cases = [
+            (false, false, false, false, Some(Delta)),
+            (false, false, false, true, Some(Snapshot)),
+            (false, false, true, false, None),
+            (false, false, true, true, None),
+            (false, true, false, false, None),
+            (false, true, false, true, None),
+            (false, true, true, false, None),
+            (false, true, true, true, None),
+            (true, false, false, false, None),
+            (true, false, false, true, None),
+            (true, false, true, false, None),
+            (true, false, true, true, None),
+            (true, true, false, false, None),
+            (true, true, false, true, None),
+            (true, true, true, false, None),
+            (true, true, true, true, None),
+        ];
+        for (paused, silent_bootstrap, created_in_transaction, snapshot_pending, expected) in cases
+        {
+            assert_eq!(
+                step_output_type(
+                    paused,
+                    silent_bootstrap,
+                    created_in_transaction,
+                    snapshot_pending
+                ),
+                expected,
+                "paused {paused}, silent bootstrap {silent_bootstrap}, \
+                 created in transaction {created_in_transaction}, \
+                 snapshot pending {snapshot_pending}"
+            );
+        }
+    }
+}
