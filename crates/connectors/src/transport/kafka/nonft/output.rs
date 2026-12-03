@@ -137,9 +137,11 @@ impl KafkaOutputContext {
                 // one fact that the pipeline is stopping.
                 self.metrics.delivery_errors.fetch_add(1, Ordering::Relaxed);
                 debug!(
-                    "a record queued for topic '{}' was purged at shutdown: {}",
-                    self.redactor.redact(&self.topic),
-                    self.redactor.redact(&error.to_string())
+                    "{}",
+                    self.redactor.redact(&format!(
+                        "a record queued for topic '{}' was purged at shutdown: {error}",
+                        self.topic
+                    ))
                 );
                 return;
             }
@@ -202,8 +204,7 @@ impl ClientContext for KafkaOutputContext {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: rdkafka::config::RDKafkaLogLevel, fac: &str, log_message: &str) {
-        self.deferred_logging
-            .log(level, fac, &self.redactor.redact(log_message));
+        self.deferred_logging.log(level, fac, log_message);
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
@@ -215,10 +216,12 @@ impl ClientContext for KafkaOutputContext {
             // delivery-age monitor reports a sustained outage; an output
             // error would incorrectly imply that records were lost. Log it,
             // so the log says why the pipeline stalled.
-            let _guard = span(&self.redactor.redact(&self.topic));
+            let _guard = span(&self.topic);
             warn!(
-                "Kafka producer lost its broker connection and is reconnecting: {error}; {}",
-                self.redactor.redact(reason)
+                "{}",
+                self.redactor.redact(&format!(
+                    "Kafka producer lost its broker connection and is reconnecting: {error}; {reason}"
+                ))
             );
             return;
         }
@@ -253,7 +256,7 @@ impl ClientContext for KafkaOutputContext {
     }
 
     fn stats(&self, statistics: rdkafka::Statistics) {
-        let _guard = span(&self.redactor.redact(&self.topic));
+        let _guard = span(&self.topic);
         self.metrics.update_from_statistics(&statistics);
         self.memory_use_reporter
             .lock()
