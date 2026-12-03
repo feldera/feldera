@@ -396,7 +396,9 @@ public class PropagateEmptySources extends CircuitCloneVisitor {
             DBSPClosureExpression function = closure.call(
                     var.field(0).deref().applyCloneIfNeeded().borrow(),
                     var.field(1).deref().applyCloneIfNeeded().borrow(),
-                    closure.parameters[2].getType().deref().none().borrow()).closure(var);
+                    closure.parameters[2].getType().deref().none().borrow())
+                    .reduce(this.compiler())
+                    .closure(var);
             DBSPMapOperator map = new DBSPMapOperator(operator.getRelNode(), function, left);
             this.map(operator, map);
             return;
