@@ -70,9 +70,12 @@ public class CompilerCircuitStream extends CompilerCircuit {
     }
 
     /** Replaces the circuit with the copy obtained by serializing it to JSON and decoding
-     * the JSON back, so the Rust code is generated from the decoded circuit. */
+     * the JSON back, so the Rust code is generated from the decoded circuit, and so is the
+     * Gen-2 engine's circuit. */
     public CompilerCircuitStream setRoundTripThroughJson() {
+        boolean lowered = this.gen2Circuit != this.circuit;
         this.circuit = new TestSerialize(this.compiler).apply(this.circuit);
+        this.gen2Circuit = lowered ? new TestSerialize(this.compiler).apply(this.gen2Circuit) : this.circuit;
         return this;
     }
 

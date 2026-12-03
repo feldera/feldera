@@ -14,6 +14,10 @@ import org.dbsp.sqlCompiler.compiler.backend.Gen2JsonVisitor;
 import org.dbsp.sqlCompiler.compiler.backend.ToJsonOuterVisitor;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.RelColumnMetadata;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitOptimizer;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitTransform;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.Conditional;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.Gen2Lowering;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.util.ExplicitShuffle;
 import org.dbsp.util.IdShuffle;
@@ -36,6 +40,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /** Runs test cases on the Gen-2 engine instead of compiling to Rust. */
 public final class Gen2Runner {
@@ -91,19 +96,77 @@ public final class Gen2Runner {
             options.ioOptions.gen2 = true;
     }
 
+    /** A program's circuit as its test inspects it and as the Gen-2 engine runs it.
+     *
+     * @param inspected The circuit before {@link Gen2Lowering}, the optimizer's last pass,
+     *                  which the tests inspect as they inspect a circuit for the static engine.
+     * @param engine    The circuit that the engine runs: lowered when the runner compiles for
+     *                  the engine, otherwise {@code inspected}. */
+    record Compiled(DBSPCircuit inspected, DBSPCircuit engine) {}
+
+    /** Records the circuit that it is applied to, and returns the circuit unchanged. */
+    private static final class Recorder implements CircuitTransform {
+        @Nullable
+        DBSPCircuit circuit;
+
+        @Override
+        public DBSPCircuit apply(DBSPCircuit circuit) {
+            this.circuit = circuit;
+            return circuit;
+        }
+
+        @Override
+        public String getName() {
+            return "Recorder";
+        }
+    }
+
     /** Compiles the program.  When the runner is enabled the circuit is incremental, as the
-     * platform compiles it, and the options stay as the test set them. */
+     * platform compiles it, and the options stay as the test set them.
+     *
+     * @return The circuit as the test inspects it and as the engine runs it, or null when the
+     *         compiler reports errors. */
     @Nullable
-    static DBSPCircuit getFinalCircuit(DBSPCompiler compiler) {
+    static Compiled compile(DBSPCompiler compiler) {
+        if (!isEnabled() || !compiler.options.ioOptions.gen2) {
+            DBSPCircuit circuit = compiler.getFinalCircuit(false);
+            return circuit == null ? null : new Compiled(circuit, circuit);
+        }
         CompilerOptions.Language language = compiler.options.languageOptions;
         boolean isIncrementalTest = language.incrementalize;
-        if (isEnabled() && compiler.options.ioOptions.gen2)
-            language.incrementalize = true;
+        language.incrementalize = true;
+        Consumer<CircuitOptimizer> testHook = compiler.optimizerHook;
+        Recorder beforeLowering = new Recorder();
+        compiler.optimizerHook = optimizer -> {
+            if (testHook != null)
+                testHook.accept(optimizer);
+            insertBeforeLowering(optimizer, beforeLowering);
+        };
         try {
-            return compiler.getFinalCircuit(false);
+            DBSPCircuit lowered = compiler.getFinalCircuit(false);
+            if (lowered == null)
+                return null;
+            // A compiler that does not optimize, such as one that reads its input circuit,
+            // does not lower either.
+            DBSPCircuit inspected = beforeLowering.circuit != null ? beforeLowering.circuit : lowered;
+            return new Compiled(inspected, lowered);
         } finally {
+            compiler.optimizerHook = testHook;
             language.incrementalize = isIncrementalTest;
         }
+    }
+
+    /** Inserts {@code pass} right before the optimizer's {@link Gen2Lowering}, after every pass
+     * that a test inserts. */
+    private static void insertBeforeLowering(CircuitOptimizer optimizer, CircuitTransform pass) {
+        for (int index = 0; index < optimizer.passes.size(); index++) {
+            if (optimizer.passes.get(index) instanceof Conditional conditional
+                    && conditional.transform instanceof Gen2Lowering) {
+                optimizer.passes.add(index, pass);
+                return;
+            }
+        }
+        throw new IllegalStateException("The optimizer has no Gen2Lowering pass");
     }
 
     /** Runs {@code testCase} on the Gen-2 engine.
@@ -113,7 +176,7 @@ public final class Gen2Runner {
         DBSPCompiler compiler = testCase.ccs.compiler;
         if (!compiler.options.ioOptions.gen2)
             throw new IllegalStateException("The test builds its own compiler without the Gen-2 options");
-        DBSPCircuit circuit = testCase.ccs.circuit;
+        DBSPCircuit circuit = testCase.ccs.gen2Circuit;
         if (!circuit.incremental)
             throw new IllegalStateException("The test compiles its circuit without BaseSQLTests.getCircuit");
         List<IInputOperator> sources = new ArrayList<>(circuit.sourceOperators.values());
@@ -347,10 +410,10 @@ public final class Gen2Runner {
      * as written: parsing it would round decimals that do not fit a double. */
     private static String programIr(CompilerCircuitStream ccs) throws IOException {
         StringBuilder dataflow = new StringBuilder();
-        ccs.compiler.getDataflow(dataflow, ccs.circuit);
+        ccs.compiler.getDataflow(dataflow, ccs.gen2Circuit);
         JsonNode mir = MAPPER.readTree(dataflow.toString()).get("mir");
         ToJsonOuterVisitor visitor = Gen2JsonVisitor.create(ccs.compiler, 1);
-        visitor.apply(ccs.circuit);
+        visitor.apply(ccs.gen2Circuit);
         return "{\"mir\":" + mir + ",\"program_schema\":" + ccs.compiler.metadata.asJson()
                 + ",\"circuit_ir\":" + visitor.getJsonString() + "}";
     }

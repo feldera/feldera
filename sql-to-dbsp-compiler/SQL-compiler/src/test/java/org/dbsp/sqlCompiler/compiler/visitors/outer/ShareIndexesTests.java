@@ -225,7 +225,7 @@ public class ShareIndexesTests extends StreamingTestBase {
         DBSPCompiler compiler = this.testCompiler();
         ConsumerInputs inputs = recordAfterSharing(compiler);
         compiler.submitStatementsForCompilation(TABLES + TABLE2 + viewDefinitions);
-        DBSPCircuit circuit = compiler.getFinalCircuit(false);
+        DBSPCircuit circuit = getCircuit(compiler);
         Assert.assertNotNull(circuit);
         Assert.assertTrue("The optimizer did not reach ShareIndexes", inputs.ran);
         return new Sharing(inputs, atEnd(compiler, circuit));
@@ -448,7 +448,7 @@ public class ShareIndexesTests extends StreamingTestBase {
                 CREATE TABLE S(k INT NOT NULL, b INT);
                 CREATE MATERIALIZED VIEW A AS SELECT k, SUM(d) AS sd, SUM(d * 2) AS sd2 FROM T GROUP BY k;
                 CREATE VIEW J AS SELECT A.sd, S.b FROM A JOIN S ON A.k = S.k;""");
-        DBSPCircuit circuit = compiler.getFinalCircuit(false);
+        DBSPCircuit circuit = getCircuit(compiler);
         Assert.assertNotNull(circuit);
         Assert.assertEquals(List.of("DBSPMapIndexOperator"), joinInputsBefore);
         DBSPJoinBaseOperator join = only(circuit, DBSPJoinBaseOperator.class);

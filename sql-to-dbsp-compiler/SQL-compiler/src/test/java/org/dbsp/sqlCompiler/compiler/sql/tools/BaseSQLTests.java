@@ -487,13 +487,21 @@ public class BaseSQLTests {
         return new DBSPCompiler(options);
     }
 
+    /** Compiles the program, and returns the circuit that the test inspects; see
+     * {@link Gen2Runner#compile}. */
     public static DBSPCircuit getCircuit(DBSPCompiler compiler) {
-        DBSPCircuit circuit = Gen2Runner.getFinalCircuit(compiler);
-        if (circuit == null) {
+        return compile(compiler).inspected();
+    }
+
+    /** Compiles the program, as the test inspects it and as the Gen-2 engine runs it.
+     * @throws RuntimeException when the compiler reports errors. */
+    static Gen2Runner.Compiled compile(DBSPCompiler compiler) {
+        Gen2Runner.Compiled compiled = Gen2Runner.compile(compiler);
+        if (compiled == null) {
             compiler.showErrors(System.err);
             throw new RuntimeException("No circuit produced");
         }
-        return circuit;
+        return compiled;
     }
 
     protected InputOutputChangeStream streamWithEmptyChanges() {

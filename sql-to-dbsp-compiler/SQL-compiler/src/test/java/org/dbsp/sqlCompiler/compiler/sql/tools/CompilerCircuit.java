@@ -18,10 +18,15 @@ public class CompilerCircuit {
     public final DBSPCompiler compiler;
     // May be mutated by some JSON deserialization tests
     DBSPCircuit circuit;
+    /** The circuit that the Gen-2 engine runs: {@link #circuit} lowered when the test runs on
+     * the engine, otherwise {@link #circuit}. */
+    DBSPCircuit gen2Circuit;
 
     public CompilerCircuit(DBSPCompiler compiler) {
         this.compiler = compiler;
-        this.circuit = BaseSQLTests.getCircuit(compiler);
+        Gen2Runner.Compiled compiled = BaseSQLTests.compile(compiler);
+        this.circuit = compiled.inspected();
+        this.gen2Circuit = compiled.engine();
     }
 
     public void showErrors() {
