@@ -30,6 +30,7 @@ const baseProps = () => ({
 })
 
 const saveButton = () => page.getByRole('button', { name: 'Save' })
+const cancelButton = () => page.getByTestId('btn-dialog-cancel')
 const savedMessage = () => page.getByTestId('box-dialog-saved')
 
 /** Puts the cursor in the runtime config editor. */
@@ -84,7 +85,18 @@ describe('MultiJSONDialog.svelte', () => {
     it('drops Save and shows a Close button when onSave is omitted', async () => {
       render(MultiJSONDialog, baseProps())
       await expect.element(saveButton()).not.toBeInTheDocument()
-      await expect.element(page.getByTestId('btn-dialog-cancel')).toHaveTextContent('Close')
+      await expect.element(cancelButton()).toHaveTextContent('Close')
+    })
+  })
+
+  describe('Cancel button label', () => {
+    it('says Close without changes and Cancel with changes', async () => {
+      renderSavingDialog()
+      await expect.element(cancelButton()).toHaveTextContent('Close')
+      await changeValue()
+      await expect.element(cancelButton()).toHaveTextContent('Cancel')
+      await pressCtrlS()
+      await expect.element(cancelButton()).toHaveTextContent('Close')
     })
   })
 
@@ -148,6 +160,18 @@ describe('MultiJSONDialog.svelte', () => {
         runtimeConfig: '{\n  "a": 12\n}',
         programConfig: '{}'
       })
+    })
+
+    it('closes the dialog when the refreshed values have a different format', async () => {
+      const globalDialog = useGlobalDialog()
+      globalDialog.dialog = (() => {}) as any
+      const onSave = vi.fn(async () => {
+        await dialog.rerender({ values: { runtimeConfig: '{"a": 12}', programConfig: '{}' } })
+      })
+      const dialog = render(MultiJSONDialog, { ...baseProps(), onSave })
+      await changeValue()
+      await saveButton().click()
+      await expect.poll(() => globalDialog.dialog).toBeNull()
     })
 
     it('keeps the dialog open and the edits typed during the save', async () => {
@@ -256,6 +280,18 @@ describe('MultiJSONDialog.svelte', () => {
       await expect.element(saveButton()).toBeEnabled()
       await expect.element(savedMessage()).not.toBeInTheDocument()
       expect(globalDialog.dialog).toBe(openDialog)
+    })
+
+    it('keeps the edits of a failed save when the values refresh', async () => {
+      const onSave = vi.fn(async () => {
+        throw new Error('save failed')
+      })
+      const dialog = render(MultiJSONDialog, { ...baseProps(), onSave })
+      await changeValue()
+      await pressCtrlS()
+      expect(onSave).toHaveBeenCalledOnce()
+      await dialog.rerender({ values: { runtimeConfig: '{"a": 5}', programConfig: '{}' } })
+      expect(runtimeEditorText()).toBe('{\n  "a": 12\n}')
     })
 
     it('does not save without changes', async () => {
