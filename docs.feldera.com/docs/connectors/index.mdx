@@ -208,9 +208,10 @@ The following attributes are common to all connectors:
 
 ### Distributed connectors
 
-In a multihost pipeline, the [`distributed`](#distributed) attribute
-divides the work of one connector among the hosts.  This table shows the
-connectors that support it:
+All connectors work in a multihost pipeline.  By default, a connector runs
+on one host.  The [`distributed`](#distributed) attribute divides the work
+of one connector among the hosts.  This table shows the connectors that
+support it:
 
 | Connector | Direction | Supports `distributed` | How the hosts divide the work |
 |-----------|-----------|------------------------|-------------------------------|
