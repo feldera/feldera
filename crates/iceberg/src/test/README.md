@@ -119,6 +119,13 @@ create the namespace `FELDERA_ICEBERG_NAMESPACE` (default `follow_ns`) if it doe
 
 * `cargo test --features="iceberg-tests-follow" --test connector_suites -- test::iceberg::rest_output`
 
+`unity_output_round_trip` does the same against the Iceberg REST catalog of Databricks Unity
+Catalog, with credentials that the catalog vends. It writes a new table in
+`feldera_experimental.iceberg_sink_test` and drops it at the end. It skips unless
+`DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN` and `DELTA_TABLE_TEST_UNITY_HOST` are set:
+
+* `cargo test --features="iceberg-tests-unity" --test connector_suites -- test::iceberg::unity_output`
+
 Do not check these tables with PyIceberg: up to version 0.12 it cannot read the manifest
 files that `iceberg-rust` writes. Spark and DuckDB can.
 

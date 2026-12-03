@@ -96,6 +96,9 @@ iceberg-tests-s3tables = []
 # Follow-mode tests. Need a REST catalog and an S3 store both the writer
 # (pyiceberg) and the connector can reach. See crates/iceberg/src/test/README.md.
 iceberg-tests-follow = []
+# Output tests against the Iceberg REST catalog of Databricks Unity Catalog.
+# Skipped unless DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN and DELTA_TABLE_TEST_UNITY_HOST are set.
+iceberg-tests-unity = []
 fips = ["rustls/fips", "aws-lc-rs/fips"]
 bench-mode = []
 with-postgres-cdc = ["etl"]

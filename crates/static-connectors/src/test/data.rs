@@ -1283,6 +1283,122 @@ deserialize_table_record!(IcebergSparkTestStruct["IcebergSparkTestStruct", SqlVa
     (string_struct_map, "string_struct_map", false, BTreeMap<String, TestStruct>, |_| None)
 });
 
+/// [`TestStruct`] with nullable fields: Unity Catalog refuses NOT NULL fields in a struct in
+/// an array or a map value.
+#[derive(
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+    Clone,
+    Hash,
+    SizeOf,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    IsNone,
+    OrdRepr,
+)]
+#[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
+pub struct NullableTestStruct {
+    pub id: Option<u32>,
+    pub b: Option<bool>,
+    pub i: Option<i64>,
+    pub s: Option<String>,
+}
+
+deserialize_without_context!(NullableTestStruct);
+
+serialize_struct!(NullableTestStruct()[4]{
+    id["id"]: Option<u32>,
+    b["b"]: Option<bool>,
+    i["i"]: Option<i64>,
+    s["s"]: Option<String>
+});
+
+/// The rows of `unity_relation`. `engine.rs` serves the relation with this type.
+#[derive(
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    Clone,
+    Hash,
+    SizeOf,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    IsNone,
+    OrdRepr,
+)]
+#[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
+pub struct IcebergUnityTestStruct {
+    pub b: bool,
+    pub i: i32,
+    pub l: i64,
+    pub r: F32,
+    pub d: F64,
+    pub dec: SqlDecimal<10, 3>,
+    pub dt: Date,
+    pub ts: Timestamp,
+    pub s: String,
+    pub varbin: ByteArray,
+    pub tstz: TimestampTz,
+    pub string_array: Vec<String>,
+    pub struct1: TestStruct,
+    pub struct_array: Vec<NullableTestStruct>,
+    pub string_string_map: BTreeMap<String, String>,
+    pub string_struct_map: BTreeMap<String, NullableTestStruct>,
+    pub ni: Option<i64>,
+}
+
+serialize_table_record!(IcebergUnityTestStruct[17]{
+    b["b"]: bool,
+    i["i"]: i32,
+    l["l"]: i64,
+    r["r"]: F32,
+    d["d"]: F64,
+    dec["dec"]: SqlDecimal,
+    dt["dt"]: Date,
+    ts["ts"]: Timestamp,
+    s["s"]: String,
+    varbin["varbin"]: ByteArray,
+    tstz["tstz"]: TimestampTz,
+    string_array["string_array"]: Vec<String>,
+    struct1["struct1"]: TestStruct,
+    struct_array["struct_array"]: Vec<NullableTestStruct>,
+    string_string_map["string_string_map"]: BTreeMap<String, String>,
+    string_struct_map["string_struct_map"]: BTreeMap<String, NullableTestStruct>,
+    ni["ni"]: Option<i64>
+});
+
+deserialize_table_record!(IcebergUnityTestStruct["IcebergUnityTestStruct", SqlVariant, 17] {
+    (b, "b", false, bool, |_| None),
+    (i, "i", false, i32, |_| None),
+    (l, "l", false, i64, |_| None),
+    (r, "r", false, F32, |_| None),
+    (d, "d", false, F64, |_| None),
+    (dec, "dec", false, SqlDecimal<10, 3>, |_| None),
+    (dt, "dt", false, Date, |_| None),
+    (ts, "ts", false, Timestamp, |_| None),
+    (s, "s", false, String, |_| None),
+    (varbin, "varbin", false, ByteArray, |_| None),
+    (tstz, "tstz", false, TimestampTz, |_| None),
+    (string_array, "string_array", false, Vec<String>, |_| None),
+    (struct1, "struct1", false, TestStruct, |_| None),
+    (struct_array, "struct_array", false, Vec<NullableTestStruct>, |_| None),
+    (string_string_map, "string_string_map", false, BTreeMap<String, String>, |_| None),
+    (string_struct_map, "string_struct_map", false, BTreeMap<String, NullableTestStruct>, |_| None),
+    (ni, "ni", true, Option<i64>, |_| Some(None))
+});
+
 /// Records in the Amazon S3 Tables integration-test table (`dev.test_table`).
 ///
 /// Mirrors the table created by the `s3tables` test-setup script:
