@@ -1225,6 +1225,14 @@ fn write_records_to_temp_file(data: &[Value]) -> NamedTempFile {
     temp_file
 }
 
+fn pg_file_input(path: &Path) -> Value {
+    json!({
+        "stream": "test_input1",
+        "transport": { "name": "file_input", "config": { "path": path } },
+        "format": { "name": "json", "config": { "update_format": "raw", "array": false } }
+    })
+}
+
 /// Pipeline that feeds the records in `path` to a postgres output connector
 /// writing to `table_name` through `threads` connections.
 ///
@@ -1241,11 +1249,7 @@ fn pg_output_test_config(
       "name": "test",
       "workers": 4,
       "inputs": {
-        "ins": {
-          "stream": "test_input1",
-          "transport": { "name": "file_input", "config": { "path": path } },
-          "format": { "name": "json", "config": { "update_format": "raw", "array": false } }
-        }
+        "ins": pg_file_input(path)
       },
       "outputs": {
         "test_output1": {
@@ -1701,6 +1705,13 @@ enum PoolerFault {
     /// runs in a transaction, so the server has run a part of the batch
     /// before. This fault ends one session and then clears itself.
     ServerCrash,
+    /// As `ServerCrash`, and then the fault becomes `MissingTable`, so the
+    /// worker connects again while the table is not there.
+    ServerCrashThenMissingTable,
+    /// The table is not there, as when it was renamed. The server rejects the
+    /// next statement to prepare with an error that cannot go away (SQLSTATE
+    /// `42P01`), and the session stays open. This fault then clears itself.
+    MissingTable,
     /// The server ends the session at the next statement that runs in a
     /// transaction, with an error of its own that is not a connection error:
     /// the idle-in-transaction timeout (SQLSTATE 25P03). This fault ends one
@@ -1764,6 +1775,8 @@ struct PoolerCounts {
     cancelled_writes: AtomicUsize,
     /// Statements to prepare that waited for a locked table.
     cancelled_prepares: AtomicUsize,
+    /// Parse messages that the proxy sends to the server.
+    forwarded_prepares: AtomicUsize,
     /// Logins that the pooler refused.
     refused_logins: AtomicUsize,
 }
@@ -1951,6 +1964,9 @@ impl FaultyPooler {
 
             server.write_all(&header)?;
             server.write_all(&body)?;
+            if header[0] == b'P' {
+                counts.forwarded_prepares.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1992,6 +2008,10 @@ impl FaultyPooler {
             (PoolerFault::LockedTable, b'P') => {
                 counts.cancelled_prepares.fetch_add(1, Ordering::Relaxed);
                 return Some(CANCELLED);
+            }
+            (PoolerFault::MissingTable, b'P') => {
+                *fault = PoolerFault::None;
+                return Some(("42P01", "relation does not exist"));
             }
             (PoolerFault::ReadOnlySession, b'B') => {
                 *fault = PoolerFault::None;
@@ -2091,6 +2111,10 @@ impl FaultyPooler {
             }
             (PoolerFault::ServerCrash, b'B') if session.statements == 2 => {
                 *fault = PoolerFault::None;
+                (&counts.statements, SERVER_CRASH)
+            }
+            (PoolerFault::ServerCrashThenMissingTable, b'B') if session.statements == 2 => {
+                *fault = PoolerFault::MissingTable;
                 (&counts.statements, SERVER_CRASH)
             }
             (PoolerFault::SessionTimeout, b'B') => {
@@ -2571,6 +2595,71 @@ pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn Pipelin
         "the error must give the number of attempts and the cause: {fatal_error}"
     );
     assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
+}
+
+/// After a new session did not prepare the statements, for a cause that
+/// cannot go away, the connector drops the batch. The next batch must prepare
+/// the statements on a session of its own, and not use the statements of an
+/// old session.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn next_batch_writes_after_a_permanent_prepare_error(engine: &dyn PipelineTestEngine) {
+    let mut test = PoolerTest::new(engine, "test_pg_pooler_missing_table", 3000);
+    let counts = &test.pooler.counts;
+    let initial_prepares = counts.forwarded_prepares.load(Ordering::Relaxed);
+    test.pooler
+        .set_fault(PoolerFault::ServerCrashThenMissingTable);
+    test.controller.start();
+
+    wait(|| test.batch_processed(), 60_000).expect("the first batch did not finish");
+    let fatal_error = test
+        .controller
+        .status()
+        .output_status()
+        .values()
+        .next()
+        .expect("output endpoint")
+        .fatal_error()
+        .expect("the connector must report the failed prepare");
+    assert!(
+        fatal_error.contains("E42P01") && fatal_error.contains("error preparing statements"),
+        "{fatal_error}"
+    );
+    assert!(test.saw_error("rows were dropped", Some("pg_batch_end")));
+    assert_eq!(counts.statements.load(Ordering::Relaxed), 1);
+
+    let second_batch = [default_record(-2), default_record(-1)];
+    let input = write_records_to_temp_file(&second_batch);
+    let config = serde_json::from_value(pg_file_input(input.path())).unwrap();
+    test.controller
+        .connect_input("second_batch", &config, None)
+        .unwrap();
+    wait(
+        || {
+            pg_total_processed_input_records(&test.controller)
+                >= (test.records + second_batch.len()) as u64
+        },
+        60_000,
+    )
+    .expect("the second batch did not finish");
+    let _ = test.controller.stop();
+
+    let mut keys: Vec<i64> = test
+        .table
+        .query()
+        .iter()
+        .map(|row| row.get("bigint_"))
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [-2, -1],
+        "the table must contain only the second batch"
+    );
+    assert!(initial_prepares > 0);
+    assert_eq!(
+        counts.forwarded_prepares.load(Ordering::Relaxed),
+        2 * initial_prepares
+    );
 }
 
 /// A pooler that sends its errors with severity ERROR, and then closes the
