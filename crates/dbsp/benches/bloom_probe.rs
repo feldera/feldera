@@ -14,12 +14,12 @@
 //!
 //! ```text
 //! cargo bench -p dbsp --bench bloom_probe -- [--batches N] [--keys N]
-//!     [--probes N] [--rounds N] [--bloom-filter-eviction]
+//!     [--probes N] [--rounds N] [--adaptive-bloom-filter]
 //! ```
 //!
-//! `--bloom-filter-eviction` turns on Bloom filter eviction, so large filters
-//! take the code path that eviction needs.  Nothing is evicted, since the bench
-//! puts no pressure on memory.
+//! `--adaptive-bloom-filter` turns on adaptive Bloom filters, so large filters
+//! take the code path that eviction needs.  Nothing is evicted, since the
+//! bench puts no pressure on memory.
 
 use dbsp::circuit::{CircuitConfig, CircuitStorageConfig};
 use dbsp::dynamic::Erase;
@@ -42,7 +42,7 @@ struct Args {
     keys: u64,
     probes: u64,
     rounds: usize,
-    bloom_filter_eviction: bool,
+    adaptive_bloom_filter: bool,
 }
 
 impl Args {
@@ -52,7 +52,7 @@ impl Args {
             keys: 4_000_000,
             probes: 4_000_000,
             rounds: 7,
-            bloom_filter_eviction: false,
+            adaptive_bloom_filter: false,
         };
         let argv: Vec<String> = std::env::args().skip(1).collect();
         let mut i = 0;
@@ -66,7 +66,7 @@ impl Args {
                 "--keys" => args.keys = number(&mut i),
                 "--probes" => args.probes = number(&mut i),
                 "--rounds" => args.rounds = number(&mut i) as usize,
-                "--bloom-filter-eviction" => args.bloom_filter_eviction = true,
+                "--adaptive-bloom-filter" => args.adaptive_bloom_filter = true,
                 "--bench" => {}
                 other => panic!("unknown argument {other}"),
             }
@@ -109,7 +109,7 @@ fn batch(
 
 /// One worker with storage in `path`, so every batch is a file with a Bloom
 /// filter at a rate of 1e-4.
-fn circuit_config(path: &std::path::Path, bloom_filter_eviction: bool) -> CircuitConfig {
+fn circuit_config(path: &std::path::Path, adaptive_bloom_filter: bool) -> CircuitConfig {
     let storage = CircuitStorageConfig::for_config(
         StorageConfig {
             path: path.to_string_lossy().into_owned(),
@@ -125,7 +125,7 @@ fn circuit_config(path: &std::path::Path, bloom_filter_eviction: bool) -> Circui
     let mut config = CircuitConfig::with_workers(1).with_storage(Some(storage));
     config.dev_tweaks.enable_roaring = Some(false);
     config.dev_tweaks.bloom_false_positive_rate = Some(1e-4);
-    config.dev_tweaks.bloom_filter_eviction = Some(bloom_filter_eviction);
+    config.dev_tweaks.adaptive_bloom_filter = Some(adaptive_bloom_filter);
     config
 }
 
@@ -153,7 +153,7 @@ fn time_lookups(batches: &[Inner], args: &Args) -> (Vec<f64>, u64) {
 fn main() {
     let args = Args::parse();
     let temp = tempdir().expect("failed to create temp directory");
-    let config = circuit_config(temp.path(), args.bloom_filter_eviction);
+    let config = circuit_config(temp.path(), args.adaptive_bloom_filter);
 
     let handle = Runtime::run(config, move |_parker| {
         let factories = BatchReaderFactories::new::<u64, (), ZWeight>();

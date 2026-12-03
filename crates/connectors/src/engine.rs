@@ -481,6 +481,6 @@ pub struct RuntimeGauges {
     pub memory_pressure_epoch: u64,
 
     /// Max number of Bloom filter modules a large filter may keep, or `None`
-    /// when the experimental `bloom_filter_eviction` dev tweak is off.
+    /// when the experimental `adaptive_bloom_filter` dev tweak is off.
     pub bloom_filter_max_modules: Option<u32>,
 }

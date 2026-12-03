@@ -284,8 +284,9 @@ pub struct DevTweaks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_roaring: Option<bool>,
 
-    /// Experimental: drop Bloom filter modules at runtime under memory
-    /// pressure, and read them back from storage when pressure is low again.
+    /// Experimental adaptive Bloom filters: evict Bloom filter modules from
+    /// memory at runtime under memory pressure, and restore them from storage
+    /// when pressure is low again.
     ///
     /// Applies to filters of 64 KiB or more. Such a filter never keeps more
     /// modules than loading it from storage would keep, even at low pressure.
@@ -298,8 +299,15 @@ pub struct DevTweaks {
     /// Files on storage always keep every module.
     ///
     /// The default is `false`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bloom_filter_eviction: Option<bool>,
+    // Before release 0.395.0 this setting was `bloom_filter_eviction`. Some
+    // pipelines still set that name, so the alias accepts it. Serde rejects a
+    // config that sets both names with a "duplicate field" error, so neither
+    // name silently wins.
+    #[serde(
+        alias = "bloom_filter_eviction",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub adaptive_bloom_filter: Option<bool>,
 
     /// Maximum batch size in records for level 0 merges.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -511,8 +519,8 @@ impl DevTweaks {
         self.enable_roaring.unwrap_or(true)
     }
 
-    pub fn bloom_filter_eviction(&self) -> bool {
-        self.bloom_filter_eviction.unwrap_or(false)
+    pub fn adaptive_bloom_filter(&self) -> bool {
+        self.adaptive_bloom_filter.unwrap_or(false)
     }
 
     /// Rejects settings outside their valid range, naming the field, the
@@ -864,5 +872,12 @@ mod tests {
         assert!(enable(json!({})));
         assert!(enable(json!({"disable_auto_transaction": false})));
         assert!(!enable(json!({"disable_auto_transaction": true})));
+    }
+
+    #[test]
+    fn bloom_filter_eviction_is_an_alias() {
+        let dt =
+            serde_json::from_value::<DevTweaks>(json!({"bloom_filter_eviction": true})).unwrap();
+        assert!(dt.adaptive_bloom_filter());
     }
 }

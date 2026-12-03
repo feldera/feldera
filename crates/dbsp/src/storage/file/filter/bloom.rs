@@ -101,7 +101,7 @@ pub(crate) fn target_modules(
 /// - `layout` and `density`: the stored filter.
 /// - `rate`: the configured false positive rate.
 /// - `max_modules`: the module limit under memory pressure, or `None` when
-///   eviction is off.
+///   adaptive Bloom filters are off.
 ///
 /// # Returns
 ///

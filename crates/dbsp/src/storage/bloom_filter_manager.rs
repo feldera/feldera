@@ -1,7 +1,7 @@
 //! Manages how many modules each large Bloom filter keeps in memory.
 //!
-//! This is experimental and off unless the `bloom_filter_eviction` dev tweak
-//! is set. When it is on, every large Bloom filter that a batch takes over
+//! This is the experimental adaptive Bloom filters feature. It is off unless
+//! the `adaptive_bloom_filter` dev tweak is set. When it is on, every large Bloom filter that a batch takes over
 //! is enrolled here. The memory monitor calls [`BloomFilterManager::tick`]
 //! once a second:
 //!
@@ -232,7 +232,7 @@ impl BloomFilterManager {
         }
     }
 
-    /// Current module limit, or `None` when eviction is disabled.
+    /// Current module limit, or `None` when adaptive Bloom filters are disabled.
     pub(crate) fn max_modules(&self) -> Option<u32> {
         self.enabled
             .then(|| self.max_modules.load(Ordering::Relaxed))
@@ -243,7 +243,7 @@ impl BloomFilterManager {
     /// limit.
     ///
     /// Leaves the filter unmanaged, and free of the cost of eviction, when
-    /// eviction is disabled, when the filter cannot read its modules back from
+    /// adaptive Bloom filters are disabled, when the filter cannot read its modules back from
     /// storage, or when it is too small for [`is_evictable_size`] at the
     /// configured rate. The size at the configured rate counts, not the
     /// resident size, because a filter loaded under pressure holds fewer

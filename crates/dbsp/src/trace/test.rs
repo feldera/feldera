@@ -3645,9 +3645,9 @@ fn file_val_batch_filter_follows_the_rate() {
     );
 }
 
-/// With the experimental `bloom_filter_eviction` dev tweak on, high memory
-/// pressure drops one module from a large file batch's Bloom filter, and the
-/// filter then reads it back from the file. The batch finds every key
+/// With the experimental `adaptive_bloom_filter` dev tweak on, high memory
+/// pressure evicts one module from a large file batch's Bloom filter, and the
+/// filter then restores it from the file. The batch finds every key
 /// throughout.
 ///
 /// `rate` picks the block format: four modules at 1e-4 are written as a
@@ -3682,7 +3682,7 @@ fn assert_bloom_evicts_and_restores(rate: f64, keys: u64, modules: u32) {
         let mut config = CircuitConfig::with_workers(1)
             .with_temporary_storage(dir.path())
             .with_max_rss_bytes(Some(LIMIT));
-        config.dev_tweaks.bloom_filter_eviction = Some(true);
+        config.dev_tweaks.adaptive_bloom_filter = Some(true);
         config.dev_tweaks.enable_roaring = Some(false);
         set_false_positive_rate(&mut config, rate);
         run_in_circuit_with_storage_config(config, move || {
@@ -3772,7 +3772,7 @@ fn dropping_a_batch_with_a_bloom_filter_evicts_its_file() {
     let temp_dir = tempdir().expect("Can't create temp dir for storage");
     let mut config = mkconfig(temp_dir.path());
     config.dev_tweaks.eager_evict = Some(true);
-    config.dev_tweaks.bloom_filter_eviction = Some(true);
+    config.dev_tweaks.adaptive_bloom_filter = Some(true);
     config.dev_tweaks.enable_roaring = Some(false);
     run_in_circuit_with_storage_config(config, || {
         let cache = Runtime::buffer_cache().expect("a buffer cache");
