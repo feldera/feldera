@@ -197,24 +197,36 @@ The following attributes are common to all connectors:
 
   For an input connector, the connector runs on every host and each host
   reads a different part of its input.  When `false`, the connector runs on
-  one host, which reads all of its input.  Only the
-  [Kafka](/connectors/sources/kafka#distributed-connectors),
-  [Delta Lake](/connectors/sources/delta#distributed-connectors), and
-  [Iceberg](/connectors/sources/iceberg#distributed-connectors) input
-  connectors support this setting.
+  one host, which reads all of its input.
 
   For an output connector, the connector runs on every host and each host
   writes the part of the output on its own workers.  When `false`, the
-  connector runs on one host, which writes all of its output.  Only the null
-  output connector, the
-  [Delta Lake](/connectors/sinks/delta#distributed-connectors) output
-  connector with `mode` set to `append` and `update_mode` set to `cdc`, and
-  the [Kafka](/connectors/sinks/kafka#distributed-connectors) output
-  connector with an `index` and no `postprocessor`, support this setting.
-  On other output connectors, it has no effect.
+  connector runs on one host, which writes all of its output.
 
-  For other input connectors, a pipeline with `distributed` set to `true`
-  fails to start.
+  Only some connectors support this setting.  See
+  [Distributed connectors](#distributed-connectors).
+
+### Distributed connectors
+
+In a multihost pipeline, the [`distributed`](#distributed) attribute
+divides the work of one connector among the hosts.  This table shows the
+connectors that support it:
+
+| Connector | Direction | Supports `distributed` | How the hosts divide the work |
+|-----------|-----------|------------------------|-------------------------------|
+| [Kafka](/connectors/sources/kafka#distributed-connectors) | Input | Yes | Each host reads a subset of the topic's partitions. |
+| [Delta Lake](/connectors/sources/delta#distributed-connectors) | Input | Yes, except in `cdc` mode | Each host reads a subset of the snapshot's data files. |
+| [Iceberg](/connectors/sources/iceberg#distributed-connectors) | Input | Yes | Each host reads a subset of the snapshot's data files. |
+| [Delta Lake](/connectors/sinks/delta#distributed-connectors) | Output | Only with `mode: append` and `update_mode: cdc` | Each host writes the files for the output on its own workers. One host commits them. |
+| [Kafka](/connectors/sinks/kafka#distributed-connectors) | Output | Only with an `index` and no `postprocessor` | Each host writes the output on its own workers, divided by the index key. |
+| [Null](/connectors/sinks/null) | Output | Yes | Each host discards the output on its own workers. |
+| All other input connectors | Input | No | The pipeline fails to start. |
+| All other output connectors | Output | No | The setting has no effect. The connector runs on one host and logs a warning. |
+
+Each connector's page shows its limits.  For example, a distributed input
+connector does not support `synchronize_partitions` (Kafka) or
+`timestamp_column` (Delta Lake, Iceberg).  The pipeline and its multihost
+coordinator must both support distributed connectors.
 
 ### Soft deletes
 
