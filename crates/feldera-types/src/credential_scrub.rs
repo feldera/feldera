@@ -17,8 +17,10 @@
 //! back, and exports.
 
 use crate::json_strings::rewrite_json_strings;
+use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 /// Replacement for a password, a rejected option value, and for the rest
 /// of a text cut off at an unbounded credential.
@@ -98,6 +100,16 @@ fn hides_a_password_parameter(query: &str) -> bool {
     count(&String::from_utf8_lossy(&decoded)) > count(query)
 }
 
+/// Whitespace separates tokens except for the space inside a derived redaction marker.
+fn separates_tokens(text: &str, index: usize, c: char) -> bool {
+    static MARKER_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^ \$\{(?:secret:[\w-]+:[\w./:-]+|env:[A-Za-z_][A-Za-z0-9_]*)\}\]")
+            .expect("valid marker pattern")
+    });
+    c.is_whitespace()
+        && !(text[..index].ends_with("[REDACTED") && MARKER_TAIL.is_match(&text[index..]))
+}
+
 /// Replaces the userinfo password of every URL in `text`. A URL runs to the
 /// next whitespace; its last `@` ends the userinfo, so a password that holds
 /// `@`, `/`, `?` or a quote is covered whole. Whitespace does not prove that
@@ -119,8 +131,9 @@ fn redact_url_passwords(text: &str) -> Cow<'_, str> {
     while let Some(scheme_end) = rest.find("://") {
         let url_start = scheme_end + 3;
         let url_end = rest[url_start..]
-            .find(char::is_whitespace)
-            .map_or(rest.len(), |i| url_start + i);
+            .char_indices()
+            .find(|&(i, c)| separates_tokens(rest, url_start + i, c))
+            .map_or(rest.len(), |(i, _)| url_start + i);
         let url = &rest[url_start..url_end];
         let tail = rest[url_end..].split("://").next().unwrap_or_default();
         let authority = url.split(['/', '?', '#']).next().unwrap_or_default();
@@ -204,7 +217,7 @@ fn libpq_unquoted_value_len(value: &str) -> Option<usize> {
     while let Some((index, c)) = chars.next() {
         if c == '\\' {
             chars.next()?;
-        } else if c.is_whitespace() {
+        } else if separates_tokens(value, index, c) {
             return Some(index);
         }
     }
@@ -235,15 +248,18 @@ fn redact_password_parameters(text: &str) -> Cow<'_, str> {
         let value_start = text.len() - after_equals.trim_start().len();
         let value = &text[value_start..];
         // The token before the key tells a URL query from a keyword string.
-        let prefix = text[..key_start]
-            .rsplit(char::is_whitespace)
-            .next()
-            .unwrap_or_default();
+        let before_key = &text[..key_start];
+        let prefix_start = before_key
+            .char_indices()
+            .rfind(|&(i, c)| separates_tokens(before_key, i, c));
+        let prefix = &before_key[prefix_start.map_or(0, |(i, c)| i + c.len_utf8())..];
         let in_query = prefix.contains("://") && prefix.contains('?');
         let value_len = if in_query {
-            value
-                .find('&')
-                .filter(|end| !value[..*end].chars().any(char::is_whitespace))
+            value.find('&').filter(|end| {
+                !value[..*end]
+                    .char_indices()
+                    .any(|(i, c)| separates_tokens(value, i, c))
+            })
         } else {
             libpq_value_len(value)
         };
