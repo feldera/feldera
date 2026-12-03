@@ -3708,7 +3708,9 @@ pub fn dynamodb_output_reports_health_through_a_throttling_outage(engine: &dyn P
     let requests = requests(&server, BATCH_TARGET);
     assert!(requests.len() >= 6, "{}", requests.len());
     assert!(requests.iter().all(|request| item_count(request) == 1));
-    assert_eq!(transmitted_records(&controller), 2);
+    // The endpoint thread counts the records after the workers report health.
+    wait(|| transmitted_records(&controller) == 2, 60_000)
+        .expect("the controller did not count the two records");
     assert!(connector_metric(&*metrics, "dynamodb_output_retries_total") >= 4.0);
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_failed_items_total"),
