@@ -27,6 +27,11 @@ export const CODE_CHIP_HEIGHT = 16;
 export const BADGE_HEIGHT = 20;
 /** Corner radius of the code chip; the counter stays a pill. */
 export const CODE_RADIUS = 4;
+/** The font of the chip labels. An SVG image cannot use the web fonts of the page, so the label uses
+ *  a font of the system. The generic `monospace` resolves to different fonts on Linux systems, for
+ *  example DejaVu Sans Mono or WenQuanYi Zen Hei Mono, so the stack names a font for each system
+ *  first. Then a screenshot of a chip is the same on each Linux system with Liberation Mono. */
+const CHIP_FONT_FAMILY = "Menlo, Consolas, 'Liberation Mono', monospace";
 /** Advance width of one monospace glyph at `CHIP_FONT_SIZE`. Whatever monospace font the browser
  *  resolves, `textLength` pins the glyph run to exactly this per character. */
 const CHIP_GLYPH_WIDTH = CHIP_FONT_SIZE * 0.6;
@@ -156,7 +161,7 @@ const glyphRun = (
 ): string =>
     `<text x="${round(x)}" y="${round(baseline(height))}" textLength="${round(width)}"`
     + ` lengthAdjust="spacingAndGlyphs" fill="${DIAGRAM_PALETTES[theme].chipInk}"`
-    + ` font-family="monospace" font-size="${CHIP_FONT_SIZE}">${label}</text>`;
+    + ` font-family="${CHIP_FONT_FAMILY}" font-size="${CHIP_FONT_SIZE}">${label}</text>`;
 
 /** The `fd-network` icon of the web-console icon set, drawn as strokes on a 24px grid. */
 const NETWORK_ICON = '<rect x="9" y="2" width="6" height="6" rx="2"/>'
