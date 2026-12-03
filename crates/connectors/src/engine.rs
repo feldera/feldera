@@ -167,11 +167,13 @@ pub trait CircuitDriver {
     fn runtime_elapsed(&self) -> Duration;
 
     /// Starts a checkpoint of the circuit after `steps` steps and `processed_records`
-    /// records. The controller commits and publishes it on another thread.
+    /// records, as part of multihost checkpoint `multihost_uuid` if that is `Some`.
+    /// The controller commits and publishes it on another thread.
     fn prepare_checkpoint(
         &mut self,
         steps: u64,
         processed_records: u64,
+        multihost_uuid: Option<Uuid>,
     ) -> Result<Box<dyn CheckpointCommitter>, ControllerError>;
 
     /// Deletes the checkpoints that the pipeline no longer needs after it

@@ -11276,7 +11276,7 @@ pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
     // cause the checkpoint to stall in "Ready" state (only the
     // Coordination temporary error remains).
     let before_prepare = Utc::now();
-    controller.prepare_checkpoint();
+    controller.prepare_checkpoint(None);
 
     // Wait for the checkpoint coordination to reach Ready state.
     // In Ready state, only TemporarySuspendError::Coordination is blocking.
