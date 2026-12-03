@@ -36,9 +36,10 @@
 
 use crate::json_strings::rewrite_json_strings;
 use aho_corasick::{AhoCorasick, MatchKind};
+use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::sync::{PoisonError, RwLock, TryLockError};
+use std::sync::{LazyLock, PoisonError, RwLock, TryLockError};
 use url::Url;
 
 /// Shortest value the registry redacts, measured once the value is trimmed.
@@ -65,6 +66,8 @@ impl Replacement {
 struct Entries {
     values: Vec<String>,
     replacements: Vec<Replacement>,
+    /// All references and their markers, including those that share a value.
+    protected: Vec<String>,
     /// Finds candidate values, preferring the longest match at each position.
     automaton: Option<AhoCorasick>,
 }
@@ -91,6 +94,7 @@ impl SecretRedactor {
             entries: RwLock::new(Entries {
                 values: Vec::new(),
                 replacements: Vec::new(),
+                protected: Vec::new(),
                 automaton: None,
             }),
         }
@@ -148,6 +152,11 @@ impl SecretRedactor {
             if value.len() < MIN_REDACTED_LEN {
                 continue;
             }
+            if let Replacement::Reference(text) = &replacement
+                && !entries.protected.contains(text)
+            {
+                entries.protected.push(text.clone());
+            }
             if let Some(index) = entries
                 .values
                 .iter()
@@ -204,14 +213,42 @@ impl SecretRedactor {
         let Some(automaton) = &entries.automaton else {
             return Cow::Borrowed(text);
         };
+        // A reference or its derived marker can contain a registered value.
+        // Match the ${secret:<provider>:<identifier>} reference from secret_ref.rs
+        // or the [REDACTED <reference>] marker that register_value writes for a derived form.
+        static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+            let reference = r"\$\{secret:[\w-]+:[\w./:-]+\}";
+            Regex::new(&format!(r"\[REDACTED ({reference})\]|{reference}"))
+                .expect("valid reference pattern")
+        });
         let mut out = String::new();
         let mut last = 0;
         let mut search_from = 0;
+        let is_registered = |text: &str| entries.protected.iter().any(|r| r == text);
+        let references: Vec<_> = REFERENCE
+            .captures_iter(text)
+            .filter_map(|captures| {
+                // Check the full marker first, then the reference inside it.
+                captures
+                    .iter()
+                    .flatten()
+                    .find(|m| is_registered(m.as_str()))
+            })
+            .collect();
+        let mut remaining = references.as_slice();
         while let Some(found) = automaton.find(&text[search_from..]) {
             let start = search_from + found.start();
             let mut end = search_from + found.end();
             let mut pattern = found.pattern().as_usize();
-            if !at_token_boundary(text, start, end) {
+            remaining = &remaining[remaining.partition_point(|r| r.end() <= start)..];
+            let can_replace = |end: usize| {
+                // A larger credential can contain a complete reference.
+                let mut overlaps = remaining.iter().take_while(|r| r.start() < end);
+                overlaps.all(|r| {
+                    start <= r.start() && end >= r.end() && (start < r.start() || end > r.end())
+                }) && at_token_boundary(text, start, end)
+            };
+            if !can_replace(end) {
                 // A rejected longer pattern must not hide an eligible shorter
                 // credential at the same position or inside it.
                 let shorter = entries
@@ -220,7 +257,7 @@ impl SecretRedactor {
                     .enumerate()
                     .filter(|(_, value)| {
                         text[start..].starts_with(value.as_str())
-                            && at_token_boundary(text, start, start + value.len())
+                            && can_replace(start + value.len())
                     })
                     .max_by_key(|(_, value)| value.len());
                 if let Some((index, value)) = shorter {
@@ -322,6 +359,70 @@ mod tests {
     use serde_json::json;
 
     const REFERENCE: &str = "${secret:kubernetes:pg/uri}";
+
+    /// Repeated redaction keeps the reference from the first pass.
+    #[test]
+    fn a_reference_survives_repeated_redaction() {
+        let redactor = SecretRedactor::new();
+        let reference = "${secret:kubernetes:warehouse/password}";
+        redactor.register(reference, "warehouse");
+        let expected = format!("cannot open {reference} now");
+        let mut text = "cannot open warehouse now".to_owned();
+        for _ in 0..3 {
+            text = redactor.redact(&text).into_owned();
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn global_redaction_preserves_the_second_endpoints_reference() {
+        let first = SecretRedactor::new();
+        let second = SecretRedactor::new();
+        let global = SecretRedactor::new();
+        let first_reference = "${secret:kubernetes:a/key}";
+        let second_reference = "${secret:kubernetes:warehouse-pw/key}";
+        let value = "warehouse-pw";
+        for (endpoint, reference) in [(&first, first_reference), (&second, second_reference)] {
+            endpoint.register(reference, value);
+            global.register(reference, value);
+        }
+
+        let output = second.redact("cannot open warehouse-pw");
+        assert_eq!(output, format!("cannot open {second_reference}"));
+        assert_eq!(global.redact(&output), output);
+    }
+
+    #[test]
+    fn unregistered_references_do_not_hide_secret_values() {
+        let redactor = SecretRedactor::new();
+        let value = "hunter2-super-secret";
+        redactor.register("${secret:kubernetes:db/pw}", value);
+        for message in [
+            "bad ref ${secret:x:hunter2-super-secret} here",
+            "[REDACTED ${secret:a:hunter2-super-secret}]",
+        ] {
+            assert!(!redactor.redact(message).contains(value));
+        }
+    }
+
+    /// Bytes, JSON keys, and JSON values keep existing references and markers.
+    #[test]
+    fn existing_references_survive_redaction() {
+        let redactor = SecretRedactor::new();
+        redactor.register(REFERENCE, "warehouse");
+        let reference = "${secret:kubernetes:warehouse/password}";
+        redactor.register(reference, "another-password");
+        let credential = format!("https://example.test/?ref={reference}&token=private");
+        redactor.register_credential(&credential);
+        assert_eq!(redactor.redact(&credential), "[REDACTED]");
+        let text = format!("{reference} [REDACTED {reference}] warehouse");
+        let expected = format!("{reference} [REDACTED {reference}] {REFERENCE}");
+        assert_eq!(redactor.redact(&text), expected);
+        assert_eq!(redactor.redact_bytes(text.as_bytes()), expected.as_bytes());
+        let mut value = json!({&text: [&text]});
+        redactor.redact_json(&mut value);
+        assert_eq!(value, json!({&expected: [&expected]}));
+    }
 
     /// `{:?}` and percent-encoding glue an escape to the value: the escape
     /// is a boundary, not part of the token.
