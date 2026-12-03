@@ -10480,11 +10480,9 @@ impl ControllerInner {
                             endpoint_id,
                             output_buffer.buffered_processed_records,
                         );
-                        pending.settle(
-                            output_buffer
-                                .buffered_processed_records
-                                .total_processed_steps,
-                        );
+                        if let Some(processed) = processed_records {
+                            pending.settle(processed.total_processed_steps);
+                        }
                     }
                 } else {
                     // Skip empty batches: each transaction must open exactly one
@@ -11805,13 +11803,22 @@ impl OutputProbe {
     /// Reports an error from the endpoint, unless the pipeline is shutting
     /// down.  An endpoint that a shutdown cuts short fails its current
     /// batch, which is not an endpoint fault: see `push_batch_to_encoder`.
-    fn endpoint_error(&self, error: AnyError, tag: &str) {
+    fn endpoint_error(&self, error: AnyError, tag: &str, write_failed: bool) {
         if self.controller.shutdown_token().is_cancelled() {
             debug!(
                 "{}: endpoint gave up on the shutdown: {error}",
                 self.endpoint_name
             );
         } else {
+            if write_failed
+                && let Some(endpoint) = self
+                    .controller
+                    .status
+                    .output_status()
+                    .get(&self.endpoint_id)
+            {
+                endpoint.record_batch_error(true);
+            }
             self.controller.output_transport_error(
                 self.endpoint_id,
                 &self.endpoint_name,
@@ -11832,7 +11839,7 @@ impl OutputConsumer for OutputProbe {
         self.endpoint
             .batch_start(step, batch_type)
             .unwrap_or_else(|e| {
-                self.endpoint_error(e, "outprobe_batch_start");
+                self.endpoint_error(e, "outprobe_batch_start", false);
             })
     }
 
@@ -11850,7 +11857,7 @@ impl OutputConsumer for OutputProbe {
                     .output_buffer(self.endpoint_id, num_bytes, num_records);
             }
             Err(error) => {
-                self.endpoint_error(error, "outprobe_push_buf");
+                self.endpoint_error(error, "outprobe_push_buf", true);
             }
         }
     }
@@ -11872,14 +11879,14 @@ impl OutputConsumer for OutputProbe {
                     .output_buffer(self.endpoint_id, num_bytes, num_records);
             }
             Err(error) => {
-                self.endpoint_error(error, "outprobe_push_key");
+                self.endpoint_error(error, "outprobe_push_key", true);
             }
         }
     }
 
     fn batch_end(&mut self) {
         self.endpoint.batch_end().unwrap_or_else(|e| {
-            self.endpoint_error(e, "outprobe_batch_end");
+            self.endpoint_error(e, "outprobe_batch_end", true);
         })
     }
 
