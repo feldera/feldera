@@ -7078,16 +7078,14 @@ impl OutputEndpoint for FailFirstWrite {
     }
 }
 
-/// The step of the token of a request whose output the endpoint dropped is in
-/// `dropped_steps`, and the step of a request whose output it wrote is not.
-#[engine_test]
-pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine) {
+/// A controller for the `dropped_steps` cases, which steps only on request.
+fn dropped_steps_controller(engine: &dyn PipelineTestEngine) -> Controller {
     let config = serde_json::from_value(json!({
         "name": "test", "workers": 2, "clock_resolution_usecs": null,
         "min_batch_size_records": 1000, "max_buffering_delay_usecs": 3_600_000_000u64
     }))
     .unwrap();
-    let controller = engine
+    engine
         .controller(
             &TestCircuit::identity(relation()),
             &config,
@@ -7095,11 +7093,26 @@ pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine
                 assert_eq!(tag.as_deref(), Some("sink-test_write"), "{err}");
             }),
         )
-        .unwrap();
+        .unwrap()
+}
+
+/// Adds the output endpoint `sink`, which fails its first write. With
+/// `flush_records`, the endpoint has an output buffer of that size.
+fn add_failing_sink(
+    controller: &Controller,
+    send_snapshot: bool,
+    flush_records: Option<usize>,
+) -> Arc<Mutex<Vec<u8>>> {
     let written = Arc::new(Mutex::new(Vec::new()));
-    let output_config = serde_json::from_value(json!({
+    let mut output_config: OutputEndpointConfig = serde_json::from_value(json!({
         "stream": "test_output1", "transport": { "name": "null_output" }, "format": { "name": "csv" }
     })).unwrap();
+    output_config.connector_config.send_snapshot = send_snapshot;
+    if let Some(size) = flush_records {
+        let buffer = &mut output_config.connector_config.output_buffer_config;
+        buffer.enable_output_buffer = true;
+        buffer.max_output_buffer_size_records = size;
+    }
     controller
         .add_output_endpoint(
             "sink",
@@ -7111,6 +7124,15 @@ pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine
             None,
         )
         .unwrap();
+    written
+}
+
+/// The step of the token of a request whose output the endpoint dropped is in
+/// `dropped_steps`, and the step of a request whose output it wrote is not.
+#[engine_test]
+pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine) {
+    let controller = dropped_steps_controller(engine);
+    let written = add_failing_sink(&controller, false, None);
     controller.start();
     let request = |name, ids| {
         let token = ingress_rows(&controller, name, ids);
@@ -7135,6 +7157,71 @@ pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine
     };
     assert!(dropped(failed));
     assert!(!dropped(succeeded));
+    controller.stop().unwrap();
+}
+
+/// A dropped flush of the output buffer covers the steps of all the records
+/// in the flush.
+#[engine_test]
+pub fn dropped_buffer_flush_covers_both_requests(engine: &dyn PipelineTestEngine) {
+    let controller = dropped_steps_controller(engine);
+    add_failing_sink(&controller, false, Some(2));
+    controller.start();
+
+    let first = ingress_rows(&controller, "first", 1..2);
+    controller.request_step();
+    wait(
+        || output_endpoint_metrics(&controller, "sink").buffered_records == 1,
+        default_timeout_ms(),
+    )
+    .unwrap();
+    let first_step = controller.completion_status(&first).unwrap().unwrap();
+
+    let second = ingress_rows(&controller, "second", 2..3);
+    controller.request_step();
+    wait_for_completion(&controller, &second);
+    let second_step = controller.completion_status(&second).unwrap().unwrap();
+    assert!(first_step < second_step);
+    let status = controller.output_endpoint_status("sink").unwrap();
+    let [range] = status.dropped_steps.as_slice() else {
+        panic!("expected one dropped flush, got {:?}", status.dropped_steps);
+    };
+    assert!(
+        range.first_step <= first_step,
+        "flush starts at {}, first request is at {first_step}",
+        range.first_step
+    );
+    assert_eq!(range.last_step, second_step);
+    controller.stop().unwrap();
+}
+
+/// A dropped initial snapshot covers all the steps before it.
+#[engine_test]
+pub fn dropped_initial_snapshot_covers_an_earlier_request(engine: &dyn PipelineTestEngine) {
+    let controller = dropped_steps_controller(engine);
+    controller.start();
+    let first = ingress_rows(&controller, "first", 1..2);
+    controller.request_step();
+    wait_for_completion(&controller, &first);
+    let first_step = controller.completion_status(&first).unwrap().unwrap();
+
+    let second = ingress_rows(&controller, "second", 2..3);
+    controller.request_step();
+    wait_for_completion(&controller, &second);
+
+    add_failing_sink(&controller, true, None);
+    let status = || controller.output_endpoint_status("sink").unwrap();
+    wait(|| !status().dropped_steps.is_empty(), default_timeout_ms())
+        .expect("the connector did not report the failed snapshot");
+    let status = status();
+    let [range] = status.dropped_steps.as_slice() else {
+        panic!(
+            "expected one dropped snapshot, got {:?}",
+            status.dropped_steps
+        );
+    };
+    assert_eq!(range.first_step, 0);
+    assert!(first_step < range.last_step);
     controller.stop().unwrap();
 }
 
