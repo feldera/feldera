@@ -8,6 +8,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.CompactName;
 import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
@@ -677,6 +678,17 @@ public class PrimitivesTests extends SqlIoTest {
         Set<String> afterLowering = persistentIds(finalCircuit(compiler));
         Assert.assertFalse(beforeLowering.ids.isEmpty());
         Assert.assertTrue(afterLowering.containsAll(beforeLowering.ids));
+    }
+
+    /** The lowering copies the operator that garbage-collects the input of the aggregate of a
+     * SESSION, and the copy keeps the persistent id that the lowering checks. */
+    @Test
+    public void loweringKeepsPersistentIdsOfTraceRetention() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE t(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, k INT);
+                CREATE VIEW v AS SELECT * FROM
+                TABLE(SESSION(TABLE t, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));""");
+        Assert.assertFalse(all(circuit, DBSPIntegrateTraceRetainNValuesOperator.class).isEmpty());
     }
 
     static Set<String> integralIds(DBSPCircuit circuit) {
