@@ -414,8 +414,8 @@ struct RuntimeInner {
     /// Used to notify merger threads when memory pressure changes.
     memory_pressure_notify: Arc<Notify>,
 
-    /// Drops Bloom filter modules under memory pressure, when the
-    /// `bloom_filter_eviction` dev tweak enables it.
+    /// Evicts Bloom filter modules under memory pressure, when the
+    /// `adaptive_bloom_filter` dev tweak enables it.
     bloom_filter_manager: BloomFilterManager,
 
     storage: Option<RuntimeStorage>,
@@ -725,14 +725,14 @@ impl RuntimeInner {
         }
 
         let bloom_filter_manager = BloomFilterManager::new(
-            config.dev_tweaks.bloom_filter_eviction(),
+            config.dev_tweaks.adaptive_bloom_filter(),
             configured_bloom_false_positive_rate(
                 storage.as_ref().map(|storage| &storage.options),
                 &config.dev_tweaks,
             ),
         );
-        if config.dev_tweaks.bloom_filter_eviction() {
-            info!("dev_tweaks.bloom_filter_eviction enabled (experimental)");
+        if config.dev_tweaks.adaptive_bloom_filter() {
+            info!("dev_tweaks.adaptive_bloom_filter enabled (experimental)");
         }
 
         if config.dev_tweaks.streaming_exchange() {
@@ -1579,7 +1579,7 @@ impl Runtime {
     }
 
     /// Max number of Bloom filter modules a large filter may keep now, or
-    /// `None` when the `bloom_filter_eviction` dev tweak is off.
+    /// `None` when the `adaptive_bloom_filter` dev tweak is off.
     pub fn bloom_filter_max_modules(&self) -> Option<u32> {
         self.inner().bloom_filter_manager.max_modules()
     }

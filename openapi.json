@@ -10843,6 +10843,12 @@
             "nullable": true,
             "minimum": 0
           },
+          "adaptive_bloom_filter": {
+            "type": "boolean",
+            "description": "Experimental adaptive Bloom filters: evict Bloom filter modules from\nmemory at runtime under memory pressure, and restore them from storage\nwhen pressure is low again.\n\nApplies to filters of 64 KiB or more. Such a filter never keeps more\nmodules than loading it from storage would keep, even at low pressure.\nAt high memory pressure, these filters keep one module less, at most one\nstep every 10 seconds. The last module goes only at critical pressure,\nand no step is taken when freeing every module the step could free\nwould not end the pressure. After each 60 seconds of low\npressure, they may keep one module more, and read it back from storage,\nat most 16 MiB a second and never past the moderate pressure threshold.\nFiles on storage always keep every module.\n\nThe default is `false`.",
+            "default": null,
+            "nullable": true
+          },
           "adaptive_joins": {
             "type": "boolean",
             "description": "Enable adaptive joins.\n\nAdaptive joins dynamically change their partitioning policy to avoid skew.\n\nAdaptive joins are disabled by default.",
@@ -10882,12 +10888,6 @@
             "type": "number",
             "format": "double",
             "description": "False-positive rate for Bloom filters on batches on storage.\n\nDeprecated: use `storage.bloom_false_positive_rate` instead.",
-            "default": null,
-            "nullable": true
-          },
-          "bloom_filter_eviction": {
-            "type": "boolean",
-            "description": "Experimental: drop Bloom filter modules at runtime under memory\npressure, and read them back from storage when pressure is low again.\n\nApplies to filters of 64 KiB or more. Such a filter never keeps more\nmodules than loading it from storage would keep, even at low pressure.\nAt high memory pressure, these filters keep one module less, at most one\nstep every 10 seconds. The last module goes only at critical pressure,\nand no step is taken when freeing every module the step could free\nwould not end the pressure. After each 60 seconds of low\npressure, they may keep one module more, and read it back from storage,\nat most 16 MiB a second and never past the moderate pressure threshold.\nFiles on storage always keep every module.\n\nThe default is `false`.",
             "default": null,
             "nullable": true
           },
