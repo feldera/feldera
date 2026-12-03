@@ -80,6 +80,10 @@ Source edition can be found on github.
   trigger, a foreign key or a second unique index) hung the batch.  A reader
   can now see a part of a batch for longer.
 
+- Connectors: the metric `batch_records_written` of the PostgreSQL output
+  connector no longer keeps the records of an attempt that failed, when the
+  connector writes a batch again.
+
 - Checkpoint sync now removes old checkpoints of multihost pipelines from the
   bucket, with the same retention settings as for a single-host pipeline.
   Before, the checkpoints of a multihost pipeline stayed in the bucket
