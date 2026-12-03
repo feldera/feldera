@@ -176,7 +176,7 @@
                     <span out:fade={{ duration: 100 }}>{item.error.message}</span>
                   {/if}
                 </span>
-                {#if status?.fatal_error != null && item.error.message === status.fatal_error}
+                {#if item.error.fatal ?? (item.error.message === status?.fatal_error)}
                   <span class="fd fd-circle-x {errorTextClass}"></span>
                 {/if}
                 <span class="ml-auto">{formatServerTime(item.error.timestamp)}</span>
