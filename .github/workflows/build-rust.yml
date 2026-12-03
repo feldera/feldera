@@ -184,8 +184,9 @@ jobs:
             feldera_iceberg-* feldera_buffer_cache-* feldera_macros-* feldera_mtls-* \
             feldera_observability-* feldera_rest_api-* retry-* archived_ord-* \
             cli_auth-* cli_logs-* checkpoint_blocking_phase-* checkpoint_startup_usage-* \
-            checkpoint_sync-* circuit_wait_time-* fsync_placement-* panic_hook_chain-* \
-            runtime_version-* feldera_samply-* sltsqlvalue-* golden_writer-*
+            checkpoint_sync-* circuit_wait_time-* fsync_placement-* open_files-* \
+            panic_hook_chain-* runtime_version-* feldera_samply-* sltsqlvalue-* \
+            golden_writer-*
           place adapter-test-binaries test-adapters.yml \
             feldera_adapterlib-* dbsp_connectors-* static_connectors-* connector_suites-*
 

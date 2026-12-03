@@ -113,7 +113,7 @@ jobs:
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: |
           for t in ./build/checkpoint_blocking_phase-* ./build/checkpoint_startup_usage-* \
-            ./build/checkpoint_sync-* ./build/fsync_placement-* \
+            ./build/checkpoint_sync-* ./build/fsync_placement-* ./build/open_files-* \
             ./build/panic_hook_chain-* ./build/runtime_version-*; do
             "$t"
           done
