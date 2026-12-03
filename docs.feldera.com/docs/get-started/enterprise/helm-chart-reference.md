@@ -286,7 +286,7 @@ The coordinator and the hosts of a multihost pipeline connect to each other on p
 |------|-------|
 | The API server and the Kubernetes runner | 80 |
 | The pods of the same pipeline | 8080 and 9000 |
-| The rules in `pipeline.networkPolicy.extraIngress` | As the rules give |
+| The rules in `pipeline.networkPolicy.extraIngress` | The ports in each rule, or all ports if the rule lists none |
 
 The isolation needs a network plugin that enforces NetworkPolicy.
 
@@ -294,13 +294,20 @@ The policy does not limit egress. A network plugin that denies traffic by defaul
 
 The runner creates the policy when the pipeline starts and deletes it when the pipeline stops. For a pipeline that was already running, it creates or replaces the policy at its next check. This also applies a changed template, because a change to `pipeline.networkPolicy` restarts the runner.
 
-When a policy selects a pod, Kubernetes refuses each connection to that pod that no policy admits. So when you enable the policy, a client that connects to pipeline pods directly can no longer connect, unless `pipeline.networkPolicy.extraIngress` or another policy admits it.
+When a policy selects a pod, Kubernetes refuses each connection to that pod unless a policy admits it. So when you enable the policy, a client that connects to pipeline pods directly can no longer connect, unless `pipeline.networkPolicy.extraIngress` or another policy admits it.
 
 Kubernetes admits a connection if any policy admits it. If a static policy in the namespace admits all pipelines on ports 8080 and 9000, the pipelines are not isolated. To enable the policy and remove such a rule safely:
 
 1. In the same upgrade, add an `extraIngress` rule for each other client that connects to pipeline pods directly (see below), and set `pipeline.networkPolicy.enabled: true`.
 2. Make sure that every running pipeline has its policy: `kubectl get networkpolicy -l feldera.com/part-of=pipeline`.
 3. Remove the static rule. A multihost pipeline that does not have its policy cannot reach its own hosts after this step.
+
+If a policy blocks traffic that a pipeline needs, a multihost pipeline does not get past its start, or a client that connects to pipeline pods directly times out. To find the cause:
+
+1. Make sure that the pipeline has its policy: `kubectl get networkpolicy -l feldera.com/part-of=pipeline`.
+2. Compare the rules with the client that cannot connect: `kubectl describe networkpolicy pipeline-<pipeline UUID>`. Make sure that the labels and namespace of the client pod match a rule.
+3. Look for other policies that select the pipeline pods, for example a default deny policy: `kubectl get networkpolicy`.
+4. Read the logs of the network plugin. Many plugins can log the connections that they refuse.
 
 Add a rule to `pipeline.networkPolicy.extraIngress` for each other client that connects to pipeline pods directly, for example a client of `mtls.extraClientUris` or a metrics scraper. In these rules, the runner replaces `{id}` with `pipeline-<pipeline UUID>` and `{namespace}` with the namespace of the pipeline. Put these placeholders in quotes. Without quotes, YAML reads `{id}` as a map, and the runner does not start.
 
@@ -326,7 +333,7 @@ The runner ignores fields that it does not know. For example, a rule with `port:
 
 The policy finds the pipeline's pods by their label `feldera.com/pipeline-id`. A custom pipeline template (`kubernetesRunner.allowCustomPipelineTemplate`) must keep this label on its pods, with the value `{id}`.
 
-The runner deletes the policies only while `pipeline.networkPolicy.enabled` is `true`. Before you set it to `false`, stop all pipelines. If you do not, delete their policies yourself.
+The runner deletes a pipeline's policy when the pipeline stops, but only while `pipeline.networkPolicy.enabled` is `true`. Before you set it to `false`, stop all pipelines. If you do not, delete their policies yourself.
 
 ---
 
