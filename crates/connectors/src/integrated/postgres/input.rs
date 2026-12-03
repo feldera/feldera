@@ -587,6 +587,26 @@ mod tests {
         assert!(!text.contains("postgresql://"), "{text}");
     }
 
+    /// A TLS setup failure lists every cause and hides an endpoint secret
+    /// that a cause echoes.
+    #[test]
+    fn tls_failure_lists_all_causes_redacted() {
+        let location = "/nonexistent-feldera-tls/endpoint-only-key-path";
+        let redactor = SecretRedactor::new();
+        redactor.register("${secret:kubernetes:pg/keypath}", location);
+        let mut config = config(&failing_uri());
+        config.tls.ssl_ca_location = Some(location.to_string());
+        let text = TOKIO
+            .block_on(connect("pg_in", &config, &redactor))
+            .expect_err("TLS setup fails")
+            .message()
+            .to_string();
+        assert!(text.starts_with("failed to configure TLS: "), "{text}");
+        assert!(!text.contains(location), "{text}");
+        assert!(text.contains("${secret:kubernetes:pg/keypath}"), "{text}");
+        assert!(text.contains("No such file or directory"), "{text}");
+    }
+
     /// The error that `open()` returns names the endpoint and the reason.
     #[engine_test]
     pub fn reader_reports_the_connection_failure(engine: &dyn ConnectorTestEngine) {
