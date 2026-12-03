@@ -454,10 +454,11 @@ pub trait EngineRuntime: Send + Sync {
     /// transactions for the output connectors to read.
     ///
     /// With a source from the engine, the controller queues none of the circuit's output for
-    /// the connector, and the source alone decides what the connector sends: the controller
-    /// does not tell the source when the connector is paused, or that the connector asks for
-    /// an initial snapshot. The controller can drop a source that it never calls, if it fails
-    /// to add the connector.
+    /// the connector, and the source alone decides what the connector sends and when: the
+    /// controller applies none of the connector's output buffer settings, and does not tell the
+    /// source when the connector is paused. The controller refuses a connector that asks for an
+    /// initial snapshot, because the source sends none. The controller can drop a source that
+    /// it never calls, if it refuses or fails to add the connector.
     ///
     /// By default the engine supplies no source, and the controller queues the output of each
     /// step for the connector, from the handles of the connector's stream.

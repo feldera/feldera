@@ -8372,12 +8372,9 @@ struct EngineOutput {
     /// The engine's source.
     source: Box<dyn OutputSource>,
 
-    /// The kind and the progress of the batch that the endpoint is sending,
-    /// from [`OutputSource::next`] to [`OutputSource::delivered`].
-    in_flight: Option<(OutputBatchType, Option<ProcessedRecords>)>,
-
-    /// Records that the endpoint has sent its initial snapshot.
-    control: Arc<OutputEndpointControl>,
+    /// The progress of the batch that the endpoint is sending, from
+    /// [`OutputSource::next`] to [`OutputSource::delivered`].
+    in_flight: Option<ProcessedRecords>,
 
     /// The endpoint's statistics.
     status: Arc<ControllerStatus>,
@@ -8388,14 +8385,12 @@ impl EngineOutput {
     fn new(
         endpoint_id: EndpointId,
         source: Box<dyn OutputSource>,
-        control: Arc<OutputEndpointControl>,
         status: Arc<ControllerStatus>,
     ) -> Self {
         Self {
             endpoint_id,
             source,
             in_flight: None,
-            control,
             status,
         }
     }
@@ -8405,7 +8400,7 @@ impl OutputSource for EngineOutput {
     fn next(&mut self) -> NextOutput {
         let next = self.source.next();
         if let NextOutput::Batch(batch) = &next {
-            self.in_flight = Some((batch.batch_type, batch.processed_records));
+            self.in_flight = batch.processed_records;
         }
         next
     }
@@ -8414,13 +8409,7 @@ impl OutputSource for EngineOutput {
         // The engine's source first, so that the endpoint's progress never
         // runs ahead of what the source has recorded.
         self.source.delivered();
-        let Some((batch_type, processed_records)) = self.in_flight.take() else {
-            return;
-        };
-        if batch_type == OutputBatchType::Snapshot {
-            self.control.mark_snapshot_delivered();
-        }
-        if let Some(processed_records) = processed_records {
+        if let Some(processed_records) = self.in_flight.take() {
             self.status
                 .output_progress(self.endpoint_id, processed_records);
         }
@@ -10324,6 +10313,19 @@ impl ControllerInner {
                 "'send_snapshot: true' is not supported in a multihost pipeline",
             ));
         }
+        // The engine's source of an endpoint sends no initial snapshot.
+        let parker = Parker::new();
+        let engine_source = self.runtime.output_source(&OutputConnector {
+            endpoint_name,
+            stream: &canonical_identifier(&stream_name),
+            wake: parker.unparker().clone(),
+        });
+        if engine_source.is_some() && endpoint_config.connector_config.send_snapshot {
+            return Err(ControllerError::invalid_transport_configuration(
+                endpoint_name,
+                "'send_snapshot: true' is not supported by this pipeline's engine",
+            ));
+        }
         let endpoint_id = self.next_output_id.fetch_add(1, Ordering::AcqRel);
         let endpoint_name_str = endpoint_name.to_string();
 
@@ -10539,12 +10541,6 @@ impl ControllerInner {
             (endpoint.into_encoder(), command_handler)
         };
 
-        let parker = Parker::new();
-        let engine_source = self.runtime.output_source(&OutputConnector {
-            endpoint_name,
-            stream: &canonical_identifier(&stream_name),
-            wake: parker.unparker().clone(),
-        });
         let endpoint_descr = OutputEndpointDescr::new(
             endpoint_name,
             &stream_name,
@@ -10556,12 +10552,7 @@ impl ControllerInner {
             parker.unparker().clone(),
         );
         let source: Box<dyn OutputSource> = match engine_source {
-            Some(source) => Box::new(EngineOutput::new(
-                endpoint_id,
-                source,
-                endpoint_descr.control.clone(),
-                self.status.clone(),
-            )),
+            Some(source) => Box::new(EngineOutput::new(endpoint_id, source, self.status.clone())),
             None => Box::new(QueuedOutput::new(
                 endpoint_id,
                 endpoint_name,
