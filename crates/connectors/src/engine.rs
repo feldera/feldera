@@ -147,13 +147,37 @@ pub trait ProgramLoader: Send + Sync + 'static {
 /// Drives a circuit.
 pub trait CircuitDriver {
     /// Runs a transaction that starts and commits at once.
-    fn transaction(&mut self) -> Result<(), ControllerError>;
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - The controller's state after the transaction, for a driver whose
+    ///   [`Self::takes_commit_state`] is true, and `None` for any other driver.
+    fn transaction(
+        &mut self,
+        commit: Option<TransactionCommitMetadata>,
+    ) -> Result<(), ControllerError>;
 
     /// Opens a transaction, which spans steps until its commit ends.
     fn start_transaction(&mut self) -> Result<(), ControllerError>;
 
     /// Starts the commit of the open transaction, which the following steps carry out.
-    fn start_commit_transaction(&mut self) -> Result<(), ControllerError>;
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - The controller's state after the transaction, for a driver whose
+    ///   [`Self::takes_commit_state`] is true, and `None` for any other driver.
+    fn start_commit_transaction(
+        &mut self,
+        commit: Option<TransactionCommitMetadata>,
+    ) -> Result<(), ControllerError>;
+
+    /// Whether the driver stores the controller's state with each transaction that it commits,
+    /// so that a restart resumes from the last one. The controller hands such a driver the
+    /// state with each call that starts a commit: [`Self::start_commit_transaction`] and
+    /// [`Self::transaction`].
+    fn takes_commit_state(&self) -> bool {
+        false
+    }
 
     /// Runs a step of the open transaction. Blocks until the engine makes progress or
     /// `max_wait` passes, and returns whether the transaction committed. An engine may
@@ -250,6 +274,26 @@ pub trait CircuitDriver {
 
     /// Stops the circuit and waits for its threads.
     fn kill(self: Box<Self>) -> Result<(), ControllerError>;
+}
+
+/// What the controller knows when the commit of a transaction starts, for a driver that stores
+/// it with the transaction ([`CircuitDriver::takes_commit_state`]).
+#[derive(Clone, Debug)]
+pub struct TransactionCommitMetadata {
+    /// The controller's state after the transaction, as a checkpoint records it, with two
+    /// parts left out. It names no checkpoint of the circuit: the driver has its own record of
+    /// the circuit's state. Its configuration holds no program IR: the IR is large, and it
+    /// stays the same while the pipeline runs.
+    pub state: Arc<Checkpoint>,
+
+    /// The input endpoints for which `state` has no position after their last rows of the
+    /// transaction: such an endpoint is at a barrier, or reports no position at all. `state`
+    /// holds the last position that the endpoint recorded, if any, so a restart from the
+    /// transaction reads what follows that position again, and the endpoint's rows may repeat.
+    pub repeating_inputs: BTreeSet<String>,
+
+    /// The output endpoints that send none of the transaction's output.
+    pub skipping_outputs: BTreeSet<String>,
 }
 
 /// Writes the circuit's prepared checkpoint to stable storage.
