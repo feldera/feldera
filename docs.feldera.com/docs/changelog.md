@@ -39,6 +39,11 @@ Source edition can be found on github.
   the keytab cannot contain `"`, `$`, `` ` ``, `\`, `%`, or a control
   character.
 
+- Connectors: an output connector with an output buffer no longer moves its
+  processed counts back when a step of an open transaction follows its
+  initial snapshot, or is the first step that it sees.  Before, completion
+  tokens could wait until the next commit.
+
 - The PostgreSQL output connector has a new option, `max_retries`. By
   default, the connector now writes a batch again until it succeeds, for each
   failure that can go away, and reports itself as unhealthy in the meantime.
