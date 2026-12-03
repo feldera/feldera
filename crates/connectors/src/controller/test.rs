@@ -6175,6 +6175,82 @@ pub fn output_connector_pause_flushes_the_output_buffer(engine: &dyn PipelineTes
     check_file_contents(&output2_path, 0..200);
 }
 
+/// A step of an open transaction that follows the initial snapshot must not
+/// move the processed counts of a buffered endpoint back.
+#[engine_test]
+pub fn buffered_output_keeps_snapshot_counts_during_transaction(engine: &dyn PipelineTestEngine) {
+    check_buffered_output_counts_during_transaction(engine, true);
+}
+
+/// A step of an open transaction that is the first step of a buffered
+/// endpoint must not move its processed counts back.
+#[engine_test]
+pub fn buffered_output_keeps_initial_counts_during_transaction(engine: &dyn PipelineTestEngine) {
+    check_buffered_output_counts_during_transaction(engine, false);
+}
+
+/// Adds a buffered endpoint after one committed step, with or without a
+/// snapshot, and checks its counts after a step of an open transaction.
+fn check_buffered_output_counts_during_transaction(
+    engine: &dyn PipelineTestEngine,
+    send_snapshot: bool,
+) {
+    let (controller, feeder, _) = start_api_transaction_test(engine, false);
+    push_records(&feeder, 0..1);
+    controller.request_step();
+    wait_for_processed_records(&controller, 1);
+    // Let the circuit finish distributing the committed step before the endpoint joins.
+    wait_for_earlier_commands(&controller);
+
+    let config = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+        "send_snapshot": send_snapshot,
+        "enable_output_buffer": true,
+    }))
+    .unwrap();
+    controller
+        .add_output_endpoint("out", &config, Box::new(DiscardOutputEndpoint), None)
+        .unwrap();
+    let metrics = || output_endpoint_metrics(&controller, "out");
+    wait(
+        || {
+            let endpoint = metrics();
+            endpoint.transmitted_records == u64::from(send_snapshot)
+                && endpoint.total_processed_input_records == 1
+                && endpoint.total_processed_steps
+                    == controller.status().committed().total_processed_steps
+        },
+        OUTPUT_TIMEOUT_MS,
+    )
+    .unwrap();
+    let before = metrics();
+
+    controller.start_transaction().unwrap();
+    push_records(&feeder, 1..2);
+    controller.request_step();
+    wait_for_processed_records(&controller, 2);
+    controller
+        .start_commit_transaction(TransactionToCommit::Open)
+        .unwrap();
+
+    // The commit enters the buffer after the output thread reports the empty transaction step.
+    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS).unwrap();
+    let after = metrics();
+    assert_eq!(
+        (
+            after.total_processed_input_records,
+            after.total_processed_steps
+        ),
+        (
+            before.total_processed_input_records,
+            before.total_processed_steps
+        ),
+    );
+    controller.stop().unwrap();
+}
+
 /// An output endpoint records the transaction it was created during only
 /// after it enables its stream's accumulator.  Recording it first would let a
 /// transaction that starts in between miss the enable, and yet reach the

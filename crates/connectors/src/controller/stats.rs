@@ -1169,6 +1169,19 @@ impl ControllerStatus {
         self.outputs.read_recursive()
     }
 
+    /// Returns the record and step counts that the output endpoint has processed.
+    pub(super) fn output_processed_records(
+        &self,
+        endpoint_id: &EndpointId,
+    ) -> Option<ProcessedRecords> {
+        let outputs = self.output_status();
+        let endpoint = outputs.get(endpoint_id)?;
+        Some(ProcessedRecords {
+            total_processed_input_records: endpoint.num_total_processed_input_records(),
+            total_processed_steps: endpoint.num_total_processed_steps(),
+        })
+    }
+
     /// Register connector-specific metrics for an output endpoint.
     pub fn set_output_custom_metrics(
         &self,
