@@ -7,8 +7,9 @@ use chrono::{DateTime, Utc};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
-    config::FtModel, library_error::LibraryError, program_schema::Relation,
-    secret_redaction::SecretRedactor, transport::pubsub::PubSubInputConfig,
+    config::FtModel, config_diagnostics::deserialization_error, library_error::LibraryError,
+    program_schema::Relation, secret_redaction::SecretRedactor,
+    transport::pubsub::PubSubInputConfig,
 };
 use futures::StreamExt;
 use google_cloud_gax::conn::Environment;
@@ -268,7 +269,7 @@ async fn pubsub_config(config: &PubSubInputConfig) -> Result<ClientConfig, AnyEr
     // Otherwise, use application default credentials, unless emulator is configured.
     if let Some(credentials) = &config.credentials {
         let credentials_file = serde_json::from_str::<CredentialsFile>(credentials.expose_secret())
-            .map_err(|e| anyhow!("error parsing credentials: {e}"))?;
+            .map_err(|e| anyhow!("error parsing credentials: {}", deserialization_error(&e)))?;
 
         debug!("Pub/Sub input endpoint: authenticating using provided credentials");
         client_config = client_config

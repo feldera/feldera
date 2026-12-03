@@ -76,6 +76,8 @@ impl S2CheckpointMetadata {
 
 #[derive(Clone)]
 pub struct S2InputEndpoint {
+    display_basin: String,
+    display_stream: String,
     config: Arc<S2InputConfig>,
     redactor: Arc<SecretRedactor>,
 }
@@ -83,6 +85,8 @@ pub struct S2InputEndpoint {
 impl S2InputEndpoint {
     pub fn new(config: S2InputConfig, redactor: Arc<SecretRedactor>) -> Result<Self, AnyError> {
         Ok(Self {
+            display_basin: redactor.redact(&config.basin).into_owned(),
+            display_stream: redactor.redact(&config.stream).into_owned(),
             config: Arc::new(config),
             redactor,
         })
@@ -398,8 +402,8 @@ impl S2Reader {
         let span = info_span!(
             "s2_input",
             table = %table_name,
-            basin = %redactor.redact(&config.basin),
-            stream = %redactor.redact(&config.stream),
+            basin = %endpoint.display_basin,
+            stream = %endpoint.display_stream,
         );
         let (command_sender, command_receiver) = unbounded_channel();
 
@@ -437,8 +441,8 @@ impl S2Reader {
             )
             .map_err(|e| {
                 error!(
-                    basin = %redactor.redact(&config.basin),
-                    stream = %redactor.redact(&config.stream),
+                    basin = %endpoint.display_basin,
+                    stream = %endpoint.display_stream,
                     "S2 init failed: {}", log_diagnostic(&e, &redactor)
                 );
                 e.context(format!(

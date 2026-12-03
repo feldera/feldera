@@ -17,13 +17,16 @@ use std::time::Duration;
 use tracing::{Instrument, error, info_span, span::EnteredSpan};
 
 pub struct S2OutputEndpoint {
-    config: S2OutputConfig,
+    display_basin: String,
+    display_stream: String,
     redactor: Arc<SecretRedactor>,
     s2_stream: Arc<S2Stream>,
 }
 
 impl S2OutputEndpoint {
     pub fn new(config: S2OutputConfig, redactor: Arc<SecretRedactor>) -> Result<Self, AnyError> {
+        let display_basin = redactor.redact(&config.basin).into_owned();
+        let display_stream = redactor.redact(&config.stream).into_owned();
         let s2_stream = TOKIO
             .block_on(
                 async {
@@ -54,14 +57,14 @@ impl S2OutputEndpoint {
                 }
                 .instrument(info_span!(
                     "s2_output_init",
-                    basin = %redactor.redact(&config.basin),
-                    stream = %redactor.redact(&config.stream),
+                    basin = %display_basin,
+                    stream = %display_stream,
                 )),
             )
             .map_err(|e| {
                 error!(
-                    basin = %redactor.redact(&config.basin),
-                    stream = %redactor.redact(&config.stream),
+                    basin = %display_basin,
+                    stream = %display_stream,
                     "S2 output init failed: {}", log_diagnostic(&e, &redactor)
                 );
                 let error = e.context(format!(
@@ -72,7 +75,8 @@ impl S2OutputEndpoint {
             })?;
 
         Ok(Self {
-            config,
+            display_basin,
+            display_stream,
             redactor,
             s2_stream: Arc::new(s2_stream),
         })
@@ -81,8 +85,8 @@ impl S2OutputEndpoint {
     fn span(&self) -> EnteredSpan {
         info_span!(
             "s2_output",
-            basin = %self.redactor.redact(&self.config.basin),
-            stream = %self.redactor.redact(&self.config.stream),
+            basin = %self.display_basin,
+            stream = %self.display_stream,
         )
         .entered()
     }

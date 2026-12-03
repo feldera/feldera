@@ -28,7 +28,7 @@ use tracing::info;
 
 pub(super) static EMULATOR_PROJECT_ID: &str = "feldera-test";
 
-/// The credentials parser echoes a JSON number when it expects an object.
+/// The credentials error gives the expected type and omits the rejected field value.
 #[test]
 fn open_redacts_invalid_credentials() {
     use super::PubSubInputEndpoint;
@@ -36,7 +36,7 @@ fn open_redacts_invalid_credentials() {
     use feldera_types::secret_redaction::SecretRedactor;
     use std::sync::Arc;
 
-    let value = "9876543210";
+    let value = r#"{"type":"authorized_user","client_secret":987654321012345}"#;
     let reference = "${secret:kubernetes:pubsub/credentials}";
     let redactor = Arc::new(SecretRedactor::new());
     redactor.register(reference, value);
@@ -47,9 +47,7 @@ fn open_redacts_invalid_credentials() {
     let diagnostic = error.downcast_ref::<ConnectorDiagnostic>().unwrap();
     assert_eq!(
         diagnostic.message(),
-        format!(
-            "error parsing credentials: invalid type: integer `{reference}`, expected struct CredentialsFile at line 1 column 10"
-        )
+        "error parsing credentials: a configuration value has the wrong type; expected a string at line 1 column 57"
     );
 }
 
