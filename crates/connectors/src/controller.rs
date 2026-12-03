@@ -21,7 +21,7 @@ use crate::catalog::{DeCollectionHandle, InputCollectionHandle, OutputCollection
 use crate::controller::checkpoint::{
     CheckpointInputEndpointMetrics, CheckpointOutputEndpointMetrics, ViewIntegrals,
 };
-use crate::controller::stats::{InputEndpointMetrics, OutputEndpointMetrics, ProcessedRecords};
+use crate::controller::stats::{InputEndpointMetrics, OutputEndpointMetrics};
 use crate::controller::sync::{
     CHECKPOINT_SYNC_PULL_DURATION_SECONDS, CHECKPOINT_SYNC_PULL_FAILURES,
     CHECKPOINT_SYNC_PULL_SUCCESS, CHECKPOINT_SYNC_PULL_TRANSFER_SPEED,
@@ -31,7 +31,8 @@ use crate::controller::sync::{
 };
 use crate::engine::{
     CheckpointCommitter, CircuitDriver, CircuitFactory, CircuitParams, EngineCircuit,
-    EngineRuntime, JournalMode, JsonProfileChunks, OpenStorageFn, PipelineStorage, StepJournal,
+    EngineRuntime, JournalMode, JsonProfileChunks, NextOutput, OpenStorageFn, OutputBatch,
+    OutputConnector, OutputSource, PipelineStorage, StepJournal,
 };
 use crate::panic::N_PANICS;
 use crate::server::metrics::{HistogramDiv, LabelStack, MetricsFormatter, MetricsWriter, Value};
@@ -200,7 +201,10 @@ pub use journal::StepMetadata;
 // Connectors size the payloads they embed in error messages against the bound
 // the endpoint status enforces, and their tests assert they stay under it.
 pub(crate) use stats::MAX_CONNECTOR_ERROR_LEN;
-pub use stats::{CompletionToken, ControllerStatus, ControllerStatusContext, InputEndpointStatus};
+pub use stats::{
+    CompletionToken, ControllerStatus, ControllerStatusContext, InputEndpointStatus,
+    ProcessedRecords,
+};
 
 /// Maximal number of concurrent API connections per circuit
 /// (including both input and output connections).
@@ -762,8 +766,10 @@ impl OutputEndpointControl {
         !self.initial_snapshot_sent.load(Ordering::Acquire)
     }
 
-    /// Mark the snapshot as delivered. Only called from the circuit thread
-    /// after `enqueue_latest_snapshot` has pushed the snapshot batch.
+    /// Mark the snapshot as delivered. The circuit thread calls it after
+    /// `enqueue_latest_snapshot` has pushed the snapshot batch, and the
+    /// endpoint's thread after the endpoint has sent a snapshot from a source
+    /// that the engine supplies.
     fn mark_snapshot_delivered(&self) {
         self.initial_snapshot_sent.store(true, Ordering::Release);
     }
@@ -5334,6 +5340,10 @@ impl CircuitThread {
 
             for (i, endpoint_id) in endpoints.iter().enumerate() {
                 let endpoint = outputs.lookup_by_id(endpoint_id).unwrap();
+                // The engine's source decides what this endpoint sends.
+                if endpoint.engine_source {
+                    continue;
+                }
                 let transaction = self.controller.get_transaction_number();
 
                 let owed_reemission = bootstrap_owes_reemission
@@ -7576,6 +7586,10 @@ struct OutputEndpointDescr {
     /// FIFO queue of batches read from the stream.
     queue: Arc<BatchQueue>,
 
+    /// The engine supplies the source of the endpoint's output, so the
+    /// circuit thread queues nothing for the endpoint.
+    engine_source: bool,
+
     /// Command handler for the endpoint.
     command_handler: Option<Arc<dyn CommandHandler>>,
 
@@ -7598,6 +7612,7 @@ impl OutputEndpointDescr {
         distributed: bool,
         send_snapshot: bool,
         snapshot_already_sent: bool,
+        engine_source: bool,
         command_handler: Option<Arc<dyn CommandHandler>>,
         unparker: Unparker,
     ) -> Self {
@@ -7606,6 +7621,7 @@ impl OutputEndpointDescr {
             stream_name: canonical_identifier(stream_name),
             distributed,
             queue: Arc::new(SegQueue::new()),
+            engine_source,
             command_handler,
             control: Arc::new(OutputEndpointControl::new(
                 send_snapshot,
@@ -7903,58 +7919,6 @@ impl OutputBuffer {
     }
 }
 
-/// One batch that the thread of an output endpoint sends, and the progress
-/// that the endpoint reports after it.
-struct OutputBatch {
-    /// The records to send; `None` when the endpoint has nothing to send and
-    /// only its progress moves.
-    data: Option<Arc<dyn SerBatchReader>>,
-
-    /// Whether `data` holds changes or a snapshot.
-    batch_type: OutputBatchType,
-
-    /// The last transaction that the batch covers.  Fault-tolerant output
-    /// connectors key their exactly-once dedup on it.
-    transaction: u64,
-
-    /// The records that the pipeline had processed when it produced the last
-    /// output of the batch; `None` while a transaction is open, when the
-    /// endpoint's count does not move.
-    processed_records: Option<ProcessedRecords>,
-}
-
-/// What an [`OutputSource`] has for the thread of its endpoint.
-enum NextOutput {
-    /// A batch to send.
-    Batch(OutputBatch),
-
-    /// No batch is due at this call, and the thread calls again at once: the
-    /// source has moved output forward on its own, or output that it holds
-    /// back has just fallen due.
-    Again,
-
-    /// No batch is due.  The thread waits for a wakeup, and then calls again.
-    /// With a time, it waits no longer than that, because output that the
-    /// source holds back falls due then.
-    Wait(Option<Duration>),
-}
-
-/// Where the thread of an output endpoint takes what it sends.
-///
-/// The thread calls [`Self::next`] in a loop.  It sends each batch that the
-/// source returns, and then calls [`Self::delivered`], so one batch is on its
-/// way at a time.  A source does not wait: it tells the thread to, so that
-/// the thread checks between any two calls whether it must exit.
-trait OutputSource {
-    /// Does the next piece of the source's work, and says what the thread
-    /// does next.
-    fn next(&mut self) -> NextOutput;
-
-    /// Records that the endpoint has sent the batch that [`Self::next`]
-    /// returned last.
-    fn delivered(&mut self);
-}
-
 /// The batch that a [`QueuedOutput`] handed out, as far as the endpoint's
 /// statistics need it once the endpoint has sent the batch.
 enum InFlight {
@@ -8151,6 +8115,70 @@ impl OutputSource for QueuedOutput {
                 &self.circuit_thread_unparker,
             ),
             None => {}
+        }
+    }
+}
+
+/// The output source that the engine supplies for an endpoint, with the
+/// endpoint's state in the controller, which follows what the endpoint sends.
+struct EngineOutput {
+    /// The endpoint that the output is for.
+    endpoint_id: EndpointId,
+
+    /// The engine's source.
+    source: Box<dyn OutputSource>,
+
+    /// The kind and the progress of the batch that the endpoint is sending,
+    /// from [`OutputSource::next`] to [`OutputSource::delivered`].
+    in_flight: Option<(OutputBatchType, Option<ProcessedRecords>)>,
+
+    /// Records that the endpoint has sent its initial snapshot.
+    control: Arc<OutputEndpointControl>,
+
+    /// The endpoint's statistics.
+    status: Arc<ControllerStatus>,
+}
+
+impl EngineOutput {
+    /// Wraps `source`, which the engine supplied for endpoint `endpoint_id`.
+    fn new(
+        endpoint_id: EndpointId,
+        source: Box<dyn OutputSource>,
+        control: Arc<OutputEndpointControl>,
+        status: Arc<ControllerStatus>,
+    ) -> Self {
+        Self {
+            endpoint_id,
+            source,
+            in_flight: None,
+            control,
+            status,
+        }
+    }
+}
+
+impl OutputSource for EngineOutput {
+    fn next(&mut self) -> NextOutput {
+        let next = self.source.next();
+        if let NextOutput::Batch(batch) = &next {
+            self.in_flight = Some((batch.batch_type, batch.processed_records));
+        }
+        next
+    }
+
+    fn delivered(&mut self) {
+        // The engine's source first, so that the endpoint's progress never
+        // runs ahead of what the source has recorded.
+        self.source.delivered();
+        let Some((batch_type, processed_records)) = self.in_flight.take() else {
+            return;
+        };
+        if batch_type == OutputBatchType::Snapshot {
+            self.control.mark_snapshot_delivered();
+        }
+        if let Some(processed_records) = processed_records {
+            self.status
+                .output_progress(self.endpoint_id, processed_records);
         }
     }
 }
@@ -10170,16 +10198,40 @@ impl ControllerInner {
         };
 
         let parker = Parker::new();
+        let engine_source = self.runtime.output_source(&OutputConnector {
+            endpoint_name,
+            stream: &canonical_identifier(&stream_name),
+            wake: parker.unparker().clone(),
+        });
         let endpoint_descr = OutputEndpointDescr::new(
             endpoint_name,
             &stream_name,
             distributed,
             endpoint_config.connector_config.send_snapshot,
             snapshot_already_sent,
+            engine_source.is_some(),
             command_handler,
             parker.unparker().clone(),
         );
-        let thread_queue = endpoint_descr.queue.clone();
+        let source: Box<dyn OutputSource> = match engine_source {
+            Some(source) => Box::new(EngineOutput::new(
+                endpoint_id,
+                source,
+                endpoint_descr.control.clone(),
+                self.status.clone(),
+            )),
+            None => Box::new(QueuedOutput::new(
+                endpoint_id,
+                endpoint_name,
+                endpoint_config
+                    .connector_config
+                    .output_buffer_config
+                    .clone(),
+                endpoint_descr.queue.clone(),
+                self.status.clone(),
+                self.circuit_thread_unparker.clone(),
+            )),
+        };
         let disconnect_flag = endpoint_descr.disconnect_flag.clone();
         let controller = self.clone();
 
@@ -10196,10 +10248,6 @@ impl ControllerInner {
         guard.commit();
 
         let endpoint_name_string = endpoint_name.to_string();
-        let output_buffer_config = endpoint_config
-            .connector_config
-            .output_buffer_config
-            .clone();
 
         // Thread to run the output pipeline. We run it as an aux thread of the engine, so that it
         // can use the storage backend to maintain the output buffer.
@@ -10210,10 +10258,9 @@ impl ControllerInner {
                 Self::output_thread_func(
                     endpoint_id,
                     endpoint_name_string,
-                    output_buffer_config,
+                    source,
                     encoder,
                     parker,
-                    thread_queue,
                     disconnect_flag,
                     controller,
                 )
@@ -10367,26 +10414,15 @@ impl ControllerInner {
     /// This runs as an aux thread of the DBSP runtime, which a teardown joins,
     /// so nothing it calls may wait past [ControllerInner::shutdown_token].  See the
     /// rule on `OutputEndpoint`, which is where a connector author meets it.
-    #[allow(clippy::too_many_arguments)]
     fn output_thread_func(
         endpoint_id: EndpointId,
         endpoint_name: String,
-        output_buffer_config: OutputBufferConfig,
+        mut source: Box<dyn OutputSource>,
         mut encoder: Box<dyn Encoder>,
         parker: Parker,
-        queue: Arc<BatchQueue>,
         disconnect_flag: Arc<AtomicBool>,
         controller: Arc<ControllerInner>,
     ) {
-        let mut source = QueuedOutput::new(
-            endpoint_id,
-            &endpoint_name,
-            output_buffer_config,
-            queue,
-            controller.status.clone(),
-            controller.circuit_thread_unparker.clone(),
-        );
-
         loop {
             // This thread is an aux thread of the engine, which joins its aux
             // threads when the circuit stops, so it has to exit on a stop as
