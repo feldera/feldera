@@ -1,4 +1,3 @@
-use super::diagnostic;
 use crate::catalog::{ArrowStream, InputCollectionHandle};
 use crate::format::InputBuffer;
 use crate::integrated::DistributedInput;
@@ -75,7 +74,7 @@ use deltalake::table::builder::ensure_table_uri;
 use deltalake::table::config::TablePropertiesExt;
 use deltalake::table::state::DeltaTableState;
 use deltalake::{DeltaTable, DeltaTableBuilder, DeltaTableError, Path, datafusion};
-use feldera_adapterlib::diagnostic::redact_controller_error;
+use feldera_adapterlib::diagnostic::{ConnectorDiagnostic, redact_controller_error};
 use feldera_adapterlib::format::{ParseError, StagedInputBuffer};
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::transport::{InputQueueEntry, Resume, Watermark, parse_resume_info};
@@ -3035,7 +3034,10 @@ impl DeltaTableInputEndpointInner {
                             .update_connector_health(ConnectorHealth::unhealthy(&message));
                         self.consumer.report_diagnostic(
                             true,
-                            diagnostic(anyhow!(message.clone()), &self.redactor),
+                            ConnectorDiagnostic::from_anyhow(
+                                anyhow!(message.clone()),
+                                &self.redactor,
+                            ),
                             error_tag,
                         );
                         return Err(anyhow!(message));
@@ -3156,8 +3158,11 @@ impl DeltaTableInputEndpointInner {
         let snapshot_record_count = match snapshot_record_count {
             Ok(snapshot_record_count) => snapshot_record_count,
             Err(e) => {
-                self.consumer
-                    .report_diagnostic(true, diagnostic(e, &self.redactor), None);
+                self.consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::from_anyhow(e, &self.redactor),
+                    None,
+                );
                 return;
             }
         };
@@ -3257,7 +3262,7 @@ impl DeltaTableInputEndpointInner {
                             Err(e) => {
                                 self.consumer.report_diagnostic(
                                     true,
-                                    diagnostic(anyhow!(
+                                    ConnectorDiagnostic::from_anyhow(anyhow!(
                                         "error parsing log entry for table version {new_version}: {e}"
                                     ), &self.redactor),
                                     None,
@@ -3323,7 +3328,7 @@ impl DeltaTableInputEndpointInner {
                             }
                             self.consumer.report_diagnostic(
                                 true,
-                                diagnostic(e, &self.redactor),
+                                ConnectorDiagnostic::from_anyhow(e, &self.redactor),
                                 None,
                             );
                             break;

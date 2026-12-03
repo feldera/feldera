@@ -1,4 +1,4 @@
-use super::{diagnostic, log_diagnostic};
+use super::log_diagnostic;
 use anyhow::{Context, Error as AnyError, Result as AnyResult, anyhow};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputEndpoint, OutputEndpointCallbacks};
@@ -71,7 +71,7 @@ impl S2OutputEndpoint {
                     "S2 output initialization failed for stream '{}' in basin '{}'",
                     config.stream, config.basin,
                 ));
-                AnyError::new(diagnostic(error, &redactor))
+                AnyError::new(ConnectorDiagnostic::from_anyhow(error, &redactor))
             })?;
 
         Ok(Self {
@@ -148,7 +148,7 @@ impl OutputEndpoint for S2OutputEndpoint {
 
     fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
         self.append_buffer(buffer)
-            .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))
+            .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)))
     }
 
     fn push_key(

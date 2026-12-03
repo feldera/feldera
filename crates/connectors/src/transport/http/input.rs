@@ -1,4 +1,3 @@
-use super::{SecretRedactor, diagnostic};
 use crate::controller::ApiConnectionGuard;
 use crate::format::StreamSplitter;
 use crate::transport::{InputEndpoint, InputQueue, InputReaderCommand};
@@ -13,12 +12,14 @@ use anyhow::{Error as AnyError, Result as AnyResult, anyhow};
 use atomic::Atomic;
 use chrono::{DateTime, Utc};
 use circular_queue::CircularQueue;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{Resume, Watermark};
 use feldera_adapterlib::{ConnectorMetadata, JsonMetadataError};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::http::HttpInputConfig;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -192,7 +193,7 @@ impl HttpInputEndpointInner {
                             Err(error) => {
                                 details.consumer.report_diagnostic(
                                     true,
-                                    diagnostic(
+                                    ConnectorDiagnostic::from_anyhow(
                                         anyhow!("Cannot replay a journaled request: {error}"),
                                         &self.redactor,
                                     ),
@@ -210,7 +211,7 @@ impl HttpInputEndpointInner {
                         if let Err(error) = buffer.flush() {
                             details.consumer.report_diagnostic(
                                 true,
-                                diagnostic(error, &self.redactor),
+                                ConnectorDiagnostic::from_anyhow(error, &self.redactor),
                                 None,
                             );
                         }
@@ -345,7 +346,11 @@ impl HttpInputEndpoint {
             .as_mut()
             .unwrap()
             .consumer
-            .report_diagnostic(fatal, diagnostic(error, &self.inner.redactor), tag);
+            .report_diagnostic(
+                fatal,
+                ConnectorDiagnostic::from_anyhow(error, &self.inner.redactor),
+                tag,
+            );
     }
 
     fn _queue_len(&self) -> usize {

@@ -1,11 +1,12 @@
-use super::{ConnectorDiagnostic, SecretRedactor, diagnostic};
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 use actix_web::{HttpResponse, http::header::ContentType, web::Bytes};
 use anyhow::{Result as AnyResult, anyhow};
 use async_stream::stream;
 use crossbeam::sync::ShardedLock;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, Step};
 use feldera_storage::tokio::TOKIO;
+use feldera_types::secret_redaction::SecretRedactor;
 use serde::{Deserialize, Serializer, ser::SerializeStruct};
 use serde_json::value::RawValue;
 use std::{
@@ -363,7 +364,7 @@ impl OutputEndpoint for HttpOutputEndpoint {
         let _guard = info_span!("http_output").entered();
         self.inner
             .push_buffer(Some(buffer), None, self.inner.backpressure)
-            .map_err(|e| diagnostic(e, &self.redactor).into())
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     /// Marks the end of the step's output with an empty chunk that carries

@@ -1,17 +1,12 @@
 use anyhow::{Result as AnyResult, anyhow};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, OutputEndpoint, OutputEndpointCallbacks};
-use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::redis::RedisOutputConfig;
 use redis::{ConnectionInfo, Pipeline};
 use std::str::FromStr;
 use std::sync::Arc;
 use tracing::{info_span, span::EnteredSpan};
-
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
-}
 
 /// Handles output to Redis.
 ///
@@ -28,7 +23,7 @@ impl RedisOutputEndpoint {
         Ok(Self {
             config: ConnectionInfo::from_str(&config.connection_string)
                 .map_err(|e| anyhow!("error parsing Redis connection string: {e}"))
-                .map_err(|e| diagnostic(e, &redactor))?,
+                .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &redactor))?,
             redactor,
             pool: None,
             pipeline: None,
@@ -84,7 +79,7 @@ impl RedisOutputEndpoint {
 impl OutputEndpoint for RedisOutputEndpoint {
     fn connect(&mut self, _: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
         self.open_connection_pool()
-            .map_err(|e| diagnostic(e, &self.redactor).into())
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn max_buffer_size_bytes(&self) -> usize {
@@ -137,7 +132,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
     // Executes the transaction.
     fn batch_end(&mut self) -> AnyResult<()> {
         self.execute_pipeline()
-            .map_err(|e| diagnostic(e, &self.redactor).into())
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn is_fault_tolerant(&self) -> bool {

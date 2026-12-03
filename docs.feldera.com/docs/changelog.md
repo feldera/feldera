@@ -226,7 +226,7 @@ Source edition can be found on github.
   `InputTransportFactory::endpoint` also takes the redactor.
   `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
   forward the message to `error` by default. `ConnectorDiagnostic::from_library`
-  keeps the error and its causes and applies the endpoint redactor.
+  and `ConnectorDiagnostic::from_anyhow` redact the error and its causes with the endpoint redactor.
   Transport errors show the full cause chain in the controller message and error details
   for all connectors except Postgres output and Postgres CDC input.
   This Rust API change needs no configuration change.
