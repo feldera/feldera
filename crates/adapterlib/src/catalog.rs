@@ -27,6 +27,7 @@ use crate::errors::controller::ControllerError;
 use crate::format::InputBuffer;
 use crate::postprocess::PostprocessorRegistry;
 use crate::preprocess::PreprocessorRegistry;
+use crate::transport::Resume;
 
 /// Descriptor that specifies the format in which records are received
 /// or into which they should be encoded before sending.
@@ -276,6 +277,38 @@ pub trait DeCollectionHandle: Send + Sync {
     fn configure_avro_deserializer(&self) -> Result<Box<dyn AvroStream>, ControllerError>;
 
     fn fork(&self) -> Box<dyn DeCollectionHandle>;
+
+    /// Returns the handle through which the input connector `endpoint_name` feeds the
+    /// collection.
+    ///
+    /// The controller gives each input connector a handle of its own, and reports the
+    /// connector's flushes through it ([`Self::flushed`]).  An engine that keeps the
+    /// records of one connector apart from those of the other connectors of the
+    /// collection returns a connector-specific handle.  The streams and the forks of the
+    /// returned handle belong to the same connector.
+    ///
+    /// By default, the connector's handle is a fork of this one.
+    fn connector_handle(&self, _endpoint_name: &str) -> Box<dyn DeCollectionHandle> {
+        self.fork()
+    }
+
+    /// Tells the engine that the connector that feeds the collection through this handle
+    /// has reported a flush (see [`InputConsumer::extended`]).
+    ///
+    /// The flush includes `records` records that the connector has pushed through the
+    /// streams of this handle since its last report.  `resume` is what the connector
+    /// reported with the flush: how to restart the connector from just after these
+    /// records.
+    ///
+    /// Fails if the engine cannot take the report.  The controller treats that as a fatal
+    /// error of the input connector.
+    ///
+    /// By default, the engine does nothing with the report.
+    ///
+    /// [`InputConsumer::extended`]: crate::transport::InputConsumer::extended
+    fn flushed(&self, _records: u64, _resume: Option<&Resume>) -> AnyResult<()> {
+        Ok(())
+    }
 }
 
 /// A type-erased batch whose contents can be serialized.

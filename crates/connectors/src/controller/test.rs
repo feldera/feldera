@@ -6,12 +6,18 @@ use super::{
 };
 #[cfg(test)]
 use super::{IdleStepTimer, OutputEndpointControl, TimedPush};
+#[cfg(feature = "with-avro")]
+use crate::catalog::AvroStream;
 #[cfg(test)]
 use crate::controller::{ControllerStatusContext, TransactionInfo};
 use crate::{
     ConfigError, Controller, ControllerError, InputConsumer, InputEndpoint, OutputEndpoint,
     OutputEndpointCallbacks, TransactionToCommit, TransportInputEndpoint,
-    engine::PipelineStorage,
+    catalog::{
+        ArrowStream, CircuitCatalog, DeCollectionHandle, DeCollectionStream, InputCollectionHandle,
+        OutputCollectionHandles,
+    },
+    engine::{CircuitFactory, PipelineStorage},
     format::{LineSplitter, SpongeSplitter},
     preprocess::{DecryptionPreprocessorFactory, PassthroughPreprocessorFactory},
     test::{
@@ -36,13 +42,18 @@ use csv::{ReaderBuilder as CsvReaderBuilder, WriterBuilder as CsvWriterBuilder};
 use feldera_adapterlib::{
     catalog::{RecordFormat, SerBatch, SerBatchReader, SerCursor, SerKeyRange, SerTrace},
     format::{BufferSize, Encoder, InputBuffer, OutputConsumer, Parser, Splitter},
-    postprocess::{Postprocessor, PostprocessorCreateError, PostprocessorFactory},
-    preprocess::{Preprocessor, PreprocessorCreateError, PreprocessorFactory},
+    postprocess::{
+        Postprocessor, PostprocessorCreateError, PostprocessorFactory, PostprocessorRegistry,
+    },
+    preprocess::{
+        Preprocessor, PreprocessorCreateError, PreprocessorFactory, PreprocessorRegistry,
+    },
     test::{Updates, default_timeout_ms, wait},
-    transport::{OutputBatchType, Step, require_resume_features},
+    transport::{OutputBatchType, Resume, Step, require_resume_features},
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::memory_pressure::MemoryPressure;
+use feldera_types::serde_with_context::SqlSerdeConfig;
 use feldera_types::size::ConfigSize;
 use feldera_types::{
     adapter_stats::{ConnectorHealth, ExternalOutputEndpointMetrics},
@@ -1104,6 +1115,273 @@ fn check_concurrent_init(engine: &dyn PipelineTestEngine, max_parallel_connector
 
     assert_eq!(&result, expected);
     controller.stop().unwrap();
+}
+
+/// One flush that the controller reported to the engine: the endpoint whose handle took the
+/// report, the flush's records, and the position to resume from after them, if any.
+type FlushReport = (String, u64, Option<serde_json::Value>);
+
+/// A handle to a table, or to a table for one input endpoint, that hands everything on to
+/// the engine's handle and records the flush reports.
+struct RecordingHandle {
+    /// The engine's handle.
+    inner: Box<dyn DeCollectionHandle>,
+
+    /// The endpoint that the handle belongs to; `None` for a table's own handle.
+    endpoint: Option<String>,
+
+    /// The reports that the handles of the catalog have taken so far.
+    reports: Arc<Mutex<Vec<FlushReport>>>,
+
+    /// The endpoint whose reports the handles of the catalog refuse, as an engine that
+    /// cannot take them does.
+    refused: Option<String>,
+}
+
+impl DeCollectionHandle for RecordingHandle {
+    fn configure_deserializer(
+        &self,
+        record_format: RecordFormat,
+    ) -> Result<Box<dyn DeCollectionStream>, ControllerError> {
+        self.inner.configure_deserializer(record_format)
+    }
+
+    fn configure_arrow_deserializer(
+        &self,
+        config: SqlSerdeConfig,
+    ) -> Result<Box<dyn ArrowStream>, ControllerError> {
+        self.inner.configure_arrow_deserializer(config)
+    }
+
+    #[cfg(feature = "with-avro")]
+    fn configure_avro_deserializer(&self) -> Result<Box<dyn AvroStream>, ControllerError> {
+        self.inner.configure_avro_deserializer()
+    }
+
+    fn fork(&self) -> Box<dyn DeCollectionHandle> {
+        Box::new(RecordingHandle {
+            inner: self.inner.fork(),
+            endpoint: self.endpoint.clone(),
+            reports: self.reports.clone(),
+            refused: self.refused.clone(),
+        })
+    }
+
+    fn connector_handle(&self, endpoint_name: &str) -> Box<dyn DeCollectionHandle> {
+        Box::new(RecordingHandle {
+            inner: self.inner.connector_handle(endpoint_name),
+            endpoint: Some(endpoint_name.to_string()),
+            reports: self.reports.clone(),
+            refused: self.refused.clone(),
+        })
+    }
+
+    fn flushed(&self, records: u64, resume: Option<&Resume>) -> anyhow::Result<()> {
+        let endpoint = self.endpoint.clone().unwrap_or_default();
+        if self.refused.as_deref() == Some(endpoint.as_str()) {
+            anyhow::bail!("the engine cannot take the report");
+        }
+        let position = resume.and_then(Resume::seek).cloned();
+        self.reports
+            .lock()
+            .unwrap()
+            .push((endpoint, records, position));
+        self.inner.flushed(records, resume)
+    }
+}
+
+/// A catalog that serves an engine's tables through handles that record the flush reports,
+/// and everything else as the engine's catalog serves it.
+struct RecordingCatalog {
+    /// The engine's catalog.
+    inner: Box<dyn CircuitCatalog>,
+
+    /// The recording handle of each table.
+    tables: BTreeMap<SqlIdentifier, InputCollectionHandle>,
+}
+
+impl RecordingCatalog {
+    /// Wraps `inner`.  The handles record the flush reports in `reports`, and refuse the
+    /// reports of the endpoint `refused`, if any.
+    fn new(
+        inner: Box<dyn CircuitCatalog>,
+        reports: Arc<Mutex<Vec<FlushReport>>>,
+        refused: Option<&str>,
+    ) -> Self {
+        let tables = inner
+            .input_iter()
+            .map(|(name, table)| {
+                let handle = RecordingHandle {
+                    inner: table.handle.fork(),
+                    endpoint: None,
+                    reports: reports.clone(),
+                    refused: refused.map(str::to_string),
+                };
+                let table = InputCollectionHandle::new(
+                    table.schema.clone(),
+                    handle,
+                    table.persistent_id.clone(),
+                );
+                (name.clone(), table)
+            })
+            .collect();
+        Self { inner, tables }
+    }
+}
+
+impl CircuitCatalog for RecordingCatalog {
+    fn input_collection_handle(&self, name: &SqlIdentifier) -> Option<&InputCollectionHandle> {
+        self.tables.get(name)
+    }
+
+    fn input_iter(
+        &self,
+    ) -> Box<dyn Iterator<Item = (&SqlIdentifier, &InputCollectionHandle)> + '_> {
+        Box::new(self.tables.iter())
+    }
+
+    fn output_iter(
+        &self,
+    ) -> Box<dyn Iterator<Item = (&SqlIdentifier, &OutputCollectionHandles)> + '_> {
+        self.inner.output_iter()
+    }
+
+    fn output_handles(&self, name: &SqlIdentifier) -> Option<&OutputCollectionHandles> {
+        self.inner.output_handles(name)
+    }
+
+    fn index_handles(
+        &self,
+        endpoint_name: &str,
+        stream: &SqlIdentifier,
+        index: &SqlIdentifier,
+    ) -> Result<&OutputCollectionHandles, ControllerError> {
+        self.inner.index_handles(endpoint_name, stream, index)
+    }
+
+    fn output_handles_mut(&mut self, name: &SqlIdentifier) -> Option<&mut OutputCollectionHandles> {
+        self.inner.output_handles_mut(name)
+    }
+
+    fn preprocessor_registry(&self) -> Arc<Mutex<PreprocessorRegistry>> {
+        self.inner.preprocessor_registry()
+    }
+
+    fn postprocessor_registry(&self) -> Arc<Mutex<PostprocessorRegistry>> {
+        self.inner.postprocessor_registry()
+    }
+}
+
+/// Starts a controller over three file connectors of the table `test_input1`, each with
+/// one record, whose catalog records the flush reports and refuses the reports of the
+/// endpoint `refused`, if any.
+///
+/// Returns the input files, which the connectors read while the controller runs, the
+/// controller, and the reports.
+fn controller_that_records_flush_reports(
+    engine: &dyn PipelineTestEngine,
+    refused: Option<&'static str>,
+    error_cb: ControllerErrorCallback,
+) -> (Vec<NamedTempFile>, Controller, Arc<Mutex<Vec<FlushReport>>>) {
+    let (temp_input_files, inputs) = multiple_input_files(3);
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "inputs": inputs,
+    }))
+    .unwrap();
+
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let recording: CircuitFactory = Box::new({
+        let reports = reports.clone();
+        move |params| {
+            let mut circuit = factory(params)?;
+            circuit.catalog = Box::new(RecordingCatalog::new(circuit.catalog, reports, refused));
+            Ok(circuit)
+        }
+    });
+    let controller =
+        Controller::with_test_config(recording, &engine.open_storage(), &config, error_cb).unwrap();
+    (temp_input_files, controller, reports)
+}
+
+/// Returns the records that each endpoint has reported in `reports`.
+fn reported_records(reports: &[FlushReport]) -> BTreeMap<String, u64> {
+    let mut records: BTreeMap<String, u64> = BTreeMap::new();
+    for (endpoint, flushed, _position) in reports {
+        *records.entry(endpoint.clone()).or_default() += flushed;
+    }
+    records
+}
+
+/// The controller gives each input endpoint a handle of its own to the endpoint's table,
+/// and reports each flush of the endpoint to the engine through that handle, with the
+/// records of the flush and the position that the endpoint can resume from.
+#[engine_test]
+pub fn flush_reports_reach_the_endpoints_handle(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let (_temp_input_files, controller, reports) =
+        controller_that_records_flush_reports(engine, None, Box::new(|e, _| panic!("error: {e}")));
+    controller.start();
+    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    controller.stop().unwrap();
+
+    let reports = reports.lock().unwrap();
+    for (endpoint, flushed, position) in reports.iter() {
+        if *flushed > 0 {
+            assert!(
+                position.is_some(),
+                "{endpoint} reported {flushed} records with no position to resume from"
+            );
+        }
+    }
+    let expected: BTreeMap<String, u64> = (0..3)
+        .map(|i| (format!("test_input1.endpoint{i}"), 1))
+        .collect();
+    assert_eq!(
+        reported_records(&reports),
+        expected,
+        "each endpoint's flushes are reported through its own handle: {reports:?}"
+    );
+}
+
+/// An engine that cannot take a flush report fails the endpoint of the flush: the
+/// controller reports a fatal error of that endpoint, and goes on with the flushes of the
+/// other endpoints.
+#[engine_test]
+pub fn a_refused_flush_report_fails_the_endpoint(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let (_temp_input_files, controller, reports) = controller_that_records_flush_reports(
+        engine,
+        Some("test_input1.endpoint1"),
+        Box::new({
+            let errors = errors.clone();
+            move |e, _| errors.lock().unwrap().push(e.to_string())
+        }),
+    );
+    controller.start();
+    let others: BTreeMap<String, u64> = [0, 2]
+        .map(|i| (format!("test_input1.endpoint{i}"), 1))
+        .into();
+    wait(
+        || {
+            !errors.lock().unwrap().is_empty()
+                && reported_records(&reports.lock().unwrap()) == others
+        },
+        default_timeout_ms(),
+    )
+    .unwrap();
+    controller.stop().unwrap();
+
+    let errors = errors.lock().unwrap();
+    let refusal =
+        "FATAL error on input endpoint 'test_input1.endpoint1': the engine cannot take the report";
+    assert!(errors.iter().all(|error| error == refusal), "{errors:?}");
+    assert_eq!(reported_records(&reports.lock().unwrap()), others);
 }
 
 /// The step status reports how many input records the host has committed, so
@@ -14039,6 +14317,7 @@ pub fn a_reader_is_told_the_step_being_fed_not_the_one_the_outputs_finished(
         max_batch_size: 1024,
         transaction_in_progress: AtomicBool::new(false),
         sync: None,
+        input_handle: endpoint_handle(&controller, "test_input"),
     };
 
     assert_eq!(
@@ -14054,6 +14333,18 @@ pub fn a_reader_is_told_the_step_being_fed_not_the_one_the_outputs_finished(
     );
 
     controller.stop().unwrap();
+}
+
+/// Returns the handle through which the input endpoint `endpoint_name` of `controller`
+/// feeds the table `test_input1`.
+fn endpoint_handle(controller: &Controller, endpoint_name: &str) -> Box<dyn DeCollectionHandle> {
+    controller
+        .inner
+        .catalog
+        .input_collection_handle(&SqlIdentifier::from("test_input1"))
+        .expect("the circuit has the table test_input1")
+        .handle
+        .connector_handle(endpoint_name)
 }
 
 /// Returns a controller for `config` and a probe for input connector
@@ -14093,6 +14384,7 @@ fn controller_with_probe(
         max_batch_size: 1024,
         transaction_in_progress: AtomicBool::new(false),
         sync: None,
+        input_handle: endpoint_handle(&controller, "test_input"),
     };
     (controller, probe)
 }
