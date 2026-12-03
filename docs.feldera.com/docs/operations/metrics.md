@@ -236,7 +236,7 @@ connector page documents them.
 
 | Name | Type | Description |
 | :--- | :--- | :---------- |
-| <a name='output_connector_batch_records_written'>`output_connector_batch_records_written`</a> |gauge | Number of records written so far in the current output batch. Non-zero while a batch write is in progress. Resets to 0 after the batch is committed. |
+| <a name='output_connector_batch_records_written'>`output_connector_batch_records_written`</a> |gauge | Number of records written so far in the current output batch. The count resets to 0 after commit. The count can drop, and can be 0, while the batch is still in progress: a connector can take the records of a failed write attempt out of the count. |
 | <a name='output_connector_buffered_records'>`output_connector_buffered_records`</a> |gauge | Number of records currently buffered by the output connector. |
 | <a name='output_connector_bytes_total'>`output_connector_bytes_total`</a> |counter | Total number of bytes of records sent by the output connector. |
 | <a name='output_connector_delta_merge_append_microseconds_total'>`output_connector_delta_merge_append_microseconds_total`</a> |counter | Time spent encoding new rows to parquet and streaming them out. |

@@ -634,8 +634,11 @@ pub struct ExternalOutputEndpointMetrics {
     pub total_processed_steps: Step,
     /// Extra memory in use beyond that used for queuing records.
     pub memory: u64,
-    /// Number of records written so far while the connector is processing a
-    /// batch of updates.  Resets to 0 after the batch is committed.
+    /// Number of records written so far in the current output batch.
+    /// The count resets to 0 after commit.
+    /// The count can drop, and can be 0, while the batch is still in
+    /// progress: a connector can take the records of a failed write attempt
+    /// out of the count.
     ///
     /// `None` when the connector does not support batch-progress reporting.
     #[serde(default, skip_serializing_if = "Option::is_none")]

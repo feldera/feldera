@@ -3152,9 +3152,12 @@ pub struct OutputEndpointMetrics {
     /// output connectors report this.
     pub memory: AtomicU64,
 
-    /// Number of records written so far while the connector is processing a
-    /// batch of updates.  Resets to 0 after the batch is committed.  This is
-    /// a transient metric and is not checkpointed.
+    /// Number of records written so far in the current output batch.
+    /// The count resets to 0 after commit.
+    /// The count can drop, and can be 0, while the batch is still in
+    /// progress: a connector can take the records of a failed write attempt
+    /// out of the count.
+    /// Checkpoints omit this metric.
     ///
     /// `None` when the connector does not support batch-progress reporting.
     /// Wrapped in an `Arc` so that connectors can update the counter directly

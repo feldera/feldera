@@ -508,6 +508,7 @@ impl PostgresWorker {
             } else {
                 TransactionState::Rejected
             };
+            self.discard_attempt_counts();
 
             return Err(error);
         }
@@ -3359,6 +3360,74 @@ pub mod tests {
 
             endpoint.consumer().batch_end();
             assert_eq!(records_written(&endpoint), 0);
+        }
+
+        /// A writer that loses its transaction takes its rows out of the live
+        /// count at once, while another writer still waits for a lock.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn progress_counter_discards_lost_attempt_before_batch_end(
+            engine: &dyn ConnectorTestEngine,
+        ) {
+            use super::super::{JsonFlavor, PendingBatch, RecordFormat, WorkerCommand};
+            use feldera_adapterlib::test::wait;
+
+            let mut client = pg_client();
+            setup_table(&mut client);
+            let mut endpoint = make_endpoint_flush_every(2, 1);
+            endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+            let mut lock = client.transaction().unwrap();
+            lock.execute(
+                &format!(
+                    r#"INSERT INTO "{TEST_TABLE}" (id, b, s) VALUES (1, true, ''), (4, true, '')"#
+                ),
+                &[],
+            )
+            .unwrap();
+
+            // Give each writer one successful statement before it waits on its second key.
+            for (handle, start) in endpoint.handles.iter().zip([0, 3]) {
+                let rows: Vec<_> = (start..start + 3).map(numbered_record).collect();
+                let batch = build_insert_batch(engine, &rows);
+                let range = batch
+                    .split(1, RecordFormat::Json(JsonFlavor::Postgres))
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let command = WorkerCommand::Encode(PendingBatch {
+                    range,
+                    extra_columns: Default::default(),
+                });
+                handle.cmd_tx.send(command).unwrap();
+            }
+
+            let mut waiters = Vec::new();
+            wait(
+                || {
+                    waiters = lock
+                        .query(
+                            "SELECT pid FROM pg_locks WHERE NOT granted \
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                            &[],
+                        )
+                        .unwrap();
+                    waiters.len() == 2
+                },
+                60_000,
+            )
+            .expect("both writers must reach their locked keys");
+            assert_eq!(records_written(&endpoint), 2);
+            let pid: i32 = waiters[0].get(0);
+            let terminated: bool = lock
+                .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+                .unwrap()
+                .get(0);
+            assert!(terminated);
+
+            // No worker got the end of the batch, and the other writer still
+            // waits for its lock.
+            wait(|| records_written(&endpoint) == 1, 60_000)
+                .expect("the rows of the lost transaction stayed in the live count");
+            lock.rollback().unwrap();
         }
 
         #[test]
