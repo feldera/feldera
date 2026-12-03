@@ -16,11 +16,10 @@ enum Inner {
 ///
 /// A library can echo the connection string or the option value it was
 /// given, and a log line or a message can interpolate the error anywhere.
-/// `Display` and `Debug` print the text of the error and of its sources
-/// with connection credentials removed and registered secret values
-/// replaced, so whatever is interpolated is already safe. The raw error
-/// stays inside for classification by kind or code; this type never prints
-/// it and has no `source()`, so a chain walker cannot reach it either.
+/// `Display` and `Debug` replace registered values in the error and its sources
+/// before they scrub connection credentials. `text_for` uses the endpoint redactor
+/// before the process registry. The raw error stays available for classification.
+/// This type has no `source()`, so a chain walker cannot reach it.
 ///
 /// Wrap a library error where it enters our code, so that the raw type does
 /// not cross a function signature:
@@ -67,6 +66,7 @@ impl LibraryError {
         self.redacted_text(Some(redactor))
     }
 
+    /// Applies the endpoint and process redactors, then scrubs the remaining credentials.
     fn redacted_text(&self, endpoint_redactor: Option<&SecretRedactor>) -> String {
         let raw = self.raw();
         let mut text = raw.to_string();
@@ -76,12 +76,12 @@ impl LibraryError {
             text.push_str(&cause.to_string());
             source = cause.source();
         }
-        let text = redact_connection_credentials(&text);
         let text = match endpoint_redactor {
             Some(redactor) => redactor.redact(&text),
-            None => text,
+            None => text.as_str().into(),
         };
-        secret_redactor().redact(&text).into_owned()
+        let text = secret_redactor().redact(&text);
+        redact_connection_credentials(&text).into_owned()
     }
 }
 
@@ -153,6 +153,85 @@ mod tests {
             "cannot open postgres://u:[REDACTED]@db.example/app"
         );
         assert_eq!(format!("{error:?}"), error.to_string());
+    }
+
+    const NATS_URL: &str = "nats://user:pw-secret-123@host.example:4222?token=private-query-token";
+
+    fn connection_error(url: &str) -> LibraryError {
+        LibraryError::wrap(driver(
+            &format!("error connecting to the server at {url}: connection refused"),
+            None,
+        ))
+    }
+
+    /// A registered URL shows as its endpoint reference.
+    #[test]
+    fn endpoint_url_shows_as_a_reference() {
+        let redactor = SecretRedactor::new();
+        let reference = "${secret:kubernetes:nats/url}";
+        redactor.register(reference, NATS_URL);
+        assert_eq!(
+            connection_error(NATS_URL).text_for(&redactor),
+            format!("error connecting to the server at {reference}: connection refused")
+        );
+    }
+
+    /// A declared credential hides the whole URL.
+    #[test]
+    fn inline_url_is_hidden() {
+        let redactor = SecretRedactor::new();
+        redactor.register_credential(NATS_URL);
+        assert_eq!(
+            connection_error(NATS_URL).text_for(&redactor),
+            "error connecting to the server at [REDACTED]: connection refused"
+        );
+    }
+
+    /// A URL registered in the process shows as its reference in plain text.
+    #[test]
+    fn text_shows_the_global_url_reference() {
+        let url = "postgres://u:global-library-password@global.example/db";
+        let reference = "${secret:kubernetes:global-library/url}";
+        secret_redactor().register(reference, url);
+        assert_eq!(
+            connection_error(url).text(),
+            format!("error connecting to the server at {reference}: connection refused")
+        );
+    }
+
+    /// The text after a URL stays when only its password is registered.
+    #[test]
+    fn url_password_keeps_the_rest_of_the_message() {
+        let redactor = SecretRedactor::new();
+        redactor.register("${secret:kubernetes:database/key}", "private url password");
+        for password in [
+            "private url password",
+            "private%20url%20password",
+            "unregistered",
+        ] {
+            let url = format!("postgres://u:{password}@host/db");
+            assert_eq!(
+                connection_error(&url).text_for(&redactor),
+                "error connecting to the server at postgres://u:[REDACTED]@host/db: connection refused"
+            );
+        }
+    }
+
+    /// A libpq password leaves the next keyword intact.
+    #[test]
+    fn keyword_password_keeps_the_next_field() {
+        let redactor = SecretRedactor::new();
+        redactor.register("${secret:kubernetes:libpq/key}", "keyword private");
+        for password in ["'keyword private'", "keyword%20private", "unregistered"] {
+            let error = LibraryError::wrap(driver(
+                &format!("host=h password={password} dbname=db"),
+                None,
+            ));
+            assert_eq!(
+                error.text_for(&redactor),
+                "host=h password=[REDACTED] dbname=db"
+            );
+        }
     }
 
     /// A registered secret value in the text shows as its reference.

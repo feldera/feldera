@@ -75,8 +75,10 @@ matching diagnostic text with `[REDACTED]`. The same length and token limits
 apply. A Secret reference remains protected regardless of its destination field,
 including usernames, topics, and broker addresses; its reference takes precedence
 over the generic marker when a value appears in both forms. A URL with
-credentials in it is itself a declared credential, so a diagnostic message
-that quotes the whole URL shows `[REDACTED]`, not the reference inside it.
+credentials in it is itself a declared credential: a diagnostic message that
+quotes the whole URL shows the URL's secret reference if it came from one,
+and `[REDACTED]` otherwise. Text that is already a secret reference is never
+rewritten.
 
 | Connector or format | Credential fields replaced in diagnostics | Stays visible |
 |---|---|---|
