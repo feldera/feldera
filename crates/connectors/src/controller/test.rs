@@ -1,6 +1,6 @@
 use super::{
-    Action, FtState, IDLE_STEP_INTERVAL, LastCheckpoint, OutputEndpointDescr, StepSelection,
-    StepTrigger, TransactionState, journal::StepMetadata, stats::CompletionToken,
+    Action, EndpointId, FtState, IDLE_STEP_INTERVAL, LastCheckpoint, OutputEndpointDescr,
+    StepSelection, StepTrigger, TransactionState, journal::StepMetadata, stats::CompletionToken,
 };
 #[cfg(test)]
 use super::{IdleStepTimer, OutputEndpointControl, TimedPush};
@@ -1399,6 +1399,9 @@ enum OutputEvent {
     /// The thread told the source that the endpoint has sent the batch that
     /// the source handed out last.
     Delivered,
+
+    /// The thread told the source that the controller removed the endpoint.
+    Disconnected,
 }
 
 /// An output source that hands out the batches that a test gives it, and the
@@ -1457,6 +1460,10 @@ impl OutputSource for OutputScript {
 
     fn delivered(&mut self) {
         self.events.lock().unwrap().push(OutputEvent::Delivered);
+    }
+
+    fn disconnected(&mut self) {
+        self.events.lock().unwrap().push(OutputEvent::Disconnected);
     }
 }
 
@@ -1548,6 +1555,90 @@ impl EngineRuntime for ScriptedRuntime {
     }
 }
 
+/// The endpoint that takes its output from an [`OutputScript`].
+const SCRIPTED: &str = "test_output1.scripted";
+
+/// A pipeline whose endpoint [`SCRIPTED`] takes its output from a script.
+struct ScriptedPipeline {
+    /// The pipeline's controller, not started.
+    controller: Controller,
+
+    /// The id of the endpoint [`SCRIPTED`].
+    endpoint_id: EndpointId,
+
+    /// The source of the endpoint's output, which is also the endpoint.
+    script: OutputScript,
+
+    /// The files of the pipeline's three input records, which live as long
+    /// as the pipeline.
+    _input_files: Vec<NamedTempFile>,
+}
+
+impl ScriptedPipeline {
+    /// Builds the pipeline on `engine`.  The endpoint asks for an initial
+    /// snapshot if `send_snapshot`.
+    fn new(engine: &dyn PipelineTestEngine, send_snapshot: bool) -> Self {
+        let (input_files, inputs) = multiple_input_files(3);
+        let config: PipelineConfig = serde_json::from_value(json!({
+            "name": "test",
+            "workers": 4,
+            "inputs": inputs,
+        }))
+        .unwrap();
+
+        let script = OutputScript::default();
+        let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+        let scripted: CircuitFactory = Box::new({
+            let script = script.clone();
+            move |params| {
+                let mut circuit = factory(params)?;
+                circuit.runtime = Arc::new(ScriptedRuntime {
+                    engine: circuit.runtime.clone(),
+                    endpoint: SCRIPTED,
+                    script,
+                });
+                Ok(circuit)
+            }
+        });
+        let controller = Controller::with_test_config(
+            scripted,
+            &engine.open_storage(),
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+        let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+            "stream": "test_output1",
+            "send_snapshot": send_snapshot,
+            "transport": { "name": "null_output" },
+            "format": { "name": "csv", "config": {} },
+        }))
+        .unwrap();
+        let endpoint_id = controller
+            .add_output_endpoint(SCRIPTED, &endpoint_config, Box::new(script.clone()), None)
+            .unwrap();
+        Self {
+            controller,
+            endpoint_id,
+            script,
+            _input_files: input_files,
+        }
+    }
+
+    /// Starts the pipeline, and waits until the endpoint's thread has sent a
+    /// batch with no records from the script.
+    fn start_and_deliver(&self) {
+        self.controller.start();
+        self.script.hand_out(OutputBatch {
+            data: None,
+            batch_type: OutputBatchType::Delta,
+            transaction: 1,
+            processed_records: None,
+        });
+        self.script.events_after(1);
+    }
+}
+
 /// An engine can supply the source of an endpoint's output.  The endpoint
 /// then sends what the source hands out and nothing that the circuit thread
 /// queues, the source hears of each batch once the endpoint has ended it, and
@@ -1555,47 +1646,12 @@ impl EngineRuntime for ScriptedRuntime {
 #[engine_test]
 pub fn an_engine_supplies_the_output_source_of_an_endpoint(engine: &dyn PipelineTestEngine) {
     init_test_logger();
-    const SCRIPTED: &str = "test_output1.scripted";
-
-    let (_temp_input_files, inputs) = multiple_input_files(3);
-    let config: PipelineConfig = serde_json::from_value(json!({
-        "name": "test",
-        "workers": 4,
-        "inputs": inputs,
-    }))
-    .unwrap();
-
-    let script = OutputScript::default();
-    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
-    let scripted: CircuitFactory = Box::new({
-        let script = script.clone();
-        move |params| {
-            let mut circuit = factory(params)?;
-            circuit.runtime = Arc::new(ScriptedRuntime {
-                engine: circuit.runtime.clone(),
-                endpoint: SCRIPTED,
-                script,
-            });
-            Ok(circuit)
-        }
-    });
-    let controller = Controller::with_test_config(
-        scripted,
-        &engine.open_storage(),
-        &config,
-        Box::new(|e, _| panic!("error: {e}")),
-    )
-    .unwrap();
-    let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
-        "stream": "test_output1",
-        "send_snapshot": true,
-        "transport": { "name": "null_output" },
-        "format": { "name": "csv", "config": {} },
-    }))
-    .unwrap();
-    let endpoint_id = controller
-        .add_output_endpoint(SCRIPTED, &endpoint_config, Box::new(script.clone()), None)
-        .unwrap();
+    let ScriptedPipeline {
+        controller,
+        endpoint_id,
+        script,
+        _input_files,
+    } = ScriptedPipeline::new(engine, true);
     let snapshot_pending = || {
         let outputs = controller.inner.outputs.read().unwrap();
         let endpoint: &OutputEndpointDescr = outputs.lookup_by_name(SCRIPTED).unwrap();
@@ -1686,6 +1742,48 @@ pub fn an_engine_supplies_the_output_source_of_an_endpoint(engine: &dyn Pipeline
         "the circuit thread queued output for the endpoint"
     );
     controller.stop().unwrap();
+}
+
+/// The source of an endpoint that the controller removes hears of the removal,
+/// as the last call of the endpoint's thread.
+#[engine_test]
+pub fn an_output_source_hears_that_its_endpoint_is_removed(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine, false);
+    pipeline.start_and_deliver();
+
+    pipeline.controller.disconnect_output(&pipeline.endpoint_id);
+    let events = || pipeline.script.events.lock().unwrap().clone();
+    wait(
+        || events().contains(&OutputEvent::Disconnected),
+        default_timeout_ms(),
+    )
+    .expect("the source did not hear that its endpoint is removed");
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        events(),
+        [OutputEvent::Delivered, OutputEvent::Disconnected],
+        "the thread called the source after the removal"
+    );
+}
+
+/// The source of an endpoint hears of no removal when the pipeline stops, so
+/// that it keeps what the endpoint resumes from after a restart.
+#[engine_test]
+pub fn an_output_source_hears_of_no_removal_when_the_pipeline_stops(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine, false);
+    pipeline.start_and_deliver();
+
+    // The stop joins the endpoint's thread, so the thread is done with the
+    // source when it returns.
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        *pipeline.script.events.lock().unwrap(),
+        [OutputEvent::Delivered]
+    );
 }
 
 /// A call that a [`RecordingDriver`] saw, of those that start and commit

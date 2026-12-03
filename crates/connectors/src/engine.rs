@@ -520,7 +520,8 @@ pub enum NextOutput {
 /// The thread calls [`Self::next`] in a loop. It sends each batch that the source returns, and
 /// then calls [`Self::delivered`], so one batch is on its way at a time. A source does not
 /// wait: it tells the thread to, so that the thread checks between any two calls whether it
-/// must exit.
+/// must exit. When the controller removes the connector, the thread calls
+/// [`Self::disconnected`] before it exits.
 ///
 /// The controller has a source of its own, for the output that the circuit thread queues after
 /// each step. An engine supplies another from [`EngineRuntime::output_source`].
@@ -534,6 +535,14 @@ pub trait OutputSource: Send {
     /// has returned: the destination holds the batch, unless the connector reported that it
     /// could not send it.
     fn delivered(&mut self);
+
+    /// Records that the controller removed the connector, so that the source can let go of what
+    /// it keeps for the connector. It is the last call of the thread. A thread that exits
+    /// because the pipeline stops does not call it, so the source keeps what the connector
+    /// resumes from after a restart.
+    ///
+    /// By default it does nothing.
+    fn disconnected(&mut self) {}
 }
 
 /// A JSON profile, in order, one chunk at a time.

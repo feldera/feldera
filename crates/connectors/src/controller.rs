@@ -8425,6 +8425,10 @@ impl OutputSource for EngineOutput {
                 .output_progress(self.endpoint_id, processed_records);
         }
     }
+
+    fn disconnected(&mut self) {
+        self.source.disconnected();
+    }
 }
 
 pub type ConsistentSnapshot = Arc<BTreeMap<SqlIdentifier, SnapshotReaders>>;
@@ -10762,6 +10766,13 @@ impl ControllerInner {
         controller: Arc<ControllerInner>,
     ) {
         loop {
+            // A removal comes before a stop, so that the source hears of it
+            // even when the pipeline stops at the same time.
+            if disconnect_flag.load(Ordering::Acquire) {
+                source.disconnected();
+                return;
+            }
+
             // This thread is an aux thread of the engine, which joins its aux
             // threads when the circuit stops, so it has to exit on a stop as
             // well as on `Terminated`.  The token covers both.  Waiting for
@@ -10769,10 +10780,6 @@ impl ControllerInner {
             // circuit from the circuit thread, the thread that would otherwise
             // set `Terminated`.
             if controller.shutdown_token().is_cancelled() {
-                return;
-            }
-
-            if disconnect_flag.load(Ordering::Acquire) {
                 return;
             }
 
