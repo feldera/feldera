@@ -45,7 +45,7 @@ fn config_from_value(value: serde_json::Value) -> NatsOutputConfig {
     serde_json::from_value(value).unwrap()
 }
 
-/// An invalid port reports the URL reference or, with userinfo, the host and a masked password.
+/// An invalid port reports the reference for the whole URL.
 #[test]
 fn connect_redacts_invalid_server_url() {
     use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
@@ -66,19 +66,16 @@ fn connect_redacts_invalid_server_url() {
     };
     let reason =
         "failed to parse server or server list: NATS server URL is invalid: invalid port number";
-    assert_eq!(
-        connect_error("nats://output.example:invalid"),
-        format!("error connecting to the NATS server at {reference}: {reason}")
-    );
-    let message = connect_error("nats://user:private-password@output.example:invalid");
-    assert!(!message.contains("private-password"), "{message}");
-    assert!(message.contains("output.example"), "{message}");
-    assert_eq!(
-        message,
-        format!(
-            "error connecting to the NATS server at nats://user:[REDACTED]@output.example:invalid: {reason}"
-        )
-    );
+    for url in [
+        "nats://output.example:invalid",
+        "nats://user:private-password@output.example:invalid?token=private-query-token",
+        "nats://user:private-password@output.example:invalid",
+    ] {
+        assert_eq!(
+            connect_error(url),
+            format!("error connecting to the NATS server at {reference}: {reason}")
+        );
+    }
 }
 
 #[test]
