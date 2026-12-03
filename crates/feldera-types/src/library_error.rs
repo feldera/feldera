@@ -74,7 +74,10 @@ impl LibraryError {
         while let Some(cause) = source {
             let cause_text = cause.to_string();
             // Some errors print their source in their own text.
-            if !text.ends_with(&cause_text) {
+            let already_printed = text
+                .strip_suffix(&cause_text)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(' '));
+            if !cause_text.is_empty() && !already_printed {
                 text.push_str(": ");
                 text.push_str(&cause_text);
             }
@@ -281,6 +284,13 @@ mod tests {
             error.to_string(),
             "Message production error: MessageSizeTooLarge"
         );
+    }
+
+    /// A source that matches only the end of a word is kept.
+    #[test]
+    fn a_source_that_matches_part_of_a_word_is_kept() {
+        let error = LibraryError::wrap(driver("cannot connect to broker-5", Some("5")));
+        assert_eq!(error.to_string(), "cannot connect to broker-5: 5");
     }
 
     /// The sources of the error stay in the text, sanitized, and a chain
