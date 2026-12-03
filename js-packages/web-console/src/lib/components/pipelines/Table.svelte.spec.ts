@@ -721,6 +721,7 @@ describe('Table — row link', () => {
 
   afterEach(() => {
     localStorage.clear()
+    roleState.current = undefined
   })
 
   // Cells of the "alpha" row: 0 is the checkbox, 7 is Errors.
@@ -766,7 +767,6 @@ describe('Table — row link', () => {
     const hit = hitAt(contentRight - 4, box.top + box.height / 2)
 
     expect(hit.closest('a')?.getAttribute('href')).toMatch(/\/pipelines\/alpha\/$/)
-    roleState.current = undefined
   })
 
   it('toggles the selection on the empty space of the checkbox cell, with no link', async () => {
