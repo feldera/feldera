@@ -1692,6 +1692,69 @@ pub fn dynamodb_output_buffer_flushes_by_time(engine: &dyn PipelineTestEngine) {
     controller.stop().unwrap();
 }
 
+/// A duplicate key reports the output's reference for the shared index and table name.
+#[engine_test(requires(DynamoDbItems))]
+pub fn dynamodb_uniqueness_error_redacts_table(engine: &dyn PipelineTestEngine) {
+    let table = test_table_name("duplicate").to_ascii_lowercase();
+    let reference = "${secret:kubernetes:dynamodb/table}";
+    // Another endpoint has already registered the same value under a different reference.
+    let other = "${secret:kubernetes:other/table}";
+    feldera_types::secret_redaction::secret_redactor().register(other, &table);
+    let secrets = tempfile::tempdir().unwrap();
+    let dir = secrets.path().join("kubernetes/dynamodb");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("table"), &table).unwrap();
+    let records = json!([
+        record(1, "duplicate", None, "first"),
+        record(1, "duplicate", None, "second")
+    ]);
+    let input = write_raw_json_input(&[records]);
+    let output = endpoint_config(
+        reference.to_string(),
+        Some("http://127.0.0.1:1".to_string()),
+        1,
+    );
+    let config = serde_json::from_value(json!({
+        "workers": 1,
+        "secrets_dir": secrets.path(),
+        "inputs": {"in": {
+            "stream": "test_input1",
+            "transport": {"name": "file_input", "config": {"path": input.path()}},
+            "format": {"name": "json", "config": {"update_format": "raw", "array": true}}
+        }},
+        "outputs": {"out": {
+            "stream": "test_output1", "index": table,
+            "transport": {"name": "dynamodb_output", "config": output}
+        }}
+    }))
+    .unwrap();
+    let circuit = TestCircuit::IndexedView {
+        key: key_relation(),
+        relation: value_relation(),
+        index: table.clone(),
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let controller = engine
+        .controller(
+            &circuit,
+            &config,
+            Box::new(move |error, tag| {
+                let _ = sender.send((error.to_string(), tag));
+            }),
+        )
+        .unwrap();
+    controller.start();
+    let report = receiver.recv_timeout(Duration::from_secs(30));
+    controller.stop().unwrap();
+    let (message, tag) = report.expect("the worker reports the duplicate key");
+    assert_eq!(tag.as_deref(), Some("out-dynamodb_uniqueness_violation"));
+    assert!(message.contains(reference), "{message}");
+    assert!(
+        !message.contains(&table) && !message.contains(other),
+        "{message}"
+    );
+}
+
 /// Encodes a batch holding two normal-sized records and one record that exceeds
 /// DynamoDB's 400 KB item-size limit, then verifies that the oversized record is
 /// dropped while the normal records are written. The three records share a

@@ -497,8 +497,10 @@ impl S3InputReader {
                             Ok(ret) => ret,
                             Err(e) => {
                                 error!(
-                                    "Could not fetch object keys (Error: {}).",
-                                    list_redactor.redact(&format!("{e:?}"))
+                                    "{}",
+                                    list_redactor.redact(&format!(
+                                        "Could not fetch object keys (Error: {e:?})."
+                                    ))
                                 );
                                 match e.downcast_ref::<ListObjectsV2Error>() {
                                     // We consider a missing bucket a fatal error
@@ -702,9 +704,11 @@ impl S3InputReader {
                                             let error_offset =
                                                 latest_start_offset + latest_buf.len() as u64;
                                             tracing::warn!(
-                                                "error reading object '{}' at offset '{error_offset}': {}; retrying: ({reading_errors}/{max_retries})",
-                                                &partially_processed_key.key,
-                                                redactor.redact(&format!("{e:?}"))
+                                                "{}",
+                                                redactor.redact(&format!(
+                                                    "error reading object '{}' at offset '{error_offset}': {e:?}; retrying: ({reading_errors}/{max_retries})",
+                                                    partially_processed_key.key
+                                                ))
                                             );
 
                                             if reading_errors > max_retries {
@@ -1039,6 +1043,7 @@ pub mod test {
         coordination::Completion,
         preprocess::PreprocessorConfig,
         program_schema::{ColumnType, Field, Relation},
+        secret_redaction::SecretRedactor,
     };
     use mockall::predicate::eq;
     use std::{
@@ -1134,6 +1139,7 @@ pub mod test {
         mock: MockS3Client,
         on_error: ErrorCallback,
         preprocess: bool,
+        redactor: Arc<SecretRedactor>,
     ) -> Setup {
         let config: InputEndpointConfig = serde_json::from_str(config).unwrap();
         let TransportConfig::S3Input(transport) = config.connector_config.transport.clone() else {
@@ -1172,7 +1178,7 @@ pub mod test {
             endpoint_parser,
             Arc::new(mock),
             None,
-            Arc::default(),
+            redactor,
         ));
         Setup {
             reader,
@@ -1205,7 +1211,14 @@ pub mod test {
         values: impl Iterator<Item = i64>,
     ) {
         let expected = rows(values);
-        let setup = setup(engine, config, mock, Box::new(|_, _| ()), false);
+        let setup = setup(
+            engine,
+            config,
+            mock,
+            Box::new(|_, _| ()),
+            false,
+            Arc::default(),
+        );
         assert!(setup.parser.state().data.is_empty());
         assert!(!setup.consumer.state().eoi);
 
@@ -1259,6 +1272,7 @@ pub mod test {
             mock,
             Box::new(|_, _| ()),
             true,
+            Arc::default(),
         );
         setup.consumer.set_max_batch_size(MAX_BATCH_SIZE);
         setup.reader.extend();
@@ -1481,7 +1495,14 @@ pub mod test {
         mock.expect_get_object_keys()
             .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
             .return_once(|_, _, _, _| Ok((objects, None)));
-        let setup = setup(engine, MULTI_KEY_CONFIG, mock, Box::new(|_, _| ()), false);
+        let setup = setup(
+            engine,
+            MULTI_KEY_CONFIG,
+            mock,
+            Box::new(|_, _| ()),
+            false,
+            Arc::default(),
+        );
         setup.reader.extend();
         let updates =
             wait_for_rows_within(setup.collection.as_ref(), 1000, ROWS_TIMEOUT_MS, || {
@@ -1491,14 +1512,19 @@ pub mod test {
         assert_eq!(updates.zset().unwrap(), rows(0..1000).zset().unwrap());
     }
 
-    /// A listing that fails is a fatal error that names the S3 error.
+    /// A missing bucket is fatal and the listing error uses its endpoint reference.
     #[engine_test]
-    pub fn list_object_read_error(engine: &dyn ConnectorTestEngine) {
+    pub fn list_failure_redacts_endpoint_bucket(engine: &dyn ConnectorTestEngine) {
+        let bucket = "test-bucket";
+        let reference = "${secret:kubernetes:s3/bucket}";
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, bucket);
         let mut mock = MockS3Client::default();
         mock.expect_get_object_keys()
-            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
-            .return_once(|_, _, _, _| {
-                Err(ListObjectsV2Error::NoSuchBucket(NoSuchBucketBuilder::default().build()).into())
+            .with(eq(bucket), eq(""), eq(&None), eq(&None))
+            .return_once(|bucket, _, _, _| {
+                let error = NoSuchBucketBuilder::default().message(bucket).build();
+                Err(ListObjectsV2Error::NoSuchBucket(error).into())
             });
         let (sender, receiver) = std::sync::mpsc::channel();
         let setup = setup(
@@ -1510,14 +1536,16 @@ pub mod test {
                 let _ = sender.send((fatal, format!("{error}")));
             }),
             false,
+            redactor,
         );
         setup.reader.extend();
-        assert_eq!(
-            receiver
-                .recv_timeout(ERROR_TIMEOUT)
-                .expect("the connector reports no error for a missing bucket"),
-            (true, "NoSuchBucket".to_string())
-        );
+        let (fatal, message) = receiver
+            .recv_timeout(ERROR_TIMEOUT)
+            .expect("the connector reports no error for a missing bucket");
+        assert!(fatal);
+        assert!(message.contains("NoSuchBucket"), "{message}");
+        assert!(message.contains(reference), "{message}");
+        assert!(!message.contains(bucket), "{message}");
     }
 
     #[test]
