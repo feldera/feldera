@@ -342,6 +342,7 @@ mod tests {
             index,
             tag: tag.map(str::to_string),
             message: msg.to_string(),
+            fatal: false,
         }
     }
 
@@ -357,7 +358,10 @@ mod tests {
             num_parse_errors: 1,
             transport_errors: vec![
                 mk_error(0, Some("kafka"), "broker unavailable"),
-                mk_error(1, Some("kafka"), "offset out of range"),
+                ConnectorError {
+                    fatal: true,
+                    ..mk_error(1, Some("kafka"), "offset out of range")
+                },
             ],
             parse_errors: vec![mk_error(0, None, "bad JSON: unexpected token")],
         };
@@ -382,13 +386,16 @@ mod tests {
             transmitted_records: 99,
             transmitted_bytes: 2048,
             num_encode_errors: 3,
-            num_transport_errors: 0,
+            num_transport_errors: 1,
             encode_errors: vec![
                 mk_error(0, Some("avro"), "schema mismatch"),
                 mk_error(1, Some("avro"), "null field"),
                 mk_error(2, None, "unknown"),
             ],
-            transport_errors: vec![],
+            transport_errors: vec![ConnectorError {
+                fatal: true,
+                ..mk_error(0, None, "permission denied")
+            }],
             snapshot_sent: false,
         };
 
@@ -397,7 +404,8 @@ mod tests {
         let encode = ConnectorErrorList::from_api_type(restored.encode_errors.clone());
 
         assert_eq!(encode.to_api_type(), original.encode_errors);
-        assert!(restored.transport_errors.is_empty());
+        let transport = ConnectorErrorList::from_api_type(restored.transport_errors);
+        assert_eq!(transport.to_api_type(), original.transport_errors);
     }
 
     /// Old-format checkpoint (written before the error-list fields existed)

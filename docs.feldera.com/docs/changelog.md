@@ -27,6 +27,10 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: each error in the connector status now has a `fatal` flag.  The
+  flag stays after the pipeline resumes from a checkpoint.  `fatal_error`
+  shows the first fatal error of the current run only, as before.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.
