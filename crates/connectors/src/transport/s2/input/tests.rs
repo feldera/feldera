@@ -34,6 +34,47 @@ fn open_redacts_basin_on_invalid_endpoint() {
     );
 }
 
+/// A runtime error from the worker goes through the endpoint redactor.
+#[tokio::test]
+async fn runtime_error_redacts_the_endpoint_value() {
+    let value = "private-host.example";
+    let reference = "${secret:kubernetes:s2-input/host}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, value);
+    for (message, fatal) in [
+        (format!("unknown {value}"), true),
+        (format!("connect: {value}"), false),
+    ] {
+        let stream = Arc::new(FakeS2Stream::new(vec![FakeAction::Session(Err(
+            S2Error::Client(message),
+        ))]));
+        let (sender, receiver) = unbounded_channel();
+        let consumer = RecordingConsumer::new();
+        consumer.allow_errors();
+        let handle = tokio::spawn(S2Reader::worker_task_with_backoff(
+            S2InputEndpoint::new(basic_config(S2StartFrom::Beginning), redactor.clone()).unwrap(),
+            S2CheckpointMetadata {
+                seq_num_range: 0..0,
+                position_resolved: true,
+            },
+            stream,
+            Box::new(consumer.clone()),
+            Box::new(RecordingParser::new()),
+            receiver,
+            BackoffConfig {
+                initial: Duration::from_secs(3600),
+                max: Duration::from_secs(3600),
+            },
+        ));
+        sender.send(InputReaderCommand::Extend).unwrap();
+        wait_for(|| consumer.error_count() == 1).await;
+        let (is_fatal, text) = consumer.errors()[0].clone();
+        assert_eq!(is_fatal, fatal);
+        assert!(text.contains(reference) && !text.contains(value), "{text}");
+        handle.abort();
+    }
+}
+
 #[test]
 fn classifies_server_codes_exactly() {
     for code in [
