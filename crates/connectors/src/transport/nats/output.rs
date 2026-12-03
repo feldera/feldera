@@ -158,13 +158,15 @@ impl NatsOutputConnection {
     /// retrying transient failures until acknowledged or `shutdown` fires.
     fn publish(
         &self,
-        subject: &str,
+        config: &cfg::NatsOutputConfig,
+        display_subject: &str,
         payload: &[u8],
         message_id: Option<&str>,
-        publish_timeout: Duration,
         shutdown: &CancellationToken,
         redactor: &SecretRedactor,
     ) -> AnyResult<()> {
+        let subject = &config.subject;
+        let publish_timeout = config.publish_timeout().into();
         // A payload over the limit is not rejected before it reaches the wire
         // on the JetStream publish path: the server's refusal comes back as an
         // ack failure of kind `Other`. Check up front and fail with the limit
@@ -204,9 +206,9 @@ impl NatsOutputConnection {
                 let failure = match tokio::time::timeout(publish_timeout, outcome).await {
                     Ok(Ok(ack)) => {
                         if ack.duplicate {
-                            debug!("NATS publish to '{}' was deduplicated by the server", redactor.redact(&subject));
+                            debug!("NATS publish to '{}' was deduplicated by the server", display_subject);
                         } else {
-                            debug!("NATS publish to '{}' acknowledged", redactor.redact(&subject));
+                            debug!("NATS publish to '{}' acknowledged", display_subject);
                         }
                         return Ok(());
                     }
@@ -222,7 +224,7 @@ impl NatsOutputConnection {
                 if attempt % 100 == 1 {
                     warn!(
                         "Attempts to publish to NATS subject '{}' are failing (attempt {attempt}: {}); will keep retrying",
-                        redactor.redact(&subject), diagnostic(failure, redactor)
+                        display_subject, diagnostic(failure, redactor)
                     );
                 }
                 tokio::time::sleep(delay).await;
@@ -234,6 +236,8 @@ impl NatsOutputConnection {
 
 /// Handles output to a NATS subject.
 pub struct NatsOutputEndpoint {
+    display_subject: String,
+    display_server_url: String,
     redactor: Arc<SecretRedactor>,
     config: cfg::NatsOutputConfig,
     connection: Option<NatsOutputConnection>,
@@ -256,6 +260,9 @@ impl NatsOutputEndpoint {
             cfg::NatsMessageId::None => None,
         };
         Ok(Self {
+            display_subject: redactor.redact(&config.subject).into_owned(),
+            display_server_url: display_server_url(&config.connection_config.server_url, &redactor)
+                .into_owned(),
             config,
             redactor,
             connection: None,
@@ -284,8 +291,8 @@ impl NatsOutputEndpoint {
         info_span!(
             "nats_output",
             ft = false,
-            subject = %self.redactor.redact(&self.config.subject),
-            server_url = %display_server_url(&self.config.connection_config.server_url, &self.redactor),
+            subject = %self.display_subject,
+            server_url = %self.display_server_url,
         )
         .entered()
     }
@@ -300,10 +307,10 @@ impl NatsOutputEndpoint {
             .as_mut()
             .map(|message_ids| message_ids.next_id(buffer));
         connection.publish(
-            &self.config.subject,
+            &self.config,
+            &self.display_subject,
             buffer,
             message_id,
-            self.config.publish_timeout().into(),
             &self.shutdown,
             &self.redactor,
         )
@@ -422,9 +429,7 @@ impl OutputEndpoint for NatsOutputEndpoint {
 
         debug!(
             "Connected NATS output endpoint to subject '{}' (max message size: {} bytes, overhead: {} bytes)",
-            self.redactor.redact(&subject),
-            connection.max_message_size,
-            connection.overhead_bytes
+            self.display_subject, connection.max_message_size, connection.overhead_bytes
         );
 
         self.connection = Some(connection);

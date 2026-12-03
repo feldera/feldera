@@ -116,14 +116,13 @@ fn runtime_connect_error_redacts_server_url() {
     }
 
     let reference = "${secret:kubernetes:nats-input/server-url}";
-    for url in [
-        "nats://svc:private-password@127.0.0.1:1",
-        "nats://127.0.0.1:1",
-    ] {
+    let connect_error = |url: &str| {
         let redactor = Arc::new(SecretRedactor::new());
         redactor.register(reference, url);
         let config = serde_json::from_value(json!({
             "connection_config": {"server_url": url, "connection_timeout": "1s"},
+            "retry_interval": "5s",
+            "retry_max_interval": "5s",
             "stream_name": "orders",
             "consumer_config": {"deliver_policy": "All"},
         }))
@@ -142,13 +141,20 @@ fn runtime_connect_error_redacts_server_url() {
         reader.request(InputReaderCommand::Extend);
         wait(|| consumer.state().endpoint_error.is_some(), 30_000)
             .expect("NATS did not report the connection failure");
-        let text = consumer.get_error().unwrap();
-        assert!(text.contains("NATS initialization failed"), "{text}");
-        assert!(!text.contains("private-password"), "{text}");
-        if !url.contains('@') {
-            assert!(text.contains(reference), "{text}");
-            assert!(!text.contains("127.0.0.1"), "{text}");
-        }
+        consumer.get_error().unwrap()
+    };
+    let expected = connect_error("nats://127.0.0.1:1");
+    assert!(
+        expected.contains("NATS initialization failed"),
+        "{expected}"
+    );
+    assert!(expected.contains(reference), "{expected}");
+    assert!(!expected.contains("127.0.0.1"), "{expected}");
+    for url in [
+        "nats://svc:private-password@127.0.0.1:1",
+        "nats://svc:private-password@127.0.0.1:1?token=private-query-token",
+    ] {
+        assert_eq!(connect_error(url), expected);
     }
 }
 
