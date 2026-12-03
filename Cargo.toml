@@ -295,8 +295,11 @@ petgraph = "0.6.0"
 pg-client-config = "0.1.2"
 pin-project-lite = "0.2.16"
 postgres = "0.19.10"
-# rustls rather than the default native-tls, which pulls the OpenSSL crate.
-postgresql_embedded = { version = "0.20.0", default-features = false, features = ["bundled", "rustls", "theseus"] }
+# rustls on aws-lc-rs rather than the default native-tls, which pulls the
+# OpenSSL crate. The `bundled` build script downloads PostgreSQL from GitHub;
+# 0.22 finds an exact POSTGRESQL_VERSION with one request, where 0.20 paged
+# through every release and failed CI when a page came back truncated.
+postgresql_embedded = { version = "0.22.0", default-features = false, features = ["bundled", "tls-rustls-aws-lc-rs", "theseus"] }
 pprof = "0.15.0"
 pretty_assertions = "1.4.0"
 prettyplease = "0.2.22"
