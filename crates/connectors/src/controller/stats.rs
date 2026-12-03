@@ -3417,7 +3417,8 @@ struct ActiveBatch {
     /// The thread that gives the batch to the connector.
     output_thread: ThreadId,
     steps: DroppedSteps,
-    /// The endpoint reported an encode error or a fatal transport error for this batch.
+    /// The endpoint reported an encode error, a failed write, or a fatal
+    /// transport error for this batch.
     failed: bool,
 }
 
@@ -3469,7 +3470,7 @@ impl OutputEndpointStatus {
     /// Returns the last step of the batch that is in the connector, and marks
     /// the batch as failed if `failed`. An error from another thread gets no
     /// step and marks nothing.
-    fn record_batch_error(&self, failed: bool) -> Option<Step> {
+    pub(super) fn record_batch_error(&self, failed: bool) -> Option<Step> {
         let mut status = self.batch_status.lock().unwrap();
         let batch = status.active.as_mut()?;
         // A thread of the connector can report the failure of an earlier batch.

@@ -7195,6 +7195,48 @@ pub fn dropped_buffer_flush_covers_both_requests(engine: &dyn PipelineTestEngine
     controller.stop().unwrap();
 }
 
+#[engine_test]
+pub fn dropped_flush_after_an_empty_transaction_step(engine: &dyn PipelineTestEngine) {
+    let controller = dropped_steps_controller(engine);
+    let config = serde_json::from_value(json!({
+        "stream": "test_output1", "transport": { "name": "null_output" }, "format": { "name": "csv" }
+    })).unwrap();
+    controller
+        .add_output_endpoint("existing", &config, Box::new(DiscardOutputEndpoint), None)
+        .unwrap();
+    controller.start();
+    let earlier = ingress_rows(&controller, "earlier", 0..1);
+    controller.request_step();
+    wait_for_completion(&controller, &earlier);
+    let earlier_step = controller.completion_status(&earlier).unwrap().unwrap();
+
+    add_failing_sink(&controller, false, Some(1));
+    controller.start_transaction().unwrap();
+    let token = ingress_rows(&controller, "in_transaction", 1..2);
+    controller.request_step();
+    wait(
+        || controller.completion_status(&token).unwrap().is_some(),
+        default_timeout_ms(),
+    )
+    .unwrap();
+    controller
+        .start_commit_transaction(TransactionToCommit::Open)
+        .unwrap();
+    wait_for_completion(&controller, &token);
+    let step = controller.completion_status(&token).unwrap().unwrap();
+    let status = controller.output_endpoint_status("sink").unwrap();
+    let [range] = status.dropped_steps.as_slice() else {
+        panic!("expected one dropped flush, got {:?}", status.dropped_steps);
+    };
+    assert!(
+        range.first_step > earlier_step,
+        "flush starts at {} but step {earlier_step} completed before the sink was added",
+        range.first_step
+    );
+    assert!((range.first_step..=range.last_step).contains(&step));
+    controller.stop().unwrap();
+}
+
 /// A dropped initial snapshot covers all the steps before it.
 #[engine_test]
 pub fn dropped_initial_snapshot_covers_an_earlier_request(engine: &dyn PipelineTestEngine) {
@@ -7273,6 +7315,80 @@ impl OutputEndpoint for ShutdownFailingOutputEndpoint {
     fn is_fault_tolerant(&self) -> bool {
         false
     }
+}
+
+#[engine_test]
+pub fn dropped_batch_end_error_is_local_to_the_failing_sink(engine: &dyn PipelineTestEngine) {
+    let file = NamedTempFile::new().unwrap();
+    let config = serde_json::from_value(json!({
+        "name": "test", "workers": 2, "clock_resolution_usecs": null,
+        "min_batch_size_records": 1000, "max_buffering_delay_usecs": 3_600_000_000u64,
+        "outputs": {
+            "written": {
+                "stream": "test_output1",
+                "transport": { "name": "file_output", "config": { "path": file.path() } },
+                "format": { "name": "csv" }
+            }
+        }
+    }))
+    .unwrap();
+    let controller = engine
+        .controller(
+            &TestCircuit::identity(relation()),
+            &config,
+            Box::new(|err, tag| {
+                assert_eq!(tag.as_deref(), Some("failed-outprobe_batch_end"), "{err}");
+            }),
+        )
+        .unwrap();
+    let (entered, _entered_rx) = mpsc::channel();
+    let (release_tx, release) = mpsc::channel();
+    // Release the endpoint before shutdown to test a write failure during normal output.
+    release_tx.send(()).unwrap();
+    let output_config = serde_json::from_value(json!({
+        "stream": "test_output1", "transport": { "name": "null_output" }, "format": { "name": "csv" }
+    })).unwrap();
+    controller
+        .add_output_endpoint(
+            "failed",
+            &output_config,
+            Box::new(ShutdownFailingOutputEndpoint {
+                entered,
+                release,
+                waited: false,
+            }),
+            None,
+        )
+        .unwrap();
+    controller.start();
+    let token = ingress_rows(&controller, "first", 1..2);
+    controller.request_step();
+    wait_for_completion(&controller, &token);
+    let step = controller.completion_status(&token).unwrap().unwrap();
+    let failed = controller.output_endpoint_status("failed").unwrap();
+    assert!(failed.fatal_error.is_none());
+    assert_eq!(failed.transport_errors.unwrap()[0].step, Some(step));
+    assert!(
+        failed
+            .dropped_steps
+            .iter()
+            .any(|r| (r.first_step..=r.last_step).contains(&step)),
+        "step {step} missing from {:?}",
+        failed.dropped_steps
+    );
+    assert!(
+        controller
+            .output_endpoint_status("written")
+            .unwrap()
+            .dropped_steps
+            .is_empty()
+    );
+    assert!(
+        std::fs::read_to_string(file.path())
+            .unwrap()
+            .contains("row-1")
+    );
+    controller.stop().unwrap();
 }
 
 /// An output endpoint error that a shutdown causes is not reported as an

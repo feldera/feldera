@@ -85,9 +85,11 @@ token. Compare the two to find the requests whose output can be missing:
 
 1. When the token of a request is complete, read its `step` from
    `/completion_status` and keep it. Call it `S`.
-2. Call `P` the `step` that you kept for the previous request on the same
-   input connector. Use 0 for the first request. The pipeline processed the
-   input of the request in the steps from `P` to `S`.
+2. Choose a lower bound `P`. If the previous request on the same input
+   connector ended before this request started, use its saved step. If the
+   requests overlap, as with parallel HTTP uploads, use a step you knew was
+   complete before this upload started. Use 0 for the first request or if
+   you do not have a safe lower bound.
 3. Read `dropped_steps` of each output connector from the
    [connector status](/api/get-output-status) endpoint or from `/stats`.
 4. If a range has `first_step <= S` and `last_step >= P`, output of the
@@ -102,12 +104,14 @@ pipeline still has, which can be a later step.
 |---|---|
 | A step can have input of more than one request | The check can name a request whose output was written. |
 | The `step` of the previous token was read late | `P` can be too high, and the check can then miss a dropped step. |
-| The list has at most 100 ranges, and only of the current run | The oldest ranges are removed first. A restart of the pipeline clears the list. |
+| Range history | Each host keeps its 100 newest ranges for this connector. The combined list includes the ranges from all hosts. A restart clears the list. |
 | Transactions | The output of a transaction leaves at its commit. If the connector drops that output, the range has all the steps of the transaction. |
 | Output buffer | If the connector drops a flush of its output buffer, the range has all the steps since the previous flush. |
 | Initial snapshot | If the connector drops its initial snapshot, the range starts at step 0, because a snapshot has the output of all earlier input. |
 | The connector reports the failure later, or from a thread of its own | The steps are not in the list, and the error has no `step`. Only an error that the connector reports while it writes the batch, on the output thread of the pipeline, puts steps in the list. The Kafka output connectors can report a delivery failure in this way. |
-| Kind of error | An encode error or a fatal transport error puts the steps of the batch in the list. An error that is not fatal does not. |
+| Kind of error | An encode error, a fatal transport error, or a write that returns an error adds the batch to the list. A non-fatal error from a connector callback alone does not. |
+| Skipped rows | A connector can skip a row and write the rest of the batch. The list omits these row errors. For example, the Postgres connector can skip a row with a duplicate key. |
+| Distributed Delta Lake | The connector commits the files in a later step, after it writes the batch. The list omits a failure of that commit. |
 
 When an error of an output connector has a `step`, it is the `last_step` of
 the range of its batch.

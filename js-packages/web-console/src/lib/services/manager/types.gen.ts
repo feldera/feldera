@@ -2259,8 +2259,9 @@ export type DisplaySchedule =
 /**
  * A range of steps whose output an output connector did not write completely.
  *
- * The connector reported an encode error or a fatal transport error while it
- * wrote a batch with the output of these steps.
+ * While the connector wrote a batch with the output of these steps, the
+ * encoder failed, a write returned an error, or the connector reported a
+ * fatal transport error.
  */
 export type DroppedSteps = {
   /**
@@ -4420,9 +4421,11 @@ export type OutputEndpointStatus = {
    * The steps whose output the connector did not write completely, in
    * ascending order.
    *
-   * The list covers the current run of the pipeline and keeps the 100
-   * ranges with the highest steps. Compare the ranges with the `step` of a
-   * completion token to find the input whose output can be missing.
+   * The list covers the current run of the pipeline. Each host keeps the
+   * 100 ranges with the highest steps, and the status of a multihost
+   * pipeline has the union of the lists of its hosts. Compare the ranges
+   * with the `step` of a completion token to find the input whose output
+   * can be missing.
    */
   dropped_steps?: Array<DroppedSteps>
   /**

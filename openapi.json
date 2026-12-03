@@ -11150,7 +11150,7 @@
       },
       "DroppedSteps": {
         "type": "object",
-        "description": "A range of steps whose output an output connector did not write completely.\n\nThe connector reported an encode error or a fatal transport error while it\nwrote a batch with the output of these steps.",
+        "description": "A range of steps whose output an output connector did not write completely.\n\nWhile the connector wrote a batch with the output of these steps, the\nencoder failed, a write returned an error, or the connector reported a\nfatal transport error.",
         "required": [
           "first_step",
           "last_step"
@@ -13601,7 +13601,7 @@
             "items": {
               "$ref": "#/components/schemas/DroppedSteps"
             },
-            "description": "The steps whose output the connector did not write completely, in\nascending order.\n\nThe list covers the current run of the pipeline and keeps the 100\nranges with the highest steps. Compare the ranges with the `step` of a\ncompletion token to find the input whose output can be missing."
+            "description": "The steps whose output the connector did not write completely, in\nascending order.\n\nThe list covers the current run of the pipeline. Each host keeps the\n100 ranges with the highest steps, and the status of a multihost\npipeline has the union of the lists of its hosts. Compare the ranges\nwith the `step` of a completion token to find the input whose output\ncan be missing."
           },
           "encode_errors": {
             "type": "array",

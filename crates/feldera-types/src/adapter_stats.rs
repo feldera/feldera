@@ -647,8 +647,9 @@ pub struct ExternalOutputEndpointMetrics {
 
 /// A range of steps whose output an output connector did not write completely.
 ///
-/// The connector reported an encode error or a fatal transport error while it
-/// wrote a batch with the output of these steps.
+/// While the connector wrote a batch with the output of these steps, the
+/// encoder failed, a write returned an error, or the connector reported a
+/// fatal transport error.
 #[derive(Debug, Deserialize, Serialize, ToSchema, Clone, PartialEq, Eq)]
 pub struct DroppedSteps {
     /// The first step of the range.
@@ -664,6 +665,13 @@ impl DroppedSteps {
     /// Adds `other` to `ranges`, merges the ranges that touch or overlap, and
     /// keeps the [`MAX_DROPPED_STEP_RANGES`] ranges with the highest steps.
     pub fn merge_ranges(ranges: &mut Vec<Self>, other: impl IntoIterator<Item = Self>) {
+        Self::union_ranges(ranges, other);
+        ranges.drain(..ranges.len().saturating_sub(MAX_DROPPED_STEP_RANGES));
+    }
+
+    /// Adds `other` to `ranges` and merges the ranges that touch or overlap,
+    /// with no limit: the union of the lists of several hosts.
+    fn union_ranges(ranges: &mut Vec<Self>, other: impl IntoIterator<Item = Self>) {
         ranges.extend(other);
         ranges.sort_unstable_by_key(|range| range.first_step);
         ranges.dedup_by(|next, previous| {
@@ -674,7 +682,6 @@ impl DroppedSteps {
                 false
             }
         });
-        ranges.drain(..ranges.len().saturating_sub(MAX_DROPPED_STEP_RANGES));
     }
 }
 
@@ -694,9 +701,11 @@ pub struct ExternalOutputEndpointStatus {
     /// The steps whose output the connector did not write completely, in
     /// ascending order.
     ///
-    /// The list covers the current run of the pipeline and keeps the 100
-    /// ranges with the highest steps. Compare the ranges with the `step` of a
-    /// completion token to find the input whose output can be missing.
+    /// The list covers the current run of the pipeline. Each host keeps the
+    /// 100 ranges with the highest steps, and the status of a multihost
+    /// pipeline has the union of the lists of its hosts. Compare the ranges
+    /// with the `step` of a completion token to find the input whose output
+    /// can be missing.
     #[serde(default)]
     pub dropped_steps: Vec<DroppedSteps>,
     /// Recent encoding errors on this endpoint.
@@ -785,7 +794,7 @@ impl ExternalOutputEndpointStatus {
         if self.fatal_error.is_none() {
             self.fatal_error = fatal_error;
         }
-        DroppedSteps::merge_ranges(&mut self.dropped_steps, dropped_steps);
+        DroppedSteps::union_ranges(&mut self.dropped_steps, dropped_steps);
         merge_errors(&mut self.encode_errors, encode_errors);
         merge_errors(&mut self.transport_errors, transport_errors);
         self.health = merge_health(self.health.take(), health);
@@ -1328,6 +1337,58 @@ mod tests {
             b.dropped_steps = vec![range(1, 2), range(5, 6), range(8, 8)];
             a.merge(b);
             assert_eq!(a.dropped_steps, [range(1, 6), range(8, 9)]);
+        }
+
+        #[test]
+        fn dropped_step_union_is_independent_of_host_order() {
+            use super::super::{DroppedSteps, MAX_DROPPED_STEP_RANGES};
+
+            let point = |step| DroppedSteps {
+                first_step: step,
+                last_step: step,
+            };
+            let last = 2 * MAX_DROPPED_STEP_RANGES as u64;
+            let hosts = [
+                (2..=last).step_by(2).map(point).collect::<Vec<_>>(),
+                vec![point(last + 2), point(last + 4)],
+                vec![
+                    DroppedSteps {
+                        first_step: 5,
+                        last_step: 7,
+                    },
+                    point(last + 6),
+                ],
+            ];
+            let mut expected = vec![
+                point(2),
+                DroppedSteps {
+                    first_step: 4,
+                    last_step: 8,
+                },
+            ];
+            expected.extend((10..=last + 6).step_by(2).map(point));
+
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut merged = output_status(last + 6, 0);
+                for host in order {
+                    let mut status = output_status(last + 6, 0);
+                    status.dropped_steps.clone_from(&hosts[host]);
+                    merged.merge(status);
+                }
+                assert_eq!(
+                    merged.dropped_steps.len(),
+                    expected.len(),
+                    "host order {order:?}"
+                );
+                assert_eq!(merged.dropped_steps, expected, "host order {order:?}");
+            }
         }
 
         #[test]
