@@ -1908,16 +1908,15 @@ fn rest_create_namespace(namespace: &str) {
     );
 }
 
-/// Runs a pipeline that writes `rows` of `relation` to `table` through the output connector.
+/// Runs a pipeline that writes `rows` of `relation` through an output connector with `transport`.
 fn write_with_output_connector(
     engine: &dyn PipelineTestEngine,
     relation: &Relation,
-    table: &str,
+    transport: Value,
     rows: &[Value],
 ) {
     init_test_logger();
     let input_file = data_to_ndjson(rows);
-    let transport = rest_output_config(table);
     let config = serde_json::from_value(json!({
         "name": "test",
         "workers": 4,
@@ -1964,11 +1963,11 @@ fn write_with_output_connector(
     controller.stop().unwrap();
 }
 
-/// Reads `table` with the input connector as rows of `relation`.
+/// Reads a table with an input connector with `config` as rows of `relation`.
 fn read_with_input_connector(
     engine: &dyn PipelineTestEngine,
     relation: &Relation,
-    table: &str,
+    config: Value,
     rows: usize,
 ) -> ZSet {
     let json_file = NamedTempFile::new().unwrap();
@@ -1976,7 +1975,7 @@ fn read_with_input_connector(
         engine,
         relation,
         &[],
-        rest_follow_config(table, "snapshot"),
+        config,
         &json_file.path().display().to_string(),
     );
     pipeline.start();
@@ -2010,9 +2009,14 @@ pub fn rest_output_round_trip(engine: &dyn PipelineTestEngine) {
     let all = data(5000);
     let table = fresh_table("output_round_trip");
 
-    write_with_output_connector(engine, &relation(), &table, &all);
+    write_with_output_connector(engine, &relation(), rest_output_config(&table), &all);
 
-    let zset = read_with_input_connector(engine, &relation(), &table, all.len());
+    let zset = read_with_input_connector(
+        engine,
+        &relation(),
+        rest_follow_config(&table, "snapshot"),
+        all.len(),
+    );
     assert_eq!(zset.len(), all.len());
     assert_eq!(zset, expected_zset(&relation(), &all));
 }
@@ -2027,9 +2031,204 @@ pub fn rest_output_appends_to_its_table(engine: &dyn PipelineTestEngine) {
         .collect();
     let table = fresh_table("output_appends");
 
-    write_with_output_connector(engine, &relation, &table, &all[..1000]);
-    write_with_output_connector(engine, &relation, &table, &all[1000..]);
+    write_with_output_connector(engine, &relation, rest_output_config(&table), &all[..1000]);
+    write_with_output_connector(engine, &relation, rest_output_config(&table), &all[1000..]);
 
-    let zset = read_with_input_connector(engine, &relation, &table, all.len());
+    let zset = read_with_input_connector(
+        engine,
+        &relation,
+        rest_follow_config(&table, "snapshot"),
+        all.len(),
+    );
+    assert_eq!(zset, expected_zset(&relation, &all));
+}
+
+/// [`v3_types_relation`] in the form Unity Catalog accepts, plus a nullable column.
+/// Unity refuses a struct with a NOT NULL field as an array element or a map value,
+/// so the fields of those structs are nullable.
+pub fn unity_relation() -> Relation {
+    let with_nullable: Vec<Field> = relations::basic_columns()
+        .into_iter()
+        .map(|mut field| {
+            field.columntype.nullable = true;
+            field
+        })
+        .collect();
+    let mut relation = v3_types_relation();
+    relation.name = "iceberg_unity".into();
+    for field in &mut relation.fields {
+        match field.name.name().as_str() {
+            "struct_array" => {
+                field.columntype =
+                    ColumnType::array(false, ColumnType::structure(false, &with_nullable))
+            }
+            "string_struct_map" => {
+                field.columntype = ColumnType::map(
+                    false,
+                    ColumnType::varchar(false),
+                    ColumnType::structure(false, &with_nullable),
+                )
+            }
+            _ => {}
+        }
+    }
+    relation
+        .fields
+        .push(Field::new("ni".into(), ColumnType::bigint(true)));
+    relation
+}
+
+/// A Unity Catalog table that is dropped when the test ends, also on a panic.
+struct UnityTable {
+    host: String,
+    token: String,
+    /// `<schema>.<table>`, in the catalog that `rest.warehouse` names.
+    name: String,
+}
+
+impl UnityTable {
+    const CATALOG: &str = "feldera_experimental";
+
+    /// The Iceberg connector config for this table, with credentials that the catalog vends.
+    fn config(&self) -> Value {
+        json!({
+            "catalog_type": "rest",
+            "rest.uri": format!("{}/api/2.1/unity-catalog/iceberg-rest", self.host),
+            "rest.warehouse": Self::CATALOG,
+            "rest.token": self.token,
+            "rest.headers": [["X-Iceberg-Access-Delegation", "vended-credentials"]],
+            "table_name": self.name,
+        })
+    }
+
+    /// Deletes the table `<schema>.<table>` of the catalog.
+    fn delete(host: &str, token: &str, name: &str) {
+        let name = format!("{}.{name}", Self::CATALOG);
+        let url = format!("{host}/api/2.1/unity-catalog/tables/{name}");
+        // The message names only the table: CI logs are public.
+        match reqwest::blocking::Client::new()
+            .delete(url)
+            .bearer_auth(token)
+            .send()
+        {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => eprintln!("dropping table '{name}': {}", response.status()),
+            Err(e) => eprintln!("dropping table '{name}': {}", e.without_url()),
+        }
+    }
+
+    /// Deletes the tables of earlier runs that are older than a day: a cancelled run
+    /// does not drop its table.
+    fn delete_stale(host: &str, token: &str, schema: &str, prefix: &str) {
+        let day_ago_ms = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            - std::time::Duration::from_secs(24 * 3600))
+        .as_millis() as i64;
+        // Collect all pages first: a delete while listing can move tables between pages.
+        let mut stale = Vec::new();
+        let mut page_token = String::new();
+        for _ in 0..100 {
+            let url = format!(
+                "{host}/api/2.1/unity-catalog/tables?catalog_name={}&schema_name={schema}&page_token={page_token}",
+                Self::CATALOG
+            );
+            let Some(page) = reqwest::blocking::Client::new()
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .and_then(|response| response.text())
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            else {
+                break;
+            };
+            for table in page["tables"].as_array().into_iter().flatten() {
+                if let (Some(name), Some(created_ms)) =
+                    (table["name"].as_str(), table["created_at"].as_i64())
+                    && name.starts_with(prefix)
+                    && created_ms < day_ago_ms
+                {
+                    stale.push(format!("{schema}.{name}"));
+                }
+            }
+            match page["next_page_token"].as_str() {
+                Some(next) if !next.is_empty() => page_token = next.to_string(),
+                _ => break,
+            }
+        }
+        for name in stale {
+            Self::delete(host, token, &name);
+        }
+    }
+}
+
+impl Drop for UnityTable {
+    fn drop(&mut self) {
+        Self::delete(&self.host, &self.token, &self.name);
+    }
+}
+
+/// The output connector writes each column type of [`unity_relation`] to a Unity Catalog
+/// managed table with vended credentials (short-lived storage credentials that the catalog
+/// gives the connector). The input connector reads back the same rows.
+#[engine_test(cfg(feature = "iceberg-tests-unity"))]
+pub fn unity_output_round_trip(engine: &dyn PipelineTestEngine) {
+    let env = |key| std::env::var(key).ok().filter(|v| !v.is_empty());
+    // CI sets these through Databricks workload identity federation, see test-adapters.yml.
+    let (Some(token), Some(host)) = (
+        env("DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN"),
+        env("DELTA_TABLE_TEST_UNITY_HOST"),
+    ) else {
+        println!(
+            "DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN or DELTA_TABLE_TEST_UNITY_HOST is unset; skipping"
+        );
+        return;
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let host = host.trim_end_matches('/').to_string();
+    UnityTable::delete_stale(&host, &token, "iceberg_sink_test", "output_round_trip_");
+    // The schema is shared by all CI runs, so the table name must be unique.
+    let table = UnityTable {
+        host,
+        token,
+        name: format!("iceberg_sink_test.output_round_trip_{nanos}"),
+    };
+    let relation = unity_relation();
+    let all: Vec<Value> = data(5000)
+        .into_iter()
+        .map(|mut row| {
+            let row_map = row.as_object_mut().unwrap();
+            for column in ["tm", "fixed"] {
+                row_map.remove(column);
+            }
+            let id = row_map["l"].as_i64().unwrap();
+            if id % 2 == 0 {
+                row_map.insert("ni".into(), Value::Null);
+                // NULLs in the nullable struct fields of a list element and a map value.
+                row_map["struct_array"][0]["s"] = Value::Null;
+                for value in row_map["string_struct_map"]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                {
+                    value["b"] = Value::Null;
+                }
+            } else {
+                row_map.insert("ni".into(), json!(id));
+            }
+            row
+        })
+        .collect();
+
+    write_with_output_connector(engine, &relation, table.config(), &all);
+
+    let mut input = table.config();
+    input["mode"] = json!("snapshot");
+    let zset = read_with_input_connector(engine, &relation, input, all.len());
+    assert_eq!(zset.len(), all.len());
     assert_eq!(zset, expected_zset(&relation, &all));
 }

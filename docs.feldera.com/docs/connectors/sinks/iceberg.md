@@ -212,6 +212,7 @@ and does not remove them.
 | No `truncate` mode | The connector cannot empty a table. |
 | No partitioned tables | The connector refuses to write to a partitioned table. |
 | AWS Glue: no `timestamptz` | With `catalog_type` set to `glue`, the connector cannot write to a table that has, or had in an earlier schema, a `timestamptz` column, and so not a view that has a `TIMESTAMP WITH TIME ZONE` column. |
+| Databricks Unity Catalog: some types | Unity Catalog refuses a table with a `TIME` or `UUID` column, or with a NOT NULL field in a `ROW` that is in an `ARRAY` or a `MAP` value. The connector cannot create such a table. |
 | Storage credentials from the catalog | The connector takes new credentials from the catalog for each batch. One batch must not take longer to write than the credentials are valid. |
 | `rest.token` | The connector never renews this token, even when you set `rest.credential`, and stops writing when it expires. Use `rest.credential` without `rest.token` instead. |
 | No OAuth2 token exchange | The connector gets a token only with `rest.credential` (the client credentials grant), or uses `rest.token`. |

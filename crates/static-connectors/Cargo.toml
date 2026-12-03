@@ -56,6 +56,7 @@ iceberg-tests-glue = ["dbsp_connectors/iceberg-tests-glue"]
 iceberg-tests-rest = ["dbsp_connectors/iceberg-tests-rest"]
 iceberg-tests-s3tables = ["dbsp_connectors/iceberg-tests-s3tables"]
 iceberg-tests-follow = ["dbsp_connectors/iceberg-tests-follow"]
+iceberg-tests-unity = ["dbsp_connectors/iceberg-tests-unity"]
 fips = ["dbsp_connectors/fips"]
 bench-mode = ["dbsp_connectors/bench-mode"]
 # The static engine's test fixture, `test::StaticTestEngine`, for the `connector_suites` test
