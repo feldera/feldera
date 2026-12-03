@@ -1797,6 +1797,8 @@ struct FaultyPooler {
 }
 
 impl FaultyPooler {
+    const PROTOCOL_3_0: [u8; 4] = 196608u32.to_be_bytes();
+
     /// Starts a proxy in front of the server at `url`.
     fn start(url: &str) -> Self {
         let mut url = url::Url::parse(url).expect("failed to parse the postgres URL");
@@ -1817,11 +1819,12 @@ impl FaultyPooler {
         let (session_fault, session_counts) = (fault.clone(), counts.clone());
         std::thread::spawn(move || {
             for (number, client) in listener.incoming().enumerate() {
-                let (Ok(client), Ok(server)) = (client, TcpStream::connect(&server)) else {
+                let Ok(client) = client else {
                     continue;
                 };
+                let server = server.clone();
                 let (fault, counts) = (session_fault.clone(), session_counts.clone());
-                std::thread::spawn(move || Self::session(number, client, server, &fault, &counts));
+                std::thread::spawn(move || Self::session(number, client, &server, &fault, &counts));
             }
         });
 
@@ -1842,26 +1845,83 @@ impl FaultyPooler {
     fn session(
         number: usize,
         mut client: TcpStream,
-        mut server: TcpStream,
+        server_addr: &str,
         fault: &Mutex<PoolerFault>,
         counts: &PoolerCounts,
     ) {
-        let (mut from_server, mut to_client) =
-            (server.try_clone().unwrap(), client.try_clone().unwrap());
-        std::thread::spawn(move || {
-            let _ = std::io::copy(&mut from_server, &mut to_client);
-            let _ = to_client.shutdown(Shutdown::Both);
-        });
-
-        // An error here is one of the two sides closing the session.
-        let session = PoolerSession {
-            number,
-            statements: 0,
-            read_only: false,
+        let held_login = match &*fault.lock().unwrap() {
+            PoolerFault::DisconnectThenIgnoreLogin(release) => Some(release.clone()),
+            _ => None,
         };
-        let _ = Self::forward_client_messages(&mut client, &mut server, fault, counts, session);
-        let _ = client.shutdown(Shutdown::Both);
-        let _ = server.shutdown(Shutdown::Both);
+        if let Some(release) = held_login {
+            while let Ok((_, body)) = Self::read_startup_message(&mut client) {
+                if body.starts_with(&Self::PROTOCOL_3_0) {
+                    counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
+                    let _ = release.recv();
+                    break;
+                }
+                // Refuse encryption so the client sends its startup message in plain text.
+                if client.write_all(b"N").is_err() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        let Ok(mut server) = TcpStream::connect(server_addr) else {
+            return;
+        };
+        let mut from_server = server.try_clone().unwrap();
+        let relay_client = Mutex::new(Some(client.try_clone().unwrap()));
+        std::thread::scope(|scope| {
+            scope.spawn(|| Self::relay_server_messages(&mut from_server, &relay_client));
+            let session = PoolerSession {
+                number,
+                statements: 0,
+                read_only: false,
+            };
+            let _ = Self::forward_client_messages(
+                &mut client,
+                &mut server,
+                fault,
+                counts,
+                session,
+                &relay_client,
+            );
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = server.shutdown(Shutdown::Both);
+        });
+    }
+
+    fn relay_server_messages(server: &mut TcpStream, relay_client: &Mutex<Option<TcpStream>>) {
+        let mut bytes = [0; 8192];
+        loop {
+            let read = server.read(&mut bytes);
+            if matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+                continue;
+            }
+            let mut socket = relay_client.lock().unwrap();
+            let Some(client) = socket.as_mut() else {
+                return;
+            };
+            if let Ok(n) = read
+                && n > 0
+                && client.write_all(&bytes[..n]).is_ok()
+            {
+                continue;
+            }
+            let _ = client.shutdown(Shutdown::Both);
+            socket.take();
+            return;
+        }
+    }
+
+    fn read_startup_message(client: &mut TcpStream) -> std::io::Result<([u8; 4], Vec<u8>)> {
+        let mut length = [0u8; 4];
+        client.read_exact(&mut length)?;
+        let mut body = vec![0u8; u32::from_be_bytes(length) as usize - 4];
+        client.read_exact(&mut body)?;
+        Ok((length, body))
     }
 
     fn forward_client_messages(
@@ -1870,29 +1930,12 @@ impl FaultyPooler {
         fault: &Mutex<PoolerFault>,
         counts: &PoolerCounts,
         mut session: PoolerSession,
+        relay_client: &Mutex<Option<TcpStream>>,
     ) -> std::io::Result<()> {
-        /// The protocol version that opens the startup message.
-        const PROTOCOL_3_0: [u8; 4] = 196608u32.to_be_bytes();
-
         // The messages up to the startup message have a length and no type.
         loop {
-            let mut length = [0u8; 4];
-            client.read_exact(&mut length)?;
-            let mut body = vec![0u8; u32::from_be_bytes(length) as usize - 4];
-            client.read_exact(&mut body)?;
-            // Take a copy of the channel, so that the wait does not hold the lock.
-            let unanswered = match &*fault.lock().unwrap() {
-                PoolerFault::DisconnectThenIgnoreLogin(release) => Some(release.clone()),
-                _ => None,
-            };
-            if body.starts_with(&PROTOCOL_3_0)
-                && let Some(release) = unanswered
-            {
-                counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
-                let _ = release.recv();
-                return Ok(());
-            }
-            if body.starts_with(&PROTOCOL_3_0) && Self::refuse_login(fault, counts) {
+            let (length, body) = Self::read_startup_message(client)?;
+            if body.starts_with(&Self::PROTOCOL_3_0) && Self::refuse_login(fault, counts) {
                 client.write_all(&Self::error_response(&[
                     (b'S', "ERROR"),
                     (b'C', "53300"),
@@ -1905,7 +1948,7 @@ impl FaultyPooler {
             }
             server.write_all(&length)?;
             server.write_all(&body)?;
-            if body.starts_with(&PROTOCOL_3_0) {
+            if body.starts_with(&Self::PROTOCOL_3_0) {
                 break;
             }
         }
@@ -1926,6 +1969,10 @@ impl FaultyPooler {
                     _ => None,
                 };
                 if let Some(release) = unanswered {
+                    // Hold the client socket open even if the server times out.
+                    if relay_client.lock().unwrap().take().is_none() {
+                        return Ok(());
+                    }
                     counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
                     let _ = release.recv();
                     return Ok(());

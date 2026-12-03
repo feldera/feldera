@@ -178,6 +178,9 @@ struct PostgresWorker {
     /// Updated atomically after each successful `execute()` call across all
     /// workers; reset to 0 by the endpoint at batch boundaries.
     records_written: Arc<AtomicU64>,
+    /// The worker was built with a controller. A worker whose controller is
+    /// gone then counts as stopping.
+    had_controller: bool,
 }
 
 /// Ends any open transaction while the client it borrows is still there.
@@ -230,6 +233,7 @@ impl PostgresWorker {
         records_written: Arc<AtomicU64>,
     ) -> Result<Self, BackoffError> {
         let table = config.table.to_owned();
+        let had_controller = controller.strong_count() > 0;
         let mut client = connect(config, endpoint_name)?;
 
         let prepared_statements =
@@ -261,6 +265,7 @@ impl PostgresWorker {
             delete_buf: Vec::with_capacity(config.max_buffer_size.as_usize()),
             value_schema: value_schema.to_owned(),
             records_written,
+            had_controller,
         })
     }
 
@@ -292,7 +297,8 @@ impl PostgresWorker {
         // Nothing more can reach the table through this transaction, so pushing
         // the rest of the batch at it only produces more failures to report.
         // The whole transaction will eventually be retried.
-        if self.transaction_state != TransactionState::Open {
+        if self.transaction_state != TransactionState::Open || self.controller_requested_shutdown()
+        {
             return;
         }
 
@@ -600,6 +606,15 @@ These statements were successfully prepared before reconnecting. Does the table 
             .is_none_or(|controller| controller.shutdown_token().is_cancelled())
     }
 
+    /// Whether the pipeline of this worker stopped. Unlike [`Self::shutting_down`],
+    /// false for a worker built with no controller, as in tests.
+    fn controller_requested_shutdown(&self) -> bool {
+        match self.controller.upgrade() {
+            Some(controller) => controller.shutdown_token().is_cancelled(),
+            None => self.had_controller,
+        }
+    }
+
     /// Waits `duration` before the next connection attempt, giving up as soon as
     /// the pipeline is asked to stop. Returns whether the wait ran to completion.
     fn backoff_unless_shutdown(&self, duration: Duration) -> bool {
@@ -736,6 +751,18 @@ These statements were successfully prepared before reconnecting. Does the table 
             )));
         }
 
+        // A stop cannot cancel a COMMIT that the worker has already sent.
+        if self.controller_requested_shutdown() {
+            let message = "the pipeline stopped before PostgreSQL committed the batch. \
+                           Check the target table before replaying the batch.";
+            return Err(BackoffError::Permanent(match transaction.rollback() {
+                Ok(()) => anyhow!(message),
+                Err(e) => anyhow!(
+                    "{message} The rollback also failed: {}",
+                    LibraryError::wrap(e)
+                ),
+            }));
+        }
         transaction.commit()?;
 
         let num_bytes = std::mem::take(&mut self.num_bytes);
@@ -2313,31 +2340,37 @@ pub mod tests {
         /// stops, and a later wait does not take the late reply.
         #[test]
         fn wait_for_a_silent_worker_ends_on_shutdown() {
-            use super::super::{BroadcastCommand, WorkerHandle, WorkerResult};
+            use super::super::{
+                BroadcastCommand, SHUTDOWN_POLL_INTERVAL, WorkerHandle, WorkerResult,
+            };
             use std::time::{Duration, Instant};
             use tokio_util::sync::CancellationToken;
 
             let (release, blocked) = crossbeam::channel::bounded::<()>(0);
             let (received_tx, received) = crossbeam::channel::bounded(1);
+            let (sent_tx, sent) = crossbeam::channel::bounded(1);
             let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(1);
             let (result_tx, result_rx) = crossbeam::channel::bounded(1);
             let thread = std::thread::spawn(move || {
-                let _ = cmd_rx.recv();
+                cmd_rx.recv().unwrap();
                 let _ = received_tx.send(());
                 let _ = blocked.recv();
-                let _ = result_tx.send(WorkerResult::Ok {
-                    num_bytes: 1,
-                    num_rows: 1,
-                });
+                result_tx
+                    .send(WorkerResult::Ok {
+                        num_bytes: 1,
+                        num_rows: 1,
+                    })
+                    .unwrap();
+                let _ = sent_tx.send(());
             });
 
-            // Stop the pipeline after the worker took the command, while the
-            // endpoint waits for its reply.
             let token = CancellationToken::new();
             std::thread::spawn({
                 let token = token.clone();
                 move || {
-                    let _ = received.recv();
+                    received.recv().unwrap();
+                    // Let the endpoint poll for the missing reply before cancelling the wait.
+                    std::thread::sleep(3 * SHUTDOWN_POLL_INTERVAL);
                     token.cancel();
                 }
             });
@@ -2372,19 +2405,21 @@ pub mod tests {
                 "the wait must fail when the pipeline stops"
             );
 
-            // The worker now sends its late reply. The next wait must not take it.
-            let mut endpoint = waiter.join().unwrap();
-            let thread = &endpoint.handles[0].thread;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !thread.is_finished() && Instant::now() < deadline {
-                std::thread::yield_now();
-            }
+            sent.recv_timeout(Duration::from_secs(5))
+                .expect("the worker did not send its late reply");
+            let endpoint = waiter.join().unwrap();
+            let handle = &endpoint.handles[0];
             assert!(
-                endpoint
-                    .broadcast_and_collect(BroadcastCommand::BatchStart)
-                    .is_err()
+                endpoint.receive_reply(handle).is_err(),
+                "the cancelled wait accepted a late reply"
             );
-            assert_eq!((endpoint.num_bytes, endpoint.num_rows), (0, 0));
+            assert!(matches!(
+                handle.result_rx.try_recv(),
+                Ok(WorkerResult::Ok {
+                    num_bytes: 1,
+                    num_rows: 1
+                })
+            ));
         }
 
         fn insert_test(engine: &dyn ConnectorTestEngine, threads: usize) {

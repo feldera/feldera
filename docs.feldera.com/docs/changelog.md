@@ -31,6 +31,14 @@ Source edition can be found on github.
   the server or a connection pooler does not answer.  Before, the stop could
   wait with no time limit.
 
+- Connectors: the stop of a pipeline with a PostgreSQL output connector no
+  longer waits for a server or a connection pooler that does not answer.
+  Before, the stop could wait with no time limit.  A graceful stop of a
+  pipeline with checkpoints first makes a checkpoint, which waits for the
+  output of the connector, so it can stay in `Suspending`; use
+  `/stop?force=true` in that case.  A writer thread that sees the stop
+  before it sends `COMMIT` rolls back its part of the batch.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.
