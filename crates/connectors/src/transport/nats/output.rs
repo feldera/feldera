@@ -39,7 +39,7 @@ use tracing::span::EnteredSpan;
 use tracing::{debug, info_span, warn};
 use xxhash_rust::xxh3::xxh3_128;
 
-use super::{diagnostic, display_server_url};
+use super::display_server_url;
 use crate::transport::nats::input::config_utils::translate_connect_options;
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 
@@ -224,7 +224,7 @@ impl NatsOutputConnection {
                 if attempt % 100 == 1 {
                     warn!(
                         "Attempts to publish to NATS subject '{}' are failing (attempt {attempt}: {}); will keep retrying",
-                        display_subject, diagnostic(failure, redactor)
+                        display_subject, ConnectorDiagnostic::from_anyhow(failure, redactor)
                     );
                 }
                 tokio::time::sleep(delay).await;
@@ -254,7 +254,8 @@ impl NatsOutputEndpoint {
         shutdown: CancellationToken,
         redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
-        Self::validate(&config).map_err(|e| AnyError::new(diagnostic(e, &redactor)))?;
+        Self::validate(&config)
+            .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &redactor)))?;
         let message_ids = match config.message_id {
             cfg::NatsMessageId::ContentHash => Some(MessageIdGenerator::default()),
             cfg::NatsMessageId::None => None,
@@ -425,7 +426,7 @@ impl OutputEndpoint for NatsOutputEndpoint {
                 max_message_size,
             })
         })
-        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)))?;
 
         debug!(
             "Connected NATS output endpoint to subject '{}' (max message size: {} bytes, overhead: {} bytes)",
@@ -455,7 +456,7 @@ impl OutputEndpoint for NatsOutputEndpoint {
 
     fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
         self.publish_buffer(buffer)
-            .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))
+            .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)))
     }
 
     fn push_key(

@@ -16,7 +16,6 @@ use feldera_iceberg::{
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
-use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::iceberg::IcebergWriterConfig;
@@ -27,10 +26,6 @@ use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info, info_span, warn};
-
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
-}
 
 /// Rows that each thread encodes at a time.
 const CHUNK_SIZE: usize = 100_000;
@@ -116,7 +111,7 @@ impl IcebergOutputEndpoint {
                 ControllerError::output_transport_error(
                     endpoint_name,
                     true,
-                    anyhow::Error::new(diagnostic(
+                    anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
                         anyhow!(
                             "error creating or opening Iceberg table '{}': {e:#}",
                             config.table_name
@@ -149,7 +144,7 @@ impl IcebergOutputEndpoint {
         config.validate().map_err(|e| {
             ControllerError::invalid_transport_configuration(
                 endpoint_name,
-                diagnostic(anyhow!(e), redactor).message(),
+                ConnectorDiagnostic::from_anyhow(anyhow!(e), redactor).message(),
             )
         })?;
         if config.threads.unwrap_or(1) > 1 && !is_index {
@@ -415,7 +410,7 @@ impl Inner {
                             self.endpoint_id,
                             &self.endpoint_name,
                             false,
-                            anyhow::Error::new(diagnostic(e, &self.redactor)),
+                            anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)),
                             Some("iceberg_commit"),
                         );
                     }
@@ -514,7 +509,7 @@ async fn write_range(
                 inner.endpoint_id,
                 &inner.endpoint_name,
                 false,
-                anyhow::Error::new(diagnostic(e, &inner.redactor)),
+                anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)),
                 Some("iceberg_uniqueness_violation"),
             );
         }
@@ -579,7 +574,7 @@ impl Encoder for IcebergOutputEndpoint {
                     "writing to the Iceberg table was aborted: the pipeline is shutting down"
                 ))
             })
-            .map_err(|e| anyhow::Error::new(diagnostic(e, &inner.redactor)))
+            .map_err(|e| anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)))
     }
 }
 

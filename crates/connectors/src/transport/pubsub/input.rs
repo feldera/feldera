@@ -7,9 +7,8 @@ use chrono::{DateTime, Utc};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
-    config::FtModel, config_diagnostics::deserialization_error, library_error::LibraryError,
-    program_schema::Relation, secret_redaction::SecretRedactor,
-    transport::pubsub::PubSubInputConfig,
+    config::FtModel, config_diagnostics::deserialization_error, program_schema::Relation,
+    secret_redaction::SecretRedactor, transport::pubsub::PubSubInputConfig,
 };
 use futures::StreamExt;
 use google_cloud_gax::conn::Environment;
@@ -61,13 +60,9 @@ impl TransportInputEndpoint for PubSubInputEndpoint {
     ) -> AnyResult<Box<dyn InputReader>> {
         let reader =
             PubSubReader::new(self.config.clone(), self.redactor.clone(), consumer, parser)
-                .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+                .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)))?;
         Ok(Box::new(reader))
     }
-}
-
-fn diagnostic(error: AnyError, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
 }
 
 struct PubSubReader {
@@ -104,7 +99,11 @@ impl PubSubReader {
                         .instrument(span)
                         .await
                         .unwrap_or_else(|e| {
-                            consumer.report_diagnostic(true, diagnostic(e, &redactor), None)
+                            consumer.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_anyhow(e, &redactor),
+                                None,
+                            )
                         });
                     })
                 }
@@ -203,7 +202,9 @@ impl PubSubReader {
                                                 );
                                                 consumer.report_diagnostic(
                                                     false,
-                                                    diagnostic(error, &redactor),
+                                                    ConnectorDiagnostic::from_anyhow(
+                                                        error, &redactor,
+                                                    ),
                                                     Some("pubsub"),
                                                 )
                                             });

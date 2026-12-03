@@ -32,7 +32,6 @@ use deltalake::logstore::ObjectStoreRef;
 use feldera_storage::tokio::TOKIO;
 
 use super::bounded_upload::bound_uploads;
-use super::diagnostic;
 use deltalake::datafile::{DeltaWriterProperties, WriterStatsConfig};
 use deltalake::operations::create::CreateBuilder;
 use deltalake::operations::write::writer::{ArrowWriterOptions, DeltaWriter, WriterConfig};
@@ -379,7 +378,7 @@ impl DeltaTableWriter {
         config.validate().map_err(|e| {
             ControllerError::invalid_transport_configuration(
                 endpoint_name,
-                diagnostic(anyhow!(e), &redactor).message(),
+                ConnectorDiagnostic::from_anyhow(anyhow!(e), &redactor).message(),
             )
         })?;
         if part.is_some() && config.is_merge() {
@@ -439,7 +438,7 @@ impl DeltaTableWriter {
             .map(|f| (f.name.name(), &f.columntype))
             .collect();
 
-        let report = |error| anyhow::Error::new(diagnostic(error, &redactor));
+        let report = |error| anyhow::Error::new(ConnectorDiagnostic::from_anyhow(error, &redactor));
         for f in arrow_schema.fields.iter() {
             let mut data_type = DataType::try_from_arrow(f.data_type()).map_err(|e| {
                 ControllerError::output_transport_error(
@@ -532,7 +531,7 @@ impl DeltaTableWriter {
             Some(build_merge_writer(&inner, &task.delta_table).map_err(|e| {
                 ControllerError::invalid_transport_configuration(
                     endpoint_name,
-                    diagnostic(e, &redactor).message(),
+                    ConnectorDiagnostic::from_anyhow(e, &redactor).message(),
                 )
             })?)
         } else {
@@ -1548,7 +1547,7 @@ async fn stream_encode_and_write(
                 inner.endpoint_id,
                 &inner.endpoint_name,
                 false,
-                anyhow::Error::new(diagnostic(e, &inner.redactor)),
+                anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)),
                 Some("delta_uniqueness_violation"),
             );
         }
@@ -1660,7 +1659,7 @@ impl OutputConsumer for DeltaTableWriter {
                     self.inner.endpoint_id,
                     &self.inner.endpoint_name,
                     false,
-                    anyhow::Error::new(diagnostic(e, &self.inner.redactor)),
+                    anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &self.inner.redactor)),
                     Some("delta_batch_end"),
                 )
             };
@@ -1726,8 +1725,12 @@ impl OutputConsumer for DeltaTableWriter {
                 &self.inner.shutdown,
                 &mut on_wait,
                 |payloads| {
-                    commit(payloads)
-                        .map_err(|e| anyhow::Error::new(diagnostic(e, &self.inner.redactor)))
+                    commit(payloads).map_err(|e| {
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
+                            e,
+                            &self.inner.redactor,
+                        ))
+                    })
                 },
             )
         });
@@ -1762,7 +1765,10 @@ impl OutputConsumer for DeltaTableWriter {
                         self.inner.endpoint_id,
                         &self.inner.endpoint_name,
                         false,
-                        anyhow::Error::new(diagnostic(e, &self.inner.redactor)),
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
+                            e,
+                            &self.inner.redactor,
+                        )),
                         Some("delta_commit"),
                     )
                 }
@@ -1923,7 +1929,7 @@ impl DeltaTableWriter {
                         inner.endpoint_id,
                         &inner.endpoint_name,
                         false,
-                        anyhow::Error::new(diagnostic(e, &inner.redactor)),
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)),
                         Some("delta_uniqueness_violation"),
                     );
                 }
@@ -2222,7 +2228,7 @@ impl Encoder for DeltaTableWriter {
 
     fn encode(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
         let redactor = self.inner.redactor.clone();
-        let report = |e| anyhow::Error::new(diagnostic(e, &redactor));
+        let report = |e| anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &redactor));
         let result = if self.merge.is_some() {
             self.encode_merge(batch).map_err(report)
         } else {

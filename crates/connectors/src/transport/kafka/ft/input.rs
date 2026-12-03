@@ -3,7 +3,7 @@ use crate::transport::kafka::buffered_bytes;
 use crate::transport::kafka::client_creation_error;
 use crate::transport::kafka::ft::count_partitions_in_topic;
 use crate::transport::kafka::{
-    OauthbearerAuth, diagnostic, generate_oauthbearer_token, resolve_oauthbearer_auth,
+    OauthbearerAuth, generate_oauthbearer_token, resolve_oauthbearer_auth,
 };
 use crate::util::MemoryUseReporter;
 use crate::{InputBuffer, Parser};
@@ -20,6 +20,7 @@ use crossbeam::queue::ArrayQueue;
 use crossbeam::sync::{Parker, Unparker};
 use feldera_adapterlib::ConnectorMetadata;
 use feldera_adapterlib::catalog::StagedBuffers;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{
     InputEndpoint, InputReaderCommand, Resume, Watermark, parse_resume_info,
@@ -99,7 +100,7 @@ impl KafkaFtInputEndpoint {
     ) -> AnyResult<KafkaFtInputEndpoint> {
         config
             .validate()
-            .map_err(|e| AnyError::new(diagnostic(e, &redactor)))?;
+            .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &redactor)))?;
         Ok(KafkaFtInputEndpoint {
             config,
             shard,
@@ -433,7 +434,7 @@ impl KafkaFtInputReaderInner {
         let report_error = |fatal, error, tag| {
             consumer.report_diagnostic(
                 fatal,
-                diagnostic(error, &self.kafka_consumer.context().redactor),
+                ConnectorDiagnostic::from_anyhow(error, &self.kafka_consumer.context().redactor),
                 tag,
             )
         };
@@ -1261,7 +1262,11 @@ impl KafkaFtInputReader {
                         resume_info,
                         latest_offsets,
                     ) {
-                        consumer.report_diagnostic(true, diagnostic(e, &redactor), None);
+                        consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(e, &redactor),
+                            None,
+                        );
                     }
                     tracing::info!("kafka input complete")
                 }
@@ -1299,7 +1304,7 @@ impl TransportInputEndpoint for KafkaFtInputEndpoint {
             &schema,
             resume_info,
         )
-        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)))?;
         Ok(Box::new(reader))
     }
 }
@@ -1965,7 +1970,7 @@ impl PartitionReceiver {
                 let (fatal, e) = refine_kafka_error(base_consumer.client(), e);
                 consumer.report_diagnostic(
                     fatal,
-                    diagnostic(e, &base_consumer.context().redactor),
+                    ConnectorDiagnostic::from_anyhow(e, &base_consumer.context().redactor),
                     Some("kafka-msg"),
                 );
                 if fatal {

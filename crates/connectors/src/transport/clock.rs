@@ -20,7 +20,6 @@
 //! The connector supports exactly-once FT.
 
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
-use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 
 use anyhow::{Result as AnyResult, anyhow};
@@ -103,10 +102,6 @@ pub fn now_endpoint_config(config: &PipelineConfig) -> InputEndpointConfig {
             2,
         ),
     )
-}
-
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
 }
 
 pub struct ClockEndpoint {
@@ -330,7 +325,7 @@ impl ClockReader {
                             RmpValue::Integer(int) => int.as_i64(),
                             _ => None,
                         }) else {
-                            consumer.report_diagnostic(true, diagnostic(anyhow!("Invalid timestamp in replay log: {data:?}"), &redactor), Some("clock"));
+                            consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(anyhow!("Invalid timestamp in replay log: {data:?}"), &redactor), Some("clock"));
                             // Exit, which closes the endpoint, so that the
                             // controller stops waiting for the replay.
                             break;
@@ -338,7 +333,7 @@ impl ClockReader {
                         consumer.buffered(RECORD_SIZE);
                         let mut buffer = parser.parse(Self::timestamp_to_record(ts_millis).as_bytes(), None).0.unwrap();
                         if let Err(error) = buffer.flush() {
-                            consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
+                            consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(error, &redactor), None);
                         }
                         consumer.replayed(RECORD_SIZE, 0);
                         // Pin state so the next http-driven advance starts
@@ -377,7 +372,7 @@ impl ClockReader {
                         };
                         let mut buffer = parser.parse(Self::timestamp_to_record(now).as_bytes(), None).0.unwrap();
                         if let Err(error) = buffer.flush() {
-                            consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
+                            consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(error, &redactor), None);
                         }
                         consumer.extended(RECORD_SIZE, Some(Resume::Replay {
                              seek: serde_json::Value::Null,

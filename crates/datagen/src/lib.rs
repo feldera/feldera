@@ -1,7 +1,6 @@
 //! A datagen input adapter that generates random data based on a schema and config.
 
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
-use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 
 use std::cmp::min;
@@ -378,10 +377,6 @@ fn decimal_min(p: u32, s: u32) -> DynamicDecimal {
     -decimal_max(p, s)
 }
 
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
-}
-
 pub struct GeneratorEndpoint {
     redactor: Arc<SecretRedactor>,
     config: DatagenInputConfig,
@@ -416,7 +411,7 @@ impl TransportInputEndpoint for GeneratorEndpoint {
                 seek,
                 self.redactor.clone(),
             )
-            .map_err(|e| diagnostic(e, &self.redactor))?,
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?,
         ))
     }
 }
@@ -473,7 +468,11 @@ impl InputGenerator {
                     datagen_parker,
                     &redactor,
                 ) {
-                    consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
+                    consumer.report_diagnostic(
+                        true,
+                        ConnectorDiagnostic::from_anyhow(error, &redactor),
+                        None,
+                    );
                 }
             })
             .expect("failed to spawn datagen thread");
@@ -608,7 +607,11 @@ impl InputGenerator {
                 consumer.buffered(size);
                 hasher.write(&hash_data);
                 if let Err(error) = buffer.flush() {
-                    consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                    consumer.report_diagnostic(
+                        true,
+                        ConnectorDiagnostic::from_anyhow(error, redactor),
+                        None,
+                    );
                 }
                 size
             }
@@ -718,7 +721,11 @@ impl InputGenerator {
                             }
                             consumed[plan_idx].insert_range(rows.start..=rows.end - 1);
                             if let Err(error) = buffer.flush() {
-                                consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                                consumer.report_diagnostic(
+                                    true,
+                                    ConnectorDiagnostic::from_anyhow(error, redactor),
+                                    None,
+                                );
                             }
                         }
                     }
@@ -874,7 +881,11 @@ impl InputGenerator {
                         }
                     }
                     Err(e) => {
-                        consumer.report_diagnostic(true, diagnostic(e, &redactor), None);
+                        consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(e, &redactor),
+                            None,
+                        );
                         return;
                     }
                 }

@@ -17,7 +17,6 @@ use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{InputCommandReceiver, Resume, Watermark};
 use feldera_types::config::FtModel;
-use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::url::UrlInputConfig;
@@ -40,10 +39,6 @@ use tokio::{
 };
 use tracing::{info_span, warn};
 use xxhash_rust::xxh3::Xxh3Default;
-
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
-}
 
 pub(crate) struct UrlInputEndpoint {
     redactor: Arc<SecretRedactor>,
@@ -75,7 +70,7 @@ impl TransportInputEndpoint for UrlInputEndpoint {
     ) -> AnyResult<Box<dyn InputReader>> {
         Ok(Box::new(
             UrlInputReader::new(self, consumer, parser, seek)
-                .map_err(|e| diagnostic(e, &self.redactor))?,
+                .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?,
         ))
     }
 }
@@ -299,7 +294,11 @@ impl UrlInputReader {
                         )
                         .await
                         {
-                            consumer.report_diagnostic(true, diagnostic(error, &redactor), None);
+                            consumer.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_anyhow(error, &redactor),
+                                None,
+                            );
                         };
                     });
                 }
@@ -353,7 +352,11 @@ impl UrlInputReader {
                     total += buffer.len();
                     buffer.hash(&mut hasher);
                     if let Err(error) = buffer.flush() {
-                        consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                        consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(error, redactor),
+                            None,
+                        );
                     }
                 }
             }
@@ -415,7 +418,7 @@ impl UrlInputReader {
                                     buffer.hash(hasher);
                                 }
                                 if let Err(error) = buffer.flush() {
-                                    consumer.report_diagnostic(true, diagnostic(error, redactor), None);
+                                    consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(error, redactor), None);
                                 }
                                 watermarks.push(Watermark::new(timestamp, None));
                                 if total.records >= limit {
