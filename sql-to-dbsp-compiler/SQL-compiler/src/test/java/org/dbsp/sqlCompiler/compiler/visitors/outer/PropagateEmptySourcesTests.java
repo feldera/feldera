@@ -2,11 +2,20 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer;
 
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
+import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /** Tests for {@link PropagateEmptySources}. */
 public class PropagateEmptySourcesTests extends BaseSQLTests {
@@ -37,6 +46,45 @@ public class PropagateEmptySourcesTests extends BaseSQLTests {
         Assert.assertFalse("View 'v' is a constant even over a full input, so the program " +
                         "does not test the propagation",
                 this.viewSource(full(program)).is(DBSPConstantOperator.class));
+    }
+
+    /** A LEFT JOIN with an empty right input becomes a map that calls the join function with
+     * None for the right value.  The call is reduced. */
+    @Test
+    public void testLeftJoinWithEmptyRight() {
+        DBSPCompiler compiler = this.testCompiler();
+        List<DBSPMapOperator> maps = new ArrayList<>();
+        List<DBSPLeftJoinOperator> leftJoins = new ArrayList<>();
+        compiler.optimizerHook = optimizer -> optimizer.insertAfter(PropagateEmptySources.class,
+                new CircuitVisitor(compiler) {
+                    @Override
+                    public void postorder(DBSPMapOperator operator) {
+                        maps.add(operator);
+                    }
+
+                    @Override
+                    public void postorder(DBSPLeftJoinOperator operator) {
+                        leftJoins.add(operator);
+                    }
+                });
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE T(id INT, x INT);
+                CREATE TABLE U(id INT, y INT);
+                CREATE VIEW V AS SELECT T.id, U.y FROM T LEFT JOIN U ON FALSE;""");
+        Assert.assertNotNull(compiler.getFinalCircuit(false));
+        Assert.assertTrue(leftJoins.isEmpty());
+        Assert.assertFalse(maps.isEmpty());
+        for (DBSPMapOperator map : maps) {
+            List<DBSPApplyExpression> closureCalls = new ArrayList<>();
+            new InnerVisitor(compiler) {
+                @Override
+                public void postorder(DBSPApplyExpression expression) {
+                    if (expression.function.is(DBSPClosureExpression.class))
+                        closureCalls.add(expression);
+                }
+            }.apply(map.getFunction());
+            Assert.assertTrue(map.toString(), closureCalls.isEmpty());
+        }
     }
 
     @Test
