@@ -601,6 +601,20 @@ impl PostgresWorker {
         self.flush_upsert();
     }
 
+    /// Drops the counts of an attempt whose transaction did not commit, and
+    /// takes its rows out of the live count that the workers share.
+    fn discard_attempt_counts(&mut self) {
+        let rows = std::mem::take(&mut self.num_rows) as u64;
+        self.num_bytes = 0;
+        if rows != 0 {
+            // Saturate: the endpoint sets the live count to 0 at batch boundaries.
+            self.records_written
+                .update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                    total.saturating_sub(rows)
+                });
+        }
+    }
+
     /// Opens a new connection and prepares the statements on it.
     ///
     /// This replaces a session that still answers too. Such a session can be
@@ -617,8 +631,7 @@ impl PostgresWorker {
         // The transaction is lost, so drop what it had written from the
         // count. Release it before the client that it borrows goes away.
         self.discard_transaction();
-        self.num_bytes = 0;
-        self.num_rows = 0;
+        self.discard_attempt_counts();
 
         // Close the old session before the new one logs in. The server or a
         // pooler can limit the connections of the role, and the old session
@@ -828,6 +841,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // the compiler, so it is on this function to keep two of them from
         // overlapping.
         self.discard_transaction();
+        self.discard_attempt_counts();
 
         let client = self.client.as_mut().ok_or_else(|| {
             BackoffError::Temporary(anyhow!(
@@ -848,11 +862,6 @@ These statements were successfully prepared before reconnecting. Does the table 
         let transaction: postgres::Transaction<'static> = unsafe { std::mem::transmute(txn) };
         self.transaction = Some(transaction);
 
-        // Start counting afresh: whatever the previous transaction wrote was
-        // either reported at its commit or lost with it. Writing a batch again
-        // encodes it from the start, so its rows are counted from the start too.
-        self.num_bytes = 0;
-        self.num_rows = 0;
         self.batch_rows = 0;
         self.transaction_state = TransactionState::Open;
 
@@ -867,8 +876,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // report a retryable failure so that the batch is written again.
         if self.transaction_state == TransactionState::Lost {
             self.discard_transaction();
-            self.num_bytes = 0;
-            self.num_rows = 0;
+            self.discard_attempt_counts();
             let cause = self.lost_cause.take();
             return Err(BackoffError::Temporary(anyhow!(
                 "the transaction was lost before the rows for table {:?} could be \
@@ -894,6 +902,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // commit with `ROLLBACK` and no error, which would report the rows this
         // transaction wrote as written when they were all discarded.
         if self.transaction_state == TransactionState::Rejected {
+            self.discard_attempt_counts();
             let rollback = match self.health.rollback(transaction) {
                 Ok(()) => String::new(),
                 Err(e) => format!(" Rolling the transaction back also failed: {e}."),
@@ -908,10 +917,11 @@ These statements were successfully prepared before reconnecting. Does the table 
             )));
         }
 
-        {
+        let committed = {
             let _call = self.health.call("COMMIT");
-            transaction.commit()?;
-        }
+            transaction.commit()
+        };
+        committed.inspect_err(|_| self.discard_attempt_counts())?;
 
         let num_bytes = std::mem::take(&mut self.num_bytes);
         let num_rows = std::mem::take(&mut self.num_rows);
@@ -1083,6 +1093,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             // the transaction just opened, so release it here rather than leave
             // the session idle in a transaction until the next batch starts.
             self.discard_transaction();
+            self.discard_attempt_counts();
             return Err(e);
         }
 

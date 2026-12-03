@@ -1377,6 +1377,85 @@ pub fn transmitted_records_excludes_rolled_back_rows(engine: &dyn PipelineTestEn
     );
 }
 
+/// The live count of the records that the current batch wrote must not keep
+/// the records of an attempt whose transaction was lost.
+///
+/// A lock on the last key stops each attempt after it wrote 90 of 100 rows.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn progress_counter_excludes_lost_attempt(engine: &dyn PipelineTestEngine) {
+    let url = postgres_url();
+    let name = unique_pg_name("test_pg_retry_progress");
+    let rows: Vec<_> = (0..100).map(default_record).collect();
+    let input = write_records_to_temp_file(&rows);
+    let mut config = pg_output_test_config(input.path(), &url, &name, 1, Some(rows.len()));
+    config.global.workers = 1;
+    let output = config.outputs.get_mut("test_output1").unwrap();
+    let feldera_types::config::TransportConfig::PostgresOutput(writer) =
+        &mut output.connector_config.transport
+    else {
+        unreachable!()
+    };
+    writer.max_records_in_buffer = Some(10);
+
+    let mut table = TempPgTable::new(&name, url, true, &None);
+    let (controller, _errors) = test_circuit(engine, config);
+    let counter = controller
+        .status()
+        .output_status()
+        .values()
+        .next()
+        .unwrap()
+        .metrics
+        .batch_records_written
+        .clone()
+        .unwrap();
+    let mut lock = table.client.transaction().unwrap();
+    // Hold the last key so each attempt stops after it writes the first 90 rows.
+    lock.execute(&format!("INSERT INTO {name} (bigint_) VALUES (99)"), &[])
+        .unwrap();
+    controller.start();
+
+    let mut counts = [0; 2];
+    for (attempt, count) in counts.iter_mut().enumerate() {
+        let mut writer_pid = None;
+        wait(
+            || {
+                writer_pid = lock
+                    .query_opt(
+                        "SELECT pid FROM pg_locks WHERE NOT granted \
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                        &[],
+                    )
+                    .unwrap()
+                    .map(|row| row.get::<_, i32>(0));
+                writer_pid.is_some()
+            },
+            60_000,
+        )
+        .expect("writer did not reach the last key");
+        *count = counter.load(Ordering::Relaxed);
+        if attempt == 0 {
+            let terminated: bool = lock
+                .query_one(
+                    "SELECT pg_terminate_backend($1, 5000)",
+                    &[&writer_pid.unwrap()],
+                )
+                .unwrap()
+                .get(0);
+            assert!(terminated);
+        }
+    }
+
+    lock.rollback().unwrap();
+    wait(
+        || pg_transmitted_totals(&controller).0 == rows.len() as u64,
+        60_000,
+    )
+    .expect("writer did not commit the batch");
+    controller.stop().unwrap();
+    assert_eq!(counts, [90, 90]);
+}
+
 /// Records reported by the `... statement for N record(s)` context that the
 /// connector attaches to a failed statement.
 fn records_in_error(message: &str) -> Option<usize> {
