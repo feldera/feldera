@@ -130,37 +130,63 @@ jobs:
           # Save it as an output variable for subsequent steps
           echo "executables=$EXES" >> $GITHUB_OUTPUT
 
-      # Copy all executables into a single directory because upload-artifact does not support
-      # multiple paths or `|` in glob patterns
-      - name: Copy executables
+      # Sort the executables into one directory per artifact. Each test job
+      # downloads only the binaries it runs: `--all-targets` also builds benches
+      # and examples, which would make the artifact about 3 times larger.
+      - name: Sort executables by consumer
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p build-artifacts
           for exe in ${{ steps.collect.outputs.executables }}; do
             cp "$exe" build-artifacts/
           done
-          rm build-artifacts/tutorial*
-          rm build-artifacts/galen-*
-          rm build-artifacts/fraud-*
-          rm build-artifacts/degrees
-          rm build-artifacts/coord
-          rm build-artifacts/ldbc_graphalytics-*
-          rm build-artifacts/logging_demo-*
-          rm build-artifacts/nexmark_gen-*
-          rm build-artifacts/orgchart
-          rm build-artifacts/path-*
-          rm build-artifacts/pool
 
-          mkdir -p build-release-artifacts
-          # Move the executables we ship to users to a separate directory
-          mv build-artifacts/fda build-release-artifacts/
-          mv build-artifacts/pipeline-manager build-release-artifacts/
+          # place <dir> <glob>...: move the executables that match each glob
+          # into <dir>. A glob that matches nothing is an error, so a renamed
+          # test target fails here instead of being silently skipped.
+          place() {
+            local dir=$1 glob matches
+            shift
+            mkdir -p "$dir"
+            for glob in "$@"; do
+              matches=(build-artifacts/$glob)
+              if [ ! -e "${matches[0]}" ]; then
+                echo "::error::no executable matches '$glob' for $dir"
+                exit 1
+              fi
+              mv "${matches[@]}" "$dir"/
+            done
+          }
 
-      # Upload test binaries as one artifact
-      - name: Upload test artifacts
+          # The executables we ship to users.
+          place build-release-artifacts fda pipeline-manager
+          # Keep in step with what test-unit.yml runs.
+          place unit-test-binaries \
+            feldera_types-* dbsp-* feldera_fxp-* feldera_sqllib-* \
+            tuple_formats-* tuple_proptest-* storage_test_compat-* feldera_ir-* \
+            fda-* feldera_datagen-* feldera_storage-* \
+            feldera_modular_bloom-* bloom_* readers-* dbsp_nexmark-* nexmark-* \
+            pipeline_manager-*
+          # Keep in step with what test-adapters.yml runs.
+          place adapter-test-binaries \
+            feldera_adapterlib-* dbsp_connectors-* static_connectors-* connector_suites-*
+
+          echo "Not uploaded:"
+          ls build-artifacts
+
+      - name: Upload unit test binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: feldera-test-binaries-${{ matrix.target }}
-          path: build-artifacts
+          name: feldera-unit-test-binaries-${{ matrix.target }}
+          path: unit-test-binaries
+          retention-days: 7
+
+      - name: Upload adapter test binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: feldera-adapter-test-binaries-${{ matrix.target }}
+          path: adapter-test-binaries
           retention-days: 7
 
       - name: Upload fda
