@@ -13517,3 +13517,49 @@ mod queued_output_tests {
         );
     }
 }
+
+// Tests for the decision of what an output endpoint gets for a step.
+#[cfg(test)]
+mod step_output_tests {
+    use super::super::{EndpointStepState, SkipReason, StepOutput};
+
+    /// What an endpoint gets for a step follows from its state by the first
+    /// rule that holds: paused, silent bootstrap, new endpoint, snapshot,
+    /// and the changes otherwise.
+    #[test]
+    fn the_first_rule_that_holds_decides() {
+        use SkipReason::{NewEndpoint, Paused, SilentBootstrap};
+        use StepOutput::{Changes, Nothing, Snapshot};
+
+        // Paused, silent bootstrap, created in the transaction, snapshot
+        // pending, and what the endpoint gets.
+        let cases = [
+            (false, false, false, false, Changes),
+            (false, false, false, true, Snapshot),
+            (false, false, true, false, Nothing(NewEndpoint)),
+            (false, false, true, true, Nothing(NewEndpoint)),
+            (false, true, false, false, Nothing(SilentBootstrap)),
+            (false, true, false, true, Nothing(SilentBootstrap)),
+            (false, true, true, false, Nothing(SilentBootstrap)),
+            (false, true, true, true, Nothing(SilentBootstrap)),
+            (true, false, false, false, Nothing(Paused)),
+            (true, false, false, true, Nothing(Paused)),
+            (true, false, true, false, Nothing(Paused)),
+            (true, false, true, true, Nothing(Paused)),
+            (true, true, false, false, Nothing(Paused)),
+            (true, true, false, true, Nothing(Paused)),
+            (true, true, true, false, Nothing(Paused)),
+            (true, true, true, true, Nothing(Paused)),
+        ];
+        for (paused, silent_bootstrap, created_in_transaction, snapshot_pending, expected) in cases
+        {
+            let state = EndpointStepState {
+                paused,
+                silent_bootstrap,
+                created_in_transaction,
+                snapshot_pending,
+            };
+            assert_eq!(StepOutput::decide(state), expected, "{state:?}");
+        }
+    }
+}
