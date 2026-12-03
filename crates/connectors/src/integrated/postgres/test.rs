@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, SubsecRound};
+use crossbeam::channel::Receiver;
 use feldera_adapterlib::test::{ZSet, wait};
 use feldera_types::{
     config::PipelineConfig,
@@ -1688,7 +1689,6 @@ fn pg_reconnect_test(engine: &dyn PipelineTestEngine, name: &str, threads: usize
 }
 
 /// What a [`FaultyPooler`] does to the sessions of the connector.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolerFault {
     /// Pass each message to the server.
     None,
@@ -1734,6 +1734,14 @@ enum PoolerFault {
     ServerCrashThenLoginsRefused(usize),
     /// The pooler refuses this number of logins, as above.
     LoginsRefused(usize),
+    /// The pooler takes the next statement of a transaction and gives no
+    /// answer, until the sender of this channel is dropped. It then ends the
+    /// session.
+    IgnoreStatement(Receiver<()>),
+    /// The pooler ends the session at the next statement of a transaction.
+    /// It then accepts the TCP connection of the next login and gives no
+    /// answer, until the sender of this channel is dropped.
+    DisconnectThenIgnoreLogin(Receiver<()>),
 }
 
 /// The state of one session of a [`FaultyPooler`].
@@ -1766,6 +1774,8 @@ struct PoolerCounts {
     cancelled_prepares: AtomicUsize,
     /// Logins that the pooler refused.
     refused_logins: AtomicUsize,
+    /// Statements and logins that the pooler took and did not answer.
+    unanswered_requests: AtomicUsize,
 }
 
 /// A TCP proxy between the connector and postgres that fails in the way
@@ -1870,6 +1880,18 @@ impl FaultyPooler {
             client.read_exact(&mut length)?;
             let mut body = vec![0u8; u32::from_be_bytes(length) as usize - 4];
             client.read_exact(&mut body)?;
+            // Take a copy of the channel, so that the wait does not hold the lock.
+            let unanswered = match &*fault.lock().unwrap() {
+                PoolerFault::DisconnectThenIgnoreLogin(release) => Some(release.clone()),
+                _ => None,
+            };
+            if body.starts_with(&PROTOCOL_3_0)
+                && let Some(release) = unanswered
+            {
+                counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
+                let _ = release.recv();
+                return Ok(());
+            }
             if body.starts_with(&PROTOCOL_3_0) && Self::refuse_login(fault, counts) {
                 client.write_all(&Self::error_response(&[
                     (b'S', "ERROR"),
@@ -1895,6 +1917,20 @@ impl FaultyPooler {
             let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
             let mut body = vec![0u8; length - 4];
             client.read_exact(&mut body)?;
+
+            if header[0] == b'B' {
+                // Take a copy of the channel, so that the wait does not hold the lock.
+                let unanswered = match &*fault.lock().unwrap() {
+                    PoolerFault::IgnoreStatement(release) => Some(release.clone()),
+                    PoolerFault::DisconnectThenIgnoreLogin(_) => return Ok(()),
+                    _ => None,
+                };
+                if let Some(release) = unanswered {
+                    counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
+                    let _ = release.recv();
+                    return Ok(());
+                }
+            }
 
             if let Some((sqlstate, message)) = Self::reject(header[0], fault, counts, &mut session)
             {
@@ -2076,12 +2112,12 @@ impl FaultyPooler {
             }
             _ => (),
         }
-        let (count, error) = match (*fault, message_type) {
+        let (count, error) = match (&*fault, message_type) {
             (PoolerFault::ServerDown, b'Q') if starts_transaction => {
                 (&counts.transactions, SERVER_DOWN)
             }
             (PoolerFault::IdleSessionDown(number), b'Q')
-                if starts_transaction && number == session.number =>
+                if starts_transaction && *number == session.number =>
             {
                 (&counts.transactions, SERVER_DOWN)
             }
@@ -2255,6 +2291,31 @@ impl PoolerTest {
         }
     }
 
+    /// Starts the pipeline with `fault`, waits until the pooler has a request
+    /// that it does not answer, and checks that the pipeline then stops.
+    fn assert_stops_with_unanswered_request(self, fault: fn(Receiver<()>) -> PoolerFault) {
+        let (release, held) = crossbeam::channel::bounded(0);
+        self.pooler.set_fault(fault(held));
+        self.controller.start();
+        let counts = &self.pooler.counts;
+        wait(
+            || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
+            20_000,
+        )
+        .expect("the proxy did not receive the request");
+
+        let (done, stopped) = crossbeam::channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = done.send(self.controller.stop());
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(20));
+        // Release the session on success and on timeout so PostgreSQL can roll back.
+        drop(release);
+        result
+            .expect("the pipeline did not stop within 20 seconds")
+            .expect("the pipeline failed to stop");
+    }
+
     /// Whether the endpoint has finished the batch. It reports the batch as
     /// processed whether or not it wrote it.
     fn batch_processed(&self) -> bool {
@@ -2317,6 +2378,22 @@ impl PoolerTest {
             "the connector recovered, yet the endpoint is marked as fatally failed"
         );
     }
+}
+
+/// A stop of the pipeline must not wait for a server or a pooler that took a
+/// statement and does not answer.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn stops_with_an_unanswered_statement(engine: &dyn PipelineTestEngine) {
+    PoolerTest::new(engine, "test_pg_unanswered_statement", 1)
+        .assert_stops_with_unanswered_request(PoolerFault::IgnoreStatement);
+}
+
+/// A stop of the pipeline must not wait for a pooler that accepted the TCP
+/// connection of a new login and does not answer.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn stops_with_an_unanswered_login(engine: &dyn PipelineTestEngine) {
+    PoolerTest::new(engine, "test_pg_unanswered_login", 1)
+        .assert_stops_with_unanswered_request(PoolerFault::DisconnectThenIgnoreLogin);
 }
 
 /// A pooler that has lost the server must be waited out, also when the batch

@@ -17,6 +17,7 @@ use crate::{
     util::{IndexedOperationType, truncate_ellipse},
 };
 use anyhow::{Context, Result as AnyResult, anyhow, bail};
+use crossbeam::channel::{RecvTimeoutError, SendTimeoutError};
 use feldera_adapterlib::catalog::SerKeyRange;
 use feldera_adapterlib::format::MAX_RECORD_LEN_IN_ERRMSG;
 use feldera_adapterlib::transport::{
@@ -31,6 +32,7 @@ use feldera_types::{
 use parking_lot::RwLock;
 use postgres::{Client, NoTls, Statement};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
 /// Commands sent to all workers at once.
 #[derive(Clone, Copy)]
@@ -49,6 +51,13 @@ enum WorkerResult {
     Ok { num_bytes: usize, num_rows: usize },
     Err(anyhow::Error),
 }
+
+/// How often a wait looks at the shutdown token of the pipeline.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the endpoint waits for its worker threads to end when it is
+/// dropped. A worker that is in a call to PostgreSQL can stay there.
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Maximum number of times a worker writes one batch.
 ///
@@ -594,14 +603,12 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// Waits `duration` before the next connection attempt, giving up as soon as
     /// the pipeline is asked to stop. Returns whether the wait ran to completion.
     fn backoff_unless_shutdown(&self, duration: Duration) -> bool {
-        const SLICE: Duration = Duration::from_millis(100);
-
         let mut remaining = duration;
         while !remaining.is_zero() {
             if self.shutting_down() {
                 return false;
             }
-            let slice = remaining.min(SLICE);
+            let slice = remaining.min(SHUTDOWN_POLL_INTERVAL);
             std::thread::sleep(slice);
             remaining -= slice;
         }
@@ -1047,15 +1054,15 @@ impl PostgresWorker {
         result_tx: crossbeam::channel::Sender<WorkerResult>,
     ) {
         while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
+            let reply = match cmd {
                 WorkerCommand::Broadcast(BroadcastCommand::BatchStart) => {
-                    let _ = result_tx.send(match self.start_batch() {
+                    match self.start_batch() {
                         None => WorkerResult::Ok {
                             num_bytes: 0,
                             num_rows: 0,
                         },
                         Some(e) => WorkerResult::Err(e),
-                    });
+                    }
                 }
                 WorkerCommand::Encode(range) => {
                     let extra_columns = self.extra_columns.read().clone();
@@ -1078,22 +1085,16 @@ impl PostgresWorker {
                         range,
                         extra_columns,
                     });
-                    let _ = match result {
-                        Ok(()) => result_tx.send(WorkerResult::Ok {
+                    match result {
+                        Ok(()) => WorkerResult::Ok {
                             num_bytes: 0,
                             num_rows: 0,
-                        }),
-                        Err(e) => result_tx.send(WorkerResult::Err(e)),
-                    };
+                        },
+                        Err(e) => WorkerResult::Err(e),
+                    }
                 }
                 WorkerCommand::Broadcast(BroadcastCommand::BatchEnd) => {
-                    let _ = match self.write_batch() {
-                        Ok((num_bytes, num_rows)) => result_tx.send(WorkerResult::Ok {
-                            num_bytes,
-                            num_rows,
-                        }),
-                        Err(e) => result_tx.send(WorkerResult::Err(e)),
-                    };
+                    let result = self.write_batch();
                     // Release the batch, and with it the worker's reference to
                     // the data the controller handed it.
                     self.pending_batch = None;
@@ -1106,8 +1107,18 @@ impl PostgresWorker {
                         "worker-thread-{} finished a batch with its transaction still open",
                         self.worker_idx
                     );
+                    match result {
+                        Ok((num_bytes, num_rows)) => WorkerResult::Ok {
+                            num_bytes,
+                            num_rows,
+                        },
+                        Err(e) => WorkerResult::Err(e),
+                    }
                 }
                 WorkerCommand::Broadcast(BroadcastCommand::Shutdown) => break,
+            };
+            if result_tx.send(reply).is_err() {
+                break;
             }
         }
     }
@@ -1116,7 +1127,7 @@ impl PostgresWorker {
 struct WorkerHandle {
     cmd_tx: crossbeam::channel::Sender<WorkerCommand>,
     result_rx: crossbeam::channel::Receiver<WorkerResult>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 /// Coordinates N parallel `PostgresWorker`s, each on its own thread.
@@ -1129,6 +1140,7 @@ pub struct PostgresOutputEndpoint {
     config: PostgresWriterConfig,
     extra_columns: Arc<RwLock<BTreeMap<String, Option<serde_json::Value>>>>,
     controller: Weak<ControllerInner>,
+    shutdown_token: Option<CancellationToken>,
     handles: Vec<WorkerHandle>,
     txn_start: std::time::Instant,
     num_bytes: usize,
@@ -1209,14 +1221,34 @@ impl CommandHandler for PostgresOutputEndpointCommandHandler {
 
 impl Drop for PostgresOutputEndpoint {
     fn drop(&mut self) {
-        for handle in &self.handles {
-            let _ = handle
-                .cmd_tx
-                .send(WorkerCommand::Broadcast(BroadcastCommand::Shutdown));
-        }
-        for handle in &mut self.handles {
-            if let Some(thread) = handle.thread.take() {
+        let threads: Vec<_> = self
+            .handles
+            .drain(..)
+            .map(|handle| {
+                let _ = handle
+                    .cmd_tx
+                    .try_send(WorkerCommand::Broadcast(BroadcastCommand::Shutdown));
+                handle.thread
+            })
+            .collect();
+
+        let deadline = std::time::Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
+        for (worker, thread) in threads.into_iter().enumerate() {
+            while !thread.is_finished() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            if thread.is_finished() {
                 let _ = thread.join();
+            } else {
+                tracing::warn!(
+                    "postgres: worker-thread-{worker} of endpoint {:?} is in a call to PostgreSQL \
+                     that does not return; the thread ends with the pipeline process",
+                    self.endpoint_name
+                );
             }
         }
     }
@@ -1289,10 +1321,11 @@ impl PostgresOutputEndpoint {
         // is exposed; `add_output()` has already been called by this point so
         // the metrics slot exists.
         let records_written = Arc::new(AtomicU64::new(0));
-        if let Some(c) = controller.upgrade() {
+        let shutdown_token = controller.upgrade().map(|c| {
             c.status
                 .register_batch_progress_counter(&endpoint_id, records_written.clone());
-        }
+            c.shutdown_token().clone()
+        });
 
         for i in 0..num_threads {
             let worker = PostgresWorker::new(
@@ -1326,7 +1359,7 @@ impl PostgresOutputEndpoint {
             handles.push(WorkerHandle {
                 cmd_tx,
                 result_rx,
-                thread: Some(thread),
+                thread,
             });
         }
 
@@ -1336,6 +1369,7 @@ impl PostgresOutputEndpoint {
             config: config.clone(),
             extra_columns,
             controller,
+            shutdown_token,
             handles,
             txn_start: std::time::Instant::now(),
             num_bytes: 0,
@@ -1344,29 +1378,67 @@ impl PostgresOutputEndpoint {
         })
     }
 
+    /// Whether the pipeline has been asked to stop.
+    fn shutting_down(&self) -> bool {
+        self.shutdown_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// Sends `command` to a worker. Gives up when the pipeline stops: the
+    /// channel can be full when an earlier wait was abandoned.
+    fn send_command(&self, handle: &WorkerHandle, mut command: WorkerCommand) -> AnyResult<()> {
+        loop {
+            if self.shutting_down() {
+                bail!("the pipeline is stopping");
+            }
+            match handle.cmd_tx.send_timeout(command, SHUTDOWN_POLL_INTERVAL) {
+                // The reply channel reports a disconnected worker when we collect all replies.
+                Ok(()) | Err(SendTimeoutError::Disconnected(_)) => return Ok(()),
+                Err(SendTimeoutError::Timeout(unsent)) => command = unsent,
+            }
+        }
+    }
+
+    /// Waits for the reply of a worker. Gives up when the pipeline stops: the
+    /// worker can be in a call to PostgreSQL that does not return.
+    fn receive_reply(&self, handle: &WorkerHandle) -> AnyResult<WorkerResult> {
+        loop {
+            // Check before every receive so a later command cannot take an abandoned reply.
+            if self.shutting_down() {
+                bail!("the pipeline is stopping");
+            }
+            match handle.result_rx.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
+                Ok(reply) => return Ok(reply),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Ok(WorkerResult::Err(anyhow!(
+                        "a writer thread of the connector ended; see the pipeline log for the \
+                         cause, and restart the pipeline"
+                    )));
+                }
+            }
+        }
+    }
+
     /// Send `cmd` to every worker, wait for all replies, and accumulate byte/row counts.
     fn broadcast_and_collect(&mut self, cmd: BroadcastCommand) -> Result<(), anyhow::Error> {
         for handle in &self.handles {
-            let _ = handle.cmd_tx.send(WorkerCommand::Broadcast(cmd));
+            self.send_command(handle, WorkerCommand::Broadcast(cmd))?;
         }
 
         let mut errors: Vec<anyhow::Error> = Vec::new();
 
         for handle in &self.handles {
-            match handle.result_rx.recv() {
-                Ok(WorkerResult::Ok {
+            match self.receive_reply(handle)? {
+                WorkerResult::Ok {
                     num_bytes,
                     num_rows,
-                }) => {
+                } => {
                     self.num_bytes += num_bytes;
                     self.num_rows += num_rows;
                 }
-                Ok(WorkerResult::Err(e)) => {
-                    errors.push(e);
-                }
-                Err(_) => {
-                    errors.push(anyhow!("worker thread disconnected"));
-                }
+                WorkerResult::Err(e) => errors.push(e),
             }
         }
 
@@ -1402,6 +1474,9 @@ impl OutputConsumer for PostgresOutputEndpoint {
 
         match self.broadcast_and_collect(BroadcastCommand::BatchStart) {
             Ok(()) => (),
+            Err(err) if self.shutting_down() => {
+                tracing::debug!("PostgreSQL batch start stopped with the pipeline: {err:#}");
+            }
             Err(err) => {
                 let Some(controller) = self.controller.upgrade() else {
                     tracing::warn!("controller is shutting down: aborting");
@@ -1411,7 +1486,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
                 let worker_ended = self
                     .handles
                     .iter()
-                    .any(|handle| handle.thread.as_ref().is_none_or(|t| t.is_finished()));
+                    .any(|handle| handle.thread.is_finished());
                 let error = if worker_ended {
                     anyhow!("failed to start Postgres transaction(s): {err:#}")
                 } else {
@@ -1513,20 +1588,19 @@ impl Encoder for PostgresOutputEndpoint {
                 "unreachable: attempting to dispatch more workers than `num_workers` {num_workers}"
             );
 
-            self.handles[workers_dispatched]
-                .cmd_tx
-                .send(WorkerCommand::Encode(range))
-                .map_err(|_| anyhow!("worker thread disconnected"))?;
+            self.send_command(
+                &self.handles[workers_dispatched],
+                WorkerCommand::Encode(range),
+            )?;
             workers_dispatched += 1;
         }
 
         // Wait for all dispatched workers to finish.
         let mut errors: Vec<anyhow::Error> = Vec::new();
         for i in 0..workers_dispatched {
-            match self.handles[i].result_rx.recv() {
-                Ok(WorkerResult::Ok { .. }) => {}
-                Ok(WorkerResult::Err(e)) => errors.push(e),
-                Err(_) => errors.push(anyhow!("worker thread disconnected")),
+            match self.receive_reply(&self.handles[i])? {
+                WorkerResult::Ok { .. } => {}
+                WorkerResult::Err(e) => errors.push(e),
             }
         }
 
@@ -2190,6 +2264,49 @@ pub mod tests {
                     .is_ok(),
                 "batch_start never returned after the worker lost its connection"
             );
+        }
+
+        #[test]
+        fn drop_returns_with_a_blocked_worker() {
+            use super::super::{BroadcastCommand, WorkerCommand, WorkerHandle};
+            use std::time::{Duration, Instant};
+
+            let (release, blocked) = crossbeam::channel::bounded::<()>(0);
+            let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(1);
+            let (_result_tx, result_rx) = crossbeam::channel::bounded(1);
+            cmd_tx
+                .try_send(WorkerCommand::Broadcast(BroadcastCommand::BatchStart))
+                .unwrap();
+            let thread = std::thread::spawn(move || {
+                let _ = blocked.recv();
+                drop(cmd_rx);
+            });
+
+            let endpoint = PostgresOutputEndpoint {
+                endpoint_id: EndpointId::default(),
+                endpoint_name: "test_endpoint".to_owned(),
+                config: make_config_with_extra_columns(1, Vec::new()),
+                extra_columns: Default::default(),
+                controller: Weak::new(),
+                shutdown_token: None,
+                handles: vec![WorkerHandle {
+                    cmd_tx,
+                    result_rx,
+                    thread,
+                }],
+                txn_start: Instant::now(),
+                num_bytes: 0,
+                num_rows: 0,
+                records_written: Default::default(),
+            };
+            let (done, dropped) = crossbeam::channel::bounded(1);
+            std::thread::spawn(move || {
+                drop(endpoint);
+                let _ = done.send(());
+            });
+            let result = dropped.recv_timeout(Duration::from_secs(5));
+            drop(release);
+            result.expect("the endpoint did not drop within 5 seconds");
         }
 
         fn insert_test(engine: &dyn ConnectorTestEngine, threads: usize) {

@@ -27,6 +27,10 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: a pipeline with a PostgreSQL output connector now stops when
+  the server or a connection pooler does not answer.  Before, the stop could
+  wait with no time limit.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

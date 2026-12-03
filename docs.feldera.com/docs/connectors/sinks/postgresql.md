@@ -164,6 +164,11 @@ The wait for a connection has no limit: the thread waits for as long as the
 server or the pooler is not available. The limit of 10 is for the attempts to
 write a batch through a connection that opens.
 
+A stop of the pipeline does not wait for a server or a pooler that does not
+answer. The rows of the batch in progress that are not committed are then not
+in the table. The pipeline writes them again only if it starts again from a
+checkpoint that is before them.
+
 This section applies to a pipeline that runs. A pipeline that starts while the
 server or the pooler is not available fails at start.
 
