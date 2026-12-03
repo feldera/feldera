@@ -19,6 +19,13 @@ pub static FILES_CREATED: AtomicU64 = AtomicU64::new(0);
 /// Total number of files deleted.
 pub static FILES_DELETED: AtomicU64 = AtomicU64::new(0);
 
+/// Number of data files in storage that the process has open now: those that
+/// `PosixBackend` is writing or reading.
+///
+/// Each of these files uses a file descriptor. Storage also uses a few file
+/// descriptors that this does not count, such as its lock file.
+pub static FILES_OPEN: AtomicU64 = AtomicU64::new(0);
+
 /// Total number of files fsynced to stable storage individually.
 ///
 /// A backend that makes a checkpoint durable in one operation, such as

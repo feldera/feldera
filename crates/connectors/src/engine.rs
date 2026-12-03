@@ -434,6 +434,9 @@ pub struct EngineMetrics {
     /// Files synced to stable storage one by one.
     pub files_synced: u64,
 
+    /// Storage files that are open now.
+    pub files_open: u64,
+
     /// Steps that the circuit took.
     pub steps: u64,
 
