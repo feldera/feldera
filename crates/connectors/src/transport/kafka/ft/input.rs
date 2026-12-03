@@ -230,8 +230,7 @@ impl ClientContext for KafkaFtInputContext {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: RDKafkaLogLevel, fac: &str, log_message: &str) {
-        self.deferred_logging
-            .log(level, fac, &self.redactor.redact(log_message));
+        self.deferred_logging.log(level, fac, log_message);
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
@@ -246,7 +245,7 @@ impl ClientContext for KafkaFtInputContext {
     }
 
     fn stats(&self, statistics: rdkafka::Statistics) {
-        let _guard = span(&self.redactor.redact(&self.topic));
+        let _guard = span(&self.topic);
         self.memory_use_reporter
             .lock()
             .unwrap()

@@ -1224,12 +1224,11 @@ impl ClientContext for DataProducerContext {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: rdkafka::config::RDKafkaLogLevel, fac: &str, log_message: &str) {
-        self.deferred_logging
-            .log(level, fac, &self.redactor.redact(log_message));
+        self.deferred_logging.log(level, fac, log_message);
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
-        let _guard = span(&self.redactor.redact(&self.topic));
+        let _guard = span(&self.topic);
         if matches!(
             error.rdkafka_error_code(),
             Some(RDKafkaErrorCode::AllBrokersDown | RDKafkaErrorCode::BrokerTransportFailure)
@@ -1237,8 +1236,10 @@ impl ClientContext for DataProducerContext {
             // librdkafka reconnects, and the commit loop replays whatever the
             // outage breaks, so no output is lost.
             warn!(
-                "Kafka producer lost its broker connection and is reconnecting: {error}; {}",
-                self.redactor.redact(reason)
+                "{}",
+                self.redactor.redact(&format!(
+                    "Kafka producer lost its broker connection and is reconnecting: {error}; {reason}"
+                ))
             );
             return;
         }
@@ -1269,7 +1270,7 @@ impl ClientContext for DataProducerContext {
     }
 
     fn stats(&self, statistics: rdkafka::Statistics) {
-        let _guard = span(&self.redactor.redact(&self.topic));
+        let _guard = span(&self.topic);
         self.metrics.base.update_from_statistics(&statistics);
         self.memory_use_reporter
             .lock()
@@ -1309,9 +1310,11 @@ impl ProducerContext for DataProducerContext {
                 }
                 drop(failures);
                 debug!(
-                    "a delivery to topic '{}' failed ({}); the transaction will be sent again",
-                    self.redactor.redact(&self.topic),
-                    self.redactor.redact(&error.to_string())
+                    "{}",
+                    self.redactor.redact(&format!(
+                        "a delivery to topic '{}' failed ({error}); the transaction will be sent again",
+                        self.topic
+                    ))
                 );
             }
         }
@@ -1375,8 +1378,7 @@ where
     }
 
     fn log(&self, level: RDKafkaLogLevel, fac: &str, log_message: &str) {
-        self.deferred_logging
-            .log(level, fac, &self.redactor.redact(log_message));
+        self.deferred_logging.log(level, fac, log_message);
     }
 
     fn generate_oauth_token(&self, _: Option<&str>) -> Result<OAuthToken, Box<dyn Error>> {
@@ -1384,7 +1386,7 @@ where
     }
 
     fn stats(&self, statistics: rdkafka::Statistics) {
-        let _guard = span(&self.redactor.redact(&self.topic));
+        let _guard = span(&self.topic);
         self.memory_use_reporter
             .lock()
             .unwrap()
