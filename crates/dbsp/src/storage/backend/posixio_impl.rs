@@ -5,7 +5,7 @@ use super::{
     StorageError,
 };
 use crate::Runtime;
-use crate::circuit::metrics::{FILES_CREATED, FILES_DELETED, FILES_SYNCED};
+use crate::circuit::metrics::{FILES_CREATED, FILES_DELETED, FILES_OPEN, FILES_SYNCED};
 use crate::profile::{BlockingFor, ParkReason};
 use crate::storage::{buffer_cache::FBuf, init};
 use feldera_storage::metrics::{
@@ -23,6 +23,7 @@ use feldera_types::config::{
 use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::{DirEntry, create_dir_all};
 use std::io::{ErrorKind, IoSlice, Write};
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::thread::{scope, sleep};
@@ -465,9 +466,38 @@ fn fsync_dir(path: &Path) -> Result<(), StorageError> {
         .map_err(|e| StorageError::stdio(e.kind(), "fsync dir", path.display()))
 }
 
+/// A storage file that the backend has open, counted in [FILES_OPEN].
+struct OpenFile(File);
+
+impl OpenFile {
+    fn new(file: File) -> Self {
+        FILES_OPEN.fetch_add(1, Ordering::Relaxed);
+        Self(file)
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        FILES_OPEN.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Deref for OpenFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl DerefMut for OpenFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
 pub(super) struct PosixReader {
     path: StoragePath,
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     file_id: FileId,
     drop: DeleteOnDrop,
 
@@ -487,7 +517,7 @@ impl Debug for PosixReader {
 impl PosixReader {
     fn new(
         path: StoragePath,
-        file: Arc<File>,
+        file: Arc<OpenFile>,
         file_id: FileId,
         drop: DeleteOnDrop,
         async_threads: bool,
@@ -515,6 +545,7 @@ impl PosixReader {
             .read(true)
             .cache_flags(&cache)
             .open(&file_name)
+            .map(OpenFile::new)
             .map_err(|e| StorageError::stdio(e.kind(), "open", file_name.display()))?;
         let size = file
             .metadata()
@@ -664,7 +695,7 @@ const WRITE_BATCH_BYTES: u64 = 1024 * 1024;
 /// Meta-data we keep per file we created.
 struct PosixWriter {
     file_id: FileId,
-    file: File,
+    file: OpenFile,
     drop: DeleteOnDrop,
     name: StoragePath,
 
@@ -727,7 +758,7 @@ impl FileWriter for PosixWriter {
 
 impl PosixWriter {
     fn new(
-        file: File,
+        file: OpenFile,
         name: StoragePath,
         path: PathBuf,
         usage: Arc<AtomicI64>,
@@ -934,7 +965,7 @@ impl StorageBackend for PosixBackend {
         .map_err(|e| StorageError::stdio(e.kind(), "create", path.display()))?;
         FILES_CREATED.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(PosixWriter::new(
-            file,
+            OpenFile::new(file),
             name.clone(),
             path,
             self.usage.clone(),
