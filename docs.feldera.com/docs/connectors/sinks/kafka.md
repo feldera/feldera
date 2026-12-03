@@ -35,6 +35,7 @@ adds librdkafka settings for those two clients:
 |--------------------|--------|---------|-------------|
 | `consumer_options` | object | `{}`    | Options passed to librdkafka for consumers only, overriding the connector's other Kafka options. |
 | `producer_options` | object | `{}`    | Options passed to librdkafka for producers only, overriding the connector's other Kafka options. |
+| `ignore_unknown_last_transaction` | boolean | `false` | Replay output even when the connector cannot find which transactions it already wrote. See [Deleted records and recovery](#deleted-records-and-recovery). |
 
 `fault_tolerance` does not turn transactional writes on or off; the pipeline's
 fault tolerance model does. Omitting `fault_tolerance` leaves the consumer and
@@ -215,6 +216,29 @@ connector error. The connector then stops the pipeline's output thread and
 holds it until the pipeline is stopped. Fix the problem and restart the
 pipeline. On restart the connector reads the last committed position from the
 topic and skips the transactions that were already committed.
+
+#### Deleted records and recovery
+
+On restart, the connector finds the last committed transaction in the last
+message of each partition. If retention, or a deletion of records, removed
+every committed message from the topic, that information is gone. This can
+happen when the pipeline stays stopped for longer than the topic's
+`retention.ms`.
+
+If the pipeline then replays transactions from its fault tolerance journal,
+the connector cannot tell whether it wrote them before the restart. It stops
+with a fatal connector error and writes nothing. To write the replayed
+transactions anyway, set `"ignore_unknown_last_transaction": true` in
+`fault_tolerance` and restart the pipeline. Consumers can then receive some
+of these transactions twice. After a clean stop the pipeline replays nothing,
+so deleted records do not cause the error.
+
+To prevent the problem, set the topic's retention to longer than the longest
+time that the pipeline can be stopped.
+
+Do not delete records from only some partitions of the output topic: the
+connector can then miss the last transaction and write some transactions
+twice, without an error.
 
 Commit and abort calls wait at most 10 seconds at a time. Shutdown is checked
 between calls, during retry backoff, and before each record sent during replay.

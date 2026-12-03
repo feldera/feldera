@@ -2548,6 +2548,159 @@ pub fn ft_with_topic_expiration(engine: &dyn PipelineTestEngine) {
     );
 }
 
+/// Runs a pipeline that reads `{name}_input` and writes `{name}_output` with
+/// exactly-once fault tolerance, stops it (after a checkpoint if
+/// `checkpoint`), deletes every record of the output topic as retention does,
+/// and starts it again (issue #8216).
+///
+/// Without a checkpoint, the restart replays the journaled transactions, and
+/// the output connector cannot tell which of them it already wrote, so it
+/// must report a fatal error and write nothing. After a checkpoint there is
+/// nothing to replay, so the restart must write new output without an error.
+fn check_restart_after_output_deleted(
+    engine: &dyn PipelineTestEngine,
+    name: &str,
+    checkpoint: bool,
+) {
+    init_test_logger();
+    let input_topic = format!("{name}_input");
+    let output_topic = format!("{name}_output");
+    let kafka_resources = KafkaResources::create_topics(&[(&input_topic, 1), (&output_topic, 1)]);
+    let tempdir = TempDir::new().unwrap();
+    let storage_dir = tempdir.path().join("storage");
+    create_dir(&storage_dir).unwrap();
+
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "storage_config": { "path": storage_dir },
+        "storage": true,
+        "fault_tolerance": {},
+        "clock_resolution_usecs": null,
+        "inputs": {
+            "test_input1": {
+                "stream": "test_input1",
+                "transport": {
+                    "name": "kafka_input",
+                    "config": { "topic": input_topic, "start_from": "earliest" }
+                },
+                "format": { "name": "csv" }
+            }
+        },
+        "outputs": {
+            "test_output1": {
+                "stream": "test_output1",
+                "transport": { "name": "kafka_output", "config": { "topic": output_topic } },
+                "format": { "name": "csv", "config": {} }
+            }
+        }
+    }))
+    .unwrap();
+    let circuit = TestCircuit::Identity {
+        relation: relation(),
+        persistent_output_ids: vec![Some("output".to_string())],
+        input_properties: Vec::new(),
+        materialized: true,
+        persistent_ids: true,
+        table_version: 0,
+        attribute_defaults: BTreeMap::new(),
+    };
+    let produce = |ids: Range<usize>| {
+        let producer = TestProducer::new();
+        for message in csv(&singletons(&[for_ids(ids)])) {
+            producer.send_to_topic_partition(std::slice::from_ref(&message), &input_topic, 0);
+        }
+        producer.flush();
+    };
+    let output_watermarks = || {
+        kafka_resources.watermarks(&output_topic, 1)[0]
+            .as_ref()
+            .copied()
+            .unwrap()
+    };
+    let start = |errors: Arc<Mutex<Vec<String>>>| {
+        let controller = engine
+            .controller(
+                &circuit,
+                &config,
+                Box::new(move |error, _| {
+                    if !is_transient(&error) {
+                        errors.lock().unwrap().push(error.to_string());
+                    }
+                }),
+            )
+            .unwrap();
+        controller.start();
+        controller
+    };
+
+    // First run: write output, then stop.
+    produce(0..100);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let controller = start(errors.clone());
+    wait(
+        || {
+            output_watermarks().1 > 0
+                && controller
+                    .status()
+                    .output_status()
+                    .get(&0)
+                    .unwrap()
+                    .transmitted_records()
+                    >= 100
+        },
+        30_000,
+    )
+    .expect("the first run wrote no output");
+    if checkpoint {
+        controller.checkpoint().unwrap();
+    }
+    controller.stop().unwrap();
+    assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+
+    // Delete every record of the output topic.
+    let (_, high) = output_watermarks();
+    kafka_resources.delete_records(&output_topic, 0, high);
+    assert_eq!(output_watermarks(), (high, high));
+
+    // Second run.
+    produce(100..200);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let controller = start(errors.clone());
+    if checkpoint {
+        wait(|| output_watermarks().1 > high, 30_000).expect("the restart wrote no output");
+        sleep(Duration::from_millis(100));
+        assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+    } else {
+        wait(|| !errors.lock().unwrap().is_empty(), 30_000).expect("the restart reported no error");
+        let errors = errors.lock().unwrap().clone();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("ignore_unknown_last_transaction")),
+            "{errors:?}"
+        );
+        // The connector holds its output: nothing reached the topic.
+        sleep(Duration::from_millis(500));
+        assert_eq!(output_watermarks(), (high, high));
+    }
+    controller.stop().unwrap();
+}
+
+/// A restart that replays transactions into an output topic whose records
+/// were all deleted reports a fatal error and writes nothing.
+#[engine_test(requires(Storage, Checkpoints, FaultTolerance), services(Kafka))]
+pub fn ft_replay_into_deleted_output_fails(engine: &dyn PipelineTestEngine) {
+    check_restart_after_output_deleted(engine, "ft_replay_into_deleted_output", false);
+}
+
+/// A restart from a checkpoint replays nothing, so an output topic whose
+/// records were all deleted is no problem.
+#[engine_test(requires(Storage, Checkpoints, FaultTolerance), services(Kafka))]
+pub fn ft_clean_restart_into_deleted_output(engine: &dyn PipelineTestEngine) {
+    check_restart_after_output_deleted(engine, "ft_clean_restart_into_deleted_output", true);
+}
+
 /// With `resume_earliest_if_data_expires`, a restart resumes from the start of a topic that
 /// disappeared and came back empty.
 #[engine_test(requires(Storage, Checkpoints, FaultTolerance), services(Kafka))]

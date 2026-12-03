@@ -27,9 +27,20 @@ pub(crate) struct RecordingCallbacks {
     health: Mutex<Vec<ConnectorHealth>>,
     errors: Mutex<Vec<RecordedError>>,
     metrics: Mutex<Option<Arc<dyn ConnectorMetrics>>>,
+    /// The answer to [`OutputEndpointCallbacks::last_replay_transaction`].
+    last_replay_transaction: Option<u64>,
 }
 
 impl RecordingCallbacks {
+    /// Callbacks for a pipeline that replays transactions through
+    /// `last_replay_transaction`.
+    pub(crate) fn with_replay(last_replay_transaction: Option<u64>) -> Self {
+        Self {
+            last_replay_transaction,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn health_status(&self) -> Option<ConnectorHealthStatus> {
         self.health
             .lock()
@@ -73,6 +84,10 @@ impl OutputEndpointCallbacks for RecordingCallbacks {
 
     fn set_custom_metrics(&self, metrics: Arc<dyn ConnectorMetrics>) {
         *self.metrics.lock().unwrap() = Some(metrics);
+    }
+
+    fn last_replay_transaction(&self) -> Option<u64> {
+        self.last_replay_transaction
     }
 }
 

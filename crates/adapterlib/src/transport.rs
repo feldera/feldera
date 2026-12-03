@@ -1826,6 +1826,17 @@ pub trait OutputEndpointCallbacks: Send + Sync {
     /// An endpoint may call this once to provide an [`Arc<dyn ConnectorMetrics>`]
     /// whose [`ConnectorMetrics::metrics`] will be polled on every scrape.
     fn set_custom_metrics(&self, metrics: Arc<dyn ConnectorMetrics>);
+
+    /// Returns the last transaction that the pipeline replays from its
+    /// fault-tolerance journal, or `None` if it replays no transaction.
+    ///
+    /// The answer is final before the first [`OutputEndpoint::batch_start`].
+    /// A fault-tolerant endpoint that cannot find which transactions it
+    /// already wrote uses it to tell whether a replay could write output
+    /// twice.
+    fn last_replay_transaction(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Command handler API exposed by connectors.

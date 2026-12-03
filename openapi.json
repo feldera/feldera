@@ -12945,6 +12945,11 @@
               "type": "string"
             }
           },
+          "ignore_unknown_last_transaction": {
+            "type": "boolean",
+            "description": "Replay output even when the connector cannot find which transactions\nit already wrote.\n\nOn startup, the connector reads the last message of each partition to\nfind the last committed transaction. If retention, or a deletion of\nrecords, emptied the topic, that information is gone. If the pipeline\nthen replays transactions from its journal, the connector cannot tell\nwhether it wrote them before, so by default it stops with a fatal\nerror. Set this to `true` to write the replayed transactions anyway,\nwhich can write some of them a second time.",
+            "default": false
+          },
           "producer_options": {
             "type": "object",
             "description": "Options passed to `rdkafka` for producers only, as documented at\n[`librdkafka`\noptions](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md).\n\nThese options override `kafka_options` for producers, and may be empty.",
