@@ -680,6 +680,75 @@ pub mod tests {
         );
     }
 
+    /// A snapshot read reports the filter through the endpoint redactor after its data file disappears.
+    #[engine_test]
+    pub fn iceberg_input_redacts_snapshot_filter(engine: &dyn ConnectorTestEngine) {
+        use feldera_adapterlib::{test::MockInputConsumer, utils::datafusion::create_runtime_env};
+
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let relation = basic_relation();
+        let (mut writer, _) = endpoint_for(
+            &relation,
+            &warehouse,
+            1,
+            false,
+            Some(0),
+            Faults::default(),
+            CancellationToken::new(),
+        );
+        let rows = Updates::from_json(
+            published_schema(&relation),
+            &[(
+                1,
+                r#"{"id": 1, "b": true, "i": null, "s": "private-iceberg-row"}"#,
+            )],
+        )
+        .unwrap();
+        encode(
+            &mut writer,
+            engine.output_batch(&relation, rows.rows(), &[1]).unwrap(),
+        )
+        .unwrap();
+        let table = TOKIO.block_on(warehouse.table("t"));
+        let filter = "s = 'private-iceberg-row'";
+        let reference = "${secret:kubernetes:iceberg/filter}";
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, filter);
+        let consumer = MockInputConsumer::new();
+        let (send, receive) = std::sync::mpsc::channel();
+        consumer.on_error(Some(Box::new(move |fatal, error| {
+            send.send((fatal, error.to_string())).unwrap();
+        })));
+        let config = serde_json::from_value(json!({"transport": {"name": "iceberg_input",
+            "config": {"metadata_location": table.metadata_location().unwrap(), "mode": "snapshot",
+                "snapshot_filter": filter, "max_retries": 0}
+        }}))
+        .unwrap();
+        let pipeline = serde_json::from_value(json!({"workers": 1})).unwrap();
+        let endpoint = crate::integrated::create_integrated_input_endpoint(
+            "test_input",
+            &config,
+            &pipeline,
+            create_runtime_env(&pipeline).unwrap(),
+            Box::new(consumer),
+            None,
+            redactor,
+        )
+        .unwrap();
+        let collection = engine
+            .input_collection(&relation, &Default::default())
+            .unwrap();
+        let reader = endpoint.open(&collection.input_handle(), None).unwrap();
+        std::fs::remove_dir_all(TOKIO.block_on(warehouse.data_dir("t"))).unwrap();
+        reader.extend();
+        let (fatal, text) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            fatal && text.contains("error retrieving initial snapshot"),
+            "{text}"
+        );
+        assert!(text.contains(reference) && !text.contains(filter), "{text}");
+    }
+
     /// The index of [`value_relation`] on `bigint`.
     pub fn key_relation() -> Relation {
         key_relation_of(&value_relation())
@@ -1430,6 +1499,44 @@ pub mod tests {
         encode(&mut endpoint, inserts(engine, &rows)).unwrap();
 
         assert_eq!(changes(&warehouse), expected(&rows, "i"));
+    }
+
+    /// A table that gains an unsupported column reports its registered name on the next write.
+    #[engine_test]
+    pub fn iceberg_output_redacts_failed_write_table(engine: &dyn ConnectorTestEngine) {
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let relation = basic_relation();
+        let name = "private_output_table";
+        let sink = TOKIO.block_on(warehouse.glue_sink(name, &relation));
+        let config = IcebergWriterConfig {
+            table_name: format!("ns.{name}"),
+            ..config(1, Some(0))
+        };
+        let reference = "${secret:kubernetes:iceberg/table}";
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, &config.table_name);
+        let mut endpoint = IcebergOutputEndpoint::with_sink(
+            EndpointId::default(),
+            "test_endpoint",
+            &config,
+            &None,
+            &relation,
+            Weak::new(),
+            CancellationToken::new(),
+            false,
+            sink,
+            redactor,
+        );
+        TOKIO.block_on(warehouse.add_column(name, "at", PrimitiveType::Timestamptz));
+        let rows = Updates::from_json(
+            published_schema(&relation),
+            &[(1, r#"{"id": 1, "b": true, "i": null, "s": "row"}"#)],
+        )
+        .unwrap();
+        let batch = engine.output_batch(&relation, rows.rows(), &[1]).unwrap();
+        let text = encode(&mut endpoint, batch).unwrap_err().to_string();
+        assert!(text.contains("timestamptz"), "{text}");
+        assert!(text.contains(reference) && !text.contains(name), "{text}");
     }
 
     /// A table that no change can make fit fails the batch at once, with no retry.

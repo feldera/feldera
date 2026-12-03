@@ -91,6 +91,54 @@ pub fn delta_table_input_redacts_local_path(engine: &dyn ConnectorTestEngine) {
     assert!(!text.contains(value), "{text}");
 }
 
+/// A snapshot query that names a missing column reports the filter through the endpoint redactor.
+#[engine_test]
+pub fn delta_table_input_redacts_snapshot_filter(engine: &dyn ConnectorTestEngine) {
+    use feldera_adapterlib::{test::MockInputConsumer, utils::datafusion::create_runtime_env};
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    let dir = TempDir::new().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let relation = basic_relation();
+    feldera_storage::tokio::TOKIO.block_on(create_table_from_arrow(
+        uri,
+        &arrow_schema_of(&relation.fields),
+        &[],
+    ));
+    let filter = "private_delta_flag";
+    let reference = "${secret:kubernetes:delta/filter}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, filter);
+    let consumer = MockInputConsumer::new();
+    let (send, receive) = std::sync::mpsc::channel();
+    consumer.on_error(Some(Box::new(move |fatal, error| {
+        send.send((fatal, error.to_string())).unwrap();
+    })));
+    let config = serde_json::from_value(json!({"transport": {"name": "delta_table_input",
+        "config": {"uri": uri, "mode": "snapshot", "snapshot_filter": filter, "max_retries": 0}
+    }}))
+    .unwrap();
+    let pipeline = serde_json::from_value(json!({"workers": 1})).unwrap();
+    let endpoint = crate::integrated::create_integrated_input_endpoint(
+        "test_input",
+        &config,
+        &pipeline,
+        create_runtime_env(&pipeline).unwrap(),
+        Box::new(consumer),
+        None,
+        redactor,
+    )
+    .unwrap();
+    let collection = engine
+        .input_collection(&relation, &Default::default())
+        .unwrap();
+    let reader = endpoint.open(&collection.input_handle(), None).unwrap();
+    reader.extend();
+    let (fatal, text) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(fatal && text.contains("error compiling query"), "{text}");
+    assert!(text.contains(reference) && !text.contains(filter), "{text}");
+}
+
 /// Returns the rows that a file output connector wrote to `file` in the `insert_delete`
 /// format, as a Z-set of rows of `relation`.
 pub(super) fn file_zset(relation: &Relation, file: &NamedTempFile) -> ZSet {
