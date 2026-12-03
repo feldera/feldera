@@ -8363,6 +8363,27 @@ impl OutputSource for QueuedOutput {
     }
 }
 
+/// The output source of an endpoint that the controller is adding.  If the
+/// controller refuses or fails to add the endpoint, dropping the holder tells
+/// the source, so that the engine lets go of what it keeps for the endpoint.
+struct SourceToStart(Option<Box<dyn OutputSource>>);
+
+impl SourceToStart {
+    /// Takes the source out of the holder, for the endpoint's thread or for a
+    /// wrapper.
+    fn take(&mut self) -> Option<Box<dyn OutputSource>> {
+        self.0.take()
+    }
+}
+
+impl Drop for SourceToStart {
+    fn drop(&mut self) {
+        if let Some(source) = &mut self.0 {
+            source.disconnected();
+        }
+    }
+}
+
 /// The output source that the engine supplies for an endpoint, with the
 /// endpoint's state in the controller, which follows what the endpoint sends.
 struct EngineOutput {
@@ -10315,12 +10336,12 @@ impl ControllerInner {
         }
         // The engine's source of an endpoint sends no initial snapshot.
         let parker = Parker::new();
-        let engine_source = self.runtime.output_source(&OutputConnector {
+        let mut engine_source = SourceToStart(self.runtime.output_source(&OutputConnector {
             endpoint_name,
             stream: &canonical_identifier(&stream_name),
             wake: parker.unparker().clone(),
-        });
-        if engine_source.is_some() && endpoint_config.connector_config.send_snapshot {
+        })?);
+        if engine_source.0.is_some() && endpoint_config.connector_config.send_snapshot {
             return Err(ControllerError::invalid_transport_configuration(
                 endpoint_name,
                 "'send_snapshot: true' is not supported by this pipeline's engine",
@@ -10547,11 +10568,11 @@ impl ControllerInner {
             distributed,
             endpoint_config.connector_config.send_snapshot,
             snapshot_already_sent,
-            engine_source.is_some(),
+            engine_source.0.is_some(),
             command_handler,
             parker.unparker().clone(),
         );
-        let source: Box<dyn OutputSource> = match engine_source {
+        let source: Box<dyn OutputSource> = match engine_source.take() {
             Some(source) => Box::new(EngineOutput::new(endpoint_id, source, self.status.clone())),
             None => Box::new(QueuedOutput::new(
                 endpoint_id,
@@ -10565,6 +10586,7 @@ impl ControllerInner {
                 self.circuit_thread_unparker.clone(),
             )),
         };
+        let mut source = SourceToStart(Some(source));
         let disconnect_flag = endpoint_descr.disconnect_flag.clone();
         let controller = self.clone();
 
@@ -10581,6 +10603,9 @@ impl ControllerInner {
         guard.commit();
 
         let endpoint_name_string = endpoint_name.to_string();
+        let source = source
+            .take()
+            .expect("the source waits for the endpoint's thread");
 
         // Thread to run the output pipeline. We run it as an aux thread of the engine, so that it
         // can use the storage backend to maintain the output buffer.

@@ -1420,6 +1420,9 @@ struct OutputScript {
     /// Wakes the endpoint's thread, once the controller has asked for the
     /// source.
     wake: Arc<Mutex<Option<Unparker>>>,
+
+    /// Whether the engine fails to supply the source.
+    fails: Arc<AtomicBool>,
 }
 
 impl OutputScript {
@@ -1546,12 +1549,22 @@ impl EngineRuntime for ScriptedRuntime {
         self.engine.has_wall_clock()
     }
 
-    fn output_source(&self, connector: &OutputConnector<'_>) -> Option<Box<dyn OutputSource>> {
+    fn output_source(
+        &self,
+        connector: &OutputConnector<'_>,
+    ) -> Result<Option<Box<dyn OutputSource>>, ControllerError> {
         if connector.endpoint_name != self.endpoint {
             return self.engine.output_source(connector);
         }
+        if self.script.fails.load(Ordering::Acquire) {
+            return Err(ControllerError::output_transport_error(
+                connector.endpoint_name,
+                true,
+                anyhow!("the engine cannot record the endpoint"),
+            ));
+        }
         *self.script.wake.lock().unwrap() = Some(connector.wake.clone());
-        Some(Box::new(self.script.clone()))
+        Ok(Some(Box::new(self.script.clone())))
     }
 }
 
@@ -1754,6 +1767,66 @@ pub fn an_engine_source_refuses_an_initial_snapshot(engine: &dyn PipelineTestEng
     );
     assert!(controller.status().output_status().is_empty());
     controller.stop().unwrap();
+    assert_eq!(
+        *script.events.lock().unwrap(),
+        [OutputEvent::Disconnected],
+        "the refused source did not hear that its endpoint is gone"
+    );
+}
+
+/// The source of an endpoint that the controller fails to add hears that its
+/// endpoint is gone, and the endpoint of the same name that runs hears of no
+/// removal.
+#[engine_test]
+pub fn an_output_source_hears_that_its_endpoint_failed_to_start(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    pipeline.start_and_deliver();
+
+    let endpoint_config = scripted_endpoint_config(false);
+    let error = pipeline
+        .controller
+        .add_output_endpoint(
+            SCRIPTED,
+            &endpoint_config,
+            Box::new(pipeline.script.clone()),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        ControllerError::duplicate_output_endpoint(SCRIPTED).to_string()
+    );
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        *pipeline.script.events.lock().unwrap(),
+        [OutputEvent::Delivered, OutputEvent::Disconnected]
+    );
+}
+
+/// The controller refuses an endpoint whose source the engine fails to supply,
+/// with the engine's error.
+#[engine_test]
+pub fn an_engine_that_fails_to_supply_a_source_refuses_the_endpoint(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let script = OutputScript::default();
+    script.fails.store(true, Ordering::Release);
+    let (controller, _input_files) = scripted_controller(engine, &script);
+    let endpoint_config = scripted_endpoint_config(false);
+    let error = controller
+        .add_output_endpoint(SCRIPTED, &endpoint_config, Box::new(script.clone()), None)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the engine cannot record the endpoint"),
+        "{error}"
+    );
+    assert!(controller.status().output_status().is_empty());
+    controller.stop().unwrap();
+    assert!(script.events.lock().unwrap().is_empty());
 }
 
 /// The source of an endpoint that the controller removes hears of the removal,

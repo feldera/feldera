@@ -457,13 +457,20 @@ pub trait EngineRuntime: Send + Sync {
     /// the connector, and the source alone decides what the connector sends and when: the
     /// controller applies none of the connector's output buffer settings, and does not tell the
     /// source when the connector is paused. The controller refuses a connector that asks for an
-    /// initial snapshot, because the source sends none. The controller can drop a source that
-    /// it never calls, if it refuses or fails to add the connector.
+    /// initial snapshot, because the source sends none. If the controller refuses or fails to
+    /// add the connector, it calls [`OutputSource::disconnected`] and nothing else on the
+    /// source, so the engine can record the connector when it supplies the source.
     ///
     /// By default the engine supplies no source, and the controller queues the output of each
     /// step for the connector, from the handles of the connector's stream.
-    fn output_source(&self, _connector: &OutputConnector<'_>) -> Option<Box<dyn OutputSource>> {
-        None
+    ///
+    /// An error, such as a failure to record the connector, makes the controller refuse the
+    /// connector.
+    fn output_source(
+        &self,
+        _connector: &OutputConnector<'_>,
+    ) -> Result<Option<Box<dyn OutputSource>>, ControllerError> {
+        Ok(None)
     }
 }
 
@@ -537,10 +544,10 @@ pub trait OutputSource: Send {
     /// could not send it.
     fn delivered(&mut self);
 
-    /// Records that the controller removed the connector, so that the source can let go of what
-    /// it keeps for the connector. It is the last call of the thread. A thread that exits
-    /// because the pipeline stops does not call it, so the source keeps what the connector
-    /// resumes from after a restart.
+    /// Records that the controller removed the connector, or refused or failed to add it, so
+    /// that the source can let go of what it keeps for the connector. It is the last call to
+    /// the source. A thread that exits because the pipeline stops does not call it, so the
+    /// source keeps what the connector resumes from after a restart.
     ///
     /// By default it does nothing.
     fn disconnected(&mut self) {}
