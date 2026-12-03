@@ -80,6 +80,78 @@ fn new_redacts_invalid_inactivity_timeout() {
     );
 }
 
+/// Loopback port 1 refuses the connection, so runtime URL redaction needs no server.
+#[test]
+fn runtime_connect_error_redacts_server_url() {
+    use crate::transport::nats::NatsInputEndpoint;
+    use crate::transport::{InputReaderCommand, TransportInputEndpoint};
+    use feldera_adapterlib::ConnectorMetadata;
+    use feldera_adapterlib::catalog::StagedBuffers;
+    use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
+    use feldera_adapterlib::test::{MockInputConsumer, wait};
+    use feldera_types::program_schema::Relation;
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    struct UnusedParser;
+    impl Parser for UnusedParser {
+        fn parse(
+            &mut self,
+            _: &[u8],
+            _: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            unreachable!()
+        }
+
+        fn stage(&self, _: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!()
+        }
+
+        fn splitter(&self) -> Box<dyn Splitter> {
+            Box::new(crate::format::SpongeSplitter)
+        }
+
+        fn fork(&self) -> Box<dyn Parser> {
+            Box::new(Self)
+        }
+    }
+
+    let reference = "${secret:kubernetes:nats-input/server-url}";
+    for url in [
+        "nats://svc:private-password@127.0.0.1:1",
+        "nats://127.0.0.1:1",
+    ] {
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, url);
+        let config = serde_json::from_value(json!({
+            "connection_config": {"server_url": url, "connection_timeout": "1s"},
+            "stream_name": "orders",
+            "consumer_config": {"deliver_policy": "All"},
+        }))
+        .unwrap();
+        let endpoint = NatsInputEndpoint::new(config, redactor).unwrap();
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|_, _| {})));
+        let reader = endpoint
+            .open(
+                Box::new(consumer.clone()),
+                Box::new(UnusedParser),
+                Relation::empty(),
+                None,
+            )
+            .unwrap();
+        reader.request(InputReaderCommand::Extend);
+        wait(|| consumer.state().endpoint_error.is_some(), 30_000)
+            .expect("NATS did not report the connection failure");
+        let text = consumer.get_error().unwrap();
+        assert!(text.contains("NATS initialization failed"), "{text}");
+        assert!(!text.contains("private-password"), "{text}");
+        if !url.contains('@') {
+            assert!(text.contains(reference), "{text}");
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+    }
+}
+
 /// An inactivity timeout below one second is rejected early by configuration
 /// validation, whether written as `inactivity_timeout` or as the bare number
 /// of seconds its `inactivity_timeout_secs` spelling took.
