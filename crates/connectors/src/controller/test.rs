@@ -7038,6 +7038,106 @@ pub fn output_endpoint_callbacks_reach_status_and_metrics(engine: &dyn PipelineT
     callbacks.error(false, anyhow!("error after stop"), Some("after-stop"));
 }
 
+/// An output endpoint that reports a fatal error for its first buffer and
+/// keeps the later ones.
+struct FailFirstWrite {
+    callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
+    written: Arc<Mutex<Vec<u8>>>,
+}
+
+impl OutputEndpoint for FailFirstWrite {
+    fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
+        self.callbacks = Some(callbacks);
+        Ok(())
+    }
+
+    fn max_buffer_size_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    fn push_buffer(&mut self, buffer: &[u8]) -> anyhow::Result<()> {
+        if let Some(callbacks) = self.callbacks.take() {
+            callbacks.error(true, anyhow!("write failed"), Some("test_write"));
+        } else {
+            self.written.lock().unwrap().extend_from_slice(buffer);
+        }
+        Ok(())
+    }
+
+    fn push_key(
+        &mut self,
+        _: Option<&[u8]>,
+        _: Option<&[u8]>,
+        _: &[(&str, Option<&[u8]>)],
+    ) -> anyhow::Result<()> {
+        unreachable!("CSV writes buffers")
+    }
+
+    fn is_fault_tolerant(&self) -> bool {
+        false
+    }
+}
+
+/// The step of the token of a request whose output the endpoint dropped is in
+/// `dropped_steps`, and the step of a request whose output it wrote is not.
+#[engine_test]
+pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine) {
+    let config = serde_json::from_value(json!({
+        "name": "test", "workers": 2, "clock_resolution_usecs": null,
+        "min_batch_size_records": 1000, "max_buffering_delay_usecs": 3_600_000_000u64
+    }))
+    .unwrap();
+    let controller = engine
+        .controller(
+            &TestCircuit::identity(relation()),
+            &config,
+            Box::new(|err, tag| {
+                assert_eq!(tag.as_deref(), Some("sink-test_write"), "{err}");
+            }),
+        )
+        .unwrap();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let output_config = serde_json::from_value(json!({
+        "stream": "test_output1", "transport": { "name": "null_output" }, "format": { "name": "csv" }
+    })).unwrap();
+    controller
+        .add_output_endpoint(
+            "sink",
+            &output_config,
+            Box::new(FailFirstWrite {
+                callbacks: None,
+                written: written.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+    controller.start();
+    let request = |name, ids| {
+        let token = ingress_rows(&controller, name, ids);
+        controller.request_step();
+        wait_for_completion(&controller, &token);
+        controller.completion_status(&token).unwrap().unwrap()
+    };
+    let failed = request("first", 1..2);
+    let succeeded = request("second", 2..3);
+    let status = controller.output_endpoint_status("sink").unwrap();
+    assert!(
+        String::from_utf8(written.lock().unwrap().clone())
+            .unwrap()
+            .contains("row-2")
+    );
+    assert_eq!(status.transport_errors.unwrap()[0].step, Some(failed));
+    let dropped = |step| {
+        status
+            .dropped_steps
+            .iter()
+            .any(|r| (r.first_step..=r.last_step).contains(&step))
+    };
+    assert!(dropped(failed));
+    assert!(!dropped(succeeded));
+    controller.stop().unwrap();
+}
+
 /// An output endpoint whose first `batch_end` waits until the test releases
 /// it and then fails, as a sink does when a shutdown ends its wait.
 struct ShutdownFailingOutputEndpoint {
@@ -12685,6 +12785,75 @@ fn test_output_config() -> OutputEndpointConfig {
         "format": { "name": "csv", "config": {} }
     }))
     .unwrap()
+}
+
+/// The range of a batch starts after the last step that the endpoint
+/// reported as processed, and at step 0 for a snapshot.
+#[test]
+fn pending_steps_follow_reported_counts() {
+    use super::{
+        DroppedSteps,
+        OutputBatchType::{Delta, Snapshot},
+        PendingSteps,
+    };
+
+    let range = |first_step, last_step| DroppedSteps {
+        first_step,
+        last_step,
+    };
+    let mut pending = PendingSteps::default();
+    for step in 1..=5 {
+        pending.popped(step);
+        pending.settle(step);
+    }
+    pending.popped(6);
+    assert_eq!(pending.range(Delta, 6), range(6, 6));
+
+    let mut pending = PendingSteps::default();
+    pending.popped(4);
+    pending.settle(4);
+    for step in 5..=9 {
+        pending.popped(step);
+    }
+    assert_eq!(pending.range(Delta, 9), range(5, 9));
+
+    let mut pending = PendingSteps::default();
+    pending.popped(100);
+    pending.popped(101);
+    assert_eq!(pending.range(Delta, 101), range(100, 101));
+
+    for committed in [4, 5] {
+        let mut pending = PendingSteps::default();
+        pending.popped(4);
+        pending.settle(4);
+        pending.popped(5);
+        assert_eq!(pending.range(Snapshot, 5), range(0, 5));
+        pending.settle(committed);
+        pending.popped(6);
+        assert_eq!(pending.range(Delta, 6), range(committed + 1, 6));
+    }
+
+    let mut pending = PendingSteps::default();
+    pending.popped(4);
+    pending.settle(4);
+    pending.popped(7);
+    assert_eq!(pending.range(Snapshot, 7), range(0, 7));
+    pending.settle(4);
+    pending.popped(9);
+    assert_eq!(pending.range(Delta, 9), range(5, 9));
+    pending.settle(9);
+    pending.settle(4);
+    pending.popped(10);
+    assert_eq!(pending.range(Delta, 10), range(10, 10));
+
+    let mut pending = PendingSteps::default();
+    for step in 3..=6 {
+        pending.popped(step);
+    }
+    assert_eq!(pending.range(Delta, 6), range(3, 6));
+    pending.settle(4);
+    pending.popped(7);
+    assert_eq!(pending.range(Delta, 7), range(5, 7));
 }
 
 /// An output endpoint must report what it had transmitted at the moment it
