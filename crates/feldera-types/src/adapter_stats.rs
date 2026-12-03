@@ -213,8 +213,10 @@ pub struct ConnectorError {
     /// The last step of the batch that the output connector was writing when
     /// it reported the error.
     ///
-    /// Not set for an input connector, and for an error that an output
-    /// connector reported while it had no batch.
+    /// Set only for an error that an output connector reports on the output
+    /// thread of the pipeline while it writes a batch. Not set for an input
+    /// connector, and for an error that a connector reports later or from a
+    /// thread of its own.
     #[serde(default)]
     pub step: Option<u64>,
 

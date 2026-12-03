@@ -85,6 +85,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::{self, ThreadId},
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, broadcast, watch};
@@ -3464,6 +3465,8 @@ struct OutputBatchStatus {
 }
 
 struct ActiveBatch {
+    /// The thread that gives the batch to the connector.
+    output_thread: ThreadId,
     steps: DroppedSteps,
     /// The endpoint reported an encode error or a fatal transport error for this batch.
     failed: bool,
@@ -3498,6 +3501,7 @@ impl OutputEndpointStatus {
     /// The output thread gives a batch with the output of `steps` to the connector.
     pub(super) fn batch_start(&self, steps: DroppedSteps) {
         self.batch_status.lock().unwrap().active = Some(ActiveBatch {
+            output_thread: thread::current().id(),
             steps,
             failed: false,
         });
@@ -3514,10 +3518,15 @@ impl OutputEndpointStatus {
     }
 
     /// Returns the last step of the batch that is in the connector, and marks
-    /// the batch as failed if `failed`.
+    /// the batch as failed if `failed`. An error from another thread gets no
+    /// step and marks nothing.
     fn record_batch_error(&self, failed: bool) -> Option<Step> {
         let mut status = self.batch_status.lock().unwrap();
         let batch = status.active.as_mut()?;
+        // A thread of the connector can report the failure of an earlier batch.
+        if batch.output_thread != thread::current().id() {
+            return None;
+        }
         batch.failed |= failed;
         Some(batch.steps.last_step)
     }
@@ -3880,21 +3889,28 @@ mod test {
         );
     }
 
-    #[test]
-    fn output_errors_track_the_active_batch() {
-        use super::{DroppedSteps, OutputEndpointStatus, ProcessedRecords};
+    /// The status of an output endpoint, with no controller.
+    fn test_output_status() -> super::OutputEndpointStatus {
+        use super::{OutputEndpointStatus, ProcessedRecords};
 
         let config = serde_json::from_value(json!({
             "stream": "v", "transport": { "name": "null_output" }
         }))
         .unwrap();
-        let endpoint = OutputEndpointStatus::new(
+        OutputEndpointStatus::new(
             "sink",
             &config,
             ProcessedRecords::default(),
             None,
             Arc::default(),
-        );
+        )
+    }
+
+    #[test]
+    fn output_errors_track_the_active_batch() {
+        use super::DroppedSteps;
+
+        let endpoint = test_output_status();
         let range = |first_step, last_step| DroppedSteps {
             first_step,
             last_step,
@@ -3924,6 +3940,34 @@ mod test {
             endpoint.to_api_type(false).dropped_steps,
             status.dropped_steps
         );
+    }
+
+    /// An error from a thread of the connector, while a later batch is in the
+    /// connector, is not charged to that batch.
+    #[test]
+    fn worker_error_during_the_next_batch_has_no_step() {
+        use super::DroppedSteps;
+
+        let endpoint = test_output_status();
+        endpoint.batch_start(DroppedSteps {
+            first_step: 2,
+            last_step: 4,
+        });
+        endpoint.batch_end();
+        endpoint.batch_start(DroppedSteps {
+            first_step: 5,
+            last_step: 5,
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                endpoint.transport_error(true, Some("delivery"), &anyhow!("delivery failed"))
+            });
+        });
+        endpoint.batch_end();
+
+        let status = endpoint.to_api_type(true);
+        assert_eq!(status.transport_errors.unwrap()[0].step, None);
+        assert!(status.dropped_steps.is_empty());
     }
 
     /// A completion token must be labeled with the step that ingests its

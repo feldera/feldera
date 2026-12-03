@@ -107,12 +107,11 @@ pipeline still has, which can be a later step.
 | Transactions | The output of a transaction leaves at its commit. If the connector drops that output, the range has all the steps of the transaction. |
 | Output buffer | If the connector drops a flush of its output buffer, the range has all the steps since the previous flush. |
 | Initial snapshot | If the connector drops its initial snapshot, the range starts at step 0, because a snapshot has the output of all earlier input. |
-| The connector reports the failure after the batch ended | The steps are not in the list. The Kafka output connectors can report a delivery failure in this way. |
+| The connector reports the failure later, or from a thread of its own | The steps are not in the list, and the error has no `step`. Only an error that the connector reports while it writes the batch, on the output thread of the pipeline, puts steps in the list. The Kafka output connectors can report a delivery failure in this way. |
 | Kind of error | An encode error or a fatal transport error puts the steps of the batch in the list. An error that is not fatal does not. |
 
-Each error in the error list of an output connector also has the `step` of
-the batch that the connector was writing, which is the `last_step` of the
-range.
+When an error of an output connector has a `step`, it is the `last_step` of
+the range of its batch.
 
 ## Waiting for output on an HTTP stream
 
