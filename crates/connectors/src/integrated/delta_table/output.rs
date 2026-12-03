@@ -1684,7 +1684,7 @@ impl OutputConsumer for DeltaTableWriter {
         let _span = info_span!(
             "delta_output",
             endpoint = &*self.inner.endpoint_name,
-            table = &*self.inner.config.uri,
+            table = %self.inner.config.display_uri(),
         )
         .entered();
 
