@@ -3178,6 +3178,15 @@ struct CircuitThread {
     /// only `finish` removes requests other than these.
     covered_checkpoint_requests: usize,
 
+    /// For a driver that stores the controller's state with each transaction
+    /// ([CircuitDriver::takes_commit_state]): the state of the transaction
+    /// whose commit is under way.
+    committing_state: Option<Arc<Checkpoint>>,
+
+    /// For such a driver: the state of the last transaction that committed in
+    /// this run, which is what a restart resumes from.
+    committed_state: Option<Arc<Checkpoint>>,
+
     sync_checkpoint_requests: Vec<SyncCheckpointRequest>,
 
     /// Active checkpoint sync.
@@ -3809,6 +3818,8 @@ impl CircuitThread {
             checkpoint_requests: Vec::new(),
             running_checkpoint: None,
             covered_checkpoint_requests: 0,
+            committing_state: None,
+            committed_state: None,
             running_checkpoint_sync: None,
             sync_checkpoint_requests: Vec::new(),
             step,
@@ -4452,7 +4463,8 @@ impl CircuitThread {
 
     /// What the driver takes with the commit of the transaction that commits
     /// now: the controller's state after the transaction, for a driver that
-    /// takes it.
+    /// takes it.  The circuit thread keeps the state until the commit ends,
+    /// when it becomes the pipeline's checkpoint.
     ///
     /// The commit cannot start after a stop: the stop removed the input
     /// endpoints, so the state would hold none of their positions, and a
@@ -4469,14 +4481,27 @@ impl CircuitThread {
     /// `None` if the commit cannot start, and otherwise what the commit
     /// takes: the state, or `None` if the driver does not take it.
     fn get_commit_metadata_for_engine(
-        &self,
+        &mut self,
         total_consumed: BufferSize,
     ) -> Option<Option<TransactionCommitMetadata>> {
         if !self.circuit.takes_commit_state() {
             return Some(None);
         }
         let commit = self.get_commit_metadata(total_consumed)?;
+        self.committing_state = Some(commit.state.clone());
         Some(Some(commit))
+    }
+
+    /// Records that the transaction whose state the driver took has
+    /// committed.  The driver holds the state, so the transaction is what a
+    /// restart resumes from, as a checkpoint is, and the connectors that wait
+    /// for a checkpoint of their input go on.
+    fn transaction_committed(&mut self) {
+        let Some(state) = self.committing_state.take() else {
+            return;
+        };
+        self.controller.status.notify_checkpoint(state.step);
+        self.committed_state = Some(state);
     }
 
     /// The controller's state after the transaction whose commit starts now,
@@ -4671,17 +4696,24 @@ impl CircuitThread {
                         .status
                         .global_metrics
                         .set_commit_progress(None);
+                    self.transaction_committed();
                 }
             }
         } else {
             debug!("circuit thread: calling 'circuit.transaction'");
             self.controller.increment_transaction_number();
-            if let Some(commit) = self.get_commit_metadata_for_engine(total_consumed) {
-                Span::new("step")
+            let committed = match self.get_commit_metadata_for_engine(total_consumed) {
+                None => Ok(false),
+                Some(commit) => Span::new("step")
                     .with_category("Step")
                     .with_tooltip(|| format!("step {}", self.step))
                     .in_scope(|| self.circuit.transaction(commit))
-                    .unwrap_or_else(|e| self.controller.error(Arc::new(e), None));
+                    .map(|()| true),
+            };
+            match committed {
+                Ok(true) => self.transaction_committed(),
+                Ok(false) => (),
+                Err(e) => self.controller.error(Arc::new(e), None),
             }
             debug!("circuit thread: 'circuit.transaction' returned");
         }
@@ -4860,6 +4892,11 @@ impl CircuitThread {
     }
 
     fn checkpoint(&mut self) {
+        if self.circuit.takes_commit_state() {
+            self.checkpoint_at_last_commit();
+            return;
+        }
+
         // A checkpoint that starts now answers every request so far.
         if self.running_checkpoint.is_none() {
             self.covered_checkpoint_requests = self.checkpoint_requests.len();
@@ -5048,6 +5085,52 @@ impl CircuitThread {
         // reaching a checkpoint.
         if let Some(ft) = &mut self.ft {
             ft.enable();
+        }
+    }
+
+    /// Serves the checkpoint requests of a driver that stores the controller's
+    /// state with each transaction.
+    ///
+    /// The last transaction that committed is the checkpoint of such a
+    /// pipeline.  A request is answered with the state of that transaction,
+    /// at once and with nothing written, also while a transaction is open.  A
+    /// scheduled checkpoint has nothing to do.  A request waits for the first
+    /// transaction of this run to commit.
+    fn checkpoint_at_last_commit(&mut self) {
+        let requests = self.checkpoint_requests.len();
+        self.checkpoint_requests
+            .retain(|request| !matches!(request, CheckpointRequest::Scheduled));
+        if self.checkpoint_requests.len() < requests {
+            // The next scheduled checkpoint is one interval from now.
+            self.controller.last_checkpoint.lock().unwrap().timestamp = Instant::now();
+        }
+        if self.checkpoint_requests.is_empty() {
+            return;
+        }
+
+        let result = match self.controller.can_checkpoint_at_commit() {
+            Err(error) => Err(Arc::new(ControllerError::from(error))),
+            Ok(()) => match &self.committed_state {
+                Some(state) => Ok(Checkpoint::clone(state)),
+                None => {
+                    // The step commits a transaction, and its state answers.
+                    self.controller.request_step();
+                    return;
+                }
+            },
+        };
+        for request in self.checkpoint_requests.drain(..) {
+            match request {
+                CheckpointRequest::Scheduled => (),
+                CheckpointRequest::CheckpointCommand(_, callback) => callback(result.clone()),
+                CheckpointRequest::SuspendCommand(callback) => {
+                    match &result {
+                        Ok(_) => self.controller.status.set_suspended(),
+                        Err(e) => self.controller.error(e.clone(), None),
+                    }
+                    callback(result.clone().map(|_| ()))
+                }
+            }
         }
     }
 
@@ -11515,9 +11598,9 @@ impl ControllerInner {
         Ok(())
     }
 
-    /// Returns whether this pipeline supports checkpointing.
-    pub fn can_checkpoint(&self) -> Result<(), SuspendError> {
-        // First, check for reasons we can't checkpoint.
+    /// The reasons for which this pipeline can never checkpoint that do not
+    /// depend on its input endpoints.
+    fn pipeline_suspend_errors(&self) -> Vec<PermanentSuspendError> {
         let mut permanent = Vec::new();
         #[cfg(not(feature = "feldera-enterprise"))]
         #[cfg(not(any(test, feature = "testing")))]
@@ -11525,6 +11608,29 @@ impl ControllerInner {
         if self.status.pipeline_config.global.storage.is_none() {
             permanent.push(PermanentSuspendError::StorageRequired);
         }
+        permanent
+    }
+
+    /// Returns whether a pipeline whose driver stores the controller's state
+    /// with each transaction can answer a checkpoint request.
+    ///
+    /// Of the reasons of [Self::can_checkpoint], only those that depend
+    /// neither on the input endpoints nor on the moment apply: the state of
+    /// such a pipeline needs no position from an endpoint, and its last
+    /// committed transaction is its checkpoint.
+    fn can_checkpoint_at_commit(&self) -> Result<(), SuspendError> {
+        let permanent = self.pipeline_suspend_errors();
+        if permanent.is_empty() {
+            Ok(())
+        } else {
+            Err(SuspendError::Permanent(permanent))
+        }
+    }
+
+    /// Returns whether this pipeline supports checkpointing.
+    pub fn can_checkpoint(&self) -> Result<(), SuspendError> {
+        // First, check for reasons we can't checkpoint.
+        let mut permanent = self.pipeline_suspend_errors();
         for endpoint_stats in self.status.input_status().values() {
             if endpoint_stats.fault_tolerance.is_none() {
                 permanent.push(PermanentSuspendError::UnsupportedInputEndpoint(
