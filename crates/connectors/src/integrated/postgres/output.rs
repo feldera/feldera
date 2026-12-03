@@ -2309,6 +2309,84 @@ pub mod tests {
             result.expect("the endpoint did not drop within 5 seconds");
         }
 
+        /// A wait for a worker that does not answer ends when the pipeline
+        /// stops, and a later wait does not take the late reply.
+        #[test]
+        fn wait_for_a_silent_worker_ends_on_shutdown() {
+            use super::super::{BroadcastCommand, WorkerHandle, WorkerResult};
+            use std::time::{Duration, Instant};
+            use tokio_util::sync::CancellationToken;
+
+            let (release, blocked) = crossbeam::channel::bounded::<()>(0);
+            let (received_tx, received) = crossbeam::channel::bounded(1);
+            let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(1);
+            let (result_tx, result_rx) = crossbeam::channel::bounded(1);
+            let thread = std::thread::spawn(move || {
+                let _ = cmd_rx.recv();
+                let _ = received_tx.send(());
+                let _ = blocked.recv();
+                let _ = result_tx.send(WorkerResult::Ok {
+                    num_bytes: 1,
+                    num_rows: 1,
+                });
+            });
+
+            // Stop the pipeline after the worker took the command, while the
+            // endpoint waits for its reply.
+            let token = CancellationToken::new();
+            std::thread::spawn({
+                let token = token.clone();
+                move || {
+                    let _ = received.recv();
+                    token.cancel();
+                }
+            });
+
+            let mut endpoint = PostgresOutputEndpoint {
+                endpoint_id: EndpointId::default(),
+                endpoint_name: "test_endpoint".to_owned(),
+                config: make_config_with_extra_columns(1, Vec::new()),
+                extra_columns: Default::default(),
+                controller: Weak::new(),
+                shutdown_token: Some(token),
+                handles: vec![WorkerHandle {
+                    cmd_tx,
+                    result_rx,
+                    thread,
+                }],
+                txn_start: Instant::now(),
+                num_bytes: 0,
+                num_rows: 0,
+                records_written: Default::default(),
+            };
+            let (done, returned) = crossbeam::channel::bounded(1);
+            let waiter = std::thread::spawn(move || {
+                let result = endpoint.broadcast_and_collect(BroadcastCommand::BatchEnd);
+                let _ = done.send(result.is_err());
+                endpoint
+            });
+            let result = returned.recv_timeout(Duration::from_secs(5));
+            drop(release);
+            assert!(
+                result.expect("the wait did not end within 5 seconds"),
+                "the wait must fail when the pipeline stops"
+            );
+
+            // The worker now sends its late reply. The next wait must not take it.
+            let mut endpoint = waiter.join().unwrap();
+            let thread = &endpoint.handles[0].thread;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(
+                endpoint
+                    .broadcast_and_collect(BroadcastCommand::BatchStart)
+                    .is_err()
+            );
+            assert_eq!((endpoint.num_bytes, endpoint.num_rows), (0, 0));
+        }
+
         fn insert_test(engine: &dyn ConnectorTestEngine, threads: usize) {
             let mut client = pg_client();
             setup_table(&mut client);
