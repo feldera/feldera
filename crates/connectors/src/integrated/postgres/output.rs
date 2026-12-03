@@ -238,9 +238,9 @@ enum Reconnect {
     /// that can go away. This uses one attempt to write the batch.
     Failed(anyhow::Error),
     /// The worker has no connection: the new session did not prepare the
-    /// statements for a cause that cannot go away, which was reported, or
-    /// the pipeline is stopping.
-    GaveUp,
+    /// statements for a cause that cannot go away (`Some`), or the pipeline
+    /// is stopping (`None`).
+    GaveUp(Option<anyhow::Error>),
 }
 
 /// A failure of [`PostgresWorker::retry_connecting`].
@@ -670,7 +670,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         loop {
             if self.shutting_down() {
                 tracing::warn!("controller is shutting down: aborting");
-                return Reconnect::GaveUp;
+                return Reconnect::GaveUp(None);
             }
 
             tracing::info!(
@@ -696,7 +696,14 @@ These statements were successfully prepared before reconnecting. Does the table 
                         );
                     }
                     if !retry {
-                        return Reconnect::GaveUp;
+                        // Only a failed prepare is permanent here: a
+                        // reconnect waits out each failure to connect.
+                        return Reconnect::GaveUp(Some(error.context(format!(
+                            "gave up writing to table {:?} because a new connection to \
+                             PostgreSQL could not prepare the statements of the connector, for \
+                             a cause that cannot go away, so these rows were dropped",
+                            self.table
+                        ))));
                     }
                     self.report_unhealthy(&error);
                     // The server is there and did not prepare a statement,
@@ -711,7 +718,7 @@ These statements were successfully prepared before reconnecting. Does the table 
 
             if !self.backoff_unless_shutdown(Self::backoff_after(n_retries)) {
                 tracing::warn!("controller is shutting down: aborting");
-                return Reconnect::GaveUp;
+                return Reconnect::GaveUp(None);
             }
             n_retries = n_retries.saturating_add(1);
         }
@@ -975,7 +982,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                 let reconnect = if self.backoff_unless_shutdown(wait) {
                     self.retry_connecting_with_backoff()
                 } else {
-                    Reconnect::GaveUp
+                    Reconnect::GaveUp(None)
                 };
                 match reconnect {
                     Reconnect::Connected => (),
@@ -985,24 +992,11 @@ These statements were successfully prepared before reconnecting. Does the table 
                         last_error = Some(error);
                         continue;
                     }
-                    // Without a connection, the attempts that are left would
-                    // each fail in the same way.
-                    Reconnect::GaveUp if self.shutting_down() => {
+                    Reconnect::GaveUp(Some(error)) => return Err(error),
+                    Reconnect::GaveUp(None) => {
                         return Err(anyhow!(
                             "the pipeline stopped before the rows for table {:?} could be \
                              written again; the last failure was: {}",
-                            self.table,
-                            previous_error
-                        ));
-                    }
-                    Reconnect::GaveUp => {
-                        return Err(anyhow!(
-                            "gave up writing to table {:?} because a new connection to \
-                             PostgreSQL could not prepare the statements of the connector, for \
-                             a cause that cannot go away, so these rows were dropped; make sure \
-                             that the table has the columns of the view and that the role can \
-                             write to it (the `pg_conn_retry` error of the connector has the \
-                             cause); the failure before that was: {}",
                             self.table,
                             previous_error
                         ));
