@@ -85,7 +85,7 @@ struct PendingBatch {
 /// `COMMIT` with `ROLLBACK` rather than an error, so a commit reporting success
 /// proves nothing on its own: only this tells the worker whether the rows it
 /// counted reached the table.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum TransactionState {
     /// Every statement has succeeded, so the transaction can commit.
     Open,
@@ -97,8 +97,8 @@ enum TransactionState {
     /// Postgres rejected a statement and aborted the transaction. Writing the
     /// batch again would hit the same rejection.
     Rejected,
-    /// The worker could not encode the batch and must not commit a partial batch.
-    EncodeFailed,
+    /// The worker attempted a rollback before it reported the encode failure.
+    EncodeFailed { rollback: String },
 }
 
 /// What [`PostgresWorker::retry_connecting_with_backoff`] did.
@@ -692,8 +692,24 @@ These statements were successfully prepared before reconnecting. Does the table 
         Ok(())
     }
 
+    /// Roll back the transaction and return any failure text for the batch error.
+    fn rollback(transaction: postgres::Transaction<'_>) -> String {
+        match transaction.rollback().map_err(LibraryError::wrap) {
+            Ok(()) => String::new(),
+            Err(e) => format!(" Rolling the transaction back also failed: {e}."),
+        }
+    }
+
     /// Flush remaining buffers, commit the transaction, and return (bytes, rows) written.
     fn batch_end_inner(&mut self) -> Result<(usize, usize), BackoffError> {
+        if let TransactionState::EncodeFailed { rollback } = &self.transaction_state {
+            return Err(BackoffError::Permanent(anyhow!(
+                "a row for table {:?} could not be encoded, so this writer thread wrote \
+                 none of its rows of the current batch. The encode failure is reported \
+                 as a separate error.{rollback}",
+                self.table
+            )));
+        }
         self.flush();
 
         // Do not try to commit a transaction the server has already discarded:
@@ -723,32 +739,17 @@ These statements were successfully prepared before reconnecting. Does the table 
             ))
         })?;
 
-        let dropped = match self.transaction_state {
-            TransactionState::Rejected => Some(format!(
+        // PostgreSQL can report a successful commit for a transaction it rolled back.
+        if self.transaction_state == TransactionState::Rejected {
+            let rollback = Self::rollback(transaction);
+            return Err(BackoffError::Permanent(anyhow!(
                 "PostgreSQL rejected one of the statements writing to table {:?} and \
                  aborted the transaction, so {} row(s) from the current batch were \
                  dropped. The rejected statement is reported as a separate \
-                 error.",
-                self.table, self.batch_rows,
-            )),
-            TransactionState::EncodeFailed => Some(format!(
-                "a row for table {:?} could not be encoded, so this writer thread wrote \
-                 none of its rows of the current batch. The encode failure is reported \
-                 as a separate error.",
-                self.table
-            )),
-            TransactionState::Open | TransactionState::Lost => None,
-        };
-
-        // Roll back explicitly rather than committing: Postgres would answer the
-        // commit with `ROLLBACK` and no error, which would report the rows this
-        // transaction wrote as written when they were all discarded.
-        if let Some(dropped) = dropped {
-            let rollback = match transaction.rollback().map_err(LibraryError::wrap) {
-                Ok(()) => String::new(),
-                Err(e) => format!(" Rolling the transaction back also failed: {e}."),
-            };
-            return Err(BackoffError::Permanent(anyhow!("{dropped}{rollback}")));
+                 error.{rollback}",
+                self.table,
+                self.batch_rows,
+            )));
         }
 
         transaction.commit()?;
@@ -1101,7 +1102,14 @@ impl PostgresWorker {
                             num_rows: 0,
                         }),
                         Err(e) => {
-                            self.transaction_state = TransactionState::EncodeFailed;
+                            // Other workers can need these locks before the endpoint ends the batch.
+                            let rollback = self
+                                .transaction
+                                .take()
+                                .map(Self::rollback)
+                                .unwrap_or_default();
+                            self.transaction_state = TransactionState::EncodeFailed { rollback };
+                            self.clear_buffers();
                             result_tx.send(WorkerResult::Err(e))
                         }
                     };
@@ -2490,6 +2498,111 @@ pub mod tests {
                 let rows = make_records(4);
                 fail_first_encode(&mut endpoint, build_insert_batch(engine, &rows), 1, 2);
                 assert_eq!(query_all(&mut client), rows[..2]);
+            }
+
+            #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+            pub fn encode_failure_releases_locks_before_batch_end(
+                engine: &dyn ConnectorTestEngine,
+            ) {
+                use crate::integrated::postgres::output::{
+                    BroadcastCommand, WorkerCommand, WorkerResult,
+                };
+                use feldera_types::format::json::JsonFlavor;
+                use std::time::Duration;
+
+                let rows = make_records(5);
+                let range = |rows: &[Value]| {
+                    build_insert_batch(engine, rows)
+                        .split(1, RecordFormat::Json(JsonFlavor::Postgres))
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                };
+                let failing = FailingRange {
+                    range: range(&rows[..3]),
+                    cursors_opened: AtomicUsize::new(0),
+                    fail_on_cursor: 1,
+                    fail_on_row: 3,
+                };
+                let healthy = range(&rows[3..]);
+
+                let mut config = make_config_with_extra_columns(2, Vec::new());
+                config.max_records_in_buffer = Some(1);
+                let table = unique_pg_name("test_pg_encode_lock");
+                config.table = table.clone();
+                let mut client = pg_client();
+                client
+                    .batch_execute(&format!(
+                        "SET lock_timeout = '2s';
+                         CREATE TABLE {table} (id INT PRIMARY KEY, b BOOL, i BIGINT, s VARCHAR);
+                         CREATE TABLE {table}_counter (n INT);
+                         INSERT INTO {table}_counter VALUES (0);
+                         CREATE FUNCTION {table}_count() RETURNS trigger LANGUAGE plpgsql AS $$
+                         BEGIN
+                             UPDATE {table}_counter SET n = n + 1;
+                             RETURN NEW;
+                         END;
+                         $$;
+                         CREATE TRIGGER count_insert AFTER INSERT ON {table}
+                         FOR EACH ROW EXECUTE FUNCTION {table}_count();"
+                    ))
+                    .unwrap();
+
+                let (done, finished) = crossbeam::channel::bounded(1);
+                std::thread::spawn(move || {
+                    let mut endpoint = PostgresOutputEndpoint::new(
+                        EndpointId::default(),
+                        "test_endpoint",
+                        &config,
+                        &Some(key_relation()),
+                        &value_relation(),
+                        Weak::new(),
+                        true,
+                    )
+                    .unwrap();
+                    endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+                    // Give the failing worker the counter lock before the other worker needs it.
+                    let first = &endpoint.handles[0];
+                    first
+                        .cmd_tx
+                        .send(WorkerCommand::Encode(Box::new(failing)))
+                        .unwrap();
+                    let WorkerResult::Err(error) = first.result_rx.recv().unwrap() else {
+                        panic!("expected an encode failure on row 3");
+                    };
+                    assert_eq!(error.to_string(), "injected encode failure at row 3");
+                    let second = &endpoint.handles[1];
+                    second.cmd_tx.send(WorkerCommand::Encode(healthy)).unwrap();
+                    assert!(matches!(
+                        second.result_rx.recv().unwrap(),
+                        WorkerResult::Ok { .. }
+                    ));
+                    let result = endpoint.broadcast_and_collect(BroadcastCommand::BatchEnd);
+                    let _ = done.send(result);
+                });
+
+                let result = finished.recv_timeout(Duration::from_secs(20));
+                if result.is_err() {
+                    terminate_batch_backends(&mut client, &table);
+                }
+                let written = client.query(&format!("SELECT id FROM {table} ORDER BY id"), &[]);
+                client
+                    .batch_execute(&format!(
+                        "DROP TABLE {table}, {table}_counter;
+                         DROP FUNCTION {table}_count();"
+                    ))
+                    .unwrap();
+                let error = result
+                    .expect("the workers did not finish the batch within 20 seconds")
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("The encode failure is reported as a separate error"),
+                    "{error}"
+                );
+                let ids: Vec<i32> = written.unwrap().iter().map(|row| row.get(0)).collect();
+                assert_eq!(ids, [3, 4]);
             }
 
             /// In `cdc` mode, a batch whose encode failed adds no event.
