@@ -21,11 +21,12 @@ jobs:
       actions: read
       contents: read
       id-token: write
-    # The suite runs in 3 to 10 minutes. Without a bound, a test that blocks
-    # instead of failing holds a runner for the 6 hour default and stalls the
-    # merge queue behind it; the cancel-if-* sentinels cannot help, because a
-    # job that hangs never reports failure.
-    timeout-minutes: 30
+    # Without a bound, a test that blocks instead of failing holds a runner for
+    # the 6 hour default and stalls the merge queue behind it; the cancel-if-*
+    # sentinels cannot help, because a job that hangs never reports failure.
+    # The "Run adapters tests" step has its own, tighter bound for hangs. The
+    # job bound is wider: "Download Test Binaries" alone takes 7 to 28 minutes.
+    timeout-minutes: 60
     strategy:
       matrix:
         include:
@@ -183,6 +184,8 @@ jobs:
       # Pubsub tests are only supported on x86_64, see below
       - name: Run adapters tests
         if: ${{ vars.CI_DRY_RUN != 'true' }}
+        # The suite runs in about 14 minutes.
+        timeout-minutes: 25
         # The connector suites run from `connector_suites`, a test target of `static-connectors`,
         # the static engine's crate. The tests of `feldera-adapterlib` and `dbsp_connectors` reach
         # no engine.
