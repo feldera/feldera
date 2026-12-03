@@ -61,6 +61,10 @@ jobs:
         uses: ./.github/actions/feldera-gcs-cache
         with:
           # registry/src excluded — cargo regenerates it from registry/cache.
+          # postgresql_embedded's build script keeps the PostgreSQL archive in
+          # ~/.theseus/postgresql and downloads it from GitHub only if the file
+          # is missing. It uses $HOME, so this path is relative to ~, not to
+          # CARGO_HOME.
           path: |
             # Absolute paths: CARGO_HOME is /home/ubuntu/.cargo (feldera-dev image
             # env), while ~ expands to the runner's HOME (/github/home in container
@@ -68,6 +72,7 @@ jobs:
             /home/ubuntu/.cargo/registry/cache
             /home/ubuntu/.cargo/registry/index
             /home/ubuntu/.cargo/git/db
+            ~/.theseus/postgresql
           key: build-rust-cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             build-rust-cargo-${{ runner.os }}-${{ matrix.target }}-
