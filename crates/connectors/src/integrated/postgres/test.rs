@@ -2611,20 +2611,32 @@ pub fn next_batch_writes_after_a_permanent_prepare_error(engine: &dyn PipelineTe
     test.controller.start();
 
     wait(|| test.batch_processed(), 60_000).expect("the first batch did not finish");
-    let fatal_error = test
-        .controller
-        .status()
-        .output_status()
-        .values()
-        .next()
-        .expect("output endpoint")
-        .fatal_error()
-        .expect("the connector must report the failed prepare");
+    let (fatal_error, errors) = {
+        let outputs = test.controller.status().output_status();
+        let endpoint = outputs.values().next().expect("output endpoint");
+        (
+            endpoint
+                .fatal_error()
+                .expect("the connector must report the failed prepare"),
+            endpoint.transport_errors.lock().unwrap().to_api_type(),
+        )
+    };
     assert!(
         fatal_error.contains("E42P01") && fatal_error.contains("error preparing statements"),
         "{fatal_error}"
     );
-    assert!(test.saw_error("rows were dropped", Some("pg_batch_end")));
+    let batch_error = errors
+        .into_iter()
+        .find(|error| error.tag.as_deref() == Some("pg_batch_end"))
+        .expect("the connector must report the dropped batch")
+        .message;
+    assert!(
+        batch_error.contains("rows were dropped")
+            && batch_error.contains("failed to prepare insert statement")
+            && batch_error.contains("E42P01")
+            && !batch_error.contains("credentials"),
+        "{batch_error}"
+    );
     assert_eq!(counts.statements.load(Ordering::Relaxed), 1);
 
     let second_batch = [default_record(-2), default_record(-1)];

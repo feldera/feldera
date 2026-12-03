@@ -106,9 +106,8 @@ enum Reconnect {
     /// The server answered and did not prepare the statements, for a cause
     /// that can go away. This uses one attempt to write the batch.
     Failed(anyhow::Error),
-    /// The worker has no connection: the failure is permanent, and was
-    /// reported, or the pipeline is stopping.
-    GaveUp,
+    /// A permanent error ended the reconnect, or the pipeline stopped (`None`).
+    GaveUp(Option<anyhow::Error>),
 }
 
 /// A failure of [`PostgresWorker::retry_connecting`].
@@ -514,7 +513,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         loop {
             if self.shutting_down() {
                 tracing::warn!("controller is shutting down: aborting");
-                return Reconnect::GaveUp;
+                return Reconnect::GaveUp(None);
             }
 
             tracing::info!(
@@ -540,7 +539,23 @@ These statements were successfully prepared before reconnecting. Does the table 
                         );
                     }
                     if !retry {
-                        return Reconnect::GaveUp;
+                        let context = if e.prepare {
+                            format!(
+                                "gave up writing to table {:?} because PostgreSQL could not \
+                                 prepare the connector statements, so these rows were dropped. \
+                                 Check the target table and its columns",
+                                self.table
+                            )
+                        } else {
+                            format!(
+                                "gave up writing to table {:?} because the connection to \
+                                 PostgreSQL cannot be opened again, so these rows were dropped; \
+                                 make sure that the server accepts connections with the URI and \
+                                 the credentials of this connector; the last failure was",
+                                self.table
+                            )
+                        };
+                        return Reconnect::GaveUp(Some(error.context(context)));
                     }
                     // The server is there and did not prepare a statement,
                     // for example because of a lock on the table. A wait here
@@ -554,7 +569,7 @@ These statements were successfully prepared before reconnecting. Does the table 
 
             if !self.backoff_unless_shutdown(Self::backoff_after(n_retries)) {
                 tracing::warn!("controller is shutting down: aborting");
-                return Reconnect::GaveUp;
+                return Reconnect::GaveUp(None);
             }
             n_retries += 1;
         }
@@ -787,7 +802,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                 let reconnect = if self.backoff_unless_shutdown(Self::write_attempt_wait(attempt)) {
                     self.retry_connecting_with_backoff()
                 } else {
-                    Reconnect::GaveUp
+                    Reconnect::GaveUp(None)
                 };
 
                 match reconnect {
@@ -796,22 +811,11 @@ These statements were successfully prepared before reconnecting. Does the table 
                         last_error = Some(error);
                         continue;
                     }
-                    // Without a connection, the attempts that are left would
-                    // each fail in the same way.
-                    Reconnect::GaveUp if self.shutting_down() => {
+                    Reconnect::GaveUp(Some(error)) => return Err(error),
+                    Reconnect::GaveUp(None) => {
                         return Err(anyhow!(
                             "the pipeline stopped before the rows for table {:?} could be \
                              written again; the last failure was: {}",
-                            self.table,
-                            last_error.expect("an attempt failed before this one")
-                        ));
-                    }
-                    Reconnect::GaveUp => {
-                        return Err(anyhow!(
-                            "gave up writing to table {:?} because the connection to \
-                             PostgreSQL cannot be opened again, so these rows were dropped; \
-                             make sure that the server accepts connections with the URI and \
-                             the credentials of this connector; the last failure was: {}",
                             self.table,
                             last_error.expect("an attempt failed before this one")
                         ));
