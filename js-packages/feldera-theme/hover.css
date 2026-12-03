@@ -217,3 +217,45 @@
     background-color: var(--hover-fill);
   }
 }
+
+/* Without relative colours or pow(), a hover lays the text colour over the element at a fixed
+   opacity, as a background image, so that the element keeps its own fill under it. */
+@supports not (
+  (color: color(from red srgb-linear calc(r * 1) g b)) and
+    (width: calc(pow(2, 1) * 1px))
+) {
+  :root {
+    --hover-mix: 6%;
+  }
+  .dark {
+    --hover-mix: 12%;
+  }
+  :is(
+    .btn,
+    .btn-icon,
+    .tab,
+    [data-scope="tabs"][data-part="trigger"],
+    .hover-bg,
+    .hover-bg-row
+  ) {
+    --hover-fill: color-mix(
+      in srgb,
+      currentColor var(--hover-mix),
+      transparent
+    );
+  }
+  :is(
+      .btn,
+      .btn-icon,
+      .tab:not([data-selected], .tab-active),
+      [data-scope="tabs"][data-part="trigger"]:not([data-selected]),
+      .hover-bg
+    ):not(:disabled, .disabled, [data-disabled], [aria-disabled="true"]):hover,
+  .hover-bg-row:hover > td {
+    filter: none;
+    background-image: linear-gradient(var(--hover-fill), var(--hover-fill));
+  }
+  :is(.btn, .btn-icon):is(:disabled, .disabled):hover {
+    filter: none;
+  }
+}
