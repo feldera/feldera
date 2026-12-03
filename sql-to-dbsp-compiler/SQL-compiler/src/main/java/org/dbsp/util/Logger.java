@@ -95,6 +95,7 @@ public class Logger {
             "visitors.outer.indexSharing",
             "visitors.outer.merkle",
             "visitors.outer.recursive",
+            "visitors.outer.rowNumber",
             "visitors.outer.temporal",
             "visitors.monotone",
             "backend.dot",

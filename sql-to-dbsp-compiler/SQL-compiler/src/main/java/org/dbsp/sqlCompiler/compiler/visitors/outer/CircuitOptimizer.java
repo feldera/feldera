@@ -48,6 +48,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.merkle.MerkleHashes;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.RecursiveComponents;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.ValidateRecursiveOperators;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.rowNumber.RemoveUnusedRowNumbers;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.temporal.ImplementNow;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.windowSharing.ShareWindowIntegrals;
 import org.dbsp.sqlCompiler.compiler.visitors.unusedFields.UnusedFields;
@@ -149,6 +150,7 @@ public class CircuitOptimizer extends Passes {
         this.add(new RemoveViewOperators(compiler, false));
         this.add(new LeftJoinChains(compiler));
         this.add(new UnusedFields(compiler));
+        this.add(new RemoveUnusedRowNumbers(compiler));
         this.add(new RemoveUselessLeftJoins(compiler));
         this.add(new CSE(compiler));
         // First invocation, fuses aggregates and maps
