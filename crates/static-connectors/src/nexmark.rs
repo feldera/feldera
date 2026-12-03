@@ -636,6 +636,40 @@ mod tests {
         );
     }
 
+    /// The Nexmark factory passes the endpoint redactor to errors from invalid resume state.
+    #[test]
+    fn nexmark_factory_redacts_invalid_resume_state() {
+        let value = "nexmark-invalid-resume-state";
+        let reference = "${secret:kubernetes:nexmark/state}";
+        let redactor = Arc::new(super::SecretRedactor::new());
+        redactor.register(reference, value);
+        let config = TransportConfig::Nexmark(NexmarkInputConfig {
+            table: NexmarkTable::Bid,
+            options: None,
+        });
+        let endpoint = input_transport_config_to_endpoint(
+            &config,
+            "test",
+            default_secrets_directory(),
+            None,
+            &redactor,
+        )
+        .unwrap()
+        .unwrap();
+        let error = endpoint
+            .open(
+                Box::new(MockInputConsumer::new()),
+                Box::new(UnusedParser),
+                Relation::empty(),
+                Some(json!(value)),
+            )
+            .err()
+            .unwrap();
+        let message = error.to_string();
+        assert!(message.contains(reference), "{message}");
+        assert!(!message.contains(value), "{message}");
+    }
+
     /// The shared transport factory builds a Nexmark endpoint through the factory that this
     /// crate registers.
     #[test]

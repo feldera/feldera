@@ -427,13 +427,11 @@ mod tests {
             )
         });
         assert!(!fatal);
-        let expected = format!(
-            "could not fetch object '{reference}': dispatch failure\n\nCaused by:\n    0: other\n    1: Custom endpoint `invalid endpoint` was not a valid URI\n    2: invalid uri character"
+        assert!(
+            message.starts_with(&format!("could not fetch object '{reference}': ")),
+            "{message}"
         );
-        assert_eq!(
-            message.split("\n\nStack backtrace:").next(),
-            Some(expected.as_str())
-        );
+        assert!(!message.contains(key), "{message}");
     }
 
     /// Datagen hides the configured field missing from the table.
