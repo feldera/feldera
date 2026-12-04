@@ -767,13 +767,15 @@ impl S3InputReader {
                                             })
                                         })
                                         .collect::<Vec<_>>();
-                                    consumer.buffered(buffer.len());
                                     let end_offset = splitter.position();
 
                                     consumer.parse_errors(errors);
 
                                     if !buffer.is_empty() {
-                                        queue.lock().await.push_back(QueuedBuffer {
+                                        // Count in queue order because a completion token is an offset in the count.
+                                        let mut queue = queue.lock().await;
+                                        consumer.buffered(buffer.len());
+                                        queue.push_back(QueuedBuffer {
                                             key_index,
                                             key: partially_processed_key.key.clone(),
                                             start_offset,
@@ -965,11 +967,12 @@ fn to_s3_config(config: &Arc<S3InputConfig>) -> aws_sdk_s3::Config {
 #[cfg(any(test, feature = "testing"))]
 pub mod test {
     use crate::{
-        InputReader,
+        InputConsumer, InputReader,
         preprocess::PassthroughPreprocessorFactory,
-        test::{engine_test, parser, published_schema},
+        test::{engine_test, parser, published_schema, run_async_on},
         transport::s3::{MockS3Client, S3InputReader},
     };
+    use arrow::{array::AsArray, datatypes::Int64Type};
     use aws_sdk_s3::{
         operation::{
             get_object::{GetObjectError, GetObjectOutput},
@@ -979,20 +982,27 @@ pub mod test {
         types::error::builders::{NoSuchBucketBuilder, NoSuchKeyBuilder},
     };
     use feldera_adapterlib::{
-        format::{MessageOrientedPreprocessedParser, Parser},
+        format::{BufferSize, MessageOrientedPreprocessedParser, ParseError, Parser},
         preprocess::{PreprocessorFactory, PreprocessorWatchdog},
         test::{
             ConnectorTestEngine, ErrorCallback, InputOptions, MockInputConsumer, MockInputParser,
             TestCollection, Updates, wait_for_rows_within,
         },
+        transport::{Resume, Watermark},
     };
     use feldera_types::{
-        config::{InputEndpointConfig, TransportConfig},
+        adapter_stats::ConnectorHealth,
+        config::{FtModel, InputEndpointConfig, TransportConfig},
+        coordination::Completion,
         preprocess::PreprocessorConfig,
         program_schema::{ColumnType, Field, Relation},
     };
     use mockall::predicate::eq;
-    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
 
     /// How long a case waits for an error that the connector must report.
     const ERROR_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1255,6 +1265,162 @@ pub mod test {
             .with(eq("test-bucket"), eq("obj2"), eq(0), eq(&None))
             .return_once(|_, _, _, _| Ok(object("4\n5\n6\n")));
         check(engine, MULTI_KEY_CONFIG, mock, 1..7);
+    }
+
+    /// How long the reader that counts first waits in `buffered()`. It holds the queue lock
+    /// during the wait, so with the fix the other reader cannot queue and the wait runs out.
+    const FIRST_COUNT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// A consumer that records the first counted buffer, and holds its reader inside
+    /// `buffered()` until the other reader queued a buffer or the wait runs out.
+    #[derive(Clone)]
+    struct CountOrderConsumer {
+        inner: MockInputConsumer,
+        first: Arc<OnceLock<usize>>,
+        release: crossbeam::channel::Receiver<()>,
+    }
+
+    impl InputConsumer for CountOrderConsumer {
+        fn buffered(&self, amt: BufferSize) {
+            if !amt.is_empty() && self.first.set(amt.records).is_ok() {
+                let _ =
+                    tokio::task::block_in_place(|| self.release.recv_timeout(FIRST_COUNT_TIMEOUT));
+            }
+        }
+
+        fn parse_errors(&self, errors: Vec<ParseError>) {
+            self.inner.parse_errors(errors);
+        }
+
+        fn max_batch_size(&self) -> usize {
+            self.inner.max_batch_size()
+        }
+
+        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
+            self.inner.pipeline_fault_tolerance()
+        }
+
+        fn replayed(&self, amt: BufferSize, hash: u64) {
+            self.inner.replayed(amt, hash);
+        }
+
+        fn extended(&self, amt: BufferSize, resume: Option<Resume>, watermarks: Vec<Watermark>) {
+            self.inner.extended(amt, resume, watermarks);
+        }
+
+        fn eoi(&self) {
+            self.inner.eoi();
+        }
+
+        fn request_step(&self) {
+            self.inner.request_step();
+        }
+
+        fn start_transaction(&self, label: Option<&str>) {
+            self.inner.start_transaction(label);
+        }
+
+        fn commit_transaction(&self) {
+            self.inner.commit_transaction();
+        }
+
+        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
+            self.inner.completion_watcher()
+        }
+
+        fn error(&self, fatal: bool, error: anyhow::Error, tag: Option<&'static str>) {
+            self.inner.error(fatal, error, tag);
+        }
+
+        fn update_connector_health(&self, health: ConnectorHealth) {
+            self.inner.update_connector_health(health);
+        }
+    }
+
+    /// With two readers, the buffer that is counted first is queued first, so a completion
+    /// token names the records that the circuit takes first.
+    #[engine_test]
+    pub fn first_counted_object_is_queued_first(engine: &dyn ConnectorTestEngine) {
+        let config: InputEndpointConfig = serde_json::from_str(NDJSON_SINGLE_KEY_CONFIG).unwrap();
+        let TransportConfig::S3Input(mut transport) = config.connector_config.transport else {
+            unreachable!()
+        };
+        transport.key = None;
+        transport.prefix = Some(String::new());
+        transport.max_concurrent_fetches = 2;
+        let collection = engine
+            .input_collection(&relation(), &InputOptions::default())
+            .unwrap();
+        let parser = parser(
+            collection.as_ref(),
+            &config.connector_config.format.unwrap(),
+        );
+
+        let (third_fetch, third_fetched) = std::sync::mpsc::channel();
+        let mut mock = MockS3Client::default();
+        mock.expect_get_object_keys()
+            .return_once(|_, _, _, _| Ok((vec!["a".into(), "b".into(), "c".into()], None)));
+        mock.expect_get_object().returning(move |_, key, _, _| {
+            let count = match key {
+                "a" => 1,
+                "b" => 2,
+                "c" => {
+                    let _ = third_fetch.send(());
+                    3
+                }
+                _ => panic!("unexpected object key {key}"),
+            };
+            Ok(object(format!("{{\"i\":{count}}}\n").repeat(count)))
+        });
+
+        run_async_on(3, async {
+            let (sender, receiver) = async_channel::unbounded();
+            let reader = S3InputReader { sender };
+            // Dropping the only sender releases the reader even if the test panics.
+            let (release, paused) = crossbeam::channel::bounded(0);
+            let first = Arc::new(OnceLock::new());
+            let inner = MockInputConsumer::new();
+            inner.set_max_batch_size(1);
+            let consumer = CountOrderConsumer {
+                inner,
+                first: first.clone(),
+                release: paused,
+            };
+            let worker = tokio::spawn(S3InputReader::worker_task(
+                Arc::new(mock),
+                Arc::new(transport),
+                Box::new(consumer),
+                Box::new(parser),
+                receiver,
+                None,
+            ));
+
+            reader.extend();
+            // With two readers, the third fetch requires one reader to finish its first object.
+            third_fetched
+                .recv_timeout(Duration::from_millis(ROWS_TIMEOUT_MS))
+                .expect("neither reader fetched the third object");
+            drop(release);
+            reader.queue(false);
+            drop(reader);
+            tokio::time::timeout(ERROR_TIMEOUT, worker)
+                .await
+                .expect("the S3 worker did not disconnect")
+                .unwrap()
+                .unwrap();
+            let count = *first.get().expect("the reader did not count a buffer");
+            let updates = collection.updates().unwrap();
+            let values = updates
+                .rows()
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values();
+            assert_eq!(
+                values.first().copied(),
+                Some(count as i64),
+                "the first counted object had {count} rows"
+            );
+        });
     }
 
     /// An endpoint reads a thousand objects of one record each.

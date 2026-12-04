@@ -27,6 +27,11 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: the S3 input connector counts its records in the order in
+  which it queues them.  Before, with more than one object read at a time, a
+  completion token could report `complete` while records that were counted
+  when the token was issued were still waiting to be processed.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.
