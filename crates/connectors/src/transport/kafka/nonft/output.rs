@@ -293,7 +293,7 @@ impl KafkaOutputEndpoint {
         let _guard = span(&config.topic);
         // Create Kafka producer configuration.
         config.validate()?;
-        check_kafka_options(config.kafka_options.keys()).map_err(AnyError::msg)?;
+        check_kafka_options(&config.kafka_options).map_err(AnyError::msg)?;
         debug!(
             "Starting Kafka output endpoint for topic '{}'",
             config.topic

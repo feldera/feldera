@@ -1152,7 +1152,7 @@ impl KafkaFtInputReader {
         // Create Kafka consumer configuration.
         debug!("Starting Kafka input endpoint for topic '{}'", config.topic);
 
-        check_kafka_options(config.kafka_options.keys()).map_err(AnyError::msg)?;
+        check_kafka_options(&config.kafka_options).map_err(AnyError::msg)?;
         let mut client_config = ClientConfig::new();
 
         for (key, value) in config.kafka_options.iter() {
