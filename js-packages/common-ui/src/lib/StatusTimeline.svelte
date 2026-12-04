@@ -354,7 +354,8 @@
   <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
     <span class="text-base font-medium">{label}</span>
     {@render statusLabel()}
-    <div class="ml-auto flex items-center gap-x-2">
+    <!-- A copy of the status at the right end, for the eye only. -->
+    <div class="ml-auto flex items-center gap-x-2" aria-hidden="true">
       {@render statusLabel()}
     </div>
   </div>

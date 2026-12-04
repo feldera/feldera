@@ -258,7 +258,7 @@
   {/snippet}
 </AppHeader>
 
-<div class="flex min-h-0 flex-1 flex-nowrap px-2 pb-5 md:px-8">
+<div class="flex min-h-0 flex-1 flex-nowrap pl-2 md:pl-8">
   <Drawer
     open={!!selectedEvent}
     side="right"
@@ -267,7 +267,12 @@
     inlineClass="px-3 pt-3"
   >
     {#snippet main()}
-      <div class="flex h-full flex-1 flex-col gap-8 rounded-container">
+      <!-- The open drawer reaches the right and bottom edges of the window, so the padding is here. -->
+      <div
+        class="flex h-full flex-1 flex-col gap-8 rounded-container pb-5 {selectedEvent
+          ? ''
+          : 'pr-2 md:pr-8'}"
+      >
         {#if staleSince}
           <WarningBanner>
             {staleMonitoringMessage(isEnterprise.value, staleSince)}

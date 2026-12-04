@@ -91,7 +91,19 @@ describe('StatusTimeline header', () => {
 
   it('shows the updated text after the status', async () => {
     renderTimeline({ updatedText: 'updated 10m ago' })
-    await expect.element(document.body).toHaveTextContent('Runner Operational updated 10m ago')
+    await expect
+      .element(document.body)
+      .toHaveTextContent('Runner Operational Operational updated 10m ago')
+  })
+
+  it('hides the copy of the status at the right end from assistive technology', async () => {
+    const screen = renderTimeline()
+    await expect.poll(() => screen.getByText('Operational').all()).toHaveLength(2)
+    const hiddenCopies = screen
+      .getByText('Operational')
+      .all()
+      .filter((chip) => chip.element().closest('[aria-hidden="true"]'))
+    expect(hiddenCopies).toHaveLength(1)
   })
 })
 

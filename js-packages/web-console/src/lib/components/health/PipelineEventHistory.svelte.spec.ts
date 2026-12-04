@@ -96,7 +96,7 @@ describe('PipelineEventHistory', () => {
     renderHistory({ events: [makeEvent(10)], updatedText: 'updated 5m ago' })
     await expect
       .element(document.body)
-      .toHaveTextContent('Pipeline status Operational updated 5m ago')
+      .toHaveTextContent('Pipeline status Operational Operational updated 5m ago')
   })
 
   it.each([
