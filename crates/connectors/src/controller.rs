@@ -10221,7 +10221,7 @@ impl ControllerInner {
     }
 
     fn push_batch_to_encoder(
-        batch: Arc<dyn SerBatchReader>,
+        batch: &Arc<dyn SerBatchReader>,
         batch_type: OutputBatchType,
         endpoint_id: EndpointId,
         endpoint_name: &str,
@@ -10230,7 +10230,9 @@ impl ControllerInner {
         controller: &ControllerInner,
     ) {
         encoder.consumer().batch_start(transaction, batch_type);
-        encoder.encode(batch).unwrap_or_else(|e| {
+        // Clone, so this function never frees the batch.  A large free can take
+        // seconds, and a free here can stop the circuit from making progress.
+        encoder.encode(batch.clone()).unwrap_or_else(|e| {
             // An encoder that a shutdown cut short reports the abort as an
             // error, and a teardown is not an endpoint fault: reporting it
             // would log at ERROR and bump the endpoint's error count on every
@@ -10304,8 +10306,9 @@ impl ControllerInner {
                 // There is no point in continue to merge batches in the output buffer at this point,
                 // so we convert the spine to a snapshot to avoid wasting CPU, I/O, and memory on
                 // background merging.
+                let snapshot = output_buffer.take_buffer().unwrap().snapshot();
                 Self::push_batch_to_encoder(
-                    output_buffer.take_buffer().unwrap().snapshot(),
+                    &snapshot,
                     OutputBatchType::Delta,
                     endpoint_id,
                     &endpoint_name,
@@ -10323,7 +10326,11 @@ impl ControllerInner {
                 controller
                     .status
                     .output_buffered_batches(endpoint_id, output_buffer.buffered_processed_records);
-                controller.circuit_thread_unparker.unpark()
+                controller.circuit_thread_unparker.unpark();
+
+                // Guard (no effect): fails to compile if `snapshot` is moved
+                // earlier.  Free the batch after the progress update.
+                drop(snapshot);
             } else if let Some(BatchQueueEntry {
                 step,
                 transaction,
@@ -10368,7 +10375,7 @@ impl ControllerInner {
                     // output batch, because fault-tolerant output dedup keys on
                     // the transaction and requires strictly increasing ids. Empty
                     // in-progress steps of a transaction produce no output.
-                    if let Some(data) = data
+                    if let Some(data) = &data
                         && num_records > 0
                     {
                         Self::push_batch_to_encoder(
@@ -10399,6 +10406,10 @@ impl ControllerInner {
                         num_records,
                         &controller.circuit_thread_unparker,
                     );
+
+                    // Guard (no effect): fails to compile if `data` is moved
+                    // earlier.  Free the batch after `output_batch`.
+                    drop(data);
                 }
             } else {
                 trace!(
