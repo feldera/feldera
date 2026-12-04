@@ -42,6 +42,12 @@ pub mod tests;
 /// The column that carries the weight of each row of a stream.
 pub const WEIGHT_COLUMN: &str = "__feldera_weight";
 
+/// A batch expands to at most the larger of its number of rows and this number of rows.
+///
+/// Without this cap, a small batch with large weights could allocate more memory than the
+/// pipeline has.
+pub const MAX_EXPANDED_ROWS: u64 = 1 << 16;
+
 /// The format takes no options.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ArrowIpcConfig {}
@@ -174,15 +180,18 @@ fn expand_weights(batch: &RecordBatch) -> Result<(RecordBatch, Vec<bool>), Strin
     }
 
     // The rows are expanded in memory, so the total is capped before anything is allocated.
-    // The format serves tests; a cap is simpler than pushing weights into the table.
+    // The format serves tests; a cap is simpler than pushing weights into the table. The cap
+    // grows with the batch, so that the memory follows the size of the input.
+    let limit = (batch.num_rows() as u64).max(MAX_EXPANDED_ROWS);
     let total_copies = weights
         .values()
         .iter()
         .try_fold(0u64, |total, weight| {
-            total.checked_add(weight.unsigned_abs())
+            total
+                .checked_add(weight.unsigned_abs())
+                .filter(|&total| total <= limit)
         })
-        .filter(|&total| total <= i32::MAX as u64)
-        .ok_or_else(|| format!("the batch's weights expand to more than {} rows", i32::MAX))?;
+        .ok_or_else(|| format!("the batch's weights expand to more than {limit} rows"))?;
     let mut indices = Vec::with_capacity(total_copies as usize);
     let mut polarities = Vec::with_capacity(total_copies as usize);
     for (row, &weight) in weights.values().iter().enumerate() {
