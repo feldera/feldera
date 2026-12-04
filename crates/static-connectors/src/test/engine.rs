@@ -641,9 +641,14 @@ impl ConnectorTestEngine for StaticTestEngine {
         "static"
     }
 
-    /// dbsp's floats store `-0.0` as `0.0`, so no key of the static engine is `-0.0`.
+    /// dbsp's floats store `-0.0` as `0.0`, so no key of the static engine is `-0.0`. A
+    /// pipeline with no fault tolerance restarts from its last checkpoint alone, so a restart
+    /// loses the transactions that it committed after that checkpoint.
     fn has(&self, capability: Capability) -> bool {
-        capability != Capability::NegativeZeroKeys
+        !matches!(
+            capability,
+            Capability::NegativeZeroKeys | Capability::DurableCommits
+        )
     }
 
     fn input_collection(
