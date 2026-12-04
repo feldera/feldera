@@ -770,6 +770,31 @@ def gc_pass_batch(expired: list, batches: dict, pass_new_files: int) -> set:
     return batch
 
 
+def covering_checkpoint(checkpoints: list, processed: int):
+    """Returns the newest checkpoint at the first step that holds
+    `processed` input records, or None if there is none.
+
+    `processed_records` counts the records of the whole pipeline: the
+    coordinator of a multihost pipeline lists each step once, with the
+    records of all its hosts added. An idle pipeline can checkpoint again at
+    the same step, and each such checkpoint holds the same records, so the
+    records of two checkpoints never add up.
+    """
+    covering = [
+        c
+        for c in checkpoints
+        if c.steps is not None
+        and c.processed_records is not None
+        and c.processed_records >= processed
+    ]
+    if not covering:
+        return None
+    steps = min(c.steps for c in covering)
+    # The checkpoints of a step hold the same state, but retention deletes the
+    # oldest first. UUIDs are version 7, so the greatest is the newest.
+    return max((c for c in covering if c.steps == steps), key=lambda c: str(c.uuid))
+
+
 def _redact(text: str) -> str:
     """Hides the secret key of the object store in text that the harness
     logs or prints.
@@ -1309,29 +1334,24 @@ class SyncPipeline:
         """
         processed = self.pipeline.stats().global_metrics.total_processed_records
         found = None
+        listed: list = []
 
         def covers_input() -> bool:
-            nonlocal found
-            by_step: dict = {}
-            for c in self.pipeline.checkpoints():
-                by_step.setdefault(c.steps, []).append(c)
-            for steps, group in sorted(by_step.items()):
-                # A multihost pipeline splits the records between its hosts.
-                if sum(c.processed_records for c in group) >= processed:
-                    found = (str(group[0].uuid), steps)
-                    return True
-            return False
+            nonlocal found, listed
+            listed = self.pipeline.checkpoints()
+            found = covering_checkpoint(listed, processed)
+            return found is not None
 
         wait_for_condition(
             "an automatic checkpoint covers the input", covers_input, timeout_s, 0.5
         )
         self._unsaved_input = False
         made = Checkpoint(
-            uuid=found[0],
-            steps=found[1],
-            uuids=frozenset(
-                str(c.uuid) for c in self.pipeline.checkpoints() if c.steps == found[1]
-            ),
+            uuid=str(found.uuid),
+            steps=found.steps,
+            # The same list that `found` came from, which retention cannot
+            # change afterward.
+            uuids=frozenset(str(c.uuid) for c in listed if c.steps == found.steps),
             ledger=self.ledger.copy(),
             gen_total=self.gen_total,
             created=time.time(),

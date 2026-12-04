@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections import namedtuple
 from uuid import uuid4
 
 import pytest
@@ -36,6 +37,7 @@ from .checkpoint_sync_harness import (
     OWNER_FILE,
     Checkpoint,
     Scenario,
+    covering_checkpoint,
     golden_bucket,
     surely_older_at,
 )
@@ -843,6 +845,18 @@ def test_bucket_takeover_at_startup_only(scenario):
 # ---------------------------------------------------------------------------
 # Automatic checkpoints and pushes, retention by age
 # ---------------------------------------------------------------------------
+
+
+def test_covering_checkpoint():
+    """Repeated checkpoints at one step do not add up to more input."""
+    C = namedtuple("C", "uuid steps processed_records")
+    # An idle pipeline checkpointed twice before the input, then twice after.
+    listed = [C("a", 2, 5000), C("b", 2, 5000), C("c", 3, 7500), C("d", 3, 7500)]
+    assert covering_checkpoint(listed, 7500).uuid == "d"
+    assert covering_checkpoint(listed[:2], 7500) is None
+    assert covering_checkpoint(listed, 5000).uuid == "b"
+    # A checkpoint without a record count does not cover the input.
+    assert covering_checkpoint([C("e", 4, None)], 7500) is None
 
 
 @enterprise_only
