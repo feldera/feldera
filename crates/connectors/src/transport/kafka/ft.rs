@@ -10,8 +10,10 @@ mod input;
 mod output;
 mod spool;
 
-use anyhow::{Context, Result as AnyResult, bail};
-use feldera_types::transport::kafka::{KafkaLogLevel, default_redpanda_server};
+use anyhow::{Context, Error as AnyError, Result as AnyResult, bail};
+use feldera_types::transport::kafka::{
+    KafkaLogLevel, check_kafka_options, default_redpanda_server,
+};
 use rdkafka::{
     ClientConfig, ClientContext, Offset, TopicPartitionList,
     client::Client as KafkaClient,
@@ -88,6 +90,7 @@ fn kafka_config(
         .chain(type_specific_options.iter())
         .map(|(o, v)| (o.as_str(), v.as_str()))
         .collect();
+    check_kafka_options(&settings).map_err(AnyError::msg)?;
     for (option, val) in overrides {
         enforce_option(&mut settings, option, val)
             .with_context(|| format!("Failed to validate Kafka options for {config_name}"))?;

@@ -27,7 +27,7 @@ tolerance](/pipelines/fault-tolerance).
 | `lateness_unit_ms`             | integer          |         | With `synchronize_partitions`, the number of milliseconds in one unit of an integer column with `LATENESS`, so that the connector can use the column's `LATENESS` (see [Synchronizing partitions](#synchronizing-partitions)) |
 | `header_filter`                | filter           |         | Drop messages whose Kafka headers do not match a boolean expression of regular expressions (see [Filtering messages by header](#header-filter)). |
 
-The connector passes additional options directly to [**librdkafka**](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).  Some of the relevant options:
+The connector passes additional options directly to [**librdkafka**](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).  The connector does not accept the options that make librdkafka run a command or load code: `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`, `ssl.engine.id`, and `ssl.providers`. The values of `sasl.kerberos.principal` and `sasl.kerberos.keytab` can only contain ASCII letters, digits, and `.`, `_`, `/`, `@`, `-`, because librdkafka puts them into its `kinit` shell command.  Some of the relevant options:
 
 * `group.id` is ignored.  The connector never uses consumer groups, so `enable.auto.commit`, `enable.auto.offset.store`, and other options related to consumer groups are also ignored.
 

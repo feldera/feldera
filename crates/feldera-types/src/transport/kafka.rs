@@ -669,6 +669,60 @@ pub fn default_redpanda_server() -> String {
     env::var("REDPANDA_BROKERS").unwrap_or_else(|_| "localhost".to_string())
 }
 
+/// librdkafka options that run a command or load code in the pipeline
+/// process. The connector configuration cannot set them.
+///
+/// librdkafka matches option names with `strcmp`, and none of these has an
+/// alias, so an exact match is sufficient.
+pub const FORBIDDEN_KAFKA_OPTIONS: &[&str] = &[
+    // A shell command that librdkafka runs with `system()`.
+    "sasl.kerberos.kinit.cmd",
+    // Shared libraries that librdkafka loads with `dlopen()`.
+    "plugin.library.paths",
+    // An OpenSSL engine library to load.
+    "ssl.engine.location",
+    "ssl.engine.id",
+    // OpenSSL provider modules to load.
+    "ssl.providers",
+    // A hidden unit-test property: librdkafka stores the address of the
+    // value as a function pointer and calls it.
+    "ut_handle_ProduceResponse",
+];
+
+/// librdkafka options whose values the default `sasl.kerberos.kinit.cmd`
+/// puts into a shell command, so their values can only use
+/// ASCII letters, digits, and `.`, `_`, `/`, `@`, `-`.
+pub const SHELL_KAFKA_OPTIONS: &[&str] = &["sasl.kerberos.principal", "sasl.kerberos.keytab"];
+
+/// Whether the shell reads `c` as itself, inside or outside double quotes.
+fn is_shell_safe(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._/@-".contains(c)
+}
+
+/// Returns an error if `options`, as `(name, value)` pairs, sets an option of
+/// [FORBIDDEN_KAFKA_OPTIONS], or an option of [SHELL_KAFKA_OPTIONS] to a value
+/// that the shell could interpret.
+pub fn check_kafka_options(
+    options: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
+) -> Result<(), String> {
+    for (key, value) in options {
+        let key = key.as_ref();
+        if FORBIDDEN_KAFKA_OPTIONS.contains(&key) {
+            return Err(format!(
+                "Kafka option {key:?} is not allowed: it makes the Kafka client run a command or load code in the pipeline process"
+            ));
+        }
+        // The value is not in the error: a keytab path or principal can be
+        // sensitive.
+        if SHELL_KAFKA_OPTIONS.contains(&key) && !value.as_ref().chars().all(is_shell_safe) {
+            return Err(format!(
+                "Kafka option {key:?} can only contain ASCII letters, digits, and '.', '_', '/', '@', '-': librdkafka puts it into a shell command"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Kafka header value encoded as a UTF-8 string or a byte array.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, ToSchema)]
 #[repr(transparent)]
@@ -1101,6 +1155,7 @@ mod compat {
                 return Err("Kafka input adapter is missing required `topic` setting.".into());
             };
 
+            super::check_kafka_options(&compat.kafka_options)?;
             for key in compat.kafka_options.keys() {
                 if !key.contains('.')
                     && key != "debug"
@@ -1638,6 +1693,57 @@ mod debug_tests {
             "producer_options",
         ] {
             assert!(text.contains(name), "{name} missing: {text}");
+        }
+    }
+
+    /// An input configuration cannot set an option that runs a command or
+    /// loads code.
+    #[test]
+    fn input_rejects_forbidden_options() {
+        // The list is written out, so that dropping an option from
+        // `FORBIDDEN_KAFKA_OPTIONS` fails the test.
+        for option in [
+            "sasl.kerberos.kinit.cmd",
+            "plugin.library.paths",
+            "ssl.engine.location",
+            "ssl.engine.id",
+            "ssl.providers",
+            "ut_handle_ProduceResponse",
+        ] {
+            let error = serde_json::from_value::<KafkaInputConfig>(json!({
+                "topic": "t",
+                *option: "touch /tmp/pwned"
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&format!("Kafka option {option:?}")),
+                "{option}: {error}"
+            );
+        }
+        for option in ["sasl.kerberos.principal", "sasl.kerberos.keytab"] {
+            for value in [
+                "x; touch /tmp/pwned #",
+                "$(touch /tmp/pwned)",
+                "`id`",
+                "a b",
+            ] {
+                let error = serde_json::from_value::<KafkaInputConfig>(json!({
+                    "topic": "t",
+                    *option: value
+                }))
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains(&format!("Kafka option {option:?}")),
+                    "{option}: {error}"
+                );
+            }
+            serde_json::from_value::<KafkaInputConfig>(json!({
+                "topic": "t",
+                *option: "kafka/host-1.example.com@EXAMPLE_REALM"
+            }))
+            .unwrap();
         }
     }
 }

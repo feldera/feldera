@@ -9,7 +9,7 @@ use crate::{OutputEndpoint, OutputEndpointCallbacks};
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
-use feldera_types::transport::kafka::KafkaOutputConfig;
+use feldera_types::transport::kafka::{KafkaOutputConfig, check_kafka_options};
 use rdkafka::client::OAuthToken;
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::{
@@ -293,6 +293,7 @@ impl KafkaOutputEndpoint {
         let _guard = span(&config.topic);
         // Create Kafka producer configuration.
         config.validate()?;
+        check_kafka_options(&config.kafka_options).map_err(AnyError::msg)?;
         debug!(
             "Starting Kafka output endpoint for topic '{}'",
             config.topic

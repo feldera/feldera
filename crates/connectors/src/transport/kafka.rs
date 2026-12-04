@@ -678,6 +678,108 @@ fn buffered_bytes(statistics: &Statistics) -> u64 {
     bytes
 }
 
+/// The output endpoints refuse an option that runs a command or loads code,
+/// before they create a Kafka client.
+#[cfg(test)]
+mod forbidden_option_tests {
+    use super::{KafkaFtOutputEndpoint, KafkaOutputEndpoint};
+    use feldera_types::transport::kafka::KafkaOutputConfig;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    /// An output configuration with `options` on top of a topic and a broker
+    /// that does not answer.
+    fn config(options: serde_json::Value) -> Config {
+        Config(json!({"topic": "t", "bootstrap.servers": "127.0.0.1:1"})).with(&options)
+    }
+
+    struct Config(serde_json::Value);
+
+    impl Config {
+        /// Adds `options`, keeping the options that are already set.
+        fn with(mut self, options: &serde_json::Value) -> Self {
+            for (key, value) in options.as_object().unwrap() {
+                self.0
+                    .as_object_mut()
+                    .unwrap()
+                    .entry(key)
+                    .or_insert(value.clone());
+            }
+            self
+        }
+    }
+
+    impl From<Config> for KafkaOutputConfig {
+        fn from(config: Config) -> Self {
+            serde_json::from_value(config.0).unwrap()
+        }
+    }
+
+    /// Each option that the endpoints must refuse, with a value.
+    fn refused_options(marker: &str) -> Vec<(&'static str, String)> {
+        // The list is written out, so that dropping an option from
+        // `FORBIDDEN_KAFKA_OPTIONS` fails the test.
+        let mut options: Vec<_> = [
+            "sasl.kerberos.kinit.cmd",
+            "plugin.library.paths",
+            "ssl.engine.location",
+            "ssl.engine.id",
+            "ssl.providers",
+            "ut_handle_ProduceResponse",
+        ]
+        .into_iter()
+        .map(|option| (option, "x".to_string()))
+        .collect();
+        // librdkafka's default `sasl.kerberos.kinit.cmd` puts these values into
+        // a shell command.
+        options.push(("sasl.kerberos.principal", format!("x; touch {marker} #")));
+        options.push(("sasl.kerberos.keytab", format!("$(touch {marker})")));
+        options
+    }
+
+    #[test]
+    fn output_endpoints_reject_forbidden_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran").display().to_string();
+        // With GSSAPI, librdkafka runs the kinit command when it creates a client.
+        let gssapi = json!({"security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "GSSAPI"});
+        for (option, value) in refused_options(&marker) {
+            let error = KafkaOutputEndpoint::new(
+                config(json!({option: value})).with(&gssapi).into(),
+                "o",
+                CancellationToken::new(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{option} accepted"));
+            assert!(
+                format!("{error:#}").contains(&format!("Kafka option {option:?}")),
+                "{option}: {error:#}"
+            );
+
+            for options in [
+                json!({option: value}),
+                json!({"fault_tolerance": {"producer_options": {option: value}}}),
+                json!({"fault_tolerance": {"consumer_options": {option: value}}}),
+            ] {
+                let error = KafkaFtOutputEndpoint::new(
+                    config(options).with(&gssapi).into(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{option} accepted"));
+                assert!(
+                    format!("{error:#}").contains(&format!("Kafka option {option:?}")),
+                    "{option}: {error:#}"
+                );
+            }
+        }
+        // librdkafka runs the command on a timer of its own thread.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!std::path::Path::new(&marker).exists(), "a command ran");
+    }
+}
+
 #[cfg(test)]
 mod send_tests {
     use super::{MAX_POLLING_INTERVAL, kafka_send};
