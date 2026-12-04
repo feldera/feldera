@@ -10,6 +10,14 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- New experimental [ClickHouse input connector](/connectors/sources/clickhouse)
+  (`clickhouse_input`). It reads a snapshot of a ClickHouse table once, for
+  example to load the history of a table before a change stream starts.
+
+- New experimental [ClickHouse output connector](/connectors/sinks/clickhouse)
+  (`clickhouse_output`). It writes the changes to an indexed view to a
+  `ReplacingMergeTree` table, with a version column and a delete flag.
+
 - Deprecation (SQL): `NULL` map keys are deprecated.  A `MAP` constructor
   such as `MAP[k, v]`, or a `MAP(sub-query)`, still creates a map with a
   `NULL` key when the key is `NULL`, but the pipeline now logs an error

@@ -19,6 +19,17 @@ pub struct MockInputConsumerState {
     /// Number of times `extended` has been called since the last `reset`.
     pub n_extended: usize,
 
+    /// The [Resume] that the last `extended` call reported.
+    pub last_resume: Option<Resume>,
+
+    /// Number of times `request_step` has been called.
+    pub n_step_requests: usize,
+
+    /// Runs once, the next time the endpoint asks for `max_batch_size`, which
+    /// an [InputQueue](crate::transport::InputQueue) does as it starts a
+    /// flush. Lets a test act during a flush.
+    pub on_flush: Option<Box<dyn FnOnce() + Send>>,
+
     /// Value reported by `InputConsumer::max_batch_size`.
     ///
     /// Unlimited by default, so a test that wants an endpoint to split a parsed
@@ -79,6 +90,9 @@ impl MockInputConsumerState {
         Self {
             eoi: false,
             n_extended: 0,
+            last_resume: None,
+            n_step_requests: 0,
+            on_flush: None,
             max_batch_size: usize::MAX,
             endpoint_error: None,
             error_cb: None,
@@ -194,6 +208,10 @@ impl InputConsumer for MockInputConsumer {
     }
 
     fn max_batch_size(&self) -> usize {
+        let on_flush = self.state().on_flush.take();
+        if let Some(on_flush) = on_flush {
+            on_flush();
+        }
         self.state().max_batch_size
     }
 
@@ -207,10 +225,14 @@ impl InputConsumer for MockInputConsumer {
 
     fn replayed(&self, _num_records: BufferSize, _hash: u64) {}
 
-    fn request_step(&self) {}
+    fn request_step(&self) {
+        self.state().n_step_requests += 1;
+    }
 
-    fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermark: Vec<Watermark>) {
-        self.state().n_extended += 1;
+    fn extended(&self, _amt: BufferSize, resume: Option<Resume>, _watermark: Vec<Watermark>) {
+        let mut state = self.state();
+        state.n_extended += 1;
+        state.last_resume = resume;
     }
 
     fn start_transaction(&self, _label: Option<&str>) {

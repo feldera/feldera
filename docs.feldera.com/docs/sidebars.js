@@ -381,6 +381,11 @@ const connectors = {
                 },
                 {
                     type: 'doc',
+                    id: 'connectors/sources/clickhouse',
+                    label: 'ClickHouse (experimental)'
+                },
+                {
+                    type: 'doc',
                     id: 'connectors/sources/postgresql',
                     label: 'PostgreSQL'
                 },
@@ -453,6 +458,11 @@ const connectors = {
                     type: 'doc',
                     id: 'connectors/sinks/postgresql',
                     label: 'PostgreSQL'
+                },
+                {
+                    type: 'doc',
+                    id: 'connectors/sinks/clickhouse',
+                    label: 'ClickHouse (experimental)'
                 },
                 {
                     type: 'doc',

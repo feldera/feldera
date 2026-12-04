@@ -220,6 +220,10 @@ public final class ConnectorValidator {
         String transportName = transportNameNode.asText();
         if (isTable) {
             switch (transportName) {
+                case "clickhouse_input":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, ClickHouseReaderConfig.class, reporter);
+                    break;
                 case "delta_table_input":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, DeltaTableReaderConfig.class, reporter);
@@ -299,6 +303,10 @@ public final class ConnectorValidator {
                 case "postgres_output":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, PostgresWriterConfig.class, reporter);
+                    break;
+                case "clickhouse_output":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, ClickHouseWriterConfig.class, reporter);
                     break;
                 case "dynamodb_output":
                     validateConfig(transportConfig, outerJson, configPointer,

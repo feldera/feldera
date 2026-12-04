@@ -13,6 +13,7 @@ pub use crate::format::json::input::test as json_parser;
 pub use crate::format::json::output::test as json_encoder;
 pub use crate::format::parquet::test as parquet;
 pub use crate::format::raw::test as raw_parser;
+pub use crate::integrated::clickhouse::test as clickhouse;
 #[cfg(feature = "with-deltalake")]
 pub use crate::integrated::delta_table::input::distributed_snapshot_tests as delta_input;
 #[cfg(feature = "with-deltalake")]

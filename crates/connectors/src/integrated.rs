@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(any(feature = "with-deltalake", feature = "with-iceberg"))]
 mod change_log;
+pub(crate) mod clickhouse;
 #[cfg(feature = "with-deltalake")]
 pub mod delta_table;
 #[cfg(feature = "with-dynamodb")]
@@ -20,6 +21,7 @@ pub(crate) mod dynamodb;
 pub mod iceberg;
 pub(crate) mod postgres;
 
+pub use crate::integrated::clickhouse::{ClickHouseInputEndpoint, ClickHouseOutputEndpoint};
 #[cfg(feature = "with-dynamodb")]
 pub use crate::integrated::dynamodb::DynamoDBOutputEndpoint;
 #[cfg(feature = "with-postgres-cdc")]
@@ -111,6 +113,16 @@ pub fn create_integrated_output_endpoint(
             shutdown,
             is_index,
         )?),
+        TransportConfig::ClickHouseOutput(config) => Box::new(ClickHouseOutputEndpoint::new(
+            endpoint_id,
+            endpoint_name,
+            config,
+            key_schema,
+            schema,
+            controller,
+            shutdown,
+            is_index,
+        )?),
         transport => {
             return Err(ControllerError::unknown_output_transport(
                 endpoint_name,
@@ -175,6 +187,11 @@ pub fn create_integrated_input_endpoint(
         TransportConfig::PostgresInput(config) => {
             Box::new(PostgresInputEndpoint::new(endpoint_name, config, consumer))
         }
+        TransportConfig::ClickHouseInput(config) => Box::new(ClickHouseInputEndpoint::new(
+            endpoint_name,
+            config,
+            consumer,
+        )?),
         #[cfg(feature = "with-postgres-cdc")]
         TransportConfig::PostgresCdcInput(config) => Box::new(PostgresCdcInputEndpoint::new(
             endpoint_name,

@@ -147,6 +147,7 @@ where any string key is valid and should not be reported as an error.
 #### Transport (input)
 | Name                 | POJO class                |
 |----------------------|---------------------------|
+| `clickhouse_input`   | `ClickHouseReaderConfig`  |
 | `clock`              | `ClockConfig`             |
 | `delta_table_input`  | `DeltaTableReaderConfig`  |
 | `file_input`         | `FileInputConfig`         |
@@ -163,6 +164,7 @@ where any string key is valid and should not be reported as an error.
 #### Transport (output)
 | Name                 | POJO class               |
 |----------------------|--------------------------|
+| `clickhouse_output`  | `ClickHouseWriterConfig` |
 | `delta_table_output` | `DeltaTableWriterConfig` |
 | `dynamodb_output`    | `DynamoDBWriterConfig`   |
 | `file_output`        | `FileOutputConfig`       |

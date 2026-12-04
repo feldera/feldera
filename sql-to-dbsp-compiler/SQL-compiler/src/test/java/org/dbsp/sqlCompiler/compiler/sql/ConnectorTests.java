@@ -1759,6 +1759,149 @@ public class ConnectorTests extends BaseSQLTests {
     // ---- DynamoDB transport config ----
 
     @Test
+    public void clickhouseOutputValidConfig() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_output",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "format": "json",
+                    "max_rows_per_insert": 50000,
+                    "max_concurrent_inserts": 2,
+                    "threads": 8,
+                    "settings": {"async_insert": "1"}
+                  }
+                }""");
+    }
+
+    @Test
+    public void clickhouseInputValidConfig() {
+        cleanTableConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_input",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "filter": "x > 0",
+                    "num_parsers": 8,
+                    "settings": {"max_threads": "8"},
+                    "transaction": true
+                  }
+                }""");
+    }
+
+    @Test
+    public void clickhouseInputZeroParsers() {
+        tableConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_input",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "num_parsers": 0
+                  }
+                }""",
+                "\"num_parsers\" must be greater than 0");
+    }
+
+    @Test
+    public void clickhouseInputUnknownField() {
+        tableConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_input",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "query": "SELECT 1"
+                  }
+                }""",
+                "unknown field \"query\"");
+    }
+
+    @Test
+    public void clickhouseOutputBadFormat() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_output",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "format": "csv"
+                  }
+                }""",
+                "must be \"arrow\" or \"json\"");
+    }
+
+    @Test
+    public void clickhouseOutputZeroConcurrency() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_output",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "max_concurrent_inserts": 0
+                  }
+                }""",
+                "\"max_concurrent_inserts\" must be greater than 0");
+    }
+
+    @Test
+    public void clickhouseOutputZeroThreads() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_output",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "threads": 0
+                  }
+                }""",
+                "\"threads\" must be greater than 0");
+    }
+
+    @Test
+    public void clickhouseOutputMissingTable() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_output",
+                  "config": {
+                    "url": "http://localhost:8123"
+                  }
+                }""",
+                "\"table\" cannot be empty");
+    }
+
+    @Test
+    public void clickhouseOutputBadUrl() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_output",
+                  "config": {
+                    "url": "localhost:8123",
+                    "table": "orders"
+                  }
+                }""",
+                "must start with");
+    }
+
+    @Test
+    public void clickhouseOutputSameColumns() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_output",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "version_column": "v",
+                    "is_deleted_column": "v"
+                  }
+                }""",
+                "must be different");
+    }
+
+    @Test
     public void dynamodbOutputValidConfig() {
         viewConnectorTest("""
                 "transport": {

@@ -1034,6 +1034,13 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
     ///
     /// Only non-fault-tolerant input adapters can use this.
     pub fn queue(&self) {
+        self.queue_with_resume(|_| None)
+    }
+
+    /// Like [Self::queue], and reports the [Resume] that `resume` returns for
+    /// the records flushed. For a fault-tolerant input adapter that does not
+    /// replay its input.
+    pub fn queue_with_resume(&self, resume: impl FnOnce(&BufferSize) -> Option<Resume>) {
         // This does not hold back entries that a synchronized queue's floor
         // does not admit, so a synchronized queue must use
         // [InputQueue::flush_with_aux_until].
@@ -1106,7 +1113,8 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
             }
         }
         self.report_long_wait();
-        self.consumer.extended(total, None, consumed);
+        let resume = resume(&total);
+        self.consumer.extended(total, resume, consumed);
     }
 }
 

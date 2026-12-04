@@ -431,6 +431,165 @@ export type CircuitInputWatermark = {
 }
 
 /**
+ * Format of the INSERT body.
+ */
+export type ClickHouseInsertFormat = 'arrow' | 'json'
+
+/**
+ * ClickHouse input connector configuration.
+ *
+ * The connector reads a snapshot of a ClickHouse table once, with
+ * `SELECT ... FORMAT ArrowStream`, and then ends its input. To keep the
+ * table up to date after the snapshot, add a connector that reads the
+ * changes, such as Kafka, with `start_after` set to a label of this
+ * connector.
+ *
+ * The connector reads the columns of the Feldera table by name. The
+ * ClickHouse table can have more columns, which the connector ignores.
+ */
+export type ClickHouseReaderConfig = {
+  /**
+   * ClickHouse database that contains `table`.
+   */
+  database?: string
+  /**
+   * Optional row filter: a ClickHouse boolean expression for the `WHERE`
+   * clause of the query, e.g. `sold_date >= '2024-01-01'`.
+   */
+  filter?: string | null
+  /**
+   * Number of threads that convert the Arrow batches from ClickHouse into
+   * table rows. Defaults to `4`.
+   */
+  num_parsers?: number
+  /**
+   * Password of the ClickHouse user.
+   */
+  password?: string | null
+  /**
+   * ClickHouse [settings] for the query, for example
+   * `{"max_threads": "8"}`.
+   *
+   * [settings]: https://clickhouse.com/docs/operations/settings/settings
+   */
+  settings?: {
+    [key: string]: string
+  }
+  /**
+   * ClickHouse table to read.
+   */
+  table: string
+  /**
+   * Read the table in one [transaction], which commits after the last row,
+   * so that the views do not show partial results. Defaults to `false`.
+   *
+   * [transaction]: https://docs.feldera.com/pipelines/transactions
+   */
+  transaction?: boolean
+  /**
+   * URL of the ClickHouse HTTP interface, e.g. `http://localhost:8123`
+   * or `https://abc.clickhouse.cloud:8443`.
+   */
+  url: string
+  /**
+   * ClickHouse user.
+   */
+  user?: string
+}
+
+/**
+ * ClickHouse output connector configuration.
+ *
+ * The connector writes each change to a view with a unique key as one row
+ * of a [`ReplacingMergeTree`] table, with a version column and a delete
+ * flag. The table must be created with
+ * `ENGINE = ReplacingMergeTree(<version_column>, <is_deleted_column>)` and
+ * `ORDER BY` the columns of the view's unique key.
+ *
+ * [`ReplacingMergeTree`]: https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree
+ */
+export type ClickHouseWriterConfig = {
+  /**
+   * ClickHouse database that contains `table`.
+   */
+  database?: string
+  format?: ClickHouseInsertFormat
+  /**
+   * `UInt8` column that is 1 for a deleted row and 0 for a row that is
+   * present.
+   */
+  is_deleted_column?: string
+  /**
+   * Maximum size in bytes of the body of one `json` INSERT. An output batch
+   * larger than this is written with more than one INSERT.
+   */
+  max_buffer_size_bytes?: number
+  /**
+   * Maximum number of INSERTs of one output batch that run at the same
+   * time on each of the `threads`. The connector encodes the next INSERT
+   * while earlier ones run, and waits for all of them at the end of the
+   * batch.
+   */
+  max_concurrent_inserts?: number
+  /**
+   * Maximum number of retries for an INSERT that fails because of a
+   * network error or a ClickHouse server error (HTTP 5xx).
+   *
+   * Each retry waits longer than the previous one, up to about 10 seconds.
+   * Set to `null` to retry until ClickHouse recovers, which holds back the
+   * pipeline in the meantime. Defaults to `10`.
+   */
+  max_retries?: number | null
+  /**
+   * Maximum number of rows in one INSERT. An output batch with more rows
+   * is written with more than one INSERT.
+   */
+  max_rows_per_insert?: number
+  /**
+   * Password of the ClickHouse user.
+   */
+  password?: string | null
+  /**
+   * ClickHouse [settings] for each INSERT, for example
+   * `{"async_insert": "1"}`.
+   *
+   * [settings]: https://clickhouse.com/docs/operations/settings/settings
+   */
+  settings?: {
+    [key: string]: string
+  }
+  /**
+   * ClickHouse table to write to.
+   */
+  table: string
+  /**
+   * Number of threads that encode an output batch. The connector splits a
+   * batch into up to this many ranges of keys, with at least
+   * `max_rows_per_insert` rows each, and each thread encodes one range and
+   * runs its own INSERTs, up to `max_concurrent_inserts` at a time. More
+   * threads write a large batch, such as the output of a backfill, faster.
+   * Defaults to `1`.
+   */
+  threads?: number
+  /**
+   * URL of the ClickHouse HTTP interface, e.g. `http://localhost:8123`
+   * or `https://abc.clickhouse.cloud:8443`.
+   */
+  url: string
+  /**
+   * ClickHouse user.
+   */
+  user?: string
+  /**
+   * `UInt64` column that receives the version of each row.
+   *
+   * All rows that the connector writes for one output batch have the same
+   * version, and each batch has a higher version than the batch before it.
+   */
+  version_column?: string
+}
+
+/**
  * Client-generated data stored alongside a pipeline.
  *
  * The fields are stored together as a single JSON object in the
@@ -7435,6 +7594,14 @@ export type TransportConfig =
   | {
       config: DynamoDbWriterConfig
       name: 'dynamodb_output'
+    }
+  | {
+      config: ClickHouseReaderConfig
+      name: 'clickhouse_input'
+    }
+  | {
+      config: ClickHouseWriterConfig
+      name: 'clickhouse_output'
     }
   | {
       config: RedisOutputConfig
