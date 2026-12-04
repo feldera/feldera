@@ -119,16 +119,25 @@ jobs:
       # Get list of executables
       - name: Collect executables
         id: collect
+        shell: bash
         run: |
+          set -euo pipefail
           FEATURES="${{ env.CARGO_FEATURES_BASE }}"
           # Run again with --message-format=json to list out executables
           # (No real recompile since nothing has changed).
           # Then transform newlines to spaces for the artifact step.
-          EXES=$(cargo build ${{ env.CARGO_FLAGS }} --features "$FEATURES" --target=${{ matrix.target }} --message-format=json \
-            | jq -r '.executable | select(. != null)' | tr '\n' ' ')
+          cargo build ${{ env.CARGO_FLAGS }} --features "$FEATURES" --target=${{ matrix.target }} --message-format=json \
+            > "$RUNNER_TEMP/cargo-build.json"
+          EXES=$(jq -r '.executable | select(. != null)' "$RUNNER_TEMP/cargo-build.json" | tr '\n' ' ')
           echo "Found executables: $EXES"
           # Save it as an output variable for subsequent steps
           echo "executables=$EXES" >> $GITHUB_OUTPUT
+          # Test harness executables, benches left out: each must run in a job.
+          TESTS=$(jq -r 'select(.executable != null and .profile.test and .target.kind != ["bench"])
+            | .executable | split("/") | last' "$RUNNER_TEMP/cargo-build.json" | tr '\n' ' ')
+          # An empty list would let the guard pass without checking anything.
+          [ -n "$TESTS" ] || { echo "::error::no test executables in the cargo output"; exit 1; }
+          echo "tests=$TESTS" >> "$GITHUB_OUTPUT"
 
       # Sort the executables into one directory per artifact. Each test job
       # downloads only the binaries it runs: `--all-targets` also builds benches
@@ -142,12 +151,13 @@ jobs:
             cp "$exe" build-artifacts/
           done
 
-          # place <dir> <glob>...: move the executables that match each glob
-          # into <dir>. A glob that matches nothing is an error, so a renamed
-          # test target fails here instead of being silently skipped.
+          # place <dir> <workflow|-> <glob>...: move the executables that match
+          # each glob into <dir>. A glob that matches nothing is an error, so a
+          # renamed test target fails here instead of being silently skipped.
+          # With a workflow, each glob must also appear there as `build/<glob>`.
           place() {
-            local dir=$1 glob matches
-            shift
+            local dir=$1 workflow=$2 glob matches
+            shift 2
             mkdir -p "$dir"
             for glob in "$@"; do
               matches=(build-artifacts/$glob)
@@ -155,25 +165,42 @@ jobs:
                 echo "::error::no executable matches '$glob' for $dir"
                 exit 1
               fi
+              if [ "$workflow" != - ] && ! grep -qF "build/${glob%\*}" ".github/workflows/$workflow"; then
+                echo "::error::'$glob' is placed for $workflow, but no step there runs it"
+                exit 1
+              fi
               mv "${matches[@]}" "$dir"/
             done
           }
 
           # The executables we ship to users.
-          place build-release-artifacts fda pipeline-manager
-          # Keep in step with what test-unit.yml runs.
-          place unit-test-binaries \
+          place build-release-artifacts - fda pipeline-manager
+          place unit-test-binaries test-unit.yml \
             feldera_types-* dbsp-* feldera_fxp-* feldera_sqllib-* \
             tuple_formats-* tuple_proptest-* storage_test_compat-* feldera_ir-* \
             fda-* feldera_datagen-* feldera_storage-* \
             feldera_modular_bloom-* bloom_* readers-* dbsp_nexmark-* nexmark-* \
-            pipeline_manager-*
-          # Keep in step with what test-adapters.yml runs.
-          place adapter-test-binaries \
+            pipeline_manager-* logging_demo-* \
+            feldera_iceberg-* feldera_buffer_cache-* feldera_macros-* feldera_mtls-* \
+            feldera_observability-* feldera_rest_api-* retry-* archived_ord-* \
+            cli_auth-* cli_logs-* checkpoint_blocking_phase-* checkpoint_startup_usage-* \
+            checkpoint_sync-* circuit_wait_time-* fsync_placement-* panic_hook_chain-* \
+            runtime_version-* feldera_samply-* sltsqlvalue-* golden_writer-*
+          place adapter-test-binaries test-adapters.yml \
             feldera_adapterlib-* dbsp_connectors-* static_connectors-* connector_suites-*
 
           echo "Not uploaded:"
           ls build-artifacts
+
+          # Fail on a test executable that no `place` took.
+          unrun=0
+          for exe in ${{ steps.collect.outputs.tests }}; do
+            if [ -e "build-artifacts/$exe" ]; then
+              echo "::error::test executable $exe is built but no job runs it"
+              unrun=1
+            fi
+          done
+          exit "$unrun"
 
       - name: Upload unit test binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
