@@ -2107,6 +2107,9 @@ impl DeltaTableWriter {
     /// Reports `e` as the endpoint's health until `DeltaTableWriterInner::gave_up` is cleared.
     fn give_up(&mut self, e: &anyhow::Error) {
         if !self.inner.shutdown.is_cancelled() {
+            if let Some(controller) = self.inner.controller.upgrade() {
+                controller.output_batch_dropped(self.inner.endpoint_id);
+            }
             *self.inner.gave_up.lock().unwrap() = Some(format!("gave up the batch: {e:#}"));
             self.inner.set_health(self.task.health());
         }

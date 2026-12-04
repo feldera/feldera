@@ -3859,6 +3859,16 @@ fn a_permanent_failure_keeps_the_rest_of_the_step(
         connector_metric(&*metrics, "dynamodb_output_retries_total"),
         0.0
     );
+    wait(|| controller.pipeline_complete(), 60_000).expect("the output step did not finish");
+    let status = controller.output_endpoint_status("test_output1").unwrap();
+    assert!(status.fatal_error.is_none());
+    let step = status.transport_errors.unwrap()[0].step.unwrap();
+    assert!(
+        status
+            .dropped_steps
+            .iter()
+            .any(|range| (range.first_step..=range.last_step).contains(&step))
+    );
     controller.stop().unwrap();
     let errors = errors.lock().unwrap();
     assert_eq!(errors.len(), 1, "{errors:?}");
