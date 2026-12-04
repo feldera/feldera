@@ -5,6 +5,7 @@ use serde::Serialize;
 pub mod bootstrap;
 pub mod catalog;
 mod connector_metadata;
+pub mod diagnostic;
 pub mod errors;
 pub mod format;
 pub mod metrics;

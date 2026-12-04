@@ -99,7 +99,8 @@ use feldera_types::format::json::JsonLines;
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::runtime_status::BootstrapPolicy;
-use feldera_types::secret_resolver::resolve_secret_references_in_connector_config;
+use feldera_types::secret_redaction::SecretRedactor;
+use feldera_types::secret_resolver::resolve_secret_references_in_connector_config_with;
 use feldera_types::size::ConfigSize;
 use feldera_types::suspend::{PermanentSuspendError, SuspendError, TemporarySuspendError};
 use feldera_types::time_series::SampleStatistics;
@@ -879,12 +880,14 @@ fn resolve_connector_config(
     endpoint_name: &str,
     config: &ConnectorConfig,
     refuse_local: bool,
+    redactor: &SecretRedactor,
 ) -> Result<ConnectorConfig, ControllerError> {
     config
         .validate_queue_limits()
         .map_err(|e| ControllerError::invalid_queue_limits(endpoint_name, &e))?;
-    let resolved = resolve_secret_references_in_connector_config(secrets_dir, config)
-        .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
+    let resolved =
+        resolve_secret_references_in_connector_config_with(secrets_dir, config, redactor)
+            .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
     if refuse_local && let Some((property, _)) = resolved.transport.local_file_uris(true).first() {
         return Err(ControllerError::invalid_transport_configuration(
             endpoint_name,
@@ -1236,6 +1239,7 @@ impl Controller {
             endpoint_config,
             Some(endpoint),
             initial_statistics,
+            Arc::default(),
         )
     }
 
@@ -9203,11 +9207,13 @@ impl ControllerInner {
                 .entry("pipeline".to_string())
                 .or_insert_with(|| name.clone());
         }
+        let redactor = Arc::new(SecretRedactor::new());
         let endpoint = input_transport_config_to_endpoint(
             &transport_config,
             endpoint_name,
             &self.secrets_dir,
             shard,
+            &redactor,
         )
         .map_err(|e| ControllerError::input_transport_error(endpoint_name, true, e))?;
 
@@ -9224,6 +9230,7 @@ impl ControllerInner {
             resume_info,
             distributed,
             sync,
+            redactor,
         )
     }
 
@@ -9354,11 +9361,13 @@ impl ControllerInner {
             resume_info,
             None,
             sync,
+            Arc::default(),
         )
     }
 
     /// Like [Self::add_input_endpoint], with `distributed` passed to an
     /// integrated connector.
+    #[allow(clippy::too_many_arguments)]
     fn add_input_endpoint_inner(
         self: &Arc<Self>,
         endpoint_name: &str,
@@ -9367,6 +9376,7 @@ impl ControllerInner {
         resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
         distributed: Option<DistributedInput>,
         sync: Option<FloorSync>,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
         let (seek, initial_statistics) = resume_info.unzip();
 
@@ -9384,6 +9394,7 @@ impl ControllerInner {
             endpoint_name,
             &endpoint_config.connector_config,
             local_file_uris_refused(),
+            &redactor,
         )?;
 
         // Create preprocessor if specified by the configuration
@@ -9549,6 +9560,7 @@ impl ControllerInner {
                     self.datafusion_runtime_env.clone(),
                     probe,
                     distributed,
+                    redactor,
                 )?;
                 let seek = check_features(seek, endpoint.as_ref())?;
 
@@ -9645,6 +9657,7 @@ impl ControllerInner {
         endpoint_config: &OutputEndpointConfig,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
     ) -> Result<EndpointId, ControllerError> {
+        let redactor = Arc::new(SecretRedactor::new());
         let endpoint = output_transport_config_to_endpoint(
             &endpoint_config.connector_config.transport,
             endpoint_name,
@@ -9652,12 +9665,19 @@ impl ControllerInner {
             &self.secrets_dir,
             self.storage_path.as_deref(),
             self.shutdown_token().clone(),
+            &redactor,
         )
         .map_err(|e| ControllerError::output_transport_error(endpoint_name, true, e))?;
 
         // If `endpoint` is `None`, it means that the endpoint config specifies an integrated
         // output connector.  Such endpoints are instantiated inside `add_output_endpoint`.
-        self.add_output_endpoint(endpoint_name, endpoint_config, endpoint, initial_statistics)
+        self.add_output_endpoint(
+            endpoint_name,
+            endpoint_config,
+            endpoint,
+            initial_statistics,
+            redactor,
+        )
     }
 
     fn disconnect_output(&self, endpoint_id: &EndpointId) {
@@ -9743,12 +9763,14 @@ impl ControllerInner {
         endpoint_config: &OutputEndpointConfig,
         endpoint: Option<Box<dyn OutputEndpoint>>,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
         let resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
             &endpoint_config.connector_config,
             local_file_uris_refused(),
+            &redactor,
         )?;
 
         if resolved_connector_config.soft_delete {
@@ -10046,6 +10068,7 @@ impl ControllerInner {
                 continue_previous_state,
                 endpoint_config.connector_config.index.is_some(),
                 part,
+                redactor,
             )?;
 
             let command_handler = endpoint.command_handler();
@@ -12676,7 +12699,7 @@ mod wait_for_circuit_stop_tests {
 
 #[cfg(test)]
 mod local_file_uri_tests {
-    use super::{refused_by, resolve_connector_config};
+    use super::{SecretRedactor, refused_by, resolve_connector_config};
     use serde_json::json;
 
     #[test]
@@ -12702,7 +12725,7 @@ mod local_file_uri_tests {
             let config = serde_json::from_value(json!({"transport": {"name": "delta_table_output",
                 "config": {"uri": uri, "mode": "append"}}}))
             .unwrap();
-            resolve_connector_config(secrets.path(), "c", &config, refuse)
+            resolve_connector_config(secrets.path(), "c", &config, refuse, &SecretRedactor::new())
         };
         for uri in ["${secret:kubernetes:t/uri}", "${secret:kubernetes:t/ref}"] {
             let error = check(uri, true).unwrap_err().to_string();
@@ -12728,7 +12751,7 @@ mod local_file_uri_tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             let config = serde_json::from_value(value).unwrap();
-            resolve_connector_config(secrets.path(), "c", &config, false)
+            resolve_connector_config(secrets.path(), "c", &config, false, &SecretRedactor::new())
         };
         let error = check(json!({"max_queued_records": 0}))
             .unwrap_err()
@@ -12921,6 +12944,7 @@ mod credential_registration_tests {
     use super::{input_transport_config_to_endpoint, resolve_connector_config};
     use feldera_types::config::{ConnectorConfig, TransportConfig};
     use serde_json::json;
+    use std::sync::Arc;
 
     #[test]
     fn controller_and_transport_preserve_short_values_and_public_references() {
@@ -12938,15 +12962,18 @@ mod credential_registration_tests {
             }))
             .unwrap();
             let original = config.clone();
+            let redactor = Arc::default();
             let resolved =
-                resolve_connector_config(secrets.path(), "input", &config, false).unwrap();
+                resolve_connector_config(secrets.path(), "input", &config, false, &redactor)
+                    .unwrap();
             // Kafka input construction validates/stores the config without I/O.
             assert!(
                 input_transport_config_to_endpoint(
                     &resolved.transport,
                     "input",
                     secrets.path(),
-                    None
+                    None,
+                    &redactor,
                 )
                 .unwrap()
                 .is_some()

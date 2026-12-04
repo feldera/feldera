@@ -17,17 +17,20 @@
 //! from the beginning:
 //!
 //! ```ignore
-//! let endpoint = input_transport_config_to_endpoint(config.clone());
-//! let reader = endpoint.open(consumer, 0);
+//! let redactor = Arc::new(SecretRedactor::new());
+//! let endpoint = input_transport_config_to_endpoint(&config, name, secrets_dir, None, &redactor)?;
+//! let reader = endpoint.unwrap().open(consumer, parser, schema, None)?;
 //! ```
 use feldera_types::sensitive::SensitiveValues;
 use std::path::Path;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use adhoc::AdHocInputEndpoint;
 use anyhow::Result as AnyResult;
 use clock::ClockEndpoint;
-use feldera_types::secret_resolver::resolve_secret_references_via_json;
+use feldera_types::secret_redaction::SecretRedactor;
+use feldera_types::secret_resolver::resolve_secret_references_via_json_with;
 use http::HttpInputEndpoint;
 #[cfg(feature = "with-pubsub")]
 use pubsub::PubSubInputEndpoint;
@@ -135,10 +138,12 @@ pub fn input_transport_config_to_endpoint(
     endpoint_name: &str,
     secrets_dir: &Path,
     shard: Option<InputShard>,
+    redactor: &Arc<SecretRedactor>,
 ) -> AnyResult<Option<Box<dyn TransportInputEndpoint>>> {
     debug_assert!(shard.is_none() || config.supports_distribution());
-    let config = resolve_secret_references_via_json(secrets_dir, config)?;
+    let config = resolve_secret_references_via_json_with(secrets_dir, config, redactor)?;
     config.register_sensitive_values();
+    config.register_sensitive_values_in(redactor);
     let endpoint: Box<dyn TransportInputEndpoint> = match config {
         TransportConfig::FileInput(config) => Box::new(FileInputEndpoint::new(config)),
         #[cfg(feature = "with-kafka")]
@@ -211,9 +216,11 @@ pub fn output_transport_config_to_endpoint(
     secrets_dir: &Path,
     storage_path: Option<&Path>,
     shutdown: CancellationToken,
+    redactor: &Arc<SecretRedactor>,
 ) -> AnyResult<Option<Box<dyn OutputEndpoint>>> {
-    let config = resolve_secret_references_via_json(secrets_dir, config)?;
+    let config = resolve_secret_references_via_json_with(secrets_dir, config, redactor)?;
     config.register_sensitive_values();
+    config.register_sensitive_values_in(redactor);
     match config {
         TransportConfig::FileOutput(config) => Ok(Some(Box::new(FileOutputEndpoint::new(config)?))),
         #[cfg(feature = "with-kafka")]
@@ -250,7 +257,61 @@ mod tests {
     use feldera_types::secret_resolver::default_secrets_directory;
     use serde_json::json;
 
-    use super::input_transport_config_to_endpoint;
+    use super::{
+        Arc, CancellationToken, SecretRedactor, input_transport_config_to_endpoint,
+        output_transport_config_to_endpoint,
+    };
+
+    /// The input factory registers a referenced file path in the endpoint redactor.
+    #[test]
+    fn input_factory_registers_secret_reference() {
+        let secrets = tempfile::tempdir().unwrap();
+        let directory = secrets.path().join("kubernetes/file-input");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = "input-factory-referenced-file.csv";
+        std::fs::write(directory.join("path"), path).unwrap();
+        let reference = "${secret:kubernetes:file-input/path}";
+        let config =
+            serde_json::from_value(json!({"name": "file_input", "config": {"path": reference}}))
+                .unwrap();
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let endpoint =
+            input_transport_config_to_endpoint(&config, "input", secrets.path(), None, &redactor)
+                .unwrap();
+        assert!(endpoint.is_some());
+        assert_eq!(redactor.redact(path), reference);
+    }
+
+    /// The output factory registers the reference for the file it creates.
+    #[test]
+    fn output_factory_registers_secret_reference() {
+        let secrets = tempfile::tempdir().unwrap();
+        let directory = secrets.path().join("kubernetes/file-output");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = secrets.path().join("output.csv");
+        let value = path.to_str().unwrap();
+        std::fs::write(directory.join("path"), value).unwrap();
+        let reference = "${secret:kubernetes:file-output/path}";
+        let config =
+            serde_json::from_value(json!({"name": "file_output", "config": {"path": reference}}))
+                .unwrap();
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let endpoint = output_transport_config_to_endpoint(
+            &config,
+            "output",
+            false,
+            secrets.path(),
+            None,
+            CancellationToken::new(),
+            &redactor,
+        )
+        .unwrap();
+        assert!(endpoint.is_some());
+        assert!(path.is_file());
+        assert_eq!(redactor.redact(value), reference);
+    }
 
     /// A transport that another crate provides gives no endpoint while no factory for it is
     /// registered, as in this crate's own tests.
@@ -259,9 +320,14 @@ mod tests {
         let config: TransportConfig =
             serde_json::from_value(json!({ "name": "nexmark", "config": { "table": "bid" } }))
                 .unwrap();
-        let endpoint =
-            input_transport_config_to_endpoint(&config, "test", default_secrets_directory(), None)
-                .unwrap();
+        let endpoint = input_transport_config_to_endpoint(
+            &config,
+            "test",
+            default_secrets_directory(),
+            None,
+            &Arc::default(),
+        )
+        .unwrap();
         assert!(endpoint.is_none());
     }
 }

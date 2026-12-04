@@ -167,10 +167,15 @@ fn create_reader_config(
     }))
     .unwrap();
 
-    let endpoint =
-        input_transport_config_to_endpoint(&config, "", default_secrets_directory(), None)
-            .unwrap()
-            .unwrap();
+    let endpoint = input_transport_config_to_endpoint(
+        &config,
+        "",
+        default_secrets_directory(),
+        None,
+        &Arc::default(),
+    )
+    .unwrap()
+    .unwrap();
     assert!(endpoint.fault_tolerance() == Some(FtModel::ExactlyOnce));
 
     let receiver = DummyInputReceiver::new();
@@ -1336,6 +1341,7 @@ fn kafka_output_test(
         default_secrets_directory(),
         None,
         CancellationToken::new(),
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -1385,6 +1391,7 @@ fn output_headers_test() {
         default_secrets_directory(),
         None,
         CancellationToken::new(),
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -1504,6 +1511,7 @@ fn output_keyed_test() {
         default_secrets_directory(),
         None,
         CancellationToken::new(),
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -1595,6 +1603,7 @@ fn output_keyed_test() {
         default_secrets_directory(),
         None,
         CancellationToken::new(),
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -1659,6 +1668,7 @@ fn output_keyed_refused_test() {
         default_secrets_directory(),
         None,
         CancellationToken::new(),
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -1836,6 +1846,7 @@ fn new_ft_output_endpoint(topic: &str) -> Box<dyn OutputEndpoint> {
         default_secrets_directory(),
         None,
         CancellationToken::new(),
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -2085,6 +2096,7 @@ fn _test() {
         default_secrets_directory(),
         None,
         CancellationToken::new(),
+        &Arc::default(),
     )
     .unwrap()
     .unwrap();
@@ -3929,6 +3941,7 @@ mod distributed {
             "",
             default_secrets_directory(),
             Some(shard),
+            &Arc::default(),
         )
         .unwrap()
         .unwrap();
@@ -4153,10 +4166,15 @@ mod end_of_input {
           },
         }))
         .unwrap();
-        let endpoint =
-            input_transport_config_to_endpoint(&config, "", default_secrets_directory(), None)
-                .unwrap()
-                .unwrap();
+        let endpoint = input_transport_config_to_endpoint(
+            &config,
+            "",
+            default_secrets_directory(),
+            None,
+            &Arc::default(),
+        )
+        .unwrap()
+        .unwrap();
         let receiver = DummyInputReceiver::new();
         let reader = endpoint
             .open(
@@ -4285,10 +4303,15 @@ mod unsorted_partitions {
           "config": inner_config,
         }))
         .unwrap();
-        let endpoint =
-            input_transport_config_to_endpoint(&config, "", default_secrets_directory(), None)
-                .unwrap()
-                .unwrap();
+        let endpoint = input_transport_config_to_endpoint(
+            &config,
+            "",
+            default_secrets_directory(),
+            None,
+            &Arc::default(),
+        )
+        .unwrap()
+        .unwrap();
         let receiver = DummyInputReceiver::new();
         let reader = endpoint
             .open(

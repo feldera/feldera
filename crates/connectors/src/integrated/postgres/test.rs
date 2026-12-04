@@ -309,7 +309,9 @@ pub(super) fn postgres_ssl_config() -> (String, PostgresTlsConfig) {
     let ssl_ca_location = std::env::var("POSTGRES_SSL_CA_LOCATION").ok();
     let ssl_client_pem = std::env::var("POSTGRES_SSL_CLIENT_CERT_PEM").ok();
     let ssl_client_location = std::env::var("POSTGRES_SSL_CLIENT_LOCATION").ok();
-    let ssl_client_key = std::env::var("POSTGRES_SSL_CLIENT_KEY_PEM").ok();
+    let ssl_client_key = std::env::var("POSTGRES_SSL_CLIENT_KEY_PEM")
+        .ok()
+        .map(Into::into);
     let ssl_client_key_location = std::env::var("POSTGRES_SSL_CLIENT_KEY_LOCATION").ok();
     let ssl_certificate_chain_location =
         std::env::var("POSTGRES_SSL_CERTIFICATE_CHAIN_LOCATION").ok();
@@ -3545,6 +3547,13 @@ pub fn input_tls(engine: &dyn PipelineTestEngine) {
 /// notifying the controller and the pipeline stalled forever.
 #[engine_test(serial, services(Postgres))]
 pub fn input_query_error(engine: &dyn PipelineTestEngine) {
+    use super::PostgresInputEndpoint;
+    use crate::transport::{InputReaderCommand, IntegratedInputEndpoint};
+    use feldera_adapterlib::test::{InputOptions, MockInputConsumer};
+    use feldera_types::secret_redaction::SecretRedactor;
+    use feldera_types::transport::postgres::PostgresReaderConfig;
+
+    let table = "feldera_missing_table_regression";
     let url = postgres_url();
 
     let output_file = NamedTempFile::new().unwrap();
@@ -3560,7 +3569,7 @@ pub fn input_query_error(engine: &dyn PipelineTestEngine) {
                     "name": "postgres_input",
                     "config": {
                         "uri": url,
-                        "query": "SELECT * FROM feldera_missing_table_regression",
+                        "query": format!("SELECT * FROM {table}"),
                     },
                 },
             },
@@ -3611,6 +3620,40 @@ pub fn input_query_error(engine: &dyn PipelineTestEngine) {
     );
 
     controller.stop().unwrap();
+
+    let reference = "${secret:kubernetes:pg/missing-table}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, table);
+
+    let collection = engine
+        .input_collection(&basic_relation(), &InputOptions::default())
+        .unwrap();
+    let config = PostgresReaderConfig {
+        uri: url,
+        query: format!("SELECT * FROM {table}"),
+        tls: PostgresTlsConfig::default(),
+    };
+    let consumer = MockInputConsumer::new();
+    let (sender, receiver) = crossbeam::channel::bounded(1);
+    consumer.on_error(Some(Box::new(move |fatal, error| {
+        sender.send((fatal, error.to_string())).unwrap();
+    })));
+    let endpoint = PostgresInputEndpoint::new("pg_in", &config, Box::new(consumer), redactor);
+    let reader = Box::new(endpoint)
+        .open(&collection.input_handle(), None)
+        .unwrap();
+    reader.request(InputReaderCommand::Extend);
+
+    let (fatal, error) = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("timeout: postgres input query error was not reported to the controller");
+    assert!(fatal, "{error}");
+    assert!(
+        error.contains("error executing query"),
+        "unexpected error: {error}"
+    );
+    assert!(error.contains(reference), "{error}");
+    assert!(!error.contains(table), "{error}");
 }
 
 /// A unique-key constraint violation in an indexed postgres output must skip
