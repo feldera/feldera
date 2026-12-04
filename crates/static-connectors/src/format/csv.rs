@@ -8,11 +8,11 @@ pub use deserializer::{byte_record_deserializer, string_record_deserializer};
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
-    use super::string_record_deserializer;
+    use super::{byte_record_deserializer, string_record_deserializer};
     use feldera_types::deserialize_table_record;
     use feldera_types::serde_with_context::{DeserializeWithContext, SqlSerdeConfig};
 
-    use feldera_sqllib::{SqlString, SqlVariant, Variant};
+    use feldera_sqllib::{SqlDecimal, SqlString, SqlVariant, Variant};
     use std::collections::BTreeMap;
 
     #[derive(Debug, Eq, PartialEq)]
@@ -130,6 +130,47 @@ true,bar,buzz"#;
                 boolean: Variant::Boolean(true),
                 null: Variant::VariantNull,
             }
+        );
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct PreciseRow {
+        decimal: SqlDecimal<38, 10>,
+        variant: Variant,
+    }
+
+    deserialize_table_record!(PreciseRow["PreciseRow", SqlVariant, 2] {
+    (decimal, "decimal", true, SqlDecimal<38, 10>, |_| None),
+    (variant, "variant", true, Variant, |_| None)
+    });
+
+    /// A fractional number with more significant digits than an `f64` holds
+    /// keeps all its digits in DECIMAL and VARIANT columns.
+    #[test]
+    fn csv_precise_numbers() {
+        let text = "1234567890123456789.5";
+        let record = csv::StringRecord::from(vec![text, text]);
+        let expected = PreciseRow {
+            decimal: text.parse().unwrap(),
+            variant: Variant::SqlDecimal((12_345_678_901_234_567_895, 1)),
+        };
+        let config = SqlSerdeConfig::default();
+
+        assert_eq!(
+            PreciseRow::deserialize_with_context(
+                &mut string_record_deserializer(&record, None),
+                &config
+            )
+            .unwrap(),
+            expected
+        );
+        assert_eq!(
+            PreciseRow::deserialize_with_context(
+                &mut byte_record_deserializer(record.as_byte_record(), None),
+                &config
+            )
+            .unwrap(),
+            expected
         );
     }
 }

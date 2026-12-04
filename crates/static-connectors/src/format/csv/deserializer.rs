@@ -27,7 +27,7 @@ use std::iter;
 use std::num;
 use std::str;
 
-use serde::de::value::BorrowedBytesDeserializer;
+use serde::de::value::{BorrowedBytesDeserializer, MapDeserializer};
 use serde::de::{
     DeserializeSeed, Deserializer, EnumAccess, Error as SerdeError, IntoDeserializer, MapAccess,
     SeqAccess, Unexpected, VariantAccess, Visitor,
@@ -160,6 +160,23 @@ impl<'r, T: DeRecord<'r>> DeRecord<'r> for DeRecordWrap<T> {
     }
 }
 
+/// Key of the one-entry map in which `serde_json` with `arbitrary_precision`
+/// gives the text of a number.
+const JSON_NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+fn is_json_number(s: &str) -> bool {
+    s.parse::<serde_json::Number>().is_ok()
+}
+
+/// Gives the JSON number `text` to `visitor` as its exact text, the way
+/// `serde_json` with `arbitrary_precision` does.
+fn visit_json_number<'de, V: Visitor<'de>>(
+    visitor: V,
+    text: &str,
+) -> Result<V::Value, DeserializeError> {
+    visitor.visit_map(MapDeserializer::new(iter::once((JSON_NUMBER_TOKEN, text))))
+}
+
 pub struct DeStringRecord<'r> {
     it: iter::Peekable<StringRecordIter<'r>>,
     headers: Option<StringRecordIter<'r>>,
@@ -232,7 +249,9 @@ impl<'r> DeRecord<'r> for DeStringRecord<'r> {
         } else if let Some(n) = try_negative_integer128(x) {
             return visitor.visit_i128(n);
         }
-        if let Some(n) = try_float(x) {
+        if is_json_number(x) {
+            visit_json_number(visitor, x)
+        } else if let Some(n) = try_float(x) {
             visitor.visit_f64(n)
         } else {
             visitor.visit_str(x)
@@ -320,7 +339,9 @@ impl<'r> DeRecord<'r> for DeByteRecord<'r> {
         } else if let Some(n) = try_negative_integer128_bytes(x) {
             return visitor.visit_i128(n);
         }
-        if let Some(n) = try_float_bytes(x) {
+        if let Some(s) = str::from_utf8(x).ok().filter(|s| is_json_number(s)) {
+            visit_json_number(visitor, s)
+        } else if let Some(n) = try_float_bytes(x) {
             visitor.visit_f64(n)
         } else if let Ok(s) = str::from_utf8(x) {
             visitor.visit_str(s)
