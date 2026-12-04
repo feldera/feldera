@@ -1102,7 +1102,8 @@ export type ConnectorError = {
    * Set only for an error that an output connector reports on the output
    * thread of the pipeline while it writes a batch. Not set for an input
    * connector, and for an error that a connector reports later or from a
-   * thread of its own.
+   * thread of its own. A restart from a checkpoint clears this field in
+   * restored errors.
    */
   step?: number | null
   /**

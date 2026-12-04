@@ -3377,6 +3377,7 @@ impl ConnectorErrorList {
         for mut error in errors {
             let entry: &mut VecDeque<ConnectorError> =
                 list.errors.entry(error.tag.clone()).or_default();
+            error.step = None;
             error.message = stored_error_message(&error.message, redactor);
             entry.push_back(error);
             if entry.len() > MAX_CONNECTOR_ERRORS {
@@ -4524,6 +4525,28 @@ mod test {
         assert_eq!(
             stored[0].message,
             "connect to ${secret:kubernetes:pg/uri} refused"
+        );
+    }
+
+    /// Restored errors keep their details and lose the step from the previous run.
+    #[test]
+    fn restored_error_clears_step() {
+        let error = ConnectorError {
+            timestamp: Utc::now(),
+            step: Some(12),
+            index: 3,
+            tag: Some("commit".to_string()),
+            message: "commit failed".to_string(),
+            fatal: true,
+        };
+        let restored =
+            ConnectorErrorList::from_api_type(vec![error.clone()], &SecretRedactor::new());
+        assert_eq!(
+            restored.to_api_type(),
+            [ConnectorError {
+                step: None,
+                ..error
+            }]
         );
     }
 

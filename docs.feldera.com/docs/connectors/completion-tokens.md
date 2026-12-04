@@ -105,12 +105,12 @@ pipeline still has, which can be a later step.
 |---|---|
 | A step can have input of more than one request | The check can name a request whose output was written. |
 | The `step` of the previous token was read late | `P` can be too high, and the check can then miss a dropped step. |
-| Range history | Each host keeps its 100 newest ranges for this connector. The combined list includes the ranges from all hosts. A restart clears the list. |
+| Range history | Each host keeps its 100 newest ranges for this connector. The combined list includes the ranges from all hosts. A restart clears the list. When the pipeline restores errors from a checkpoint, it also clears their `step` fields. |
 | Transactions | The output of a transaction leaves at its commit. If the connector drops that output, the range has all the steps of the transaction. |
 | Output buffer | If the connector drops a flush of its output buffer, the range has all the steps since the previous flush. |
 | Initial snapshot | If the connector drops its initial snapshot, the range starts at step 0, because a snapshot has the output of all earlier input. |
 | The connector reports the failure later, or from a thread of its own | The steps are not in the list, and the error has no `step`. Only an error that the connector reports while it writes the batch, on the output thread of the pipeline, puts steps in the list. The Kafka output connectors can report a delivery failure in this way. |
-| Kind of error | An encode error, a fatal transport error, or a write that returns an error adds the batch to the list. A non-fatal error from a connector callback alone does not. |
+| Kind of error | The pipeline records the batch if encoding fails or if the sink returns an error from a write. It also records the batch for a fatal transport error, which Postgres reports when it gives up. Delta Lake, Iceberg, and DynamoDB explicitly report when they give up on all or part of a batch. A non-fatal transport error alone does not add the batch. |
 | Skipped rows | A connector can skip a row and write the rest of the batch. The list omits these row errors. For example, the Postgres connector can skip a row with a duplicate key. |
 | Distributed Delta Lake | The connector commits the files in a later step, after it writes the batch. The list omits a failure of that commit. |
 

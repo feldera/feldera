@@ -275,6 +275,9 @@ impl Inner {
 
     /// Reports `e` as the endpoint's health until a later batch commits.
     fn give_up(&self, e: SinkError) -> anyhow::Error {
+        if let Some(controller) = self.controller.upgrade() {
+            controller.output_batch_dropped(self.endpoint_id);
+        }
         let e = anyhow!("gave up the batch: {:#}", e.into_inner());
         *self.gave_up.lock().unwrap() = Some(e.to_string());
         self.set_health(self.health());
@@ -1086,6 +1089,40 @@ pub mod tests {
     /// Last reported health: `Err(description)` when unhealthy.
     fn last_health(endpoint: &IcebergOutputEndpoint) -> Result<(), String> {
         healths_since(endpoint, 0).pop().unwrap()
+    }
+
+    /// A commit that runs out of retries marks the step even though encode succeeds.
+    #[engine_test]
+    pub fn dropped_step_on_iceberg_commit_error(
+        engine: &dyn crate::test::pipeline::PipelineTestEngine,
+    ) {
+        use crate::controller::test::{relation, run_step_with_encoder, single_step};
+
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let faults = Faults {
+            commits: [Failure::Lost].into(),
+            ..Faults::default()
+        };
+        let schema = relation();
+        let (sink, _) = TOKIO.block_on(warehouse.flaky_sink("t", &schema, faults));
+        let (step, status) =
+            run_step_with_encoder(engine, "sink-iceberg_commit", move |controller, id| {
+                Box::new(IcebergOutputEndpoint::with_sink(
+                    id,
+                    "sink",
+                    &config(1, Some(0)),
+                    &None,
+                    &schema,
+                    controller,
+                    CancellationToken::new(),
+                    false,
+                    sink,
+                ))
+            });
+        assert!(status.fatal_error.is_none());
+        assert_eq!(status.transport_errors.unwrap()[0].step, Some(step));
+        assert_eq!(status.dropped_steps, [single_step(step)]);
+        assert_eq!(snapshots(&warehouse), 0);
     }
 
     /// After `max_retries`, the batch is dropped and health shows the error until the next commit.

@@ -1,5 +1,5 @@
 use super::{
-    Action, BatchQueue, BatchQueueEntry, ControllerInner, FtState, IDLE_STEP_INTERVAL,
+    Action, BatchQueue, BatchQueueEntry, ControllerInner, EndpointId, FtState, IDLE_STEP_INTERVAL,
     LastCheckpoint, OutputEndpointDescr, StepSelection, StepTrigger, TransactionState,
     journal::{InputChecksums, InputLog, StepMetadata},
     stats::CompletionToken,
@@ -45,7 +45,9 @@ use feldera_storage::tokio::TOKIO;
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::size::ConfigSize;
 use feldera_types::{
-    adapter_stats::{ConnectorHealth, ExternalOutputEndpointMetrics},
+    adapter_stats::{
+        ConnectorHealth, DroppedSteps, ExternalOutputEndpointMetrics, ExternalOutputEndpointStatus,
+    },
     checkpoint::CheckpointMetadata,
     config::{
         DynamicConfig, DynamicResources, FormatConfig, FtModel, InputEndpointConfig,
@@ -71,7 +73,7 @@ use std::{
     panic::resume_unwind,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -6712,7 +6714,13 @@ impl SerTrace for SlowFreeTrace {
 }
 
 /// An encoder that sends nothing.
-struct NullEncoder;
+#[derive(Default)]
+struct NullEncoder {
+    /// Error to return from the next encode call.
+    encode_error: Option<anyhow::Error>,
+    /// Action to take at the end of the next batch.
+    on_batch_end: Option<Box<dyn FnOnce() + Send>>,
+}
 
 impl OutputConsumer for NullEncoder {
     fn max_buffer_size_bytes(&self) -> usize {
@@ -6732,7 +6740,11 @@ impl OutputConsumer for NullEncoder {
     ) {
     }
 
-    fn batch_end(&mut self) {}
+    fn batch_end(&mut self) {
+        if let Some(report) = self.on_batch_end.take() {
+            report();
+        }
+    }
 }
 
 impl Encoder for NullEncoder {
@@ -6741,7 +6753,7 @@ impl Encoder for NullEncoder {
     }
 
     fn encode(&mut self, _batch: Arc<dyn SerBatchReader>) -> anyhow::Result<()> {
-        Ok(())
+        self.encode_error.take().map_or(Ok(()), Err)
     }
 }
 
@@ -6844,7 +6856,7 @@ impl SlowFreeOutput {
                     endpoint_id,
                     "slow_free".to_string(),
                     buffer_config,
-                    Box::new(NullEncoder),
+                    Box::new(NullEncoder::default()),
                     parker,
                     queue,
                     disconnect,
@@ -7266,7 +7278,7 @@ pub fn output_endpoint_callbacks_reach_status_and_metrics(engine: &dyn PipelineT
 }
 
 /// An output endpoint that reports a fatal error for its first buffer and
-/// keeps the later ones.
+/// keeps the later ones. Keyed writes return an error.
 struct FailFirstWrite {
     callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
     written: Arc<Mutex<Vec<u8>>>,
@@ -7297,7 +7309,7 @@ impl OutputEndpoint for FailFirstWrite {
         _: Option<&[u8]>,
         _: &[(&str, Option<&[u8]>)],
     ) -> anyhow::Result<()> {
-        unreachable!("CSV writes buffers")
+        Err(anyhow!("key write failed"))
     }
 
     fn is_fault_tolerant(&self) -> bool {
@@ -7306,7 +7318,10 @@ impl OutputEndpoint for FailFirstWrite {
 }
 
 /// A controller for the `dropped_steps` cases, which steps only on request.
-fn dropped_steps_controller(engine: &dyn PipelineTestEngine) -> Controller {
+fn dropped_steps_controller(
+    engine: &dyn PipelineTestEngine,
+    error_tag: &'static str,
+) -> Controller {
     let config = serde_json::from_value(json!({
         "name": "test", "workers": 2, "clock_resolution_usecs": null,
         "min_batch_size_records": 1000, "max_buffering_delay_usecs": 3_600_000_000u64
@@ -7316,8 +7331,8 @@ fn dropped_steps_controller(engine: &dyn PipelineTestEngine) -> Controller {
         .controller(
             &TestCircuit::identity(relation()),
             &config,
-            Box::new(|err, tag| {
-                assert_eq!(tag.as_deref(), Some("sink-test_write"), "{err}");
+            Box::new(move |err, tag| {
+                assert_eq!(tag.as_deref(), Some(error_tag), "{err}");
             }),
         )
         .unwrap()
@@ -7354,11 +7369,153 @@ fn add_failing_sink(
     written
 }
 
+/// Runs one request and reads the sink status after the output thread finishes the step.
+fn request_output_step(controller: &Controller) -> (Step, ExternalOutputEndpointStatus) {
+    controller.start();
+    let token = ingress_rows(controller, "request", 1..2);
+    controller.request_step();
+    wait_for_completion(controller, &token);
+    let step = controller.completion_status(&token).unwrap().unwrap();
+    (step, controller.output_endpoint_status("sink").unwrap())
+}
+
+/// Runs an encoder on the output thread of the identity pipeline.
+pub(crate) fn run_step_with_encoder(
+    engine: &dyn PipelineTestEngine,
+    error_tag: &'static str,
+    make_encoder: impl FnOnce(Weak<ControllerInner>, EndpointId) -> Box<dyn Encoder> + 'static,
+) -> (Step, ExternalOutputEndpointStatus) {
+    let controller = dropped_steps_controller(engine, error_tag);
+    let config = serde_json::from_value(json!({
+        "stream": "test_output1", "transport": { "name": "null_output" }
+    }))
+    .unwrap();
+    let inner = Arc::downgrade(&controller.inner);
+    controller
+        .inner
+        .add_output_endpoint(
+            "sink",
+            &config,
+            super::OutputEndpointSource::TestEncoder(Box::new(move |id| make_encoder(inner, id))),
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+    let result = request_output_step(&controller);
+    controller.stop().unwrap();
+    result
+}
+
+/// The dropped range for one step.
+pub(crate) fn single_step(step: Step) -> DroppedSteps {
+    DroppedSteps {
+        first_step: step,
+        last_step: step,
+    }
+}
+
+/// A non-fatal error marks the step only when the sink reports lost output.
+#[engine_test]
+pub fn dropped_step_on_explicit_report(engine: &dyn PipelineTestEngine) {
+    for dropped in [false, true] {
+        let (step, status) =
+            run_step_with_encoder(engine, "sink-commit", move |controller, endpoint_id| {
+                Box::new(NullEncoder {
+                    on_batch_end: Some(Box::new(move || {
+                        let controller = controller.upgrade().unwrap();
+                        if dropped {
+                            controller.output_batch_dropped(endpoint_id);
+                        }
+                        controller.output_transport_error(
+                            endpoint_id,
+                            "sink",
+                            false,
+                            anyhow!("commit failed"),
+                            Some("commit"),
+                        );
+                    })),
+                    ..Default::default()
+                })
+            });
+        assert_eq!(status.transport_errors.unwrap()[0].step, Some(step));
+        assert!(status.fatal_error.is_none());
+        if dropped {
+            assert_eq!(status.dropped_steps, [single_step(step)]);
+        } else {
+            assert!(status.dropped_steps.is_empty());
+        }
+    }
+}
+
+/// An error from the encoder marks the step of its batch.
+#[engine_test]
+pub fn dropped_step_on_encode_error(engine: &dyn PipelineTestEngine) {
+    let (step, status) = run_step_with_encoder(engine, "sink-encoder_error", |_, _| {
+        Box::new(NullEncoder {
+            encode_error: Some(anyhow!("encode failed")),
+            ..Default::default()
+        })
+    });
+    assert_eq!(status.encode_errors.unwrap()[0].step, Some(step));
+    assert_eq!(status.dropped_steps, [single_step(step)]);
+}
+
+/// A failed Debezium key write marks the step of its batch.
+#[engine_test]
+pub fn dropped_step_on_key_write_error(engine: &dyn PipelineTestEngine) {
+    let controller = dropped_steps_controller(engine, "sink-outprobe_push_key");
+    let config = serde_json::from_value(json!({
+        "stream": "test_output1", "transport": { "name": "null_output" },
+        "format": { "name": "json", "config": { "update_format": "debezium", "key_fields": ["id"] } }
+    })).unwrap();
+    controller
+        .add_output_endpoint(
+            "sink",
+            &config,
+            Box::new(FailFirstWrite {
+                callbacks: None,
+                written: Default::default(),
+            }),
+            None,
+        )
+        .unwrap();
+    let (step, status) = request_output_step(&controller);
+    assert_eq!(status.transport_errors.unwrap()[0].step, Some(step));
+    assert_eq!(status.dropped_steps, [single_step(step)]);
+    controller.stop().unwrap();
+}
+
+/// A failed commit to the local Delta log marks the step of its batch.
+#[cfg(feature = "with-deltalake")]
+#[engine_test]
+pub fn dropped_step_on_delta_commit_error(engine: &dyn PipelineTestEngine) {
+    let table = TempDir::new().unwrap();
+    let controller = dropped_steps_controller(engine, "sink-delta_batch_end");
+    let config = serde_json::from_value(json!({
+        "stream": "test_output1", "transport": { "name": "delta_table_output",
+        "config": { "uri": table.path(), "mode": "truncate", "max_retries": 0 } }
+    }))
+    .unwrap();
+    controller
+        .inner
+        .connect_output("sink", &config, None)
+        .unwrap();
+    // The writer can create data files. A file in place of the log directory prevents the commit.
+    let log = table.path().join("_delta_log");
+    std::fs::rename(&log, table.path().join("saved_log")).unwrap();
+    File::create_new(&log).unwrap();
+    let (step, status) = request_output_step(&controller);
+    assert!(status.fatal_error.is_none());
+    assert_eq!(status.transport_errors.unwrap()[0].step, Some(step));
+    assert_eq!(status.dropped_steps, [single_step(step)]);
+    controller.stop().unwrap();
+}
+
 /// The step of the token of a request whose output the endpoint dropped is in
 /// `dropped_steps`, and the step of a request whose output it wrote is not.
 #[engine_test]
 pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine) {
-    let controller = dropped_steps_controller(engine);
+    let controller = dropped_steps_controller(engine, "sink-test_write");
     let written = add_failing_sink(&controller, false, None);
     controller.start();
     let request = |name, ids| {
@@ -7391,7 +7548,7 @@ pub fn dropped_steps_identify_the_failed_request(engine: &dyn PipelineTestEngine
 /// in the flush.
 #[engine_test]
 pub fn dropped_buffer_flush_covers_both_requests(engine: &dyn PipelineTestEngine) {
-    let controller = dropped_steps_controller(engine);
+    let controller = dropped_steps_controller(engine, "sink-test_write");
     add_failing_sink(&controller, false, Some(2));
     controller.start();
 
@@ -7424,7 +7581,7 @@ pub fn dropped_buffer_flush_covers_both_requests(engine: &dyn PipelineTestEngine
 
 #[engine_test]
 pub fn dropped_flush_after_an_empty_transaction_step(engine: &dyn PipelineTestEngine) {
-    let controller = dropped_steps_controller(engine);
+    let controller = dropped_steps_controller(engine, "sink-test_write");
     let config = serde_json::from_value(json!({
         "stream": "test_output1", "transport": { "name": "null_output" }, "format": { "name": "csv" }
     })).unwrap();
@@ -7467,7 +7624,7 @@ pub fn dropped_flush_after_an_empty_transaction_step(engine: &dyn PipelineTestEn
 /// A dropped initial snapshot covers all the steps before it.
 #[engine_test]
 pub fn dropped_initial_snapshot_covers_an_earlier_request(engine: &dyn PipelineTestEngine) {
-    let controller = dropped_steps_controller(engine);
+    let controller = dropped_steps_controller(engine, "sink-test_write");
     controller.start();
     let first = ingress_rows(&controller, "first", 1..2);
     controller.request_step();

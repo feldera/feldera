@@ -169,6 +169,17 @@ mod validate;
 #[cfg(any(test, feature = "testing"))]
 pub mod test;
 
+/// Where the encoder of a new output endpoint comes from.
+enum OutputEndpointSource {
+    /// A transport endpoint, with the encoder of its format.
+    Transport(Box<dyn OutputEndpoint>),
+    /// An integrated connector, which the controller creates from the config.
+    Integrated,
+    /// An encoder that a test makes, in the shape of an integrated connector.
+    #[cfg(any(test, feature = "testing"))]
+    TestEncoder(Box<dyn FnOnce(EndpointId) -> Box<dyn Encoder>>),
+}
+
 /// The step a controller that has initiated `initiated` steps is feeding.
 ///
 /// [`CircuitThread::step`] stores `step + 1` before it collects input, so the
@@ -1242,7 +1253,7 @@ impl Controller {
         self.inner.add_output_endpoint(
             endpoint_name,
             endpoint_config,
-            Some(endpoint),
+            OutputEndpointSource::Transport(endpoint),
             initial_statistics,
             Arc::default(),
         )
@@ -9742,7 +9753,10 @@ impl ControllerInner {
         self.add_output_endpoint(
             endpoint_name,
             endpoint_config,
-            endpoint,
+            endpoint.map_or(
+                OutputEndpointSource::Integrated,
+                OutputEndpointSource::Transport,
+            ),
             initial_statistics,
             redactor,
         )
@@ -9829,7 +9843,7 @@ impl ControllerInner {
         self: &Arc<Self>,
         endpoint_name: &str,
         endpoint_config: &OutputEndpointConfig,
-        endpoint: Option<Box<dyn OutputEndpoint>>,
+        endpoint: OutputEndpointSource,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
         redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
@@ -9931,8 +9945,6 @@ impl ControllerInner {
         let endpoint_id = self.next_output_id.fetch_add(1, Ordering::AcqRel);
         let endpoint_name_str = endpoint_name.to_string();
 
-        let self_weak = Arc::downgrade(self);
-
         // `connector_definition_changed` is true when the endpoint's config or
         // associated relation changed across this checkpoint restart. It feeds
         // the integrated-sink lifecycle decision (re-truncate vs reopen), the
@@ -10003,10 +10015,10 @@ impl ControllerInner {
         }
         let guard = RemoveEndpointGuard::new(&self.status, endpoint_id);
 
-        let (encoder, command_handler) = if let Some(mut endpoint) = endpoint {
+        let transport_encoder = |mut endpoint: Box<dyn OutputEndpoint>| {
             endpoint
                 .connect(Arc::new(OutputCallbacks {
-                    controller: self_weak,
+                    controller: Arc::downgrade(self),
                     endpoint_id,
                     endpoint_name: endpoint_name_str,
                 }))
@@ -10102,9 +10114,9 @@ impl ControllerInner {
                 endpoint_config.connector_config.index.is_some(),
             )?;
 
-            (encoder, command_handler)
-        } else {
-            // `endpoint` is `None` - instantiate an integrated endpoint.
+            Ok((encoder, command_handler))
+        };
+        let integrated_encoder = || {
             if endpoint_config.connector_config.postprocessor.is_some() {
                 return Err(ControllerError::PostprocessorCreateError {
                     endpoint_name: endpoint_name.to_string(),
@@ -10132,7 +10144,7 @@ impl ControllerInner {
                 &resolved_connector_config,
                 &handles.key_schema,
                 &handles.value_schema,
-                self_weak,
+                Arc::downgrade(self),
                 self.shutdown_token().clone(),
                 continue_previous_state,
                 endpoint_config.connector_config.index.is_some(),
@@ -10142,7 +10154,14 @@ impl ControllerInner {
 
             let command_handler = endpoint.command_handler();
 
-            (endpoint.into_encoder(), command_handler)
+            Ok((endpoint.into_encoder(), command_handler))
+        };
+
+        let (encoder, command_handler) = match endpoint {
+            OutputEndpointSource::Transport(endpoint) => transport_encoder(endpoint)?,
+            OutputEndpointSource::Integrated => integrated_encoder()?,
+            #[cfg(any(test, feature = "testing"))]
+            OutputEndpointSource::TestEncoder(make_encoder) => (make_encoder(endpoint_id), None),
         };
 
         let parker = Parker::new();
@@ -10825,6 +10844,17 @@ impl ControllerInner {
             Arc::new(ControllerError::encode_error(endpoint_name, error)),
             tag,
         );
+    }
+
+    /// Records that the batch in the connector lost output, for `dropped_steps`.
+    ///
+    /// A connector calls this on the output thread when it gives up on all
+    /// or a part of the batch and reports the failure as not fatal. A call
+    /// from another thread, or with no batch in the connector, has no effect.
+    pub fn output_batch_dropped(&self, endpoint_id: EndpointId) {
+        if let Some(endpoint) = self.status.output_status().get(&endpoint_id) {
+            endpoint.record_batch_error(true);
+        }
     }
 
     /// Process an output transport error.
@@ -11810,14 +11840,8 @@ impl OutputProbe {
                 self.endpoint_name
             );
         } else {
-            if write_failed
-                && let Some(endpoint) = self
-                    .controller
-                    .status
-                    .output_status()
-                    .get(&self.endpoint_id)
-            {
-                endpoint.record_batch_error(true);
+            if write_failed {
+                self.controller.output_batch_dropped(self.endpoint_id);
             }
             self.controller.output_transport_error(
                 self.endpoint_id,
