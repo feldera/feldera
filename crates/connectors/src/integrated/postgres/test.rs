@@ -2217,6 +2217,10 @@ impl PoolerTest {
         let url = postgres_url();
         let mut pooler = FaultyPooler::start(&url);
         let table_name = unique_pg_name(name);
+        let mut uri = url::Url::parse(&pooler.url).unwrap();
+        uri.query_pairs_mut()
+            .append_pair("application_name", &table_name);
+        pooler.url = uri.into();
 
         let mut data: Vec<Value> = random_records(records);
         for (i, datum) in data.iter_mut().enumerate() {
@@ -2695,8 +2699,8 @@ pub fn zero_max_retries_drops_the_batch_at_the_first_failure(engine: &dyn Pipeli
 /// session, must be waited out as one that sends FATAL.
 ///
 /// PgBouncer did this before 1.16. The error is a connection error (class
-/// 08), so the session did not stay open, and the failed statement to
-/// prepare must not use the only new attempt that `max_retries` allows.
+/// 08), so the session did not stay open. The batch must arrive when the
+/// pooler can reach its server again, with `max_retries: 1`.
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn old_pooler_without_a_server_does_not_lose_the_batch(engine: &dyn PipelineTestEngine) {
     let test = PoolerTest::with_max_retries(engine, "test_pg_pooler_old", 100, 1);
@@ -2730,6 +2734,62 @@ pub fn refused_login_does_not_use_the_attempts(engine: &dyn PipelineTestEngine) 
 
     // The error of a failed login has the message, not the SQLSTATE.
     test.assert_batch_arrived("too many clients");
+}
+
+/// Sends 2 more rows through a second input, and checks that they are in
+/// the table.
+fn write_second_batch(test: &mut PoolerTest) {
+    let rows = [default_record(10000), default_record(10001)];
+    let file = write_records_to_temp_file(&rows);
+    let config = pg_output_test_config(file.path(), &test.pooler.url, &test.table.name, 1, None);
+    test.controller
+        .connect_input("second", &config.inputs["ins"], None)
+        .unwrap();
+    wait(
+        || pg_total_processed_input_records(&test.controller) >= (test.records + rows.len()) as u64,
+        60_000,
+    )
+    .expect("second batch did not finish");
+    let written: Vec<_> = records_of(test.table.query())
+        .into_iter()
+        .filter(|row| bigint(row) >= 10000)
+        .collect();
+    assert!(
+        same_rows(&written, &rows),
+        "second batch in PostgreSQL: {written:?}"
+    );
+}
+
+/// With `max_retries: 0`, a session that is lost drops its batch. The next
+/// batch must connect again and be written: a transaction that does not
+/// start on the dead session uses no attempt.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn zero_retries_recovers_after_a_dropped_batch(engine: &dyn PipelineTestEngine) {
+    let mut test = PoolerTest::with_max_retries(engine, "test_pg_drop_then_write", 3000, 0);
+    test.pooler.set_fault(PoolerFault::ServerCrash);
+    test.controller.start();
+    wait(|| test.batch_processed(), 60_000).expect("first batch did not finish");
+    assert!(test.saw_error("after 1 attempt", Some("pg_batch_end")));
+    assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
+    write_second_batch(&mut test);
+    test.controller.stop().unwrap();
+}
+
+/// With `max_retries: 0`, a session that ended while the connector was idle
+/// does not drop the next batch.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn zero_retries_recovers_after_an_idle_disconnect(engine: &dyn PipelineTestEngine) {
+    let mut test = PoolerTest::with_max_retries(engine, "test_pg_idle_then_write", 1, 0);
+    test.controller.start();
+    wait(|| test.batch_processed(), 60_000).expect("first batch did not finish");
+    assert_eq!(pg_row_count(&test.url, &test.table.name), 1);
+    let killed = test.table.client.query_one(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'",
+        &[&test.table.name],
+    ).unwrap().get::<_, bool>(0);
+    assert!(killed, "the idle session did not end");
+    write_second_batch(&mut test);
+    test.controller.stop().unwrap();
 }
 
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]

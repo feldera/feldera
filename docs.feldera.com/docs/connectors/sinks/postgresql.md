@@ -157,13 +157,14 @@ or its rows.
 | A connection pooler, such as PgBouncer, reports an error and ends the session. An example is a pooler that cannot log in to the server. | The same. |
 | The server cannot write through this session. An example is a session that a pooler holds on the old primary after a failover (SQLSTATE `25006`). | Opens a new connection and writes the batch again. From the third attempt, waits before each attempt: 1 second, then 1 second more each time, to a maximum of 60 seconds. |
 | The server cancels a statement, cannot get a lock in time, has a deadlock or a serialization failure, has no disk space or memory, or reports a system error or an internal error (SQLSTATE `55P03` and classes `40`, `53`, `57`, `58`, `XX`). | The same. This also applies when the server answers and does not prepare the statements of the connector after a new connection. |
-| `max_retries` is set, and the same batch fails `max_retries` + 1 times for one of the causes above. | Reports an error and drops the batch. Without `max_retries`, the connector writes the batch again until it succeeds. |
+| A worker fails to write the same batch in `max_retries` + 1 attempts. | Reports an error and drops the batch. Without `max_retries`, the connector writes the batch again until it succeeds. |
 | The server rejects the credentials, or the database does not exist. | Reports an error and drops the batch. |
 | The server rejects a statement, for example because of a constraint. | Reports an error and drops the batch. A new connection cannot correct this failure. |
 
-The wait for a connection has no limit: the thread waits for as long as the
-server or the pooler is not available. `max_retries` limits only the attempts
-to write a batch through a connection that opens.
+The wait for a connection has no limit. A failed login or a failed `BEGIN`
+uses no attempt. After a transaction starts, a temporary failure during a write
+or commit uses one attempt. A temporary prepare error after a reconnect also
+uses one attempt if the server keeps the session open.
 
 While a thread cannot write, the connector reports itself as unhealthy in its
 [status](/api/get-output-status), with the cause. When it drops a batch, it
