@@ -92,7 +92,7 @@ pub fn order_columns(batch: RecordBatch, fields: &[Field]) -> (RecordBatch, Opti
             POSITIONAL_FIELDS_TOKEN.clone(),
         );
         let flags = absent.iter().map(|absent| if *absent { '1' } else { '0' });
-        metadata.insert(ABSENT_COLUMNS.to_string(), flags.collect());
+        metadata.insert(ABSENT_COLUMNS.to_string(), flags.collect::<String>());
         let schema = Arc::new(Schema::new_with_metadata(arrow_fields, metadata));
         let options = RecordBatchOptions::new().with_row_count(Some(len));
         RecordBatch::try_new_with_options(schema, columns, &options).map_err(|e| e.to_string())
@@ -422,7 +422,7 @@ mod test {
     #[test]
     fn no_absent_column() {
         let batch = batch(vec![("a", ints(&[1]))]);
-        let metadata = [(ABSENT_COLUMNS.to_string(), "1".to_string())].into();
+        let metadata = [(ABSENT_COLUMNS, "1")];
         let schema = batch.schema().as_ref().clone().with_metadata(metadata);
         let batch = batch.with_schema(Arc::new(schema)).unwrap();
         assert_eq!(absent_columns(batch.schema_ref()), None);
@@ -468,7 +468,7 @@ mod test {
     fn mark_from_outside() {
         let marked = |columns| {
             let batch = batch(columns);
-            let metadata = [(POSITIONAL_FIELDS.to_string(), "true".to_string())].into();
+            let metadata = [(POSITIONAL_FIELDS, "true")];
             let schema = batch.schema().as_ref().clone().with_metadata(metadata);
             batch.with_schema(Arc::new(schema)).unwrap()
         };

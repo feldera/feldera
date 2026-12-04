@@ -16,13 +16,14 @@ use arrow::array::{
     Array, ArrayRef, LargeListArray, ListArray, MapArray, StructArray, new_null_array,
 };
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use async_stream::try_stream;
 use bytes::Bytes;
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::common::DataFusionError;
+use datafusion::datasource::physical_plan::parquet::Int96Coercer;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -32,7 +33,7 @@ use delta_kernel::actions::deletion_vector::{
 };
 use delta_kernel::object_store::{GetOptions, GetRange, ObjectStoreExt};
 use delta_kernel::{
-    DeltaResult as DeltaKernelResult, Error as DeltaKernelError, FileMeta, FileSlice,
+    FileMeta, FileSlice, KernelError as DeltaKernelError, KernelResult as DeltaKernelResult,
     StorageHandler,
 };
 use deltalake::kernel::{DeletionVectorDescriptor, StorageType};
@@ -157,18 +158,19 @@ impl MetadataSuffixFetch for &mut ObjectStoreReader {
 /// Convert the delta-rs descriptor into its `delta_kernel` equivalent, which
 /// owns the decoding logic. The fields are identical; only the storage-type
 /// enum differs.
-fn to_kernel_descriptor(dv: &DeletionVectorDescriptor) -> KernelDvDescriptor {
-    KernelDvDescriptor {
+fn to_kernel_descriptor(dv: &DeletionVectorDescriptor) -> AnyResult<KernelDvDescriptor> {
+    Ok(KernelDvDescriptor {
         storage_type: match dv.storage_type {
             StorageType::UuidRelativePath => DeletionVectorStorageType::PersistedRelative,
             StorageType::Inline => DeletionVectorStorageType::Inline,
             StorageType::AbsolutePath => DeletionVectorStorageType::PersistedAbsolute,
+            other => anyhow::bail!("unknown deletion vector storage type '{other}'"),
         },
         path_or_inline_dv: dv.path_or_inline_dv.clone(),
         offset: dv.offset,
         size_in_bytes: dv.size_in_bytes,
         cardinality: dv.cardinality,
-    }
+    })
 }
 
 /// A [`StorageHandler`] that answers a repeated read from memory.
@@ -215,7 +217,7 @@ impl StorageHandler for CachedReads {
     fn read_files(
         &self,
         files: Vec<FileSlice>,
-    ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<Bytes>>>> {
+    ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<Bytes>> + Send>> {
         let mut answers: Vec<Option<Bytes>> = Vec::with_capacity(files.len());
         let mut missing = Vec::new();
         {
@@ -267,7 +269,7 @@ impl StorageHandler for CachedReads {
     fn list_from(
         &self,
         path: &Url,
-    ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<FileMeta>>>> {
+    ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<FileMeta>> + Send>> {
         self.inner.list_from(path)
     }
 
@@ -309,7 +311,7 @@ pub(crate) async fn read_deletion_vector_with(
     if !table_root.path().ends_with('/') {
         table_root.set_path(&format!("{}/", table_root.path()));
     }
-    let kernel_dv = to_kernel_descriptor(dv);
+    let kernel_dv = to_kernel_descriptor(dv)?;
     // Displays as the spec string: "u", "i", or "p".
     let storage_str = dv.storage_type.to_string();
     // An inline DV stores the whole bitmap here; truncate for error messages.
@@ -836,6 +838,11 @@ impl PartitionStream for MaskedParquetPartition {
                     .await
                     .map_err(|e| DataFusionError::External(
                         format!("failed to open Parquet file '{path}': {e}").into()))?;
+                // INT96 as microseconds, like `delta_parquet_format`; nanoseconds wrap 9999-12-31 to 1816.
+                let file_schema = Int96Coercer::new(
+                        probe.parquet_schema(), probe.schema(), &TimeUnit::Microsecond)
+                    .coerce()
+                    .unwrap_or_else(|| probe.schema().as_ref().clone());
                 // Decode string and binary columns straight into view arrays, the
                 // same types `physical_read_schema` declares. Without this the
                 // decoder builds 32-bit-offset arrays, which cap one batch at 2 GiB
@@ -844,7 +851,7 @@ impl PartitionStream for MaskedParquetPartition {
                 let metadata = ArrowReaderMetadata::try_new(
                         Arc::clone(probe.metadata()),
                         ArrowReaderOptions::new()
-                            .with_schema(Arc::clone(ReadSchema::new(probe.schema()).schema())))
+                            .with_schema(Arc::clone(ReadSchema::new(&file_schema).schema())))
                     .map_err(|e| DataFusionError::External(
                         format!("failed to read Parquet file '{path}' as view types: {e}").into()))?;
                 // `num_rows()` is `i64` because Parquet's metadata is signed
@@ -1466,7 +1473,7 @@ mod tests {
                 size_in_bytes: 34,
                 cardinality: 2,
             };
-            let kernel = to_kernel_descriptor(&dv);
+            let kernel = to_kernel_descriptor(&dv).unwrap();
 
             assert_eq!(kernel.storage_type, expected);
             assert_eq!(kernel.path_or_inline_dv, dv.path_or_inline_dv);
@@ -1635,6 +1642,58 @@ mod tests {
             got, expected,
             "every file must lose exactly its own first row"
         );
+    }
+
+    /// Spark's INT96 9999-12-31 reads as in the snapshot and the listing read, not wrapped to 1816.
+    #[tokio::test]
+    async fn int96_past_2262_reads_in_microseconds() {
+        let dir = TempDir::new().unwrap();
+        // From delta-rs crates/test/tests/data/table_with_edge_timestamps (Spark, INT96).
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/spark_int96_9999_12_31.parquet"
+            ),
+            dir.path().join("part-0.parquet"),
+        )
+        .unwrap();
+        let ts = ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let declared = ReadSchema::new(&ArrowSchema::new(vec![ArrowField::new(
+            "BIG_DATE", ts, true,
+        )]));
+        let store = unloaded_table(dir.path()).log_store().object_store();
+        let provider = filtered_parquet_table(
+            store,
+            vec![MaskedFile {
+                path: Path::from("part-0.parquet"),
+                bitmap: RoaringTreemap::new(),
+            }],
+            declared,
+            ReadMode::NotInBitmap,
+            1,
+        )
+        .await
+        .unwrap();
+        let batches = SessionContext::new()
+            .read_table(provider)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        let big_date = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .unwrap()
+            .value(0);
+        let expected = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        assert_eq!(big_date, expected);
     }
 
     /// One change data file read whole through the object store using [`filtered_parquet_table`]:
@@ -2358,7 +2417,7 @@ mod cached_reads_test {
         fn read_files(
             &self,
             files: Vec<FileSlice>,
-        ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<Bytes>>>> {
+        ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<Bytes>> + Send>> {
             let mut asked = self.asked.lock().unwrap();
             let answers: Vec<Bytes> = files
                 .iter()
@@ -2375,7 +2434,8 @@ mod cached_reads_test {
         fn list_from(
             &self,
             _path: &Url,
-        ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<FileMeta>>>> {
+        ) -> DeltaKernelResult<Box<dyn Iterator<Item = DeltaKernelResult<FileMeta>> + Send>>
+        {
             unimplemented!("not used by these tests")
         }
         fn copy_atomic(&self, _src: &Url, _dest: &Url) -> DeltaKernelResult<()> {

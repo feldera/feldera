@@ -59,6 +59,7 @@ use deltalake::datafusion::dataframe::DataFrame;
 use deltalake::datafusion::execution::context::SQLOptions;
 use deltalake::datafusion::logical_expr::{ExprSchemable, SortExpr};
 use deltalake::datafusion::prelude::{Expr, SessionConfig, SessionContext, cast, ident, lit};
+use deltalake::datafusion::sql::sqlparser::ast::OrderBySort;
 use deltalake::datafusion::sql::sqlparser::dialect::GenericDialect;
 use deltalake::datafusion::sql::sqlparser::parser::Parser;
 use deltalake::datafusion::sql::sqlparser::tokenizer::Token;
@@ -377,6 +378,13 @@ fn plan_listing_without_statistics(cfg: SessionConfig) -> SessionConfig {
     cfg.set_bool("datafusion.execution.collect_statistics", false)
 }
 
+/// INT96 as microseconds, as delta-rs scans do since 58b1957d; nanoseconds wrap 9999-12-31 to 1816.
+fn delta_parquet_format() -> ParquetFormat {
+    ParquetFormat::default().with_coerce_int96(Some(
+        deltalake::datafusion::common::parquet_config::DFTimeUnit::Microsecond,
+    ))
+}
+
 /// Refuse a table that may shred VARIANT values: delta-rs reads only the unshredded part and drops
 /// the shredded fields without an error.
 fn check_no_variant_shredding(
@@ -425,14 +433,30 @@ fn refuse_variant_shredding(
 ///   configurations (see <https://github.com/delta-io/delta-rs/issues/3768>),
 ///   surfacing as a timeout on our end.
 ///
-/// - "No files in log segment": S3-interop layers (observed against GCS)
-///   occasionally answer the delta kernel's version-scoped `start-after`
-///   listing of `_delta_log` with zero files even though the commits are
-///   actually present -- a real but wrong response to that one request, not
-///   a genuinely missing or corrupted table.
+/// - "No table version found" (kernel `EmptyLog`): S3-interop layers (observed
+///   against GCS) occasionally answer the delta kernel's version-scoped
+///   `start-after` listing of `_delta_log` with zero files even though the
+///   commits are actually present -- a real but wrong response to that one
+///   request, not a genuinely missing or corrupted table.
 fn is_retryable_delta_load_error(e: &DeltaTableError) -> bool {
     let debug = format!("{:?}", e);
-    debug.to_ascii_lowercase().contains("timeout") || debug.contains("No files in log segment")
+    debug.to_ascii_lowercase().contains("timeout") || debug.contains("No table version found")
+}
+
+/// Explains a load that failed because the table is catalog-managed and no catalog supplied its commits.
+/// Kernel uses the same variant for a catalog version set on an unmanaged table, so match the text.
+fn catalog_managed_load_hint(e: &DeltaTableError) -> &'static str {
+    match e {
+        DeltaTableError::KernelError(delta_kernel::Error::Kernel(
+            delta_kernel::KernelError::MaxCatalogVersion(msg),
+        )) if msg.starts_with("Max catalog version is required") => {
+            ". The table is catalog-managed (the 'catalogManaged' table feature), so its latest \
+             commits are in its catalog. The connector reads them only through a 'uc://' URI \
+             with 'unity_access_token' or 'databricks_token'; with a storage path or other \
+             Unity Catalog credentials, it cannot open the table."
+        }
+        _ => "",
+    }
 }
 
 /// A deletion vector is only in effect when it flags at least one row.
@@ -556,7 +580,7 @@ impl TableProvider for CheckedListingTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -897,7 +921,14 @@ pub(super) fn parse_cdc_order_by(df: &DataFrame, order_by: &str) -> AnyResult<Ve
             // ASC, and missing NULLS follows nulls_max (last for ASC).
             // - https://datafusion.apache.org/user-guide/sql/select.html#order-by-clause
             // - https://datafusion.apache.org/user-guide/configs.html
-            let asc = order_expr.options.asc.unwrap_or(true);
+            let asc = match &order_expr.options.sort {
+                Some(OrderBySort::Asc) | None => true,
+                Some(OrderBySort::Desc) => false,
+                // sqlparser added USING, which `GenericDialect` never parses here; the match must cover it.
+                Some(OrderBySort::Using(op)) => bail!(
+                    "invalid 'cdc_order_by' expression '{order_by}': ORDER BY USING is not supported: {op}"
+                ),
+            };
             let nulls_first = order_expr.options.nulls_first.unwrap_or(!asc);
             Ok(key.sort(asc, nulls_first))
         })
@@ -3437,13 +3468,14 @@ impl DeltaTableInputEndpointInner {
 
                             sleep(Duration::from_millis(backoff_ms)).await;
                         } else {
+                            let message = table_error_text(
+                                "error opening delta table",
+                                &self.config.uri,
+                                &format!("{e:?}"),
+                            ) + catalog_managed_load_hint(&e);
                             return Err(ControllerError::invalid_transport_configuration(
                                 &self.endpoint_name,
-                                &table_error_text(
-                                    "error opening delta table",
-                                    &self.config.uri,
-                                    &format!("{e:?}"),
-                                ),
+                                &message,
                             ));
                         }
                     }
@@ -5348,7 +5380,7 @@ impl DeltaTableInputEndpointInner {
         // call, it would keep only names that end in the format's extension,
         // "parquet".
         let listing_options =
-            ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension("");
+            ListingOptions::new(Arc::new(delta_parquet_format())).with_file_extension("");
 
         let mut table_config = ListingTableConfig::new_with_multi_paths(urls)
             .with_listing_options(listing_options)
@@ -5788,6 +5820,47 @@ async fn wait_running(receiver: &mut Receiver<PipelineState>) {
     let _ = receiver
         .wait_for(|state| state == &PipelineState::Running)
         .await;
+}
+
+#[cfg(test)]
+mod retryable_load_error_tests {
+    use super::{catalog_managed_load_hint, is_retryable_delta_load_error};
+
+    /// An empty `_delta_log` listing, as GCS sometimes returns, is retried.
+    #[tokio::test]
+    async fn empty_log_listing_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("_delta_log")).unwrap();
+        let empty = deltalake::open_table(url::Url::from_directory_path(dir.path()).unwrap())
+            .await
+            .unwrap_err();
+
+        assert!(is_retryable_delta_load_error(&empty), "{empty:?}");
+    }
+
+    /// A catalog-managed table opened without its catalog fails at once and says why.
+    #[tokio::test]
+    async fn catalog_managed_table_without_its_catalog_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        super::super::merge::test::create_catalog_managed_table(dir.path()).await;
+        let error = deltalake::open_table(url::Url::from_directory_path(dir.path()).unwrap())
+            .await
+            .unwrap_err();
+
+        assert!(!is_retryable_delta_load_error(&error), "{error:?}");
+        assert!(
+            catalog_managed_load_hint(&error).contains("'catalogManaged'"),
+            "{error:?}"
+        );
+
+        // The same variant for an unmanaged table must not claim it is catalog-managed.
+        let unmanaged = deltalake::DeltaTableError::KernelError(delta_kernel::Error::Kernel(
+            delta_kernel::KernelError::MaxCatalogVersion(
+                "Max catalog version 3 must not be set for a non-catalog-managed table".into(),
+            ),
+        ));
+        assert_eq!(catalog_managed_load_hint(&unmanaged), "");
+    }
 }
 
 #[cfg(test)]
@@ -7313,6 +7386,80 @@ mod read_schema_tests {
                 "schema_force_view_types={force_view_types} must not change a supplied schema"
             );
         }
+    }
+
+    /// Follow and CDC read Spark's INT96 timestamps as the snapshot does since delta-rs
+    /// 58b1957d: in microseconds, so 9999-12-31 does not wrap to 1816.
+    #[tokio::test]
+    async fn int96_past_2262_reads_as_in_the_snapshot() {
+        use crate::test::MockInputConsumer;
+        use deltalake::kernel::{DataType as KernelDataType, PrimitiveType, StructField};
+        use feldera_types::program_schema::{ColumnType, Field, Relation, SqlIdentifier};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table = deltalake::operations::create::CreateBuilder::new()
+            .with_location(dir.path().to_str().unwrap())
+            .with_columns(vec![StructField::new(
+                "BIG_DATE",
+                KernelDataType::Primitive(PrimitiveType::Timestamp),
+                true,
+            )])
+            .await
+            .unwrap();
+        // From delta-rs crates/test/tests/data/table_with_edge_timestamps (Spark, INT96).
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/spark_int96_9999_12_31.parquet"
+            ),
+            dir.path().join("spark.parquet"),
+        )
+        .unwrap();
+
+        let endpoint = DeltaTableInputEndpointInner::new(
+            "test_endpoint",
+            serde_json::from_value(json!({"uri": "/tmp/unused", "mode": "follow"})).unwrap(),
+            SessionContext::new(),
+            Box::new(MockInputConsumer::new()),
+            Relation::new(
+                SqlIdentifier::new("t", false),
+                vec![Field::new(
+                    SqlIdentifier::new("BIG_DATE", true),
+                    ColumnType::timestamp(true),
+                )],
+                false,
+                BTreeMap::new(),
+            ),
+            None,
+            None,
+        );
+        *endpoint.schema_table.lock().unwrap() = Some(Arc::new(table.clone()));
+        let file = CdcFile {
+            path: "spark.parquet",
+            partition_values: None,
+            deletion_vector: None,
+        };
+        let batches = endpoint
+            .files_dataframe(&table, &[file], "test")
+            .await
+            .unwrap()
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        let big_date = batches[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
+            .value(0);
+        let expected = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        assert_eq!(big_date, expected);
     }
 }
 

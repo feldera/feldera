@@ -2,7 +2,7 @@
 //!
 //! The hosts of a distributed connector divide the snapshot's file scan tasks
 //! among themselves.  [IcebergShareTableProvider] reads the same snapshot as
-//! [IcebergStaticTableProvider](iceberg_datafusion::IcebergStaticTableProvider),
+//! [IcebergTableProvider](iceberg_datafusion::IcebergTableProvider),
 //! but plans the scan's tasks, sorts them, and reads only the ones that this
 //! host's [InputShard] owns.  A task carries the delete files that apply to its
 //! data file, so dividing tasks divides the snapshot's rows exactly.
@@ -28,7 +28,7 @@ use datafusion::prelude::Expr;
 use feldera_types::coordination::InputShard;
 use futures_util::stream::BoxStream;
 use futures_util::{stream, StreamExt, TryStreamExt};
-use iceberg::arrow::ArrowReaderBuilder;
+use iceberg::arrow::{ArrowReaderBuilder, ArrowReaderOptions};
 use iceberg::expr::Predicate;
 use iceberg::scan::FileScanTask;
 use iceberg::table::Table;
@@ -124,7 +124,7 @@ impl TableProvider for IcebergShareTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -233,7 +233,11 @@ impl IcebergShareScan {
 
         let runtime = Runtime::try_current().map_err(external)?;
         let reader = ArrowReaderBuilder::new(table.file_io().clone(), runtime)
-            .with_row_group_filtering_enabled(true)
+            .with_options(
+                ArrowReaderOptions::builder()
+                    .with_row_group_filtering_enabled(true)
+                    .build(),
+            )
             .build();
         let stream = reader
             .read(stream::iter(tasks.into_iter().map(Ok)).boxed())
