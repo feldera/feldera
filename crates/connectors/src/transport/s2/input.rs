@@ -1,3 +1,4 @@
+use super::{diagnostic, log_diagnostic};
 use crate::{
     InputConsumer, InputEndpoint, InputReader, Parser, TransportInputEndpoint,
     transport::{InputQueue, InputReaderCommand},
@@ -11,6 +12,7 @@ use feldera_storage::tokio::TOKIO;
 use feldera_types::{
     config::FtModel,
     program_schema::Relation,
+    secret_redaction::SecretRedactor,
     transport::s2::{S2InputConfig, S2StartFrom},
 };
 use futures::{Stream, StreamExt};
@@ -72,14 +74,21 @@ impl S2CheckpointMetadata {
     }
 }
 
+#[derive(Clone)]
 pub struct S2InputEndpoint {
+    display_basin: String,
+    display_stream: String,
     config: Arc<S2InputConfig>,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl S2InputEndpoint {
-    pub fn new(config: S2InputConfig) -> Result<Self, AnyError> {
+    pub fn new(config: S2InputConfig, redactor: Arc<SecretRedactor>) -> Result<Self, AnyError> {
         Ok(Self {
+            display_basin: redactor.redact(&config.basin).into_owned(),
+            display_stream: redactor.redact(&config.stream).into_owned(),
             config: Arc::new(config),
+            redactor,
         })
     }
 }
@@ -98,15 +107,15 @@ impl TransportInputEndpoint for S2InputEndpoint {
         schema: Relation,
         resume_info: Option<JsonValue>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        let resume_info = S2CheckpointMetadata::from_resume_info(resume_info)?;
-        info!("Resume info: {:?}", resume_info);
-        Ok(Box::new(S2Reader::new(
-            self.config.clone(),
+        let reader = S2Reader::new(
+            self.clone(),
             resume_info,
             consumer,
             parser,
             &schema.name.name(),
-        )?))
+        )
+        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        Ok(Box::new(reader))
     }
 }
 
@@ -380,17 +389,21 @@ struct S2Reader {
 
 impl S2Reader {
     fn new(
-        config: Arc<S2InputConfig>,
-        resume_info: S2CheckpointMetadata,
+        endpoint: S2InputEndpoint,
+        resume_info: Option<JsonValue>,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         table_name: &str,
     ) -> AnyResult<Self> {
+        let resume_info = S2CheckpointMetadata::from_resume_info(resume_info)?;
+        info!("Resume info: {:?}", resume_info);
+        let config = &endpoint.config;
+        let redactor = endpoint.redactor.clone();
         let span = info_span!(
             "s2_input",
             table = %table_name,
-            basin = %config.basin,
-            stream = %config.stream,
+            basin = %endpoint.display_basin,
+            stream = %endpoint.display_stream,
         );
         let (command_sender, command_receiver) = unbounded_channel();
 
@@ -427,7 +440,11 @@ impl S2Reader {
                 .instrument(span.clone()),
             )
             .map_err(|e| {
-                error!(basin = %config.basin, stream = %config.stream, "S2 init failed: {e:#}");
+                error!(
+                    basin = %endpoint.display_basin,
+                    stream = %endpoint.display_stream,
+                    "S2 init failed: {}", log_diagnostic(&e, &redactor)
+                );
                 e.context(format!(
                     "S2 initialization failed for stream '{}' in basin '{}'",
                     config.stream, config.basin,
@@ -437,7 +454,7 @@ impl S2Reader {
         let consumer_clone = consumer.clone();
         TOKIO.spawn(async move {
             Self::worker_task(
-                config,
+                endpoint,
                 resume_info,
                 Arc::new(s2_stream),
                 consumer_clone,
@@ -446,14 +463,16 @@ impl S2Reader {
             )
             .instrument(span)
             .await
-            .unwrap_or_else(|e| consumer.error(true, e, Some("s2-input")));
+            .unwrap_or_else(|e| {
+                consumer.report_diagnostic(true, diagnostic(e, &redactor), Some("s2-input"))
+            });
         });
 
         Ok(Self { command_sender })
     }
 
     async fn worker_task(
-        config: Arc<S2InputConfig>,
+        endpoint: S2InputEndpoint,
         resume_info: S2CheckpointMetadata,
         s2_stream: Arc<dyn S2StreamClient>,
         consumer: Box<dyn InputConsumer>,
@@ -461,7 +480,7 @@ impl S2Reader {
         command_receiver: UnboundedReceiver<InputReaderCommand>,
     ) -> Result<(), AnyError> {
         Self::worker_task_with_backoff(
-            config,
+            endpoint,
             resume_info,
             s2_stream,
             consumer,
@@ -473,7 +492,7 @@ impl S2Reader {
     }
 
     async fn worker_task_with_backoff(
-        config: Arc<S2InputConfig>,
+        endpoint: S2InputEndpoint,
         resume_info: S2CheckpointMetadata,
         s2_stream: Arc<dyn S2StreamClient>,
         consumer: Box<dyn InputConsumer>,
@@ -481,6 +500,8 @@ impl S2Reader {
         command_receiver: UnboundedReceiver<InputReaderCommand>,
         backoff_config: BackoffConfig,
     ) -> Result<(), AnyError> {
+        let config = &endpoint.config;
+        let redactor = &endpoint.redactor;
         let live_shared = Arc::new(LiveReaderShared::new(
             resume_info.position_resolved,
             resume_info.seq_num_range.end,
@@ -502,6 +523,7 @@ impl S2Reader {
                 &mut command_receiver,
                 &metadata,
                 backoff_config,
+                redactor,
             )
             .await?
             {
@@ -546,7 +568,7 @@ impl S2Reader {
                         InputReaderCommand::Pause => {}
                         InputReaderCommand::Extend => {
                             drain_reader_errors(&mut reader_error_receiver);
-                            match resolve_tail(s2_stream.clone(), &live_shared, &config).await {
+                            match resolve_tail(s2_stream.clone(), &live_shared, config).await {
                                 Ok(()) => {
                                     canceller = Some(spawn_live_reader(
                                         s2_stream.clone(),
@@ -562,6 +584,7 @@ impl S2Reader {
                                     apply_start_error(
                                         e,
                                         consumer.as_ref(),
+                                        redactor,
                                         &mut state,
                                         &mut backoff,
                                         &mut next_retry_at,
@@ -600,17 +623,18 @@ impl S2Reader {
                             } else {
                                 errors.into_iter().next().expect("non-empty")
                             };
+                            let diagnostic = diagnostic(error.error, redactor);
                             match error.kind {
                                 S2ErrorKind::Retryable => {
                                     if error.made_progress {
                                         backoff.reset();
                                     }
-                                    consumer.error(false, error.error, Some("s2-input"));
+                                    consumer.report_diagnostic(false, diagnostic, Some("s2-input"));
                                     next_retry_at = Some(backoff.next_deadline());
                                     state = ReaderLifecycleState::ErrorRetrying;
                                 }
                                 S2ErrorKind::Fatal => {
-                                    consumer.error(true, error.error, Some("s2-input"));
+                                    consumer.report_diagnostic(true, diagnostic, Some("s2-input"));
                                     state = ReaderLifecycleState::Stopped;
                                 }
                             }
@@ -667,7 +691,7 @@ impl S2Reader {
                         _ = sleep_until(*retry_at) => {
                             next_retry_at = None;
                             drain_reader_errors(&mut reader_error_receiver);
-                            match resolve_tail(s2_stream.clone(), &live_shared, &config).await {
+                            match resolve_tail(s2_stream.clone(), &live_shared, config).await {
                                 Ok(()) => {
                                     canceller = Some(spawn_live_reader(
                                         s2_stream.clone(),
@@ -683,6 +707,7 @@ impl S2Reader {
                                     apply_start_error(
                                         e,
                                         consumer.as_ref(),
+                                        redactor,
                                         &mut state,
                                         &mut backoff,
                                         &mut next_retry_at,
@@ -781,18 +806,20 @@ async fn resolve_tail(
 fn apply_start_error(
     error: ClassifiedError,
     consumer: &dyn InputConsumer,
+    redactor: &SecretRedactor,
     state: &mut ReaderLifecycleState,
     backoff: &mut BackoffState,
     next_retry_at: &mut Option<Instant>,
 ) {
+    let diagnostic = diagnostic(error.error, redactor);
     match error.kind {
         S2ErrorKind::Retryable => {
-            consumer.error(false, error.error, Some("s2-input"));
+            consumer.report_diagnostic(false, diagnostic, Some("s2-input"));
             *next_retry_at = Some(backoff.next_deadline());
             *state = ReaderLifecycleState::ErrorRetrying;
         }
         S2ErrorKind::Fatal => {
-            consumer.error(true, error.error, Some("s2-input"));
+            consumer.report_diagnostic(true, diagnostic, Some("s2-input"));
             *state = ReaderLifecycleState::Stopped;
         }
     }
@@ -922,6 +949,7 @@ async fn replay_checkpoint(
     command_receiver: &mut InputCommandReceiver<S2CheckpointMetadata, ()>,
     metadata: &S2CheckpointMetadata,
     backoff_config: BackoffConfig,
+    redactor: &SecretRedactor,
 ) -> Result<ReplayOutcome, AnyError> {
     let first = metadata.seq_num_range.start;
     let end = metadata.seq_num_range.end;
@@ -946,7 +974,11 @@ async fn replay_checkpoint(
                 );
                 match classified.kind {
                     S2ErrorKind::Retryable => {
-                        consumer.error(false, classified.error, Some("s2-input"));
+                        consumer.report_diagnostic(
+                            false,
+                            diagnostic(classified.error, redactor),
+                            Some("s2-input"),
+                        );
                         if wait_replay_backoff(&mut backoff, command_receiver).await?
                             == ReplayOutcome::Disconnected
                         {
@@ -975,7 +1007,9 @@ async fn replay_checkpoint(
                         consumer.parse_errors(errors);
                         if let Some(mut buffer) = buffer {
                             buffer.hash(&mut hasher);
-                            consumer.check_flush(buffer.flush());
+                            if let Err(e) = buffer.flush() {
+                                consumer.report_diagnostic(true, diagnostic(e, redactor), None);
+                            }
                         }
                         let amt = BufferSize {
                             records: 1,
@@ -997,7 +1031,11 @@ async fn replay_checkpoint(
                     );
                     match classified.kind {
                         S2ErrorKind::Retryable => {
-                            consumer.error(false, classified.error, Some("s2-input"));
+                            consumer.report_diagnostic(
+                                false,
+                                diagnostic(classified.error, redactor),
+                                Some("s2-input"),
+                            );
                             if wait_replay_backoff(&mut backoff, command_receiver).await?
                                 == ReplayOutcome::Disconnected
                             {

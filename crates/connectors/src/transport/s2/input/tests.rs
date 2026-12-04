@@ -2,6 +2,7 @@ use super::*;
 use crate::format::{InputBuffer, Splitter};
 use feldera_adapterlib::ConnectorMetadata;
 use feldera_adapterlib::catalog::StagedBuffers;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::ParseError;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
@@ -11,6 +12,68 @@ use s2_sdk::types::{FencingToken, ValidationError};
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 use tokio::time::{Duration, timeout};
+
+/// The input reports the endpoint reference when the SDK rejects the endpoint scheme.
+#[test]
+fn open_redacts_basin_on_invalid_endpoint() {
+    let value = "private-input-basin";
+    let reference = "${secret:kubernetes:s2-input/basin}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, value);
+    let mut config = basic_config(S2StartFrom::Beginning);
+    config.basin = value.to_string();
+    config.endpoint = Some("bad scheme://localhost".to_string());
+    let endpoint = S2InputEndpoint::new(config, redactor).unwrap();
+    let error = crate::transport::tests::input_open_error(&endpoint);
+    let diagnostic = error.downcast_ref::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!(
+            "S2 initialization failed for stream 'stream' in basin '{reference}': invalid account endpoint scheme"
+        )
+    );
+}
+
+/// A runtime error from the worker goes through the endpoint redactor.
+#[tokio::test]
+async fn runtime_error_redacts_the_endpoint_value() {
+    let value = "private-host.example";
+    let reference = "${secret:kubernetes:s2-input/host}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, value);
+    for (message, fatal) in [
+        (format!("unknown {value}"), true),
+        (format!("connect: {value}"), false),
+    ] {
+        let stream = Arc::new(FakeS2Stream::new(vec![FakeAction::Session(Err(
+            S2Error::Client(message),
+        ))]));
+        let (sender, receiver) = unbounded_channel();
+        let consumer = RecordingConsumer::new();
+        consumer.allow_errors();
+        let handle = tokio::spawn(S2Reader::worker_task_with_backoff(
+            S2InputEndpoint::new(basic_config(S2StartFrom::Beginning), redactor.clone()).unwrap(),
+            S2CheckpointMetadata {
+                seq_num_range: 0..0,
+                position_resolved: true,
+            },
+            stream,
+            Box::new(consumer.clone()),
+            Box::new(RecordingParser::new()),
+            receiver,
+            BackoffConfig {
+                initial: Duration::from_secs(3600),
+                max: Duration::from_secs(3600),
+            },
+        ));
+        sender.send(InputReaderCommand::Extend).unwrap();
+        wait_for(|| consumer.error_count() == 1).await;
+        let (is_fatal, text) = consumer.errors()[0].clone();
+        assert_eq!(is_fatal, fatal);
+        assert!(text.contains(reference) && !text.contains(value), "{text}");
+        handle.abort();
+    }
+}
 
 #[test]
 fn classifies_server_codes_exactly() {
@@ -337,7 +400,7 @@ async fn pause_cancels_retry_backoff_and_extend_restarts() {
     // Use the production backoff with a virtual clock. The other tests' 1 ms
     // backoff can expire while wait_for() advances time by its 1 ms poll interval.
     let handle = tokio::spawn(S2Reader::worker_task_with_backoff(
-        Arc::new(basic_config(S2StartFrom::Beginning)),
+        S2InputEndpoint::new(basic_config(S2StartFrom::Beginning), Arc::default()).unwrap(),
         S2CheckpointMetadata {
             seq_num_range: 0..0,
             position_resolved: true,
@@ -556,7 +619,7 @@ fn spawn_worker_with_parser(
     start_from: S2StartFrom,
 ) -> JoinHandle<Result<(), AnyError>> {
     tokio::spawn(S2Reader::worker_task_with_backoff(
-        Arc::new(basic_config(start_from)),
+        S2InputEndpoint::new(basic_config(start_from), Arc::default()).unwrap(),
         metadata,
         stream,
         Box::new(consumer),
