@@ -45,8 +45,9 @@ pub const WEIGHT_COLUMN: &str = "__feldera_weight";
 
 /// A batch expands to at most the larger of its number of rows and this number of rows.
 ///
-/// Without this cap, a small batch with large weights could allocate more memory than the
-/// pipeline has.
+/// The cap counts rows, not bytes: a wide row can still expand to much more memory than the
+/// batch. It only keeps a test with a wrong weight from using up memory. Production builds do
+/// not register the parser (see the module documentation).
 pub const MAX_EXPANDED_ROWS: u64 = 1 << 16;
 
 /// The format takes no options.
@@ -182,7 +183,7 @@ fn expand_weights(batch: &RecordBatch) -> Result<(RecordBatch, Vec<bool>), Strin
 
     // The rows are expanded in memory, so the total is capped before anything is allocated.
     // The format serves tests; a cap is simpler than pushing weights into the table. The cap
-    // grows with the batch, so that the memory follows the size of the input.
+    // grows with the batch, so that a batch of weight-1 rows is never refused.
     let limit = (batch.num_rows() as u64).max(MAX_EXPANDED_ROWS);
     let total_copies = weights
         .values()
