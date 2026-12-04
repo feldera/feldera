@@ -218,6 +218,16 @@ pub enum DBError {
         reason: String,
     },
     ProgramStatusUpdateRestrictedToStopped,
+    StagedProgramExists,
+    StagedProgramNotFound,
+    StagedProgramVersionMismatch {
+        requested_version: Version,
+        staged_version: Version,
+    },
+    StagedProgramNotReady {
+        program_status: ProgramStatus,
+    },
+    StagedProgramApplyRestrictedToStopped,
     DeleteRestrictedToFullyStopped,
     DeleteRestrictedToClearedStorage,
     CannotRenameNonExistingPipeline,
@@ -829,6 +839,39 @@ impl Display for DBError {
             DBError::ProgramStatusUpdateRestrictedToStopped => {
                 write!(f, "Program status can only be updated while stopped.")
             }
+            DBError::StagedProgramExists => {
+                write!(
+                    f,
+                    "The pipeline has a staged program, so you cannot change its program directly. Use 'PATCH /v0/pipelines/<name>/staged' to change the staged program, or 'DELETE /v0/pipelines/<name>/staged' to discard it."
+                )
+            }
+            DBError::StagedProgramNotFound => {
+                write!(
+                    f,
+                    "The pipeline has no staged program. Use 'PATCH /v0/pipelines/<name>/staged' to stage a program."
+                )
+            }
+            DBError::StagedProgramVersionMismatch {
+                requested_version,
+                staged_version,
+            } => {
+                write!(
+                    f,
+                    "The staged program has version {staged_version}, but the request names version {requested_version}. The staged program changed after you read it. Get the pipeline again and use the version of its staged program."
+                )
+            }
+            DBError::StagedProgramNotReady { program_status } => {
+                write!(
+                    f,
+                    "The staged program has compilation status {program_status}. Only a staged program with status success can become active. Wait until the compilation finishes. If it failed, correct the program and stage it again."
+                )
+            }
+            DBError::StagedProgramApplyRestrictedToStopped => {
+                write!(
+                    f,
+                    "The staged program can become active only when the pipeline is stopped. If you invoked '/stop', wait until the pipeline is stopped and start it again. Otherwise, stop it first by invoking '/stop'."
+                )
+            }
             DBError::DeleteRestrictedToFullyStopped => {
                 write!(
                     f,
@@ -1159,6 +1202,13 @@ impl DetailedError for DBError {
             Self::ProgramStatusUpdateRestrictedToStopped { .. } => {
                 Cow::from("ProgramStatusUpdateRestrictedToStopped")
             }
+            Self::StagedProgramExists => Cow::from("StagedProgramExists"),
+            Self::StagedProgramNotFound => Cow::from("StagedProgramNotFound"),
+            Self::StagedProgramVersionMismatch { .. } => Cow::from("StagedProgramVersionMismatch"),
+            Self::StagedProgramNotReady { .. } => Cow::from("StagedProgramNotReady"),
+            Self::StagedProgramApplyRestrictedToStopped => {
+                Cow::from("StagedProgramApplyRestrictedToStopped")
+            }
             Self::DeleteRestrictedToFullyStopped { .. } => {
                 Cow::from("DeleteRestrictedToFullyStopped")
             }
@@ -1291,6 +1341,11 @@ impl ResponseError for DBError {
             Self::DeploymentRestrictedToRunning => StatusCode::BAD_REQUEST,
             Self::InvalidDeploymentPatch { .. } => StatusCode::BAD_REQUEST,
             Self::ProgramStatusUpdateRestrictedToStopped { .. } => StatusCode::BAD_REQUEST,
+            Self::StagedProgramExists => StatusCode::BAD_REQUEST,
+            Self::StagedProgramNotFound => StatusCode::NOT_FOUND,
+            Self::StagedProgramVersionMismatch { .. } => StatusCode::CONFLICT,
+            Self::StagedProgramNotReady { .. } => StatusCode::BAD_REQUEST,
+            Self::StagedProgramApplyRestrictedToStopped => StatusCode::BAD_REQUEST,
             Self::DeleteRestrictedToFullyStopped { .. } => StatusCode::BAD_REQUEST,
             Self::CannotRenameNonExistingPipeline { .. } => StatusCode::BAD_REQUEST,
             Self::OutdatedProgramVersion { .. } => StatusCode::CONFLICT,

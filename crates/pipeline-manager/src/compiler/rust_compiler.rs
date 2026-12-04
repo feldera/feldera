@@ -1953,7 +1953,7 @@ pub(super) async fn run_cargo_build(
                             .await
                         {
                             Ok(pipeline) => {
-                                if pipeline.program_version != program_version {
+                                if !pipeline.has_program_version(program_version) {
                                     return Err(RustCompilationError::Outdated);
                                 }
                             }

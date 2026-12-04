@@ -452,9 +452,94 @@ pub struct ExtendedPipelineDescr {
 
     /// Timestamp when the `deployment_runtime_desired_status` last changed.
     pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+
+    /// The program that compiles next to the active program and replaces it at the next start.
+    pub staged_program: Option<StagedProgram>,
+
+    /// The highest program version that this pipeline used, or 0 if no version was recorded.
+    pub max_program_version: Version,
+}
+
+/// A program that replaces the active program of a pipeline at its next start.
+/// It compiles while the pipeline continues to run the active program.
+#[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
+pub struct StagedProgram {
+    pub program_code: String,
+    pub udf_rust: String,
+    pub udf_toml: String,
+    pub program_config: serde_json::Value,
+    pub platform_version: String,
+    /// Different from all versions of the active program. Thus each compilation artifact and
+    /// each program status update identifies one of the two programs.
+    pub program_version: Version,
+    pub program_status: ProgramStatus,
+    pub program_status_since: DateTime<Utc>,
+    pub program_error: ProgramError,
+    pub program_info: Option<serde_json::Value>,
+    pub program_binary_source_checksum: Option<String>,
+    pub program_binary_integrity_checksum: Option<String>,
+    pub program_info_integrity_checksum: Option<String>,
+}
+
+impl StagedProgram {
+    pub fn status(&self) -> StagedProgramStatus {
+        StagedProgramStatus {
+            platform_version: self.platform_version.clone(),
+            program_version: self.program_version,
+            program_status: self.program_status,
+            program_status_since: self.program_status_since,
+        }
+    }
+}
+
+/// Status of a staged program, without its large fields.
+#[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
+pub struct StagedProgramStatus {
+    pub platform_version: String,
+    pub program_version: Version,
+    pub program_status: ProgramStatus,
+    pub program_status_since: DateTime<Utc>,
 }
 
 impl ExtendedPipelineDescr {
+    /// The version for a new program. It is above all versions that this pipeline used. Thus a
+    /// late result of an outdated compilation cannot match the new program.
+    pub fn next_program_version(&self) -> Version {
+        let staged = self
+            .staged_program
+            .as_ref()
+            .map_or(0, |staged| staged.program_version.0);
+        Version(
+            self.program_version
+                .0
+                .max(staged)
+                .max(self.max_program_version.0)
+                + 1,
+        )
+    }
+
+    /// This descriptor with the staged program in place of the active program. The compilers
+    /// get a staged program in this form.
+    pub fn with_staged_program_active(&self) -> Option<ExtendedPipelineDescr> {
+        let staged = self.staged_program.as_ref()?;
+        Some(ExtendedPipelineDescr {
+            program_code: staged.program_code.clone(),
+            udf_rust: staged.udf_rust.clone(),
+            udf_toml: staged.udf_toml.clone(),
+            program_config: staged.program_config.clone(),
+            platform_version: staged.platform_version.clone(),
+            program_version: staged.program_version,
+            program_status: staged.program_status,
+            program_status_since: staged.program_status_since,
+            program_error: staged.program_error.clone(),
+            program_info: staged.program_info.clone(),
+            program_binary_source_checksum: staged.program_binary_source_checksum.clone(),
+            program_binary_integrity_checksum: staged.program_binary_integrity_checksum.clone(),
+            program_info_integrity_checksum: staged.program_info_integrity_checksum.clone(),
+            ..self.clone()
+        })
+    }
+
     /// Bundles the client-generated fields into the [`ClientMetadata`] form.
     /// The exhaustive struct literal is deliberate: adding a field to
     /// [`ClientMetadata`] fails to compile here until it is included, so the
@@ -506,6 +591,7 @@ pub struct ExtendedPipelineDescrMonitoring {
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
     pub bootstrap_policy: Option<BootstrapConfig>,
     pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    pub staged_program: Option<StagedProgramStatus>,
 }
 
 impl ExtendedPipelineDescrMonitoring {
@@ -517,6 +603,16 @@ impl ExtendedPipelineDescrMonitoring {
             description: self.description.clone(),
             tags: self.tags.clone(),
         }
+    }
+
+    /// Returns true if the active or the staged program has this version. Then a compilation of
+    /// this version is not outdated.
+    pub fn has_program_version(&self, program_version: Version) -> bool {
+        self.program_version == program_version
+            || self
+                .staged_program
+                .as_ref()
+                .is_some_and(|staged| staged.program_version == program_version)
     }
 }
 

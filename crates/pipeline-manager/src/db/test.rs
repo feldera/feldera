@@ -20,7 +20,7 @@ use crate::db::types::monitor::{
 use crate::db::types::oidc_trust::{OidcTrustDescr, OidcTrustId, claim_matches};
 use crate::db::types::pipeline::{
     ClientMetadata, ExtendedPipelineDescr, ExtendedPipelineDescrMonitoring, PatchClientMetadata,
-    PipelineDescr, PipelineId,
+    PipelineDescr, PipelineId, StagedProgram,
 };
 use crate::db::types::program::{
     CompilationProfile, PipelineProgramArtifacts, ProgramConfig, ProgramError, ProgramInfo,
@@ -6137,6 +6137,41 @@ enum StorageAction {
         TenantId,
         #[proptest(strategy = "limited_pipeline_name()")] String,
     ),
+    StageProgram(
+        TenantId,
+        #[proptest(strategy = "limited_pipeline_name()")] String,
+        #[proptest(strategy = "limited_platform_version()")] String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        #[proptest(strategy = "limited_option_program_config()")] Option<serde_json::Value>,
+    ),
+    DiscardStagedProgram(
+        TenantId,
+        #[proptest(strategy = "limited_pipeline_name()")] String,
+    ),
+    /// Moves the n-th staged program up to this many steps towards `Success` with its own
+    /// version. Random pipelines and versions rarely name a staged program.
+    #[proptest(weight = 4)]
+    CompileStagedProgram(
+        u8,
+        #[proptest(strategy = "1u8..=4")] u8,
+        #[proptest(strategy = "limited_sql_compilation_info()")] SqlCompilationInfo,
+        #[proptest(strategy = "limited_program_info()")] serde_json::Value,
+        #[proptest(strategy = "limited_rust_compilation_info()")] RustCompilationInfo,
+        #[proptest(strategy = "limited_program_binary_source_checksum()")] String,
+        #[proptest(strategy = "limited_program_binary_integrity_checksum()")] String,
+        #[proptest(strategy = "limited_program_info_integrity_checksum()")] String,
+    ),
+    /// With `Some(n)`, the pipeline and the version are those of the n-th staged program.
+    #[proptest(weight = 4)]
+    ApplyStagedProgramAndStart(
+        TenantId,
+        #[proptest(strategy = "limited_pipeline_name()")] String,
+        #[proptest(strategy = "(1i64..8).prop_map(Version)")] Version,
+        #[proptest(strategy = "arbitrary_runtime_desired_status()")] RuntimeDesiredStatus,
+        Option<u8>,
+    ),
     TransitProgramStatusToPending(TenantId, PipelineId, Version),
     TransitProgramStatusToCompilingSql(TenantId, PipelineId, Version),
     TransitProgramStatusToSqlCompiled(
@@ -6328,6 +6363,9 @@ fn convert_pipeline_with_constant_timestamps(
     pipeline.deployment_runtime_desired_status_since = pipeline
         .deployment_runtime_desired_status_since
         .map(|_| timestamp);
+    if let Some(staged) = pipeline.staged_program.as_mut() {
+        staged.program_status_since = timestamp;
+    }
     pipeline
 }
 
@@ -6346,6 +6384,9 @@ fn convert_pipeline_for_monitoring_with_constant_timestamps(
     pipeline.deployment_runtime_desired_status_since = pipeline
         .deployment_runtime_desired_status_since
         .map(|_| timestamp);
+    if let Some(staged) = pipeline.staged_program.as_mut() {
+        staged.program_status_since = timestamp;
+    }
     pipeline
 }
 
@@ -6749,6 +6790,31 @@ async fn create_tenants_if_not_exists(
     Ok(())
 }
 
+/// The n-th pipeline of the model that has a staged program, modulo their count.
+async fn nth_staged_program(
+    model: &Mutex<DbModel>,
+    n: u8,
+) -> Option<(TenantId, String, PipelineId, StagedProgram)> {
+    let state = model.lock().await;
+    let staged: Vec<_> = state
+        .pipelines
+        .iter()
+        .filter_map(|((tenant_id, pipeline_id), p)| {
+            Some((
+                *tenant_id,
+                p.name.clone(),
+                *pipeline_id,
+                p.staged_program.clone()?,
+            ))
+        })
+        .collect();
+    if staged.is_empty() {
+        return None;
+    }
+    let len = staged.len();
+    staged.into_iter().nth(n as usize % len)
+}
+
 /// Compare the database storage implementation with our model using in-memory
 /// data-structures. Ideally, the two behave the same.
 #[test]
@@ -6903,6 +6969,60 @@ fn db_impl_behaves_like_model() {
                                 create_tenants_if_not_exists(&model, &handle, tenant_id).await.unwrap();
                                 let model_response = model.delete_pipeline(tenant_id, &pipeline_name).await;
                                 let impl_response = handle.db.delete_pipeline(tenant_id, &pipeline_name).await;
+                                check_responses(i, model_response, impl_response);
+                            }
+                            StorageAction::StageProgram(tenant_id, pipeline_name, platform_version, program_code, udf_rust, udf_toml, program_config) => {
+                                create_tenants_if_not_exists(&model, &handle, tenant_id).await.unwrap();
+                                let model_response = model.stage_program(tenant_id, &pipeline_name, &platform_version, &program_code, &udf_rust, &udf_toml, &program_config).await;
+                                let impl_response = handle.db.stage_program(tenant_id, &pipeline_name, &platform_version, &program_code, &udf_rust, &udf_toml, &program_config).await;
+                                check_response_pipeline(i, model_response, impl_response);
+                            }
+                            StorageAction::DiscardStagedProgram(tenant_id, pipeline_name) => {
+                                create_tenants_if_not_exists(&model, &handle, tenant_id).await.unwrap();
+                                let model_response = model.discard_staged_program(tenant_id, &pipeline_name).await;
+                                let impl_response = handle.db.discard_staged_program(tenant_id, &pipeline_name).await;
+                                check_response_pipeline(i, model_response, impl_response);
+                            }
+                            StorageAction::CompileStagedProgram(n, steps, sql_compilation, program_info, rust_compilation, program_binary_source_checksum, program_binary_integrity_checksum, program_info_integrity_checksum) => {
+                                for _ in 0..steps {
+                                    let Some((tenant_id, _, pipeline_id, staged)) = nth_staged_program(&model, n).await else {
+                                        break;
+                                    };
+                                    let version = staged.program_version;
+                                    let (model_response, impl_response) = match staged.program_status {
+                                        ProgramStatus::Pending => (
+                                            model.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, version).await,
+                                            handle.db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, version).await,
+                                        ),
+                                        ProgramStatus::CompilingSql => (
+                                            model.transit_program_status_to_sql_compiled(tenant_id, pipeline_id, version, &sql_compilation, &program_info).await,
+                                            handle.db.transit_program_status_to_sql_compiled(tenant_id, pipeline_id, version, &sql_compilation, &program_info).await,
+                                        ),
+                                        ProgramStatus::SqlCompiled => (
+                                            model.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, version).await,
+                                            handle.db.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, version).await,
+                                        ),
+                                        ProgramStatus::CompilingRust => (
+                                            model.transit_program_status_to_success(tenant_id, pipeline_id, version, &rust_compilation, &program_binary_source_checksum, &program_binary_integrity_checksum, &program_info_integrity_checksum).await,
+                                            handle.db.transit_program_status_to_success(tenant_id, pipeline_id, version, &rust_compilation, &program_binary_source_checksum, &program_binary_integrity_checksum, &program_info_integrity_checksum).await,
+                                        ),
+                                        _ => break,
+                                    };
+                                    check_responses(i, model_response, impl_response);
+                                }
+                            }
+                            StorageAction::ApplyStagedProgramAndStart(tenant_id, pipeline_name, staged_program_version, initial, n) => {
+                                create_tenants_if_not_exists(&model, &handle, tenant_id).await.unwrap();
+                                let staged = match n {
+                                    Some(n) => nth_staged_program(&model, n).await,
+                                    None => None,
+                                };
+                                let (tenant_id, pipeline_name, staged_program_version) = match staged {
+                                    Some((tenant_id, name, _, staged)) => (tenant_id, name, staged.program_version),
+                                    None => (tenant_id, pipeline_name, staged_program_version),
+                                };
+                                let model_response = model.apply_staged_program_and_start(tenant_id, &pipeline_name, staged_program_version, initial, BootstrapConfig::default(), true).await;
+                                let impl_response = handle.db.apply_staged_program_and_start(tenant_id, &pipeline_name, staged_program_version, initial, BootstrapConfig::default(), true).await;
                                 check_responses(i, model_response, impl_response);
                             }
                             StorageAction::TransitProgramStatusToPending(tenant_id, pipeline_id, program_version_guard) => {
@@ -7246,6 +7366,9 @@ struct UserRecord {
     refreshed_auth_time: Option<i64>,
 }
 
+/// `program_status_since` of the active and the staged program of each pipeline.
+type ProgramTimestamps = BTreeMap<(TenantId, PipelineId), (DateTime<Utc>, Option<DateTime<Utc>>)>;
+
 /// Model of the database to which its operations are compared.
 #[derive(Debug)]
 struct DbModel {
@@ -7260,6 +7383,91 @@ struct DbModel {
     pub users: BTreeMap<(String, String), UserRecord>,
     /// The role, the origin and the creation time of each membership.
     pub memberships: BTreeMap<(TenantId, UserId), (Role, MembershipOrigin, DateTime<Utc>)>,
+}
+
+impl DbModel {
+    /// `program_status_since` of the active and the staged program of each pipeline.
+    fn program_status_since(&self) -> ProgramTimestamps {
+        self.pipelines
+            .iter()
+            .map(|(key, p)| {
+                let staged = p.staged_program.as_ref().map(|s| s.program_status_since);
+                (*key, (p.program_status_since, staged))
+            })
+            .collect()
+    }
+
+    /// Gives each program whose status changed after `before` the time `now`, as Postgres
+    /// `now()` does for all rows of one transaction.
+    fn restamp_changed_programs(&mut self, before: &ProgramTimestamps, now: DateTime<Utc>) {
+        for (key, p) in self.pipelines.iter_mut() {
+            let (active, staged) = before.get(key).copied().unwrap_or_default();
+            if p.program_status_since != active {
+                p.program_status_since = now;
+            }
+            if let Some(s) = p.staged_program.as_mut()
+                && Some(s.program_status_since) != staged
+            {
+                s.program_status_since = now;
+            }
+        }
+    }
+
+    /// Model of `reset_staged_compilations_for_worker`.
+    fn reset_staged_compilations_for_worker(
+        &mut self,
+        is_sql: bool,
+        platform_version: &str,
+        worker_id: usize,
+        total_workers: usize,
+    ) {
+        let (compiling, requeued, other_platform) = if is_sql {
+            (
+                ProgramStatus::CompilingSql,
+                ProgramStatus::Pending,
+                [ProgramStatus::Pending, ProgramStatus::CompilingSql],
+            )
+        } else {
+            (
+                ProgramStatus::CompilingRust,
+                ProgramStatus::SqlCompiled,
+                [ProgramStatus::SqlCompiled, ProgramStatus::CompilingRust],
+            )
+        };
+        for pipeline in self.pipelines.values_mut() {
+            if !is_pipeline_assigned_to_worker(pipeline.id, worker_id as u64, total_workers as u64)
+            {
+                continue;
+            }
+            let next_version = pipeline.next_program_version();
+            let Some(staged) = pipeline.staged_program.as_mut() else {
+                continue;
+            };
+            if staged.platform_version == platform_version {
+                if staged.program_status == compiling {
+                    staged.program_status = requeued;
+                    staged.program_status_since = Utc::now();
+                    pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+                }
+            } else if other_platform.contains(&staged.program_status) {
+                staged.platform_version = platform_version.to_string();
+                staged.program_version = next_version;
+                staged.program_status = ProgramStatus::Pending;
+                staged.program_status_since = Utc::now();
+                staged.program_error = ProgramError {
+                    sql_compilation: None,
+                    rust_compilation: None,
+                    system_error: None,
+                };
+                staged.program_info = None;
+                staged.program_binary_source_checksum = None;
+                staged.program_binary_integrity_checksum = None;
+                staged.program_info_integrity_checksum = None;
+                pipeline.max_program_version = next_version;
+                pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -7498,6 +7706,20 @@ impl ModelHelpers for Mutex<DbModel> {
             }
         }
 
+        // Refuse a user edit of the program while a program is staged
+        let program_edited = program_code
+            .as_ref()
+            .is_some_and(|v| *v != pipeline.program_code)
+            || udf_rust.as_ref().is_some_and(|v| *v != pipeline.udf_rust)
+            || udf_toml.as_ref().is_some_and(|v| *v != pipeline.udf_toml)
+            || program_config
+                .as_ref()
+                .is_some_and(|v| *v != pipeline.program_config);
+        if program_edited && pipeline.staged_program.is_some() {
+            return Err(DBError::StagedProgramExists);
+        }
+        let next_program_version = pipeline.next_program_version();
+
         // Update the base fields
         let mut version_increment = false;
         let mut program_version_increment = false;
@@ -7585,7 +7807,8 @@ impl ModelHelpers for Mutex<DbModel> {
         // Program changed
         if program_version_increment {
             assert!(version_increment); // Whenever program_version is incremented, version should also have been
-            pipeline.program_version = Version(pipeline.program_version.0 + 1);
+            pipeline.program_version = next_program_version;
+            pipeline.max_program_version = next_program_version;
             pipeline.program_status = ProgramStatus::Pending;
             pipeline.program_status_since = Utc::now();
             pipeline.program_error = ProgramError {
@@ -7620,6 +7843,10 @@ fn convert_descriptor_to_monitoring(
     pipeline: ExtendedPipelineDescr,
 ) -> ExtendedPipelineDescrMonitoring {
     ExtendedPipelineDescrMonitoring {
+        staged_program: pipeline
+            .staged_program
+            .as_ref()
+            .map(|staged| staged.status()),
         id: pipeline.id,
         name: pipeline.name.clone(),
         description: pipeline.description.clone(),
@@ -7654,9 +7881,53 @@ fn convert_descriptor_to_monitoring(
     }
 }
 
+/// Model of the slot choice in `set_program_status`. The version guard selects the staged or the
+/// active program. Returns true for the staged program, and the view with that program active.
+fn program_slot(
+    pipeline: &ExtendedPipelineDescr,
+    program_version_guard: Version,
+) -> (bool, ExtendedPipelineDescr) {
+    match pipeline.staged_program.as_ref() {
+        Some(staged) if staged.program_version == program_version_guard => (
+            true,
+            pipeline
+                .with_staged_program_active()
+                .expect("staged program exists"),
+        ),
+        _ => (false, pipeline.clone()),
+    }
+}
+
+/// Writes the program fields of a view from `program_slot` back to the slot they came from.
+fn merge_program_slot(
+    original: ExtendedPipelineDescr,
+    view: ExtendedPipelineDescr,
+    staged: bool,
+) -> ExtendedPipelineDescr {
+    if !staged {
+        return view;
+    }
+    let staged_program = original.staged_program.clone().map(|staged| StagedProgram {
+        program_status: view.program_status,
+        program_status_since: view.program_status_since,
+        program_error: view.program_error.clone(),
+        program_info: view.program_info.clone(),
+        program_binary_source_checksum: view.program_binary_source_checksum.clone(),
+        program_binary_integrity_checksum: view.program_binary_integrity_checksum.clone(),
+        program_info_integrity_checksum: view.program_info_integrity_checksum.clone(),
+        ..staged
+    });
+    ExtendedPipelineDescr {
+        staged_program,
+        refresh_version: view.refresh_version,
+        ..original
+    }
+}
+
 // Performs general validation of moving from one program status to the next.
 fn validate_new_program_status(
     pipeline: &ExtendedPipelineDescr,
+    staged: bool,
     program_version_guard: Version,
     new_status: ProgramStatus,
 ) -> Result<(), DBError> {
@@ -7671,8 +7942,8 @@ fn validate_new_program_status(
     // Check transition
     validate_program_status_transition(pipeline.program_status, new_status)?;
 
-    // Pipeline must be stopped
-    if pipeline.deployment_resources_status != ResourcesStatus::Stopped {
+    // Pipeline must be stopped, except for a staged program
+    if !staged && pipeline.deployment_resources_status != ResourcesStatus::Stopped {
         return Err(DBError::ProgramStatusUpdateRestrictedToStopped);
     }
 
@@ -8543,6 +8814,8 @@ impl Storage for Mutex<DbModel> {
         let pipeline_id = PipelineId(new_id);
         let now = Utc::now();
         let extended_pipeline = ExtendedPipelineDescr {
+            max_program_version: Version(0),
+            staged_program: None,
             id: pipeline_id,
             name: pipeline.name,
             description: pipeline.description,
@@ -8713,6 +8986,103 @@ impl Storage for Mutex<DbModel> {
         Ok(pipeline)
     }
 
+    async fn stage_program(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+        platform_version: &str,
+        program_code: &Option<String>,
+        udf_rust: &Option<String>,
+        udf_toml: &Option<String>,
+        program_config: &Option<serde_json::Value>,
+    ) -> Result<ExtendedPipelineDescr, DBError> {
+        if let Some(program_config) = program_config {
+            validate_program_config(program_config, false).map_err(|e| {
+                DBError::InvalidProgramConfig {
+                    value: program_config.clone(),
+                    error: e,
+                }
+            })?;
+        }
+        let mut pipeline = self.get_pipeline(tenant_id, pipeline_name).await?;
+        let base = pipeline
+            .with_staged_program_active()
+            .unwrap_or_else(|| pipeline.clone());
+        let code = program_code.clone().unwrap_or(base.program_code);
+        let udf_rust = udf_rust.clone().unwrap_or(base.udf_rust);
+        let udf_toml = udf_toml.clone().unwrap_or(base.udf_toml);
+        let config = program_config.clone().unwrap_or(base.program_config);
+        let same = |p_code: &str, p_rust: &str, p_toml: &str, p_config: &serde_json::Value| {
+            code == p_code && udf_rust == p_rust && udf_toml == p_toml && config == *p_config
+        };
+        if same(
+            &pipeline.program_code,
+            &pipeline.udf_rust,
+            &pipeline.udf_toml,
+            &pipeline.program_config,
+        ) && pipeline.platform_version == platform_version
+        {
+            if pipeline.staged_program.is_some() {
+                return self.discard_staged_program(tenant_id, pipeline_name).await;
+            }
+            return Ok(pipeline);
+        }
+        if let Some(staged) = &pipeline.staged_program
+            && same(
+                &staged.program_code,
+                &staged.udf_rust,
+                &staged.udf_toml,
+                &staged.program_config,
+            )
+            && staged.platform_version == platform_version
+        {
+            return Ok(pipeline);
+        }
+        pipeline.max_program_version = pipeline.next_program_version();
+        pipeline.staged_program = Some(StagedProgram {
+            program_code: code,
+            udf_rust,
+            udf_toml,
+            program_config: config,
+            platform_version: platform_version.to_string(),
+            program_version: pipeline.max_program_version,
+            program_status: ProgramStatus::Pending,
+            program_status_since: Utc::now(),
+            program_error: ProgramError {
+                sql_compilation: None,
+                rust_compilation: None,
+                system_error: None,
+            },
+            program_info: None,
+            program_binary_source_checksum: None,
+            program_binary_integrity_checksum: None,
+            program_info_integrity_checksum: None,
+        });
+        pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        self.lock()
+            .await
+            .pipelines
+            .insert((tenant_id, pipeline.id), pipeline.clone());
+        Ok(pipeline)
+    }
+
+    async fn discard_staged_program(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+    ) -> Result<ExtendedPipelineDescr, DBError> {
+        let mut pipeline = self.get_pipeline(tenant_id, pipeline_name).await?;
+        if pipeline.staged_program.take().is_none() {
+            return Err(DBError::StagedProgramNotFound);
+        }
+        pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        self.lock()
+            .await
+            .pipelines
+            .insert((tenant_id, pipeline.id), pipeline.clone());
+        Ok(pipeline)
+    }
+
     async fn delete_pipeline(
         &self,
         tenant_id: TenantId,
@@ -8748,9 +9118,10 @@ impl Storage for Mutex<DbModel> {
         program_version_guard: Version,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::Pending;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
 
         // Apply changes: update
         pipeline.program_status = new_status;
@@ -8765,6 +9136,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.program_binary_integrity_checksum = None;
         pipeline.program_info_integrity_checksum = None;
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -8781,15 +9153,17 @@ impl Storage for Mutex<DbModel> {
         program_version_guard: Version,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::CompilingSql;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
 
         // Apply changes: update
         pipeline.program_status = new_status;
         pipeline.program_status_since = Utc::now();
         // Only a Success program has a delivered-artifact checksum.
         pipeline.program_info_integrity_checksum = None;
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -8808,9 +9182,10 @@ impl Storage for Mutex<DbModel> {
         program_info: &serde_json::Value,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::SqlCompiled;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
         validate_program_info(program_info).map_err(|e| DBError::InvalidProgramInfo {
             value: program_info.clone(),
             error: e,
@@ -8827,6 +9202,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.program_info = Some(program_info.clone());
         pipeline.program_info_integrity_checksum = None;
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -8843,15 +9219,17 @@ impl Storage for Mutex<DbModel> {
         program_version_guard: Version,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::CompilingRust;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
 
         // Apply changes: update
         pipeline.program_status = new_status;
         pipeline.program_status_since = Utc::now();
         // Only a Success program has a delivered-artifact checksum.
         pipeline.program_info_integrity_checksum = None;
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -8872,9 +9250,10 @@ impl Storage for Mutex<DbModel> {
         program_info_integrity_checksum: &str,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::Success;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
 
         // Apply changes: update
         pipeline.program_status = new_status;
@@ -8890,6 +9269,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.program_info_integrity_checksum =
             Some(program_info_integrity_checksum.to_string());
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -8909,9 +9289,10 @@ impl Storage for Mutex<DbModel> {
         program_info_integrity_checksum: &str,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::Success;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
         validate_program_info(program_info).map_err(|e| DBError::InvalidProgramInfo {
             value: program_info.clone(),
             error: e,
@@ -8933,6 +9314,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.program_info_integrity_checksum =
             Some(program_info_integrity_checksum.to_string());
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -8950,9 +9332,10 @@ impl Storage for Mutex<DbModel> {
         sql_compilation: &SqlCompilationInfo,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::SqlError;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
 
         // Apply changes: update
         pipeline.program_status = new_status;
@@ -8964,6 +9347,7 @@ impl Storage for Mutex<DbModel> {
         };
         pipeline.program_info_integrity_checksum = None;
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -8981,9 +9365,10 @@ impl Storage for Mutex<DbModel> {
         rust_compilation: &RustCompilationInfo,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::RustError;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
 
         // Apply changes: update
         pipeline.program_status = new_status;
@@ -8995,6 +9380,7 @@ impl Storage for Mutex<DbModel> {
         };
         pipeline.program_info_integrity_checksum = None;
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -9012,9 +9398,10 @@ impl Storage for Mutex<DbModel> {
         system_error: &str,
     ) -> Result<(), DBError> {
         // Validate
-        let mut pipeline = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let original = self.get_pipeline_by_id(tenant_id, pipeline_id).await?;
+        let (staged, mut pipeline) = program_slot(&original, program_version_guard);
         let new_status = ProgramStatus::SystemError;
-        validate_new_program_status(&pipeline, program_version_guard, new_status)?;
+        validate_new_program_status(&pipeline, staged, program_version_guard, new_status)?;
 
         // Apply changes: update
         pipeline.program_status = new_status;
@@ -9026,6 +9413,7 @@ impl Storage for Mutex<DbModel> {
         };
         pipeline.program_info_integrity_checksum = None;
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
+        let pipeline = merge_program_slot(original, pipeline, staged);
         self.lock()
             .await
             .pipelines
@@ -9033,6 +9421,78 @@ impl Storage for Mutex<DbModel> {
         self.new_pipeline_monitor_event(tenant_id, pipeline_id)
             .await?;
         Ok(())
+    }
+
+    async fn apply_staged_program_and_start(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+        staged_program_version: Version,
+        initial: RuntimeDesiredStatus,
+        bootstrap_config: BootstrapConfig,
+        dismiss_error: bool,
+    ) -> Result<PipelineId, DBError> {
+        let pipeline = self.get_pipeline(tenant_id, pipeline_name).await?;
+        let Some(staged) = &pipeline.staged_program else {
+            if pipeline.program_version == staged_program_version {
+                return self
+                    .set_deployment_resources_desired_status_provisioned(
+                        tenant_id,
+                        pipeline_name,
+                        initial,
+                        bootstrap_config,
+                        dismiss_error,
+                    )
+                    .await;
+            }
+            return Err(DBError::StagedProgramNotFound);
+        };
+        if staged.program_version != staged_program_version {
+            return Err(DBError::StagedProgramVersionMismatch {
+                requested_version: staged_program_version,
+                staged_version: staged.program_version,
+            });
+        }
+        if staged.program_status != ProgramStatus::Success {
+            return Err(DBError::StagedProgramNotReady {
+                program_status: staged.program_status,
+            });
+        }
+        if pipeline.deployment_resources_status != ResourcesStatus::Stopped
+            || pipeline.deployment_resources_desired_status != ResourcesDesiredStatus::Stopped
+        {
+            return Err(DBError::StagedProgramApplyRestrictedToStopped);
+        }
+
+        // One transaction: a failed start keeps the staged program
+        let key = (tenant_id, pipeline.id);
+        let events_before = self.lock().await.pipeline_events.get(&key).cloned();
+        let mut applied = pipeline
+            .with_staged_program_active()
+            .expect("staged program exists");
+        applied.staged_program = None;
+        applied.version = Version(applied.version.0 + 1);
+        applied.refresh_version = Version(applied.refresh_version.0 + 1);
+        self.lock().await.pipelines.insert(key, applied);
+        self.new_pipeline_monitor_event(tenant_id, pipeline.id)
+            .await?;
+        let result = self
+            .set_deployment_resources_desired_status_provisioned(
+                tenant_id,
+                pipeline_name,
+                initial,
+                bootstrap_config,
+                dismiss_error,
+            )
+            .await;
+        if result.is_err() {
+            let mut model = self.lock().await;
+            model.pipelines.insert(key, pipeline);
+            if let Some(events) = events_before {
+                model.pipeline_events.insert(key, events);
+            }
+        }
+        result
     }
 
     async fn set_deployment_resources_desired_status_provisioned(
@@ -9690,6 +10150,8 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<(), DBError> {
+        let now = Utc::now();
+        let before = self.lock().await.program_status_since();
         let pipelines = self
             .list_pipelines_across_all_tenants_for_monitoring()
             .await?;
@@ -9730,6 +10192,14 @@ impl Storage for Mutex<DbModel> {
                 }
             }
         }
+        let mut state = self.lock().await;
+        state.reset_staged_compilations_for_worker(
+            true,
+            platform_version,
+            worker_id,
+            total_workers,
+        );
+        state.restamp_changed_programs(&before, now);
         Ok(())
     }
 
@@ -9739,6 +10209,8 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<(), DBError> {
+        let now = Utc::now();
+        let before = self.lock().await.program_status_since();
         let pipelines = self
             .list_pipelines_across_all_tenants_for_monitoring()
             .await?;
@@ -9790,6 +10262,14 @@ impl Storage for Mutex<DbModel> {
                 }
             }
         }
+        let mut state = self.lock().await;
+        state.reset_staged_compilations_for_worker(
+            false,
+            platform_version,
+            worker_id,
+            total_workers,
+        );
+        state.restamp_changed_programs(&before, now);
         Ok(())
     }
 
@@ -9799,27 +10279,26 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<Option<(TenantId, ExtendedPipelineDescr)>, DBError> {
-        let mut pipelines: Vec<(TenantId, ExtendedPipelineDescr)> = self
-            .lock()
-            .await
+        let state = self.lock().await;
+        // (tenant, view, is_staged): the longest waiting from either slot, the active one on a tie
+        let active = state
             .pipelines
             .iter()
-            .filter(|(_, p)| {
-                p.deployment_resources_status == ResourcesStatus::Stopped
-                    && p.program_status == ProgramStatus::Pending
+            .filter(|(_, p)| p.deployment_resources_status == ResourcesStatus::Stopped)
+            .map(|((tid, _), p)| (*tid, p.clone(), false));
+        let staged = state
+            .pipelines
+            .iter()
+            .filter_map(|((tid, _), p)| Some((*tid, p.with_staged_program_active()?, true)));
+        Ok(active
+            .chain(staged)
+            .filter(|(_, p, _)| {
+                p.program_status == ProgramStatus::Pending
                     && p.platform_version == platform_version
                     && is_pipeline_assigned_to_worker(p.id, worker_id as u64, total_workers as u64)
             })
-            .map(|((tid, _), pipeline)| (*tid, pipeline.clone()))
-            .collect();
-        if pipelines.is_empty() {
-            return Ok(None);
-        }
-        pipelines.sort_by(|(_, p1), (_, p2)| {
-            (p1.program_status_since, p1.id).cmp(&(p2.program_status_since, p2.id))
-        });
-        let chosen = pipelines.first().unwrap().clone(); // Already checked for empty
-        Ok(Some((chosen.0, chosen.1)))
+            .min_by_key(|(_, p, is_staged)| (p.program_status_since, p.id, *is_staged))
+            .map(|(tid, p, _)| (tid, p)))
     }
 
     async fn get_next_rust_compilation(
@@ -9828,27 +10307,26 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<Option<(TenantId, ExtendedPipelineDescr)>, DBError> {
-        let mut pipelines: Vec<(TenantId, ExtendedPipelineDescr)> = self
-            .lock()
-            .await
+        let state = self.lock().await;
+        // (tenant, view, is_staged): the longest waiting from either slot, the active one on a tie
+        let active = state
             .pipelines
             .iter()
-            .filter(|(_, p)| {
-                p.deployment_resources_status == ResourcesStatus::Stopped
-                    && p.program_status == ProgramStatus::SqlCompiled
+            .filter(|(_, p)| p.deployment_resources_status == ResourcesStatus::Stopped)
+            .map(|((tid, _), p)| (*tid, p.clone(), false));
+        let staged = state
+            .pipelines
+            .iter()
+            .filter_map(|((tid, _), p)| Some((*tid, p.with_staged_program_active()?, true)));
+        Ok(active
+            .chain(staged)
+            .filter(|(_, p, _)| {
+                p.program_status == ProgramStatus::SqlCompiled
                     && p.platform_version == platform_version
                     && is_pipeline_assigned_to_worker(p.id, worker_id as u64, total_workers as u64)
             })
-            .map(|((tid, _), pipeline)| (*tid, pipeline.clone()))
-            .collect();
-        if pipelines.is_empty() {
-            return Ok(None);
-        }
-        pipelines.sort_by(|(_, p1), (_, p2)| {
-            (p1.program_status_since, p1.id).cmp(&(p2.program_status_since, p2.id))
-        });
-        let chosen = pipelines.first().unwrap().clone(); // Already checked for empty
-        Ok(Some((chosen.0, chosen.1)))
+            .min_by_key(|(_, p, is_staged)| (p.program_status_since, p.id, *is_staged))
+            .map(|(tid, p, _)| (tid, p)))
     }
 
     async fn count_pipelines_needing_compilation(&self) -> Result<u64, DBError> {
@@ -9858,14 +10336,20 @@ impl Storage for Mutex<DbModel> {
             .pipelines
             .values()
             .filter(|p| {
-                p.deployment_resources_status == ResourcesStatus::Stopped
-                    && matches!(
-                        p.program_status,
+                let compiling = |status| {
+                    matches!(
+                        status,
                         ProgramStatus::Pending
                             | ProgramStatus::CompilingSql
                             | ProgramStatus::SqlCompiled
                             | ProgramStatus::CompilingRust
                     )
+                };
+                (p.deployment_resources_status == ResourcesStatus::Stopped
+                    && compiling(p.program_status))
+                    || p.staged_program
+                        .as_ref()
+                        .is_some_and(|staged| compiling(staged.program_status))
             })
             .count() as u64)
     }
@@ -9897,7 +10381,36 @@ impl Storage for Mutex<DbModel> {
                     .unwrap_or(false),
             })
             .collect();
-        artifacts.sort_by_key(|p1| p1.pipeline_id);
+        let staged: Vec<PipelineProgramArtifacts> = self
+            .lock()
+            .await
+            .pipelines
+            .values()
+            .filter_map(|pipeline| pipeline.with_staged_program_active())
+            .filter(|pipeline| {
+                matches!(
+                    pipeline.program_status,
+                    ProgramStatus::Success
+                        | ProgramStatus::CompilingRust
+                        | ProgramStatus::CompilingSql
+                )
+            })
+            .map(|pipeline| PipelineProgramArtifacts {
+                pipeline_id: pipeline.id,
+                program_version: pipeline.program_version,
+                program_status: pipeline.program_status,
+                program_binary_source_checksum: pipeline.program_binary_source_checksum.clone(),
+                program_binary_integrity_checksum: pipeline
+                    .program_binary_integrity_checksum
+                    .clone(),
+                program_info_integrity_checksum: pipeline.program_info_integrity_checksum.clone(),
+                is_gen2: validate_program_config(&pipeline.program_config, true)
+                    .map(|config| config.runtime_version().is_gen2())
+                    .unwrap_or(false),
+            })
+            .collect();
+        artifacts.extend(staged);
+        artifacts.sort_by_key(|p1| (p1.pipeline_id, p1.program_version.0));
         Ok(artifacts)
     }
 
@@ -10248,4 +10761,672 @@ impl Storage for Mutex<DbModel> {
         }
         Ok(num_deleted as u64)
     }
+}
+
+/// Program information with an empty schema.
+fn empty_program_info() -> serde_json::Value {
+    serde_json::to_value(ProgramInfo {
+        schema: serde_json::to_value(ProgramSchema {
+            inputs: vec![],
+            outputs: vec![],
+        })
+        .unwrap(),
+        main_rust: "".to_string(),
+        udf_stubs: "".to_string(),
+        input_connectors: BTreeMap::new(),
+        output_connectors: BTreeMap::new(),
+        circuit_ir: None,
+        dataflow: None,
+    })
+    .unwrap()
+}
+
+/// Compiles program `program_version` of a pipeline to `Success` with the given binary checksum.
+async fn compile_program_to_success(
+    db: &(impl Storage + ?Sized),
+    tenant_id: TenantId,
+    pipeline_id: PipelineId,
+    program_version: Version,
+    binary_checksum: &str,
+) -> Result<(), DBError> {
+    db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, program_version)
+        .await?;
+    db.transit_program_status_to_sql_compiled(
+        tenant_id,
+        pipeline_id,
+        program_version,
+        &SqlCompilationInfo {
+            exit_code: 0,
+            messages: vec![],
+        },
+        &empty_program_info(),
+    )
+    .await?;
+    db.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, program_version)
+        .await?;
+    db.transit_program_status_to_success(
+        tenant_id,
+        pipeline_id,
+        program_version,
+        &RustCompilationInfo::from_process_output_streams(0, "".to_string(), "".to_string()),
+        "source",
+        binary_checksum,
+        "info",
+    )
+    .await
+}
+
+fn staged_test_descr(name: &str, program_code: &str) -> PipelineDescr {
+    PipelineDescr {
+        name: name.to_string(),
+        description: "".to_string(),
+        tags: vec![],
+        runtime_config: json!({}),
+        program_code: program_code.to_string(),
+        udf_rust: "".to_string(),
+        udf_toml: "".to_string(),
+        program_config: json!({}),
+    }
+}
+
+async fn stage_code(
+    db: &(impl Storage + ?Sized),
+    tenant_id: TenantId,
+    name: &str,
+    platform_version: &str,
+    program_code: &str,
+) -> Result<ExtendedPipelineDescr, DBError> {
+    db.stage_program(
+        tenant_id,
+        name,
+        platform_version,
+        &Some(program_code.to_string()),
+        &None,
+        &None,
+        &None,
+    )
+    .await
+}
+
+/// The main flow of issue #3309: a program compiles while the pipeline runs its active
+/// program, and replaces it at a start that needs no compilation.
+#[tokio::test]
+async fn staged_program_compiles_while_running_and_applies_on_start() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    let pipeline = db
+        .new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap();
+    compile_program_to_success(db, tenant_id, pipeline.id, Version(1), "bin1")
+        .await
+        .unwrap();
+    db.set_deployment_resources_desired_status_provisioned(
+        tenant_id,
+        "p",
+        RuntimeDesiredStatus::Running,
+        BootstrapConfig::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    db.transit_deployment_resources_status_to_provisioning(
+        tenant_id,
+        pipeline.id,
+        Version(1),
+        Uuid::nil(),
+        serde_json::to_value(generate_pipeline_config(
+            pipeline.id,
+            &pipeline.name,
+            &serde_json::from_value(pipeline.runtime_config.clone()).unwrap(),
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Staging while running only changes the client-visible counter.
+    let before = db.get_pipeline(tenant_id, "p").await.unwrap();
+    let staged = stage_code(db, tenant_id, "p", "v0", "b").await.unwrap();
+    assert_eq!(
+        staged.version, before.version,
+        "the runner must not be disturbed"
+    );
+    assert_eq!(staged.refresh_version.0, before.refresh_version.0 + 1);
+    let staged_program = staged.staged_program.clone().unwrap();
+    assert_eq!(staged_program.program_version, Version(2));
+    assert_eq!(staged_program.program_status, ProgramStatus::Pending);
+
+    // The compiler picks the staged program and sees it as the program to compile.
+    let (_, next) = db
+        .get_next_sql_compilation("v0", 0, 1)
+        .await
+        .unwrap()
+        .expect("staged program is queued while the pipeline runs");
+    assert_eq!(next.id, pipeline.id);
+    assert_eq!(next.program_code, "b");
+    assert_eq!(next.program_version, Version(2));
+    compile_program_to_success(db, tenant_id, pipeline.id, Version(2), "bin2")
+        .await
+        .unwrap();
+
+    // The active program does not change, and the cleanup keeps both binaries.
+    let running = db.get_pipeline(tenant_id, "p").await.unwrap();
+    assert_eq!(running.program_code, "a");
+    assert_eq!(running.program_version, Version(1));
+    assert_eq!(running.program_status, ProgramStatus::Success);
+    assert_eq!(
+        running.staged_program.as_ref().unwrap().program_status,
+        ProgramStatus::Success
+    );
+    let retained: Vec<(PipelineId, Version, Option<String>)> = db
+        .list_pipeline_programs_across_all_tenants()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| {
+            (
+                p.pipeline_id,
+                p.program_version,
+                p.program_binary_integrity_checksum,
+            )
+        })
+        .collect();
+    assert_eq!(
+        retained,
+        vec![
+            (pipeline.id, Version(1), Some("bin1".to_string())),
+            (pipeline.id, Version(2), Some("bin2".to_string())),
+        ]
+    );
+
+    // Applying needs a stopped pipeline.
+    assert!(matches!(
+        db.apply_staged_program_and_start(
+            tenant_id,
+            "p",
+            Version(2),
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false
+        )
+        .await,
+        Err(DBError::StagedProgramApplyRestrictedToStopped)
+    ));
+    db.set_deployment_resources_desired_status_stopped(tenant_id, "p")
+        .await
+        .unwrap();
+    db.transit_deployment_resources_status_to_stopping(
+        tenant_id,
+        pipeline.id,
+        Version(1),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    db.transit_deployment_resources_status_to_stopped(tenant_id, pipeline.id, Version(1))
+        .await
+        .unwrap();
+
+    // A direct program edit fails while a program is staged.
+    assert!(matches!(
+        db.update_pipeline(
+            tenant_id,
+            "p",
+            &None,
+            &PatchClientMetadata::default(),
+            "v0",
+            false,
+            &None,
+            &Some("c".to_string()),
+            &None,
+            &None,
+            &None,
+        )
+        .await,
+        Err(DBError::StagedProgramExists)
+    ));
+
+    // A different version means that the client read an older staged program.
+    assert!(matches!(
+        db.apply_staged_program_and_start(
+            tenant_id,
+            "p",
+            Version(3),
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false
+        )
+        .await,
+        Err(DBError::StagedProgramVersionMismatch { .. })
+    ));
+
+    db.apply_staged_program_and_start(
+        tenant_id,
+        "p",
+        Version(2),
+        RuntimeDesiredStatus::Running,
+        BootstrapConfig::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let started = db.get_pipeline(tenant_id, "p").await.unwrap();
+    assert_eq!(started.program_code, "b");
+    assert_eq!(started.program_version, Version(2));
+    assert_eq!(started.program_status, ProgramStatus::Success);
+    assert_eq!(
+        started.program_binary_integrity_checksum,
+        Some("bin2".to_string())
+    );
+    assert_eq!(started.staged_program, None);
+    assert_eq!(
+        started.version,
+        Version(2),
+        "the runner sees a new pipeline version"
+    );
+    assert_eq!(
+        started.deployment_resources_desired_status,
+        ResourcesDesiredStatus::Provisioned
+    );
+
+    // A retry of the request succeeds, as a retry of a plain start does.
+    db.apply_staged_program_and_start(
+        tenant_id,
+        "p",
+        Version(2),
+        RuntimeDesiredStatus::Running,
+        BootstrapConfig::default(),
+        false,
+    )
+    .await
+    .unwrap();
+}
+
+/// A start that fails leaves the staged program in place: apply and start are one transaction.
+#[tokio::test]
+async fn staged_program_apply_is_atomic_with_start() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    let pipeline = db
+        .new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap();
+    compile_program_to_success(db, tenant_id, pipeline.id, Version(1), "bin1")
+        .await
+        .unwrap();
+    stage_code(db, tenant_id, "p", "v0", "b").await.unwrap();
+    compile_program_to_success(db, tenant_id, pipeline.id, Version(2), "bin2")
+        .await
+        .unwrap();
+
+    // Standby needs a file backend with sync, so the start step fails after the apply step.
+    assert!(matches!(
+        db.apply_staged_program_and_start(
+            tenant_id,
+            "p",
+            Version(2),
+            RuntimeDesiredStatus::Standby,
+            BootstrapConfig::default(),
+            false
+        )
+        .await,
+        Err(DBError::InitialStandbyNotAllowed)
+    ));
+    let after = db.get_pipeline(tenant_id, "p").await.unwrap();
+    assert_eq!(after.program_code, "a");
+    assert_eq!(after.program_version, Version(1));
+    assert_eq!(after.staged_program.unwrap().program_version, Version(2));
+}
+
+/// The program that waited longest compiles first, from either slot. Thus active programs that
+/// keep arriving cannot hold back a staged program.
+#[tokio::test]
+async fn staged_program_compiles_in_order_of_waiting() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    let p = db
+        .new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap();
+    compile_program_to_success(db, tenant_id, p.id, Version(1), "c1")
+        .await
+        .unwrap();
+    stage_code(db, tenant_id, "p", "v0", "b").await.unwrap();
+    db.new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("q", "c"))
+        .await
+        .unwrap();
+    let (_, next) = db
+        .get_next_sql_compilation("v0", 0, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((next.name.as_str(), next.program_code.as_str()), ("p", "b"));
+}
+
+/// Staging the active program at a new platform version compiles it ahead of the upgrade.
+#[tokio::test]
+async fn staged_program_precompiles_a_platform_upgrade() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    db.new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap();
+    let staged = stage_code(db, tenant_id, "p", "v1", "a")
+        .await
+        .unwrap()
+        .staged_program
+        .unwrap();
+    assert_eq!(
+        (
+            staged.platform_version.as_str(),
+            staged.program_code.as_str()
+        ),
+        ("v1", "a")
+    );
+}
+
+/// Refusals and the merge rules of staging.
+#[tokio::test]
+async fn staged_program_rules() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    let pipeline = db
+        .new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap();
+
+    // The active program waited longer, so it compiles first.
+    stage_code(db, tenant_id, "p", "v0", "b").await.unwrap();
+    let (_, next) = db
+        .get_next_sql_compilation("v0", 0, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (next.program_code.as_str(), next.program_version),
+        ("a", Version(1))
+    );
+
+    // Not compiled yet.
+    assert!(matches!(
+        db.apply_staged_program_and_start(
+            tenant_id,
+            "p",
+            Version(2),
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false
+        )
+        .await,
+        Err(DBError::StagedProgramNotReady {
+            program_status: ProgramStatus::Pending
+        })
+    ));
+
+    // Staging the same program again changes nothing. A missing field keeps its staged value.
+    let same = stage_code(db, tenant_id, "p", "v0", "b").await.unwrap();
+    assert_eq!(
+        same.staged_program.as_ref().unwrap().program_version,
+        Version(2)
+    );
+    let toml = db
+        .stage_program(
+            tenant_id,
+            "p",
+            "v0",
+            &None,
+            &None,
+            &Some("x".to_string()),
+            &None,
+        )
+        .await
+        .unwrap()
+        .staged_program
+        .unwrap();
+    assert_eq!(
+        (toml.program_code.as_str(), toml.udf_toml.as_str()),
+        ("b", "x")
+    );
+    assert_eq!(toml.program_version, Version(3));
+
+    // Staging the active program discards the staged one.
+    let back = db
+        .stage_program(
+            tenant_id,
+            "p",
+            "v0",
+            &Some("a".to_string()),
+            &None,
+            &Some("".to_string()),
+            &None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(back.staged_program, None);
+    assert!(matches!(
+        db.discard_staged_program(tenant_id, "p").await,
+        Err(DBError::StagedProgramNotFound)
+    ));
+
+    // A discarded version never comes back, so a late compilation result for it fails.
+    let staged = stage_code(db, tenant_id, "p", "v0", "c").await.unwrap();
+    let discarded_version = staged.staged_program.unwrap().program_version;
+    assert_eq!(discarded_version, Version(4));
+    db.transit_program_status_to_compiling_sql(tenant_id, pipeline.id, discarded_version)
+        .await
+        .unwrap();
+    db.discard_staged_program(tenant_id, "p").await.unwrap();
+    let restaged = stage_code(db, tenant_id, "p", "v0", "d").await.unwrap();
+    assert_eq!(restaged.staged_program.unwrap().program_version, Version(5));
+    assert!(matches!(
+        db.transit_program_status_to_pending(tenant_id, pipeline.id, discarded_version)
+            .await,
+        Err(DBError::OutdatedProgramVersion { .. })
+    ));
+    db.discard_staged_program(tenant_id, "p").await.unwrap();
+    let edited = db
+        .update_pipeline(
+            tenant_id,
+            "p",
+            &None,
+            &PatchClientMetadata::default(),
+            "v0",
+            false,
+            &None,
+            &Some("e".to_string()),
+            &None,
+            &None,
+            &None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        edited.program_version,
+        Version(6),
+        "an active program version also stays above every discarded staged version"
+    );
+
+    // A platform upgrade does not edit the program, so a PUT still works with a staged program.
+    stage_code(db, tenant_id, "p", "v0", "f").await.unwrap();
+    let upgraded = db
+        .update_pipeline(
+            tenant_id,
+            "p",
+            &None,
+            &PatchClientMetadata::default(),
+            "v1",
+            true,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upgraded.platform_version, "v1");
+    assert_eq!(upgraded.program_version, Version(8));
+    // Staging the same program again on the new platform version compiles it again.
+    let restaged = stage_code(db, tenant_id, "p", "v1", "f")
+        .await
+        .unwrap()
+        .staged_program
+        .unwrap();
+    assert_eq!(restaged.platform_version, "v1");
+    assert_eq!(restaged.program_version, Version(9));
+}
+
+/// A compiler reset puts every program it resets back in the queue at the same time, as
+/// Postgres `now()` does in one transaction, so the next compilation is the same in the model.
+#[tokio::test]
+async fn staged_program_compilation_reset_ties_like_the_model() {
+    let handle = test_setup().await;
+    for is_sql in [true, false] {
+        let tenant_id = TenantId(Uuid::now_v7());
+        let model = Mutex::new(DbModel {
+            tenants: BTreeMap::new(),
+            api_keys: BTreeMap::new(),
+            pipelines: BTreeMap::new(),
+            pipeline_events: BTreeMap::new(),
+            cluster_events: BTreeMap::new(),
+            oidc_trusts: BTreeMap::new(),
+            users: BTreeMap::new(),
+            memberships: BTreeMap::new(),
+        });
+        // The staged program of `low` and the active program of `high` are both claimed. The
+        // model resets active programs before staged ones, so the lower pipeline id must win
+        // the tie in both.
+        let low_id = Uuid::now_v7();
+        let high_id = Uuid::now_v7();
+        create_tenants_if_not_exists(&model, &handle, tenant_id)
+            .await
+            .unwrap();
+        let mut next = vec![];
+        for db in [&handle.db as &dyn Storage, &model as &dyn Storage] {
+            let low = db
+                .new_pipeline(tenant_id, low_id, "v0", staged_test_descr("low", "a"))
+                .await
+                .unwrap();
+            compile_program_to_success(db, tenant_id, low.id, Version(1), "bin1")
+                .await
+                .unwrap();
+            stage_code(db, tenant_id, "low", "v0", "b").await.unwrap();
+            let high = db
+                .new_pipeline(tenant_id, high_id, "v0", staged_test_descr("high", "c"))
+                .await
+                .unwrap();
+            for (id, version) in [(low.id, Version(2)), (high.id, Version(1))] {
+                db.transit_program_status_to_compiling_sql(tenant_id, id, version)
+                    .await
+                    .unwrap();
+                if !is_sql {
+                    db.transit_program_status_to_sql_compiled(
+                        tenant_id,
+                        id,
+                        version,
+                        &SqlCompilationInfo {
+                            exit_code: 0,
+                            messages: vec![],
+                        },
+                        &empty_program_info(),
+                    )
+                    .await
+                    .unwrap();
+                    db.transit_program_status_to_compiling_rust(tenant_id, id, version)
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let (_, p) = if is_sql {
+                db.clear_ongoing_sql_compilation_for_worker("v0", 0, 1)
+                    .await
+                    .unwrap();
+                db.get_next_sql_compilation("v0", 0, 1).await
+            } else {
+                db.clear_ongoing_rust_compilation_for_worker("v0", 0, 1)
+                    .await
+                    .unwrap();
+                db.get_next_rust_compilation("v0", 0, 1).await
+            }
+            .unwrap()
+            .unwrap();
+            next.push((p.name, p.program_version));
+        }
+        assert_eq!(next[0], ("low".to_string(), Version(2)), "is_sql={is_sql}");
+        assert_eq!(
+            next[1], next[0],
+            "is_sql={is_sql}: the model must pick what the database picks"
+        );
+    }
+}
+
+/// A compiler worker that restarts puts the staged programs it was compiling back in the queue.
+/// A staged program of another platform version compiles again, as for active programs.
+#[tokio::test]
+async fn staged_program_compilation_reset_for_worker() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    let ours = db
+        .new_pipeline(
+            tenant_id,
+            Uuid::now_v7(),
+            "v0",
+            staged_test_descr("ours", "a"),
+        )
+        .await
+        .unwrap();
+    let old = db
+        .new_pipeline(
+            tenant_id,
+            Uuid::now_v7(),
+            "v0",
+            staged_test_descr("old", "a"),
+        )
+        .await
+        .unwrap();
+    for pipeline in [&ours, &old] {
+        compile_program_to_success(db, tenant_id, pipeline.id, Version(1), "bin1")
+            .await
+            .unwrap();
+    }
+    stage_code(db, tenant_id, "ours", "v0", "b").await.unwrap();
+    db.transit_program_status_to_compiling_sql(tenant_id, ours.id, Version(2))
+        .await
+        .unwrap();
+    stage_code(db, tenant_id, "old", "v_old", "b")
+        .await
+        .unwrap();
+    assert_eq!(db.count_pipelines_needing_compilation().await.unwrap(), 2);
+
+    db.clear_ongoing_sql_compilation_for_worker("v0", 0, 1)
+        .await
+        .unwrap();
+
+    let ours = db.get_pipeline(tenant_id, "ours").await.unwrap();
+    let ours_staged = ours.staged_program.unwrap();
+    assert_eq!(ours_staged.program_status, ProgramStatus::Pending);
+    assert_eq!(ours_staged.program_version, Version(2));
+    let old = db.get_pipeline(tenant_id, "old").await.unwrap();
+    let old_staged = old.staged_program.unwrap();
+    assert_eq!(old_staged.platform_version, "v0");
+    assert_eq!(old_staged.program_status, ProgramStatus::Pending);
+    assert_eq!(
+        old_staged.program_version,
+        Version(3),
+        "a new version for a new compilation"
+    );
+    assert_eq!(
+        old.program_version,
+        Version(1),
+        "the active program is untouched"
+    );
 }

@@ -876,7 +876,7 @@ pub(crate) async fn perform_sql_compilation(
                             .await
                         {
                             Ok(pipeline) => {
-                                if pipeline.program_version != program_version {
+                                if !pipeline.has_program_version(program_version) {
                                     return Err(SqlCompilationError::Outdated);
                                 }
                             }

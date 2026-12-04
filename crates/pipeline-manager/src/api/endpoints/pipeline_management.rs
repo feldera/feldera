@@ -14,7 +14,7 @@ use crate::db::types::deployment::{
 };
 use crate::db::types::pipeline::{
     ClientMetadata, ExtendedPipelineDescr, ExtendedPipelineDescrMonitoring, PatchClientMetadata,
-    PipelineDescr, PipelineId,
+    PipelineDescr, PipelineId, StagedProgram, StagedProgramStatus,
 };
 use crate::db::types::program::{
     ProgramConfig, ProgramError, ProgramInfo, ProgramStatus, RuntimeSelector, has_rust_udfs,
@@ -96,6 +96,56 @@ fn remove_large_fields_from_program_info(
     program_info
 }
 
+/// A program that replaces the active program at the next start. It compiles while the pipeline
+/// continues to run the active program. The code, configuration and error fields are present
+/// only if the request selects all pipeline fields.
+#[derive(Serialize, ToSchema, Eq, PartialEq, Debug, Clone)]
+pub struct StagedProgramInfo {
+    pub platform_version: String,
+    /// Give this version as `staged_program_version` to `/start` to make this program active.
+    pub program_version: Version,
+    pub program_status: ProgramStatus,
+    pub program_status_since: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udf_rust: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udf_toml: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<ProgramConfig>)]
+    pub program_config: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_error: Option<ProgramError>,
+}
+
+impl StagedProgramInfo {
+    fn all(staged: &StagedProgram) -> Self {
+        StagedProgramInfo {
+            program_code: Some(staged.program_code.clone()),
+            udf_rust: Some(staged.udf_rust.clone()),
+            udf_toml: Some(staged.udf_toml.clone()),
+            program_config: Some(staged.program_config.clone()),
+            program_error: Some(staged.program_error.clone()),
+            ..Self::status(&staged.status())
+        }
+    }
+
+    fn status(staged: &StagedProgramStatus) -> Self {
+        StagedProgramInfo {
+            platform_version: staged.platform_version.clone(),
+            program_version: staged.program_version,
+            program_status: staged.program_status,
+            program_status_since: staged.program_status_since,
+            program_code: None,
+            udf_rust: None,
+            udf_toml: None,
+            program_config: None,
+            program_error: None,
+        }
+    }
+}
+
 /// Pipeline information.
 /// It both includes fields which are user-provided and system-generated.
 #[derive(Serialize, ToSchema, PartialEq, Debug, Clone)]
@@ -143,6 +193,10 @@ pub struct PipelineInfo {
     pub deployment_runtime_status_since: Option<DateTime<Utc>>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
     pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    /// The staged program that replaces the active program at the next start. It is absent if no
+    /// program is staged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_program: Option<StagedProgramInfo>,
 }
 
 /// Pipeline information (internal).
@@ -195,6 +249,10 @@ pub struct PipelineInfoInternal {
     pub deployment_runtime_status_since: Option<DateTime<Utc>>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
     pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    /// The staged program that replaces the active program at the next start. It is absent if no
+    /// program is staged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_program: Option<StagedProgramInfo>,
 }
 
 impl PipelineInfoInternal {
@@ -260,6 +318,10 @@ impl PipelineInfoInternal {
             deployment_runtime_desired_status: extended_pipeline.deployment_runtime_desired_status,
             deployment_runtime_desired_status_since: extended_pipeline
                 .deployment_runtime_desired_status_since,
+            staged_program: extended_pipeline
+                .staged_program
+                .as_ref()
+                .map(StagedProgramInfo::all),
         }
     }
 }
@@ -321,6 +383,10 @@ pub struct PipelineSelectedInfo {
     pub deployment_runtime_status_since: Option<DateTime<Utc>>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
     pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    /// The staged program that replaces the active program at the next start. It is absent if no
+    /// program is staged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_program: Option<StagedProgramInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connectors: Option<ConnectorStats>,
 }
@@ -381,6 +447,10 @@ pub struct PipelineSelectedInfoInternal {
     pub deployment_runtime_status_since: Option<DateTime<Utc>>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
     pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    /// The staged program that replaces the active program at the next start. It is absent if no
+    /// program is staged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_program: Option<StagedProgramInfo>,
     #[serde(flatten, default)]
     pub bootstrap_config: BootstrapConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -455,6 +525,10 @@ impl PipelineSelectedInfoInternal {
             deployment_runtime_desired_status: extended_pipeline.deployment_runtime_desired_status,
             deployment_runtime_desired_status_since: extended_pipeline
                 .deployment_runtime_desired_status_since,
+            staged_program: extended_pipeline
+                .staged_program
+                .as_ref()
+                .map(StagedProgramInfo::all),
             bootstrap_config: extended_pipeline.bootstrap_policy.unwrap_or_default(),
             connectors: None,
         }
@@ -518,6 +592,10 @@ impl PipelineSelectedInfoInternal {
             deployment_runtime_desired_status: extended_pipeline.deployment_runtime_desired_status,
             deployment_runtime_desired_status_since: extended_pipeline
                 .deployment_runtime_desired_status_since,
+            staged_program: extended_pipeline
+                .staged_program
+                .as_ref()
+                .map(StagedProgramInfo::status),
             bootstrap_config: extended_pipeline.bootstrap_policy.unwrap_or_default(),
             connectors: None,
         }
@@ -579,6 +657,7 @@ pub enum PipelineFieldSelector {
     /// - `bootstrap_policy`
     /// - `silent_bootstrap`
     /// - `concurrent_bootstrap`
+    /// - `staged_program` (only if a program is staged)
     All,
     /// Select only the fields required to know the status of a pipeline.
     ///
@@ -616,6 +695,7 @@ pub enum PipelineFieldSelector {
     /// - `bootstrap_policy`
     /// - `silent_bootstrap`
     /// - `concurrent_bootstrap`
+    /// - `staged_program`, without its code, configuration and errors (only if a program is staged)
     Status,
     /// Select the fields included in `Status` plus aggregated connector error statistics.
     ///
@@ -746,6 +826,17 @@ pub struct PatchPipelineInternal {
     pub program_config: Option<serde_json::Value>,
 }
 
+/// Refuses a request that stages or applies a program if the unstable feature is not enabled.
+fn check_staged_program_enabled(action: &str) -> Result<(), ManagerError> {
+    if !has_unstable_feature("staged_program") {
+        Err(ApiError::UnsupportedPipelineAction {
+            action: action.to_string(),
+            reason: "staged programs are an unstable feature. Enable it with the unstable feature 'staged_program' (FELDERA_UNSTABLE_FEATURES).".to_string(),
+        })?;
+    }
+    Ok(())
+}
+
 /// Refuses a pipeline write with Rust UDFs when the instance does not allow them.
 fn check_rust_udfs_allowed(
     common_config: &CommonConfig,
@@ -789,6 +880,12 @@ pub struct PostStartPipelineParameters {
     concurrent_bootstrap: bool,
     #[serde(default = "default_pipeline_start_dismiss_error")]
     dismiss_error: bool,
+    /// Makes the staged program with this version the active program before the start
+    /// (unstable feature `staged_program`). The pipeline must be stopped, and the staged
+    /// program must have compilation status `success`. If the staged program has a different
+    /// version, it changed after you read it, and the start fails.
+    #[serde(default)]
+    staged_program_version: Option<i64>,
 }
 
 /// Default for the `force` query parameter when POST a pipeline stop.
@@ -1356,6 +1453,134 @@ pub(crate) async fn patch_pipeline(
         .json(returned_pipeline))
 }
 
+/// The program fields of a staged program (PATCH). A missing field keeps the staged value, or
+/// the active value if no program is staged.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PatchStagedProgram {
+    pub program_code: Option<String>,
+    pub udf_rust: Option<String>,
+    pub udf_toml: Option<String>,
+    #[schema(value_type = Option<ProgramConfig>)]
+    pub program_config: Option<serde_json::Value>,
+}
+
+/// Stage Program
+///
+/// Stage a program that replaces the active program at the next start. The staged program
+/// compiles while the pipeline continues to run the active program. Thus a restart with
+/// `/start?staged_program_version=N` does not wait for the compilation.
+///
+/// This is an unstable feature. Enable it with the unstable feature `staged_program`.
+///
+/// A missing field keeps the staged value, or the active value if no program is staged.
+/// If the result is equal to the active program and its platform version, the endpoint discards
+/// the staged program. Stage the active program to compile it for a new platform version.
+/// While a program is staged, a `PATCH` of the program fields of the pipeline fails.
+#[utoipa::path(
+    context_path = "/v0",
+    security(("JSON web token (JWT) or API key" = [])),
+    params(
+        ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+    ),
+    request_body = PatchStagedProgram,
+    responses(
+        (status = OK
+            , description = "Program is staged"
+            , body = PipelineInfo),
+        (status = NOT_FOUND
+            , description = "Pipeline with that name does not exist"
+            , body = ErrorResponse
+            , example = json!(examples::error_unknown_pipeline_name())),
+        (status = BAD_REQUEST
+            , description = "Invalid program configuration, or Rust UDFs are not allowed"
+            , body = ErrorResponse),
+        (status = METHOD_NOT_ALLOWED
+            , description = "The unstable feature `staged_program` is not enabled"
+            , body = ErrorResponse),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
+    ),
+    tag = "Pipeline CRUD"
+)]
+#[patch("/pipelines/{pipeline_name}/staged")]
+pub(crate) async fn patch_staged_program(
+    state: WebData<ServerState>,
+    tenant_id: ReqData<TenantId>,
+    path: web::Path<String>,
+    body: web::Json<PatchStagedProgram>,
+) -> Result<HttpResponse, ManagerError> {
+    let pipeline_name = path.into_inner();
+    check_staged_program_enabled("PATCH /staged")?;
+    check_rust_udfs_allowed(&state.common_config, &body.udf_rust, &body.udf_toml)?;
+    let pipeline = state
+        .db
+        .lock()
+        .await
+        .stage_program(
+            *tenant_id,
+            &pipeline_name,
+            &state.common_config.platform_version,
+            &body.program_code,
+            &body.udf_rust,
+            &body.udf_toml,
+            &body.program_config,
+        )
+        .await?;
+    info!(
+        pipeline = %pipeline_name,
+        pipeline_id = %pipeline.id,
+        tenant = %tenant_id.0,
+        "Staged program version {:?}",
+        pipeline.staged_program.as_ref().map(|staged| staged.program_version)
+    );
+    Ok(HttpResponse::Ok()
+        .insert_header(CacheControl(vec![CacheDirective::NoCache]))
+        .json(PipelineInfoInternal::new(pipeline)))
+}
+
+/// Discard Staged Program
+///
+/// Discard the staged program. The active program does not change.
+#[utoipa::path(
+    context_path = "/v0",
+    security(("JSON web token (JWT) or API key" = [])),
+    params(
+        ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+    ),
+    responses(
+        (status = OK
+            , description = "Staged program is discarded"
+            , body = PipelineInfo),
+        (status = NOT_FOUND
+            , description = "Pipeline with that name does not exist, or it has no staged program"
+            , body = ErrorResponse),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
+    ),
+    tag = "Pipeline CRUD"
+)]
+#[delete("/pipelines/{pipeline_name}/staged")]
+pub(crate) async fn delete_staged_program(
+    state: WebData<ServerState>,
+    tenant_id: ReqData<TenantId>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, ManagerError> {
+    let pipeline_name = path.into_inner();
+    let pipeline = state
+        .db
+        .lock()
+        .await
+        .discard_staged_program(*tenant_id, &pipeline_name)
+        .await?;
+    info!(
+        pipeline = %pipeline_name,
+        pipeline_id = %pipeline.id,
+        tenant = %tenant_id.0,
+        "Discarded staged program"
+    );
+    Ok(HttpResponse::Ok()
+        .insert_header(CacheControl(vec![CacheDirective::NoCache]))
+        .json(PipelineInfoInternal::new(pipeline)))
+}
+
 /// Refuses a `runtime_config` that the runner refuses at start, so that it fails now instead of
 /// at the next start. Only new values are checked: stored ones still load.
 fn check_runtime_config_limits(
@@ -1906,13 +2131,19 @@ pub(crate) async fn delete_pipeline(
         (status = ACCEPTED
             , description = "Action is accepted and is being performed"),
         (status = NOT_FOUND
-            , description = "Pipeline with that name does not exist"
+            , description = "Pipeline with that name does not exist, or `staged_program_version` is given and no program is staged"
             , body = ErrorResponse
             , example = json!(examples::error_unknown_pipeline_name())),
         (status = BAD_REQUEST
             , description = "Action could not be performed"
             , body = ErrorResponse
             , example = json!(examples::error_illegal_pipeline_action())),
+        (status = METHOD_NOT_ALLOWED
+            , description = "`staged_program_version` is given and the unstable feature `staged_program` is not enabled"
+            , body = ErrorResponse),
+        (status = CONFLICT
+            , description = "The staged program has a different version than `staged_program_version`"
+            , body = ErrorResponse),
         (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
     ),
     tag = "Pipeline Lifecycle"
@@ -1931,7 +2162,11 @@ pub(crate) async fn post_pipeline_start(
         silent_bootstrap,
         concurrent_bootstrap,
         dismiss_error,
+        staged_program_version,
     } = query.into_inner();
+    if staged_program_version.is_some() {
+        check_staged_program_enabled("/start?staged_program_version")?;
+    }
 
     let bootstrap_config = BootstrapConfig {
         bootstrap_policy: Some(bootstrap_policy),
@@ -1942,54 +2177,40 @@ pub(crate) async fn post_pipeline_start(
         .validate()
         .map_err(|reason| ApiError::InvalidBootstrapConfig { reason })?;
 
-    let pipeline_id = match initial.as_str() {
-        "standby" => {
-            state
-                .db
-                .lock()
-                .await
-                .set_deployment_resources_desired_status_provisioned(
-                    *tenant_id,
-                    &pipeline_name,
-                    RuntimeDesiredStatus::Standby,
-                    bootstrap_config,
-                    dismiss_error,
-                )
-                .await?
-        }
-        "paused" => {
-            state
-                .db
-                .lock()
-                .await
-                .set_deployment_resources_desired_status_provisioned(
-                    *tenant_id,
-                    &pipeline_name,
-                    RuntimeDesiredStatus::Paused,
-                    bootstrap_config,
-                    dismiss_error,
-                )
-                .await?
-        }
-        "running" => {
-            state
-                .db
-                .lock()
-                .await
-                .set_deployment_resources_desired_status_provisioned(
-                    *tenant_id,
-                    &pipeline_name,
-                    RuntimeDesiredStatus::Running,
-                    bootstrap_config,
-                    dismiss_error,
-                )
-                .await?
-        }
+    let initial_status = match initial.as_str() {
+        "standby" => RuntimeDesiredStatus::Standby,
+        "paused" => RuntimeDesiredStatus::Paused,
+        "running" => RuntimeDesiredStatus::Running,
         _ => Err(ManagerError::from(ApiError::UnsupportedPipelineAction {
             action: format!("/start?initial={initial}"),
             reason: format!("unknown initial runtime desired status: {initial}"),
         }))?,
     };
+    let db = state.db.lock().await;
+    let pipeline_id = match staged_program_version {
+        None => {
+            db.set_deployment_resources_desired_status_provisioned(
+                *tenant_id,
+                &pipeline_name,
+                initial_status,
+                bootstrap_config,
+                dismiss_error,
+            )
+            .await?
+        }
+        Some(staged_program_version) => {
+            db.apply_staged_program_and_start(
+                *tenant_id,
+                &pipeline_name,
+                Version(staged_program_version),
+                initial_status,
+                bootstrap_config,
+                dismiss_error,
+            )
+            .await?
+        }
+    };
+    drop(db);
 
     info!(
         pipeline_id = %pipeline_id,
@@ -2589,6 +2810,82 @@ mod tests {
                     json!(null),
                     "{method} {uri} {body}"
                 );
+            }
+        }
+    }
+
+    /// With the unstable feature `staged_program` off (as in the tests), staging and applying
+    /// fail, and a start without a staged version works as before. A discard stays possible.
+    #[actix_web::test]
+    async fn staged_program_requests_need_the_unstable_feature() {
+        use crate::api::main::ServerState;
+        use crate::db::test::setup_pg;
+        use crate::db::types::tenant::TenantId;
+        use actix_web::{App, HttpMessage, test, web};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+        use uuid::Uuid;
+
+        crate::ensure_default_crypto_provider();
+        assert!(!crate::has_unstable_feature("staged_program"));
+        let (db, _temp) = setup_pg().await;
+        let db = Arc::new(Mutex::new(db));
+        let cases = [
+            // (method, uri, body, expected status, expected error code)
+            (
+                "PUT",
+                "/pipelines/p",
+                json!({"name": "p", "program_code": ""}),
+                201,
+                None,
+            ),
+            (
+                "PATCH",
+                "/pipelines/p/staged",
+                json!({"program_code": "x"}),
+                405,
+                Some("UnsupportedPipelineAction"),
+            ),
+            (
+                "POST",
+                "/pipelines/p/start?staged_program_version=2",
+                json!(null),
+                405,
+                Some("UnsupportedPipelineAction"),
+            ),
+            (
+                "DELETE",
+                "/pipelines/p/staged",
+                json!(null),
+                404,
+                Some("StagedProgramNotFound"),
+            ),
+            // A start without a staged version works as before.
+            ("POST", "/pipelines/p/start", json!(null), 202, None),
+        ];
+        for (method, uri, body, expected_status, expected_code) in cases {
+            let state = ServerState::test_state(db.clone()).await;
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(state))
+                    .service(super::put_pipeline)
+                    .service(super::patch_staged_program)
+                    .service(super::delete_staged_program)
+                    .service(super::post_pipeline_start),
+            )
+            .await;
+            let req = test::TestRequest::default()
+                .method(method.parse().unwrap())
+                .uri(uri)
+                .set_json(&body)
+                .to_request();
+            req.extensions_mut().insert(TenantId(Uuid::nil()));
+            let resp = test::call_service(&app, req).await;
+            let status = resp.status();
+            let response: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(status, expected_status, "{method} {uri}: {response}");
+            if let Some(code) = expected_code {
+                assert_eq!(response["error_code"], code, "{method} {uri}");
             }
         }
     }
