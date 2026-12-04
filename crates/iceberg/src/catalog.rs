@@ -11,7 +11,8 @@ use iceberg_catalog_glue::{
     GLUE_CATALOG_PROP_WAREHOUSE,
 };
 use iceberg_catalog_rest::{
-    RestCatalogBuilder, REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE,
+    RestCatalogBuilder, AUTH_TYPE_OAUTH2, REST_CATALOG_PROP_AUTH_TYPE, REST_CATALOG_PROP_URI,
+    REST_CATALOG_PROP_WAREHOUSE,
 };
 use iceberg_catalog_s3tables::{
     S3TablesCatalogBuilder, S3TABLES_CATALOG_PROP_ENDPOINT_URL,
@@ -50,6 +51,16 @@ pub(crate) fn apply_fileio_defaults(props: &mut HashMap<String, String>) {
     props
         .entry(iceberg_storage_opendal::OPENDAL_IO_TIMEOUT_MS.to_string())
         .or_insert_with(|| "60000".to_string());
+}
+
+/// Sets `rest.auth.type` to `oauth2` if the config has OAuth settings and the user did not set it.
+/// The client infers the same type, but logs a warning on each connect.
+fn set_rest_auth_type(props: &mut HashMap<String, String>, rest: &RestCatalogConfig) {
+    if rest.token.is_some() || rest.credential.is_some() || rest.oauth2_server_uri.is_some() {
+        props
+            .entry(REST_CATALOG_PROP_AUTH_TYPE.to_string())
+            .or_insert(AUTH_TYPE_OAUTH2.to_string());
+    }
 }
 
 /// The catalog settings of a connector.
@@ -106,6 +117,7 @@ impl CatalogConfig<'_> {
                 set("prefix", &rest.prefix);
                 set("scope", &rest.scope);
                 set("token", &rest.token);
+                set_rest_auth_type(&mut props, rest);
                 for (header, value) in rest.headers.iter().flatten() {
                     props.insert(format!("header.{header}"), value.clone());
                 }
@@ -142,6 +154,44 @@ impl CatalogConfig<'_> {
                     .map_err(|e| anyhow!("error creating S3 Tables catalog client: {e}"))?;
                 Ok(Arc::new(catalog))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rest_auth_type_is_oauth2_only_with_oauth_settings() {
+        // (connector config, `rest.auth.type` the user set, expected `rest.auth.type`)
+        let cases = [
+            (r#"{"rest.uri": "http://catalog"}"#, None, None),
+            (r#"{"rest.token": "t"}"#, None, Some(AUTH_TYPE_OAUTH2)),
+            (
+                r#"{"rest.credential": "id:secret"}"#,
+                None,
+                Some(AUTH_TYPE_OAUTH2),
+            ),
+            (
+                r#"{"rest.oauth2-server-uri": "http://auth"}"#,
+                None,
+                Some(AUTH_TYPE_OAUTH2),
+            ),
+            (r#"{"rest.token": "t"}"#, Some("none"), Some("none")),
+        ];
+        for (config, user_type, expected) in cases {
+            let rest: RestCatalogConfig = serde_json::from_str(config).unwrap();
+            let mut props = HashMap::new();
+            if let Some(user_type) = user_type {
+                props.insert(
+                    REST_CATALOG_PROP_AUTH_TYPE.to_string(),
+                    user_type.to_string(),
+                );
+            }
+            set_rest_auth_type(&mut props, &rest);
+            let actual = props.get(REST_CATALOG_PROP_AUTH_TYPE).map(String::as_str);
+            assert_eq!(actual, expected, "{config} with user type {user_type:?}");
         }
     }
 }
