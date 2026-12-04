@@ -27,6 +27,14 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: the writer threads of the PostgreSQL output connector no
+  longer wait for each other while they hold a transaction.  Each thread
+  commits its part of a batch when it is done.  Before, a pool of a
+  connection pooler that was smaller than the number of threads stopped each
+  batch until the pooler timeout, and a row lock between two threads (from a
+  trigger, a foreign key or a second unique index) hung the batch.  A reader
+  can now see a part of a batch for longer.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

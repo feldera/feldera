@@ -1368,6 +1368,11 @@ impl Controller {
         self.inner.output_endpoint_command(endpoint_name, command)
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn weak_inner(&self) -> Weak<ControllerInner> {
+        Arc::downgrade(&self.inner)
+    }
+
     /// Returns the current controller status.
     pub fn status(&self) -> &ControllerStatus {
         &self.inner.status
