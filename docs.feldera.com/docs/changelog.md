@@ -31,7 +31,10 @@ Source edition can be found on github.
   librdkafka options that run a command or load code in the pipeline:
   `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`,
   `ssl.engine.id`, and `ssl.providers`.  A connector that sets one of them
-  fails with an error that names the option.
+  fails with an error that names the option.  The values of
+  `sasl.kerberos.principal` and `sasl.kerberos.keytab` can only contain ASCII
+  letters, digits, and `.`, `_`, `/`, `@`, `-`, because librdkafka puts them
+  into its `kinit` shell command.
 
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The

@@ -686,15 +686,34 @@ pub const FORBIDDEN_KAFKA_OPTIONS: &[&str] = &[
     "ssl.providers",
 ];
 
-/// Returns an error if `options` sets an option of [FORBIDDEN_KAFKA_OPTIONS].
+/// librdkafka options whose values the default `sasl.kerberos.kinit.cmd`
+/// puts into a shell command, so their values can only use
+/// [is_shell_safe] characters.
+pub const SHELL_KAFKA_OPTIONS: &[&str] = &["sasl.kerberos.principal", "sasl.kerberos.keytab"];
+
+/// Whether the shell reads `c` as itself, inside or outside double quotes.
+fn is_shell_safe(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._/@-".contains(c)
+}
+
+/// Returns an error if `options`, as `(name, value)` pairs, sets an option of
+/// [FORBIDDEN_KAFKA_OPTIONS], or an option of [SHELL_KAFKA_OPTIONS] to a value
+/// that the shell could interpret.
 pub fn check_kafka_options(
-    options: impl IntoIterator<Item = impl AsRef<str>>,
+    options: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
 ) -> Result<(), String> {
-    for key in options {
+    for (key, value) in options {
         let key = key.as_ref();
         if FORBIDDEN_KAFKA_OPTIONS.contains(&key) {
             return Err(format!(
                 "Kafka option {key:?} is not allowed: it makes the Kafka client run a command or load code in the pipeline process"
+            ));
+        }
+        // The value is not in the error: a keytab path or principal can be
+        // sensitive.
+        if SHELL_KAFKA_OPTIONS.contains(&key) && !value.as_ref().chars().all(is_shell_safe) {
+            return Err(format!(
+                "Kafka option {key:?} can only contain ASCII letters, digits, and '.', '_', '/', '@', '-': librdkafka puts it into a shell command"
             ));
         }
     }
@@ -1144,7 +1163,7 @@ mod compat {
                     ));
                 }
             }
-            super::check_kafka_options(compat.kafka_options.keys())?;
+            super::check_kafka_options(&compat.kafka_options)?;
 
             Ok(Self {
                 topic,
@@ -1686,6 +1705,27 @@ mod debug_tests {
             .unwrap_err()
             .to_string();
             assert!(error.contains(option), "{option}: {error}");
+        }
+        for option in super::SHELL_KAFKA_OPTIONS {
+            for value in [
+                "x; touch /tmp/pwned #",
+                "$(touch /tmp/pwned)",
+                "`id`",
+                "a b",
+            ] {
+                let error = serde_json::from_value::<KafkaInputConfig>(json!({
+                    "topic": "t",
+                    *option: value
+                }))
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains(option), "{option}: {error}");
+            }
+            serde_json::from_value::<KafkaInputConfig>(json!({
+                "topic": "t",
+                *option: "kafka/host-1.example.com@EXAMPLE_REALM"
+            }))
+            .unwrap();
         }
     }
 }

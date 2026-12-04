@@ -687,20 +687,56 @@ mod forbidden_option_tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
-    fn config(options: serde_json::Value) -> KafkaOutputConfig {
-        let mut config = json!({"topic": "t", "bootstrap.servers": "127.0.0.1:1"});
-        config
-            .as_object_mut()
-            .unwrap()
-            .extend(options.as_object().unwrap().clone());
-        serde_json::from_value(config).unwrap()
+    /// An output configuration with `options` on top of a topic and a broker
+    /// that does not answer.
+    fn config(options: serde_json::Value) -> Config {
+        Config(json!({"topic": "t", "bootstrap.servers": "127.0.0.1:1"})).with(&options)
+    }
+
+    struct Config(serde_json::Value);
+
+    impl Config {
+        /// Adds `options`, keeping the options that are already set.
+        fn with(mut self, options: &serde_json::Value) -> Self {
+            for (key, value) in options.as_object().unwrap() {
+                self.0
+                    .as_object_mut()
+                    .unwrap()
+                    .entry(key)
+                    .or_insert(value.clone());
+            }
+            self
+        }
+    }
+
+    impl From<Config> for KafkaOutputConfig {
+        fn from(config: Config) -> Self {
+            serde_json::from_value(config.0).unwrap()
+        }
+    }
+
+    /// Each option that the endpoints must refuse, with a value.
+    fn refused_options(marker: &str) -> Vec<(&'static str, String)> {
+        let mut options: Vec<_> = FORBIDDEN_KAFKA_OPTIONS
+            .iter()
+            .map(|option| (*option, "x".to_string()))
+            .collect();
+        // librdkafka's default `sasl.kerberos.kinit.cmd` puts these values into
+        // a shell command.
+        options.push(("sasl.kerberos.principal", format!("x; touch {marker} #")));
+        options.push(("sasl.kerberos.keytab", format!("$(touch {marker})")));
+        options
     }
 
     #[test]
     fn output_endpoints_reject_forbidden_options() {
-        for option in FORBIDDEN_KAFKA_OPTIONS {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran").display().to_string();
+        // With GSSAPI, librdkafka runs the kinit command when it creates a client.
+        let gssapi = json!({"security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "GSSAPI"});
+        for (option, value) in refused_options(&marker) {
             let error = KafkaOutputEndpoint::new(
-                config(json!({*option: "x"})),
+                config(json!({option: value})).with(&gssapi).into(),
                 "o",
                 CancellationToken::new(),
             )
@@ -709,17 +745,23 @@ mod forbidden_option_tests {
             assert!(format!("{error:#}").contains(option), "{option}: {error:#}");
 
             for options in [
-                json!({*option: "x"}),
-                json!({"fault_tolerance": {"producer_options": {*option: "x"}}}),
-                json!({"fault_tolerance": {"consumer_options": {*option: "x"}}}),
+                json!({option: value}),
+                json!({"fault_tolerance": {"producer_options": {option: value}}}),
+                json!({"fault_tolerance": {"consumer_options": {option: value}}}),
             ] {
-                let error =
-                    KafkaFtOutputEndpoint::new(config(options), CancellationToken::new(), None)
-                        .err()
-                        .unwrap_or_else(|| panic!("{option} accepted"));
+                let error = KafkaFtOutputEndpoint::new(
+                    config(options).with(&gssapi).into(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{option} accepted"));
                 assert!(format!("{error:#}").contains(option), "{option}: {error:#}");
             }
         }
+        // librdkafka runs the command on a timer of its own thread.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!std::path::Path::new(&marker).exists(), "a command ran");
     }
 }
 
