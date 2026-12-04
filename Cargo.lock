@@ -5866,6 +5866,7 @@ dependencies = [
  "hex",
  "itertools 0.14.0",
  "lexical-core",
+ "libc",
  "like",
  "md-5 0.10.6",
  "num",

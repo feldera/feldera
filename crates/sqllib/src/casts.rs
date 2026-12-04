@@ -4458,8 +4458,6 @@ pub fn unwrap_value<T>(value: Option<T>, message: &'static str) -> SqlResult<T> 
 
 #[cfg(test)]
 mod tests {
-    use arcstr::ArcStr;
-
     use crate::{
         SqlString, Uuid, cast_to_s_LongInterval_MONTHS, cast_to_s_LongInterval_YEARS,
         cast_to_s_LongInterval_YEARS_TO_MONTHS, cast_to_s_ShortInterval_DAYS,
@@ -4965,13 +4963,9 @@ mod tests {
             SqlString::from_ref("FALSE")
         );
 
-        // Make sure we really get the static literals.
-        assert!(ArcStr::is_static(
-            cast_to_s_b(true, -1, false).unwrap().as_ref()
-        ));
-        assert!(ArcStr::is_static(
-            cast_to_s_b(false, -1, false).unwrap().as_ref()
-        ));
+        // Make sure the results do not allocate.
+        assert!(cast_to_s_b(true, -1, false).unwrap().is_inline());
+        assert!(cast_to_s_b(false, -1, false).unwrap().is_inline());
     }
 
     #[test]

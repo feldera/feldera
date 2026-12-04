@@ -25,25 +25,27 @@ use rkyv::{
     DeserializeUnsized, Fallible, SerializeUnsized,
     string::{ArchivedString, StringResolver},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use size_of::{Context, SizeOf};
 use std::{
     cmp::max,
-    fmt::{Display, Formatter},
-    mem::{MaybeUninit, transmute},
+    fmt::{Debug, Display, Formatter},
+    hash::{Hash, Hasher},
     sync::Arc,
 };
 use tracing::warn;
 use xxhash_rust::xxh64::xxh64;
 
-type StringRef = ArcStr;
+mod repr;
 
-/// An immutable reference counted string.
-#[derive(
-    Clone, Default, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, IsNone,
-)]
-#[serde(transparent)]
-pub struct SqlString(StringRef);
+use repr::Repr;
+
+/// An immutable string.
+///
+/// A short string is stored inline, a long one is reference counted. See
+/// [`repr`] for why.
+#[derive(Clone, IsNone)]
+pub struct SqlString(Repr);
 
 /// String representation used by the Feldera SQL runtime
 impl SqlString {
@@ -51,8 +53,11 @@ impl SqlString {
         Self::default()
     }
 
+    /// Constructs a `SqlString` that contains a copy of `value`.
+    ///
+    /// Allocates only if `value` is too long to be stored inline.
     pub fn from_ref(value: &str) -> Self {
-        SqlString(StringRef::from(value.to_string()))
+        SqlString(Repr::from_str(value))
     }
 
     /// Constructs a `SqlString` that contains `value`.
@@ -60,18 +65,19 @@ impl SqlString {
     /// If `candidate` is the same as `value`, then reuses it instead of
     /// allocating a new string and copying into it.
     pub fn maybe_reuse(value: &str, candidate: &SqlString) -> Self {
-        if value.as_ptr() == candidate.str().as_ptr() && value.len() == candidate.len() {
-            candidate.clone()
-        } else {
-            SqlString(StringRef::from(value.to_string()))
+        match candidate.0.as_heap() {
+            Some(heap) if value.as_ptr() == heap.as_ptr() && value.len() == heap.len() => {
+                candidate.clone()
+            }
+            _ => Self::from_ref(value),
         }
     }
 
     /// Constructs a `SqlString` that contains all of `strings` concatenated.
     ///
     /// This is more efficient than concatenating into a `String` and then
-    /// converting it to a `SqlString` because `ArcStr::from` always allocates
-    /// and copies.
+    /// converting it to a `SqlString` because it does not allocate the
+    /// intermediate `String`.
     pub fn from_concat(strings: &[&str]) -> Self {
         Self::from_concat_iterator(strings.iter().copied())
     }
@@ -86,43 +92,109 @@ impl SqlString {
         I: IntoIterator<Item = &'a str>,
         I::IntoIter: Clone,
     {
-        fn copy_bytes_uninit(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
-            // SAFETY: &[T] and &[MaybeUninit<T>] have the same layout.
-            let src: &[MaybeUninit<u8>] = unsafe { transmute(src) };
-            dst.copy_from_slice(src);
-        }
-
-        let strings = strings.into_iter();
-        let len = strings.clone().map(|s| s.len()).sum::<usize>();
-        if len > 0 {
-            Self(unsafe {
-                ArcStr::init_with_unchecked(len, |buf| {
-                    let mut offset = 0;
-                    for s in strings {
-                        let end = offset + s.len();
-                        copy_bytes_uninit(&mut buf[offset..end], s.as_bytes());
-                        offset = end;
-                    }
-                    debug_assert_eq!(offset, len);
-                })
-            })
-        } else {
-            // `ArcStr::init_with_unchecked()` panics for zero-length output
-            // (see https://github.com/thomcc/arcstr/issues/67).
-            Self(ArcStr::new())
-        }
+        Self(Repr::concat(strings.into_iter()))
     }
 
     pub fn str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.str().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.str().is_empty()
+    }
+
+    /// Returns true if the string is stored inline, without a heap allocation
+    /// or a reference count.
+    pub fn is_inline(&self) -> bool {
+        self.0.as_heap().is_none()
+    }
+
+    /// Returns the reference counted string, or `None` if the string is
+    /// stored inline.
+    pub fn as_arcstr(&self) -> Option<&ArcStr> {
+        self.0.as_heap()
+    }
+}
+
+impl Default for SqlString {
+    fn default() -> Self {
+        Self(Repr::empty())
+    }
+}
+
+// Equality, order, and hash are those of the text, as they were when
+// `SqlString` was a wrapper of `ArcStr`. `__HashRepr` and `OrdRepr` below
+// depend on this.
+
+impl PartialEq for SqlString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.str() == other.str()
+    }
+}
+
+impl Eq for SqlString {}
+
+impl PartialOrd for SqlString {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SqlString {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.str().cmp(other.str())
+    }
+}
+
+impl Hash for SqlString {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.str().hash(state)
+    }
+}
+
+impl Debug for SqlString {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SqlString").field(&self.str()).finish()
+    }
+}
+
+impl Serialize for SqlString {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SqlString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+
+        impl serde::de::Visitor<'_> for StrVisitor {
+            type Value = SqlString;
+
+            fn expecting(&self, f: &mut Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<SqlString, E> {
+                Ok(SqlString::from_ref(v))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<SqlString, E> {
+                std::str::from_utf8(v)
+                    .map(SqlString::from_ref)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(v), &self))
+            }
+        }
+
+        deserializer.deserialize_str(StrVisitor)
     }
 }
 
@@ -131,26 +203,25 @@ deserialize_without_context!(SqlString);
 
 impl Display for SqlString {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
-        self.str().fmt(f)
+        Display::fmt(self.str(), f)
     }
 }
 
 impl From<ArcStr> for SqlString {
     fn from(value: ArcStr) -> Self {
-        SqlString(value)
+        SqlString(Repr::from_arcstr(value))
     }
 }
 
 impl From<String> for SqlString {
     fn from(value: String) -> Self {
-        SqlString(StringRef::from(value))
+        SqlString::from_ref(&value)
     }
 }
 
 impl From<char> for SqlString {
     fn from(value: char) -> Self {
-        // This avoids allocating and destroying a `String`.
-        SqlString(StringRef::from(value.encode_utf8(&mut [0; 4])))
+        SqlString::from_ref(value.encode_utf8(&mut [0; 4]))
     }
 }
 
@@ -160,15 +231,17 @@ impl From<&str> for SqlString {
     }
 }
 
-impl AsRef<ArcStr> for SqlString {
-    fn as_ref(&self) -> &ArcStr {
-        &self.0
+impl AsRef<str> for SqlString {
+    fn as_ref(&self) -> &str {
+        self.str()
     }
 }
 
 impl SizeOf for SqlString {
     fn size_of_children(&self, context: &mut Context) {
-        self.0.size_of_children(context);
+        if let Some(heap) = self.0.as_heap() {
+            heap.size_of_children(context);
+        }
     }
 }
 
@@ -438,7 +511,7 @@ pub fn repeat__(value: SqlString, count: i32) -> SqlString {
     if count <= 0 {
         SqlString::default()
     } else {
-        SqlString(ArcStr::repeat(value.str(), count as usize))
+        SqlString::from_concat_iterator(std::iter::repeat_n(value.str(), count as usize))
     }
 }
 
@@ -650,7 +723,7 @@ some_function2!(split2, SqlString, SqlString, Array<SqlString>);
 
 #[doc(hidden)]
 pub fn split1_(source: SqlString) -> Array<SqlString> {
-    split2__(source, SqlString(arcstr::literal!(",")))
+    split2__(source, SqlString::from_ref(","))
 }
 
 some_function1!(split1, SqlString, Array<SqlString>);
@@ -1081,11 +1154,41 @@ some_polymorphic_function2!(xxhash, s, SqlString, i64, i64, i64);
 
 #[cfg(test)]
 mod test {
+    use super::repr::INLINE_CAP;
     use crate::SqlString;
+    use arcstr::ArcStr;
     use rkyv::{option::ArchivedOption, string::ArchivedString};
+    use std::hash::{BuildHasher, RandomState};
+
+    /// Strings around the inline limit, with multi-byte characters at the
+    /// limit.
+    fn samples() -> Vec<String> {
+        let mut v: Vec<String> = (0..=INLINE_CAP + 8).map(|n| "x".repeat(n)).collect();
+        v.extend(
+            [
+                "",
+                "a",
+                "\u{e9}",
+                "Customer#000000001",
+                "STANDARD POLISHED BRASS",
+            ]
+            .map(String::from),
+        );
+        // A 2-byte character that ends at the limit - 1, the limit, and the
+        // limit + 1.
+        for n in [INLINE_CAP - 3, INLINE_CAP - 2, INLINE_CAP - 1] {
+            v.push(format!("{}\u{e9}", "y".repeat(n)));
+        }
+        // 4-byte characters.
+        for n in 1..=INLINE_CAP / 4 + 1 {
+            v.push("\u{1F600}".repeat(n));
+        }
+        v
+    }
 
     #[test]
     fn sql_string_size() {
+        assert_eq!(std::mem::size_of::<SqlString>(), INLINE_CAP + 1);
         // This is the same, the None is optimized away
         assert_eq!(
             std::mem::size_of::<SqlString>(),
@@ -1097,6 +1200,131 @@ mod test {
             std::mem::size_of::<ArchivedString>()
                 < std::mem::size_of::<ArchivedOption<ArchivedString>>()
         )
+    }
+
+    #[test]
+    fn inline_limit() {
+        for s in samples() {
+            let mid = (0..=s.len() / 2)
+                .rev()
+                .find(|&i| s.is_char_boundary(i))
+                .unwrap();
+            let from_ref = SqlString::from_ref(&s);
+            assert_eq!(from_ref.str(), s);
+            assert_eq!(from_ref.len(), s.len());
+            assert_eq!(from_ref.is_empty(), s.is_empty());
+            assert_eq!(from_ref.is_inline(), s.len() <= INLINE_CAP, "{s:?}");
+
+            // All the constructors give the same text and representation.
+            for other in [
+                SqlString::from(s.clone()),
+                SqlString::from(ArcStr::from(s.as_str())),
+                SqlString::from_concat(&[&s]),
+                SqlString::from_concat(&[&s[..mid], "", &s[mid..]]),
+                SqlString::from_concat_iterator(s.split_inclusive('x')),
+                from_ref.clone(),
+            ] {
+                assert_eq!(other.str(), s);
+                assert_eq!(other.is_inline(), from_ref.is_inline());
+            }
+        }
+        assert!(SqlString::new().is_inline());
+        assert_eq!(SqlString::new(), SqlString::from_ref(""));
+        assert!(SqlString::from('\u{1F600}').is_inline());
+    }
+
+    #[test]
+    fn clone_shares_heap_string() {
+        let long = SqlString::from_ref(&"z".repeat(40));
+        let copy = long.clone();
+        assert!(std::ptr::eq(
+            long.as_arcstr().unwrap().as_ptr(),
+            copy.as_arcstr().unwrap().as_ptr()
+        ));
+        assert_eq!(ArcStr::strong_count(long.as_arcstr().unwrap()), Some(2));
+        drop(copy);
+        assert_eq!(ArcStr::strong_count(long.as_arcstr().unwrap()), Some(1));
+    }
+
+    #[test]
+    fn maybe_reuse() {
+        let long = SqlString::from_ref(&"z".repeat(40));
+        let same = SqlString::maybe_reuse(long.str(), &long);
+        assert_eq!(ArcStr::strong_count(long.as_arcstr().unwrap()), Some(2));
+        assert_eq!(same, long);
+
+        let suffix = SqlString::maybe_reuse(&long.str()[1..], &long);
+        assert_eq!(suffix.str(), &long.str()[1..]);
+        let short = SqlString::maybe_reuse(&long.str()[..5], &long);
+        assert!(short.is_inline());
+        assert_eq!(short.str(), "zzzzz");
+
+        let inline = SqlString::from_ref("abc");
+        assert_eq!(SqlString::maybe_reuse(inline.str(), &inline), inline);
+    }
+
+    /// Order, equality, and hash are those of the text, so they do not depend
+    /// on how each side is stored.
+    #[test]
+    fn text_semantics() {
+        let hasher = RandomState::new();
+        let samples = samples();
+        for a in &samples {
+            let sa = SqlString::from_ref(a);
+            assert_eq!(hasher.hash_one(&sa), hasher.hash_one(a.as_str()));
+            assert_eq!(
+                hasher.hash_one(&sa),
+                hasher.hash_one(ArcStr::from(a.as_str()))
+            );
+            for b in &samples {
+                let sb = SqlString::from_ref(b);
+                assert_eq!(sa.cmp(&sb), a.cmp(b), "{a:?} {b:?}");
+                assert_eq!(sa == sb, a == b);
+            }
+        }
+    }
+
+    #[test]
+    fn debug_and_display() {
+        for s in ["abc", &"q".repeat(30)] {
+            let v = SqlString::from_ref(s);
+            assert_eq!(format!("{v:?}"), format!("SqlString({s:?})"));
+            assert_eq!(format!("{v}"), s);
+            assert_eq!(format!("{v:>35}"), format!("{s:>35}"));
+        }
+    }
+
+    #[test]
+    fn serde_round_trip() {
+        for s in samples() {
+            let v = SqlString::from_ref(&s);
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(json, serde_json::to_string(&s).unwrap());
+            let back: SqlString = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, v);
+            assert_eq!(back.is_inline(), v.is_inline());
+
+            // An escaped string comes to the visitor as an owned string.
+            let escaped = format!("\"\\u0041{}\"", s);
+            let back: SqlString = serde_json::from_str(&escaped).unwrap();
+            assert_eq!(back.str(), format!("A{s}"));
+        }
+    }
+
+    #[test]
+    fn rkyv_round_trip() {
+        for s in samples() {
+            let v = SqlString::from_ref(&s);
+            let bytes = dbsp::storage::file::to_bytes(&v).unwrap();
+            // The archived form is the same as the form of a `String`.
+            assert_eq!(
+                bytes.as_slice(),
+                dbsp::storage::file::to_bytes(&s).unwrap().as_slice()
+            );
+            let back: SqlString = dbsp::trace::unaligned_deserialize(&bytes);
+            assert_eq!(back, v);
+            assert_eq!(back.is_inline(), v.is_inline());
+        }
     }
 }
 

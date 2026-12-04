@@ -53,12 +53,17 @@ xxhash-rust = { workspace = true, features = ["xxh64"] }
 
 [dev-dependencies]
 derive_more = { version = "1.0", features = ["not"] }
+libc = { workspace = true }
 proptest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 size-of = { workspace = true }
 
 [[bench]]
 name = "flat_variant_serialize"
+harness = false
+
+[[bench]]
+name = "string_rows"
 harness = false
 
 [package.metadata.cargo-machete]
