@@ -503,7 +503,8 @@ To discard the staged program, use `DELETE /v0/pipelines/my-pipeline/staged`.
 If you upgrade the Feldera platform while the staged program compiles, it compiles again for the
 new platform version, and its version changes. If it compiled before the upgrade, it keeps the
 runtime that it compiled with, as an active program does. To compile it for the new platform
-version, stage it again.
+version, stage it again. When the active program moves to a new platform version, for example
+with `/update_runtime`, the staged program also compiles again for that version.
 
 To compile a pipeline for a new platform version before you restart it, stage its active program
 without changes. The staged program then differs from the active program only in its platform
