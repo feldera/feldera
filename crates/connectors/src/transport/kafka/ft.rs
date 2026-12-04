@@ -90,7 +90,7 @@ fn kafka_config(
         .chain(type_specific_options.iter())
         .map(|(o, v)| (o.as_str(), v.as_str()))
         .collect();
-    check_kafka_options(settings.keys()).map_err(AnyError::msg)?;
+    check_kafka_options(&settings).map_err(AnyError::msg)?;
     for (option, val) in overrides {
         enforce_option(&mut settings, option, val)
             .with_context(|| format!("Failed to validate Kafka options for {config_name}"))?;
