@@ -332,24 +332,31 @@
   </div>
 {/snippet}
 
+{#snippet statusLabel()}
+  {#if healthStatus}
+    <span class="{statusChipClass} {healthStatusColors(healthStatus).chip}"
+      >{healthStatusLabel(healthStatus)}</span
+    >
+  {:else if stale}
+    <span class="{statusChipClass} {statusToneColors.neutral.chip}">{noDataLabel}</span>
+    {#if staleIssue}
+      <span class="text-surface-600-400"
+        >(last recorded: <span class={healthStatusColors(staleIssue).healthText}
+          >{healthStatusLabel(staleIssue)}</span
+        >)</span
+      >
+    {/if}
+  {/if}
+{/snippet}
+
 <div class="flex flex-col">
   <!-- The current status is a chip, like the pipeline status chips elsewhere. -->
   <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
     <span class="text-base font-medium">{label}</span>
-    {#if healthStatus}
-      <span class="{statusChipClass} {healthStatusColors(healthStatus).chip}"
-        >{healthStatusLabel(healthStatus)}</span
-      >
-    {:else if stale}
-      <span class="{statusChipClass} {statusToneColors.neutral.chip}">{noDataLabel}</span>
-      {#if staleIssue}
-        <span class="text-surface-600-400"
-          >(last recorded: <span class={healthStatusColors(staleIssue).healthText}
-            >{healthStatusLabel(staleIssue)}</span
-          >)</span
-        >
-      {/if}
-    {/if}
+    {@render statusLabel()}
+    <div class="ml-auto flex items-center gap-x-2">
+      {@render statusLabel()}
+    </div>
   </div>
   {#if updatedText}
     <span class="text-sm text-surface-600-400">{updatedText}</span>

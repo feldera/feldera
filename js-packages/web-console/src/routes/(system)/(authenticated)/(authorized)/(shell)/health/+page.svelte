@@ -258,12 +258,13 @@
   {/snippet}
 </AppHeader>
 
-<div class="flex h-full flex-nowrap px-2 pb-5 md:px-8">
+<div class="flex min-h-0 flex-1 flex-nowrap px-2 pb-5 md:px-8">
   <Drawer
     open={!!selectedEvent}
     side="right"
     onClose={onCloseDrawer}
     localStorageKey="layout/drawer/clusterHealth"
+    inlineClass="px-3 pt-3"
   >
     {#snippet main()}
       <div class="flex h-full flex-1 flex-col gap-8 rounded-container">
@@ -273,7 +274,7 @@
           </WarningBanner>
         {/if}
         <!-- Status Timelines for each Feldera service -->
-        <div class="flex flex-col gap-2">
+        <div class="flex flex-col gap-2 pt-3">
           {#each Object.entries(componentLabels) as [tag, label], i}
             <StatusTimeline
               bind:this={timelineRefs[tag as EventTag]}
@@ -308,6 +309,7 @@
           unresolvedEvents={splitClusterEvents.unresolved}
           onEventSelected={handleEventSelected}
           selectedEvents={selectedEventTimestamp}
+          headerBackgroundClass="bg-page"
         >
           {#snippet noIssues()}
             {#if events}
