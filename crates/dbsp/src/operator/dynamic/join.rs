@@ -1824,12 +1824,10 @@ where
                         //println!("v1: {}, w1: {}", v1, w1);
 
                         while joint_cursor.trace_cursor.val_valid() {
-                            // FIXME: this clone is only needed to avoid borrow checker error due to
-                            // borrowing `trace_cursor` below.
-                            joint_cursor.trace_cursor.val().clone_to(val.as_mut());
+                            let total_weight = **joint_cursor.trace_cursor.weight_checked();
+                            let v2 = joint_cursor.trace_cursor.val();
 
-                            (self.join_func.borrow_mut())(joint_cursor.delta_cursor.key(), v1, &val, &mut |k, v| {
-                                let total_weight = **joint_cursor.trace_cursor.weight_checked();
+                            (self.join_func.borrow_mut())(joint_cursor.delta_cursor.key(), v1, v2, &mut |k, v| {
                                 let (kv, w) = output_tuple.split_mut();
                                 let (key, val) = kv.split_mut();
 
