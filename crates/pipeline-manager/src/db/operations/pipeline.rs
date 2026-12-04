@@ -693,6 +693,21 @@ pub(crate) async fn update_pipeline(
         }
     }
 
+    let program_edited = program_code
+        .as_ref()
+        .is_some_and(|v| *v != current.program_code)
+        || udf_rust.as_ref().is_some_and(|v| *v != current.udf_rust)
+        || udf_toml.as_ref().is_some_and(|v| *v != current.udf_toml)
+        || program_config
+            .as_ref()
+            .is_some_and(|v| *v != current.program_config);
+
+    // A user cannot change two programs at the same time. A platform version bump can still
+    // change the active program.
+    if program_edited && current.staged_program.is_some() {
+        return Err(DBError::StagedProgramExists);
+    }
+
     // If the program changed, make the following changes:
     // - increment program version
     // - update platform_version to the current version,
@@ -700,14 +715,7 @@ pub(crate) async fn update_pipeline(
     // - reset the status back to pending.
     let program_changed = (bump_platform_version
         && platform_version != current.platform_version.as_str())
-        || program_code
-            .as_ref()
-            .is_some_and(|v| *v != current.program_code)
-        || udf_rust.as_ref().is_some_and(|v| *v != current.udf_rust)
-        || udf_toml.as_ref().is_some_and(|v| *v != current.udf_toml)
-        || program_config
-            .as_ref()
-            .is_some_and(|v| *v != current.program_config);
+        || program_edited;
 
     if program_changed {
         bump_platform_version = true;
@@ -758,21 +766,24 @@ pub(crate) async fn update_pipeline(
         let stmt = txn
             .prepare_cached(
                 "UPDATE pipeline
-                 SET program_version = program_version + 1,
+                 SET program_version = $1,
+                     max_program_version = $1,
                      program_info = NULL,
-                     program_status = $1,
+                     program_status = $2,
                      program_status_since = now(),
-                     program_error = $2,
+                     program_error = $3,
                      program_binary_source_checksum = NULL,
                      program_binary_integrity_checksum = NULL,
                      program_info_integrity_checksum = NULL
-                 WHERE tenant_id = $3 AND name = $4",
+                 WHERE tenant_id = $4 AND name = $5",
             )
             .await?;
         let rows_affected = txn
             .execute(
                 &stmt,
                 &[
+                    // Above all versions that this pipeline used, also staged ones.
+                    &current.next_program_version().0,
                     &ProgramStatus::Pending.to_string(),
                     &serialize_program_error(&ProgramError {
                         sql_compilation: None,
@@ -854,7 +865,20 @@ pub(crate) async fn set_program_status(
     new_program_binary_integrity_checksum: &Option<String>,
     new_program_info_integrity_checksum: &Option<String>,
 ) -> Result<(), DBError> {
-    let current = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+    let pipeline = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+
+    // The version guard selects the active or the staged program. Their versions are different.
+    let staged = pipeline
+        .staged_program
+        .as_ref()
+        .is_some_and(|staged| staged.program_version == program_version_guard);
+    let current = if staged {
+        pipeline
+            .with_staged_program_active()
+            .expect("staged program exists")
+    } else {
+        pipeline
+    };
 
     // Only if the program whose status is being transitioned is the same one can it be updated
     if current.program_version != program_version_guard {
@@ -870,7 +894,8 @@ pub(crate) async fn set_program_status(
     // Pipeline program status update is only possible if it is stopped.
     // The desired status does not necessarily have to be stopped,
     // in order to accommodate the compilation during early start.
-    if current.deployment_resources_status != ResourcesStatus::Stopped {
+    // A staged program compiles in all deployment statuses.
+    if !staged && current.deployment_resources_status != ResourcesStatus::Stopped {
         return Err(DBError::ProgramStatusUpdateRestrictedToStopped);
     }
 
@@ -1071,7 +1096,18 @@ pub(crate) async fn set_program_status(
 
     // Perform query
     let stmt = txn
-        .prepare_cached(
+        .prepare_cached(if staged {
+            "UPDATE pipeline
+             SET staged_program_status = $1,
+                 staged_program_status_since = now(),
+                 staged_program_error = $2,
+                 staged_program_info = $3,
+                 staged_program_binary_source_checksum = $4,
+                 staged_program_binary_integrity_checksum = $5,
+                 staged_program_info_integrity_checksum = $6,
+                 refresh_version = $7
+             WHERE tenant_id = $8 AND id = $9"
+        } else {
             "UPDATE pipeline
              SET program_status = $1,
                  program_status_since = now(),
@@ -1081,8 +1117,8 @@ pub(crate) async fn set_program_status(
                  program_binary_integrity_checksum = $5,
                  program_info_integrity_checksum = $6,
                  refresh_version = $7
-             WHERE tenant_id = $8 AND id = $9",
-        )
+             WHERE tenant_id = $8 AND id = $9"
+        })
         .await?;
     let rows_affected = txn
         .execute(
@@ -1117,6 +1153,245 @@ fn check_precondition(condition: bool, info: &str) -> Result<(), DBError> {
             precondition: info.to_string(),
         })
     }
+}
+
+/// The program fields that a staging request changes. A `None` field keeps the staged value,
+/// or the active value if no program is staged.
+pub(crate) struct StagedProgramUpdates<'a> {
+    pub program_code: &'a Option<String>,
+    pub udf_rust: &'a Option<String>,
+    pub udf_toml: &'a Option<String>,
+    pub program_config: &'a Option<serde_json::Value>,
+}
+
+/// Stages a program next to the active program, in all deployment statuses.
+///
+/// If the result is equal to the active program and its platform version, this function discards
+/// the staged program.
+/// If the result is equal to the staged program of this platform version, nothing changes.
+/// Otherwise, the staged
+/// program gets a new version and compiles again. Only `refresh_version` changes, so the
+/// runner does not react.
+pub(crate) async fn stage_program(
+    txn: &Transaction<'_>,
+    tenant_id: TenantId,
+    pipeline_name: &str,
+    updates: &StagedProgramUpdates<'_>,
+    platform_version: &str,
+) -> Result<(), DBError> {
+    let program_config = match updates.program_config {
+        None => None,
+        Some(program_config) => {
+            let validated = validate_program_config(program_config, false).map_err(|error| {
+                DBError::InvalidProgramConfig {
+                    value: program_config.clone(),
+                    error,
+                }
+            })?;
+            Some(serde_json::to_value(&validated).map_err(|e| {
+                DBError::FailedToSerializeProgramConfig {
+                    error: e.to_string(),
+                }
+            })?)
+        }
+    };
+
+    let current = get_pipeline(txn, tenant_id, pipeline_name, true).await?;
+    let (code, udf_rust, udf_toml, config) = match &current.staged_program {
+        Some(staged) => (
+            &staged.program_code,
+            &staged.udf_rust,
+            &staged.udf_toml,
+            &staged.program_config,
+        ),
+        None => (
+            &current.program_code,
+            &current.udf_rust,
+            &current.udf_toml,
+            &current.program_config,
+        ),
+    };
+    let code = updates.program_code.as_ref().unwrap_or(code);
+    let udf_rust = updates.udf_rust.as_ref().unwrap_or(udf_rust);
+    let udf_toml = updates.udf_toml.as_ref().unwrap_or(udf_toml);
+    let config = program_config.as_ref().unwrap_or(config);
+
+    // At another platform version, the same program compiles ahead of a runtime upgrade.
+    let equals_active = *code == current.program_code
+        && *udf_rust == current.udf_rust
+        && *udf_toml == current.udf_toml
+        && *config == current.program_config
+        && current.platform_version == platform_version;
+    if equals_active {
+        if current.staged_program.is_some() {
+            discard_staged_program(txn, tenant_id, pipeline_name).await?;
+        }
+        return Ok(());
+    }
+    if let Some(staged) = &current.staged_program
+        && *code == staged.program_code
+        && *udf_rust == staged.udf_rust
+        && *udf_toml == staged.udf_toml
+        && *config == staged.program_config
+        && staged.platform_version == platform_version
+    {
+        return Ok(());
+    }
+
+    let stmt = txn
+        .prepare_cached(
+            "UPDATE pipeline
+             SET staged_program_code = $1,
+                 staged_udf_rust = $2,
+                 staged_udf_toml = $3,
+                 staged_program_config = $4,
+                 staged_platform_version = $5,
+                 staged_program_version = $6,
+                 max_program_version = $6,
+                 staged_program_status = $7,
+                 staged_program_status_since = now(),
+                 staged_program_error = $8,
+                 staged_program_info = NULL,
+                 staged_program_binary_source_checksum = NULL,
+                 staged_program_binary_integrity_checksum = NULL,
+                 staged_program_info_integrity_checksum = NULL,
+                 refresh_version = refresh_version + 1
+             WHERE tenant_id = $9 AND id = $10",
+        )
+        .await?;
+    let rows_affected = txn
+        .execute(
+            &stmt,
+            &[
+                code,
+                udf_rust,
+                udf_toml,
+                &config.to_string(),
+                &platform_version,
+                &current.next_program_version().0,
+                &ProgramStatus::Pending.to_string(),
+                &serialize_program_error(&ProgramError {
+                    sql_compilation: None,
+                    rust_compilation: None,
+                    system_error: None,
+                })?,
+                &tenant_id.0,
+                &current.id.0,
+            ],
+        )
+        .await?;
+    assert_eq!(rows_affected, 1); // The row must exist as it has been retrieved above
+    Ok(())
+}
+
+/// Discards the staged program. A compilation of it that is in progress becomes outdated.
+pub(crate) async fn discard_staged_program(
+    txn: &Transaction<'_>,
+    tenant_id: TenantId,
+    pipeline_name: &str,
+) -> Result<(), DBError> {
+    let current = get_pipeline(txn, tenant_id, pipeline_name, true).await?;
+    if current.staged_program.is_none() {
+        return Err(DBError::StagedProgramNotFound);
+    }
+    let stmt = txn
+        .prepare_cached(
+            "UPDATE pipeline
+             SET staged_program_code = NULL,
+                 staged_udf_rust = NULL,
+                 staged_udf_toml = NULL,
+                 staged_program_config = NULL,
+                 staged_platform_version = NULL,
+                 staged_program_version = NULL,
+                 staged_program_status = NULL,
+                 staged_program_status_since = NULL,
+                 staged_program_error = NULL,
+                 staged_program_info = NULL,
+                 staged_program_binary_source_checksum = NULL,
+                 staged_program_binary_integrity_checksum = NULL,
+                 staged_program_info_integrity_checksum = NULL,
+                 refresh_version = refresh_version + 1
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .await?;
+    let rows_affected = txn.execute(&stmt, &[&tenant_id.0, &current.id.0]).await?;
+    assert_eq!(rows_affected, 1); // The row must exist as it has been retrieved above
+    Ok(())
+}
+
+/// Makes the compiled staged program with version `staged_program_version` the active program.
+/// The pipeline and its desired status must be stopped, as for a program edit.
+pub(crate) async fn apply_staged_program(
+    txn: &Transaction<'_>,
+    tenant_id: TenantId,
+    pipeline_name: &str,
+    staged_program_version: Version,
+) -> Result<(), DBError> {
+    let current = get_pipeline(txn, tenant_id, pipeline_name, true).await?;
+    let Some(staged) = &current.staged_program else {
+        // A retry of a request that succeeded: the program is already active.
+        if current.program_version == staged_program_version {
+            return Ok(());
+        }
+        return Err(DBError::StagedProgramNotFound);
+    };
+    if staged.program_version != staged_program_version {
+        return Err(DBError::StagedProgramVersionMismatch {
+            requested_version: staged_program_version,
+            staged_version: staged.program_version,
+        });
+    }
+    if staged.program_status != ProgramStatus::Success {
+        return Err(DBError::StagedProgramNotReady {
+            program_status: staged.program_status,
+        });
+    }
+    if current.deployment_resources_status != ResourcesStatus::Stopped
+        || current.deployment_resources_desired_status != ResourcesDesiredStatus::Stopped
+    {
+        return Err(DBError::StagedProgramApplyRestrictedToStopped);
+    }
+
+    // Postgres reads all SET values from the old row. Thus the staged values move to the
+    // active columns before the staged columns become NULL.
+    let stmt = txn
+        .prepare_cached(
+            "UPDATE pipeline
+             SET program_code = staged_program_code,
+                 udf_rust = staged_udf_rust,
+                 udf_toml = staged_udf_toml,
+                 program_config = staged_program_config,
+                 platform_version = staged_platform_version,
+                 program_version = staged_program_version,
+                 program_status = staged_program_status,
+                 program_status_since = staged_program_status_since,
+                 program_error = staged_program_error,
+                 program_info = staged_program_info,
+                 program_binary_source_checksum = staged_program_binary_source_checksum,
+                 program_binary_integrity_checksum = staged_program_binary_integrity_checksum,
+                 program_info_integrity_checksum = staged_program_info_integrity_checksum,
+                 staged_program_code = NULL,
+                 staged_udf_rust = NULL,
+                 staged_udf_toml = NULL,
+                 staged_program_config = NULL,
+                 staged_platform_version = NULL,
+                 staged_program_version = NULL,
+                 staged_program_status = NULL,
+                 staged_program_status_since = NULL,
+                 staged_program_error = NULL,
+                 staged_program_info = NULL,
+                 staged_program_binary_source_checksum = NULL,
+                 staged_program_binary_integrity_checksum = NULL,
+                 staged_program_info_integrity_checksum = NULL,
+                 version = version + 1,
+                 refresh_version = refresh_version + 1
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .await?;
+    let rows_affected = txn.execute(&stmt, &[&tenant_id.0, &current.id.0]).await?;
+    assert_eq!(rows_affected, 1); // The row must exist as it has been retrieved above
+    new_pipeline_monitor_event(txn, tenant_id, current.id, Uuid::now_v7()).await?;
+    Ok(())
 }
 
 /// Dismisses the deployment error.
@@ -2064,13 +2339,10 @@ pub(crate) async fn get_next_sql_compilation(
             ],
         )
         .await?;
-    match row {
-        None => Ok(None),
-        Some(row) => Ok(Some((
-            TenantId(row.get("tenant_id")),
-            parse_pipeline_row_all(&row)?,
-        ))),
-    }
+    let staged =
+        get_next_staged_compilation(txn, "pending", platform_version, worker_id, total_workers)
+            .await?;
+    longest_waiting(row, staged)
 }
 
 /// Retrieves the pipeline which is stopped, whose program status has been SqlCompiled
@@ -2105,13 +2377,150 @@ pub(crate) async fn get_next_rust_compilation(
             ],
         )
         .await?;
+    let staged = get_next_staged_compilation(
+        txn,
+        "sql_compiled",
+        platform_version,
+        worker_id,
+        total_workers,
+    )
+    .await?;
+    longest_waiting(row, staged)
+}
+
+/// The active or the staged program that waited longest, the active one on a tie. Thus neither
+/// slot can wait without limit.
+fn longest_waiting(
+    active: Option<Row>,
+    staged: Option<(TenantId, ExtendedPipelineDescr)>,
+) -> Result<Option<(TenantId, ExtendedPipelineDescr)>, DBError> {
+    let active = match active {
+        None => None,
+        Some(row) => Some((
+            TenantId(row.get("tenant_id")),
+            parse_pipeline_row_all(&row)?,
+        )),
+    };
+    Ok(match (active, staged) {
+        (Some(active), Some(staged))
+            if (staged.1.program_status_since, staged.1.id)
+                < (active.1.program_status_since, active.1.id) =>
+        {
+            Some(staged)
+        }
+        (active, staged) => active.or(staged),
+    })
+}
+
+/// Retrieves the staged program with `program_status` and the current platform version that
+/// waited longest on the shard of this worker, in the form of the active program. A staged
+/// program compiles in all deployment statuses.
+async fn get_next_staged_compilation(
+    txn: &Transaction<'_>,
+    program_status: &str,
+    platform_version: &str,
+    worker_id: usize,
+    total_workers: usize,
+) -> Result<Option<(TenantId, ExtendedPipelineDescr)>, DBError> {
+    // Predicate changes must be mirrored in count_pipelines_needing_compilation.
+    let stmt = txn
+        .prepare_cached(&format!(
+            "SELECT p.tenant_id, {PIPELINE_COLUMNS_ALL}
+             FROM pipeline AS p
+             WHERE p.staged_program_status = '{program_status}'
+                   AND p.staged_platform_version = $1
+                   AND ({PIPELINE_ID_SQL_HASH_FUNCTION_CALL} % $2) = $3
+             ORDER BY p.staged_program_status_since ASC, p.id ASC
+             LIMIT 1
+            "
+        ))
+        .await?;
+    let row = txn
+        .query_opt(
+            &stmt,
+            &[
+                &platform_version.to_string(), // $1: platform_version
+                &(total_workers as i64),       // $2: total_workers
+                &(worker_id as i64),           // $3: worker_id
+            ],
+        )
+        .await?;
     match row {
         None => Ok(None),
         Some(row) => Ok(Some((
             TenantId(row.get("tenant_id")),
-            parse_pipeline_row_all(&row)?,
+            parse_pipeline_row_all(&row)?
+                .with_staged_program_active()
+                .expect("the query selects only a pipeline that has a staged program"),
         ))),
     }
+}
+
+/// Resets the staged programs on the shard of this worker that a compiler did not finish, as
+/// for active programs. At the current platform version, the interrupted step goes back into
+/// the queue. At another platform version, the program compiles again with a new version.
+/// The SQL worker (`is_sql`) resets `CompilingSql`. The Rust worker resets `CompilingRust`.
+pub(crate) async fn reset_staged_compilations_for_worker(
+    txn: &Transaction<'_>,
+    is_sql: bool,
+    platform_version: &str,
+    worker_id: usize,
+    total_workers: usize,
+) -> Result<(), DBError> {
+    let (compiling, requeued, other_platform) = if is_sql {
+        ("compiling_sql", "pending", "('pending', 'compiling_sql')")
+    } else {
+        (
+            "compiling_rust",
+            "sql_compiled",
+            "('sql_compiled', 'compiling_rust')",
+        )
+    };
+    // Predicate changes must be mirrored in count_pipelines_needing_compilation.
+    let requeue = txn
+        .prepare_cached(&format!(
+            "UPDATE pipeline AS p
+             SET staged_program_status = '{requeued}',
+                 staged_program_status_since = now(),
+                 refresh_version = refresh_version + 1
+             WHERE p.staged_platform_version = $1
+                   AND p.staged_program_status = '{compiling}'
+                   AND ({PIPELINE_ID_SQL_HASH_FUNCTION_CALL} % $2) = $3"
+        ))
+        .await?;
+    let restage = txn
+        .prepare_cached(&format!(
+            "UPDATE pipeline AS p
+             SET staged_platform_version = $1,
+                 staged_program_version = GREATEST(p.program_version, p.staged_program_version, p.max_program_version) + 1,
+                 max_program_version = GREATEST(p.program_version, p.staged_program_version, p.max_program_version) + 1,
+                 staged_program_status = 'pending',
+                 staged_program_status_since = now(),
+                 staged_program_error = $4,
+                 staged_program_info = NULL,
+                 staged_program_binary_source_checksum = NULL,
+                 staged_program_binary_integrity_checksum = NULL,
+                 staged_program_info_integrity_checksum = NULL,
+                 refresh_version = refresh_version + 1
+             WHERE p.staged_platform_version != $1
+                   AND p.staged_program_status IN {other_platform}
+                   AND ({PIPELINE_ID_SQL_HASH_FUNCTION_CALL} % $2) = $3"
+        ))
+        .await?;
+    let shard: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [
+        &platform_version,
+        &(total_workers as i64),
+        &(worker_id as i64),
+    ];
+    txn.execute(&requeue, &shard).await?;
+    let no_error = serialize_program_error(&ProgramError {
+        sql_compilation: None,
+        rust_compilation: None,
+        system_error: None,
+    })?;
+    txn.execute(&restage, &[shard[0], shard[1], shard[2], &no_error])
+        .await?;
+    Ok(())
 }
 
 /// Counts pipelines with outstanding compilation work.
@@ -2128,8 +2537,9 @@ pub(crate) async fn count_pipelines_needing_compilation(
         .prepare_cached(
             "SELECT COUNT(*)
              FROM pipeline AS p
-             WHERE p.deployment_resources_status = 'stopped'
-                   AND p.program_status IN ('pending', 'compiling_sql', 'sql_compiled', 'compiling_rust')
+             WHERE (p.deployment_resources_status = 'stopped'
+                    AND p.program_status IN ('pending', 'compiling_sql', 'sql_compiled', 'compiling_rust'))
+                   OR p.staged_program_status IN ('pending', 'compiling_sql', 'sql_compiled', 'compiling_rust')
             ",
         )
         .await?;
@@ -2139,7 +2549,7 @@ pub(crate) async fn count_pipelines_needing_compilation(
 }
 
 /// Retrieves every pipeline program whose artifacts must be retained, across all tenants:
-/// those fully compiled, and those still compiling.
+/// those fully compiled, and those still compiling. A staged program has its own entry.
 ///
 /// Both compiling statuses are included because each one covers a window in which an
 /// artifact is already on disk while the checksum naming it is not yet in the row.
@@ -2155,7 +2565,11 @@ pub(crate) async fn list_pipeline_programs_across_all_tenants(
             "SELECT p.id, p.program_version, p.program_binary_source_checksum, p.program_binary_integrity_checksum, p.program_info_integrity_checksum, p.program_config, p.program_status
              FROM pipeline AS p
              WHERE p.program_status = 'success' OR p.program_status = 'compiling_rust' OR p.program_status = 'compiling_sql'
-             ORDER BY p.id ASC
+             UNION ALL
+             SELECT p.id, p.staged_program_version, p.staged_program_binary_source_checksum, p.staged_program_binary_integrity_checksum, p.staged_program_info_integrity_checksum, p.staged_program_config, p.staged_program_status
+             FROM pipeline AS p
+             WHERE p.staged_program_status IN ('success', 'compiling_rust', 'compiling_sql')
+             ORDER BY 1 ASC, 2 ASC
             ",
         )
         .await?;
