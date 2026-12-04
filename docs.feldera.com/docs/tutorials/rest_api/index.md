@@ -1,7 +1,7 @@
 # Using the REST API
 
 Feldera features a comprehensive REST API for managing
-[pipelines](/api/#section/Pipeline).
+[pipelines](/api/#section/Introduction).
 In fact, Feldera's Web Console interacts with the backend service exclusively
 via this public API.
 
