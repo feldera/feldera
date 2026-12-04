@@ -11,10 +11,10 @@ pub static SYNC_LATENCY_MICROSECONDS: ExponentialHistogram = ExponentialHistogra
 
 /// Histogram of latency making a checkpoint's files durable, in microseconds.
 ///
-/// One observation per `commit_all`, whichever way the backend does it, so the
-/// strategies can be compared against each other. Separate from
-/// [SYNC_LATENCY_MICROSECONDS], which times a single file: summing that one
-/// does not give this one, because the syncs it times overlap.
+/// One observation per checkpoint, whichever way the backend does it, so the
+/// strategies can be compared against each other. `CommitSet::commit` records
+/// it. Separate from [SYNC_LATENCY_MICROSECONDS], which times a single file:
+/// summing that one does not give this one, because the syncs it times overlap.
 pub static COMMIT_ALL_LATENCY_MICROSECONDS: ExponentialHistogram = ExponentialHistogram::new();
 
 /// Histogram of read block sizes, in bytes.

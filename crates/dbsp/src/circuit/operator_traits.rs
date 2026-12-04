@@ -7,8 +7,7 @@
 
 use arc_swap::ArcSwap;
 use feldera_storage::fbuf::FBuf;
-use feldera_storage::{FileCommitter, StoragePath};
-use smallvec::{SmallVec, smallvec};
+use feldera_storage::{CommitSet, StoragePath};
 
 use crate::{Error, Runtime};
 use crate::{
@@ -392,11 +391,8 @@ pub trait OperatorCheckpoint: Debug + Send {
     /// `base` in storage.
     ///
     /// This function should not commit the files that it writes; rather, it
-    /// should return objects that can commit them.
-    fn write(
-        self: Box<Self>,
-        base: &StoragePath,
-    ) -> Result<SmallVec<[Arc<dyn FileCommitter>; 1]>, Error>;
+    /// should add them to `files`, which commits them later.
+    fn write(self: Box<Self>, base: &StoragePath, files: &dyn CommitSet) -> Result<(), Error>;
 }
 
 /// An [OperatorCheckpoint] that writes contents to a file.
@@ -410,14 +406,10 @@ pub struct FileOperatorCheckpoint {
 }
 
 impl OperatorCheckpoint for FileOperatorCheckpoint {
-    fn write(
-        self: Box<Self>,
-        base: &StoragePath,
-    ) -> Result<SmallVec<[Arc<dyn FileCommitter>; 1]>, Error> {
+    fn write(self: Box<Self>, base: &StoragePath, files: &dyn CommitSet) -> Result<(), Error> {
         let file_name = base.clone().join(&*self.name);
-        Ok(smallvec![
-            Runtime::storage_backend()?.write(&file_name, self.content)?
-        ])
+        files.add(Runtime::storage_backend()?.write(&file_name, self.content)?)?;
+        Ok(())
     }
 }
 
