@@ -691,7 +691,7 @@ pub const FORBIDDEN_KAFKA_OPTIONS: &[&str] = &[
 
 /// librdkafka options whose values the default `sasl.kerberos.kinit.cmd`
 /// puts into a shell command, so their values can only use
-/// [is_shell_safe] characters.
+/// ASCII letters, digits, and `.`, `_`, `/`, `@`, `-`.
 pub const SHELL_KAFKA_OPTIONS: &[&str] = &["sasl.kerberos.principal", "sasl.kerberos.keytab"];
 
 /// Whether the shell reads `c` as itself, inside or outside double quotes.
