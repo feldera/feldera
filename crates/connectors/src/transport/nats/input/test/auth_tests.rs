@@ -36,7 +36,7 @@ async fn test_nats_token_auth() {
         try_connect(
             &addr,
             cfg::Auth {
-                token: Some("s3cret".to_string()),
+                token: Some("s3cret".into()),
                 ..Default::default()
             },
         )
@@ -48,7 +48,7 @@ async fn test_nats_token_auth() {
         !try_connect(
             &addr,
             cfg::Auth {
-                token: Some("wrong".to_string()),
+                token: Some("wrong".into()),
                 ..Default::default()
             },
         )
@@ -73,7 +73,7 @@ async fn test_nats_user_password_auth() {
             cfg::Auth {
                 user_and_password: Some(cfg::UserAndPassword {
                     user: "svc".to_string(),
-                    password: "hunter2".to_string(),
+                    password: "hunter2".into(),
                 }),
                 ..Default::default()
             },
@@ -88,7 +88,7 @@ async fn test_nats_user_password_auth() {
             cfg::Auth {
                 user_and_password: Some(cfg::UserAndPassword {
                     user: "svc".to_string(),
-                    password: "wrong".to_string(),
+                    password: "wrong".into(),
                 }),
                 ..Default::default()
             },
@@ -122,7 +122,7 @@ async fn test_nats_nkey_auth() {
         try_connect(
             &addr,
             cfg::Auth {
-                nkey: Some(seed),
+                nkey: Some(seed.into()),
                 ..Default::default()
             },
         )
@@ -135,7 +135,7 @@ async fn test_nats_nkey_auth() {
         !try_connect(
             &addr,
             cfg::Auth {
-                nkey: Some(other_seed),
+                nkey: Some(other_seed.into()),
                 ..Default::default()
             },
         )
@@ -148,10 +148,10 @@ async fn test_nats_nkey_auth() {
 async fn test_nats_auth_validation_errors() {
     // More than one method.
     let err = translate_connect_options(&connect_options(cfg::Auth {
-        token: Some("t".to_string()),
+        token: Some("t".into()),
         user_and_password: Some(cfg::UserAndPassword {
             user: "u".to_string(),
-            password: "p".to_string(),
+            password: "p".into(),
         }),
         ..Default::default()
     }))
@@ -165,7 +165,7 @@ async fn test_nats_auth_validation_errors() {
 
     // A JWT without the seed that signs the connection nonce.
     let err = translate_connect_options(&connect_options(cfg::Auth {
-        jwt: Some("eyJ...".to_string()),
+        jwt: Some("eyJ...".into()),
         ..Default::default()
     }))
     .await
@@ -177,8 +177,8 @@ async fn test_nats_auth_validation_errors() {
 
     // A JWT with a malformed seed.
     let err = translate_connect_options(&connect_options(cfg::Auth {
-        jwt: Some("eyJ...".to_string()),
-        nkey: Some("not-a-seed".to_string()),
+        jwt: Some("eyJ...".into()),
+        nkey: Some("not-a-seed".into()),
         ..Default::default()
     }))
     .await
@@ -191,8 +191,8 @@ async fn test_nats_auth_validation_errors() {
     // `jwt` together with `nkey` is one method, not two.
     let key_pair = nkeys::KeyPair::new_user();
     translate_connect_options(&connect_options(cfg::Auth {
-        jwt: Some("eyJ...".to_string()),
-        nkey: Some(key_pair.seed().unwrap()),
+        jwt: Some("eyJ...".into()),
+        nkey: Some(key_pair.seed().unwrap().into()),
         ..Default::default()
     }))
     .await

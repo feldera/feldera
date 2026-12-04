@@ -50,6 +50,114 @@ fn validate_config_with(key: &str, value: serde_json::Value) -> Result<(), Strin
     .map_err(|err| format!("{err:#}"))
 }
 
+/// Input validation reports the endpoint reference for a timeout below one second.
+#[test]
+fn new_redacts_invalid_inactivity_timeout() {
+    use crate::transport::nats::NatsInputEndpoint;
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    let timeout = "125ms345us";
+    let reference = "${secret:kubernetes:nats-input/inactivity}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, timeout);
+    let config = serde_json::from_value(json!({
+        "connection_config": {"server_url": "nats://localhost"},
+        "stream_name": "orders",
+        "consumer_config": {"deliver_policy": "All"},
+        "inactivity_timeout": timeout,
+    }))
+    .unwrap();
+    let error = NatsInputEndpoint::new(config, redactor)
+        .err()
+        .expect("invalid timeout");
+    let diagnostic = error.downcast_ref::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!(
+            "Invalid NATS input configuration: `inactivity_timeout` is {reference}, but it must be at least 1 second; raise it, for example to `30s`"
+        )
+    );
+}
+
+/// Loopback port 1 refuses the connection, so runtime URL redaction needs no server.
+#[test]
+fn runtime_connect_error_redacts_server_url() {
+    use crate::transport::nats::NatsInputEndpoint;
+    use crate::transport::{InputReaderCommand, TransportInputEndpoint};
+    use feldera_adapterlib::ConnectorMetadata;
+    use feldera_adapterlib::catalog::StagedBuffers;
+    use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
+    use feldera_adapterlib::test::{MockInputConsumer, wait};
+    use feldera_types::program_schema::Relation;
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    struct UnusedParser;
+    impl Parser for UnusedParser {
+        fn parse(
+            &mut self,
+            _: &[u8],
+            _: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            unreachable!()
+        }
+
+        fn stage(&self, _: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!()
+        }
+
+        fn splitter(&self) -> Box<dyn Splitter> {
+            Box::new(crate::format::SpongeSplitter)
+        }
+
+        fn fork(&self) -> Box<dyn Parser> {
+            Box::new(Self)
+        }
+    }
+
+    let reference = "${secret:kubernetes:nats-input/server-url}";
+    let connect_error = |url: &str| {
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, url);
+        let config = serde_json::from_value(json!({
+            "connection_config": {"server_url": url, "connection_timeout": "1s"},
+            "retry_interval": "5s",
+            "retry_max_interval": "5s",
+            "stream_name": "orders",
+            "consumer_config": {"deliver_policy": "All"},
+        }))
+        .unwrap();
+        let endpoint = NatsInputEndpoint::new(config, redactor).unwrap();
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|_, _| {})));
+        let reader = endpoint
+            .open(
+                Box::new(consumer.clone()),
+                Box::new(UnusedParser),
+                Relation::empty(),
+                None,
+            )
+            .unwrap();
+        reader.request(InputReaderCommand::Extend);
+        wait(|| consumer.state().endpoint_error.is_some(), 30_000)
+            .expect("NATS did not report the connection failure");
+        consumer.get_error().unwrap()
+    };
+    let expected = connect_error("nats://127.0.0.1:1");
+    assert!(
+        expected.contains("NATS initialization failed"),
+        "{expected}"
+    );
+    assert!(expected.contains(reference), "{expected}");
+    assert!(!expected.contains("127.0.0.1"), "{expected}");
+    for url in [
+        "nats://svc:private-password@127.0.0.1:1",
+        "nats://svc:private-password@127.0.0.1:1?token=private-query-token",
+    ] {
+        assert_eq!(connect_error(url), expected);
+    }
+}
+
 /// An inactivity timeout below one second is rejected early by configuration
 /// validation, whether written as `inactivity_timeout` or as the bare number
 /// of seconds its `inactivity_timeout_secs` spelling took.
