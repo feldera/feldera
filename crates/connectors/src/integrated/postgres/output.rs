@@ -775,19 +775,19 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// set of rows. Duplicates are the lesser evil for an event log, and this
     /// connector does not claim to be fault tolerant either way.
     fn write_batch(&mut self) -> AnyResult<(usize, usize)> {
-        // A worker that got no rows of this batch has nothing to write again,
-        // so its lost transaction is not a failure of the batch. The other
-        // workers can have committed all the rows.
-        if self.transaction_state == TransactionState::Lost && !self.has_pending_rows() {
-            self.transaction = None;
+        // A worker that got no rows of this batch has nothing to commit and
+        // nothing to write again. The other workers can have committed all
+        // the rows, so a lost session here is not a failure of the batch.
+        if !self.has_pending_rows() {
+            let lost_session = self
+                .transaction
+                .take()
+                .is_none_or(|txn| txn.rollback().is_err());
             self.lost_cause = None;
-
-            // One attempt to have a connection for the next batch. If it
-            // fails, the worker connects again when a batch gives it rows.
-            if let Err(e) = self.retry_connecting() {
+            // An empty worker needs a session only for a later batch.
+            if lost_session && let Err(e) = self.retry_connecting() {
                 tracing::warn!(
-                    "postgres: worker-thread-{} has no rows in this batch and could not \
-                     open its connection again: {}",
+                    "worker-thread-{} could not reconnect after an empty batch: {}",
                     self.worker_idx,
                     e.error.inner()
                 );
@@ -908,6 +908,10 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// Whether the worker has rows of the current batch to write. A worker
     /// can get no part of a batch, or a part that has no rows.
     fn has_pending_rows(&self) -> bool {
+        // The worker counted its rows during encoding unless BEGIN failed.
+        if self.transaction.is_some() {
+            return self.batch_rows != 0;
+        }
         self.pending_batch.as_ref().is_some_and(|pending| {
             // A cursor that does not open is for the write to report.
             pending

@@ -1733,6 +1733,9 @@ enum PoolerFault {
     /// with an error of severity ERROR that is not a connection error: too
     /// many clients (SQLSTATE 53300).
     ServerCrashThenLoginsRefused(usize),
+    /// The pooler loses the server when a session ends a transaction that ran
+    /// no statement, and then has no server, as for `ServerDown`.
+    EndEmptyTransaction,
     /// The pooler refuses this number of logins, as above.
     LoginsRefused(usize),
 }
@@ -1755,6 +1758,8 @@ const POOLER_ERROR_FIELDS: [u8; 3] = *b"SCM";
 struct PoolerCounts {
     /// Sessions ended at the start of a transaction.
     transactions: AtomicUsize,
+    /// Transactions with no statement that a session rolled back.
+    empty_rollbacks: AtomicUsize,
     /// Sessions ended at a statement to prepare.
     prepares: AtomicUsize,
     /// Sessions ended at a statement that ran in a transaction.
@@ -2067,6 +2072,16 @@ impl FaultyPooler {
                         .zip(OLD_SERVER_DOWN)
                         .collect(),
                 );
+            }
+            (PoolerFault::EndEmptyTransaction, b'Q')
+                if session.statements == 0
+                    && (body.starts_with(b"COMMIT") || body.starts_with(b"ROLLBACK")) =>
+            {
+                if body.starts_with(b"ROLLBACK") {
+                    counts.empty_rollbacks.fetch_add(1, Ordering::Relaxed);
+                }
+                *fault = PoolerFault::ServerDown;
+                return Some(POOLER_ERROR_FIELDS.into_iter().zip(SERVER_CRASH).collect());
             }
             (PoolerFault::ServerCrashThenLoginsRefused(logins), b'B')
                 if session.statements == 2 =>
@@ -2789,6 +2804,26 @@ pub fn zero_retries_recovers_after_an_idle_disconnect(engine: &dyn PipelineTestE
     ).unwrap().get::<_, bool>(0);
     assert!(killed, "the idle session did not end");
     write_second_batch(&mut test);
+    test.controller.stop().unwrap();
+}
+
+/// A writer thread with no rows rolls its transaction back and does not hold
+/// the batch when its session is lost, also when the pooler has no server
+/// after that.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn empty_worker_loses_session_after_begin(engine: &dyn PipelineTestEngine) {
+    let test = PoolerTest::with_threads(engine, "test_pg_empty_rollback", 1, 2);
+    test.pooler.set_fault(PoolerFault::EndEmptyTransaction);
+    test.controller.start();
+    let result = wait(|| test.batch_processed(), 20_000);
+    test.pooler.set_fault(PoolerFault::None);
+    result.expect("empty worker held the batch after its session ended");
+    assert_eq!(
+        test.pooler.counts.empty_rollbacks.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(test.pooler.counts.prepares.load(Ordering::Relaxed), 1);
+    assert_eq!(pg_row_count(&test.url, &test.table.name), 1);
     test.controller.stop().unwrap();
 }
 
