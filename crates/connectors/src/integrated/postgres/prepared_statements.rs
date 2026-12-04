@@ -170,45 +170,33 @@ pub(super) struct PreparedStatements {
 }
 
 impl PreparedStatements {
-    pub fn new(
+    pub fn new<Guard>(
         key_schema: &Relation,
         value_schema: &Relation,
         config: &PostgresWriterConfig,
         client: &mut postgres::Client,
+        start_call: impl Fn() -> Guard,
     ) -> Result<Self, BackoffError> {
         let raw_queries = RawQueries::new(key_schema, value_schema, config);
 
         let err_msg = "\nPlease ensure all field names that are quoted in PostgreSQL are quoted correctly in Feldera as well";
 
-        let insert = client
-            .prepare_typed(&raw_queries.insert, &[postgres::types::Type::VARCHAR])
-            .map_err(|e| {
+        let mut prepare = |name: &str, query: &str| {
+            let result = {
+                let _call = start_call();
+                client.prepare_typed(query, &[postgres::types::Type::VARCHAR])
+            };
+            result.map_err(|e| {
                 BackoffError::from(e).context(format!(
-                    "failed to prepare insert statement: `{}`: {err_msg}",
-                    truncate_ellipse_middle(&raw_queries.insert, MAX_QUERY_LEN_IN_ERRMSG)
+                    "failed to prepare {name} statement: `{}`: {err_msg}",
+                    truncate_ellipse_middle(query, MAX_QUERY_LEN_IN_ERRMSG)
                 ))
-            })?;
-        let upsert = client
-            .prepare_typed(&raw_queries.upsert, &[postgres::types::Type::VARCHAR])
-            .map_err(|e| {
-                BackoffError::from(e).context(format!(
-                    "failed to prepare update statement: `{}`: {err_msg}",
-                    truncate_ellipse_middle(&raw_queries.upsert, MAX_QUERY_LEN_IN_ERRMSG)
-                ))
-            })?;
-        let delete = client
-            .prepare_typed(&raw_queries.delete, &[postgres::types::Type::VARCHAR])
-            .map_err(|e| {
-                BackoffError::from(e).context(format!(
-                    "failed to prepare delete statement: `{}`: {err_msg}",
-                    truncate_ellipse_middle(&raw_queries.delete, MAX_QUERY_LEN_IN_ERRMSG)
-                ))
-            })?;
-
-        Ok(PreparedStatements {
-            insert,
-            upsert,
-            delete,
+            })
+        };
+        Ok(Self {
+            insert: prepare("insert", &raw_queries.insert)?,
+            upsert: prepare("update", &raw_queries.upsert)?,
+            delete: prepare("delete", &raw_queries.delete)?,
         })
     }
 }

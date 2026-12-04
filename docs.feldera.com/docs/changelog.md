@@ -37,7 +37,8 @@ Source edition can be found on github.
   Before, it dropped the batch after 10 attempts. This includes a login that
   the server rejects after the pipeline started, for example after a password
   change: the connector now waits for access, where before it dropped each
-  batch. A failure that comes back
+  batch. The connector also reports itself as unhealthy when a database call
+  has no answer and no error for 30 seconds. A failure that comes back
   each time, such as a role that is configured as read-only, now stops the
   output of the connector until the cause is corrected. Its output buffer
   then fills, and the whole pipeline stops taking input, so its other output

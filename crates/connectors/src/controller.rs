@@ -985,6 +985,11 @@ fn unexpected_step_request_seq(last: Option<&StepRequest>, new: &StepRequest) ->
 }
 
 impl Controller {
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn weak_inner(&self) -> Weak<ControllerInner> {
+        Arc::downgrade(&self.inner)
+    }
+
     /// Returns a controller that runs the circuit of `circuit_factory` with `config`, and
     /// reports errors to `error_cb`, as an engine's tests build one.
     ///
