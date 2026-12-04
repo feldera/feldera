@@ -10045,6 +10045,13 @@
             "type": "string",
             "description": "Error message."
           },
+          "step": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The last step of the batch that the output connector was writing when\nit reported the error.\n\nSet only for an error that an output connector reports on the output\nthread of the pipeline while it writes a batch. Not set for an input\nconnector, and for an error that a connector reports later or from a\nthread of its own. A restart from a checkpoint clears this field in\nrestored errors.",
+            "nullable": true,
+            "minimum": 0
+          },
           "tag": {
             "type": "string",
             "description": "Optional tag for the error.\n\nThe tag is used to group errors by their type.",
@@ -11140,6 +11147,28 @@
             ]
           }
         ]
+      },
+      "DroppedSteps": {
+        "type": "object",
+        "description": "A range of steps whose output an output connector did not write completely.\n\nWhile the connector wrote a batch with the output of these steps, the\nencoder failed, a write returned an error, or the connector reported a\nfatal transport error.",
+        "required": [
+          "first_step",
+          "last_step"
+        ],
+        "properties": {
+          "first_step": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first step of the range.",
+            "minimum": 0
+          },
+          "last_step": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The last step of the range, included in the range.",
+            "minimum": 0
+          }
+        }
       },
       "DynamicConfig": {
         "type": "object",
@@ -13566,6 +13595,13 @@
         "properties": {
           "config": {
             "$ref": "#/components/schemas/ShortEndpointConfig"
+          },
+          "dropped_steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DroppedSteps"
+            },
+            "description": "The steps whose output the connector did not write completely, in\nascending order.\n\nThe list covers the current run of the pipeline. Each host keeps the\n100 ranges with the highest steps, and the status of a multihost\npipeline has the union of the lists of its hosts. Compare the ranges\nwith the `step` of a completion token to find the input whose output\ncan be missing."
           },
           "encode_errors": {
             "type": "array",

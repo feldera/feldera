@@ -216,6 +216,7 @@ export type {
   DeploymentStatus,
   DevTweaks,
   DisplaySchedule,
+  DroppedSteps,
   DynamicConfig,
   DynamicResources,
   DynamoDbWriteMode,

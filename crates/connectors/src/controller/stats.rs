@@ -62,8 +62,9 @@ use feldera_types::secret_redaction::secret_redactor;
 use feldera_types::{
     adapter_stats::{
         CircuitInputWatermark, CompletedWatermark, ConnectorError, ConnectorHealth,
-        ConnectorHealthStatus, ExternalInputEndpointMetrics, ExternalInputEndpointStatus,
-        ExternalOutputEndpointMetrics, ExternalOutputEndpointStatus, ShortEndpointConfig,
+        ConnectorHealthStatus, DroppedSteps, ExternalInputEndpointMetrics,
+        ExternalInputEndpointStatus, ExternalOutputEndpointMetrics, ExternalOutputEndpointStatus,
+        ShortEndpointConfig,
     },
     checkpoint::CheckpointActivity,
     config::{FtModel, PipelineConfig},
@@ -83,6 +84,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::{self, ThreadId},
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, broadcast, watch};
@@ -2880,7 +2882,7 @@ impl InputEndpointStatus {
         self.parse_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, None);
     }
 
     /// Increment transport error counter.  If this is the first fatal error,
@@ -2894,7 +2896,7 @@ impl InputEndpointStatus {
         self.transport_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, None);
 
         if fatal {
             let mut fatal_error = self.fatal_error.lock().unwrap();
@@ -3271,7 +3273,13 @@ impl ConnectorErrorList {
         }
     }
 
-    pub fn add_error<E: Display>(&mut self, tag: Option<&str>, error: E, index: u64) {
+    pub fn add_error<E: Display>(
+        &mut self,
+        tag: Option<&str>,
+        error: E,
+        index: u64,
+        step: Option<Step>,
+    ) {
         let tag = tag.map(|tag| tag.to_string());
         let entry: &mut VecDeque<ConnectorError> = self.errors.entry(tag.clone()).or_default();
 
@@ -3279,6 +3287,7 @@ impl ConnectorErrorList {
             timestamp: Utc::now(),
             tag,
             index,
+            step,
             message: stored_error_message(&error.to_string()),
         });
         if entry.len() > MAX_CONNECTOR_ERRORS {
@@ -3319,6 +3328,7 @@ impl ConnectorErrorList {
         for mut error in errors {
             let entry: &mut VecDeque<ConnectorError> =
                 list.errors.entry(error.tag.clone()).or_default();
+            error.step = None;
             error.message = stored_error_message(&error.message);
             entry.push_back(error);
             if entry.len() > MAX_CONNECTOR_ERRORS {
@@ -3352,6 +3362,9 @@ pub struct OutputEndpointStatus {
 
     /// The first fatal error that occurred at the endpoint.
     pub fatal_error: Mutex<Option<String>>,
+
+    /// The batch that is in the connector, and the steps of the batches that failed.
+    batch_status: Mutex<OutputBatchStatus>,
 
     /// Recent encode errors.
     pub encode_errors: Mutex<ConnectorErrorList>,
@@ -3393,6 +3406,23 @@ pub struct OutputEndpointStatus {
     queued_nonempty_batches: AtomicU64,
 }
 
+#[derive(Default)]
+struct OutputBatchStatus {
+    /// The batch between its `batch_start` and the return of its `batch_end`.
+    active: Option<ActiveBatch>,
+    /// The steps of the batches that failed, see [`DroppedSteps::merge_ranges`].
+    dropped_steps: Vec<DroppedSteps>,
+}
+
+struct ActiveBatch {
+    /// The thread that gives the batch to the connector.
+    output_thread: ThreadId,
+    steps: DroppedSteps,
+    /// The endpoint reported an encode error, a failed write, or a fatal
+    /// transport error for this batch.
+    failed: bool,
+}
+
 /// What an output endpoint had put on the transport at a particular moment.
 #[derive(Clone, Copy, Debug)]
 pub struct TransmittedTotals {
@@ -3419,6 +3449,39 @@ struct CheckpointLatch {
 }
 
 impl OutputEndpointStatus {
+    /// The output thread gives a batch with the output of `steps` to the connector.
+    pub(super) fn batch_start(&self, steps: DroppedSteps) {
+        self.batch_status.lock().unwrap().active = Some(ActiveBatch {
+            output_thread: thread::current().id(),
+            steps,
+            failed: false,
+        });
+    }
+
+    /// The connector returned from the batch. Records its steps if the batch failed.
+    pub(super) fn batch_end(&self) {
+        let mut status = self.batch_status.lock().unwrap();
+        if let Some(batch) = status.active.take()
+            && batch.failed
+        {
+            DroppedSteps::merge_ranges(&mut status.dropped_steps, [batch.steps]);
+        }
+    }
+
+    /// Returns the last step of the batch that is in the connector, and marks
+    /// the batch as failed if `failed`. An error from another thread gets no
+    /// step and marks nothing.
+    pub(super) fn record_batch_error(&self, failed: bool) -> Option<Step> {
+        let mut status = self.batch_status.lock().unwrap();
+        let batch = status.active.as_mut()?;
+        // A thread of the connector can report the failure of an earlier batch.
+        if batch.output_thread != thread::current().id() {
+            return None;
+        }
+        batch.failed |= failed;
+        Some(batch.steps.last_step)
+    }
+
     /// Convert the endpoint status to the API type.
     ///
     /// If `full` is true, generates a full version of the endpoint status,
@@ -3436,6 +3499,7 @@ impl OutputEndpointStatus {
             },
             metrics: self.metrics.to_api_type(),
             fatal_error: self.fatal_error(),
+            dropped_steps: self.batch_status.lock().unwrap().dropped_steps.clone(),
             encode_errors: if full {
                 Some(self.encode_errors.lock().unwrap().to_api_type())
             } else {
@@ -3566,6 +3630,7 @@ impl OutputEndpointStatus {
             config: config.clone(),
             metrics: OutputEndpointMetrics::new(committed, initial_statistics),
             fatal_error: Mutex::new(None),
+            batch_status: Mutex::default(),
             encode_errors: Mutex::new(encode_errors),
             transport_errors: Mutex::new(transport_errors),
             health: Mutex::new(None),
@@ -3672,6 +3737,7 @@ impl OutputEndpointStatus {
 
     /// Increment encoder error counter.
     fn encode_error(&self, tag: Option<&str>, error: &AnyError) {
+        let step = self.record_batch_error(true);
         let last_error = self
             .metrics
             .num_encode_errors
@@ -3680,12 +3746,13 @@ impl OutputEndpointStatus {
         self.encode_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, step);
     }
 
     /// Increment error counter.  If this is the first fatal error,
     /// save it in `self.fatal_error`.
     fn transport_error(&self, fatal: bool, tag: Option<&str>, error: &AnyError) {
+        let step = self.record_batch_error(fatal);
         let last_error = self
             .metrics
             .num_transport_errors
@@ -3694,7 +3761,7 @@ impl OutputEndpointStatus {
         self.transport_errors
             .lock()
             .unwrap()
-            .add_error(tag, error, last_error + 1);
+            .add_error(tag, error, last_error + 1, step);
 
         if fatal {
             let mut fatal_error = self.fatal_error.lock().unwrap();
@@ -3735,6 +3802,106 @@ mod test {
     use serde_json::json;
     use std::sync::{Arc, atomic::Ordering};
     use uuid::Uuid;
+
+    #[test]
+    fn dropped_steps_merge_and_keep_the_newest_ranges() {
+        use feldera_types::adapter_stats::{DroppedSteps, MAX_DROPPED_STEP_RANGES};
+
+        let range = |first_step, last_step| DroppedSteps {
+            first_step,
+            last_step,
+        };
+        let mut ranges = Vec::new();
+        for r in [range(8, 10), range(2, 4), range(6, 8), range(5, 5)] {
+            DroppedSteps::merge_ranges(&mut ranges, [r]);
+        }
+        assert_eq!(ranges, [range(2, 10)]);
+        for step in (0..=MAX_DROPPED_STEP_RANGES as u64).rev() {
+            DroppedSteps::merge_ranges(&mut ranges, [range(20 + 2 * step, 20 + 2 * step)]);
+        }
+        assert_eq!(ranges.len(), MAX_DROPPED_STEP_RANGES);
+        assert_eq!(ranges.first(), Some(&range(22, 22)));
+        assert!(
+            ranges
+                .windows(2)
+                .all(|pair| pair[0].last_step < pair[1].first_step)
+        );
+    }
+
+    /// The status of an output endpoint, with no controller.
+    fn test_output_status() -> super::OutputEndpointStatus {
+        use super::{OutputEndpointStatus, ProcessedRecords};
+
+        let config = serde_json::from_value(json!({
+            "stream": "v", "transport": { "name": "null_output" }
+        }))
+        .unwrap();
+        OutputEndpointStatus::new("sink", &config, ProcessedRecords::default(), None)
+    }
+
+    #[test]
+    fn output_errors_track_the_active_batch() {
+        use super::DroppedSteps;
+
+        let endpoint = test_output_status();
+        let range = |first_step, last_step| DroppedSteps {
+            first_step,
+            last_step,
+        };
+        let error = anyhow!("write failed");
+        endpoint.transport_error(true, Some("idle"), &error);
+        endpoint.batch_start(range(2, 4));
+        endpoint.transport_error(true, Some("fatal"), &error);
+        endpoint.transport_error(false, Some("retry"), &error);
+        endpoint.batch_end();
+        endpoint.batch_start(range(5, 5));
+        endpoint.transport_error(false, Some("retry"), &error);
+        endpoint.batch_end();
+        endpoint.batch_start(range(6, 7));
+        endpoint.encode_error(None, &error);
+        endpoint.batch_end();
+        let status = endpoint.to_api_type(true);
+        assert_eq!(status.dropped_steps, [range(2, 4), range(6, 7)]);
+        let mut errors = status.transport_errors.unwrap();
+        errors.sort_by_key(|e| e.index);
+        assert_eq!(
+            errors.iter().map(|e| e.step).collect::<Vec<_>>(),
+            [None, Some(4), Some(4), Some(5)]
+        );
+        assert_eq!(status.encode_errors.unwrap()[0].step, Some(7));
+        assert_eq!(
+            endpoint.to_api_type(false).dropped_steps,
+            status.dropped_steps
+        );
+    }
+
+    /// An error from a thread of the connector, while a later batch is in the
+    /// connector, is not charged to that batch.
+    #[test]
+    fn worker_error_during_the_next_batch_has_no_step() {
+        use super::DroppedSteps;
+
+        let endpoint = test_output_status();
+        endpoint.batch_start(DroppedSteps {
+            first_step: 2,
+            last_step: 4,
+        });
+        endpoint.batch_end();
+        endpoint.batch_start(DroppedSteps {
+            first_step: 5,
+            last_step: 5,
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                endpoint.transport_error(true, Some("delivery"), &anyhow!("delivery failed"))
+            });
+        });
+        endpoint.batch_end();
+
+        let status = endpoint.to_api_type(true);
+        assert_eq!(status.transport_errors.unwrap()[0].step, None);
+        assert!(status.dropped_steps.is_empty());
+    }
 
     /// A completion token must be labeled with the step that ingests its
     /// records, even when that step starts while the token is being created.
@@ -4205,7 +4372,7 @@ mod test {
         assert!(error.len() > 1024 * 1024, "test needs an oversized message");
 
         let mut list = ConnectorErrorList::new();
-        list.add_error(Some("pg_exec"), anyhow!("{error}"), 1);
+        list.add_error(Some("pg_exec"), anyhow!("{error}"), 1, None);
 
         let stored = list.to_api_type();
         assert_eq!(stored.len(), 1);
@@ -4222,12 +4389,32 @@ mod test {
         secret_redactor().register("${secret:kubernetes:pg/uri}", "stats-test-secret-value");
 
         let mut errors = ConnectorErrorList::new();
-        errors.add_error(None, "connect to stats-test-secret-value refused", 1);
+        errors.add_error(None, "connect to stats-test-secret-value refused", 1, None);
 
         let stored = errors.to_api_type();
         assert_eq!(
             stored[0].message,
             "connect to ${secret:kubernetes:pg/uri} refused"
+        );
+    }
+
+    /// Restored errors keep their details and lose the step from the previous run.
+    #[test]
+    fn restored_error_clears_step() {
+        let error = ConnectorError {
+            timestamp: Utc::now(),
+            step: Some(12),
+            index: 3,
+            tag: Some("commit".to_string()),
+            message: "commit failed".to_string(),
+        };
+        let restored = ConnectorErrorList::from_api_type(vec![error.clone()]);
+        assert_eq!(
+            restored.to_api_type(),
+            [ConnectorError {
+                step: None,
+                ..error
+            }]
         );
     }
 
@@ -4239,6 +4426,7 @@ mod test {
 
         let restored = ConnectorErrorList::from_api_type(vec![ConnectorError {
             timestamp: Utc::now(),
+            step: None,
             index: 1,
             tag: None,
             message: "connect to stats-restore-secret-value refused".to_string(),
@@ -4271,6 +4459,7 @@ mod test {
     fn from_api_type_bounds_restored_messages() {
         let restored = ConnectorErrorList::from_api_type(vec![ConnectorError {
             timestamp: Utc::now(),
+            step: None,
             index: 1,
             tag: Some("pg_exec".to_string()),
             message: oversized_error(),

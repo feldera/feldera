@@ -338,6 +338,7 @@ mod tests {
 
     fn mk_error(index: u64, tag: Option<&str>, msg: &str) -> ConnectorError {
         ConnectorError {
+            step: None,
             timestamp: Utc.with_ymd_and_hms(2026, 4, 22, 12, 0, 0).unwrap(),
             index,
             tag: tag.map(str::to_string),

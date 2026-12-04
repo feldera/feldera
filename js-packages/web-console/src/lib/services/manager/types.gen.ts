@@ -1089,6 +1089,17 @@ export type ConnectorError = {
    */
   message: string
   /**
+   * The last step of the batch that the output connector was writing when
+   * it reported the error.
+   *
+   * Set only for an error that an output connector reports on the output
+   * thread of the pipeline while it writes a batch. Not set for an input
+   * connector, and for an error that a connector reports later or from a
+   * thread of its own. A restart from a checkpoint clears this field in
+   * restored errors.
+   */
+  step?: number | null
+  /**
    * Optional tag for the error.
    *
    * The tag is used to group errors by their type.
@@ -2245,6 +2256,24 @@ export type DisplaySchedule =
       }
     }
   | 'Always'
+
+/**
+ * A range of steps whose output an output connector did not write completely.
+ *
+ * While the connector wrote a batch with the output of these steps, the
+ * encoder failed, a write returned an error, or the connector reported a
+ * fatal transport error.
+ */
+export type DroppedSteps = {
+  /**
+   * The first step of the range.
+   */
+  first_step: number
+  /**
+   * The last step of the range, included in the range.
+   */
+  last_step: number
+}
 
 /**
  * The part of a pipeline's config that can change while the pipeline runs.
@@ -4389,6 +4418,17 @@ export type OutputEndpointMetrics = {
  */
 export type OutputEndpointStatus = {
   config: ShortEndpointConfig
+  /**
+   * The steps whose output the connector did not write completely, in
+   * ascending order.
+   *
+   * The list covers the current run of the pipeline. Each host keeps the
+   * 100 ranges with the highest steps, and the status of a multihost
+   * pipeline has the union of the lists of its hosts. Compare the ranges
+   * with the `step` of a completion token to find the input whose output
+   * can be missing.
+   */
+  dropped_steps?: Array<DroppedSteps>
   /**
    * Recent encoding errors on this endpoint.
    */

@@ -27,6 +27,13 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: the status of each output connector now has `dropped_steps`,
+  the steps whose output the connector did not write completely, and each
+  connector error of an output connector has the `step` of its batch.
+  Together with the `step` of a completion token, they show which requests
+  can have missing output.  See
+  [Find requests with dropped output](/connectors/completion-tokens#find-requests-with-dropped-output).
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

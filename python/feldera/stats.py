@@ -7,6 +7,7 @@ from feldera._helpers import (
     parse_datetime,
 )
 from feldera.enums import PipelineStatus, TransactionStatus
+from dataclasses import dataclass
 from datetime import datetime
 import uuid
 
@@ -111,6 +112,7 @@ class ConnectorError:
     def __init__(self):
         self.timestamp: datetime = datetime.fromtimestamp(0)
         self.index: int = 0
+        self.step: Optional[int] = None
         self.tag: Optional[str] = None
         self.message: str = ""
 
@@ -119,6 +121,8 @@ class ConnectorError:
         error = cls()
         error.timestamp = parse_datetime(expect_str(d, "timestamp"), "timestamp")
         error.index = expect_int(d, "index")
+        if d.get("step") is not None:
+            error.step = expect_int(d, "step")
         tag = d.get("tag")
         if tag is not None and not isinstance(tag, str):
             raise ValueError("invalid optional field 'tag': expected string or null")
@@ -294,6 +298,14 @@ class InputEndpointMetrics:
         return metrics
 
 
+@dataclass
+class DroppedSteps:
+    """An inclusive range of steps whose output the connector did not write completely."""
+
+    first_step: int
+    last_step: int
+
+
 class OutputEndpointStatus:
     """Represents one member of the "outputs" array within the
     pipeline's "/stats" endpoint reply.
@@ -305,6 +317,7 @@ class OutputEndpointStatus:
         self.config: Optional[Mapping] = None
         self.metrics: Optional[OutputEndpointMetrics] = None
         self.fatal_error: Optional[str] = None
+        self.dropped_steps: list[DroppedSteps] = []
         self.encode_errors: Optional[list[ConnectorError]] = None
         self.transport_errors: Optional[list[ConnectorError]] = None
         self.health: Optional[ConnectorHealth] = None
@@ -325,6 +338,19 @@ class OutputEndpointStatus:
                 "invalid optional field 'fatal_error': expected string or null"
             )
         status.fatal_error = fatal_error
+        ranges = d.get("dropped_steps", [])
+        if not isinstance(ranges, list):
+            raise ValueError("invalid optional field 'dropped_steps': expected list")
+        for item in ranges:
+            if not isinstance(item, Mapping):
+                raise ValueError(
+                    "invalid field 'dropped_steps': expected objects with 'first_step' and 'last_step'"
+                )
+            status.dropped_steps.append(
+                DroppedSteps(
+                    expect_int(item, "first_step"), expect_int(item, "last_step")
+                )
+            )
         encode_errors = d.get("encode_errors")
         status.encode_errors = (
             [ConnectorError.from_dict(error) for error in encode_errors]
