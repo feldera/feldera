@@ -373,7 +373,6 @@ mod tests {
     /// A spilling grouped aggregation must fail or finish, never hang (apache/datafusion#24883).
     /// Any pipeline with a memory budget gets the spill pool.
     #[test]
-    #[ignore = "apache/datafusion#24883: the fix is not in the pinned DataFusion"]
     fn a_spilling_aggregation_does_not_deadlock() {
         use datafusion::execution::memory_pool::FairSpillPool;
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;

@@ -228,11 +228,15 @@ fn report_unindexed_key_columns(
 }
 
 /// Whether the Delta log will carry min/max for this leaf, following what the writer does: an
-/// explicit column list wins and matches on the leaf's own name, else the first `n` leaves.
+/// explicit column list wins and matches on full paths (`s` covers `s.a`), else the first `n` leaves.
 fn covered_by_statistics(path: &str, leaves: &[String], stats: &StatsConfig) -> bool {
     if let Some(columns) = &stats.stats_columns {
-        let leaf = path.rsplit('.').next().unwrap_or(path);
-        return columns.iter().any(|c| c == leaf);
+        // Same rule as delta-rs `should_include_column`: either path is a prefix of the other.
+        let path: Vec<&str> = path.split('.').collect();
+        return columns.iter().any(|c| {
+            let column: Vec<&str> = c.split('.').collect();
+            path.starts_with(&column) || column.starts_with(&path)
+        });
     }
     match stats.num_indexed_cols {
         DataSkippingNumIndexedCols::AllColumns => true,
@@ -610,8 +614,24 @@ mod stats_config_test {
         assert_eq!(leaves, ["tags", "key"]);
     }
 
-    /// An explicit column list takes precedence over the count, and is matched on the leaf's
-    /// own name -- which is what the writer compares against.
+    /// An explicit column names full paths, as the writer matches them: a parent covers its
+    /// leaves, and a bare leaf name does not match a nested leaf.
+    #[test]
+    fn an_explicit_column_list_matches_full_paths() {
+        let schema = StructType::try_new(vec![nested("s", &["a"]), primitive("a")]).unwrap();
+        let leaves = data_file_leaves(&schema, &[]);
+        let stats = |columns: &[&str]| StatsConfig {
+            num_indexed_cols: DataSkippingNumIndexedCols::AllColumns,
+            stats_columns: Some(columns.iter().map(|c| c.to_string()).collect()),
+        };
+
+        assert!(covered_by_statistics("s.a", &leaves, &stats(&["s"])));
+        assert!(covered_by_statistics("s.a", &leaves, &stats(&["s.a"])));
+        assert!(!covered_by_statistics("s.a", &leaves, &stats(&["a"])));
+        assert!(covered_by_statistics("a", &leaves, &stats(&["a"])));
+    }
+
+    /// An explicit column list takes precedence over the count.
     #[test]
     fn an_explicit_column_list_overrides_the_count() {
         let schema =

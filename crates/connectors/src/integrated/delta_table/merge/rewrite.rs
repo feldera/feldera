@@ -602,7 +602,12 @@ mod test {
         let table = tombstone_ids(table, &[2, 3, 4, 5]).await;
         assert_eq!(live_ids(&table).await, vec![1, 6]);
 
-        let (mut table, metrics) = table.optimize().await.unwrap();
+        // Ratio 1.0 keeps OPTIMIZE to bin-packing; since delta-rs #5125 it also purges files past 5% deleted.
+        let (mut table, metrics) = table
+            .optimize()
+            .with_max_deleted_rows_ratio(1.0)
+            .await
+            .unwrap();
         assert_eq!(
             (metrics.num_files_removed, metrics.total_files_skipped),
             (0, 1),
@@ -997,8 +1002,8 @@ mod test {
                             "entries",
                             DataType::Struct(
                                 vec![
-                                    ArrowField::new("keys", DataType::Utf8, false),
-                                    ArrowField::new("values", DataType::Utf8, true),
+                                    ArrowField::new("key", DataType::Utf8, false),
+                                    ArrowField::new("value", DataType::Utf8, true),
                                 ]
                                 .into(),
                             ),

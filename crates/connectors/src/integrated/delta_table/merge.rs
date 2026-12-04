@@ -162,8 +162,21 @@ pub(crate) async fn commit_actions(
                     // duplicate it.
                     Ok(finalized) => {
                         table.state = Some(finalized.snapshot);
-                        PostCommitHook::Ran {
-                            checkpoint_written: finalized.metrics.new_checkpoint_created,
+                        let written = finalized.metrics.new_checkpoint_created;
+                        // delta-rs only logs a failed checkpoint, so a due one that is missing failed.
+                        if !written && checkpoint_due(table, version) {
+                            warn!(
+                                "committed Delta table version {version}, but its checkpoint was \
+                                 not written"
+                            );
+                            PostCommitHook::Failed {
+                                version,
+                                checkpoint_due: true,
+                            }
+                        } else {
+                            PostCommitHook::Ran {
+                                checkpoint_written: written,
+                            }
                         }
                     }
                     Err(e) => {

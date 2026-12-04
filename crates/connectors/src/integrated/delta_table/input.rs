@@ -59,6 +59,7 @@ use deltalake::datafusion::dataframe::DataFrame;
 use deltalake::datafusion::execution::context::SQLOptions;
 use deltalake::datafusion::logical_expr::{ExprSchemable, SortExpr};
 use deltalake::datafusion::prelude::{Expr, SessionConfig, SessionContext, cast, ident, lit};
+use deltalake::datafusion::sql::sqlparser::ast::OrderBySort;
 use deltalake::datafusion::sql::sqlparser::dialect::GenericDialect;
 use deltalake::datafusion::sql::sqlparser::parser::Parser;
 use deltalake::datafusion::sql::sqlparser::tokenizer::Token;
@@ -377,6 +378,13 @@ fn plan_listing_without_statistics(cfg: SessionConfig) -> SessionConfig {
     cfg.set_bool("datafusion.execution.collect_statistics", false)
 }
 
+/// INT96 as microseconds, as delta-rs scans do since 58b1957d; nanoseconds wrap 9999-12-31 to 1816.
+fn delta_parquet_format() -> ParquetFormat {
+    ParquetFormat::default().with_coerce_int96(Some(
+        deltalake::datafusion::common::parquet_config::DFTimeUnit::Microsecond,
+    ))
+}
+
 /// Refuse a table that may shred VARIANT values: delta-rs reads only the unshredded part and drops
 /// the shredded fields without an error.
 fn check_no_variant_shredding(
@@ -556,7 +564,7 @@ impl TableProvider for CheckedListingTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -897,7 +905,13 @@ pub(super) fn parse_cdc_order_by(df: &DataFrame, order_by: &str) -> AnyResult<Ve
             // ASC, and missing NULLS follows nulls_max (last for ASC).
             // - https://datafusion.apache.org/user-guide/sql/select.html#order-by-clause
             // - https://datafusion.apache.org/user-guide/configs.html
-            let asc = order_expr.options.asc.unwrap_or(true);
+            let asc = match &order_expr.options.sort {
+                Some(OrderBySort::Asc) | None => true,
+                Some(OrderBySort::Desc) => false,
+                Some(OrderBySort::Using(op)) => bail!(
+                    "invalid 'cdc_order_by' expression '{order_by}': ORDER BY USING is not supported: {op}"
+                ),
+            };
             let nulls_first = order_expr.options.nulls_first.unwrap_or(!asc);
             Ok(key.sort(asc, nulls_first))
         })
@@ -5348,7 +5362,7 @@ impl DeltaTableInputEndpointInner {
         // call, it would keep only names that end in the format's extension,
         // "parquet".
         let listing_options =
-            ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension("");
+            ListingOptions::new(Arc::new(delta_parquet_format())).with_file_extension("");
 
         let mut table_config = ListingTableConfig::new_with_multi_paths(urls)
             .with_listing_options(listing_options)
@@ -7313,6 +7327,53 @@ mod read_schema_tests {
                 "schema_force_view_types={force_view_types} must not change a supplied schema"
             );
         }
+    }
+
+    /// Follow and CDC read Spark's INT96 timestamps as the snapshot does since delta-rs
+    /// 58b1957d: in microseconds, so 9999-12-31 does not wrap to 1816.
+    #[tokio::test]
+    async fn int96_past_2262_reads_as_in_the_snapshot() {
+        // From delta-rs crates/test/tests/data/table_with_edge_timestamps (Spark, INT96).
+        let path = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/spark_int96_9999_12_31.parquet"
+        ));
+        let ts =
+            ArrowDataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("BIG_DATE", ts.clone(), true),
+            ArrowField::new("NORMAL_DATE", ts, true),
+            ArrowField::new("SOME_VALUE", ArrowDataType::Int32, true),
+        ]));
+
+        let ctx = SessionContext::new();
+        let url = ListingTableUrl::parse(format!("file://{}", path.display())).unwrap();
+        let listing_options = ListingOptions::new(Arc::new(delta_parquet_format()))
+            .with_file_extension_opt(Some(".parquet"));
+        let table = ListingTable::try_new(
+            ListingTableConfig::new_with_multi_paths(vec![url])
+                .with_listing_options(listing_options)
+                .with_schema(schema),
+        )
+        .unwrap();
+        let batches = ctx
+            .read_table(Arc::new(table))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        let big_date = batches[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
+            .value(0);
+        let expected = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        assert_eq!(big_date, expected);
     }
 }
 

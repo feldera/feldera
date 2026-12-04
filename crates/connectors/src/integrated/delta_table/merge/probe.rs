@@ -25,11 +25,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result as AnyResult, anyhow};
-use arrow::array::{
-    Array, ArrayRef, AsArray, RecordBatch, TimestampMicrosecondArray, new_null_array,
-};
+use arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
 use arrow::compute::concat;
-use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use arrow::datatypes::DataType;
 use delta_kernel::expressions::Scalar;
 use deltalake::datafusion::common::Column;
 use deltalake::datafusion::physical_optimizer::pruning::PruningStatistics;
@@ -149,7 +147,8 @@ impl LogBounds {
                 let files = log.num_files();
                 (
                     usable(log.min_values(&column), files),
-                    usable(log.max_values(&column), files).map(|max| round_up_ms(&max)),
+                    // delta-rs raises a whole-millisecond timestamp max by 1 ms.
+                    usable(log.max_values(&column), files),
                 )
             };
             bounds.mins.push(min);
@@ -172,26 +171,6 @@ fn usable(array: Option<ArrayRef>, files: usize) -> Option<ArrayRef> {
     );
     // A different length can give a file the bound of a different file.
     (array.len() == files && !decimal).then_some(array)
-}
-
-/// Raise each whole-millisecond timestamp max by 1 ms, as `LogicalFileView::max_values`
-/// does. The log can cut a timestamp to ms, so the true max can be higher.
-fn round_up_ms(array: &ArrayRef) -> ArrayRef {
-    if !matches!(
-        array.data_type(),
-        DataType::Timestamp(TimeUnit::Microsecond, _)
-    ) {
-        return array.clone();
-    }
-    let raised: TimestampMicrosecondArray =
-        array.as_primitive::<TimestampMicrosecondType>().unary(|v| {
-            if v % 1_000 == 0 {
-                v.saturating_add(1_000)
-            } else {
-                v
-            }
-        });
-    Arc::new(raised.with_data_type(array.data_type().clone()))
 }
 
 /// The min or max of a ROW column for all files, read file by file.

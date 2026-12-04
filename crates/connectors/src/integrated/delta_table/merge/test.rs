@@ -230,16 +230,17 @@ pub(super) async fn append_ids_in_row_groups(
         WriterConfig::new(
             schema,
             vec![],
-            Some(
-                WriterProperties::builder()
-                    .set_max_row_group_row_count(Some(rows_per_group))
-                    .build(),
-            ),
-            None,
-            None,
-            Some(rows_per_group),
-            num_indexed_cols,
-            stats_columns,
+            deltalake::datafile::DeltaWriterProperties::default()
+                .with_parquet_properties(
+                    WriterProperties::builder()
+                        .set_max_row_group_row_count(Some(rows_per_group))
+                        .build(),
+                )
+                .with_write_batch_size(rows_per_group)
+                .with_stats_config(deltalake::datafile::WriterStatsConfig::new(
+                    num_indexed_cols,
+                    stats_columns,
+                )),
         ),
     );
     writer.write(&batch).await.unwrap();
@@ -1447,12 +1448,9 @@ async fn write_row(table: &DeltaTable, id: i64) -> Vec<Action> {
         WriterConfig::new(
             schema,
             vec![],
-            None,
-            None,
-            None,
-            None,
-            num_indexed_cols,
-            stats_columns,
+            deltalake::datafile::DeltaWriterProperties::default().with_stats_config(
+                deltalake::datafile::WriterStatsConfig::new(num_indexed_cols, stats_columns),
+            ),
         ),
     );
     writer.write(&batch).await.unwrap();
