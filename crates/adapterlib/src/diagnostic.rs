@@ -79,7 +79,7 @@ impl ConnectorDiagnostic {
     /// Appends the redacted library error and its causes.
     pub fn library(mut self, error: &LibraryError, redactor: &SecretRedactor) -> Self {
         self.message.push_str(": ");
-        self.message.push_str(&error.text_for(redactor));
+        self.message.push_str(&error.text_for_endpoint(redactor));
         self
     }
 

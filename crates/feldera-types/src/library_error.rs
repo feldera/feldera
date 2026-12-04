@@ -17,8 +17,8 @@ enum Inner {
 /// A library can echo the connection string or the option value it was
 /// given, and a log line or a message can interpolate the error anywhere.
 /// `Display` and `Debug` replace registered values in the error and its sources
-/// before they scrub connection credentials. `text_for` uses the endpoint redactor
-/// before the process registry. The raw error stays available for classification.
+/// before they scrub connection credentials. `text_for_endpoint` uses the endpoint
+/// redactor before the process registry. The raw error stays available for classification.
 /// This type has no `source()`, so a chain walker cannot reach it.
 ///
 /// Wrap a library error where it enters our code, so that the raw type does
@@ -62,7 +62,7 @@ impl LibraryError {
     }
 
     /// Redacts the error and its sources using endpoint references first.
-    pub fn text_for(&self, redactor: &SecretRedactor) -> String {
+    pub fn text_for_endpoint(&self, redactor: &SecretRedactor) -> String {
         self.redacted_text(Some(redactor))
     }
 
@@ -171,7 +171,7 @@ mod tests {
         let reference = "${secret:kubernetes:nats/url}";
         redactor.register(reference, NATS_URL);
         assert_eq!(
-            connection_error(NATS_URL).text_for(&redactor),
+            connection_error(NATS_URL).text_for_endpoint(&redactor),
             format!("error connecting to the server at {reference}: connection refused")
         );
     }
@@ -182,7 +182,7 @@ mod tests {
         let redactor = SecretRedactor::new();
         redactor.register_credential(NATS_URL);
         assert_eq!(
-            connection_error(NATS_URL).text_for(&redactor),
+            connection_error(NATS_URL).text_for_endpoint(&redactor),
             "error connecting to the server at [REDACTED]: connection refused"
         );
     }
@@ -211,7 +211,7 @@ mod tests {
         ] {
             let url = format!("postgres://u:{password}@host/db");
             assert_eq!(
-                connection_error(&url).text_for(&redactor),
+                connection_error(&url).text_for_endpoint(&redactor),
                 "error connecting to the server at postgres://u:[REDACTED]@host/db: connection refused"
             );
         }
@@ -228,7 +228,7 @@ mod tests {
                 None,
             ));
             assert_eq!(
-                error.text_for(&redactor),
+                error.text_for_endpoint(&redactor),
                 "host=h password=[REDACTED] dbname=db"
             );
         }
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn text_for_prefers_the_endpoint_reference() {
+    fn the_endpoint_reference_is_preferred() {
         let value = "library-shared-endpoint-token";
         let global_reference = "${secret:kubernetes:global/token}";
         let endpoint_reference = "${secret:kubernetes:local/token}";
@@ -261,7 +261,7 @@ mod tests {
         let error = LibraryError::wrap(driver("rejected", Some(value)));
         assert_eq!(error.text(), format!("rejected: {global_reference}"));
         assert_eq!(
-            error.text_for(&redactor),
+            error.text_for_endpoint(&redactor),
             format!("rejected: {endpoint_reference}")
         );
     }
