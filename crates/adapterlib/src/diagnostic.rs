@@ -57,8 +57,10 @@ impl ConnectorDiagnostic {
         self
     }
 
-    /// Appends a labeled code, such as an SQLSTATE. A code that is not 1 to
-    /// 32 ASCII letters, digits, underscores, hyphens or dots is left out.
+    /// Appends a labeled code, such as an SQLSTATE. Postgres returns this
+    /// five-character SQL standard code with each error. For example, `42P01`
+    /// means undefined table. A code that is not 1 to 32 ASCII letters,
+    /// digits, underscores, hyphens or dots is left out.
     pub fn code(mut self, label: &'static str, code: &str) -> Self {
         if (1..=32).contains(&code.len())
             && code
@@ -83,7 +85,7 @@ impl ConnectorDiagnostic {
         self
     }
 
-    /// The finished message.
+    /// Returns the message built so far. You can still call builder methods.
     pub fn message(&self) -> &str {
         &self.message
     }

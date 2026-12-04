@@ -149,6 +149,9 @@ pub(crate) fn make_tls_connector(
                     .with_context(|| format!("failed to read certificate chain at '{location}'"))?;
                 chain.extend(parse_certs(&chain_pem, "certificate chain")?);
             }
+            // Only the PEM parser reads the secret to build the rustls key.
+            // This call does not format or log it. Parse errors report only a
+            // PEM marker line or a base64 error kind and omit the decoded key bytes.
             let key = rustls_pemfile::private_key(&mut key_pem.expose_secret().as_bytes())
                 .context("failed to parse client private key as PEM")?
                 .context("client private key PEM contains no key")?;
