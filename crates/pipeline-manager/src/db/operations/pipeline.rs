@@ -815,6 +815,23 @@ pub(crate) async fn update_pipeline(
             .await?;
     }
 
+    // A staged program from an older platform version must not move the pipeline back to it.
+    if program_changed
+        && current
+            .staged_program
+            .as_ref()
+            .is_some_and(|staged| staged.platform_version != platform_version)
+    {
+        let updates = StagedProgramUpdates {
+            program_code: &None,
+            udf_rust: &None,
+            udf_toml: &None,
+            program_config: &None,
+        };
+        let name = name.as_deref().unwrap_or(original_name);
+        stage_program(txn, tenant_id, name, &updates, platform_version).await?;
+    }
+
     new_pipeline_monitor_event(txn, tenant_id, current.id, Uuid::now_v7()).await?;
     Ok(Version(current.version.0 + 1))
 }

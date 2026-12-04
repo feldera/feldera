@@ -7829,6 +7829,26 @@ impl ModelHelpers for Mutex<DbModel> {
             .pipelines
             .insert((tenant_id, pipeline.id), pipeline.clone());
 
+        // A staged program from an older platform version is staged again on this one
+        if program_version_increment
+            && pipeline
+                .staged_program
+                .as_ref()
+                .is_some_and(|staged| staged.platform_version != platform_version)
+        {
+            pipeline = self
+                .stage_program(
+                    tenant_id,
+                    &pipeline.name,
+                    platform_version,
+                    &None,
+                    &None,
+                    &None,
+                    &None,
+                )
+                .await?;
+        }
+
         // Return the final extended pipeline descriptor
         if version_increment {
             self.new_pipeline_monitor_event(tenant_id, pipeline.id)
@@ -11129,6 +11149,54 @@ async fn staged_program_precompiles_a_platform_upgrade() {
         ),
         ("v1", "a")
     );
+}
+
+/// A runtime upgrade of the active program stages a program from the older platform again.
+#[tokio::test]
+async fn staged_program_follows_a_runtime_upgrade() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    let pipeline = db
+        .new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap();
+    compile_program_to_success(db, tenant_id, pipeline.id, Version(1), "bin1")
+        .await
+        .unwrap();
+    stage_code(db, tenant_id, "p", "v0", "b").await.unwrap();
+    compile_program_to_success(db, tenant_id, pipeline.id, Version(2), "bin2")
+        .await
+        .unwrap();
+
+    // POST /update_runtime on platform v1
+    db.update_pipeline(
+        tenant_id,
+        "p",
+        &None,
+        &PatchClientMetadata::default(),
+        "v1",
+        true,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    )
+    .await
+    .unwrap();
+    let current = db.get_pipeline(tenant_id, "p").await.unwrap();
+    let staged = current.staged_program.unwrap();
+    assert_eq!(
+        (
+            current.platform_version.as_str(),
+            staged.platform_version.as_str(),
+            staged.program_code.as_str(),
+            staged.program_status,
+        ),
+        ("v1", "v1", "b", ProgramStatus::Pending)
+    );
+    assert!(staged.program_version.0 > current.program_version.0);
 }
 
 /// Refusals and the merge rules of staging.
