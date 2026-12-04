@@ -67,6 +67,14 @@ Source edition can be found on github.
   [connection loss and connection
   poolers](/connectors/sinks/postgresql#connection-loss-and-connection-poolers).
 
+- Connectors: the writer threads of the PostgreSQL output connector no
+  longer wait for each other while they hold a transaction.  Each thread
+  commits its part of a batch when it is done.  Before, a pool of a
+  connection pooler that was smaller than the number of threads stopped each
+  batch until the pooler timeout, and a row lock between two threads (from a
+  trigger, a foreign key or a second unique index) hung the batch.  A reader
+  can now see a part of a batch for longer.
+
 - Checkpoint sync now removes old checkpoints of multihost pipelines from the
   bucket, with the same retention settings as for a single-host pipeline.
   Before, the checkpoints of a multihost pipeline stayed in the bucket
