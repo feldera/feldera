@@ -1689,7 +1689,6 @@ fn pg_reconnect_test(engine: &dyn PipelineTestEngine, name: &str, threads: usize
 }
 
 /// What a [`FaultyPooler`] does to the sessions of the connector.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolerFault {
     /// Pass each message to the server.
     None,
@@ -1733,6 +1732,12 @@ enum PoolerFault {
     /// with an error of severity ERROR that is not a connection error: too
     /// many clients (SQLSTATE 53300).
     ServerCrashThenLoginsRefused(usize),
+    /// As `ServerCrash`, and then the fault becomes `RejectPassword` with
+    /// the same gate.
+    CrashThenRejectPassword(crossbeam::channel::Receiver<()>),
+    /// The server rejects each login with `FATAL 28P01`, as after a password
+    /// change, until the test drops the sender of this channel.
+    RejectPassword(crossbeam::channel::Receiver<()>),
     /// The pooler loses the server when a session ends a transaction that ran
     /// no statement, and then has no server, as for `ServerDown`.
     EndEmptyTransaction,
@@ -1876,12 +1881,11 @@ impl FaultyPooler {
             client.read_exact(&mut length)?;
             let mut body = vec![0u8; u32::from_be_bytes(length) as usize - 4];
             client.read_exact(&mut body)?;
-            if body.starts_with(&PROTOCOL_3_0) && Self::refuse_login(fault, counts) {
-                client.write_all(&Self::error_response(&[
-                    (b'S', "ERROR"),
-                    (b'C', "53300"),
-                    (b'M', "sorry, too many clients already"),
-                ]))?;
+            if body.starts_with(&PROTOCOL_3_0)
+                && let Some(fields) = Self::refuse_login(fault)
+            {
+                client.write_all(&Self::error_response(&fields))?;
+                counts.refused_logins.fetch_add(1, Ordering::Relaxed);
                 // Close only when the client has read the error, as below.
                 client.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
                 let _ = client.read(&mut [0u8; 1]);
@@ -1960,18 +1964,35 @@ impl FaultyPooler {
         }
     }
 
-    /// Whether the fault refuses this login.
-    fn refuse_login(fault: &Mutex<PoolerFault>, counts: &PoolerCounts) -> bool {
-        let mut fault = fault.lock().unwrap();
-        let PoolerFault::LoginsRefused(left) = &mut *fault else {
-            return false;
+    /// The fields of the error for this login, if the fault refuses it.
+    fn refuse_login(fault: &Mutex<PoolerFault>) -> Option<[(u8, &'static str); 3]> {
+        let gate = {
+            let mut fault = fault.lock().unwrap();
+            match &mut *fault {
+                PoolerFault::RejectPassword(gate) => gate.clone(),
+                PoolerFault::LoginsRefused(left) => {
+                    *left -= 1;
+                    if *left == 0 {
+                        *fault = PoolerFault::None;
+                    }
+                    return Some([
+                        (b'S', "ERROR"),
+                        (b'C', "53300"),
+                        (b'M', "sorry, too many clients already"),
+                    ]);
+                }
+                _ => return None,
+            }
         };
-        *left -= 1;
-        if *left == 0 {
-            *fault = PoolerFault::None;
-        }
-        counts.refused_logins.fetch_add(1, Ordering::Relaxed);
-        true
+        matches!(
+            gate.try_recv(),
+            Err(crossbeam::channel::TryRecvError::Empty)
+        )
+        .then_some([
+            (b'S', "FATAL"),
+            (b'C', "28P01"),
+            (b'M', "password authentication failed"),
+        ])
     }
 
     /// Returns the SQLSTATE and the message of the error that the server
@@ -2073,6 +2094,11 @@ impl FaultyPooler {
                         .collect(),
                 );
             }
+            (PoolerFault::CrashThenRejectPassword(gate), b'B') if session.statements == 2 => {
+                *fault = PoolerFault::RejectPassword(gate.clone());
+                counts.statements.fetch_add(1, Ordering::Relaxed);
+                return Some(POOLER_ERROR_FIELDS.into_iter().zip(SERVER_CRASH).collect());
+            }
             (PoolerFault::EndEmptyTransaction, b'Q')
                 if session.statements == 0
                     && (body.starts_with(b"COMMIT") || body.starts_with(b"ROLLBACK")) =>
@@ -2092,12 +2118,12 @@ impl FaultyPooler {
             }
             _ => (),
         }
-        let (count, error) = match (*fault, message_type) {
+        let (count, error) = match (&*fault, message_type) {
             (PoolerFault::ServerDown, b'Q') if starts_transaction => {
                 (&counts.transactions, SERVER_DOWN)
             }
             (PoolerFault::IdleSessionDown(number), b'Q')
-                if starts_transaction && number == session.number =>
+                if starts_transaction && *number == session.number =>
             {
                 (&counts.transactions, SERVER_DOWN)
             }
@@ -2747,8 +2773,109 @@ pub fn refused_login_does_not_use_the_attempts(engine: &dyn PipelineTestEngine) 
         .expect("timeout: connector did not finish handling the input");
     assert_eq!(test.pooler.counts.refused_logins.load(Ordering::Relaxed), 1);
 
-    // The error of a failed login has the message, not the SQLSTATE.
     test.assert_batch_arrived("too many clients");
+}
+
+/// Starts the pipeline with a session that is lost and then logins that the
+/// server rejects. Returns, with the gate that ends the rejections, when the
+/// proxy rejected 3 logins and the health of the connector says what to do.
+fn reject_password_after_crash(test: &PoolerTest) -> crossbeam::channel::Sender<()> {
+    let (release, gate) = crossbeam::channel::bounded(0);
+    test.pooler
+        .set_fault(PoolerFault::CrashThenRejectPassword(gate));
+    test.controller.start();
+    wait(
+        || {
+            test.pooler.counts.refused_logins.load(Ordering::Relaxed) >= 3
+                && test.unhealthy_because().is_some_and(|text| {
+                    text.contains("28P01")
+                        && text.contains("Restore access for the role")
+                        && text.contains("restart the pipeline")
+                })
+                || test.batch_processed()
+        },
+        60_000,
+    )
+    .expect("no login rejection or batch result");
+    assert!(
+        !test.batch_processed(),
+        "the worker dropped the batch during login"
+    );
+    assert!(test.pooler.counts.refused_logins.load(Ordering::Relaxed) >= 3);
+    release
+}
+
+/// Rejects logins, then accepts them, and checks that the batch arrived and
+/// that the connector is healthy.
+fn wait_for_password_recovery(mut test: PoolerTest) {
+    let release = reject_password_after_crash(&test);
+    drop(release);
+    wait(|| test.batch_processed(), 60_000).expect("batch did not finish after login");
+    let status = test.controller.status();
+    let outputs = status.output_status();
+    let health = outputs
+        .values()
+        .next()
+        .unwrap()
+        .health
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    drop(outputs);
+    assert!(matches!(health.status, ConnectorHealthStatus::Healthy));
+    let keys = test
+        .table
+        .client
+        .query(
+            &format!("SELECT bigint_ FROM {} ORDER BY bigint_", test.table.name),
+            &[],
+        )
+        .unwrap();
+    assert!(
+        keys.iter()
+            .map(|row| row.get::<_, i64>(0))
+            .eq(0..test.records as i64),
+        "the table is missing batch keys"
+    );
+    test.assert_batch_arrived("28P01");
+}
+
+/// A login that the server rejects after the start, as after a password
+/// change, is waited out. The batch is written when the server accepts the
+/// login again.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn rejected_password_is_waited_out(engine: &dyn PipelineTestEngine) {
+    wait_for_password_recovery(PoolerTest::new(engine, "test_pg_password_wait", 3000));
+}
+
+/// A rejected login uses none of the attempts that `max_retries` allows: 3
+/// rejections with `max_retries: 1` do not drop the batch.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn rejected_password_uses_no_write_attempt(engine: &dyn PipelineTestEngine) {
+    wait_for_password_recovery(PoolerTest::with_max_retries(
+        engine,
+        "test_pg_password_retry",
+        3000,
+        1,
+    ));
+}
+
+/// The pipeline stops while the connector waits for a login that the server
+/// rejects.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn stop_while_password_is_rejected(engine: &dyn PipelineTestEngine) {
+    let test = PoolerTest::new(engine, "test_pg_password_stop", 3000);
+    let release = reject_password_after_crash(&test);
+    let (tx, stopped) = crossbeam::channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(test.controller.stop());
+    });
+    stopped
+        .recv_timeout(Duration::from_secs(20))
+        .expect("pipeline did not stop")
+        .unwrap();
+    drop(release);
 }
 
 /// Sends 2 more rows through a second input, and checks that they are in

@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{io::Write, str::FromStr, sync::Weak, time::Duration};
 
 use super::{
-    error::BackoffError, prepared_statements::PreparedStatements, tls::make_tls_connector,
+    error::{BackoffError, ConnectionPhase},
+    prepared_statements::PreparedStatements,
+    tls::make_tls_connector,
 };
 use crate::{ControllerError, util::indexed_operation_type};
 use crate::{
@@ -96,8 +98,9 @@ enum Reconnect {
     /// The server answered and did not prepare the statements, for a cause
     /// that can go away. This uses one attempt to write the batch.
     Failed(anyhow::Error),
-    /// The worker has no connection: the failure is permanent, and was
-    /// reported, or the pipeline is stopping.
+    /// The worker has no connection: the new session did not prepare the
+    /// statements for a cause that cannot go away, which was reported, or
+    /// the pipeline is stopping.
     GaveUp,
 }
 
@@ -174,27 +177,33 @@ impl Drop for PostgresWorker {
     }
 }
 
-fn connect(config: &PostgresWriterConfig, endpoint_name: &str) -> Result<Client, BackoffError> {
+fn connect(
+    config: &PostgresWriterConfig,
+    endpoint_name: &str,
+    phase: ConnectionPhase,
+) -> Result<Client, BackoffError> {
     let pgcnf = postgres::Config::from_str(&config.uri)
         .map_err(LibraryError::wrap)
         .map_err(|e| {
             BackoffError::Permanent(anyhow!("error parsing postgres connection string: {e}"))
         })?;
 
-    let client = match make_tls_connector(&config.tls, endpoint_name) {
-        Ok(Some(connector)) => {
-            tracing::debug!("CA certificate provided, connecting to postgres with TLS");
-            pgcnf.connect(connector)
+    let tls = make_tls_connector(&config.tls, endpoint_name).map_err(|error| match phase {
+        ConnectionPhase::Start => BackoffError::Permanent(error),
+        ConnectionPhase::Reconnect => {
+            BackoffError::Temporary(error.context("Restore the TLS certificate or key file"))
         }
-        Ok(None) => {
-            tracing::debug!("no CA certificates provided, connecting to postgres without TLS");
-            pgcnf.connect(NoTls)
-        }
-        Err(e) => return Err(BackoffError::Permanent(e)),
+    })?;
+    if tls.is_some() {
+        tracing::debug!("CA certificate provided, connecting to postgres with TLS");
+    } else {
+        tracing::debug!("no CA certificates provided, connecting to postgres without TLS");
     }
-    .map_err(BackoffError::connecting)?;
-
-    Ok(client)
+    let result = match tls {
+        Some(connector) => pgcnf.connect(connector),
+        None => pgcnf.connect(NoTls),
+    };
+    result.map_err(|error| BackoffError::connecting(error, phase))
 }
 
 impl PostgresWorker {
@@ -211,7 +220,7 @@ impl PostgresWorker {
         records_written: Arc<AtomicU64>,
     ) -> Result<Self, BackoffError> {
         let table = config.table.to_owned();
-        let mut client = connect(config, endpoint_name)?;
+        let mut client = connect(config, endpoint_name, ConnectionPhase::Start)?;
 
         let prepared_statements =
             PreparedStatements::new(key_schema, value_schema, config, &mut client)?;
@@ -464,11 +473,15 @@ impl PostgresWorker {
         // pooler can limit the connections of the role, and the old session
         // then holds the slot that the new one needs.
         self.client = None;
-        let mut client =
-            connect(&self.config, &self.endpoint_name).map_err(|error| ReconnectError {
-                error,
-                prepare: false,
-            })?;
+        let mut client = connect(
+            &self.config,
+            &self.endpoint_name,
+            ConnectionPhase::Reconnect,
+        )
+        .map_err(|error| ReconnectError {
+            error,
+            prepare: false,
+        })?;
 
         // Keep the client only together with its statements: the statements
         // of the old session do not exist in the new one.
@@ -547,7 +560,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                 tracing::warn!("controller is shutting down: aborting");
                 return Reconnect::GaveUp;
             }
-            n_retries += 1;
+            n_retries = n_retries.saturating_add(1);
         }
     }
 
@@ -846,10 +859,12 @@ These statements were successfully prepared before reconnecting. Does the table 
                     }
                     Reconnect::GaveUp => {
                         return Err(anyhow!(
-                            "gave up writing to table {:?} because the connection to \
-                             PostgreSQL cannot be opened again, so these rows were dropped; \
-                             make sure that the server accepts connections with the URI and \
-                             the credentials of this connector; the last failure was: {}",
+                            "gave up writing to table {:?} because a new connection to \
+                             PostgreSQL could not prepare the statements of the connector, for \
+                             a cause that cannot go away, so these rows were dropped; make sure \
+                             that the table has the columns of the view and that the role can \
+                             write to it (the `pg_conn_retry` error of the connector has the \
+                             cause); the failure before that was: {}",
                             self.table,
                             previous_error
                         ));
@@ -2993,8 +3008,47 @@ pub mod tests {
 
 #[cfg(test)]
 mod library_error_tests {
+    use super::ConnectionPhase;
     use feldera_types::transport::postgres::PostgresWriterConfig;
     use serde_json::json;
+
+    /// A CA file that is not there fails the start, and is waited out at a
+    /// reconnect. When the file is back, the TLS setup works again.
+    #[test]
+    fn reconnect_waits_for_a_missing_ca_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        let config: PostgresWriterConfig = serde_json::from_value(json!({
+            "uri": "postgres://localhost", "table": "t", "ssl_ca_location": path,
+        }))
+        .unwrap();
+        for phase in [ConnectionPhase::Start, ConnectionPhase::Reconnect] {
+            let Err(error) = super::connect(&config, "pg_out", phase) else {
+                panic!("missing CA certificate");
+            };
+            assert_eq!(error.should_retry(), phase == ConnectionPhase::Reconnect);
+            assert!(
+                error.message().contains(path.to_str().unwrap()),
+                "{}",
+                error.message()
+            );
+            if phase == ConnectionPhase::Reconnect {
+                assert!(
+                    error.message().contains("Restore the TLS"),
+                    "{}",
+                    error.message()
+                );
+            }
+        }
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        std::fs::write(path, ca.cert.pem()).unwrap();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        assert!(
+            super::make_tls_connector(&config.tls, "pg_out")
+                .unwrap()
+                .is_some()
+        );
+    }
 
     /// The driver echoes an unknown option name, so a password pasted in
     /// place of an option name shows in its message. The registered value
@@ -3009,7 +3063,7 @@ mod library_error_tests {
             "table": "t",
         }))
         .unwrap();
-        let Err(error) = super::connect(&config, "pg_out") else {
+        let Err(error) = super::connect(&config, "pg_out", ConnectionPhase::Start) else {
             panic!("the option is unknown");
         };
 

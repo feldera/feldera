@@ -7,6 +7,16 @@ pub(super) enum BackoffError {
     Permanent(anyhow::Error),
 }
 
+/// When the connector opens a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectionPhase {
+    /// The pipeline starts. A configuration that the server rejects must
+    /// fail the start.
+    Start,
+    /// The pipeline runs. The same configuration worked at the start.
+    Reconnect,
+}
+
 impl BackoffError {
     /// Classifies a failure to open a connection.
     ///
@@ -17,15 +27,25 @@ impl BackoffError {
     /// [`From<postgres::Error>`], which classifies statements failing on a
     /// connection that is already established.
     ///
-    /// Only a configuration the connector cannot outlast is permanent. Retrying
-    /// a wrong password or a database that does not exist would spin until
-    /// someone changes the connector's configuration, which restarts it anyway.
+    /// At the start of the pipeline, a login that the server rejects (the
+    /// credentials, the database, or the access of the role) is permanent: a
+    /// wrong configuration must fail the start. After the start, the same
+    /// configuration worked, so a rejection comes from a change on the server,
+    /// such as a password rotation or a failover to a server with different
+    /// access rules. The connector waits it out, as it does through a pooler,
+    /// which reports the same event as a connection error.
     ///
     /// This is the boundary where the raw driver error is classified and
     /// wrapped; it is one of the two places allowed to name the raw type.
     #[allow(clippy::disallowed_types)]
-    pub fn connecting(value: postgres::Error) -> Self {
-        let permanent = value.code().is_some_and(|code| {
+    pub fn connecting(value: postgres::Error, phase: ConnectionPhase) -> Self {
+        let code = value.code().cloned();
+        Self::login_error(code.as_ref(), LibraryError::wrap(value).into(), phase)
+    }
+
+    /// Classifies the wrapped `error` of a login by its SQLSTATE and the phase.
+    fn login_error(code: Option<&SqlState>, error: anyhow::Error, phase: ConnectionPhase) -> Self {
+        let rejected = code.is_some_and(|code| {
             [
                 SqlState::INVALID_PASSWORD,
                 SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
@@ -34,15 +54,27 @@ impl BackoffError {
             ]
             .contains(code)
         });
-
-        // Chain rather than interpolate, so that the server's message survives:
-        // see the note in `From<postgres::Error>`. The wrapper keeps the
-        // message and its DETAIL in its text, without credentials.
-        let value = LibraryError::wrap(value);
-        if permanent {
-            Self::Permanent(anyhow::Error::new(value).context("cannot connect to postgres"))
+        let permanent = rejected && phase == ConnectionPhase::Start;
+        // The context goes in front of the chain, so that the server's message
+        // survives: see the note in `From<postgres::Error>`.
+        let mut message = if permanent {
+            "cannot connect to postgres".to_owned()
         } else {
-            Self::Temporary(anyhow::Error::new(value).context("cannot connect to postgres yet"))
+            "cannot connect to postgres yet".to_owned()
+        };
+        if let Some(code) = code {
+            message.push_str(&format!(" (SQLSTATE {})", code.code()));
+        }
+        if rejected && !permanent {
+            message.push_str(
+                ". Restore access for the role on the server. If the credentials changed, \
+                 restart the pipeline to read them again",
+            );
+        }
+        if permanent {
+            Self::Permanent(error.context(message))
+        } else {
+            Self::Temporary(error.context(message))
         }
     }
 
@@ -215,7 +247,7 @@ impl From<postgres::Error> for BackoffError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackoffError, is_transient};
+    use super::{BackoffError, ConnectionPhase, is_transient};
     use postgres::error::SqlState;
 
     /// The driver's own message survives the wrapper, so the report still
@@ -225,12 +257,35 @@ mod tests {
         let error = "host=h port=notaport"
             .parse::<tokio_postgres::Config>()
             .unwrap_err();
-        let text = BackoffError::connecting(error).inner().to_string();
+        let text = BackoffError::connecting(error, ConnectionPhase::Start)
+            .inner()
+            .to_string();
         assert!(
             text.starts_with("cannot connect to postgres yet: "),
             "{text}"
         );
         assert!(text.contains("port"), "{text}");
+    }
+
+    /// A login that the server rejects fails the start of the pipeline, and is
+    /// waited out after the start.
+    #[test]
+    fn login_rejection_depends_on_the_connection_phase() {
+        for code in ["28P01", "28000", "3D000", "42501"] {
+            for phase in [ConnectionPhase::Start, ConnectionPhase::Reconnect] {
+                let error = BackoffError::login_error(
+                    Some(&SqlState::from_code(code)),
+                    anyhow::anyhow!("login rejected"),
+                    phase,
+                );
+                assert_eq!(
+                    error.should_retry(),
+                    phase == ConnectionPhase::Reconnect,
+                    "{code}"
+                );
+                assert!(error.message().contains(code), "{}", error.message());
+            }
+        }
     }
 
     /// A statement that the server rejects in a healthy session is permanent.
