@@ -10102,6 +10102,82 @@ pub mod test_http {
         })
     }
 
+    /// A snapshot before cutover keeps both counts at zero until the buffered re-emission reaches the sink.
+    #[engine_test(requires(Storage, Checkpoints, FaultTolerance, Bootstrap))]
+    pub fn buffered_output_keeps_counts_until_bootstrap_reemission(
+        engine: &dyn PipelineTestEngine,
+    ) {
+        use crate::test::suites::controller::{
+            OUTPUT_TIMEOUT_MS, checkpoint_buffered_output, output_endpoint_metrics,
+        };
+        use feldera_adapterlib::test::wait;
+
+        let dir = TempDir::new().unwrap();
+        let records = 64;
+        let (controller, mut config) = checkpoint_buffered_output(engine, dir.path(), records);
+        controller.stop().unwrap();
+
+        config.program_ir = Some(test_program_ir("v1"));
+        config.global.dev_tweaks.splitter_chunk_size_records = Some(1);
+        let output = &mut config
+            .outputs
+            .get_mut("test_output1")
+            .unwrap()
+            .connector_config;
+        output.send_snapshot = true;
+        output.output_buffer_config.max_output_buffer_size_records = records + 1;
+        let builder = ControllerBuilder::new(&config, &engine.open_storage()).unwrap();
+        let state = ServerState::new(
+            PipelinePhase::Initializing(InitializationState::Starting),
+            String::new(),
+            RuntimeDesiredStatus::Paused,
+            BootstrapConfig::from(BootstrapPolicy::Allow).with_concurrent_bootstrap(true),
+            Uuid::new_v4(),
+            None,
+            builder.storage(),
+            None,
+            None,
+        );
+        let factory = engine
+            .circuit_factory(&identity(&[Some("v1")]), None)
+            .unwrap();
+        let controller = builder
+            .open_latest_checkpoint()
+            .unwrap()
+            .init(
+                Some(Arc::new(state)),
+                factory,
+                Box::new(|e, _| panic!("{e}")),
+            )
+            .unwrap();
+
+        // The snapshot bypasses the buffer. The buffer then holds the full view from cutover.
+        let metrics = || output_endpoint_metrics(&controller, "test_output1");
+        wait(
+            || metrics().buffered_records == records as u64,
+            OUTPUT_TIMEOUT_MS,
+        )
+        .expect("the endpoint did not buffer the re-emission");
+        let before = metrics();
+        assert_eq!(before.transmitted_records, records as u64);
+        assert_eq!(
+            (
+                before.total_processed_input_records,
+                before.total_processed_steps
+            ),
+            (0, 0)
+        );
+
+        controller.pause_output_endpoint("test_output1").unwrap();
+        wait(
+            || metrics().total_processed_input_records == records as u64,
+            OUTPUT_TIMEOUT_MS,
+        )
+        .expect("the endpoint did not report the re-emission");
+        assert_eq!(metrics().transmitted_records, 2 * records as u64);
+        controller.stop().unwrap();
+    }
+
     /// Without a program loader, `POST /testing/load` does not exist.
     #[engine_test]
     pub fn program_load_route_needs_a_loader(engine: &dyn PipelineTestEngine) {
