@@ -27,6 +27,12 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: the Kafka input and output connectors no longer accept the
+  librdkafka options that run a command or load code in the pipeline:
+  `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`,
+  `ssl.engine.id`, and `ssl.providers`.  A connector that sets one of them
+  fails with an error that names the option.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.

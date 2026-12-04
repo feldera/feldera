@@ -669,6 +669,38 @@ pub fn default_redpanda_server() -> String {
     env::var("REDPANDA_BROKERS").unwrap_or_else(|_| "localhost".to_string())
 }
 
+/// librdkafka options that run a command or load code in the pipeline
+/// process. The connector configuration cannot set them.
+///
+/// librdkafka matches option names with `strcmp`, and none of these has an
+/// alias, so an exact match is sufficient.
+pub const FORBIDDEN_KAFKA_OPTIONS: &[&str] = &[
+    // A shell command that librdkafka runs with `system()`.
+    "sasl.kerberos.kinit.cmd",
+    // Shared libraries that librdkafka loads with `dlopen()`.
+    "plugin.library.paths",
+    // An OpenSSL engine library to load.
+    "ssl.engine.location",
+    "ssl.engine.id",
+    // OpenSSL provider modules to load.
+    "ssl.providers",
+];
+
+/// Returns an error if `options` sets an option of [FORBIDDEN_KAFKA_OPTIONS].
+pub fn check_kafka_options(
+    options: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<(), String> {
+    for key in options {
+        let key = key.as_ref();
+        if FORBIDDEN_KAFKA_OPTIONS.contains(&key) {
+            return Err(format!(
+                "Kafka option {key:?} is not allowed: it makes the Kafka client run a command or load code in the pipeline process"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Kafka header value encoded as a UTF-8 string or a byte array.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, ToSchema)]
 #[repr(transparent)]
@@ -1112,6 +1144,7 @@ mod compat {
                     ));
                 }
             }
+            super::check_kafka_options(compat.kafka_options.keys())?;
 
             Ok(Self {
                 topic,
@@ -1638,6 +1671,21 @@ mod debug_tests {
             "producer_options",
         ] {
             assert!(text.contains(name), "{name} missing: {text}");
+        }
+    }
+
+    /// An input configuration cannot set an option that runs a command or
+    /// loads code.
+    #[test]
+    fn input_rejects_forbidden_options() {
+        for option in super::FORBIDDEN_KAFKA_OPTIONS {
+            let error = serde_json::from_value::<KafkaInputConfig>(json!({
+                "topic": "t",
+                *option: "touch /tmp/pwned"
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(option), "{option}: {error}");
         }
     }
 }
