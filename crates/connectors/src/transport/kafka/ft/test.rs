@@ -4507,3 +4507,39 @@ mod unsorted_partitions {
         assert_eq!(flushed_ids(&receiver), [1, 2, 3, 4]);
     }
 }
+
+/// The input reader refuses an option that runs a command or loads code, also in a
+/// configuration that does not come from deserialization, before it creates a Kafka client.
+#[test]
+fn input_reader_rejects_forbidden_options() {
+    for (option, value) in [
+        ("sasl.kerberos.kinit.cmd", "x"),
+        ("plugin.library.paths", "x"),
+        ("ut_handle_ProduceResponse", "x"),
+        ("sasl.kerberos.principal", "x; id #"),
+    ] {
+        let options = BTreeMap::from([
+            ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
+            (option.to_string(), value.to_string()),
+        ]);
+        let endpoint = crate::transport::kafka::KafkaFtInputEndpoint::new(
+            KafkaInputConfig::default(options, "t"),
+            None,
+        )
+        .unwrap();
+        let receiver = DummyInputReceiver::new();
+        let error = endpoint
+            .open(
+                receiver.consumer(),
+                Box::new(DummyParser::new(&receiver)),
+                Relation::empty(),
+                None,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{option} accepted"));
+        assert!(
+            format!("{error:#}").contains(&format!("Kafka option {option:?}")),
+            "{option}: {error:#}"
+        );
+    }
+}
