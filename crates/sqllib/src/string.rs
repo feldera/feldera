@@ -52,7 +52,7 @@ impl SqlString {
     }
 
     pub fn from_ref(value: &str) -> Self {
-        SqlString(StringRef::from(value.to_string()))
+        SqlString(StringRef::from(value))
     }
 
     /// Constructs a `SqlString` that contains `value`.
@@ -63,7 +63,7 @@ impl SqlString {
         if value.as_ptr() == candidate.str().as_ptr() && value.len() == candidate.len() {
             candidate.clone()
         } else {
-            SqlString(StringRef::from(value.to_string()))
+            SqlString(StringRef::from(value))
         }
     }
 
