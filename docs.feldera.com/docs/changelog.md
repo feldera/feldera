@@ -27,10 +27,6 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
-- Connectors: when the PostgreSQL output connector cannot encode a row, it
-  now drops the batch.  Before, it could write a part of that batch, or write
-  rows of that batch together with the next batch.
-
 - Connectors: when a PostgreSQL output writer thread cannot encode a row, it
   reports an error. It writes no rows from its part of the batch in the
   transaction whose encode failed. The other writer threads commit their parts.

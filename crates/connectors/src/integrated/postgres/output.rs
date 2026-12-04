@@ -2243,11 +2243,20 @@ pub mod tests {
             use std::collections::HashMap;
             use std::{collections::HashSet, sync::atomic::AtomicUsize};
 
+            /// Selects the cursor call that returns an error. Row numbers start at one.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Failure {
+                OpenCursor,
+                Key(usize),
+                Value(usize),
+            }
+
             struct FailingBatch {
                 batch: Arc<dyn SerBatchReader>,
                 range_index: usize,
+                cursors_opened: Arc<AtomicUsize>,
                 fail_on_cursor: usize,
-                fail_on_row: usize,
+                failure: Failure,
             }
 
             impl SerBatchReader for FailingBatch {
@@ -2293,9 +2302,9 @@ pub mod tests {
                             }
                             Box::new(FailingRange {
                                 range,
-                                cursors_opened: AtomicUsize::new(0),
+                                cursors_opened: self.cursors_opened.clone(),
                                 fail_on_cursor: self.fail_on_cursor,
-                                fail_on_row: self.fail_on_row,
+                                failure: self.failure,
                             })
                         })
                         .collect())
@@ -2304,32 +2313,33 @@ pub mod tests {
 
             struct FailingRange {
                 range: Box<dyn SerKeyRange>,
-                cursors_opened: AtomicUsize,
+                cursors_opened: Arc<AtomicUsize>,
                 fail_on_cursor: usize,
-                fail_on_row: usize,
+                failure: Failure,
             }
 
             impl SerKeyRange for FailingRange {
                 fn cursor(&self) -> AnyResult<Box<dyn SerCursor + Send + '_>> {
-                    let cursor = self.range.cursor()?;
                     if self.cursors_opened.fetch_add(1, Ordering::Relaxed) + 1
-                        == self.fail_on_cursor
+                        != self.fail_on_cursor
                     {
-                        Ok(Box::new(FailingCursor {
-                            cursor,
-                            row: 1,
-                            fail_on_row: self.fail_on_row,
-                        }))
-                    } else {
-                        Ok(cursor)
+                        return self.range.cursor();
                     }
+                    if self.failure == Failure::OpenCursor {
+                        anyhow::bail!("injected cursor open failure");
+                    }
+                    Ok(Box::new(FailingCursor {
+                        cursor: self.range.cursor()?,
+                        row: 1,
+                        failure: self.failure,
+                    }))
                 }
             }
 
             struct FailingCursor<'a> {
                 cursor: Box<dyn SerCursor + 'a>,
                 row: usize,
-                fail_on_row: usize,
+                failure: Failure,
             }
 
             impl SerCursor for FailingCursor<'_> {
@@ -2342,6 +2352,9 @@ pub mod tests {
                 }
 
                 fn serialize_key(&mut self, dst: &mut Vec<u8>) -> AnyResult<()> {
+                    if self.failure == Failure::Key(self.row) {
+                        anyhow::bail!("injected key encode failure at row {}", self.row);
+                    }
                     self.cursor.serialize_key(dst)
                 }
 
@@ -2401,7 +2414,7 @@ pub mod tests {
                 }
 
                 fn serialize_val(&mut self, dst: &mut Vec<u8>) -> AnyResult<()> {
-                    if self.row == self.fail_on_row {
+                    if self.failure == Failure::Value(self.row) {
                         anyhow::bail!("injected encode failure at row {}", self.row);
                     }
                     self.cursor.serialize_val(dst)
@@ -2459,20 +2472,154 @@ pub mod tests {
                 range_index: usize,
                 fail_on_row: usize,
             ) {
+                expect_encode_error(endpoint, batch, range_index, Failure::Value(fail_on_row));
+                endpoint.consumer().batch_end();
+            }
+
+            /// Checks the first encode error and returns the number of cursor open attempts.
+            fn expect_encode_error(
+                endpoint: &mut PostgresOutputEndpoint,
+                batch: Arc<dyn SerBatchReader>,
+                range_index: usize,
+                failure: Failure,
+            ) -> Arc<AtomicUsize> {
+                let cursors_opened = Arc::new(AtomicUsize::new(0));
                 endpoint.consumer().batch_start(0, OutputBatchType::Delta);
-                let err = endpoint
+                let error = endpoint
                     .encode(Arc::new(FailingBatch {
                         batch,
                         range_index,
+                        cursors_opened: cursors_opened.clone(),
                         fail_on_cursor: 1,
-                        fail_on_row,
+                        failure,
                     }))
                     .unwrap_err();
-                assert_eq!(
-                    err.to_string(),
-                    format!("injected encode failure at row {fail_on_row}")
+                let expected = match failure {
+                    Failure::OpenCursor => "injected cursor open failure".to_owned(),
+                    Failure::Key(row) => format!("injected key encode failure at row {row}"),
+                    Failure::Value(row) => format!("injected encode failure at row {row}"),
+                };
+                assert_eq!(error.to_string(), expected);
+                cursors_opened
+            }
+
+            /// Checks that the worker reports the dropped rows at batch end.
+            fn expect_batch_dropped(endpoint: &mut PostgresOutputEndpoint) {
+                use crate::integrated::postgres::output::BroadcastCommand;
+
+                let error = endpoint
+                    .broadcast_and_collect(BroadcastCommand::BatchEnd)
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("wrote none of its rows of the current batch"),
+                    "{error}"
                 );
-                endpoint.consumer().batch_end();
+            }
+
+            /// A key encode failure on the second delete keeps all rows in the table.
+            #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+            pub fn delete_encode_failure_keeps_rows(engine: &dyn ConnectorTestEngine) {
+                let mut client = pg_client();
+                setup_table(&mut client);
+                let mut endpoint = make_endpoint_flush_every(1, 1, Weak::new());
+                let rows = make_records(3);
+                encode_batch(&mut endpoint, &build_insert_batch(engine, &rows));
+
+                expect_encode_error(
+                    &mut endpoint,
+                    build_delete_batch(engine, &rows),
+                    0,
+                    Failure::Key(2),
+                );
+                expect_batch_dropped(&mut endpoint);
+                assert_eq!(query_all(&mut client), rows);
+            }
+
+            /// An encode failure rolls back the first upsert and discards the buffered upsert.
+            #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+            pub fn upsert_encode_failure_keeps_old_values(engine: &dyn ConnectorTestEngine) {
+                let mut client = pg_client();
+                setup_table(&mut client);
+                let mut endpoint = make_endpoint_flush_every(1, 1, Weak::new());
+                let rows = make_records(3);
+                encode_batch(&mut endpoint, &build_insert_batch(engine, &rows));
+
+                let upserts = build_upsert_batch(engine, &updates_of(&rows));
+                expect_encode_error(&mut endpoint, upserts, 0, Failure::Value(3));
+                assert_eq!(records_written(&endpoint), 1);
+                expect_batch_dropped(&mut endpoint);
+                assert_eq!(query_all(&mut client), rows);
+            }
+
+            /// A cursor open error drops one batch. The next batch commits.
+            #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+            pub fn cursor_open_failure_drops_batch(engine: &dyn ConnectorTestEngine) {
+                let mut client = pg_client();
+                setup_table(&mut client);
+                let mut endpoint = make_endpoint(1);
+                let rows = make_records(3);
+
+                expect_encode_error(
+                    &mut endpoint,
+                    build_insert_batch(engine, &rows[..2]),
+                    0,
+                    Failure::OpenCursor,
+                );
+                expect_batch_dropped(&mut endpoint);
+                assert!(query_all(&mut client).is_empty());
+
+                encode_batch(&mut endpoint, &build_insert_batch(engine, &rows[2..]));
+                assert_eq!(query_all(&mut client), rows[2..]);
+            }
+
+            /// An encode failure stops the worker from retrying a lost transaction.
+            #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+            pub fn encode_failure_after_lock_timeout_drops_batch(engine: &dyn PipelineTestEngine) {
+                let mut client = pg_client();
+                setup_table(&mut client);
+                let (controller, errors) = test_circuit(
+                    engine,
+                    serde_json::from_value(json!({"workers": 1})).unwrap(),
+                );
+                let mut config = make_config_with_extra_columns(1, Vec::new());
+                config.max_records_in_buffer = Some(1);
+                let mut uri = url::Url::parse(&config.uri).unwrap();
+                uri.query_pairs_mut()
+                    .append_pair("options", "-clock_timeout=250ms");
+                config.uri = uri.into();
+                let mut endpoint = PostgresOutputEndpoint::new(
+                    EndpointId::default(),
+                    "test_endpoint",
+                    &config,
+                    &Some(key_relation()),
+                    &value_relation(),
+                    crate::controller::test::weak_controller(&controller),
+                    true,
+                )
+                .unwrap();
+                let mut lock = client.transaction().unwrap();
+                lock.batch_execute(&format!("LOCK TABLE {TEST_TABLE} IN SHARE MODE NOWAIT"))
+                    .unwrap();
+
+                // Row two flushes row one. Its insert times out before row three fails to encode.
+                let batch = build_insert_batch(engine, &make_records(3));
+                let cursors_opened =
+                    expect_encode_error(&mut endpoint, batch, 0, Failure::Value(3));
+                let error = errors.try_recv().expect("expected the insert to fail");
+                assert!(
+                    error.contains("transient") && error.contains("55P03"),
+                    "{error}"
+                );
+
+                // A retry can open a fresh cursor and write every row after the lock is free.
+                lock.commit().unwrap();
+                expect_batch_dropped(&mut endpoint);
+                assert_eq!(cursors_opened.load(Ordering::Relaxed), 1);
+                assert!(query_all(&mut client).is_empty());
+                drop(endpoint);
+                controller.stop().unwrap();
             }
 
             #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
@@ -2520,9 +2667,9 @@ pub mod tests {
                 };
                 let failing = FailingRange {
                     range: range(&rows[..3]),
-                    cursors_opened: AtomicUsize::new(0),
+                    cursors_opened: Arc::default(),
                     fail_on_cursor: 1,
-                    fail_on_row: 3,
+                    failure: Failure::Value(3),
                 };
                 let healthy = range(&rows[3..]);
 
@@ -2662,8 +2809,9 @@ pub mod tests {
                     .encode(Arc::new(FailingBatch {
                         batch: build_insert_batch(engine, &rows[..2]),
                         range_index: 0,
+                        cursors_opened: Arc::default(),
                         fail_on_cursor: 2,
-                        fail_on_row: 2,
+                        failure: Failure::Value(2),
                     }))
                     .unwrap();
                 assert!(terminate_batch_backends(&mut client, TEST_TABLE));
