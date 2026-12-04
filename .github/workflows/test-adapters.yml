@@ -137,12 +137,69 @@ jobs:
           role-session-name: gha-${{ github.run_id }}
           aws-region: ${{ vars.ICEBERG_TEST_REGION }}
 
+      # Pubsub tests are only supported on x86_64, see below
+      - name: Run adapters tests
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        # The suite runs in about 14 minutes.
+        timeout-minutes: 25
+        # The connector suites run from `connector_suites`, a test target of `static-connectors`,
+        # the static engine's crate. The tests of `feldera-adapterlib` and `dbsp_connectors` reach
+        # no engine.
+        run: |
+          source .venv/bin/activate
+          ../../build/feldera_adapterlib-*
+          ../../build/dbsp_connectors-*
+          ../../build/static_connectors-*
+          ../../build/connector_suites-* --skip transport::pubsub:: --skip unity
+        working-directory: crates/connectors
+        shell: bash
+        env:
+          RUST_BACKTRACE: 1
+          # Panics print backtraces; errors don't capture them. Each connector
+          # suite case runs in a process of its own, where resolving the first
+          # backtrace takes seconds.
+          RUST_LIB_BACKTRACE: 0
+          # Cap libtest parallelism at the runner core budget. Adapter tests
+          # share the pod with postgres/redpanda/redis sidecars; if those start
+          # starving we can lower CI_RUNNER_CORES or switch this to its own var.
+          RUST_TEST_THREADS: ${{ vars.CI_RUNNER_CORES || 20 }}
+          # Service containers live on the job's docker network under the
+          # dind runners and are addressed by service name, not localhost.
+          REDIS_URL: redis://redis:6379/0
+          DYNAMODB_ENDPOINT: http://dynamodb:8000
+          # Pinned: the Iceberg credentials step exports AWS_REGION.
+          DYNAMODB_REGION: us-east-1
+          POSTGRES_URL: postgres://postgres:password@postgres:5432
+          REDPANDA_BROKERS: redpanda
+          FELDERA_ICEBERG_REST_URI: http://iceberg-rest:8181
+          FELDERA_ICEBERG_WAREHOUSE: gs://feldera-ci-test-feldera-ci/iceberg-follow
+          # The bucket is shared and both matrix legs run at once.
+          FELDERA_ICEBERG_NAMESPACE: follow_${{ github.run_id }}_${{ matrix.arch }}
+          # The tests shell out to a pyiceberg writer; `python3` on PATH
+          # lacks pyiceberg.
+          FELDERA_ICEBERG_PYTHON: ${{ github.workspace }}/crates/connectors/.venv/bin/python
+          # No pubsub emulator runs in this job; the probe sees
+          # connection-refused here and the pubsub tests skip.
+          PUBSUB_EMULATOR_HOST: 127.0.0.1:8681
+          ICEBERG_TEST_REGION: ${{ vars.ICEBERG_TEST_REGION }}
+          # The Delta object-store tests, same stores and variables as the
+          # Python suite. No credentials: Workload Identity authenticates the
+          # runner. Tables the tests write go to the per-run store, which
+          # expires objects after 7 days.
+          CI_OBJECT_STORE_URI: gs://feldera-ci-test-feldera-ci
+          # Long-lived datasets tests only read.
+          CI_OBJECT_STORE_INPUTS_URI: gs://feldera-ci-inputs-feldera-ci
+          POSTGRES_SSL_URL: postgres://postgres:${{ secrets.ci_postgres_password }}@ci-postgres-internal.postgres.svc.cluster.local:5432/postgres?sslmode=require
+          POSTGRES_SSL_CA_PEM: ${{ secrets.ci_postgres_tls_crt }}
+          POSTGRES_SSL_VERIFY_HOSTNAME: "false"
+
       # feldera-ci has no OAuth secret; it authenticates through Databricks
       # workload identity federation instead, exchanging this job's own
       # GitHub OIDC token for a Databricks access token (see
       # infrastructure/terraform/databricks/access_control.tf for the
-      # federation policy this matches). The token is scoped to this job
-      # only and lives only as long as it takes the test step below to run.
+      # federation policy this matches). The access token expires with the
+      # GitHub token, minutes after the exchange, so the Unity Catalog tests
+      # run in their own step right after it.
       - name: Get GitHub OIDC token for Databricks federation
         id: github-oidc
         if: ${{ vars.CI_DRY_RUN != 'true' }}
@@ -181,63 +238,17 @@ jobs:
           DATABRICKS_HOST: ${{ vars.DATABRICKS_WORKSPACE_HOST }}
           UNITY_CI_SERVICE_PRINCIPAL_APPLICATION_ID: ${{ vars.UNITY_CI_SERVICE_PRINCIPAL_APPLICATION_ID }}
 
-      # Pubsub tests are only supported on x86_64, see below
-      - name: Run adapters tests
+      - name: Run Unity Catalog tests
         if: ${{ vars.CI_DRY_RUN != 'true' }}
-        # The suite runs in about 14 minutes.
-        timeout-minutes: 25
-        # The connector suites run from `connector_suites`, a test target of `static-connectors`,
-        # the static engine's crate. The tests of `feldera-adapterlib` and `dbsp_connectors` reach
-        # no engine.
-        run: |
-          source .venv/bin/activate
-          ../../build/feldera_adapterlib-*
-          ../../build/dbsp_connectors-*
-          ../../build/static_connectors-*
-          ../../build/connector_suites-* --skip transport::pubsub::
+        timeout-minutes: 10
+        run: ../../build/connector_suites-* unity
         working-directory: crates/connectors
         shell: bash
         env:
           RUST_BACKTRACE: 1
-          # Panics print backtraces; errors don't capture them. Each connector
-          # suite case runs in a process of its own, where resolving the first
-          # backtrace takes seconds.
           RUST_LIB_BACKTRACE: 0
           DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN: ${{ steps.databricks-oidc.outputs.token }}
           DELTA_TABLE_TEST_UNITY_HOST: ${{ vars.DATABRICKS_WORKSPACE_HOST }}
-          # Cap libtest parallelism at the runner core budget. Adapter tests
-          # share the pod with postgres/redpanda/redis sidecars; if those start
-          # starving we can lower CI_RUNNER_CORES or switch this to its own var.
-          RUST_TEST_THREADS: ${{ vars.CI_RUNNER_CORES || 20 }}
-          # Service containers live on the job's docker network under the
-          # dind runners and are addressed by service name, not localhost.
-          REDIS_URL: redis://redis:6379/0
-          DYNAMODB_ENDPOINT: http://dynamodb:8000
-          # Pinned: the Iceberg credentials step exports AWS_REGION.
-          DYNAMODB_REGION: us-east-1
-          POSTGRES_URL: postgres://postgres:password@postgres:5432
-          REDPANDA_BROKERS: redpanda
-          FELDERA_ICEBERG_REST_URI: http://iceberg-rest:8181
-          FELDERA_ICEBERG_WAREHOUSE: gs://feldera-ci-test-feldera-ci/iceberg-follow
-          # The bucket is shared and both matrix legs run at once.
-          FELDERA_ICEBERG_NAMESPACE: follow_${{ github.run_id }}_${{ matrix.arch }}
-          # The tests shell out to a pyiceberg writer; `python3` on PATH
-          # lacks pyiceberg.
-          FELDERA_ICEBERG_PYTHON: ${{ github.workspace }}/crates/connectors/.venv/bin/python
-          # No pubsub emulator runs in this job; the probe sees
-          # connection-refused here and the pubsub tests skip.
-          PUBSUB_EMULATOR_HOST: 127.0.0.1:8681
-          ICEBERG_TEST_REGION: ${{ vars.ICEBERG_TEST_REGION }}
-          # The Delta object-store tests, same stores and variables as the
-          # Python suite. No credentials: Workload Identity authenticates the
-          # runner. Tables the tests write go to the per-run store, which
-          # expires objects after 7 days.
-          CI_OBJECT_STORE_URI: gs://feldera-ci-test-feldera-ci
-          # Long-lived datasets tests only read.
-          CI_OBJECT_STORE_INPUTS_URI: gs://feldera-ci-inputs-feldera-ci
-          POSTGRES_SSL_URL: postgres://postgres:${{ secrets.ci_postgres_password }}@ci-postgres-internal.postgres.svc.cluster.local:5432/postgres?sslmode=require
-          POSTGRES_SSL_CA_PEM: ${{ secrets.ci_postgres_tls_crt }}
-          POSTGRES_SSL_VERIFY_HOSTNAME: "false"
 
       # Detach redpanda before the runner tears down the job network.
       - name: Stop Redpanda broker
