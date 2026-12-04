@@ -9,13 +9,13 @@ use crate::circuit::metrics::{FILES_CREATED, FILES_DELETED, FILES_OPEN, FILES_SY
 use crate::profile::{BlockingFor, ParkReason};
 use crate::storage::{buffer_cache::FBuf, init};
 use feldera_storage::metrics::{
-    READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS, SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES,
-    WRITE_LATENCY_MICROSECONDS,
+    COMMIT_ALL_LATENCY_MICROSECONDS, READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS,
+    SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES, WRITE_LATENCY_MICROSECONDS,
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_storage::{
-    FileCommitter, StorageBackend, StorageBackendFactory, StorageFileType, StoragePath,
-    StoragePathPart, append_to_path, default_read_async,
+    CommitSet, FileCommitter, PerFileCommitSet, StorageBackend, StorageBackendFactory,
+    StorageFileType, StoragePath, StoragePathPart, append_to_path, default_read_async,
 };
 use feldera_types::config::{
     FileBackendConfig, StorageBackendConfig, StorageCacheConfig, StorageConfig, StorageSyncMode,
@@ -77,6 +77,7 @@ mod syncfs {
     use super::{StorageError, SyncStrategy, SyncfsObstacle};
     use std::fs::{self, File, create_dir_all};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use tracing::warn;
 
     /// Where `/proc/self/mountinfo` lives. A constant so that tests can hand
@@ -231,7 +232,7 @@ mod syncfs {
         // write keeps a configured syncfs working on the very first run, instead of
         // falling back until some later start finds the directory already there.
         match create_dir_all(base).and_then(|()| File::open(base)) {
-            Ok(dir) => Some(SyncStrategy::Syncfs(dir)),
+            Ok(dir) => Some(SyncStrategy::Syncfs(Arc::new(dir))),
             Err(error) => {
                 warn!(
                     "{}: committing checkpoints one file at a time: \
@@ -312,10 +313,10 @@ impl SyncfsObstacle {
     /// Sharing a filesystem only costs the writeback of data that is not ours,
     /// a tradeoff an operator is entitled to make. The other obstacles decide
     /// whether `syncfs` reports a failed writeback at all: before Linux 5.8 it
-    /// returned success and discarded the error, so [PosixBackend::commit_all]
-    /// would call a checkpoint durable whose data never reached the device and
-    /// `publish` would then enter it in the catalog. No setting may ask for
-    /// that.
+    /// returned success and discarded the error, so a checkpoint's
+    /// [CommitSet::commit] would call a checkpoint durable whose data never
+    /// reached the device and `publish` would then enter it in the catalog. No
+    /// setting may ask for that.
     fn is_overridable(&self) -> bool {
         matches!(self, Self::NotAMountPoint)
     }
@@ -352,11 +353,11 @@ fn syncfs_obstacle(base: &Path) -> Option<SyncfsObstacle> {
         .or_else(|| (!syncfs::has_own_filesystem(base)).then_some(SyncfsObstacle::NotAMountPoint))
 }
 
-/// How [PosixBackend::commit_all] makes a checkpoint's files durable.
+/// How a [PosixBackend] makes a checkpoint's files durable.
 enum SyncStrategy {
     /// One `syncfs` on the open directory, covering every file at once.
     #[cfg(target_os = "linux")]
-    Syncfs(File),
+    Syncfs(Arc<File>),
 
     /// An fsync per file, [CONCURRENT_SYNCS] at a time.
     PerFile,
@@ -1105,13 +1106,58 @@ impl StorageBackend for PosixBackend {
         fsync_dir(&self.fs_path(dir))
     }
 
-    fn sync_files(&self, files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
-        let _blocked = BlockingFor::new(ParkReason::StorageSync);
+    fn commit_set(&self) -> Arc<dyn CommitSet> {
         match &self.sync_strategy {
             #[cfg(target_os = "linux")]
-            SyncStrategy::Syncfs(dir) => syncfs::sync(dir, &self.base),
-            SyncStrategy::PerFile => commit_in_parallel(files),
+            SyncStrategy::Syncfs(dir) => Arc::new(SyncfsCommitSet {
+                dir: dir.clone(),
+                base: self.base.clone(),
+                files: AtomicUsize::new(0),
+            }),
+            SyncStrategy::PerFile => Arc::new(PerFileCommitSet::new(sync_in_parallel)),
         }
+    }
+}
+
+/// Makes `files` durable with [commit_in_parallel]. This is a
+/// [feldera_storage::SyncFiles].
+fn sync_in_parallel(files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
+    let _blocked = BlockingFor::new(ParkReason::StorageSync);
+    commit_in_parallel(files)
+}
+
+/// A [CommitSet] that makes all of a checkpoint's files durable with one
+/// `syncfs`, so it only counts them. Dropping each file as it is added closes
+/// it, unless something else still uses it.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct SyncfsCommitSet {
+    /// The storage directory, open for `syncfs`.
+    dir: Arc<File>,
+
+    /// The storage directory's path, for error messages.
+    base: Arc<PathBuf>,
+
+    /// The number of files added.
+    files: AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl CommitSet for SyncfsCommitSet {
+    fn add(&self, _file: Arc<dyn FileCommitter>) -> Result<(), StorageError> {
+        self.files.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<(), StorageError> {
+        // An empty checkpoint has nothing to make durable.
+        if self.files.swap(0, Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        COMMIT_ALL_LATENCY_MICROSECONDS.record_callback(|| {
+            let _blocked = BlockingFor::new(ParkReason::StorageSync);
+            syncfs::sync(&self.dir, &self.base)
+        })
     }
 }
 

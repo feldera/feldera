@@ -2780,6 +2780,9 @@ impl CheckpointCommitter {
             CommitProgressLog::new_at(uuid, start, CHECKPOINT_PROGRESS_INTERVAL, total_operators);
         let operators_done = Arc::new(AtomicUsize::new(0));
         let (done_sender, done_receiver) = bounded::<()>(0);
+
+        // All of the threads add their files to one set.
+        let files = self.checkpointer.lock().unwrap().backend().commit_set();
         let handles = self
             .worker_checkpoints
             .into_iter()
@@ -2788,6 +2791,7 @@ impl CheckpointCommitter {
                 let runtime = self.runtime.clone();
                 let operators_done = operators_done.clone();
                 let done_sender = done_sender.clone();
+                let files = files.clone();
                 std::thread::Builder::new()
                     .name(format!("dbsp-commit-{index}"))
                     .spawn(move || {
@@ -2800,12 +2804,11 @@ impl CheckpointCommitter {
                             .enter()
                             .with_private_cache(CHECKPOINT_THREAD_CACHE_BYTES);
                         let checkpoint_dir = Checkpointer::checkpoint_dir(uuid);
-                        let mut committers = Vec::new();
                         for operator in operators {
-                            committers.extend(operator.write(&checkpoint_dir)?);
+                            operator.write(&checkpoint_dir, &*files)?;
                             operators_done.fetch_add(1, Ordering::Relaxed);
                         }
-                        Ok::<_, DbspError>(committers)
+                        Ok::<_, DbspError>(())
                     })
                     .expect("should be able to start checkpoint thread")
             })
@@ -2833,8 +2836,8 @@ impl CheckpointCommitter {
             info!("{message}");
         }
 
-        // Check for errors, then get the FileCommitters out of them.
-        let file_committers = commit_thread_results
+        // Check for errors.
+        commit_thread_results
             .into_iter()
             .map(|result| {
                 result.unwrap_or_else(|error| {
@@ -2850,17 +2853,10 @@ impl CheckpointCommitter {
                     Err(DbspError::Runtime(RuntimeError::CheckpointPanic(message)))
                 })
             })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect_vec();
+            .collect::<Result<Vec<_>, _>>()?;
 
-        // Commit the FileCommitters.
-        //
-        // Clone the backend rather than holding the checkpointer lock across
-        // the syncs.
-        let backend = self.checkpointer.lock().unwrap().backend().clone();
-        backend.commit_all(&file_committers)?;
+        // Make the files durable.
+        files.commit()?;
 
         let metadata = self.checkpointer.lock().unwrap().commit(
             uuid,
@@ -2942,9 +2938,8 @@ pub(crate) mod tests {
     };
     use anyhow::anyhow;
     use feldera_buffer_cache::ThreadType;
-    use feldera_storage::{FileCommitter, StoragePath};
+    use feldera_storage::{CommitSet, StoragePath};
     use feldera_types::config::{StorageCacheConfig, StorageConfig, StorageOptions};
-    use smallvec::SmallVec;
     use tempfile::tempdir;
     use uuid::Uuid;
 
@@ -3771,7 +3766,8 @@ pub(crate) mod tests {
         fn write(
             self: Box<Self>,
             _base: &StoragePath,
-        ) -> Result<SmallVec<[Arc<dyn FileCommitter>; 1]>, DbspError> {
+            _files: &dyn CommitSet,
+        ) -> Result<(), DbspError> {
             match *self {
                 Self::Str => std::panic::panic_any("str payload"),
                 Self::String => std::panic::panic_any(String::from("String payload")),
@@ -3851,9 +3847,10 @@ pub(crate) mod tests {
         fn write(
             self: Box<Self>,
             _base: &StoragePath,
-        ) -> Result<SmallVec<[Arc<dyn FileCommitter>; 1]>, DbspError> {
+            _files: &dyn CommitSet,
+        ) -> Result<(), DbspError> {
             *self.0.lock().unwrap() = Runtime::buffer_cache();
-            Ok(SmallVec::new())
+            Ok(())
         }
     }
 

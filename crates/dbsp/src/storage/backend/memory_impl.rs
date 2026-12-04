@@ -5,7 +5,9 @@
 use super::{BlockLocation, FileId, FileReader, FileRw, FileWriter, StorageBackend, StorageError};
 use crate::circuit::metrics::FILES_CREATED;
 use crate::storage::buffer_cache::FBuf;
-use feldera_storage::{DirEntry, FileCommitter, StorageFileType, StoragePath};
+use feldera_storage::{
+    CommitSet, DirEntry, FileCommitter, NoopCommitSet, StorageFileType, StoragePath,
+};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::{
@@ -219,6 +221,11 @@ impl Drop for MemoryReader {
 }
 
 impl StorageBackend for MemoryBackend {
+    /// A [MemoryReader] needs nothing to become durable.
+    fn commit_set(&self) -> Arc<dyn CommitSet> {
+        Arc::new(NoopCommitSet)
+    }
+
     fn create_named(&self, name: &StoragePath) -> Result<Box<dyn FileWriter>, StorageError> {
         let fm = MemoryWriter::new(self.clone(), name);
         FILES_CREATED.fetch_add(1, Ordering::Relaxed);
@@ -283,7 +290,8 @@ impl StorageBackend for MemoryBackend {
 
 #[cfg(test)]
 mod tests {
-    use feldera_storage::StorageBackend;
+    use crate::storage::buffer_cache::FBuf;
+    use feldera_storage::{StorageBackend, StoragePath};
     use std::{path::Path, sync::Arc};
 
     use crate::storage::backend::{
@@ -317,5 +325,18 @@ mod tests {
     #[test]
     fn empty() {
         test_backend(Box::new(create_memory_backend), &[], true);
+    }
+
+    /// The commit set keeps no reference to the files that it is given.
+    #[test]
+    fn commit_set_keeps_no_files() {
+        let backend = MemoryBackend::new();
+        let files = backend.commit_set();
+        let file = backend
+            .write(&StoragePath::from("file"), FBuf::from_slice(&[0; 512]))
+            .unwrap();
+        files.add(file.clone()).unwrap();
+        assert_eq!(Arc::strong_count(&file), 1);
+        files.commit().unwrap();
     }
 }
