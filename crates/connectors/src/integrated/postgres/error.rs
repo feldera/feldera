@@ -151,9 +151,10 @@ impl BackoffError {
 /// later, or through a different session.
 ///
 /// Some errors in these classes come back each time, for example a statement
-/// that is always slower than the statement timeout, or an internal error that
-/// a trigger raises. The limit on the attempts to write a batch bounds the
-/// cost of such an error.
+/// that is always slower than the statement timeout, or an internal error
+/// (XX000) that a trigger or an extension raises for one row. Without
+/// `max_retries`, such an error stops the output of the connector until the
+/// cause is corrected. `max_retries` bounds its cost.
 ///
 /// | Class | Meaning | Examples |
 /// |---|---|---|
