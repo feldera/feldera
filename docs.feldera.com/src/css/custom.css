@@ -1335,3 +1335,108 @@ blockquote {
 .redoc-wrap .api-content [data-section-id^="section/"] h2 {
   margin-top: 0;
 }
+
+/* Redoc schema tables, styled like the old per-endpoint pages: the open response is a card,
+   field names are bold, the type line is small monospace, and rows have no borders.
+   Redoc's class names are generated, so these selectors use its stable attributes. */
+/* The parameter groups (an h5 title and the table) and the Authorizations block (an h5 title and
+   a chevron) of an endpoint, as cards like the old per-endpoint pages. */
+.redoc-wrap div:has(> h5:first-child + table),
+.redoc-wrap div:has(> div > h5 + svg) {
+  margin: 0 0 12px;
+  padding: 12px 16px;
+  background: #fff;
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: 6px;
+}
+
+/* Redoc writes "path Parameters" and shows the titles in capitals. */
+.redoc-wrap div:has(> h5:first-child + table) > h5,
+.redoc-wrap div > h5:has(+ svg) {
+  margin: 0 0 8px;
+  border-bottom: none;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  text-transform: capitalize;
+  /* redocusaurus sets a gray color with !important on every Redoc h5. */
+  color: var(--ifm-heading-color) !important;
+}
+
+.redoc-wrap div > h5:has(+ svg) {
+  margin-bottom: 0;
+}
+
+.redoc-wrap div:has(> h5:first-child + table) > table {
+  margin-bottom: 0;
+}
+
+/* The "Responses" heading of an endpoint, before its response code blocks. */
+.redoc-wrap h3:has(+ div > button > strong) {
+  margin-top: 12px;
+}
+
+/* Each response code is a block: a header button with the code in a <strong>, and the panel
+   after it while the block is open. Redoc sets aria-expanded only on an open header. */
+.redoc-wrap div:has(> button > strong) + div:has(> button > strong) {
+  margin-top: 12px;
+}
+
+.redoc-wrap div:has(> button > strong) > button {
+  margin-bottom: 0;
+}
+
+.redoc-wrap button[aria-expanded="true"] {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.redoc-wrap button[aria-expanded="true"] + div {
+  padding: 1rem 1.25rem;
+  background: #fff;
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+}
+
+/* The tree-line bullet before the name. The lines are transparent, so the bullet only indents the
+   name away from the type line under it. */
+.redoc-wrap td[kind="field"] > span:first-child:empty {
+  display: none;
+}
+
+.redoc-wrap td[kind="field"] .property-name {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-surface-700);
+}
+
+.redoc-wrap td[kind="field"],
+.redoc-wrap td[kind="field"] + td {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.redoc-wrap td[kind="field"] + td {
+  border-bottom: none;
+}
+
+/* Redoc sets a line height of 1.7 on the description markdown. */
+.redoc-wrap td[kind="field"] + td p {
+  line-height: 1.4;
+}
+
+/* The "string · optional" line that redoc-field-meta.ts writes under the field name. In the rows
+   that have it, hide Redoc's type line and "required" label, which it repeats. */
+.redoc-wrap td[kind="field"] > .field-meta {
+  display: block;
+  /* Redoc keeps the name cell on one line. A long type wraps instead of widening the column. */
+  white-space: normal;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.75rem;
+  color: var(--color-surface-500);
+}
+
+.redoc-wrap td[kind="field"]:has(> .field-meta) > div,
+.redoc-wrap td[kind="field"]:has(> .field-meta) + td > div > div:first-child {
+  display: none;
+}
