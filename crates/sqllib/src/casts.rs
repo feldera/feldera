@@ -4963,9 +4963,11 @@ mod tests {
             SqlString::from_ref("FALSE")
         );
 
-        // Make sure the results do not allocate.
-        assert!(cast_to_s_b(true, -1, false).unwrap().is_inline());
-        assert!(cast_to_s_b(false, -1, false).unwrap().is_inline());
+        // Make sure the results do not allocate: they are inline or static.
+        for b in [true, false] {
+            let s = cast_to_s_b(b, -1, false).unwrap();
+            assert!(s.is_inline() || s.as_arcstr().is_some_and(arcstr::ArcStr::is_static));
+        }
     }
 
     #[test]

@@ -59,6 +59,7 @@ public class ProgramMetadata implements IJson {
             ProgramMetadata.AVOID_STAR_JOINS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.DISABLE_OPTIMIZATIONS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.ENFORCE_POSITIVE_INPUTS.toLowerCase(Locale.ENGLISH),
+            ProgramMetadata.SMALL_STRING.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.LAZY_UPSERT.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.USE_FLAT_VARIANT.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.WINDOW_SHARING_THRESHOLD.toLowerCase(Locale.ENGLISH)
@@ -195,6 +196,10 @@ public class ProgramMetadata implements IJson {
      * the lazy input map, which rejects partial updates, instead of the eager input map, which
      * applies each record as it arrives and accepts partial updates.  Off by default. */
     public static final String LAZY_UPSERT = "FELDERA_LAZY_UPSERT";
+    /** When set to {@code true}, the runtime stores a string of 15 bytes or less
+     * inline, without a reference count.  This builds the runtime with the
+     * {@code small-string} feature of {@code feldera-sqllib}.  Off by default. */
+    public static final String SMALL_STRING = "FELDERA_SMALL_STRING";
     /** VARIANT columns use the flat-buffer {@code FlatVariant} runtime type,
      * which is the default; setting this to {@code false} selects the enum
      * {@code Variant} instead. */
@@ -251,6 +256,11 @@ public class ProgramMetadata implements IJson {
      * which lets tables with a primary key take the lazy input map. */
     public boolean lazyUpsert() {
         return this.isExplicitlyOn(LAZY_UPSERT);
+    }
+
+    /** Returns {@code true} if the program sets {@link #SMALL_STRING} to a true value. */
+    public boolean smallString() {
+        return this.isExplicitlyOn(SMALL_STRING);
     }
 
     /** True if a feature is not set or set to 'false' */

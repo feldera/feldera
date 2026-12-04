@@ -36,14 +36,18 @@ use std::{
 use tracing::warn;
 use xxhash_rust::xxh64::xxh64;
 
+#[cfg(feature = "small-string")]
+mod repr;
+#[cfg(not(feature = "small-string"))]
+#[path = "string/repr_arc.rs"]
 mod repr;
 
 use repr::Repr;
 
 /// An immutable string.
 ///
-/// A short string is stored inline, a long one is reference counted. See
-/// [`repr`] for why.
+/// A long string is reference counted. With the `small-string` feature, a
+/// short string is stored inline. The `repr` module says why.
 #[derive(Clone, IsNone)]
 pub struct SqlString(Repr);
 
@@ -1154,7 +1158,16 @@ some_polymorphic_function2!(xxhash, s, SqlString, i64, i64, i64);
 
 #[cfg(test)]
 mod test {
+    #[cfg(feature = "small-string")]
     use super::repr::INLINE_CAP;
+    /// The samples are around this length with and without the feature.
+    #[cfg(not(feature = "small-string"))]
+    const INLINE_CAP: usize = 15;
+
+    /// Returns true if a string of `len` bytes is stored inline.
+    fn inline(len: usize) -> bool {
+        cfg!(feature = "small-string") && len <= INLINE_CAP
+    }
     use crate::SqlString;
     use arcstr::ArcStr;
     use rkyv::{option::ArchivedOption, string::ArchivedString};
@@ -1191,7 +1204,12 @@ mod test {
 
     #[test]
     fn sql_string_size() {
-        assert_eq!(std::mem::size_of::<SqlString>(), INLINE_CAP + 1);
+        let size = if cfg!(feature = "small-string") {
+            INLINE_CAP + 1
+        } else {
+            std::mem::size_of::<usize>()
+        };
+        assert_eq!(std::mem::size_of::<SqlString>(), size);
         // This is the same, the None is optimized away
         assert_eq!(
             std::mem::size_of::<SqlString>(),
@@ -1216,7 +1234,7 @@ mod test {
             assert_eq!(from_ref.str(), s);
             assert_eq!(from_ref.len(), s.len());
             assert_eq!(from_ref.is_empty(), s.is_empty());
-            assert_eq!(from_ref.is_inline(), s.len() <= INLINE_CAP, "{s:?}");
+            assert_eq!(from_ref.is_inline(), inline(s.len()), "{s:?}");
 
             // All the constructors give the same text and representation.
             for other in [
@@ -1231,9 +1249,9 @@ mod test {
                 assert_eq!(other.is_inline(), from_ref.is_inline());
             }
         }
-        assert!(SqlString::new().is_inline());
+        assert_eq!(SqlString::new().is_inline(), inline(0));
         assert_eq!(SqlString::new(), SqlString::from_ref(""));
-        assert!(SqlString::from('\u{1F600}').is_inline());
+        assert_eq!(SqlString::from('\u{1F600}').is_inline(), inline(4));
     }
 
     #[test]
@@ -1259,7 +1277,7 @@ mod test {
         let suffix = SqlString::maybe_reuse(&long.str()[1..], &long);
         assert_eq!(suffix.str(), &long.str()[1..]);
         let short = SqlString::maybe_reuse(&long.str()[..5], &long);
-        assert!(short.is_inline());
+        assert_eq!(short.is_inline(), inline(5));
         assert_eq!(short.str(), "zzzzz");
 
         let inline = SqlString::from_ref("abc");

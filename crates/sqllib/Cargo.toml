@@ -15,6 +15,11 @@ rust-version = { workspace = true }
 readme = { workspace = true }
 
 # Add all dependencies in ../../Cargo.toml and use here { workspace = true }
+[features]
+# Store a string of 15 bytes or less inline in `SqlString`, without a
+# reference count. The SQL statement `SET FELDERA_SMALL_STRING = true` enables it.
+small-string = []
+
 [dependencies]
 arcstr = { workspace = true, features = ["serde"] }
 base58 = { workspace = true }
