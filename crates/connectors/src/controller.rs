@@ -31,8 +31,9 @@ use crate::controller::sync::{
 };
 use crate::engine::{
     CheckpointCommitter, CircuitDriver, CircuitFactory, CircuitParams, EngineCircuit,
-    EngineRuntime, JournalMode, JsonProfileChunks, NextOutput, OpenStorageFn, OpenTransaction,
-    OutputBatch, OutputConnector, OutputSource, PipelineStorage, StepJournal, TransactionCommit,
+    EngineRuntime, Initiators, JournalMode, JsonProfileChunks, NextOutput, OpenStorageFn,
+    OpenTransaction, OutputBatch, OutputConnector, OutputSource, PipelineStorage, StepJournal,
+    TransactionCommit,
 };
 use crate::panic::N_PANICS;
 use crate::server::metrics::{HistogramDiv, LabelStack, MetricsFormatter, MetricsWriter, Value};
@@ -3581,7 +3582,18 @@ impl CircuitThread {
         let mut initial_start_time = initial_start_time;
         let mut resumed_input = BufferSize::empty();
         let mut committed_state = None;
-        if let Some(open) = circuit.open_transaction() {
+        let open = circuit.open_transaction();
+        if open.as_ref().is_some_and(|open| open.initiators.api) {
+            // The client that started the transaction learns of the restart when its commit
+            // fails, and runs the transaction again, so none of the transaction may commit.
+            info!(
+                "The pipeline stopped during a transaction that the API started: the \
+                 transaction is rolled back, and each input endpoint starts at its position \
+                 at the last commit"
+            );
+            circuit.roll_back()?;
+        }
+        if let Some(open) = open.filter(|open| !open.initiators.api) {
             resume_open_input(&open, &mut input_metadata, &mut input_statistics);
             if open.input_ended {
                 step += 1;
@@ -3614,6 +3626,7 @@ impl CircuitThread {
                     view_integrals,
                     runtime_version: Some(runtime_version().to_string()),
                 });
+                circuit.record_begin(&Initiators::default())?;
                 if circuit.takes_commit_state() {
                     let repeating_inputs = open
                         .inputs
@@ -4429,16 +4442,18 @@ impl CircuitThread {
             .controller
             .advance_transaction_state(self.step_feed.as_ref())
         {
-            Some(AdvanceTransaction::Start) => {
+            Some(AdvanceTransaction::Start(initiators)) => {
                 self.controller.increment_transaction_number();
+                self.circuit.record_begin(&initiators)?;
                 self.circuit.start_transaction()
             }
             Some(AdvanceTransaction::Commit) => {
                 self.hand_over_commit_state(total_consumed)?;
                 self.circuit.start_commit_transaction()
             }
-            Some(AdvanceTransaction::StartAndCommit) => {
+            Some(AdvanceTransaction::StartAndCommit(initiators)) => {
                 self.controller.increment_transaction_number();
+                self.circuit.record_begin(&initiators)?;
                 self.circuit.start_transaction()?;
                 self.hand_over_commit_state(total_consumed)?;
                 self.circuit.start_commit_transaction()
@@ -4674,12 +4689,16 @@ impl CircuitThread {
         } else {
             debug!("circuit thread: calling 'circuit.transaction'");
             self.controller.increment_transaction_number();
-            let committed = self.hand_over_commit_state(total_consumed).and_then(|()| {
-                Span::new("step")
-                    .with_category("Step")
-                    .with_tooltip(|| format!("step {}", self.step))
-                    .in_scope(|| self.circuit.transaction())
-            });
+            let committed = self
+                .circuit
+                .record_begin(&Initiators::default())
+                .and_then(|()| self.hand_over_commit_state(total_consumed))
+                .and_then(|()| {
+                    Span::new("step")
+                        .with_category("Step")
+                        .with_tooltip(|| format!("step {}", self.step))
+                        .in_scope(|| self.circuit.transaction())
+                });
             match committed {
                 Ok(()) => self.transaction_committed(),
                 Err(e) => self.controller.error(Arc::new(e), None),
@@ -8625,14 +8644,15 @@ impl TransactionState {
 }
 
 enum AdvanceTransaction {
-    /// Start a new transaction.
-    Start,
+    /// Start a new transaction, which these initiators started.
+    Start(Initiators),
 
     /// Commit the current transaction.
     Commit,
 
-    /// Start and instantly commit a new transaction.
-    StartAndCommit,
+    /// Start and instantly commit a new transaction, which these initiators
+    /// started.
+    StartAndCommit(Initiators),
 }
 
 /// Phase of a transaction.
@@ -8719,6 +8739,18 @@ impl TransactionInitiators {
                 .initiated_by_connectors
                 .iter()
                 .map(|(name, connector_phase)| (name.clone(), connector_phase.to_api_type()))
+                .collect(),
+        }
+    }
+
+    /// The initiators as the engine records them ([`Initiators`]).
+    fn engine_initiators(&self) -> Initiators {
+        Initiators {
+            api: self.initiated_by_api.is_some(),
+            connectors: self
+                .initiated_by_connectors
+                .iter()
+                .map(|(name, phase)| (name.clone(), phase.label.clone()))
                 .collect(),
         }
     }
@@ -8961,6 +8993,15 @@ impl TransactionInfo {
                 _ => open,
             }
         })
+    }
+
+    /// Returns the initiators of the transaction that the engine has started, which a join
+    /// must record ([`EngineRuntime::record_join`]); `None` while no such transaction is open,
+    /// because the engine records the initiators of a transaction when it starts, and in a
+    /// multihost pipeline.
+    fn started_initiators(&self) -> Option<Initiators> {
+        (!self.is_multihost && matches!(self.transaction_state, TransactionState::Started { .. }))
+            .then(|| self.initiators.engine_initiators())
     }
 
     /// Start a new transaction from the API.
@@ -11421,9 +11462,22 @@ impl ControllerInner {
     ///
     /// Returns new transaction id on success.
     pub fn start_transaction_from_api(&self) -> Result<TransactionId, ControllerError> {
-        let transaction_info = &mut *self.transaction_info.lock().unwrap();
-
-        transaction_info.start_transaction_from_api()
+        let (transaction_id, joined) = {
+            let transaction_info = &mut *self.transaction_info.lock().unwrap();
+            let transaction_id = transaction_info.start_transaction_from_api()?;
+            (transaction_id, transaction_info.started_initiators())
+        };
+        // The API joined a transaction that the engine started: the engine records the join
+        // before the client's input can reach the transaction, or the API leaves it.
+        if let Some(initiators) = joined
+            && let Err(error) = self.runtime.record_join(&initiators)
+        {
+            let transaction_info = &mut *self.transaction_info.lock().unwrap();
+            transaction_info.initiators.initiated_by_api = None;
+            transaction_info.update_transaction_status();
+            return Err(error);
+        }
+        Ok(transaction_id)
     }
 
     /// Start committing the current transaction by setting desired state to None.
@@ -11483,11 +11537,26 @@ impl ControllerInner {
         label: Option<&str>,
         all_hosts: bool,
     ) -> Result<(), ControllerError> {
-        let transaction_info = &mut *self.transaction_info.lock().unwrap();
-
-        transaction_info.start_transaction_from_connector(endpoint_name, label, all_hosts)?;
-        transaction_info.update_transaction_status();
-
+        let joined = {
+            let transaction_info = &mut *self.transaction_info.lock().unwrap();
+            transaction_info.start_transaction_from_connector(endpoint_name, label, all_hosts)?;
+            transaction_info.update_transaction_status();
+            transaction_info.started_initiators()
+        };
+        // The endpoint joined a transaction that the engine started: the engine records the
+        // join before the endpoint's input can reach the transaction, or the endpoint leaves
+        // it.
+        if let Some(initiators) = joined
+            && let Err(error) = self.runtime.record_join(&initiators)
+        {
+            let transaction_info = &mut *self.transaction_info.lock().unwrap();
+            transaction_info
+                .initiators
+                .initiated_by_connectors
+                .remove(endpoint_name);
+            transaction_info.update_transaction_status();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -11679,7 +11748,7 @@ impl ControllerInner {
                                 .global_metrics
                                 .num_total_processed_records(),
                         };
-                        Some(AdvanceTransaction::Start)
+                        Some(AdvanceTransaction::Start(Initiators::default()))
                     } else {
                         // Journal exhausted and nothing open: replay is done.
                         None
@@ -11716,6 +11785,8 @@ impl ControllerInner {
                         .global
                         .dev_tweaks
                         .enable_auto_transaction());
+            // Who starts the transaction, before the commit rule clears them.
+            let started_by = transaction_info.initiators.engine_initiators();
             if started {
                 let tid = match transaction_info.initiators.transaction_id {
                     Some(tid) => {
@@ -11772,12 +11843,12 @@ impl ControllerInner {
                 };
                 transaction_info.clear_initiators();
                 Some(if started {
-                    AdvanceTransaction::StartAndCommit
+                    AdvanceTransaction::StartAndCommit(started_by)
                 } else {
                     AdvanceTransaction::Commit
                 })
             } else {
-                started.then_some(AdvanceTransaction::Start)
+                started.then_some(AdvanceTransaction::Start(started_by))
             }
         };
 
