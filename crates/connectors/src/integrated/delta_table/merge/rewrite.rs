@@ -27,7 +27,7 @@ use super::super::ReadSchema;
 use super::super::deletion_vector::{
     MaskedFile, ReadMode, filtered_parquet_table, read_deletion_vector,
 };
-use super::super::output::{TARGET_FILE_SIZE, bounded_writer_config};
+use super::super::output::{TARGET_FILE_SIZE, bounded_writer_config, check_checkpoint_protection};
 use super::commit_actions;
 use crate::integrated::delta_table::bounded_upload::bound_uploads;
 
@@ -131,6 +131,7 @@ pub async fn reclaim_superseded_rows(
             .update_incremental(None)
             .await
             .map_err(|e| anyhow!("unable to refresh the Delta table before reclaiming: {e}"))?;
+        check_checkpoint_protection(table)?;
 
         let Some(candidate) = next_candidate(table)? else {
             return Ok(metrics);
@@ -602,7 +603,12 @@ mod test {
         let table = tombstone_ids(table, &[2, 3, 4, 5]).await;
         assert_eq!(live_ids(&table).await, vec![1, 6]);
 
-        let (mut table, metrics) = table.optimize().await.unwrap();
+        // Ratio 1.0 keeps OPTIMIZE to bin-packing; since delta-rs #5125 it also purges files past 5% deleted.
+        let (mut table, metrics) = table
+            .optimize()
+            .with_max_deleted_rows_ratio(1.0)
+            .await
+            .unwrap();
         assert_eq!(
             (metrics.num_files_removed, metrics.total_files_skipped),
             (0, 1),
@@ -997,8 +1003,8 @@ mod test {
                             "entries",
                             DataType::Struct(
                                 vec![
-                                    ArrowField::new("keys", DataType::Utf8, false),
-                                    ArrowField::new("values", DataType::Utf8, true),
+                                    ArrowField::new("key", DataType::Utf8, false),
+                                    ArrowField::new("value", DataType::Utf8, true),
                                 ]
                                 .into(),
                             ),

@@ -1154,7 +1154,13 @@ pub mod test_support {
                 return Vec::new();
             }
             let scan = table.scan().select_all().build().unwrap();
-            scan.to_arrow().await.unwrap().try_collect().await.unwrap()
+            let options = iceberg::arrow::ArrowReaderOptions::default();
+            scan.to_arrow(options)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap()
         }
 
         /// Adds the optional column `name` of type `ty` to `table`.

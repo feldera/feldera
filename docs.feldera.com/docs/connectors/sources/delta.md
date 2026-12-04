@@ -131,7 +131,7 @@ along with the following configuration options
 | Configuration Option                                                      | Environment Variable                     | Description                                                                       |
 | ------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------- |
 | `databricks_host`                                                         | `DATABRICKS_HOST`                        | Host of the Databricks workspace (e.g., `https://dbc-XXX-XXX.cloud.databricks.com`).|
-| `unity_token`, `databricks_token`                                         | `UNITY_TOKEN`, `DATABRICKS_TOKEN`        | Access token to authorize API requests.                                           |
+| `unity_access_token`, `databricks_token`                                         | `UNITY_ACCESS_TOKEN`, `DATABRICKS_TOKEN`        | Access token to authorize API requests.                                           |
 | `unity_client_id`, `databricks_client_id`                                 | `UNITY_CLIENT_ID`, `DATABRICKS_CLIENT_ID`| Service principal client id for authorizing requests.                             |
 | `unity_client_secret`, `databricks_client_secret`                         | `UNITY_CLIENT_SECRET`, `DATABRICKS_CLIENT_SECRET`| Service principal client secret for authorizing requests.                 |
 | `unity_tenant_id`, `databricks_tenant_id`                                 | `UNITY_TENANT_ID`, `DATABRICKS_TENANT_ID`| Authority (tenant) id used in oauth flows.                                        |
@@ -147,7 +147,7 @@ along with the following configuration options
 A typical connector config includes `unity_client_id`, `unity_client_secret`,  and `databricks_host` options.
 To authenticate without a long-lived secret, replace `unity_client_secret` with
 `unity_federated_token_file` ([workload identity federation](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-federation)).
-If several credentials are set, the connector uses the first of: `unity_token`,
+If several credentials are set, the connector uses the first of: `unity_access_token`,
 `unity_client_id` + `unity_client_secret`, `unity_client_id` + `unity_federated_token_file`.
 Unity Catalog options are shared by all Delta Lake connectors in a pipeline, so use one
 type of credential for all of them.
