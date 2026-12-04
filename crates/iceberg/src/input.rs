@@ -46,7 +46,7 @@ use feldera_types::{
 };
 use futures_util::{stream, StreamExt, TryStreamExt};
 use iceberg::{
-    arrow::ArrowReaderBuilder,
+    arrow::{ArrowReaderBuilder, ArrowReaderOptions},
     delete_vector::DeleteVector,
     io::{FileIO, FileIOBuilder, FileRead as _},
     metadata_columns::{RESERVED_FIELD_ID_FILE, RESERVED_FIELD_ID_POS},
@@ -59,7 +59,7 @@ use iceberg::{
     table::{StaticTable, Table as IcebergTable},
     Runtime, TableIdent,
 };
-use iceberg_datafusion::IcebergStaticTableProvider;
+use iceberg_datafusion::IcebergTableProvider;
 use log::{debug, info, trace, warn};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
@@ -2493,8 +2493,11 @@ impl IcebergInputEndpointInner {
 
         let runtime = Runtime::try_current()
             .map_err(|e| anyhow!("no tokio runtime available for the Iceberg reader: {e}"))?;
-        let reader = ArrowReaderBuilder::new(table.file_io().clone(), runtime)
+        let options = ArrowReaderOptions::builder()
             .with_data_file_concurrency_limit(self.config.read_concurrency())
+            .build();
+        let reader = ArrowReaderBuilder::new(table.file_io().clone(), runtime)
+            .with_options(options)
             .build();
 
         let data_columns: Vec<usize> = (0..field_ids.len()).collect();
@@ -3114,19 +3117,13 @@ impl IcebergInputEndpointInner {
             self.endpoint_name,
         );
 
-        let provider = match snapshot_id {
-            Some(snapshot_id) => {
-                IcebergStaticTableProvider::try_new_from_table_snapshot(table.clone(), snapshot_id)
-                    .await
-            }
-            None => IcebergStaticTableProvider::try_new_from_table(table.clone()).await,
-        }
-        .map_err(|e| {
-            ControllerError::invalid_transport_configuration(
-                &self.endpoint_name,
-                &format!("error creating Datafusion table provider: {e}"),
-            )
-        })?;
+        let provider =
+            IcebergTableProvider::from_table(table.clone(), snapshot_id).map_err(|e| {
+                ControllerError::invalid_transport_configuration(
+                    &self.endpoint_name,
+                    &format!("error creating Datafusion table provider: {e}"),
+                )
+            })?;
 
         // `iceberg_input_serde_config` reads a TIMESTAMP column as microseconds,
         // so it must be an Arrow timestamp, not an integer.
@@ -4546,7 +4543,6 @@ mod variant_tests {
     }
 
     /// `iceberg-rust` parses the `variant` type, so such a table loads.
-    /// Reading the column still fails with `FeatureUnsupported`.
     #[test]
     fn iceberg_rust_has_the_variant_type() {
         let variant_field = serde_json::json!({
@@ -4563,8 +4559,8 @@ mod variant_tests {
         );
     }
 
-    /// A table with a VARIANT column opens but cannot be read, so the read must
-    /// fail instead of retrying until the pipeline is stopped.
+    /// A `FeatureUnsupported` read error must fail the read instead of retrying until the
+    /// pipeline is stopped.
     #[test]
     fn a_variant_read_error_is_permanent() {
         let unsupported = || {
@@ -4785,6 +4781,169 @@ mod variant_tests {
             SqlSerdeConfig::default().variant_format,
             feldera_types::serde_with_context::serde_config::VariantFormat::JsonString
         ));
+    }
+
+    /// A shredded VARIANT reads through the provider the connector uses as the same values as
+    /// its unshredded form, including rows that stay in `value` because they do not fit
+    /// `typed_value`. Before iceberg-rust #3683 such a file was refused.
+    #[test]
+    fn a_shredded_variant_reads_as_its_unshredded_values() {
+        use datafusion::arrow::array::Array;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::prelude::SessionContext;
+        use iceberg::spec::{
+            DataContentType, DataFileBuilder, DataFileFormat, NestedField, PrimitiveType, Schema,
+            Struct, Type, VariantType,
+        };
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+        use iceberg_datafusion::IcebergTableProvider;
+        use parquet_variant_compute::{shred_variant, VariantArray};
+
+        let mut builder = VariantArrayBuilder::new(3);
+        {
+            let mut object = builder.new_object();
+            object.insert("k", 7i64);
+            object.finish();
+        }
+        {
+            let mut object = builder.new_object();
+            object.insert("k", "text");
+            object.finish();
+        }
+        builder.append_value(42i64);
+        let variants: VariantArray = builder.build();
+        let typed_value =
+            ArrowDataType::Struct(vec![ArrowField::new("k", ArrowDataType::Int64, true)].into());
+        let shredded = ArrayRef::from(shred_variant(&variants, &typed_value).unwrap());
+        let ArrowDataType::Struct(fields) = shredded.data_type() else {
+            panic!("a variant is a struct");
+        };
+        assert!(
+            fields.find("typed_value").is_some(),
+            "the file must be shredded"
+        );
+
+        let decode = |batch: &RecordBatch| {
+            let deserializer = serde_arrow::Deserializer::from_record_batch(batch).unwrap();
+            Vec::<VariantRecord>::deserialize_with_context(
+                deserializer,
+                &iceberg_input_serde_config(),
+            )
+            .unwrap()
+        };
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1i64, 2, 3]));
+        let with_field_id = |field: ArrowField, id: &str| {
+            field.with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                id.to_string(),
+            )]))
+        };
+        let batch_of = |v: ArrayRef| {
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    with_field_id(ArrowField::new("id", ArrowDataType::Int64, false), "1"),
+                    with_field_id(ArrowField::new("v", v.data_type().clone(), true), "2"),
+                ])),
+                vec![ids.clone(), v],
+            )
+            .unwrap()
+        };
+        let variant_type = iceberg::arrow::type_to_arrow_type(&Type::Variant(VariantType)).unwrap();
+        let unshredded =
+            datafusion::arrow::compute::cast(&ArrayRef::from(variants), &variant_type).unwrap();
+        let expected = decode(&batch_of(unshredded));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read = runtime.block_on(async {
+            let catalog = iceberg::memory::MemoryCatalogBuilder::default()
+                .load(
+                    "memory",
+                    [(
+                        iceberg::memory::MEMORY_CATALOG_WAREHOUSE.to_string(),
+                        "memory:///warehouse".to_string(),
+                    )]
+                    .into(),
+                )
+                .await
+                .unwrap();
+            let namespace = NamespaceIdent::new("ns".to_string());
+            catalog
+                .create_namespace(&namespace, Default::default())
+                .await
+                .unwrap();
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "v", Type::Variant(VariantType)).into(),
+                ])
+                .build()
+                .unwrap();
+            let table = catalog
+                .create_table(
+                    &namespace,
+                    TableCreation::builder()
+                        .name("t".to_string())
+                        .schema(schema)
+                        .format_version(iceberg::spec::FormatVersion::V3)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let mut bytes = Vec::new();
+            let batch = batch_of(shredded);
+            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let path = format!("{}/data/shredded.parquet", table.metadata().location());
+            let size = bytes.len() as u64;
+            table
+                .file_io()
+                .new_output(&path)
+                .unwrap()
+                .write(bytes.into())
+                .await
+                .unwrap();
+            let data_file = DataFileBuilder::default()
+                .partition_spec_id(0)
+                .content(DataContentType::Data)
+                .file_path(path)
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(size)
+                .record_count(3)
+                .partition(Struct::empty())
+                .build()
+                .unwrap();
+            let tx = Transaction::new(&table);
+            let tx = tx
+                .fast_append()
+                .add_data_files(vec![data_file])
+                .apply(tx)
+                .unwrap();
+            let table = tx.commit(&catalog).await.unwrap();
+
+            let ctx = SessionContext::new();
+            ctx.register_table(
+                "t",
+                Arc::new(IcebergTableProvider::from_table(table, None).unwrap()),
+            )
+            .unwrap();
+            let batches = ctx
+                .sql("SELECT id, v FROM t ORDER BY id")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
+        });
+
+        assert_eq!(read.num_rows(), 3);
+        assert_eq!(decode(&read), expected);
     }
 }
 

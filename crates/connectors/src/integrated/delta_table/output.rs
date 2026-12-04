@@ -32,6 +32,7 @@ use deltalake::logstore::ObjectStoreRef;
 use feldera_storage::tokio::TOKIO;
 
 use super::bounded_upload::bound_uploads;
+use deltalake::datafile::{DeltaWriterProperties, WriterStatsConfig};
 use deltalake::operations::create::CreateBuilder;
 use deltalake::operations::write::writer::{ArrowWriterOptions, DeltaWriter, WriterConfig};
 use deltalake::protocol::{DeltaOperation, SaveMode};
@@ -208,6 +209,24 @@ fn check_column_mapping(table: &DeltaTable) -> AnyResult<()> {
     }
 }
 
+/// Refuse `checkpointProtection`, as delta-rs did before 3039c2c5: our log cleanup ignores it.
+fn check_checkpoint_protection(table: &DeltaTable) -> AnyResult<()> {
+    let protocol = table.snapshot()?.protocol().clone();
+    if protocol
+        .writer_features()
+        .into_iter()
+        .flatten()
+        .any(|f| f.to_string() == "checkpointProtection")
+    {
+        bail!(
+            "the existing Delta table enables the 'checkpointProtection' writer feature, which \
+             this connector does not support: its log cleanup could delete checkpoints that \
+             the feature protects."
+        );
+    }
+    Ok(())
+}
+
 struct DeltaTableWriterInner {
     endpoint_id: EndpointId,
     endpoint_name: String,
@@ -328,12 +347,12 @@ pub(super) fn bounded_writer_config(
     WriterConfig::new(
         schema,
         partition_columns,
-        Some(writer_properties),
-        Some(arrow_options),
-        Some(target_file_size),
-        Some(WRITE_BATCH_ROWS),
-        num_indexed_cols,
-        stats_columns,
+        DeltaWriterProperties::default()
+            .with_parquet_properties(writer_properties)
+            .with_arrow_options(arrow_options)
+            .with_target_file_size(Some(target_file_size))
+            .with_write_batch_size(WRITE_BATCH_ROWS)
+            .with_stats_config(WriterStatsConfig::new(num_indexed_cols, stats_columns)),
     )
 }
 
@@ -853,6 +872,7 @@ impl WriterTask {
             inner.config.variant_encoding,
         )?;
         check_column_mapping(delta_table)?;
+        check_checkpoint_protection(delta_table)?;
 
         info!(
             "delta_table {}: opened delta table '{}' (current table version {})",
@@ -1004,6 +1024,14 @@ impl WriterTask {
                 self.delta_table.state = Some(finalized.snapshot);
                 if finalized.metrics.new_checkpoint_created {
                     self.checkpoint_owed = None;
+                } else if checkpoint_due(&self.delta_table, version) {
+                    // delta-rs only logs a failed checkpoint, so a due one that is missing failed.
+                    let message = checkpoint_failure_message(
+                        version,
+                        "the delta-rs warning logged with it has the cause",
+                    );
+                    warn!("delta_table {}: {message}", &self.inner.endpoint_name);
+                    self.checkpoint_owed = Some(message);
                 } else {
                     self.write_owed_checkpoint().await;
                 }
@@ -1849,6 +1877,7 @@ impl DeltaTableWriter {
                             // A reload can bring in an ALTER TABLE, but the writer's schema and key
                             // encoder are fixed at startup, so recheck what startup required.
                             check_column_mapping(&task.delta_table)
+                                .and_then(|()| check_checkpoint_protection(&task.delta_table))
                                 .and_then(|()| {
                                     merge.check_table(&task.delta_table, &inner.struct_fields)
                                 })
@@ -4895,6 +4924,43 @@ pub mod parallel {
             error.contains("columnMapping"),
             "the error must name column mapping, got: {error}"
         );
+    }
+
+    /// Writing to a `checkpointProtection` table must fail, as it did before delta-rs 3039c2c5.
+    #[test]
+    fn appending_to_a_checkpoint_protected_table_is_refused() {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+
+        drop(make_endpoint(1, &table_uri, true));
+        let log = Path::new(&table_uri)
+            .join("_delta_log")
+            .join("00000000000000000000.json");
+        let mut out = Vec::new();
+        for line in std::fs::read_to_string(&log).unwrap().lines() {
+            let mut action: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(protocol) = action.get_mut("protocol") {
+                protocol["writerFeatures"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!("checkpointProtection"));
+            }
+            out.push(serde_json::to_string(&action).unwrap());
+        }
+        std::fs::write(&log, out.join("\n") + "\n").unwrap();
+
+        let error = try_make_endpoint(
+            1,
+            &table_uri,
+            true,
+            DeltaTableWriteMode::Append,
+            false,
+            Some(0),
+        )
+        .err()
+        .expect("appending to a checkpoint-protected table must fail")
+        .to_string();
+        assert!(error.contains("checkpointProtection"), "got: {error}");
     }
 
     /// A batch bigger than `TARGET_FILE_SIZE` must land in more than one Parquet

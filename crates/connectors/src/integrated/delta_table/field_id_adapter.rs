@@ -281,14 +281,12 @@ mod tests {
 
     /// A read-schema field: the physical name the log gives it, and its mapping id.
     fn mapped(name: &str, id: &str, data_type: DataType, nullable: bool) -> Field {
-        Field::new(name, data_type, nullable)
-            .with_metadata([("delta.columnMapping.id".into(), id.into())].into())
+        Field::new(name, data_type, nullable).with_metadata([("delta.columnMapping.id", id)])
     }
 
     /// A data-file field: whatever name its writer chose, and its Parquet field id.
     fn written(name: &str, id: &str, data_type: DataType) -> Field {
-        Field::new(name, data_type, true)
-            .with_metadata([("PARQUET:field_id".into(), id.into())].into())
+        Field::new(name, data_type, true).with_metadata([("PARQUET:field_id", id)])
     }
 
     /// Rewrite `column` against the pair of schemas.

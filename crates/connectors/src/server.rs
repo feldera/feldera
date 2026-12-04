@@ -6082,7 +6082,7 @@ async fn coordination_adhoc_scan(
         .table_provider(scan.table.sql_name())
         .await?;
     let execution = table
-        .scan(&session_state, scan.projection.as_ref(), &[], None)
+        .scan(&session_state, scan.projection.as_deref(), &[], None)
         .await?;
     let mut stream = execution.execute(
         scan.worker - controller.layout().local_workers().start,

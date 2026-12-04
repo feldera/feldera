@@ -158,7 +158,7 @@ The following table lists supported Iceberg data types and corresponding Feldera
 | `struct`                    | `ROW(...)`       | Read as a whole column; nested fields map by name.|
 | `list`                      | `<element> ARRAY`| |
 | `map`                       | `MAP<<key>, <value>>` | |
-| `variant`                   |                  | Not supported: a table with a `variant` column opens, but reading that column fails. |
+| `variant`                   | `VARIANT`        | Shredded and unshredded values are read.|
 
 All other Iceberg data types are supported, including the nested types (`struct`, `list`,
 and `map`), which the connector reads as whole columns.
