@@ -11480,6 +11480,9 @@ pub mod test_http {
 
     /// A real SIGTERM, sent to a pipeline without fault tolerance in a child
     /// process, must stop the process with SIGTERM and write no checkpoint.
+    /// The restarted pipeline holds the rows of the transactions that the
+    /// first process committed only if its engine keeps each committed
+    /// transaction ([Capability::DurableCommits]).
     #[cfg(unix)]
     #[engine_test(requires(Storage))]
     pub fn sigterm_process_without_ft(engine: &dyn PipelineTestEngine) {
@@ -11638,7 +11641,8 @@ pub mod test_http {
         );
         sigterm(child);
 
-        // No checkpoint holds the rows.
+        // No checkpoint holds the rows, so only an engine that keeps each
+        // committed transaction restores them.
         let (child, url) = start();
         let mut restored = None;
         wait_for(
@@ -11649,7 +11653,12 @@ pub mod test_http {
             }),
         );
         sigterm(child);
-        assert_eq!(restored, Some(0));
+        let kept = if engine.has(Capability::DurableCommits) {
+            10
+        } else {
+            0
+        };
+        assert_eq!(restored, Some(kept));
     }
 
     #[engine_test]
