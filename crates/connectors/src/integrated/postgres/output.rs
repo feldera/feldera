@@ -628,7 +628,8 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// the transaction [`TransactionState::Lost`], so that the worker runs no
     /// statement for the batch, and [`Self::write_batch`] writes the batch from
     /// the start when the batch ends. `write_batch` opens the connection again
-    /// if that is necessary, and it limits the number of attempts.
+    /// if that is necessary. A transaction that did not open uses none of the
+    /// attempts that `max_retries` allows.
     ///
     /// This does not wait and does not connect again. The endpoint waits for
     /// the reply of each worker before it gives rows to any of them, so a wait
@@ -794,23 +795,42 @@ These statements were successfully prepared before reconnecting. Does the table 
             return Ok((0, 0));
         }
 
+        // An attempt counts when its transaction started: `max_retries` limits
+        // the attempts to write through a connection that opens. A start that
+        // fails is a connection that does not open, so it uses no attempt, and
+        // the worker waits for it as for a server that is not available.
+        let mut failed_starts: u32 = 0;
         let mut last_error = None;
+        if self.transaction.is_none() {
+            failed_starts = 1;
+            let error = anyhow!(
+                "{}",
+                self.lost_cause
+                    .take()
+                    .unwrap_or_else(|| "the transaction did not start".to_owned())
+            );
+            self.report_unhealthy(&error);
+            last_error = Some(error);
+        }
 
-        // The waits are in `write_attempt_wait` and, for a server that is not
-        // available, in `retry_connecting_with_backoff`, which has no limit.
         let max_attempts = self.config.max_write_attempts();
-        for attempt in 0..max_attempts {
-            if attempt > 0 {
-                let reconnect = if self.backoff_unless_shutdown(Self::write_attempt_wait(attempt)) {
+        let mut attempt = 0;
+        while attempt < max_attempts {
+            if let Some(previous_error) = &last_error {
+                // The first new start does not wait: a session that ended
+                // while it was idle is usually replaced at once.
+                let wait = Self::backoff_after(failed_starts.saturating_sub(1))
+                    .max(Self::write_attempt_wait(attempt));
+                let reconnect = if self.backoff_unless_shutdown(wait) {
                     self.retry_connecting_with_backoff()
                 } else {
                     Reconnect::GaveUp
                 };
-
                 match reconnect {
                     Reconnect::Connected => (),
                     Reconnect::Failed(error) => {
-                        self.report_unhealthy(&error);
+                        attempt += 1;
+                        failed_starts = 0;
                         last_error = Some(error);
                         continue;
                     }
@@ -821,7 +841,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                             "the pipeline stopped before the rows for table {:?} could be \
                              written again; the last failure was: {}",
                             self.table,
-                            last_error.expect("an attempt failed before this one")
+                            previous_error
                         ));
                     }
                     Reconnect::GaveUp => {
@@ -831,29 +851,27 @@ These statements were successfully prepared before reconnecting. Does the table 
                              make sure that the server accepts connections with the URI and \
                              the credentials of this connector; the last failure was: {}",
                             self.table,
-                            last_error.expect("an attempt failed before this one")
+                            previous_error
                         ));
                     }
                 }
 
-                // The connection can drop again while restarting, which is just
-                // another attempt rather than the end of the batch.
-                match self.restart_batch() {
-                    Ok(()) => (),
+                match self.batch_start_inner() {
+                    Ok(()) => failed_starts = 0,
                     Err(e) if e.should_retry() => {
                         let error = e.inner();
                         tracing::error!(
-                            "postgres: worker-thread-{} could not start a batch again \
-                             ({}): {error}",
+                            "postgres: worker-thread-{} could not start a batch again: {error}",
                             self.worker_idx,
-                            self.attempt_label(attempt),
                         );
                         self.report_unhealthy(&error);
                         last_error = Some(error);
+                        failed_starts = failed_starts.saturating_add(1);
                         continue;
                     }
                     Err(e) => return Err(e.inner()),
                 }
+                self.encode_batch_again()?;
             }
 
             match self.batch_end_inner() {
@@ -868,6 +886,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                     );
                     self.report_unhealthy(&error);
                     last_error = Some(error);
+                    attempt += 1;
                 }
                 Err(e) => return Err(e.inner()),
             }
@@ -898,8 +917,9 @@ These statements were successfully prepared before reconnecting. Does the table 
         })
     }
 
-    /// Open a fresh transaction and encode the retained batch into it again.
-    fn restart_batch(&mut self) -> Result<(), BackoffError> {
+    /// Encodes the retained batch again, into the transaction that
+    /// [`Self::batch_start_inner`] opened.
+    fn encode_batch_again(&mut self) -> AnyResult<()> {
         // The buffers may hold a partly built payload from the failed attempt.
         // `batch_start_inner` resets the counts and the transaction state.
         self.insert_buf.clear();
@@ -908,8 +928,6 @@ These statements were successfully prepared before reconnecting. Does the table 
         self.inserts = 0;
         self.upserts = 0;
         self.deletes = 0;
-
-        self.batch_start_inner()?;
 
         // A worker that was handed no partition of this batch has nothing to
         // write again; its transaction is simply empty.
@@ -930,7 +948,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             // the transaction just opened, so release it here rather than leave
             // the session idle in a transaction until the next batch starts.
             self.transaction = None;
-            return Err(BackoffError::Permanent(e));
+            return Err(e);
         }
 
         Ok(())
