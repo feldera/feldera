@@ -7,7 +7,8 @@
 //! stream for each step, so a file holds the streams one after another, and the parser reads
 //! every stream of a message.
 //!
-//! The format serves tests and is not documented for users.
+//! The format serves tests and is not documented for users. Only builds with `test` or the
+//! `testing` feature register its parser: a production pipeline does not take weighted rows.
 
 use std::borrow::Cow;
 use std::io::Cursor;
