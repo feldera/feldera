@@ -683,7 +683,7 @@ fn buffered_bytes(statistics: &Statistics) -> u64 {
 #[cfg(test)]
 mod forbidden_option_tests {
     use super::{KafkaFtOutputEndpoint, KafkaOutputEndpoint};
-    use feldera_types::transport::kafka::{FORBIDDEN_KAFKA_OPTIONS, KafkaOutputConfig};
+    use feldera_types::transport::kafka::KafkaOutputConfig;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
@@ -717,10 +717,19 @@ mod forbidden_option_tests {
 
     /// Each option that the endpoints must refuse, with a value.
     fn refused_options(marker: &str) -> Vec<(&'static str, String)> {
-        let mut options: Vec<_> = FORBIDDEN_KAFKA_OPTIONS
-            .iter()
-            .map(|option| (*option, "x".to_string()))
-            .collect();
+        // The list is written out, so that dropping an option from
+        // `FORBIDDEN_KAFKA_OPTIONS` fails the test.
+        let mut options: Vec<_> = [
+            "sasl.kerberos.kinit.cmd",
+            "plugin.library.paths",
+            "ssl.engine.location",
+            "ssl.engine.id",
+            "ssl.providers",
+            "ut_handle_ProduceResponse",
+        ]
+        .into_iter()
+        .map(|option| (option, "x".to_string()))
+        .collect();
         // librdkafka's default `sasl.kerberos.kinit.cmd` puts these values into
         // a shell command.
         options.push(("sasl.kerberos.principal", format!("x; touch {marker} #")));
@@ -742,7 +751,10 @@ mod forbidden_option_tests {
             )
             .err()
             .unwrap_or_else(|| panic!("{option} accepted"));
-            assert!(format!("{error:#}").contains(option), "{option}: {error:#}");
+            assert!(
+                format!("{error:#}").contains(&format!("Kafka option {option:?}")),
+                "{option}: {error:#}"
+            );
 
             for options in [
                 json!({option: value}),
@@ -756,7 +768,10 @@ mod forbidden_option_tests {
                 )
                 .err()
                 .unwrap_or_else(|| panic!("{option} accepted"));
-                assert!(format!("{error:#}").contains(option), "{option}: {error:#}");
+                assert!(
+                    format!("{error:#}").contains(&format!("Kafka option {option:?}")),
+                    "{option}: {error:#}"
+                );
             }
         }
         // librdkafka runs the command on a timer of its own thread.

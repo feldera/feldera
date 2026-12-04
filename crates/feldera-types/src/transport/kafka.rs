@@ -684,6 +684,9 @@ pub const FORBIDDEN_KAFKA_OPTIONS: &[&str] = &[
     "ssl.engine.id",
     // OpenSSL provider modules to load.
     "ssl.providers",
+    // A hidden unit-test property: librdkafka stores the address of the
+    // value as a function pointer and calls it.
+    "ut_handle_ProduceResponse",
 ];
 
 /// librdkafka options whose values the default `sasl.kerberos.kinit.cmd`
@@ -1152,6 +1155,7 @@ mod compat {
                 return Err("Kafka input adapter is missing required `topic` setting.".into());
             };
 
+            super::check_kafka_options(&compat.kafka_options)?;
             for key in compat.kafka_options.keys() {
                 if !key.contains('.')
                     && key != "debug"
@@ -1163,7 +1167,6 @@ mod compat {
                     ));
                 }
             }
-            super::check_kafka_options(&compat.kafka_options)?;
 
             Ok(Self {
                 topic,
@@ -1697,16 +1700,28 @@ mod debug_tests {
     /// loads code.
     #[test]
     fn input_rejects_forbidden_options() {
-        for option in super::FORBIDDEN_KAFKA_OPTIONS {
+        // The list is written out, so that dropping an option from
+        // `FORBIDDEN_KAFKA_OPTIONS` fails the test.
+        for option in [
+            "sasl.kerberos.kinit.cmd",
+            "plugin.library.paths",
+            "ssl.engine.location",
+            "ssl.engine.id",
+            "ssl.providers",
+            "ut_handle_ProduceResponse",
+        ] {
             let error = serde_json::from_value::<KafkaInputConfig>(json!({
                 "topic": "t",
                 *option: "touch /tmp/pwned"
             }))
             .unwrap_err()
             .to_string();
-            assert!(error.contains(option), "{option}: {error}");
+            assert!(
+                error.contains(&format!("Kafka option {option:?}")),
+                "{option}: {error}"
+            );
         }
-        for option in super::SHELL_KAFKA_OPTIONS {
+        for option in ["sasl.kerberos.principal", "sasl.kerberos.keytab"] {
             for value in [
                 "x; touch /tmp/pwned #",
                 "$(touch /tmp/pwned)",
@@ -1719,7 +1734,10 @@ mod debug_tests {
                 }))
                 .unwrap_err()
                 .to_string();
-                assert!(error.contains(option), "{option}: {error}");
+                assert!(
+                    error.contains(&format!("Kafka option {option:?}")),
+                    "{option}: {error}"
+                );
             }
             serde_json::from_value::<KafkaInputConfig>(json!({
                 "topic": "t",
