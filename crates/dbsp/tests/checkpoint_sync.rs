@@ -13,7 +13,7 @@
 use dbsp::circuit::metrics::FILES_OPEN;
 use dbsp::storage::backend::posixio_impl::PosixBackend;
 use feldera_storage::metrics::{COMMIT_ALL_LATENCY_MICROSECONDS, SYNC_LATENCY_MICROSECONDS};
-use feldera_storage::{CommitSet, StorageBackend, fbuf::FBuf};
+use feldera_storage::{CommitSet, PerFileCommitSet, StorageBackend, commit_each, fbuf::FBuf};
 use feldera_types::config::{FileBackendConfig, StorageCacheConfig, StorageSyncMode};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -106,6 +106,29 @@ fn commit_all_batches_by_strategy() {
         "dropping the set closes the files"
     );
 
+    // per_file in groups: the set fsyncs each full group as files are added,
+    // but the checkpoint is still one observation, recorded by `commit`.
+    let grouped = backend(&tmpdir.path().join("grouped"), StorageSyncMode::PerFile);
+    let files = PerFileCommitSet::new(commit_each).with_group_files(5);
+    write_files(&grouped, &files);
+    assert_eq!(
+        counts(),
+        (FILES as u64 + 10, 1),
+        "2 full groups fsync as they fill, and nothing is timed yet"
+    );
+    files.commit().unwrap();
+    assert_eq!(
+        counts(),
+        (2 * FILES as u64, 2),
+        "the rest fsyncs, and the checkpoint is timed once"
+    );
+    files.commit().unwrap();
+    assert_eq!(
+        counts(),
+        (2 * FILES as u64, 2),
+        "a second commit does not record the first one's time again"
+    );
+
     // syncfs only exists on Linux; anywhere else `Syncfs` is refused and falls
     // back to per-file, which would fail every assertion below.
     #[cfg(not(target_os = "linux"))]
@@ -127,7 +150,7 @@ fn syncfs_half(tmpdir: &tempfile::TempDir) {
     let open_before = files_open();
     let files = syncfs.commit_set();
     write_files(&syncfs, &*files);
-    assert_eq!(counts(), (FILES as u64, 1), "writing must not sync");
+    assert_eq!(counts(), (2 * FILES as u64, 2), "writing must not sync");
     assert_eq!(
         files_open(),
         open_before,
@@ -136,13 +159,13 @@ fn syncfs_half(tmpdir: &tempfile::TempDir) {
     files.commit().unwrap();
     assert_eq!(
         counts(),
-        (FILES as u64, 2),
+        (2 * FILES as u64, 3),
         "syncfs fsyncs no individual file, and the checkpoint is timed once"
     );
     files.commit().unwrap();
     assert_eq!(
         counts(),
-        (FILES as u64, 2),
+        (2 * FILES as u64, 3),
         "a second commit has no files, so it syncs and times nothing"
     );
 
@@ -151,7 +174,7 @@ fn syncfs_half(tmpdir: &tempfile::TempDir) {
     syncfs.commit_set().commit().unwrap();
     assert_eq!(
         counts(),
-        (FILES as u64, 2),
+        (2 * FILES as u64, 3),
         "no files means no sync and no timing"
     );
 }
