@@ -12,10 +12,12 @@ use atomic::Atomic;
 use bytes::Bytes;
 use chrono::Utc;
 use datafusion::execution::SendableRecordBatchStream;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{Resume, Watermark};
 use feldera_types::config::FtModel;
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::adhoc::AdHocInputConfig;
 use futures::future::{BoxFuture, FutureExt};
 use futures_util::StreamExt;
@@ -79,6 +81,7 @@ impl AdHocInputEndpointInner {
 /// Input endpoint for updates from ad-hoc queries.
 #[derive(Clone)]
 pub(crate) struct AdHocInputEndpoint {
+    redactor: Arc<SecretRedactor>,
     inner: Arc<AdHocInputEndpointInner>,
 }
 
@@ -97,8 +100,9 @@ pub(crate) struct AdHocInputEndpoint {
 ///   configures the input adapter to use Parquet format, which propagates to
 ///   the log record that creates the `AdHocInputEndpoint`.)
 impl AdHocInputEndpoint {
-    pub(crate) fn new(config: AdHocInputConfig) -> Self {
+    pub(crate) fn new(config: AdHocInputConfig, redactor: Arc<SecretRedactor>) -> Self {
         Self {
+            redactor,
             inner: Arc::new(AdHocInputEndpointInner::new(config)),
         }
     }
@@ -159,7 +163,7 @@ impl AdHocInputEndpoint {
         Ok(size.records as u64)
     }
 
-    fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>) {
+    fn report_error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>) {
         self.inner
             .details
             .lock()
@@ -167,7 +171,11 @@ impl AdHocInputEndpoint {
             .as_mut()
             .unwrap()
             .consumer
-            .error(fatal, error, tag);
+            .report_diagnostic(
+                fatal,
+                ConnectorDiagnostic::from_anyhow(error, &self.redactor),
+                tag,
+            );
     }
 
     fn queue_len(&self) -> usize {
@@ -212,7 +220,7 @@ impl AdHocInputEndpoint {
                                 })?;
                         }
                         Ok(Some(Err(e))) => {
-                            self.error(true, anyhow!(e.to_string()), None);
+                            self.report_error(true, anyhow!(e.to_string()), None);
                             Err(ControllerError::input_transport_error(
                                 self.name(),
                                 true,
@@ -287,7 +295,13 @@ impl InputReader for AdHocInputEndpoint {
                     details.consumer.parse_errors(errors);
                     total += len;
                     buffer.hash(&mut hasher);
-                    details.consumer.check_flush(buffer.flush());
+                    if let Err(error) = buffer.flush() {
+                        details.consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(error, &self.redactor),
+                            None,
+                        );
+                    }
                 }
                 details.consumer.replayed(total, hasher.finish());
             }

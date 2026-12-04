@@ -284,7 +284,7 @@ impl DataSink for AdHocTableSink {
         let config = AdHocInputConfig {
             name: endpoint_name.clone(),
         };
-        let endpoint = AdHocInputEndpoint::new(config.clone());
+        let endpoint = AdHocInputEndpoint::new(config.clone(), Arc::default());
 
         // Create endpoint config.
         let config = InputEndpointConfig::new(

@@ -1,10 +1,12 @@
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 use actix_web::{HttpResponse, http::header::ContentType, web::Bytes};
-use anyhow::{Result as AnyResult, anyhow, bail};
+use anyhow::{Result as AnyResult, anyhow};
 use async_stream::stream;
 use crossbeam::sync::ShardedLock;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, Step};
 use feldera_storage::tokio::TOKIO;
+use feldera_types::secret_redaction::SecretRedactor;
 use serde::{Deserialize, Serializer, ser::SerializeStruct};
 use serde_json::value::RawValue;
 use std::{
@@ -243,6 +245,7 @@ impl Drop for RequestGuard {
 /// and is mostly intended for browser-based testing.
 #[derive(Clone)]
 pub(crate) struct HttpOutputEndpoint {
+    redactor: Arc<SecretRedactor>,
     inner: Arc<HttpOutputEndpointInner>,
 }
 
@@ -252,8 +255,10 @@ impl HttpOutputEndpoint {
         format: HttpOutputFormat,
         backpressure: bool,
         shutdown: CancellationToken,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         Self {
+            redactor,
             inner: Arc::new(HttpOutputEndpointInner::new(
                 name,
                 format,
@@ -359,6 +364,7 @@ impl OutputEndpoint for HttpOutputEndpoint {
         let _guard = info_span!("http_output").entered();
         self.inner
             .push_buffer(Some(buffer), None, self.inner.backpressure)
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     /// Marks the end of the step's output with an empty chunk that carries
@@ -371,8 +377,9 @@ impl OutputEndpoint for HttpOutputEndpoint {
             .push_buffer(None, Some(count), self.inner.backpressure)
         {
             error!(
-                "HTTP output endpoint '{}': failed to send the chunk that ends step {count}: {e}",
-                self.inner.name
+                "HTTP output endpoint '{}': failed to send the chunk that ends step {count}: {}",
+                self.inner.name,
+                self.redactor.redact(&e.to_string())
             );
         }
     }
@@ -383,11 +390,12 @@ impl OutputEndpoint for HttpOutputEndpoint {
         _val: Option<&[u8]>,
         _headers: &[(&str, Option<&[u8]>)],
     ) -> AnyResult<()> {
-        bail!(
+        Err(ConnectorDiagnostic::fixed(
             "HTTP output transport does not support key-value pairs. \
 This output endpoint was configured with a data format that produces outputs as key-value pairs; \
-however the HTTP transport does not support this representation."
-        );
+however the HTTP transport does not support this representation.",
+        )
+        .into())
     }
 
     /// Clears the snapshot flag so that subsequent chunks default to delta
@@ -422,6 +430,7 @@ mod tests {
             HttpOutputFormat::Json,
             true,
             shutdown.clone(),
+            Arc::default(),
         );
 
         // Held so that `try_send` succeeds, never read so that no chunk is

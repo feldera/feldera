@@ -100,7 +100,7 @@ pub trait InputTransportFactory: Sync {
     /// # Arguments
     ///
     /// * `config` - the transport configuration of an input endpoint, with its secrets
-    ///   resolved.
+    ///   resolved. The redactor holds the secret values of that endpoint.
     ///
     /// # Returns
     ///
@@ -108,6 +108,7 @@ pub trait InputTransportFactory: Sync {
     fn endpoint(
         &self,
         config: &TransportConfig,
+        redactor: Arc<SecretRedactor>,
     ) -> Option<AnyResult<Box<dyn TransportInputEndpoint>>>;
 }
 
@@ -117,10 +118,11 @@ inventory::collect!(&'static dyn InputTransportFactory);
 /// `None` if no registered factory builds one.
 fn registered_input_endpoint(
     config: &TransportConfig,
+    redactor: &Arc<SecretRedactor>,
 ) -> Option<AnyResult<Box<dyn TransportInputEndpoint>>> {
     inventory::iter::<&dyn InputTransportFactory>
         .into_iter()
-        .find_map(|factory| factory.endpoint(config))
+        .find_map(|factory| factory.endpoint(config, redactor.clone()))
 }
 
 /// Creates an input transport endpoint instance using an input transport
@@ -145,7 +147,9 @@ pub fn input_transport_config_to_endpoint(
     config.register_sensitive_values();
     config.register_sensitive_values_in(redactor);
     let endpoint: Box<dyn TransportInputEndpoint> = match config {
-        TransportConfig::FileInput(config) => Box::new(FileInputEndpoint::new(config)),
+        TransportConfig::FileInput(config) => {
+            Box::new(FileInputEndpoint::new(config, redactor.clone()))
+        }
         #[cfg(feature = "with-kafka")]
         TransportConfig::KafkaInput(config) => {
             Box::new(KafkaFtInputEndpoint::new(config, shard, redactor.clone())?)
@@ -170,16 +174,30 @@ pub fn input_transport_config_to_endpoint(
         }
         #[cfg(not(feature = "with-pubsub"))]
         TransportConfig::PubSubInput(_) => return Ok(None),
-        TransportConfig::UrlInput(config) => Box::new(UrlInputEndpoint::new(config)),
-        TransportConfig::S3Input(config) => Box::new(S3InputEndpoint::new(config)?),
-        TransportConfig::Datagen(config) => Box::new(GeneratorEndpoint::new(config)),
-        config @ TransportConfig::Nexmark(_) => match registered_input_endpoint(&config) {
-            Some(endpoint) => endpoint?,
-            None => return Ok(None),
-        },
-        TransportConfig::HttpInput(config) => Box::new(HttpInputEndpoint::new(config)),
-        TransportConfig::AdHocInput(config) => Box::new(AdHocInputEndpoint::new(config)),
-        TransportConfig::ClockInput(config) => Box::new(ClockEndpoint::new(config)?),
+        TransportConfig::UrlInput(config) => {
+            Box::new(UrlInputEndpoint::new(config, redactor.clone()))
+        }
+        TransportConfig::S3Input(config) => {
+            Box::new(S3InputEndpoint::new(config, redactor.clone())?)
+        }
+        TransportConfig::Datagen(config) => {
+            Box::new(GeneratorEndpoint::new(config, redactor.clone()))
+        }
+        config @ TransportConfig::Nexmark(_) => {
+            match registered_input_endpoint(&config, redactor) {
+                Some(endpoint) => endpoint?,
+                None => return Ok(None),
+            }
+        }
+        TransportConfig::HttpInput(config) => {
+            Box::new(HttpInputEndpoint::with_redactor(config, redactor.clone()))
+        }
+        TransportConfig::AdHocInput(config) => {
+            Box::new(AdHocInputEndpoint::new(config, redactor.clone()))
+        }
+        TransportConfig::ClockInput(config) => {
+            Box::new(ClockEndpoint::new(config, redactor.clone())?)
+        }
         TransportConfig::EmptyInput => Box::new(EmptyInputEndpoint),
         TransportConfig::FileOutput(_)
         | TransportConfig::KafkaOutput(_)
@@ -230,7 +248,10 @@ pub fn output_transport_config_to_endpoint(
     config.register_sensitive_values();
     config.register_sensitive_values_in(redactor);
     match config {
-        TransportConfig::FileOutput(config) => Ok(Some(Box::new(FileOutputEndpoint::new(config)?))),
+        TransportConfig::FileOutput(config) => Ok(Some(Box::new(FileOutputEndpoint::new(
+            config,
+            redactor.clone(),
+        )?))),
         #[cfg(feature = "with-kafka")]
         TransportConfig::KafkaOutput(config) => match fault_tolerant {
             false => Ok(Some(Box::new(KafkaOutputEndpoint::new(
@@ -247,9 +268,10 @@ pub fn output_transport_config_to_endpoint(
             )?))),
         },
         #[cfg(feature = "with-redis")]
-        TransportConfig::RedisOutput(config) => {
-            Ok(Some(Box::new(RedisOutputEndpoint::new(config)?)))
-        }
+        TransportConfig::RedisOutput(config) => Ok(Some(Box::new(RedisOutputEndpoint::new(
+            config,
+            redactor.clone(),
+        )?))),
         #[cfg(feature = "with-s2")]
         TransportConfig::S2Output(config) => Ok(Some(Box::new(S2OutputEndpoint::new(
             config,
@@ -277,35 +299,35 @@ mod tests {
         output_transport_config_to_endpoint,
     };
 
-    /// Opens an input that must fail before it uses the parser.
-    #[cfg(any(feature = "with-kafka", feature = "with-s2", feature = "with-pubsub"))]
-    pub(super) fn input_open_error(endpoint: &dyn super::TransportInputEndpoint) -> anyhow::Error {
-        use feldera_adapterlib::ConnectorMetadata;
-        use feldera_adapterlib::catalog::StagedBuffers;
-        use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
-        use feldera_adapterlib::test::MockInputConsumer;
-        use feldera_types::program_schema::Relation;
+    use feldera_adapterlib::ConnectorMetadata;
+    use feldera_adapterlib::catalog::StagedBuffers;
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+    use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
+    use feldera_adapterlib::test::MockInputConsumer;
+    use feldera_types::program_schema::Relation;
 
-        struct UnusedParser;
-        impl Parser for UnusedParser {
-            fn parse(
-                &mut self,
-                _: &[u8],
-                _: Option<ConnectorMetadata>,
-            ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
-                unreachable!()
-            }
-            fn stage(&self, _: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
-                unreachable!()
-            }
-            fn splitter(&self) -> Box<dyn Splitter> {
-                unreachable!()
-            }
-            fn fork(&self) -> Box<dyn Parser> {
-                unreachable!()
-            }
+    struct UnusedParser;
+    impl Parser for UnusedParser {
+        fn parse(
+            &mut self,
+            _: &[u8],
+            _: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            unreachable!()
         }
+        fn stage(&self, _: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!()
+        }
+        fn splitter(&self) -> Box<dyn Splitter> {
+            Box::new(crate::format::SpongeSplitter)
+        }
+        fn fork(&self) -> Box<dyn Parser> {
+            Box::new(Self)
+        }
+    }
 
+    /// Opens an input that must fail before it uses the parser.
+    pub(super) fn input_open_error(endpoint: &dyn super::TransportInputEndpoint) -> anyhow::Error {
         endpoint
             .open(
                 Box::new(MockInputConsumer::new()),
@@ -315,6 +337,139 @@ mod tests {
             )
             .err()
             .expect("input must fail to open")
+    }
+
+    pub(super) fn endpoint_redactor(value: &str, reference: &str) -> Arc<SecretRedactor> {
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, value);
+        redactor
+    }
+
+    pub(super) fn input_worker_error(
+        open: impl FnOnce(
+            Box<dyn super::InputConsumer>,
+            Box<dyn Parser>,
+        ) -> anyhow::Result<Box<dyn super::InputReader>>,
+    ) -> (bool, String) {
+        let consumer = MockInputConsumer::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        consumer.on_error(Some(Box::new(move |fatal, error| {
+            let diagnostic = error.downcast_ref::<ConnectorDiagnostic>().unwrap();
+            sender.send((fatal, diagnostic.to_string())).unwrap();
+        })));
+        let reader = open(Box::new(consumer), Box::new(UnusedParser)).unwrap();
+        reader.extend();
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    }
+
+    /// Opening a missing input file hides its configured path.
+    #[test]
+    fn file_input_redacts_endpoint_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-file-input");
+        let reason = std::fs::File::open(&path).unwrap_err();
+        let path = path.to_str().unwrap();
+        let reference = "${secret:kubernetes:file/input}";
+        let endpoint = super::FileInputEndpoint::new(
+            serde_json::from_value(json!({"path": path})).unwrap(),
+            endpoint_redactor(path, reference),
+        );
+        assert_eq!(
+            input_open_error(&endpoint).to_string(),
+            format!("Failed to open input file '{reference}': {reason}")
+        );
+    }
+
+    /// Creating an output file below a regular file hides its configured path.
+    #[test]
+    fn file_output_redacts_endpoint_path() {
+        let parent = tempfile::NamedTempFile::new().unwrap();
+        let path = parent.path().join("bad-file-output");
+        let reason = std::fs::File::create(&path).unwrap_err();
+        let path = path.to_str().unwrap();
+        let reference = "${secret:kubernetes:file/output}";
+        let error = super::FileOutputEndpoint::new(
+            serde_json::from_value(json!({"path": path})).unwrap(),
+            endpoint_redactor(path, reference),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to create output file '{reference}': {reason}")
+        );
+    }
+
+    /// A rejected S3 request hides the object key in the fetch error.
+    #[test]
+    fn s3_redacts_endpoint_object_key() {
+        let key = "s3-rejected-object-key";
+        let reference = "${secret:kubernetes:s3/key}";
+        let endpoint = super::S3InputEndpoint::new(
+            serde_json::from_value(json!({
+                "region": "us-east-1", "bucket_name": "bucket", "key": key,
+                "aws_access_key_id": "test", "aws_secret_access_key": "test",
+                "endpoint_url": "invalid endpoint", "max_retries": 0, "max_concurrent_fetches": 1
+            }))
+            .unwrap(),
+            endpoint_redactor(key, reference),
+        )
+        .unwrap();
+        let (fatal, message) = input_worker_error(|consumer, parser| {
+            super::TransportInputEndpoint::open(
+                &endpoint,
+                consumer,
+                parser,
+                Relation::empty(),
+                None,
+            )
+        });
+        assert!(!fatal);
+        assert!(
+            message.starts_with(&format!("could not fetch object '{reference}': ")),
+            "{message}"
+        );
+        assert!(!message.contains(key), "{message}");
+    }
+
+    /// Datagen hides the configured field missing from the table.
+    #[test]
+    fn datagen_redacts_endpoint_field() {
+        let field = "datagen_missing_field";
+        let reference = "${secret:kubernetes:datagen/field}";
+        let endpoint = super::GeneratorEndpoint::new(
+            serde_json::from_value(json!({"plan": [{"fields": {field: {}}}]})).unwrap(),
+            endpoint_redactor(field, reference),
+        );
+        assert_eq!(
+            input_open_error(&endpoint).to_string(),
+            format!("Field `{reference}` specified in datagen does not exist in the table schema.")
+        );
+    }
+
+    /// Redis hides the invalid protocol from the connection string.
+    #[cfg(feature = "with-redis")]
+    #[test]
+    fn redis_redacts_endpoint_protocol() {
+        let protocol = "redis-invalid-protocol";
+        let reference = "${secret:kubernetes:redis/protocol}";
+        let error = super::RedisOutputEndpoint::new(
+            serde_json::from_value(
+                json!({"connection_string": format!("redis://localhost/?protocol={protocol}")}),
+            )
+            .unwrap(),
+            endpoint_redactor(protocol, reference),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "error parsing Redis connection string: Invalid protocol version - InvalidClientConfig: {reference}"
+            )
+        );
     }
 
     /// The input factory registers a referenced file path in the endpoint redactor.

@@ -13,10 +13,12 @@ use awc::error::HeaderValue;
 use awc::{Client, ClientResponse, Connector, http::header::HeaderMap};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{InputCommandReceiver, Resume, Watermark};
 use feldera_types::config::FtModel;
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::url::UrlInputConfig;
 use futures::{StreamExt, future::OptionFuture};
 use serde::{Deserialize, Serialize};
@@ -39,12 +41,14 @@ use tracing::{info_span, warn};
 use xxhash_rust::xxh3::Xxh3Default;
 
 pub(crate) struct UrlInputEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: Arc<UrlInputConfig>,
 }
 
 impl UrlInputEndpoint {
-    pub(crate) fn new(config: UrlInputConfig) -> Self {
+    pub(crate) fn new(config: UrlInputConfig, redactor: Arc<SecretRedactor>) -> Self {
         Self {
+            redactor,
             config: Arc::new(config),
         }
     }
@@ -64,12 +68,10 @@ impl TransportInputEndpoint for UrlInputEndpoint {
         _schema: Relation,
         seek: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(UrlInputReader::new(
-            &self.config,
-            consumer,
-            parser,
-            seek,
-        )?))
+        Ok(Box::new(
+            UrlInputReader::new(self, consumer, parser, seek)
+                .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?,
+        ))
     }
 }
 
@@ -268,7 +270,7 @@ struct UrlInputReader {
 
 impl UrlInputReader {
     fn new(
-        config: &Arc<UrlInputConfig>,
+        endpoint: &UrlInputEndpoint,
         consumer: Box<dyn InputConsumer>,
         mut parser: Box<dyn Parser>,
         seek: Option<serde_json::Value>,
@@ -277,7 +279,8 @@ impl UrlInputReader {
         thread::Builder::new()
             .name("url-connector".to_string())
             .spawn({
-                let config = config.clone();
+                let config = endpoint.config.clone();
+                let redactor = endpoint.redactor.clone();
                 move || {
                     let _guard = info_span!("url_input", path = config.path.clone()).entered();
                     System::new().block_on(async move {
@@ -287,10 +290,15 @@ impl UrlInputReader {
                             receiver,
                             consumer.as_ref(),
                             seek,
+                            &redactor,
                         )
                         .await
                         {
-                            consumer.error(true, error, None);
+                            consumer.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_anyhow(error, &redactor),
+                                None,
+                            );
                         };
                     });
                 }
@@ -306,6 +314,7 @@ impl UrlInputReader {
         command_receiver: UnboundedReceiver<InputReaderCommand>,
         consumer: &dyn InputConsumer,
         seek: Option<serde_json::Value>,
+        redactor: &SecretRedactor,
     ) -> AnyResult<()> {
         ensure_default_crypto_provider();
 
@@ -342,7 +351,13 @@ impl UrlInputReader {
                     consumer.buffered(buffer.len());
                     total += buffer.len();
                     buffer.hash(&mut hasher);
-                    consumer.check_flush(buffer.flush());
+                    if let Err(error) = buffer.flush() {
+                        consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(error, redactor),
+                            None,
+                        );
+                    }
                 }
             }
             consumer.replayed(total, hasher.finish());
@@ -402,7 +417,9 @@ impl UrlInputReader {
                                 if let Some(hasher) = hasher.as_mut() {
                                     buffer.hash(hasher);
                                 }
-                                consumer.check_flush(buffer.flush());
+                                if let Err(error) = buffer.flush() {
+                                    consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(error, redactor), None);
+                                }
                                 watermarks.push(Watermark::new(timestamp, None));
                                 if total.records >= limit {
                                     break;

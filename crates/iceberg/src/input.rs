@@ -39,7 +39,6 @@ use feldera_adapterlib::{
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::coordination::InputFloor;
-use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::{
     config::{FtModel, PipelineConfig},
@@ -1038,10 +1037,6 @@ fn table_name_mapping(table: &IcebergTable) -> Result<Option<Arc<NameMapping>>, 
         .map_err(|e| anyhow!("error parsing the table's default name mapping: {e}"))
 }
 
-fn diagnostic(error: anyhow::Error, redactor: &SecretRedactor) -> ConnectorDiagnostic {
-    ConnectorDiagnostic::from_library(&LibraryError::from(error), redactor)
-}
-
 /// Integrated input connector that reads from an Iceberg table.
 pub struct IcebergInputEndpoint {
     inner: Arc<IcebergInputEndpointInner>,
@@ -1084,7 +1079,7 @@ impl InputEndpoint for IcebergInputEndpoint {
 }
 
 fn open_error(error: AnyError, redactor: &SecretRedactor) -> AnyError {
-    let report = |error| AnyError::new(diagnostic(error, redactor));
+    let report = |error| AnyError::new(ConnectorDiagnostic::from_anyhow(error, redactor));
     match error.downcast::<ControllerError>() {
         Ok(ControllerError::InputTransportError {
             endpoint_name,
@@ -1093,7 +1088,7 @@ fn open_error(error: AnyError, redactor: &SecretRedactor) -> AnyError {
         }) => ControllerError::input_transport_error(&endpoint_name, fatal, report(error)).into(),
         Ok(ControllerError::Config { mut config_error }) => {
             if let ConfigError::InvalidTransportConfig { error, .. } = &mut *config_error {
-                *error = diagnostic(anyhow!(std::mem::take(error)), redactor)
+                *error = ConnectorDiagnostic::from_anyhow(anyhow!(std::mem::take(error)), redactor)
                     .message()
                     .to_owned();
             }
@@ -1796,8 +1791,11 @@ impl IcebergInputEndpointInner {
         self.read_ordered_snapshot_inner(used_columns, snapshot_id, input_stream, schema, receiver)
             .await
             .unwrap_or_else(|e| {
-                self.consumer
-                    .report_diagnostic(true, diagnostic(e, &self.redactor), None)
+                self.consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::from_anyhow(e, &self.redactor),
+                    None,
+                )
             });
     }
 
@@ -2684,7 +2682,7 @@ impl IcebergInputEndpointInner {
         {
             self.consumer.report_diagnostic(
                 true,
-                diagnostic(e, &self.redactor),
+                ConnectorDiagnostic::from_anyhow(e, &self.redactor),
                 Some("iceberg-follow"),
             );
         }
@@ -3344,7 +3342,7 @@ impl IcebergInputEndpointInner {
             Err(e) => {
                 self.consumer.report_diagnostic(
                     true,
-                    diagnostic(
+                    ConnectorDiagnostic::from_anyhow(
                         anyhow!("error compiling query '{query}': {e}"),
                         &self.redactor,
                     ),
@@ -3444,7 +3442,10 @@ impl IcebergInputEndpointInner {
                             .update_connector_health(ConnectorHealth::unhealthy(&message));
                         self.consumer.report_diagnostic(
                             true,
-                            diagnostic(anyhow!(message.clone()), &self.redactor),
+                            ConnectorDiagnostic::from_anyhow(
+                                anyhow!(message.clone()),
+                                &self.redactor,
+                            ),
                             Some("iceberg-read"),
                         );
                         return Err(anyhow!(message));

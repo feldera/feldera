@@ -19,6 +19,9 @@
 //!
 //! The connector supports exactly-once FT.
 
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_types::secret_redaction::SecretRedactor;
+
 use anyhow::{Result as AnyResult, anyhow};
 use chrono::Utc;
 use feldera_adapterlib::{
@@ -102,12 +105,14 @@ pub fn now_endpoint_config(config: &PipelineConfig) -> InputEndpointConfig {
 }
 
 pub struct ClockEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: Arc<ClockConfig>,
 }
 
 impl ClockEndpoint {
-    pub fn new(config: ClockConfig) -> AnyResult<Self> {
+    pub fn new(config: ClockConfig, redactor: Arc<SecretRedactor>) -> AnyResult<Self> {
         Ok(Self {
+            redactor,
             config: Arc::new(config),
         })
     }
@@ -129,6 +134,7 @@ impl TransportInputEndpoint for ClockEndpoint {
     ) -> AnyResult<Box<dyn InputReader>> {
         Ok(Box::new(ClockReader::new(
             self.config.clone(),
+            self.redactor.clone(),
             consumer,
             parser,
         )))
@@ -145,6 +151,7 @@ pub struct ClockReader {
 impl ClockReader {
     fn new(
         config: Arc<ClockConfig>,
+        redactor: Arc<SecretRedactor>,
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
     ) -> Self {
@@ -152,7 +159,8 @@ impl ClockReader {
         let (clock_sender, clock_receiver) = bounded_channel::<ClockCommand>(1);
 
         TOKIO.spawn(async {
-            let _ = Self::worker_task(config, parser, consumer, receiver, clock_receiver).await;
+            let _ = Self::worker_task(config, redactor, parser, consumer, receiver, clock_receiver)
+                .await;
         });
 
         Self {
@@ -243,6 +251,7 @@ impl ClockReader {
 
     async fn worker_task(
         config: Arc<ClockConfig>,
+        redactor: Arc<SecretRedactor>,
         mut parser: Box<dyn Parser>,
         consumer: Box<dyn InputConsumer>,
         mut receiver: UnboundedReceiver<InputReaderCommand>,
@@ -316,14 +325,16 @@ impl ClockReader {
                             RmpValue::Integer(int) => int.as_i64(),
                             _ => None,
                         }) else {
-                            consumer.error(true, anyhow!("Invalid timestamp in replay log: {data:?}"), Some("clock"));
+                            consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(anyhow!("Invalid timestamp in replay log: {data:?}"), &redactor), Some("clock"));
                             // Exit, which closes the endpoint, so that the
                             // controller stops waiting for the replay.
                             break;
                         };
                         consumer.buffered(RECORD_SIZE);
                         let mut buffer = parser.parse(Self::timestamp_to_record(ts_millis).as_bytes(), None).0.unwrap();
-                        consumer.check_flush(buffer.flush());
+                        if let Err(error) = buffer.flush() {
+                            consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(error, &redactor), None);
+                        }
                         consumer.replayed(RECORD_SIZE, 0);
                         // Pin state so the next http-driven advance starts
                         // from `ts_millis`, not the configured anchor.
@@ -360,7 +371,9 @@ impl ClockReader {
                             Self::current_time(&config, effective_delta_ms)
                         };
                         let mut buffer = parser.parse(Self::timestamp_to_record(now).as_bytes(), None).0.unwrap();
-                        consumer.check_flush(buffer.flush());
+                        if let Err(error) = buffer.flush() {
+                            consumer.report_diagnostic(true, ConnectorDiagnostic::from_anyhow(error, &redactor), None);
+                        }
                         consumer.extended(RECORD_SIZE, Some(Resume::Replay {
                              seek: serde_json::Value::Null,
                              replay: RmpValue::from(now),
@@ -1182,12 +1195,15 @@ pub mod test {
             let errors = errors.clone();
             move |fatal, error| errors.lock().unwrap().push((fatal, error.to_string()))
         })));
-        let endpoint = super::ClockEndpoint::new(ClockConfig {
-            clock_resolution: Some(ConfigDuration::from_secs(1)),
-            timezone_offset_ms: 0,
-            now_offset_ms: None,
-            http_driven: false,
-        })
+        let endpoint = super::ClockEndpoint::new(
+            ClockConfig {
+                clock_resolution: Some(ConfigDuration::from_secs(1)),
+                timezone_offset_ms: 0,
+                now_offset_ms: None,
+                http_driven: false,
+            },
+            Default::default(),
+        )
         .unwrap();
         let reader = endpoint
             .open(

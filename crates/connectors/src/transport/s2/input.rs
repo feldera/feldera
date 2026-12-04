@@ -1,4 +1,4 @@
-use super::{diagnostic, log_diagnostic};
+use super::log_diagnostic;
 use crate::{
     InputConsumer, InputEndpoint, InputReader, Parser, TransportInputEndpoint,
     transport::{InputQueue, InputReaderCommand},
@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow};
 use async_trait::async_trait;
 use chrono::Utc;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{InputCommandReceiver, Resume, Watermark};
 use feldera_storage::tokio::TOKIO;
@@ -114,7 +115,7 @@ impl TransportInputEndpoint for S2InputEndpoint {
             parser,
             &schema.name.name(),
         )
-        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)))?;
         Ok(Box::new(reader))
     }
 }
@@ -464,7 +465,11 @@ impl S2Reader {
             .instrument(span)
             .await
             .unwrap_or_else(|e| {
-                consumer.report_diagnostic(true, diagnostic(e, &redactor), Some("s2-input"))
+                consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::from_anyhow(e, &redactor),
+                    Some("s2-input"),
+                )
             });
         });
 
@@ -623,7 +628,7 @@ impl S2Reader {
                             } else {
                                 errors.into_iter().next().expect("non-empty")
                             };
-                            let diagnostic = diagnostic(error.error, redactor);
+                            let diagnostic = ConnectorDiagnostic::from_anyhow(error.error, redactor);
                             match error.kind {
                                 S2ErrorKind::Retryable => {
                                     if error.made_progress {
@@ -811,7 +816,7 @@ fn apply_start_error(
     backoff: &mut BackoffState,
     next_retry_at: &mut Option<Instant>,
 ) {
-    let diagnostic = diagnostic(error.error, redactor);
+    let diagnostic = ConnectorDiagnostic::from_anyhow(error.error, redactor);
     match error.kind {
         S2ErrorKind::Retryable => {
             consumer.report_diagnostic(false, diagnostic, Some("s2-input"));
@@ -976,7 +981,7 @@ async fn replay_checkpoint(
                     S2ErrorKind::Retryable => {
                         consumer.report_diagnostic(
                             false,
-                            diagnostic(classified.error, redactor),
+                            ConnectorDiagnostic::from_anyhow(classified.error, redactor),
                             Some("s2-input"),
                         );
                         if wait_replay_backoff(&mut backoff, command_receiver).await?
@@ -1008,7 +1013,11 @@ async fn replay_checkpoint(
                         if let Some(mut buffer) = buffer {
                             buffer.hash(&mut hasher);
                             if let Err(e) = buffer.flush() {
-                                consumer.report_diagnostic(true, diagnostic(e, redactor), None);
+                                consumer.report_diagnostic(
+                                    true,
+                                    ConnectorDiagnostic::from_anyhow(e, redactor),
+                                    None,
+                                );
                             }
                         }
                         let amt = BufferSize {
@@ -1033,7 +1042,7 @@ async fn replay_checkpoint(
                         S2ErrorKind::Retryable => {
                             consumer.report_diagnostic(
                                 false,
-                                diagnostic(classified.error, redactor),
+                                ConnectorDiagnostic::from_anyhow(classified.error, redactor),
                                 Some("s2-input"),
                             );
                             if wait_replay_backoff(&mut backoff, command_receiver).await?

@@ -12,12 +12,14 @@ use anyhow::{Error as AnyError, Result as AnyResult, anyhow};
 use atomic::Atomic;
 use chrono::{DateTime, Utc};
 use circular_queue::CircularQueue;
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{Resume, Watermark};
 use feldera_adapterlib::{ConnectorMetadata, JsonMetadataError};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
 use feldera_types::program_schema::Relation;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::http::HttpInputConfig;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -117,6 +119,7 @@ pub(crate) static REPLAY_GATES: std::sync::LazyLock<
 pub(crate) type ReplayGate = Box<dyn FnOnce() + Send>;
 
 struct HttpInputEndpointInner {
+    redactor: Arc<SecretRedactor>,
     name: String,
     state: Atomic<PipelineState>,
     status_notifier: watch::Sender<()>,
@@ -124,8 +127,13 @@ struct HttpInputEndpointInner {
 }
 
 impl HttpInputEndpointInner {
-    fn new(config: HttpInputConfig, receiver: UnboundedReceiver<InputReaderCommand>) -> Arc<Self> {
+    fn new(
+        config: HttpInputConfig,
+        receiver: UnboundedReceiver<InputReaderCommand>,
+        redactor: Arc<SecretRedactor>,
+    ) -> Arc<Self> {
         let inner = Arc::new(Self {
+            redactor,
             name: config.name,
             state: Atomic::new(PipelineState::Paused),
             status_notifier: watch::channel(()).0,
@@ -183,9 +191,12 @@ impl HttpInputEndpointInner {
                             // this version refuses, such as a number with more digits than a
                             // VARIANT decimal holds.
                             Err(error) => {
-                                details.consumer.error(
+                                details.consumer.report_diagnostic(
                                     true,
-                                    anyhow!("Cannot replay a journaled request: {error}"),
+                                    ConnectorDiagnostic::from_anyhow(
+                                        anyhow!("Cannot replay a journaled request: {error}"),
+                                        &self.redactor,
+                                    ),
                                     Some("http-input"),
                                 );
                                 return ControlFlow::Break(());
@@ -197,7 +208,13 @@ impl HttpInputEndpointInner {
                         details.consumer.parse_errors(errors);
                         total += len;
                         buffer.hash(&mut hasher);
-                        details.consumer.check_flush(buffer.flush());
+                        if let Err(error) = buffer.flush() {
+                            details.consumer.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_anyhow(error, &self.redactor),
+                                None,
+                            );
+                        }
                     }
                     details.consumer.replayed(total, hasher.finish());
                     ControlFlow::Continue(())
@@ -259,10 +276,16 @@ pub(crate) struct HttpInputEndpoint {
 }
 
 impl HttpInputEndpoint {
+    /// Builds an endpoint with an empty redactor for tests.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new(config: HttpInputConfig) -> Self {
+        Self::with_redactor(config, Arc::default())
+    }
+
+    pub(crate) fn with_redactor(config: HttpInputConfig, redactor: Arc<SecretRedactor>) -> Self {
         let (sender, receiver) = unbounded_channel();
         Self {
-            inner: HttpInputEndpointInner::new(config, receiver),
+            inner: HttpInputEndpointInner::new(config, receiver, redactor),
             sender,
             _guard: None,
         }
@@ -315,7 +338,7 @@ impl HttpInputEndpoint {
         total_errors
     }
 
-    fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>) {
+    fn report_error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>) {
         self.inner
             .details
             .lock()
@@ -323,7 +346,11 @@ impl HttpInputEndpoint {
             .as_mut()
             .unwrap()
             .consumer
-            .error(fatal, error, tag);
+            .report_diagnostic(
+                fatal,
+                ConnectorDiagnostic::from_anyhow(error, &self.inner.redactor),
+                tag,
+            );
     }
 
     fn _queue_len(&self) -> usize {
@@ -394,7 +421,7 @@ impl HttpInputEndpoint {
                             // shared by later requests to the same table, so a
                             // fatal error here would stay in `/stats` while the
                             // endpoint keeps accepting data.
-                            self.error(false, anyhow!(e.to_string()), None);
+                            self.report_error(false, anyhow!(e.to_string()), None);
                             Err(ControllerError::input_transport_error(
                                 self.name(),
                                 false,

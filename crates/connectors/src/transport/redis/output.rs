@@ -1,5 +1,7 @@
 use anyhow::{Result as AnyResult, anyhow};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, OutputEndpoint, OutputEndpointCallbacks};
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::redis::RedisOutputConfig;
 use redis::{ConnectionInfo, Pipeline};
 use std::str::FromStr;
@@ -10,33 +12,25 @@ use tracing::{info_span, span::EnteredSpan};
 ///
 /// This connector sets the output pair.
 pub struct RedisOutputEndpoint {
+    redactor: Arc<SecretRedactor>,
     config: ConnectionInfo,
     pool: Option<r2d2::Pool<redis::Client>>,
     pipeline: Option<redis::Pipeline>,
 }
 
 impl RedisOutputEndpoint {
-    pub fn new(config: RedisOutputConfig) -> AnyResult<Self> {
+    pub fn new(config: RedisOutputConfig, redactor: Arc<SecretRedactor>) -> AnyResult<Self> {
         Ok(Self {
             config: ConnectionInfo::from_str(&config.connection_string)
-                .map_err(|e| anyhow!("error parsing Redis connection string: {e}"))?,
+                .map_err(|e| anyhow!("error parsing Redis connection string: {e}"))
+                .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &redactor))?,
+            redactor,
             pool: None,
             pipeline: None,
         })
     }
 
-    pub fn span(&self) -> EnteredSpan {
-        info_span!(
-            "redis_output",
-            ft = false,
-            config = self.config.addr.to_string()
-        )
-        .entered()
-    }
-}
-
-impl OutputEndpoint for RedisOutputEndpoint {
-    fn connect(&mut self, _: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
+    fn open_connection_pool(&mut self) -> AnyResult<()> {
         let _guard = self.span();
         let client = redis::Client::open(self.config.clone())
             .map_err(|e| anyhow!("error connecting to the Redis server: {e}"))?;
@@ -49,52 +43,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
         Ok(())
     }
 
-    fn max_buffer_size_bytes(&self) -> usize {
-        usize::MAX
-    }
-
-    // Creates a [`redis::Pipeline`] that is atomic, so that every batch is
-    // committed as a transaction.
-    fn batch_start(
-        &mut self,
-        _step: feldera_adapterlib::transport::Step,
-        _batch_type: OutputBatchType,
-    ) -> AnyResult<()> {
-        let mut pipeline = Pipeline::new();
-        pipeline.atomic();
-        self.pipeline = Some(pipeline);
-        Ok(())
-    }
-
-    fn push_buffer(&mut self, _: &[u8]) -> anyhow::Result<()> {
-        anyhow::bail!("redis: invalid format selected for redis connector")
-    }
-
-    fn push_key(
-        &mut self,
-        key: Option<&[u8]>,
-        val: Option<&[u8]>,
-        _: &[(&str, Option<&[u8]>)],
-    ) -> anyhow::Result<()> {
-        let _guard = self.span();
-
-        let key = key.ok_or_else(|| anyhow!("cannot push empty key to redis"))?;
-
-        let pipeline = self.pipeline.as_mut().ok_or_else(|| {
-            anyhow!("redis: trying to push data before pipeline is initialized: unreachable")
-        })?;
-
-        if let Some(val) = val {
-            pipeline.set(key, val);
-        } else {
-            pipeline.del(key);
-        }
-
-        Ok(())
-    }
-
-    // Executes the transaction.
-    fn batch_end(&mut self) -> AnyResult<()> {
+    fn execute_pipeline(&mut self) -> AnyResult<()> {
         let mut conn = self
             .pool
             .clone()
@@ -115,6 +64,75 @@ impl OutputEndpoint for RedisOutputEndpoint {
             .map_err(|e| anyhow!("redis: error committing Redis transaction; {count} uncommitted updates will be lost: {e}"))?;
 
         Ok(())
+    }
+
+    pub fn span(&self) -> EnteredSpan {
+        info_span!(
+            "redis_output",
+            ft = false,
+            config = self.config.addr.to_string()
+        )
+        .entered()
+    }
+}
+
+impl OutputEndpoint for RedisOutputEndpoint {
+    fn connect(&mut self, _: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
+        self.open_connection_pool()
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+    }
+
+    fn max_buffer_size_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    // Creates a [`redis::Pipeline`] that is atomic, so that every batch is
+    // committed as a transaction.
+    fn batch_start(
+        &mut self,
+        _step: feldera_adapterlib::transport::Step,
+        _batch_type: OutputBatchType,
+    ) -> AnyResult<()> {
+        let mut pipeline = Pipeline::new();
+        pipeline.atomic();
+        self.pipeline = Some(pipeline);
+        Ok(())
+    }
+
+    fn push_buffer(&mut self, _: &[u8]) -> anyhow::Result<()> {
+        Err(ConnectorDiagnostic::fixed("redis: invalid format selected for redis connector").into())
+    }
+
+    fn push_key(
+        &mut self,
+        key: Option<&[u8]>,
+        val: Option<&[u8]>,
+        _: &[(&str, Option<&[u8]>)],
+    ) -> anyhow::Result<()> {
+        let _guard = self.span();
+
+        let key =
+            key.ok_or_else(|| ConnectorDiagnostic::fixed("cannot push empty key to redis"))?;
+
+        let pipeline = self.pipeline.as_mut().ok_or_else(|| {
+            ConnectorDiagnostic::fixed(
+                "redis: trying to push data before pipeline is initialized: unreachable",
+            )
+        })?;
+
+        if let Some(val) = val {
+            pipeline.set(key, val);
+        } else {
+            pipeline.del(key);
+        }
+
+        Ok(())
+    }
+
+    // Executes the transaction.
+    fn batch_end(&mut self) -> AnyResult<()> {
+        self.execute_pipeline()
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn is_fault_tolerant(&self) -> bool {

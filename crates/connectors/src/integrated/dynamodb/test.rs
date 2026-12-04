@@ -56,6 +56,37 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
+/// An invalid table name appears as its endpoint reference in the configuration error.
+#[cfg(test)]
+#[test]
+fn dynamodb_redacts_endpoint_table() {
+    let table = "invalid dynamodb table";
+    let reference = "${secret:kubernetes:dynamodb/table}";
+    let mut config = config(25);
+    config.table = table.to_owned();
+    let redactor = Arc::new(feldera_types::secret_redaction::SecretRedactor::new());
+    redactor.register(reference, table);
+    let error = DynamoDBOutputEndpoint::new(
+        0,
+        "test_output",
+        &config,
+        &None,
+        &value_relation(),
+        Weak::new(),
+        CancellationToken::new(),
+        false,
+        redactor,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "invalid controller configuration: invalid transport configuration for endpoint 'test_output': table name '{reference}' contains invalid characters; DynamoDB requires [a-zA-Z0-9_.-]"
+        )
+    );
+}
+
 pub fn key_relation() -> Relation {
     Relation {
         name: SqlIdentifier::new("test_idx", false),
@@ -182,7 +213,7 @@ fn endpoint_config(
         region: dynamodb_region(),
         endpoint_url,
         aws_access_key_id: use_static_dummy_credentials.then(|| "dummy".to_string()),
-        aws_secret_access_key: use_static_dummy_credentials.then(|| "dummy".to_string()),
+        aws_secret_access_key: use_static_dummy_credentials.then(|| "dummy".into()),
         batch_size: None,
         write_mode: DynamoDBWriteMode::Batch,
         max_buffer_size: ConfigSize::from_mib(1),
@@ -200,7 +231,7 @@ pub(super) fn dummy_client() -> Client {
     make_client(&DynamoDBWriterConfig {
         endpoint_url: Some("http://localhost:0".to_string()),
         aws_access_key_id: Some("dummy".to_string()),
-        aws_secret_access_key: Some("dummy".to_string()),
+        aws_secret_access_key: Some("dummy".into()),
         ..config(25)
     })
 }
@@ -242,6 +273,7 @@ pub(super) fn empty_endpoint_with_counter(
     records_written: Arc<std::sync::atomic::AtomicU64>,
 ) -> DynamoDBOutputEndpoint {
     DynamoDBOutputEndpoint {
+        redactor: Arc::default(),
         endpoint_id: EndpointId::default(),
         endpoint_name: "test_dynamodb_endpoint".to_string(),
         config: config(25),
@@ -1217,6 +1249,7 @@ pub(super) fn dynamodb_endpoint(
         Weak::new(),
         CancellationToken::new(),
         true,
+        Arc::default(),
     )
     .unwrap()
 }
@@ -1300,6 +1333,7 @@ fn dynamodb_all_types_endpoint(table: &str, endpoint_url: Option<&str>) -> Dynam
         Weak::new(),
         CancellationToken::new(),
         true,
+        Arc::default(),
     )
     .unwrap()
 }
@@ -1431,6 +1465,7 @@ fn dynamodb_conditional_endpoint(
         CancellationToken::new(),
         true,
         metrics,
+        Arc::default(),
     )
     .unwrap()
 }
@@ -1657,6 +1692,69 @@ pub fn dynamodb_output_buffer_flushes_by_time(engine: &dyn PipelineTestEngine) {
     controller.stop().unwrap();
 }
 
+/// A duplicate key reports the output's reference for the shared index and table name.
+#[engine_test(requires(DynamoDbItems))]
+pub fn dynamodb_uniqueness_error_redacts_table(engine: &dyn PipelineTestEngine) {
+    let table = test_table_name("duplicate").to_ascii_lowercase();
+    let reference = "${secret:kubernetes:dynamodb/table}";
+    // Another endpoint has already registered the same value under a different reference.
+    let other = "${secret:kubernetes:other/table}";
+    feldera_types::secret_redaction::secret_redactor().register(other, &table);
+    let secrets = tempfile::tempdir().unwrap();
+    let dir = secrets.path().join("kubernetes/dynamodb");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("table"), &table).unwrap();
+    let records = json!([
+        record(1, "duplicate", None, "first"),
+        record(1, "duplicate", None, "second")
+    ]);
+    let input = write_raw_json_input(&[records]);
+    let output = endpoint_config(
+        reference.to_string(),
+        Some("http://127.0.0.1:1".to_string()),
+        1,
+    );
+    let config = serde_json::from_value(json!({
+        "workers": 1,
+        "secrets_dir": secrets.path(),
+        "inputs": {"in": {
+            "stream": "test_input1",
+            "transport": {"name": "file_input", "config": {"path": input.path()}},
+            "format": {"name": "json", "config": {"update_format": "raw", "array": true}}
+        }},
+        "outputs": {"out": {
+            "stream": "test_output1", "index": table,
+            "transport": {"name": "dynamodb_output", "config": output}
+        }}
+    }))
+    .unwrap();
+    let circuit = TestCircuit::IndexedView {
+        key: key_relation(),
+        relation: value_relation(),
+        index: table.clone(),
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let controller = engine
+        .controller(
+            &circuit,
+            &config,
+            Box::new(move |error, tag| {
+                let _ = sender.send((error.to_string(), tag));
+            }),
+        )
+        .unwrap();
+    controller.start();
+    let report = receiver.recv_timeout(Duration::from_secs(30));
+    controller.stop().unwrap();
+    let (message, tag) = report.expect("the worker reports the duplicate key");
+    assert_eq!(tag.as_deref(), Some("out-dynamodb_uniqueness_violation"));
+    assert!(message.contains(reference), "{message}");
+    assert!(
+        !message.contains(&table) && !message.contains(other),
+        "{message}"
+    );
+}
+
 /// Encodes a batch holding two normal-sized records and one record that exceeds
 /// DynamoDB's 400 KB item-size limit, then verifies that the oversized record is
 /// dropped while the normal records are written. The three records share a
@@ -1685,6 +1783,7 @@ fn check_oversized_item_dropped(engine: &dyn ConnectorTestEngine, write_mode: Dy
         CancellationToken::new(),
         true,
         metrics.clone(),
+        Arc::default(),
     )
     .unwrap();
 
@@ -1759,6 +1858,7 @@ fn dynamodb_endpoint_flush_every(
         Weak::new(),
         CancellationToken::new(),
         true,
+        Arc::default(),
     )
     .unwrap()
 }
@@ -1847,6 +1947,7 @@ fn backpressure_writes_all_records(engine: &dyn ConnectorTestEngine, threads: us
         Weak::new(),
         CancellationToken::new(),
         true,
+        Arc::default(),
     )
     .unwrap();
 
@@ -2255,7 +2356,7 @@ mod mock_dynamodb {
             table: "tbl".to_string(),
             endpoint_url: Some(server.uri()),
             aws_access_key_id: Some("dummy".to_string()),
-            aws_secret_access_key: Some("dummy".to_string()),
+            aws_secret_access_key: Some("dummy".into()),
             ..config(25)
         }
     }
@@ -3492,6 +3593,7 @@ pub fn dynamodb_retried_write_resends_every_sql_type(engine: &dyn ConnectorTestE
         metrics.clone(),
         RetryPolicy::with_delay(Some(3), no_delay()).unhealthy_after(Duration::ZERO),
         Box::new(publisher.clone()),
+        Arc::default(),
     )
     .unwrap();
     let batch = build_all_types_batch(engine, vec![(all_types_record(), 1)]);

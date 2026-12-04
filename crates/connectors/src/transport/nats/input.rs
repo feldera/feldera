@@ -35,7 +35,7 @@ mod retry;
 #[cfg(any(test, feature = "testing"))]
 pub mod test;
 
-use super::{diagnostic, display_server_url};
+use super::display_server_url;
 use crate::{
     InputConsumer, InputEndpoint, InputReader, Parser, TransportInputEndpoint,
     transport::{InputQueue, InputReaderCommand},
@@ -92,12 +92,6 @@ struct StreamContext {
     consumer_name_prefix: String,
     redactor: Arc<SecretRedactor>,
     metrics: Arc<NatsInputMetrics>,
-}
-
-impl StreamContext {
-    fn diagnostic(&self, error: AnyError) -> ConnectorDiagnostic {
-        diagnostic(error, &self.redactor)
-    }
 }
 
 /// Upper bound on how long teardown waits for the server to acknowledge a
@@ -186,7 +180,8 @@ pub struct NatsInputEndpoint {
 
 impl NatsInputEndpoint {
     pub fn new(config: NatsInputConfig, redactor: Arc<SecretRedactor>) -> Result<Self, AnyError> {
-        Self::validate(&config).map_err(|e| AnyError::new(diagnostic(e, &redactor)))?;
+        Self::validate(&config)
+            .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &redactor)))?;
         Ok(Self {
             config: Arc::new(config),
             redactor,
@@ -243,7 +238,7 @@ impl TransportInputEndpoint for NatsInputEndpoint {
             parser,
             &schema.name.name(),
         )
-        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)))?;
         Ok(Box::new(reader))
     }
 }
@@ -300,7 +295,7 @@ impl NatsReader {
             .unwrap_or_else(|e| {
                 consumer.report_diagnostic(
                     true,
-                    diagnostic(e, &endpoint.redactor),
+                    ConnectorDiagnostic::from_anyhow(e, &endpoint.redactor),
                     Some("nats-input"),
                 )
             });
@@ -442,7 +437,7 @@ impl NatsReader {
         let report_error = |fatal, error| {
             consumer.report_diagnostic(
                 fatal,
-                diagnostic(error, &endpoint.redactor),
+                ConnectorDiagnostic::from_anyhow(error, &endpoint.redactor),
                 Some("nats-input"),
             )
         };
@@ -1129,7 +1124,7 @@ async fn delete_nats_consumer(
                 "Failed to delete consumer '{}' on stream '{}', it will expire on its own: {}",
                 stream_ctx.redactor.redact(consumer_name),
                 stream_ctx.redactor.redact(stream_name),
-                stream_ctx.diagnostic(anyhow!("{error}"))
+                ConnectorDiagnostic::from_anyhow(anyhow!("{error}"), &stream_ctx.redactor)
             );
         }
         Err(_) => {
@@ -1200,7 +1195,7 @@ async fn delete_consumer_family(
                 "Failed to list the consumers of stream '{}', deleting only '{}': {}",
                 stream_ctx.redactor.redact(stream_name),
                 stream_ctx.redactor.redact(consumer_name),
-                stream_ctx.diagnostic(error)
+                ConnectorDiagnostic::from_anyhow(error, &stream_ctx.redactor)
             );
             delete_nats_consumer(jetstream, stream_ctx, consumer_name).await;
         }
@@ -1326,8 +1321,10 @@ async fn consume_nats_messages_until(
                     Err(error) => {
                         consumer.report_diagnostic(
                             false,
-                            stream_ctx
-                                .diagnostic(anyhow!("Failed to get NATS message info: {error}")),
+                            ConnectorDiagnostic::from_anyhow(
+                                anyhow!("Failed to get NATS message info: {error}"),
+                                &stream_ctx.redactor,
+                            ),
                             Some("nats-input"),
                         );
                         continue;
@@ -1339,7 +1336,11 @@ async fn consume_nats_messages_until(
                 if let Some(mut buffer) = buffer {
                     buffer.hash(&mut hasher);
                     if let Err(e) = buffer.flush() {
-                        consumer.report_diagnostic(true, stream_ctx.diagnostic(e), None);
+                        consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(e, &stream_ctx.redactor),
+                            None,
+                        );
                     }
                 }
                 let amt = BufferSize {
@@ -1425,7 +1426,7 @@ async fn spawn_nats_reader(
                                 let info = match message.info() {
                                     Ok(info) => info,
                                     Err(error) => {
-                                        consumer.report_diagnostic(false, stream_ctx.diagnostic(anyhow!("Failed to get NATS message info: {error}")), Some("nats-input"));
+                                        consumer.report_diagnostic(false, ConnectorDiagnostic::from_anyhow(anyhow!("Failed to get NATS message info: {error}"), &stream_ctx.redactor), Some("nats-input"));
                                         continue;
                                     }
                                 };
@@ -1676,7 +1677,7 @@ impl InputReader for NatsReader {
             if let Err(error) = worker.await {
                 warn!(
                     "NATS input worker failed during shutdown: {}",
-                    diagnostic(anyhow!("{error}"), &redactor)
+                    ConnectorDiagnostic::from_anyhow(anyhow!("{error}"), &redactor)
                 );
             }
         }))
