@@ -164,6 +164,17 @@ The wait for a connection has no limit: the thread waits for as long as the
 server or the pooler is not available. The limit of 10 is for the attempts to
 write a batch through a connection that opens.
 
+A stop of the pipeline does not wait for a server or a pooler that does not
+answer. A writer thread that sees the stop before it sends `COMMIT` rolls back
+its part of the batch in progress. A `COMMIT` that the thread already sent can
+still complete. The rows of the batch that are not committed are written again
+only if the pipeline starts again from a checkpoint that is before them.
+
+A graceful stop of a pipeline with checkpoints first makes a checkpoint, which
+waits for the output of the connector. While the server or the pooler does
+not answer, the pipeline then stays in `Suspending`. Use `/stop?force=true` to
+stop without the checkpoint.
+
 This section applies to a pipeline that runs. A pipeline that starts while the
 server or the pooler is not available fails at start.
 
