@@ -174,10 +174,12 @@ only if it resumes from a checkpoint or reads that input again. In `cdc` mode,
 it can then write the same batch twice. If a TLS certificate or key file
 changed or disappeared, restore the file.
 
-While a thread cannot write, the connector reports itself as unhealthy in its
-[status](/api/get-output-status), with the cause. When it drops a batch, it
-stays unhealthy and gives the error. It reports itself as healthy again when
-a batch commits.
+While a worker retries a failure, the connector reports itself as unhealthy in
+its [status](/api/get-output-status) and gives the cause. It also reports
+itself as unhealthy when a database call takes 30 seconds without an answer
+or an error. When the call returns, the connector reports itself as healthy
+again if no worker still has a failure or a slow call. When the connector
+drops a batch, the status gives the error. A successful batch clears the error.
 
 A pipeline that starts while the server or the pooler is unavailable fails at
 startup.

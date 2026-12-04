@@ -1,7 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{io::Write, str::FromStr, sync::Weak, time::Duration};
+use std::{
+    io::Write,
+    str::FromStr,
+    sync::Weak,
+    time::{Duration, Instant},
+};
 
 use super::{
     error::{BackoffError, ConnectionPhase},
@@ -31,7 +36,7 @@ use feldera_types::{
     program_schema::{Relation, SqlIdentifier},
     transport::postgres::{PostgresWriteMode, PostgresWriterConfig},
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use postgres::{Client, NoTls, Statement};
 use serde::Deserialize;
 
@@ -55,6 +60,148 @@ enum WorkerResult {
 
 /// Maximum length of the cause of a lost transaction in an error message.
 const MAX_LOST_CAUSE_LEN: usize = 1024;
+
+/// How long one database call can take before the connector reports itself
+/// as unhealthy, when the call returned no error.
+const SLOW_CALL_REPORT_AFTER: Duration = Duration::from_secs(30);
+
+/// The health of the endpoint, shared by the endpoint and its workers.
+///
+/// It is the only place that publishes the health, under one lock, so that
+/// two threads cannot publish out of order. A failure that a worker retries
+/// wins over a database call that is slow.
+struct EndpointHealth {
+    publish: Box<dyn Fn(ConnectorHealth) + Send + Sync>,
+    /// See [`SLOW_CALL_REPORT_AFTER`]. A test can shorten it.
+    slow_after: Duration,
+    /// The database call in progress of each worker, and its start.
+    calls: Vec<Option<(&'static str, Instant)>>,
+    /// The failure that each worker retries, by worker. The last entry is
+    /// the most recent one.
+    failures: Vec<(usize, String)>,
+    /// The last health that was published.
+    published: Option<ConnectorHealth>,
+    /// The worker whose slow call is the published health.
+    slow_worker: Option<usize>,
+}
+
+impl EndpointHealth {
+    fn new(
+        workers: usize,
+        slow_after: Duration,
+        publish: impl Fn(ConnectorHealth) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            publish: Box::new(publish),
+            slow_after,
+            calls: vec![None; workers],
+            failures: Vec::new(),
+            published: None,
+            slow_worker: None,
+        }
+    }
+
+    /// Publishes `health` if it is not the health that was published last.
+    fn set(&mut self, health: ConnectorHealth) {
+        if self
+            .published
+            .as_ref()
+            .is_none_or(|last| last.description != health.description)
+        {
+            (self.publish)(health.clone());
+            self.published = Some(health);
+        }
+    }
+
+    /// Reports the oldest database call that is slow at `now`, and reports the
+    /// connector as healthy again when the reported call returned.
+    fn evaluate(&mut self, now: Instant) {
+        if !self.failures.is_empty() {
+            return;
+        }
+        let oldest = self
+            .calls
+            .iter()
+            .enumerate()
+            .filter_map(|(worker, call)| call.map(|(op, start)| (worker, op, start)))
+            .min_by_key(|(_, _, start)| *start);
+        if let Some((worker, op, start)) = oldest
+            && now.duration_since(start) >= self.slow_after
+        {
+            if self.slow_worker != Some(worker) {
+                let seconds = now.duration_since(start).as_secs();
+                self.set(ConnectorHealth::unhealthy(&format!(
+                    "worker-thread-{worker} has waited {seconds} s for PostgreSQL to answer \
+                     ({op}), with no error. Possible causes are a lock, a pooler that queues \
+                     the statement, a slow commit, or a server that is not reachable."
+                )));
+                self.slow_worker = Some(worker);
+            }
+        } else if self.slow_worker.take().is_some() {
+            self.set(ConnectorHealth::healthy());
+        }
+    }
+
+    /// A worker could not write and tries again.
+    fn failure(&mut self, worker: usize, error: &anyhow::Error) {
+        let text =
+            format!("worker-thread-{worker} cannot write to PostgreSQL and tries again: {error}");
+        self.failures.retain(|(idx, _)| *idx != worker);
+        self.set(ConnectorHealth::unhealthy(&text));
+        self.failures.push((worker, text));
+        self.slow_worker = None;
+    }
+
+    /// The batch ended: with `dropped`, one or more workers dropped their part.
+    fn batch_end(&mut self, dropped: Option<&anyhow::Error>) {
+        self.failures.clear();
+        self.slow_worker = None;
+        self.set(match dropped {
+            Some(error) => ConnectorHealth::unhealthy(&format!(
+                "dropped a batch, and writes the next one: {error:#}"
+            )),
+            None => ConnectorHealth::healthy(),
+        });
+    }
+}
+
+/// The part of [`EndpointHealth`] that one worker writes.
+#[derive(Clone)]
+struct WorkerHealth {
+    endpoint: Arc<Mutex<EndpointHealth>>,
+    worker: usize,
+}
+
+impl WorkerHealth {
+    /// Records that the worker is in a database call until the guard drops.
+    fn call(&self, operation: &'static str) -> CallGuard {
+        let mut health = self.endpoint.lock();
+        let now = Instant::now();
+        health.calls[self.worker] = Some((operation, now));
+        health.evaluate(now);
+        CallGuard(self.clone())
+    }
+
+    /// Rolls `transaction` back, as a recorded database call.
+    fn rollback(&self, transaction: postgres::Transaction<'static>) -> Result<(), LibraryError> {
+        let result = {
+            let _call = self.call("ROLLBACK");
+            transaction.rollback()
+        };
+        result.map_err(LibraryError::wrap)
+    }
+}
+
+/// Ends the record of a database call when it drops.
+struct CallGuard(WorkerHealth);
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        let mut health = self.0.endpoint.lock();
+        health.calls[self.0.worker] = None;
+        health.evaluate(Instant::now());
+    }
+}
 
 /// The partition of a batch assigned to a worker, retained until the batch
 /// commits so that the worker can write it again.
@@ -115,7 +262,7 @@ struct ReconnectError {
 
 /// A single postgres worker that owns a connection and runs on a dedicated thread.
 struct PostgresWorker {
-    worker_idx: usize,
+    health: WorkerHealth,
     endpoint_id: EndpointId,
     endpoint_name: String,
     table: String,
@@ -173,7 +320,7 @@ struct PostgresWorker {
 /// `Transaction::drop` rolling back over a client that is already gone.
 impl Drop for PostgresWorker {
     fn drop(&mut self) {
-        self.transaction = None;
+        self.discard_transaction();
     }
 }
 
@@ -181,6 +328,7 @@ fn connect(
     config: &PostgresWriterConfig,
     endpoint_name: &str,
     phase: ConnectionPhase,
+    health: &WorkerHealth,
 ) -> Result<Client, BackoffError> {
     let pgcnf = postgres::Config::from_str(&config.uri)
         .map_err(LibraryError::wrap)
@@ -199,9 +347,12 @@ fn connect(
     } else {
         tracing::debug!("no CA certificates provided, connecting to postgres without TLS");
     }
-    let result = match tls {
-        Some(connector) => pgcnf.connect(connector),
-        None => pgcnf.connect(NoTls),
+    let result = {
+        let _call = health.call("login");
+        match tls {
+            Some(connector) => pgcnf.connect(connector),
+            None => pgcnf.connect(NoTls),
+        }
     };
     result.map_err(|error| BackoffError::connecting(error, phase))
 }
@@ -209,7 +360,7 @@ fn connect(
 impl PostgresWorker {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        idx: usize,
+        health: WorkerHealth,
         endpoint_id: EndpointId,
         endpoint_name: &str,
         config: &PostgresWriterConfig,
@@ -220,13 +371,15 @@ impl PostgresWorker {
         records_written: Arc<AtomicU64>,
     ) -> Result<Self, BackoffError> {
         let table = config.table.to_owned();
-        let mut client = connect(config, endpoint_name, ConnectionPhase::Start)?;
+        let mut client = connect(config, endpoint_name, ConnectionPhase::Start, &health)?;
 
         let prepared_statements =
-            PreparedStatements::new(key_schema, value_schema, config, &mut client)?;
+            PreparedStatements::new(key_schema, value_schema, config, &mut client, || {
+                health.call("prepare")
+            })?;
 
         Ok(Self {
-            worker_idx: idx,
+            health,
             endpoint_id,
             endpoint_name: endpoint_name.to_owned(),
             controller,
@@ -254,6 +407,13 @@ impl PostgresWorker {
         })
     }
 
+    /// Rolls back and releases the transaction, if there is one.
+    fn discard_transaction(&mut self) {
+        if let Some(transaction) = self.transaction.take() {
+            let _ = self.health.rollback(transaction);
+        }
+    }
+
     fn is_cdc(&self) -> bool {
         matches!(self.config.mode, PostgresWriteMode::Cdc)
     }
@@ -276,7 +436,7 @@ impl PostgresWorker {
         &mut self,
         stmt: Statement,
         mut value: Vec<u8>,
-        name: &str,
+        name: &'static str,
         num_records: usize,
     ) {
         // Nothing more can reach the table through this transaction, so pushing
@@ -311,7 +471,7 @@ impl PostgresWorker {
         &mut self,
         stmt: Statement,
         value: &mut Vec<u8>,
-        name: &str,
+        name: &'static str,
         num_records: usize,
     ) -> Result<(), BackoffError> {
         if value.last() != Some(&b']') {
@@ -326,10 +486,12 @@ impl PostgresWorker {
             BackoffError::Permanent(anyhow!("record contains non utf-8 characters: {e}"))
         })?;
 
-        let result = self
-            .transaction()
-            .map_err(BackoffError::Permanent)?
-            .execute(&stmt, &[&v]);
+        let result = {
+            let _call = self.health.call(name);
+            self.transaction()
+                .map_err(BackoffError::Permanent)?
+                .execute(&stmt, &[&v])
+        };
 
         if let Err(e) = result {
             // Report only a prefix of the payload: it holds a whole batch of
@@ -465,7 +627,7 @@ impl PostgresWorker {
 
         // The transaction is lost, so drop what it had written from the
         // count. Release it before the client that it borrows goes away.
-        self.transaction = None;
+        self.discard_transaction();
         self.num_bytes = 0;
         self.num_rows = 0;
 
@@ -477,6 +639,7 @@ impl PostgresWorker {
             &self.config,
             &self.endpoint_name,
             ConnectionPhase::Reconnect,
+            &self.health,
         )
         .map_err(|error| ReconnectError {
             error,
@@ -490,6 +653,7 @@ impl PostgresWorker {
             &self.value_schema,
             &self.config,
             &mut client,
+            || self.health.call("prepare"),
         )
         .map_err(|e| ReconnectError {
             error: e.context(format!(
@@ -503,7 +667,7 @@ These statements were successfully prepared before reconnecting. Does the table 
 
         tracing::info!(
             "postgres: worker-thread-{} successfully reconnected to postgres",
-            self.worker_idx
+            self.health.worker
         );
 
         Ok(())
@@ -522,7 +686,7 @@ These statements were successfully prepared before reconnecting. Does the table 
 
             tracing::info!(
                 "worker-thread-{} retrying to connect to postgres",
-                self.worker_idx
+                self.health.worker
             );
             match self.retry_connecting() {
                 Ok(_) => return Reconnect::Connected,
@@ -591,15 +755,10 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// reports it as healthy again when a batch commits, and replaces this
     /// message when it drops the batch.
     fn report_unhealthy(&self, error: &anyhow::Error) {
-        if let Some(controller) = self.controller.upgrade() {
-            controller.update_output_connector_health(
-                self.endpoint_id,
-                ConnectorHealth::unhealthy(&format!(
-                    "worker-thread-{} cannot write to PostgreSQL and tries again: {error}",
-                    self.worker_idx
-                )),
-            );
-        }
+        self.health
+            .endpoint
+            .lock()
+            .failure(self.health.worker, error);
     }
 
     /// Whether the pipeline has been asked to stop.
@@ -659,7 +818,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             tracing::warn!(
                 "controller is shutting down: abandoning the transaction that \
                  worker-thread-{} could not start: {}",
-                self.worker_idx,
+                self.health.worker,
                 error.inner()
             );
             return None;
@@ -679,7 +838,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // borrowing the client again. The transmute below hides that borrow from
         // the compiler, so it is on this function to keep two of them from
         // overlapping.
-        self.transaction = None;
+        self.discard_transaction();
 
         let client = self.client.as_mut().ok_or_else(|| {
             BackoffError::Temporary(anyhow!(
@@ -687,7 +846,10 @@ These statements were successfully prepared before reconnecting. Does the table 
                  one again after an earlier failure"
             ))
         })?;
-        let txn = client.transaction()?;
+        let txn = {
+            let _call = self.health.call("BEGIN");
+            client.transaction()?
+        };
 
         // SAFETY: The transaction borrows `self.client`. Both live on this
         // worker's dedicated thread and never move. The borrow ends before the
@@ -715,7 +877,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // Do not try to commit a transaction the server has already discarded:
         // report a retryable failure so that the batch is written again.
         if self.transaction_state == TransactionState::Lost {
-            self.transaction = None;
+            self.discard_transaction();
             self.num_bytes = 0;
             self.num_rows = 0;
             let cause = self.lost_cause.take();
@@ -743,7 +905,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // commit with `ROLLBACK` and no error, which would report the rows this
         // transaction wrote as written when they were all discarded.
         if self.transaction_state == TransactionState::Rejected {
-            let rollback = match transaction.rollback().map_err(LibraryError::wrap) {
+            let rollback = match self.health.rollback(transaction) {
                 Ok(()) => String::new(),
                 Err(e) => format!(" Rolling the transaction back also failed: {e}."),
             };
@@ -757,7 +919,10 @@ These statements were successfully prepared before reconnecting. Does the table 
             )));
         }
 
-        transaction.commit()?;
+        {
+            let _call = self.health.call("COMMIT");
+            transaction.commit()?;
+        }
 
         let num_bytes = std::mem::take(&mut self.num_bytes);
         let num_rows = std::mem::take(&mut self.num_rows);
@@ -795,13 +960,13 @@ These statements were successfully prepared before reconnecting. Does the table 
             let lost_session = self
                 .transaction
                 .take()
-                .is_none_or(|txn| txn.rollback().is_err());
+                .is_none_or(|txn| self.health.rollback(txn).is_err());
             self.lost_cause = None;
             // An empty worker needs a session only for a later batch.
             if lost_session && let Err(e) = self.retry_connecting() {
                 tracing::warn!(
                     "worker-thread-{} could not reconnect after an empty batch: {}",
-                    self.worker_idx,
+                    self.health.worker,
                     e.error.inner()
                 );
             }
@@ -877,7 +1042,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                         let error = e.inner();
                         tracing::error!(
                             "postgres: worker-thread-{} could not start a batch again: {error}",
-                            self.worker_idx,
+                            self.health.worker,
                         );
                         self.report_unhealthy(&error);
                         last_error = Some(error);
@@ -896,7 +1061,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                     tracing::error!(
                         "postgres: worker-thread-{} lost its transaction while writing a batch \
                          ({}): {error}",
-                        self.worker_idx,
+                        self.health.worker,
                         self.attempt_label(attempt),
                     );
                     self.report_unhealthy(&error);
@@ -966,7 +1131,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             // This ends the batch, and no one downstream commits or rolls back
             // the transaction just opened, so release it here rather than leave
             // the session idle in a transaction until the next batch starts.
-            self.transaction = None;
+            self.discard_transaction();
             return Err(e);
         }
 
@@ -1166,7 +1331,7 @@ impl PostgresWorker {
                     debug_assert!(
                         self.transaction.is_none(),
                         "worker-thread-{} finished a batch with its transaction still open",
-                        self.worker_idx
+                        self.health.worker
                     );
                 }
                 WorkerCommand::Broadcast(BroadcastCommand::Shutdown) => break,
@@ -1181,6 +1346,23 @@ struct WorkerHandle {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl WorkerHandle {
+    /// Waits for the reply of the worker. While it waits, it lets `health`
+    /// report a database call of a worker that does not return.
+    fn reply(
+        &self,
+        health: &Mutex<EndpointHealth>,
+    ) -> Result<WorkerResult, crossbeam::channel::RecvTimeoutError> {
+        use crossbeam::channel::RecvTimeoutError;
+        loop {
+            match self.result_rx.recv_timeout(Duration::from_secs(1)) {
+                Err(RecvTimeoutError::Timeout) => health.lock().evaluate(Instant::now()),
+                reply => return reply,
+            }
+        }
+    }
+}
+
 /// Coordinates N parallel `PostgresWorker`s, each on its own thread.
 ///
 /// Incoming batches are partitioned by key range so each worker handles
@@ -1192,6 +1374,7 @@ pub struct PostgresOutputEndpoint {
     extra_columns: Arc<RwLock<BTreeMap<String, Option<serde_json::Value>>>>,
     controller: Weak<ControllerInner>,
     handles: Vec<WorkerHandle>,
+    health: Arc<Mutex<EndpointHealth>>,
     txn_start: std::time::Instant,
     num_bytes: usize,
     num_rows: usize,
@@ -1356,9 +1539,23 @@ impl PostgresOutputEndpoint {
                 .register_batch_progress_counter(&endpoint_id, records_written.clone());
         }
 
+        let publisher = controller.clone();
+        let health = Arc::new(Mutex::new(EndpointHealth::new(
+            num_threads,
+            SLOW_CALL_REPORT_AFTER,
+            move |state| {
+                if let Some(controller) = publisher.upgrade() {
+                    controller.update_output_connector_health(endpoint_id, state);
+                }
+            },
+        )));
+
         for i in 0..num_threads {
             let worker = PostgresWorker::new(
-                i,
+                WorkerHealth {
+                    endpoint: health.clone(),
+                    worker: i,
+                },
                 endpoint_id,
                 endpoint_name,
                 config,
@@ -1399,6 +1596,7 @@ impl PostgresOutputEndpoint {
             extra_columns,
             controller,
             handles,
+            health,
             txn_start: std::time::Instant::now(),
             num_bytes: 0,
             num_rows: 0,
@@ -1415,7 +1613,7 @@ impl PostgresOutputEndpoint {
         let mut errors: Vec<anyhow::Error> = Vec::new();
 
         for handle in &self.handles {
-            match handle.result_rx.recv() {
+            match handle.reply(&self.health) {
                 Ok(WorkerResult::Ok {
                     num_bytes,
                     num_rows,
@@ -1537,8 +1735,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
                 tracing::debug!(
                     "postgres: flushed {num_rows} rows and {num_bytes} bytes in {elapsed:?}",
                 );
-                controller
-                    .update_output_connector_health(self.endpoint_id, ConnectorHealth::healthy());
+                self.health.lock().batch_end(None);
             }
             // A stop of the pipeline ends the wait of a worker that writes a
             // batch again. That is not a fault of the endpoint.
@@ -1548,13 +1745,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
                 );
             }
             Err(err) => {
-                // A worker that retried left a message that it tries again.
-                controller.update_output_connector_health(
-                    self.endpoint_id,
-                    ConnectorHealth::unhealthy(&format!(
-                        "dropped a batch, and writes the next one: {err:#}"
-                    )),
-                );
+                self.health.lock().batch_end(Some(&err));
                 controller.output_transport_error(
                     self.endpoint_id,
                     &self.endpoint_name,
@@ -1594,7 +1785,7 @@ impl Encoder for PostgresOutputEndpoint {
         // Wait for all dispatched workers to finish.
         let mut errors: Vec<anyhow::Error> = Vec::new();
         for i in 0..workers_dispatched {
-            match self.handles[i].result_rx.recv() {
+            match self.handles[i].reply(&self.health) {
                 Ok(WorkerResult::Ok { .. }) => {}
                 Ok(WorkerResult::Err(e)) => errors.push(e),
                 Err(_) => errors.push(anyhow!("worker thread disconnected")),
@@ -2881,6 +3072,104 @@ pub mod tests {
             assert_eq!(got, records);
         }
 
+        /// A statement that waits for a row lock gets no error. The connector
+        /// reports itself as unhealthy while it waits, and as healthy when the
+        /// batch is written.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn row_lock_reports_a_slow_statement(
+            engine: &dyn crate::test::pipeline::PipelineTestEngine,
+        ) {
+            use crate::integrated::postgres::test::pg::test_circuit;
+            use feldera_adapterlib::test::wait;
+            use feldera_types::adapter_stats::ConnectorHealthStatus;
+            use std::time::Duration;
+
+            let config =
+                serde_json::from_value(json!({"name": "lock_test", "inputs": {}, "outputs": {}}))
+                    .unwrap();
+            let (controller, _errors) = test_circuit(engine, config);
+            let id = EndpointId::default();
+            let writer = make_config_with_extra_columns(1, vec![]);
+            let output = serde_json::from_value(json!({
+                "stream": "test_output1", "index": "idx",
+                "transport": {"name": "postgres_output", "config": &writer}
+            }))
+            .unwrap();
+            controller
+                .status()
+                .add_output(&id, "pg", &output, None, true);
+            let mut client = pg_client();
+            setup_table(&mut client);
+            let mut endpoint = PostgresOutputEndpoint::new(
+                id,
+                "pg",
+                &writer,
+                &Some(key_relation()),
+                &value_relation(),
+                controller.weak_inner(),
+                true,
+            )
+            .unwrap();
+            endpoint.health.lock().slow_after = Duration::from_millis(50);
+            let rows = vec![numbered_record(1)];
+            let batch = build_insert_batch(engine, &rows);
+            client
+                .execute(
+                    &format!(r#"INSERT INTO "{TEST_TABLE}" (id, b, s) VALUES (1, false, '')"#),
+                    &[],
+                )
+                .unwrap();
+            let mut lock = client.transaction().unwrap();
+            lock.query_one(
+                &format!(r#"SELECT id FROM "{TEST_TABLE}" WHERE id = 1 FOR UPDATE"#),
+                &[],
+            )
+            .unwrap();
+
+            let (tx, finished) = crossbeam::channel::bounded(1);
+            let thread = std::thread::spawn(move || {
+                encode_batch(&mut endpoint, &batch);
+                tx.send(()).unwrap();
+            });
+            let reported = wait(
+                || {
+                    let outputs = controller.status().output_status();
+                    let health = outputs[&id].health.lock().unwrap();
+                    health.as_ref().is_some_and(|h| {
+                        matches!(h.status, ConnectorHealthStatus::Unhealthy)
+                            && h.description.as_deref().is_some_and(|text| {
+                                text.contains("worker-thread-0")
+                                    && text.contains("PostgreSQL to answer (insert), with no error")
+                            })
+                    })
+                },
+                10_000,
+            );
+            lock.rollback().unwrap();
+            reported.expect("the blocked INSERT did not report its wait");
+            finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the batch did not finish");
+            thread.join().unwrap();
+            let outputs = controller.status().output_status();
+            let status = &outputs[&id];
+            assert!(
+                status
+                    .transport_errors
+                    .lock()
+                    .unwrap()
+                    .to_api_type()
+                    .is_empty()
+            );
+            assert!(matches!(
+                status.health.lock().unwrap().as_ref().unwrap().status,
+                ConnectorHealthStatus::Healthy
+            ));
+            drop(outputs);
+            assert_eq!(query_all(&mut client), rows);
+            controller.stop().unwrap();
+        }
+
         #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
         pub fn progress_counter_single_thread(engine: &dyn ConnectorTestEngine) {
             progress_basic(engine, 1);
@@ -3007,10 +3296,168 @@ pub mod tests {
 }
 
 #[cfg(test)]
+mod health_tests {
+    use super::*;
+    use crossbeam::channel::{Receiver, unbounded};
+    use feldera_types::adapter_stats::ConnectorHealthStatus;
+
+    /// A health state for two workers that sends each published description
+    /// to the returned channel.
+    fn recorder() -> (Arc<Mutex<EndpointHealth>>, Receiver<Option<String>>) {
+        let (tx, rx) = unbounded();
+        let state = EndpointHealth::new(2, Duration::from_millis(50), move |health| {
+            assert!(matches!(
+                (&health.status, &health.description),
+                (ConnectorHealthStatus::Healthy, None)
+                    | (ConnectorHealthStatus::Unhealthy, Some(_))
+            ));
+            tx.send(health.description).unwrap();
+        });
+        (Arc::new(Mutex::new(state)), rx)
+    }
+
+    /// A call is reported one time when it reaches the limit, and the
+    /// connector is healthy again when the call returns.
+    #[test]
+    fn slow_call_clears_when_it_returns() {
+        let (state, events) = recorder();
+        let mut health = state.lock();
+        let start = Instant::now();
+        health.slow_after = SLOW_CALL_REPORT_AFTER;
+        health.calls[1] = Some(("COMMIT", start));
+        health.evaluate(start + Duration::from_secs(29));
+        assert!(events.is_empty());
+        let threshold = health.slow_after;
+        health.evaluate(start + threshold);
+        let text = events.try_recv().unwrap().unwrap();
+        assert!(
+            text.contains("worker-thread-1 has waited 30 s for PostgreSQL to answer (COMMIT)"),
+            "{text}"
+        );
+        health.evaluate(start + Duration::from_secs(60));
+        assert!(events.is_empty());
+        health.calls[1] = None;
+        health.evaluate(start + Duration::from_secs(61));
+        assert!(events.try_recv().unwrap().is_none());
+        health.evaluate(start + Duration::from_secs(62));
+        assert!(events.is_empty());
+    }
+
+    /// A failure that a worker retries replaces a slow call, and stays until
+    /// the batch ends, also when the slow call of another worker returns.
+    #[test]
+    fn latest_failure_wins_until_batch_end() {
+        let (state, events) = recorder();
+        let mut health = state.lock();
+        let start = Instant::now();
+        health.calls[0] = Some(("insert", start));
+        health.evaluate(start + Duration::from_secs(1));
+        assert!(events.try_recv().unwrap().unwrap().contains("insert"));
+        for (worker, reason) in [(0, "first failure"), (1, "second failure")] {
+            health.failure(worker, &anyhow!(reason));
+            assert!(events.try_recv().unwrap().unwrap().contains(reason));
+            health.failure(worker, &anyhow!(reason));
+            assert!(events.is_empty());
+        }
+        health.evaluate(start + Duration::from_secs(2));
+        health.calls[0] = None;
+        health.evaluate(start + Duration::from_secs(3));
+        assert!(events.is_empty());
+        health.batch_end(Some(&anyhow!("could not commit")));
+        assert!(
+            events
+                .try_recv()
+                .unwrap()
+                .unwrap()
+                .contains("dropped a batch, and writes the next one: could not commit")
+        );
+        health.evaluate(start + Duration::from_secs(4));
+        assert!(events.is_empty());
+        health.failure(1, &anyhow!("third failure"));
+        assert!(events.try_recv().is_ok());
+        health.batch_end(None);
+        assert!(events.try_recv().unwrap().is_none());
+        health.calls[0] = Some(("insert", start));
+        health.evaluate(start + Duration::from_secs(5));
+        assert!(events.try_recv().unwrap().unwrap().contains("insert"));
+    }
+
+    /// The endpoint reports a slow call of a worker while it waits for the
+    /// reply of that worker.
+    #[test]
+    fn waiting_for_a_worker_reports_its_slow_call() {
+        let (state, events) = recorder();
+        let worker = WorkerHealth {
+            endpoint: state.clone(),
+            worker: 0,
+        };
+        let (cmd_tx, commands) = unbounded();
+        let (result_tx, result_rx) = unbounded();
+        let handle = WorkerHandle {
+            cmd_tx,
+            result_rx,
+            thread: None,
+        };
+        let mut endpoint = PostgresOutputEndpoint {
+            endpoint_id: EndpointId::default(),
+            endpoint_name: "test".into(),
+            config: serde_json::from_value(
+                serde_json::json!({"uri": "postgres://localhost", "table": "t"}),
+            )
+            .unwrap(),
+            extra_columns: Default::default(),
+            controller: Weak::new(),
+            handles: vec![handle],
+            health: state,
+            txn_start: Instant::now(),
+            num_bytes: 0,
+            num_rows: 0,
+            records_written: Default::default(),
+        };
+        let thread = std::thread::spawn(move || {
+            assert!(matches!(
+                commands.recv_timeout(Duration::from_secs(5)),
+                Ok(WorkerCommand::Broadcast(BroadcastCommand::BatchStart))
+            ));
+            let call = worker.call("BEGIN");
+            let slow = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("no slow call report");
+            assert!(slow.unwrap().contains("PostgreSQL to answer (BEGIN)"));
+            drop(call);
+            assert!(events.try_recv().unwrap().is_none());
+            result_tx
+                .send(WorkerResult::Ok {
+                    num_bytes: 0,
+                    num_rows: 0,
+                })
+                .unwrap();
+        });
+        let result = endpoint.broadcast_and_collect(BroadcastCommand::BatchStart);
+        thread.join().unwrap();
+        result.unwrap();
+    }
+}
+
+#[cfg(test)]
 mod library_error_tests {
-    use super::ConnectionPhase;
+    use super::{
+        Arc, ConnectionPhase, EndpointHealth, Mutex, SLOW_CALL_REPORT_AFTER, WorkerHealth,
+    };
+
     use feldera_types::transport::postgres::PostgresWriterConfig;
     use serde_json::json;
+
+    fn test_worker() -> WorkerHealth {
+        WorkerHealth {
+            worker: 0,
+            endpoint: Arc::new(Mutex::new(EndpointHealth::new(
+                1,
+                SLOW_CALL_REPORT_AFTER,
+                |_| {},
+            ))),
+        }
+    }
 
     /// A CA file that is not there fails the start, and is waited out at a
     /// reconnect. When the file is back, the TLS setup works again.
@@ -3022,8 +3469,9 @@ mod library_error_tests {
             "uri": "postgres://localhost", "table": "t", "ssl_ca_location": path,
         }))
         .unwrap();
+        let worker = test_worker();
         for phase in [ConnectionPhase::Start, ConnectionPhase::Reconnect] {
-            let Err(error) = super::connect(&config, "pg_out", phase) else {
+            let Err(error) = super::connect(&config, "pg_out", phase, &worker) else {
                 panic!("missing CA certificate");
             };
             assert_eq!(error.should_retry(), phase == ConnectionPhase::Reconnect);
@@ -3063,7 +3511,8 @@ mod library_error_tests {
             "table": "t",
         }))
         .unwrap();
-        let Err(error) = super::connect(&config, "pg_out", ConnectionPhase::Start) else {
+        let Err(error) = super::connect(&config, "pg_out", ConnectionPhase::Start, &test_worker())
+        else {
             panic!("the option is unknown");
         };
 
