@@ -34,7 +34,7 @@ use chrono::Utc;
 use crossbeam::sync::Parker;
 use csv::{ReaderBuilder as CsvReaderBuilder, WriterBuilder as CsvWriterBuilder};
 use feldera_adapterlib::{
-    catalog::{RecordFormat, SerBatch, SerBatchReader, SerCursor, SerKeyRange},
+    catalog::{RecordFormat, SerBatch, SerBatchReader, SerCursor, SerKeyRange, SerTrace},
     format::{BufferSize, Encoder, InputBuffer, OutputConsumer, Parser, Splitter},
     postprocess::{Postprocessor, PostprocessorCreateError, PostprocessorFactory},
     preprocess::{Preprocessor, PreprocessorCreateError, PreprocessorFactory},
@@ -6352,14 +6352,21 @@ pub fn oversized_transaction_output_overlaps_next_transaction(engine: &dyn Pipel
 ///
 /// To free a large batch that is in memory takes a long time, because each
 /// record has values to drop. This batch has no records, so it sleeps instead.
+/// Clones share one payload.  The last clone to drop does the free.
+#[derive(Clone)]
 struct SlowFreeBatch {
     len: usize,
+    /// Held only so that the last clone frees it.
+    _payload: Arc<SlowFree>,
+}
+
+struct SlowFree {
     free_time: Duration,
     /// Set when the free starts.
     freeing: Arc<AtomicBool>,
 }
 
-impl Drop for SlowFreeBatch {
+impl Drop for SlowFree {
     fn drop(&mut self) {
         self.freeing.store(true, Ordering::Release);
         sleep(self.free_time);
@@ -6383,11 +6390,11 @@ impl SerBatchReader for SlowFreeBatch {
     }
 
     fn batches(&self) -> Vec<Arc<dyn SerBatch>> {
-        unimplemented!("the endpoint does not buffer output")
+        vec![Arc::new(self.clone())]
     }
 
     fn snapshot(&self) -> Arc<dyn SerBatchReader> {
-        unimplemented!("the endpoint does not buffer output")
+        Arc::new(self.clone())
     }
 
     fn split(
@@ -6396,6 +6403,84 @@ impl SerBatchReader for SlowFreeBatch {
         _record_format: RecordFormat,
     ) -> anyhow::Result<Vec<Box<dyn SerKeyRange>>> {
         unimplemented!("the encoder does not read the batch")
+    }
+}
+
+impl SerBatch for SlowFreeBatch {
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+
+    fn merge(self: Arc<Self>, _other: Vec<Arc<dyn SerBatch>>) -> Arc<dyn SerBatch> {
+        unimplemented!("the output buffer holds one batch")
+    }
+
+    fn concat(self: Arc<Self>, _other: Vec<Arc<dyn SerBatch>>) -> Arc<dyn SerBatchReader> {
+        unimplemented!("the output buffer holds one batch")
+    }
+
+    fn as_batch_reader(&self) -> &dyn SerBatchReader {
+        self
+    }
+
+    fn arc_as_batch_reader(self: Arc<Self>) -> Arc<dyn SerBatchReader> {
+        self
+    }
+
+    fn into_trace(self: Arc<Self>) -> Box<dyn SerTrace> {
+        Box::new(SlowFreeTrace(self.as_ref().clone()))
+    }
+}
+
+/// An output buffer that holds one `SlowFreeBatch`.
+struct SlowFreeTrace(SlowFreeBatch);
+
+impl SerBatchReader for SlowFreeTrace {
+    fn key_count(&self) -> usize {
+        self.0.len
+    }
+
+    fn len(&self) -> usize {
+        self.0.len
+    }
+
+    fn cursor<'a>(
+        &'a self,
+        _record_format: RecordFormat,
+    ) -> Result<Box<dyn SerCursor + Send + 'a>, ControllerError> {
+        unimplemented!("the encoder does not read the batch")
+    }
+
+    fn batches(&self) -> Vec<Arc<dyn SerBatch>> {
+        self.0.batches()
+    }
+
+    fn snapshot(&self) -> Arc<dyn SerBatchReader> {
+        SerBatchReader::snapshot(&self.0)
+    }
+
+    fn split(
+        self: Arc<Self>,
+        _num_ranges: usize,
+        _record_format: RecordFormat,
+    ) -> anyhow::Result<Vec<Box<dyn SerKeyRange>>> {
+        unimplemented!("the encoder does not read the batch")
+    }
+}
+
+impl SerTrace for SlowFreeTrace {
+    fn insert(&mut self, _batch: Arc<dyn SerBatch>) {
+        unimplemented!("the output buffer holds one batch")
+    }
+
+    fn insert_without_blocking(&mut self, _batch: Arc<dyn SerBatch>) -> bool {
+        unimplemented!("the output buffer holds one batch")
+    }
+
+    fn backpressure_wait(&self) {}
+
+    fn as_batch_reader(&self) -> &dyn SerBatchReader {
+        self
     }
 }
 
@@ -6433,6 +6518,141 @@ impl Encoder for NullEncoder {
     }
 }
 
+/// An output thread that runs on a big batch that is slow to free, then a
+/// small batch.
+struct SlowFreeOutput {
+    controller: Controller,
+    freeing: Arc<AtomicBool>,
+    disconnect: Arc<AtomicBool>,
+    unparker: crossbeam::sync::Unparker,
+    thread: thread::JoinHandle<()>,
+}
+
+impl SlowFreeOutput {
+    const MAX_QUEUED: usize = 10;
+    const FIRST_STEP: Step = 10;
+
+    fn start(engine: &dyn PipelineTestEngine, buffer_config: OutputBufferConfig) -> Self {
+        let config: PipelineConfig = serde_json::from_value(json!({
+            "name": "test",
+            "workers": 1,
+        }))
+        .unwrap();
+        let controller = engine
+            .controller(
+                &TestCircuit::identity(relation()),
+                &config,
+                Box::new(|e, _| panic!("error: {e}")),
+            )
+            .unwrap();
+
+        // Register an endpoint, for its counters.  The test runs its own
+        // output thread on them, with a queue that only the test fills.
+        let output_config: OutputEndpointConfig = serde_json::from_value(json!({
+            "stream": "test_output1",
+            "max_queued_records": Self::MAX_QUEUED,
+            "transport": { "name": "null_output" },
+            "format": { "name": "csv", "config": {} },
+        }))
+        .unwrap();
+        controller
+            .add_output_endpoint(
+                "test_output1",
+                &output_config,
+                Box::new(BlockedOutputEndpoint {
+                    blocked: Arc::new(AtomicBool::new(false)),
+                    hold: Arc::new(AtomicBool::new(false)),
+                }),
+                None,
+            )
+            .unwrap();
+        let endpoint_id = controller
+            .inner
+            .output_endpoint_id_by_name("test_output1")
+            .unwrap();
+
+        // A big batch that takes 2 s to free, then a small batch.  The
+        // endpoint starts with 1 processed step, so the steps start above it.
+        let queue = Arc::new(BatchQueue::new());
+        let freeing = Arc::new(AtomicBool::new(false));
+        let first = Self::FIRST_STEP;
+        for (step, len, free_time, freeing) in [
+            (
+                first,
+                20 * Self::MAX_QUEUED,
+                Duration::from_secs(2),
+                freeing.clone(),
+            ),
+            (
+                first + 1,
+                1,
+                Duration::ZERO,
+                Arc::new(AtomicBool::new(false)),
+            ),
+        ] {
+            controller.inner.status.enqueue_batch(endpoint_id, len);
+            queue.push(BatchQueueEntry {
+                step,
+                transaction: step,
+                batch_type: OutputBatchType::Delta,
+                data: Some(Arc::new(SlowFreeBatch {
+                    len,
+                    _payload: Arc::new(SlowFree { free_time, freeing }),
+                })),
+                processed_records: Some(super::stats::ProcessedRecords {
+                    total_processed_input_records: 0,
+                    total_processed_steps: step,
+                }),
+            });
+        }
+
+        let parker = Parker::new();
+        let unparker = parker.unparker().clone();
+        let disconnect = Arc::new(AtomicBool::new(false));
+        let thread = thread::spawn({
+            let disconnect = disconnect.clone();
+            let inner = controller.inner.clone();
+            move || {
+                ControllerInner::output_thread_func(
+                    endpoint_id,
+                    "slow_free".to_string(),
+                    buffer_config,
+                    Box::new(NullEncoder),
+                    parker,
+                    queue,
+                    disconnect,
+                    inner,
+                )
+            }
+        });
+
+        Self {
+            controller,
+            freeing,
+            disconnect,
+            unparker,
+            thread,
+        }
+    }
+
+    /// Waits until the big batch starts to free.
+    fn wait_for_free(&self) {
+        wait(|| self.freeing.load(Ordering::Acquire), 10_000).unwrap();
+    }
+
+    fn stop(self) {
+        wait(
+            || output_endpoint_metrics(&self.controller, "test_output1").queued_records == 0,
+            10_000,
+        )
+        .unwrap();
+        self.disconnect.store(true, Ordering::Release);
+        self.unparker.unpark();
+        self.thread.join().unwrap();
+        self.controller.stop().unwrap();
+    }
+}
+
 /// The output thread removes a batch from the queue counters before it frees
 /// the batch.
 ///
@@ -6444,109 +6664,42 @@ impl Encoder for NullEncoder {
 pub fn output_free_does_not_stall_the_circuit(engine: &dyn PipelineTestEngine) {
     init_test_logger();
 
-    const MAX_QUEUED: usize = 10;
-    const BIG: usize = 20 * MAX_QUEUED;
-
-    let config: PipelineConfig = serde_json::from_value(json!({
-        "name": "test",
-        "workers": 1,
-    }))
-    .unwrap();
-    let controller = engine
-        .controller(
-            &TestCircuit::identity(relation()),
-            &config,
-            Box::new(|e, _| panic!("error: {e}")),
-        )
-        .unwrap();
-
-    // Register an endpoint, for its queue counters.  The test runs its own
-    // output thread on them, with a queue that only the test fills.
-    let output_config: OutputEndpointConfig = serde_json::from_value(json!({
-        "stream": "test_output1",
-        "max_queued_records": MAX_QUEUED,
-        "transport": { "name": "null_output" },
-        "format": { "name": "csv", "config": {} },
-    }))
-    .unwrap();
-    controller
-        .add_output_endpoint(
-            "test_output1",
-            &output_config,
-            Box::new(BlockedOutputEndpoint {
-                blocked: Arc::new(AtomicBool::new(false)),
-                hold: Arc::new(AtomicBool::new(false)),
-            }),
-            None,
-        )
-        .unwrap();
-    let endpoint_id = controller
-        .inner
-        .output_endpoint_id_by_name("test_output1")
-        .unwrap();
-    let status = &controller.inner.status;
-
-    // A big batch that is slow to free, then a small batch.
-    let queue = Arc::new(BatchQueue::new());
-    let freeing = Arc::new(AtomicBool::new(false));
-    for (step, len, free_time) in [(1, BIG, Duration::from_secs(2)), (2, 1, Duration::ZERO)] {
-        status.enqueue_batch(endpoint_id, len);
-        queue.push(BatchQueueEntry {
-            step,
-            transaction: step,
-            batch_type: OutputBatchType::Delta,
-            data: Some(Arc::new(SlowFreeBatch {
-                len,
-                free_time,
-                freeing: if len == BIG {
-                    freeing.clone()
-                } else {
-                    Arc::new(AtomicBool::new(false))
-                },
-            })),
-            processed_records: None,
-        });
-    }
-    assert!(status.output_buffers_full());
-
-    let parker = Parker::new();
-    let unparker = parker.unparker().clone();
-    let disconnect = Arc::new(AtomicBool::new(false));
-    let thread = thread::spawn({
-        let queue = queue.clone();
-        let disconnect = disconnect.clone();
-        let inner = controller.inner.clone();
-        move || {
-            ControllerInner::output_thread_func(
-                endpoint_id,
-                "slow_free".to_string(),
-                OutputBufferConfig::default(),
-                Box::new(NullEncoder),
-                parker,
-                queue,
-                disconnect,
-                inner,
-            )
-        }
-    });
+    let output = SlowFreeOutput::start(engine, OutputBufferConfig::default());
 
     // While the big batch is freed, only the small batch is in the queue, so
     // the queue is not full.
-    wait(|| freeing.load(Ordering::Acquire), 10_000).unwrap();
+    output.wait_for_free();
     assert!(
-        !status.output_buffers_full(),
+        !output.controller.inner.status.output_buffers_full(),
         "the output thread freed a batch before it removed the batch from the queue"
     );
 
-    wait(
-        || output_endpoint_metrics(&controller, "test_output1").queued_records == 0,
-        10_000,
-    )
-    .unwrap();
-    disconnect.store(true, Ordering::Release);
-    unparker.unpark();
-    thread.join().unwrap();
-    controller.stop().unwrap();
+    output.stop();
+}
+
+/// The output thread reports the progress of a buffered batch before it frees
+/// the batch.
+#[engine_test]
+pub fn output_free_does_not_delay_buffered_progress(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let output = SlowFreeOutput::start(
+        engine,
+        OutputBufferConfig {
+            enable_output_buffer: true,
+            max_output_buffer_time: None,
+            max_output_buffer_size_records: 1,
+        },
+    );
+
+    output.wait_for_free();
+    assert_eq!(
+        output_endpoint_metrics(&output.controller, "test_output1").total_processed_steps,
+        SlowFreeOutput::FIRST_STEP,
+        "the output thread freed a buffered batch before it reported its progress"
+    );
+
+    output.stop();
 }
 
 /// A paused connector cannot push the pipeline into backpressure.
