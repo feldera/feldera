@@ -28,6 +28,11 @@ Source edition can be found on github.
   in fields that the table does not use.  Before, a message for such a schema
   could stop the pipeline.
 
+- Connectors: the S3 input connector counts its records in the order in
+  which it queues them.  Before, with more than one object read at a time, a
+  completion token could report `complete` while records that were counted
+  when the token was issued were still waiting to be processed.
+
 - Connectors: the Kafka input and output connectors no longer accept the
   librdkafka options that run a command or load code in the pipeline:
   `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`,
