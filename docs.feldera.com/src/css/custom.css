@@ -31,6 +31,7 @@
   --color-surface-500: oklch(54.86% 0.006 80deg);
   --color-surface-600: oklch(48.19% 0.006 80deg);
   --color-surface-700: oklch(36% 0.006 80deg);
+  --color-success-800: oklch(51.44% 0.16 140.7deg); /* js-packages/feldera-theme/feldera-modern.css */
   --color-warning-900: oklch(57.91% 0.13 57.97deg);
   --color-error-700: oklch(54.92% 0.2 28.58deg);
 
@@ -1419,11 +1420,6 @@ blockquote {
   border-bottom: none;
 }
 
-/* Redoc sets a line height of 1.7 on the description markdown. */
-.redoc-wrap td[kind="field"] + td p {
-  line-height: 1.4;
-}
-
 /* The "string · optional" line that redoc-field-meta.ts writes under the field name. In the rows
    that have it, hide Redoc's type line and "required" label, which it repeats. */
 .redoc-wrap td[kind="field"] > .field-meta {
@@ -1438,4 +1434,31 @@ blockquote {
 .redoc-wrap td[kind="field"]:has(> .field-meta) > div,
 .redoc-wrap td[kind="field"]:has(> .field-meta) + td > div > div:first-child {
   display: none;
+}
+
+/* Redoc always renders an "API docs by Redocly" notice in the sidebar and has no option to turn it
+   off. */
+.redoc-wrap .menu-content div:has(> a[href="https://redocly.com/redoc/"]) {
+  display: none;
+}
+
+/* Redoc's narrow layout (below its 50rem breakpoint, where the menu button shows): 8px side
+   padding instead of the 40px of the theme. The theme value applies at every width, so these
+   rules override it on Redoc's middle and right panels. The panels have generated class names;
+   the selectors find them by position: in the API info, in an endpoint, and in an intro or group
+   section (as the panel of the title row, or as the panel that holds the markdown). */
+@media (max-width: 50rem) {
+  .redoc-wrap .api-content > div:first-child > div > div,
+  .redoc-wrap [data-section-id^="operation/"] > div,
+  .redoc-wrap :is([data-section-id^="section/"], [data-section-id^="tag/"]) > div:has(> .redoc-markdown),
+  .redoc-wrap :is([data-section-id^="section/"], [data-section-id^="tag/"]) > div > div:not(.redoc-markdown) {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+}
+
+/* The menu button on narrow screens: as far from the right edge as Redoc places it from the
+   bottom (44px). Redoc renders it right after the sidebar. */
+.redoc-wrap .menu-content + div {
+  right: 44px;
 }

@@ -23,6 +23,22 @@ const apiRedirects = Object.entries(oldApiPages).map(([slug, operationId]) => ({
   to: `/api/#operation/${operationId}`,
 }));
 
+// A Redoc status color from a custom.css token. Redoc's defaults for light, dark and contrastText
+// run color functions on main, which fail on var(), so all four are given.
+const redocStatusColor = (token: string) => ({
+  main: `var(${token})`,
+  light: `color-mix(in oklch, var(${token}), white 40%)`,
+  dark: `color-mix(in oklch, var(${token}), black 20%)`,
+  contrastText: "#FFFFFF",
+});
+
+// The colors of a response code header. The background is the tint that Redoc uses by default.
+const redocResponseColor = (token: string) => ({
+  color: `var(${token})`,
+  backgroundColor: `color-mix(in oklch, var(${token}) 7%, transparent)`,
+  tabTextColor: `var(${token})`,
+});
+
 // Code block theme: the website's dark code window. The colours come from
 // felderaDarkTheme (website2/src/utils/shiki-theme.mjs), mapped to Prism
 // token types. The ground is Onyx (website2/docs/design-system.md, section 9).
@@ -169,11 +185,35 @@ const config: Config = {
       {
         specs: [{ id: "feldera-api", spec: "openapi/openapi.json", route: "/api/" }],
         theme: {
-          // Colors from the brand tokens in custom.css. Redoc computes shades from
-          // them, so they must be hex values, not var() or oklch().
+          // Colors from the brand tokens in custom.css. Redoc computes shades from primaryColor,
+          // text.primary and the schema and sidebar colors, so these are hex values. Redoc uses the
+          // status and method colors as they are, so these are var() values.
           primaryColor: "#624EB3", // --color-violet
           theme: {
-            colors: { text: { primary: "#605E5A" } }, // --color-surface-600
+            colors: {
+              text: { primary: "#605E5A" }, // --color-surface-600
+              success: redocStatusColor("--color-success-800"),
+              warning: redocStatusColor("--color-warning-900"),
+              error: redocStatusColor("--color-error-700"),
+              responses: {
+                success: redocResponseColor("--color-success-800"),
+                redirect: redocResponseColor("--color-warning-900"),
+                error: redocResponseColor("--color-error-700"),
+                info: redocResponseColor("--color-surface-500"),
+              },
+              // Method badges in the sidebar and in the endpoint URL bar.
+              http: {
+                get: "var(--color-success-800)",
+                post: "var(--color-primary-500)",
+                put: "var(--color-warning-900)",
+                patch: "var(--color-warning-900)",
+                delete: "var(--color-error-700)",
+                options: "var(--color-surface-500)",
+                head: "var(--color-surface-500)",
+                basic: "var(--color-surface-500)",
+                link: "var(--color-surface-500)",
+              },
+            },
             sidebar: { backgroundColor: "#FAF9F6", textColor: "#3F3D3A" }, // --color-paper, --color-surface-700
             rightPanel: { backgroundColor: "#0F100E", textColor: "#E9E6DF" }, // --code-bg, --code-text
             // Schema tables without tree lines, like the old per-endpoint pages.
@@ -184,7 +224,13 @@ const config: Config = {
               requireLabelColor: "#73716D", // --color-surface-500
               labelsTextSize: "0.75rem",
             },
-            typography: { code: { color: "#3F3D3A", backgroundColor: "#ECECEA" } }, // --color-surface-700, --color-shell
+            typography: {
+              // The site's 1.7 is loose for the short endpoint descriptions. 1.4 matches the field descriptions.
+              lineHeight: "1.4",
+              code: { color: "#3F3D3A", backgroundColor: "#ECECEA" }, // --color-surface-700, --color-shell
+            },
+            // The menu button on narrow screens.
+            fab: { color: "var(--ifm-color-primary)" },
           },
           options: {
             // The request body schema and the code samples already show the payload.
