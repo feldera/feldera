@@ -159,6 +159,7 @@ or its rows.
 | The same batch fails in 10 attempts, the first one included, for one of the causes above. | Reports an error and drops the batch. |
 | The server rejects the credentials, or the database does not exist. | Reports an error and drops the batch. |
 | The server rejects a statement, for example because of a constraint. | Reports an error and drops the batch. A new connection cannot correct this failure. |
+| The connector cannot encode a row of the batch. | Reports an error. The writer thread that had the row rolls back its part of the batch. With more than one thread, the other threads commit their parts. |
 
 The wait for a connection has no limit: the thread waits for as long as the
 server or the pooler is not available. The limit of 10 is for the attempts to

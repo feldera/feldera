@@ -83,6 +83,10 @@ use tokio::sync::oneshot;
 use tracing::info;
 use uuid::Uuid;
 
+pub(crate) fn weak_controller(controller: &Controller) -> std::sync::Weak<super::ControllerInner> {
+    Arc::downgrade(&controller.inner)
+}
+
 #[engine_test]
 pub fn start_after_cyclic(engine: &dyn PipelineTestEngine) {
     init_test_logger();

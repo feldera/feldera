@@ -27,6 +27,13 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: when a PostgreSQL output writer thread cannot encode a row, it
+  reports an error. It writes no rows from its part of the batch in the
+  transaction whose encode failed. The other writer threads commit their parts.
+  If the thread lost the reply to an earlier commit, that transaction may
+  already have written rows. Before, the thread that had the row could write
+  some of its rows in the failed batch or in the next batch.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.
