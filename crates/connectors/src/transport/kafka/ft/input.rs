@@ -29,7 +29,7 @@ use feldera_types::config::FtModel;
 use feldera_types::coordination::{InputFloor, InputShard, OrderKey};
 use feldera_types::program_schema::{Relation, SqlType};
 use feldera_types::transport::kafka::{
-    CompiledHeaderFilter, KafkaInputConfig, KafkaStartFromConfig,
+    CompiledHeaderFilter, KafkaInputConfig, KafkaStartFromConfig, check_kafka_options,
 };
 use feldera_types::variant::VariantValue;
 use itertools::Itertools;
@@ -1152,6 +1152,7 @@ impl KafkaFtInputReader {
         // Create Kafka consumer configuration.
         debug!("Starting Kafka input endpoint for topic '{}'", config.topic);
 
+        check_kafka_options(config.kafka_options.keys()).map_err(AnyError::msg)?;
         let mut client_config = ClientConfig::new();
 
         for (key, value) in config.kafka_options.iter() {
