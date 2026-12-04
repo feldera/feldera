@@ -976,6 +976,13 @@ impl ControllerStatus {
         self.request_step(circuit_thread_unparker);
     }
 
+    /// Credits input that the circuit held when the controller started, such as
+    /// the input of a transaction that an engine resumed, to the next step,
+    /// which counts it as processed; see [`Self::orphaned_input`].
+    pub(super) fn credit_input(&self, amt: BufferSize) {
+        *self.orphaned_input.lock().unwrap() += amt;
+    }
+
     /// Takes the input stashed by [`Self::orphan_input`], for the caller to
     /// count as processed by the step it is about to run.
     pub(super) fn take_orphaned_input(&self) -> BufferSize {
