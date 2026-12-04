@@ -113,6 +113,7 @@ class ConnectorError:
         self.index: int = 0
         self.tag: Optional[str] = None
         self.message: str = ""
+        self.fatal: bool = False
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]):
@@ -124,6 +125,10 @@ class ConnectorError:
             raise ValueError("invalid optional field 'tag': expected string or null")
         error.tag = tag
         error.message = expect_str(d, "message")
+        fatal = d.get("fatal", False)
+        if not isinstance(fatal, bool):
+            raise ValueError("invalid optional field 'fatal': expected boolean")
+        error.fatal = fatal
         return error
 
 

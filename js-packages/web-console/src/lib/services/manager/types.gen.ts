@@ -1077,6 +1077,13 @@ export type ConnectorConfig = OutputBufferConfig & {
 
 export type ConnectorError = {
   /**
+   * The connector reported this error as fatal.
+   *
+   * An error that a checkpoint of an older version stored has no flag, and
+   * reads as not fatal.
+   */
+  fatal?: boolean
+  /**
    * Sequence number of the error.
    *
    * The client can use this field to detect gaps in the error list reported
