@@ -27,10 +27,6 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
-- Connectors: a pipeline with a PostgreSQL output connector now stops when
-  the server or a connection pooler does not answer.  Before, the stop could
-  wait with no time limit.
-
 - Connectors: the stop of a pipeline with a PostgreSQL output connector no
   longer waits for a server or a connection pooler that does not answer.
   Before, the stop could wait with no time limit.  A graceful stop of a

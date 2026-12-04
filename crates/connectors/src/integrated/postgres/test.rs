@@ -1738,6 +1738,8 @@ enum PoolerFault {
     /// answer, until the sender of this channel is dropped. It then ends the
     /// session.
     IgnoreStatement(Receiver<()>),
+    /// Hold the next Bind until the sender closes the channel, then forward it.
+    HoldStatement(Receiver<()>),
     /// The pooler ends the session at the next statement of a transaction.
     /// It then accepts the TCP connection of the next login and gives no
     /// answer, until the sender of this channel is dropped.
@@ -1776,6 +1778,8 @@ struct PoolerCounts {
     refused_logins: AtomicUsize,
     /// Statements and logins that the pooler took and did not answer.
     unanswered_requests: AtomicUsize,
+    /// Sessions that have closed both sockets.
+    ended_sessions: AtomicUsize,
 }
 
 /// A TCP proxy between the connector and postgres that fails in the way
@@ -1839,6 +1843,34 @@ impl FaultyPooler {
         *self.fault.lock().unwrap() = fault;
     }
 
+    /// Starts the pipeline with `fault`, waits until the pooler has a request
+    /// that it does not answer, and checks that the pipeline then stops.
+    fn assert_stops_with_unanswered_request(
+        &self,
+        controller: Controller,
+        fault: fn(Receiver<()>) -> PoolerFault,
+    ) {
+        let (release, held) = crossbeam::channel::bounded(0);
+        self.set_fault(fault(held));
+        controller.start();
+        wait(
+            || self.counts.unanswered_requests.load(Ordering::Relaxed) > 0,
+            20_000,
+        )
+        .expect("the proxy did not receive the request");
+
+        let (done, stopped) = crossbeam::channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = done.try_send(controller.stop());
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(20));
+        // Release the request on success and on timeout.
+        drop(release);
+        result
+            .expect("the pipeline did not stop within 20 seconds")
+            .expect("the pipeline failed to stop");
+    }
+
     /// Runs one session: copies the messages of the server to the client as
     /// they come, and reads the messages of the client one by one, to fail the
     /// session at the message that the fault selects.
@@ -1891,6 +1923,7 @@ impl FaultyPooler {
             let _ = client.shutdown(Shutdown::Both);
             let _ = server.shutdown(Shutdown::Both);
         });
+        counts.ended_sessions.fetch_add(1, Ordering::Relaxed);
     }
 
     fn relay_server_messages(server: &mut TcpStream, relay_client: &Mutex<Option<TcpStream>>) {
@@ -1963,19 +1996,29 @@ impl FaultyPooler {
 
             if header[0] == b'B' {
                 // Take a copy of the channel, so that the wait does not hold the lock.
-                let unanswered = match &*fault.lock().unwrap() {
-                    PoolerFault::IgnoreStatement(release) => Some(release.clone()),
-                    PoolerFault::DisconnectThenIgnoreLogin(_) => return Ok(()),
-                    _ => None,
+                let unanswered = {
+                    let mut fault = fault.lock().unwrap();
+                    match &*fault {
+                        PoolerFault::IgnoreStatement(release) => Some((release.clone(), false)),
+                        PoolerFault::HoldStatement(release) => {
+                            let release = release.clone();
+                            *fault = PoolerFault::None;
+                            Some((release, true))
+                        }
+                        PoolerFault::DisconnectThenIgnoreLogin(_) => return Ok(()),
+                        _ => None,
+                    }
                 };
-                if let Some(release) = unanswered {
+                if let Some((release, forward)) = unanswered {
                     // Hold the client socket open even if the server times out.
-                    if relay_client.lock().unwrap().take().is_none() {
+                    if !forward && relay_client.lock().unwrap().take().is_none() {
                         return Ok(());
                     }
                     counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
-                    let _ = release.recv();
-                    return Ok(());
+                    let result = release.recv_timeout(Duration::from_secs(60));
+                    if !forward || result == Err(crossbeam::channel::RecvTimeoutError::Timeout) {
+                        return Ok(());
+                    }
                 }
             }
 
@@ -2338,31 +2381,6 @@ impl PoolerTest {
         }
     }
 
-    /// Starts the pipeline with `fault`, waits until the pooler has a request
-    /// that it does not answer, and checks that the pipeline then stops.
-    fn assert_stops_with_unanswered_request(self, fault: fn(Receiver<()>) -> PoolerFault) {
-        let (release, held) = crossbeam::channel::bounded(0);
-        self.pooler.set_fault(fault(held));
-        self.controller.start();
-        let counts = &self.pooler.counts;
-        wait(
-            || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
-            20_000,
-        )
-        .expect("the proxy did not receive the request");
-
-        let (done, stopped) = crossbeam::channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = done.send(self.controller.stop());
-        });
-        let result = stopped.recv_timeout(Duration::from_secs(20));
-        // Release the session on success and on timeout so PostgreSQL can roll back.
-        drop(release);
-        result
-            .expect("the pipeline did not stop within 20 seconds")
-            .expect("the pipeline failed to stop");
-    }
-
     /// Whether the endpoint has finished the batch. It reports the batch as
     /// processed whether or not it wrote it.
     fn batch_processed(&self) -> bool {
@@ -2431,16 +2449,79 @@ impl PoolerTest {
 /// statement and does not answer.
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn stops_with_an_unanswered_statement(engine: &dyn PipelineTestEngine) {
-    PoolerTest::new(engine, "test_pg_unanswered_statement", 1)
-        .assert_stops_with_unanswered_request(PoolerFault::IgnoreStatement);
+    let test = PoolerTest::new(engine, "test_pg_unanswered_statement", 1);
+    test.pooler
+        .assert_stops_with_unanswered_request(test.controller, PoolerFault::IgnoreStatement);
 }
 
 /// A stop of the pipeline must not wait for a pooler that accepted the TCP
 /// connection of a new login and does not answer.
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn stops_with_an_unanswered_login(engine: &dyn PipelineTestEngine) {
-    PoolerTest::new(engine, "test_pg_unanswered_login", 1)
-        .assert_stops_with_unanswered_request(PoolerFault::DisconnectThenIgnoreLogin);
+    let test = PoolerTest::new(engine, "test_pg_unanswered_login", 1);
+    test.pooler.assert_stops_with_unanswered_request(
+        test.controller,
+        PoolerFault::DisconnectThenIgnoreLogin,
+    );
+}
+
+/// A worker that finishes a statement after stop skips the next write and rolls back the batch.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn rolls_back_a_batch_after_stop(engine: &dyn PipelineTestEngine) {
+    let url = postgres_url();
+    let pooler = FaultyPooler::start(&url);
+    let name = unique_pg_name("test_pg_stop_rollback");
+    let mut table = TempPgTable::new_with_extra_columns(
+        &name,
+        url.clone(),
+        true,
+        &None,
+        "write_number BIGSERIAL",
+    );
+
+    // The final flush sends the insert for key 1, then the upsert for key 2.
+    let old = default_record(2);
+    let mut new = old.clone();
+    new["varchar_"] = json!("updated");
+    let updates = [
+        json!({"insert": default_record(1)}),
+        json!({"delete": old}),
+        json!({"insert": new}),
+    ];
+    let input = write_records_to_temp_file(&[json!(updates)]);
+    let mut config =
+        pg_output_test_config(input.path(), &pooler.url, &name, 1, Some(updates.len()));
+    let input_config = &mut config.inputs.get_mut("ins").unwrap().connector_config;
+    input_config.format.as_mut().unwrap().config =
+        json!({"update_format": "insert_delete", "array": true});
+    let (controller, _errors) = test_circuit(engine, config);
+
+    pooler.assert_stops_with_unanswered_request(controller, PoolerFault::HoldStatement);
+    wait(
+        || pooler.counts.ended_sessions.load(Ordering::Relaxed) == 1,
+        20_000,
+    )
+    .expect("the worker session did not end after the proxy released the statement");
+
+    assert_eq!(
+        pg_row_count(&url, &name),
+        0,
+        "the worker committed rows after stop"
+    );
+    // Both keys are new, so each statement takes one sequence value. Rollback keeps that value.
+    let writes: Option<i64> = table
+        .client
+        .query_one(
+            "SELECT pg_sequence_last_value(pg_get_serial_sequence($1, 'write_number')::regclass)",
+            &[&name],
+        )
+        .expect("failed to read the write sequence")
+        .get(0);
+    assert_eq!(
+        writes,
+        Some(1),
+        "only the held insert should reach PostgreSQL"
+    );
 }
 
 /// A pooler that has lost the server must be waited out, also when the batch

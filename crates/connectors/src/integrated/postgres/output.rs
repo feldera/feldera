@@ -1259,6 +1259,14 @@ impl Drop for PostgresOutputEndpoint {
             })
             .collect();
 
+        // Without a controller, wait for all workers to close their connections.
+        if self.shutdown_token.is_none() {
+            for thread in threads {
+                let _ = thread.join();
+            }
+            return;
+        }
+
         let deadline = std::time::Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
         for (worker, thread) in threads.into_iter().enumerate() {
             while !thread.is_finished() {
@@ -2293,8 +2301,14 @@ pub mod tests {
             );
         }
 
-        #[test]
-        fn drop_returns_with_a_blocked_worker() {
+        /// Starts dropping an endpoint whose worker waits for the release channel to close.
+        #[cfg(test)]
+        fn drop_with_a_blocked_worker(
+            shutdown_token: Option<tokio_util::sync::CancellationToken>,
+        ) -> (
+            crossbeam::channel::Sender<()>,
+            crossbeam::channel::Receiver<()>,
+        ) {
             use super::super::{BroadcastCommand, WorkerCommand, WorkerHandle};
             use std::time::{Duration, Instant};
 
@@ -2305,7 +2319,7 @@ pub mod tests {
                 .try_send(WorkerCommand::Broadcast(BroadcastCommand::BatchStart))
                 .unwrap();
             let thread = std::thread::spawn(move || {
-                let _ = blocked.recv();
+                let _ = blocked.recv_timeout(Duration::from_secs(20));
                 drop(cmd_rx);
             });
 
@@ -2315,7 +2329,7 @@ pub mod tests {
                 config: make_config_with_extra_columns(1, Vec::new()),
                 extra_columns: Default::default(),
                 controller: Weak::new(),
-                shutdown_token: None,
+                shutdown_token,
                 handles: vec![WorkerHandle {
                     cmd_tx,
                     result_rx,
@@ -2329,11 +2343,40 @@ pub mod tests {
             let (done, dropped) = crossbeam::channel::bounded(1);
             std::thread::spawn(move || {
                 drop(endpoint);
-                let _ = done.send(());
+                let _ = done.try_send(());
             });
+            (release, dropped)
+        }
+
+        /// An endpoint with a shutdown token can stop while a worker is blocked.
+        #[test]
+        fn drop_returns_with_a_blocked_worker() {
+            use std::time::Duration;
+            use tokio_util::sync::CancellationToken;
+
+            let (release, dropped) = drop_with_a_blocked_worker(Some(CancellationToken::new()));
             let result = dropped.recv_timeout(Duration::from_secs(5));
             drop(release);
             result.expect("the endpoint did not drop within 5 seconds");
+        }
+
+        /// An endpoint without a controller waits for a blocked worker to finish.
+        #[test]
+        fn drop_without_a_controller_joins_the_worker() {
+            use super::super::WORKER_SHUTDOWN_TIMEOUT;
+            use crossbeam::channel::RecvTimeoutError;
+            use std::time::Duration;
+
+            let (release, dropped) = drop_with_a_blocked_worker(None);
+            assert_eq!(
+                dropped.recv_timeout(2 * WORKER_SHUTDOWN_TIMEOUT),
+                Err(RecvTimeoutError::Timeout),
+                "the endpoint returned while the worker was blocked"
+            );
+            drop(release);
+            dropped
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the endpoint did not drop after the worker finished");
         }
 
         /// A wait for a worker that does not answer ends when the pipeline
