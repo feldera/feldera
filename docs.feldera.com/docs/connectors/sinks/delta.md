@@ -115,6 +115,10 @@ For more information, see the [documentation on views with unique keys](/connect
 :::caution
 The connector cannot write to a Delta table that sets `delta.columnMapping.mode` to `name` or `id`.
 The pipeline fails to start with an error that names the table property.
+
+The connector cannot write to a Delta table that enables the `checkpointProtection` writer feature.
+The pipeline fails to start with an error that names the feature. If another writer enables the
+feature while the pipeline runs, the connector reports the error at its next commit.
 :::
 
 ### Storage parameters

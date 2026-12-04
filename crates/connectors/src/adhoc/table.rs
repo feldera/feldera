@@ -137,7 +137,7 @@ impl TableProvider for AdHocTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -345,7 +345,7 @@ impl AdHocQueryExecution {
         table_schema: Arc<Schema>,
         projected_schema: Arc<Schema>,
         readers: Option<Vec<Arc<dyn SerBatchReader>>>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Self {
         // TODO: we could do much better here by encoding our data partitioning schema
         // and using the correct equivalence properties.
@@ -364,7 +364,7 @@ impl AdHocQueryExecution {
             table_schema,
             projected_schema,
             readers: readers.unwrap_or_default(),
-            projection: projection.cloned(),
+            projection: projection.map(<[usize]>::to_vec),
             plan_properties,
             children: vec![],
         }

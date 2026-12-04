@@ -73,6 +73,67 @@ Source edition can be found on github.
   forever. Each host keeps its part of the newest checkpoint that all hosts
   published, because a restore uses that checkpoint.
 
+- Behavior change (Delta Lake input connector): a Spark `INT96` timestamp
+  before the year 1677 or after the year 2262 now reads as its real value
+  in every mode.  Before, a value such as 9999-12-31 read as a date in
+  1816.  A row that a pipeline ingested before the upgrade keeps the old
+  value, so a later delete of that row in the Delta table does not match
+  it.  To correct such rows, ingest the table again from the start.
+
+- Delta Lake input connector: the error for a table whose commits a catalog
+  manages (the `catalogManaged` table feature) now names the feature.  The
+  connector cannot open such a table through a storage location.
+
+- Behavior change (Delta Lake output connector): a commit to a table on a
+  local file system now syncs the commit to disk, so that the commit
+  survives a crash.  Each such commit takes longer: in a test, one commit
+  took 18 ms instead of 8.5 ms, and a write of 4 million rows in 250 commits
+  took about 5% longer.  Commits to object stores, such as S3, do not
+  change.
+
+- Delta Lake output connector: the connector now writes to a table that
+  uses the `inCommitTimestamp`, `domainMetadata` or `vacuumProtocolCheck`
+  table feature.  Before, it refused such a table.
+
+- Delta Lake output connector: a table that enables the
+  `checkpointProtection` writer feature now fails at start, with an error
+  that names the feature.  Before, the first commit failed with a less
+  clear error.  See [Delta Lake output connector](/connectors/sinks/delta).
+
+- Iceberg input connector: a `variant` column now reads as `VARIANT`, both
+  shredded and unshredded.  Before, reading a `variant` column failed.
+
+- Behavior change (Iceberg input connector): three reads now return the
+  correct value.  A `timestamptz` column stored as `INT96`, as Spark can
+  write it, reads as its value; before, it read as NULL.  A struct whose
+  selected fields are all missing from a data file reads as a struct of
+  NULL fields; before, the whole struct read as NULL.  A `snapshot_filter` on a column
+  that a file does not contain, or on a column whose type was widened,
+  keeps the matching rows; before, it could drop them.  A row that a
+  pipeline ingested before the upgrade keeps the old value, so a later
+  delete of that row in the Iceberg table does not match it.  To correct
+  such rows, ingest the table again from the start.
+
+- Behavior change (ad hoc queries and the `snapshot_filter` of the Delta
+  Lake and Iceberg input connectors): `->>` and `IS [NOT] DISTINCT FROM`
+  now bind with standard SQL precedence.  Before, `a IS DISTINCT FROM b
+  AND c` meant `a IS DISTINCT FROM (b AND c)`, and `j ->> 'k' = 'v'`
+  meant `j ->> ('k' = 'v')`.
+
+- Behavior change (ad hoc queries and the `snapshot_filter` of the Delta
+  Lake and Iceberg input connectors): `AT TIME ZONE` on a `TIMESTAMP_TZ`
+  value now returns a `TIMESTAMP` that holds the local time in that zone,
+  as in PostgreSQL.  Before, it kept the same instant and changed only the
+  zone it displayed in.  `AT TIME ZONE` on a `TIMESTAMP` value is unchanged.
+
+- Parquet files that Feldera writes, for example through the Delta Lake
+  and Iceberg output connectors, mark the minimum and maximum of `REAL`
+  and `DOUBLE` columns with the IEEE 754 total order.  A reader that does
+  not support this order ignores these values.  pyarrow 26 ignores them,
+  and DuckDB 2.0 reads them.  Such a reader can read more data, but the
+  results do not change.  The statistics in the Delta log and in Iceberg
+  manifests do not change.
+
 ## v0.395.0
 
 - Incompatible change (connectors): a distributed input connector that

@@ -11,7 +11,7 @@ use datafusion::arrow::datatypes::{DataType, Int64Type, Schema as ArrowSchema};
 use datafusion::catalog::TableProvider;
 use datafusion::common::arrow::array::RecordBatch;
 use datafusion::common::DataFusionError;
-use datafusion::prelude::{DataFrame, SQLOptions, SessionContext};
+use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
 use feldera_adapterlib::{
     catalog::{ArrowStream, InputCollectionHandle},
     errors::journal::ControllerError,
@@ -46,7 +46,7 @@ use feldera_types::{
 };
 use futures_util::{stream, StreamExt, TryStreamExt};
 use iceberg::{
-    arrow::ArrowReaderBuilder,
+    arrow::{ArrowReaderBuilder, ArrowReaderOptions},
     delete_vector::DeleteVector,
     io::{FileIO, FileIOBuilder, FileRead as _},
     metadata_columns::{RESERVED_FIELD_ID_FILE, RESERVED_FIELD_ID_POS},
@@ -59,7 +59,7 @@ use iceberg::{
     table::{StaticTable, Table as IcebergTable},
     Runtime, TableIdent,
 };
-use iceberg_datafusion::IcebergStaticTableProvider;
+use iceberg_datafusion::{IcebergDataFusionConfig, IcebergTableProvider};
 use log::{debug, info, trace, warn};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
@@ -1380,6 +1380,17 @@ struct CatchupFollowState {
     transaction: Option<Option<String>>,
 }
 
+/// Reads at least the old `available_parallelism` files at once, split across scan partitions.
+fn snapshot_read_concurrency(cfg: SessionConfig) -> SessionConfig {
+    let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per_partition = parallelism.div_ceil(cfg.target_partitions().max(1));
+    cfg.with_option_extension(IcebergDataFusionConfig::default())
+        .set_usize(
+            "iceberg.execution.data_file_concurrency_limit",
+            per_partition,
+        )
+}
+
 impl IcebergInputEndpointInner {
     fn new(
         endpoint_name: &str,
@@ -1403,7 +1414,8 @@ impl IcebergInputEndpointInner {
         // Share the pipeline-wide `RuntimeEnv` so that scans against the
         // iceberg table spill to the bounded memory pool and on-disk scratch
         // dir alongside every other datafusion user in the pipeline.
-        let datafusion = create_session_context_with(pipeline_config, runtime_env, |cfg| cfg);
+        let datafusion =
+            create_session_context_with(pipeline_config, runtime_env, snapshot_read_concurrency);
 
         // Note: metrics are registered with the consumer in `IcebergInputReader::new`
         // (the `open` path), not here. The controller inserts this endpoint's status
@@ -2493,8 +2505,11 @@ impl IcebergInputEndpointInner {
 
         let runtime = Runtime::try_current()
             .map_err(|e| anyhow!("no tokio runtime available for the Iceberg reader: {e}"))?;
-        let reader = ArrowReaderBuilder::new(table.file_io().clone(), runtime)
+        let options = ArrowReaderOptions::builder()
             .with_data_file_concurrency_limit(self.config.read_concurrency())
+            .build();
+        let reader = ArrowReaderBuilder::new(table.file_io().clone(), runtime)
+            .with_options(options)
             .build();
 
         let data_columns: Vec<usize> = (0..field_ids.len()).collect();
@@ -3114,19 +3129,13 @@ impl IcebergInputEndpointInner {
             self.endpoint_name,
         );
 
-        let provider = match snapshot_id {
-            Some(snapshot_id) => {
-                IcebergStaticTableProvider::try_new_from_table_snapshot(table.clone(), snapshot_id)
-                    .await
-            }
-            None => IcebergStaticTableProvider::try_new_from_table(table.clone()).await,
-        }
-        .map_err(|e| {
-            ControllerError::invalid_transport_configuration(
-                &self.endpoint_name,
-                &format!("error creating Datafusion table provider: {e}"),
-            )
-        })?;
+        let provider =
+            IcebergTableProvider::from_table(table.clone(), snapshot_id).map_err(|e| {
+                ControllerError::invalid_transport_configuration(
+                    &self.endpoint_name,
+                    &format!("error creating Datafusion table provider: {e}"),
+                )
+            })?;
 
         // `iceberg_input_serde_config` reads a TIMESTAMP column as microseconds,
         // so it must be an Arrow timestamp, not an integer.
@@ -3604,6 +3613,30 @@ mod tests {
     use feldera_types::program_schema::{ColumnType, PropertyValue, SourcePosition, SqlIdentifier};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn snapshot_partitions_together_read_the_host_parallelism() {
+        use iceberg_datafusion::DataFileConcurrencyLimit;
+        let parallelism = std::thread::available_parallelism().unwrap().get();
+        for partitions in [1, 3, parallelism, 4 * parallelism] {
+            let cfg =
+                snapshot_read_concurrency(SessionConfig::new().with_target_partitions(partitions));
+            let limit = IcebergDataFusionConfig::from_config_or_default(&cfg)
+                .execution
+                .data_file_concurrency_limit;
+            let DataFileConcurrencyLimit::Fixed(per_partition) = limit else {
+                panic!("expected a fixed limit, got {limit}");
+            };
+            assert!(
+                per_partition * partitions >= parallelism,
+                "{partitions} partitions"
+            );
+            assert!(
+                (per_partition - 1) * partitions < parallelism,
+                "{partitions} partitions"
+            );
+        }
+    }
 
     #[test]
     fn storage_factory_constructs() {
@@ -4546,7 +4579,6 @@ mod variant_tests {
     }
 
     /// `iceberg-rust` parses the `variant` type, so such a table loads.
-    /// Reading the column still fails with `FeatureUnsupported`.
     #[test]
     fn iceberg_rust_has_the_variant_type() {
         let variant_field = serde_json::json!({
@@ -4563,8 +4595,8 @@ mod variant_tests {
         );
     }
 
-    /// A table with a VARIANT column opens but cannot be read, so the read must
-    /// fail instead of retrying until the pipeline is stopped.
+    /// A `FeatureUnsupported` read error must fail the read instead of retrying until the
+    /// pipeline is stopped.
     #[test]
     fn a_variant_read_error_is_permanent() {
         let unsupported = || {
@@ -4786,6 +4818,223 @@ mod variant_tests {
             feldera_types::serde_with_context::serde_config::VariantFormat::JsonString
         ));
     }
+
+    /// A shredded VARIANT reads as the same values as its unshredded form, including rows that
+    /// stay in `value` because they do not fit `typed_value`, in the snapshot, distributed and
+    /// follow reads. Before iceberg-rust #3683 such a file was refused.
+    #[test]
+    fn a_shredded_variant_reads_as_its_unshredded_values() {
+        use datafusion::arrow::array::Array;
+        use datafusion::catalog::TableProvider;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::prelude::SessionContext;
+        use futures_util::StreamExt;
+        use iceberg::spec::{
+            DataContentType, DataFileBuilder, DataFileFormat, NestedField, PrimitiveType, Schema,
+            Struct, Type, VariantType,
+        };
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+        use iceberg_datafusion::IcebergTableProvider;
+        use parquet_variant_compute::{shred_variant, VariantArray};
+
+        let mut builder = VariantArrayBuilder::new(3);
+        {
+            let mut object = builder.new_object();
+            object.insert("k", 7i64);
+            object.finish();
+        }
+        {
+            let mut object = builder.new_object();
+            object.insert("k", "text");
+            object.finish();
+        }
+        builder.append_value(42i64);
+        let variants: VariantArray = builder.build();
+        let typed_value =
+            ArrowDataType::Struct(vec![ArrowField::new("k", ArrowDataType::Int64, true)].into());
+        let shredded = ArrayRef::from(shred_variant(&variants, &typed_value).unwrap());
+        let ArrowDataType::Struct(fields) = shredded.data_type() else {
+            panic!("a variant is a struct");
+        };
+        assert!(
+            fields.find("typed_value").is_some(),
+            "the file must be shredded"
+        );
+
+        let decode = |batch: &RecordBatch| {
+            let deserializer = serde_arrow::Deserializer::from_record_batch(batch).unwrap();
+            Vec::<VariantRecord>::deserialize_with_context(
+                deserializer,
+                &iceberg_input_serde_config(),
+            )
+            .unwrap()
+        };
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1i64, 2, 3]));
+        let with_field_id = |field: ArrowField, id: &str| {
+            field.with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                id.to_string(),
+            )]))
+        };
+        let batch_of = |v: ArrayRef| {
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    with_field_id(ArrowField::new("id", ArrowDataType::Int64, false), "1"),
+                    with_field_id(ArrowField::new("v", v.data_type().clone(), true), "2"),
+                ])),
+                vec![ids.clone(), v],
+            )
+            .unwrap()
+        };
+        let variant_type = iceberg::arrow::type_to_arrow_type(&Type::Variant(VariantType)).unwrap();
+        let unshredded =
+            datafusion::arrow::compute::cast(&ArrayRef::from(variants), &variant_type).unwrap();
+        let expected = decode(&batch_of(unshredded));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read = runtime.block_on(async {
+            let catalog = iceberg::memory::MemoryCatalogBuilder::default()
+                .load(
+                    "memory",
+                    [(
+                        iceberg::memory::MEMORY_CATALOG_WAREHOUSE.to_string(),
+                        "memory:///warehouse".to_string(),
+                    )]
+                    .into(),
+                )
+                .await
+                .unwrap();
+            let namespace = NamespaceIdent::new("ns".to_string());
+            catalog
+                .create_namespace(&namespace, Default::default())
+                .await
+                .unwrap();
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "v", Type::Variant(VariantType)).into(),
+                ])
+                .build()
+                .unwrap();
+            let table = catalog
+                .create_table(
+                    &namespace,
+                    TableCreation::builder()
+                        .name("t".to_string())
+                        .schema(schema)
+                        .format_version(iceberg::spec::FormatVersion::V3)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let mut bytes = Vec::new();
+            let batch = batch_of(shredded);
+            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let path = format!("{}/data/shredded.parquet", table.metadata().location());
+            let size = bytes.len() as u64;
+            table
+                .file_io()
+                .new_output(&path)
+                .unwrap()
+                .write(bytes.into())
+                .await
+                .unwrap();
+            let data_file = DataFileBuilder::default()
+                .partition_spec_id(0)
+                .content(DataContentType::Data)
+                .file_path(path.clone())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(size)
+                .record_count(3)
+                .partition(Struct::empty())
+                .build()
+                .unwrap();
+            let tx = Transaction::new(&table);
+            let tx = tx
+                .fast_append()
+                .add_data_files(vec![data_file])
+                .apply(tx)
+                .unwrap();
+            let table = tx.commit(&catalog).await.unwrap();
+
+            // The snapshot read, and one host's share of it in a distributed read.
+            let provider = IcebergTableProvider::from_table(table.clone(), None).unwrap();
+            let share = crate::share::IcebergShareTableProvider::new(
+                "t",
+                table.clone(),
+                table.metadata().current_snapshot_id(),
+                provider.schema(),
+                feldera_types::coordination::InputShard::ALL,
+                crate::share::ShareReporter::new(|_, _| {}),
+            );
+            let ctx = SessionContext::new();
+            ctx.register_table("t", Arc::new(provider)).unwrap();
+            ctx.register_table("share", Arc::new(share)).unwrap();
+            let mut reads = Vec::new();
+            for name in ["t", "share"] {
+                let batches = ctx
+                    .sql(&format!("SELECT id, v FROM {name} ORDER BY id"))
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                reads.push((
+                    name,
+                    datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)
+                        .unwrap(),
+                ));
+            }
+
+            // The follow read of a changed file.
+            let endpoint = super::distributed_tests::endpoint(
+                serde_json::json!({"mode": "follow"}),
+                None,
+                None,
+                Default::default(),
+            );
+            let file = super::FileRead {
+                path,
+                file_format: DataFileFormat::Parquet,
+                file_size_in_bytes: size,
+                record_count: Some(3),
+                partition: Struct::empty(),
+                partition_spec_id: 0,
+                deletion_vector: None,
+                selected_positions: None,
+            };
+            let batches: Vec<RecordBatch> = endpoint
+                .read_changed_files_stream(
+                    &table,
+                    table.metadata().current_schema(),
+                    &[1, 2],
+                    &None,
+                    &[file],
+                    Default::default(),
+                )
+                .unwrap()
+                .map(|batch| batch.unwrap().0)
+                .collect()
+                .await;
+            reads.push((
+                "follow",
+                datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap(),
+            ));
+            reads
+        });
+
+        for (name, read) in read {
+            assert_eq!(read.num_rows(), 3, "{name}");
+            assert_eq!(decode(&read), expected, "{name}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4895,6 +5144,23 @@ mod distributed_tests {
 
     fn endpoint_in_mode(mode: &str, shard: Option<InputShard>) -> IcebergInputEndpointInner {
         endpoint(json!({"mode": mode}), shard, None, Consumer::default())
+    }
+
+    /// The endpoint's datafusion session carries the snapshot read concurrency.
+    #[test]
+    fn endpoint_session_reads_the_host_parallelism() {
+        use iceberg_datafusion::{DataFileConcurrencyLimit, IcebergDataFusionConfig};
+        let endpoint = endpoint_in_mode("snapshot", None);
+        let state = endpoint.datafusion.state();
+        let config = state.config();
+        let limit = IcebergDataFusionConfig::from_config_or_default(config)
+            .execution
+            .data_file_concurrency_limit;
+        let DataFileConcurrencyLimit::Fixed(per_partition) = limit else {
+            panic!("expected a fixed limit, got {limit}");
+        };
+        let parallelism = std::thread::available_parallelism().unwrap().get();
+        assert!(per_partition * config.target_partitions() >= parallelism);
     }
 
     /// A distributed connector rejects the settings that it cannot honor.

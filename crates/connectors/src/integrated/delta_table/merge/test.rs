@@ -230,16 +230,17 @@ pub(super) async fn append_ids_in_row_groups(
         WriterConfig::new(
             schema,
             vec![],
-            Some(
-                WriterProperties::builder()
-                    .set_max_row_group_row_count(Some(rows_per_group))
-                    .build(),
-            ),
-            None,
-            None,
-            Some(rows_per_group),
-            num_indexed_cols,
-            stats_columns,
+            deltalake::datafile::DeltaWriterProperties::default()
+                .with_parquet_properties(
+                    WriterProperties::builder()
+                        .set_max_row_group_row_count(Some(rows_per_group))
+                        .build(),
+                )
+                .with_write_batch_size(rows_per_group)
+                .with_stats_config(deltalake::datafile::WriterStatsConfig::new(
+                    num_indexed_cols,
+                    stats_columns,
+                )),
         ),
     );
     writer.write(&batch).await.unwrap();
@@ -843,7 +844,9 @@ pub(in crate::integrated::delta_table) struct FlakyStore {
     pub(crate) fail_reads: AtomicUsize,
     /// Remaining writes of a deletion vector object to fail.
     pub(crate) fail_writes: AtomicUsize,
-    pub(super) injected: AtomicUsize,
+    /// Remaining delete requests, such as log cleanup's, to fail.
+    pub(crate) fail_deletes: AtomicUsize,
+    pub(crate) injected: AtomicUsize,
     /// Data-file reads wait while this is set; `hung_reads` counts those waiting now.
     pub(crate) hang_reads: std::sync::atomic::AtomicBool,
     pub(crate) hung_reads: AtomicUsize,
@@ -860,6 +863,7 @@ impl FlakyStore {
             inner: Arc::new(object_store::local::LocalFileSystem::new()),
             fail_reads: AtomicUsize::new(fail_reads),
             fail_writes: AtomicUsize::new(fail_writes),
+            fail_deletes: AtomicUsize::new(0),
             injected: AtomicUsize::new(0),
             hang_reads: Default::default(),
             hung_reads: AtomicUsize::new(0),
@@ -980,6 +984,9 @@ impl deltalake::ObjectStore for FlakyStore {
             object_store::Result<object_store::path::Path>,
         >,
     ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        if self.should_fail(&self.fail_deletes) {
+            return futures::StreamExt::boxed(futures::stream::once(async { Err(Self::outage()) }));
+        }
         self.inner.delete_stream(locations)
     }
 
@@ -1447,12 +1454,9 @@ async fn write_row(table: &DeltaTable, id: i64) -> Vec<Action> {
         WriterConfig::new(
             schema,
             vec![],
-            None,
-            None,
-            None,
-            None,
-            num_indexed_cols,
-            stats_columns,
+            deltalake::datafile::DeltaWriterProperties::default().with_stats_config(
+                deltalake::datafile::WriterStatsConfig::new(num_indexed_cols, stats_columns),
+            ),
         ),
     );
     writer.write(&batch).await.unwrap();
@@ -1463,6 +1467,56 @@ async fn write_row(table: &DeltaTable, id: i64) -> Vec<Action> {
         .into_iter()
         .map(Action::Add)
         .collect()
+}
+
+/// A due checkpoint that was written counts as written even when the log cleanup after it
+/// fails: delta-rs then reports no checkpoint.
+#[tokio::test]
+async fn a_failed_log_cleanup_keeps_the_written_checkpoint() {
+    let dir = TempDir::new().unwrap();
+    drop(
+        fixture_table(&dir, &[1, 2], true)
+            .await
+            .set_tbl_properties()
+            .with_properties(HashMap::from([
+                ("delta.checkpointInterval".to_string(), "1".to_string()),
+                (
+                    "delta.logRetentionDuration".to_string(),
+                    "interval 0 seconds".to_string(),
+                ),
+                (
+                    "delta.enableExpiredLogCleanup".to_string(),
+                    "true".to_string(),
+                ),
+            ]))
+            .await
+            .unwrap(),
+    );
+    let store = FlakyStore::new(0, 0);
+    let mut table = table_over(store.clone(), &dir).await;
+    store.fail_deletes.store(1, Ordering::Relaxed);
+
+    let actions = write_row(&table, 3).await;
+    let operation = DeltaOperation::Write {
+        mode: SaveMode::Append,
+        partition_by: None,
+        predicate: None,
+    };
+    let checkpoint = super::commit_actions(&mut table, actions, operation)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.injected.load(Ordering::Relaxed),
+        1,
+        "the log cleanup did not run into the injected failure"
+    );
+    assert_eq!(
+        checkpoint,
+        super::PostCommitHook::Ran {
+            checkpoint_written: true
+        }
+    );
 }
 
 /// A post-commit hook (checkpoint) that fails after the commit is in the log must not fail
@@ -1549,4 +1603,116 @@ async fn a_commit_that_already_landed_is_not_repeated() {
         "the adds were logged twice"
     );
     assert_eq!(live_ids(&stale).await, vec![1, 2, 3]);
+}
+
+/// A log store that presents a table as catalog-managed, as the Unity Catalog store does.
+#[cfg(test)]
+#[derive(Debug)]
+struct CatalogManagedStore(deltalake::logstore::LogStoreRef);
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl deltalake::logstore::LogStore for CatalogManagedStore {
+    fn name(&self) -> String {
+        "CatalogManagedStore".into()
+    }
+
+    async fn read_commit_entry(
+        &self,
+        version: deltalake::kernel::Version,
+    ) -> deltalake::DeltaResult<Option<bytes::Bytes>> {
+        self.0.read_commit_entry(version).await
+    }
+
+    async fn get_latest_version(
+        &self,
+        start_version: deltalake::kernel::Version,
+    ) -> deltalake::DeltaResult<deltalake::kernel::Version> {
+        self.0.get_latest_version(start_version).await
+    }
+
+    fn is_catalog_managed(&self) -> bool {
+        true
+    }
+
+    // Every commit of the fixture is published, so the tail is empty and ends at version 0.
+    async fn catalog_log_tail(
+        &self,
+    ) -> deltalake::DeltaResult<Option<deltalake::logstore::CatalogLogTail>> {
+        Ok(Some(deltalake::logstore::CatalogLogTail {
+            log_tail: Vec::new(),
+            max_version: 0,
+        }))
+    }
+
+    fn object_store(&self) -> Arc<dyn deltalake::ObjectStore> {
+        self.0.object_store()
+    }
+
+    fn root_object_store(&self) -> Arc<dyn deltalake::ObjectStore> {
+        self.0.root_object_store()
+    }
+
+    fn engine(&self) -> Arc<dyn delta_kernel::Engine> {
+        self.0.engine()
+    }
+
+    fn config(&self) -> &deltalake::logstore::LogStoreConfig {
+        self.0.config()
+    }
+}
+
+/// Creates a table at `dir` whose version 0 is catalog-managed, as Databricks creates one.
+#[cfg(test)]
+pub(crate) async fn create_catalog_managed_table(dir: &std::path::Path) {
+    drop(
+        CreateBuilder::new()
+            .with_location(dir.to_str().unwrap())
+            .with_columns(fixture_columns())
+            .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+            .await
+            .unwrap(),
+    );
+    let log = dir.join("_delta_log/00000000000000000000.json");
+    let actions: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut action: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(info) = action.get_mut("commitInfo") {
+                info["inCommitTimestamp"] = info["timestamp"].clone();
+            }
+            if let Some(protocol) = action.get_mut("protocol") {
+                protocol["readerFeatures"] =
+                    serde_json::json!(["deletionVectors", "catalogManaged"]);
+                protocol["writerFeatures"] =
+                    serde_json::json!(["deletionVectors", "catalogManaged", "inCommitTimestamp"]);
+            }
+            if let Some(metadata) = action.get_mut("metaData") {
+                metadata["configuration"]["delta.enableInCommitTimestamps"] = "true".into();
+            }
+            action.to_string()
+        })
+        .collect();
+    std::fs::write(&log, actions.join("\n") + "\n").unwrap();
+}
+
+/// Merge mode refuses a catalog-managed table, as delta-rs did before 821443c7: its
+/// compaction would commit maintenance that the protocol forbids there.
+#[tokio::test]
+async fn merge_refuses_a_catalog_managed_table() {
+    let dir = TempDir::new().unwrap();
+    create_catalog_managed_table(dir.path()).await;
+    let url = deltalake::table::builder::ensure_table_uri(dir.path().to_str().unwrap()).unwrap();
+    let unloaded = deltalake::DeltaTableBuilder::from_url(url)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut table = DeltaTable::new(Arc::new(CatalogManagedStore(unloaded.log_store())));
+    table.load().await.unwrap();
+
+    let error = super::startup::check_table(&table, &fixture_columns())
+        .expect_err("merge mode must refuse a catalog-managed table")
+        .to_string();
+    assert!(error.contains("catalog-managed"), "{error}");
 }

@@ -129,12 +129,32 @@ pub(crate) fn checkpoint_due(table: &DeltaTable, version: u64) -> bool {
     })
 }
 
+/// Whether a due checkpoint for `version` is in the log: delta-rs reports none when only the
+/// log cleanup after it failed.
+pub(crate) async fn checkpoint_written(table: &DeltaTable, version: u64) -> bool {
+    use futures::StreamExt;
+    let log_store = table.log_store();
+    let name = format!("{version:020}.checkpoint");
+    let offset = log_store.log_path().clone().join(name.as_str());
+    // S3, GCS and Azure list from this version; a local disk filters the whole log.
+    log_store
+        .object_store()
+        .list_with_offset(Some(log_store.log_path()), &offset)
+        .any(|meta| {
+            let found =
+                meta.is_ok_and(|m| m.location.filename().is_some_and(|f| f.starts_with(&name)));
+            async move { found }
+        })
+        .await
+}
+
 /// Commit `actions` and advance `table` to the committed version.
 ///
-/// Never trusts delta-rs's conflict checker: since delta-rs#4568 it lets a remove commit over
+/// Never trusts delta-rs's conflict checker: after delta-rs#4568 it let a remove commit over
 /// an `OPTIMIZE` that already removed the same file, which revives the file and duplicates
-/// its rows. A commit lands only on the version it read, or on a newer one when
-/// [`first_stale_remove`] finds nothing it depends on changed.
+/// its rows (fixed upstream in ccaa2782, still guarded here). A commit lands only on the
+/// version it read, or on a newer one when [`first_stale_remove`] finds nothing it depends
+/// on changed.
 pub(crate) async fn commit_actions(
     table: &mut DeltaTable,
     actions: Vec<Action>,
@@ -162,8 +182,23 @@ pub(crate) async fn commit_actions(
                     // duplicate it.
                     Ok(finalized) => {
                         table.state = Some(finalized.snapshot);
-                        PostCommitHook::Ran {
-                            checkpoint_written: finalized.metrics.new_checkpoint_created,
+                        let due = checkpoint_due(table, version);
+                        let written = finalized.metrics.new_checkpoint_created
+                            || (due && checkpoint_written(table, version).await);
+                        // delta-rs only logs a failed checkpoint, so a due one that is missing failed.
+                        if !written && due {
+                            warn!(
+                                "committed Delta table version {version}, but its checkpoint was \
+                                 not written"
+                            );
+                            PostCommitHook::Failed {
+                                version,
+                                checkpoint_due: true,
+                            }
+                        } else {
+                            PostCommitHook::Ran {
+                                checkpoint_written: written,
+                            }
                         }
                     }
                     Err(e) => {

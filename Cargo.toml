@@ -62,9 +62,9 @@ anyhow = "1.0.91"
 apache-avro = "0.18.0"
 arc-swap = "1.5.1"
 arcstr = "1.2.0"
-arrow = "59"
-arrow-json = "59"
-arrow-schema = "59"
+arrow = "60"
+arrow-json = "60"
+arrow-schema = "60"
 ascii_table = "=4.0.2"
 async-channel = "2.3.1"
 # Its default feature set selects ring; aws-lc-rs is the same choice made
@@ -147,39 +147,36 @@ csv = "1.2.2"
 csv-core = "0.1.10"
 data-encoding = "2.9.0"
 dashmap = "6.1.0"
-# TODO: un-ignore `a_spilling_aggregation_does_not_deadlock` once a release
-# carries apache/datafusion#24891.
-datafusion = "55"
+datafusion = "56"
 dbsp = { path = "crates/dbsp", version = "0.396.0" }
 # JSON functions applied to strings.
-datafusion-functions-json = "0.55.4"
+datafusion-functions-json = "0.56.0"
 dbsp_nexmark = { path = "crates/nexmark" }
 deadpool-postgres = "0.14.1"
-# Feldera fork of delta-rs: upstream `main` + 8 commits on branch
+# Feldera fork of delta-rs: upstream `main` + 7 commits on branch
 # `main-feldera`. Keep them when bumping the rev:
 #   - "Disable unsupported feature check.": read tables with reader features
-#     delta-rs does not list. Five upstream tests fail by design.
-#     Test: `delta_table_snapshot_unlisted_reader_feature_test`.
+#     delta-rs does not list. Four upstream tests fail by design.
+#     Test: `snapshot_unlisted_reader_feature_test`.
 #   - "catalog-unity: refresh Unity Catalog S3 credentials before they expire":
 #     long `uc://` pipelines failed with `ExpiredToken` (upstream #4628).
-#   - "resolve column-mapped Uniform/Iceberg columns by Parquet field id":
-#     `mode = 'id'` reads (#6557, #7279).
+#   - "test reading Uniform/Iceberg columns by Parquet field id": upstream now
+#     reads `mode = 'id'` by field id (#6557, #7279); this keeps the test.
 #   - "load deletion vectors without the blocking pool" and its regression
 #     test: a table with many vectors deadlocked Tokio (upstream #4657).
 #     Test: `delta_table_deletion_vector_scan_without_blocking_pool_test`.
-#   - "round-robin pre-split unpartitioned scans": reads a many-file table in
-#     parallel (#2042). `DELTA_SCAN_ROUND_ROBIN=false` turns it off.
 #   - "catalog-unity: add Databricks workload identity federation": `uc://`
 #     reads exchange a Kubernetes service account token for a Databricks token
-#     (`unity_federated_token_file`), with no long-lived secret.
+#     (`unity_federated_token_file`), with no long-lived secret (upstream #5084).
 #   - "public file_skipping_predicate for listing the files a scan reads": a
 #     distributed Delta input lists the files that a single-host scan reads
 #     (#8064).  Test: `test_file_skipping_predicate`.
-# Upstream now, do not reapply: the delta-io/delta-rs#4692 backport.
-deltalake = { git = "https://github.com/feldera/delta-rs.git", rev = "a6c23bab1147cf819daa4497fd65538dca912044" }
-deltalake-catalog-unity = { git = "https://github.com/feldera/delta-rs.git", rev = "a6c23bab1147cf819daa4497fd65538dca912044" }
+# Upstream now, do not reapply: the delta-io/delta-rs#4692 backport and the
+# round-robin scan split (#2042, upstream 25a4c8d2).
+deltalake = { git = "https://github.com/feldera/delta-rs.git", rev = "821443c7011ed32f28243c721951e00b45a20214" }
+deltalake-catalog-unity = { git = "https://github.com/feldera/delta-rs.git", rev = "821443c7011ed32f28243c721951e00b45a20214" }
 
-delta_kernel = { package = "buoyant_kernel", version = "0.28" }
+delta_kernel = { package = "buoyant_kernel", version = "0.30" }
 derive_more = { version = "1.0.0" }
 directories = "6.0"
 dirs = "5.0"
@@ -229,17 +226,17 @@ hex = "0.4.3"
 home = "=0.5.9"
 http = "1.3.1"
 # Feldera fork of iceberg-rust, at upstream `main` with no patches. Main,
-# because delta-rs needs DataFusion 55 and the 0.10 releases use DataFusion 53.
-iceberg = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
-iceberg-catalog-glue = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
-iceberg-catalog-rest = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
-iceberg-catalog-s3tables = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
-iceberg-storage-opendal = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287", features = ["opendal-s3", "opendal-gcs", "opendal-fs", "opendal-memory"] }
+# because delta-rs needs DataFusion 56 and the 0.10 releases use DataFusion 53.
+iceberg = { git = "https://github.com/feldera/iceberg-rust", rev = "6cca8cdec6881d057581bdf9cc21c3ad426c0283" }
+iceberg-catalog-glue = { git = "https://github.com/feldera/iceberg-rust", rev = "6cca8cdec6881d057581bdf9cc21c3ad426c0283" }
+iceberg-catalog-rest = { git = "https://github.com/feldera/iceberg-rust", rev = "6cca8cdec6881d057581bdf9cc21c3ad426c0283" }
+iceberg-catalog-s3tables = { git = "https://github.com/feldera/iceberg-rust", rev = "6cca8cdec6881d057581bdf9cc21c3ad426c0283" }
+iceberg-storage-opendal = { git = "https://github.com/feldera/iceberg-rust", rev = "6cca8cdec6881d057581bdf9cc21c3ad426c0283", features = ["opendal-s3", "opendal-gcs", "opendal-fs", "opendal-memory"] }
 # Fork that pins `iceberg` to the rev above, or its `Table` is a different
 # type from ours. A `[patch]` cannot do this: generated pipeline workspaces do
 # not apply it. TODO: drop it when `iceberg` and `iceberg-datafusion` 0.12 both
 # come from crates.io.
-iceberg-datafusion = { git = "https://github.com/feldera/datafusion-iceberg.git", rev = "6b8cc8e589ce316b07e7183d08fbac37b260999d" }
+iceberg-datafusion = { git = "https://github.com/feldera/datafusion-iceberg.git", rev = "fe5a68146085273fd2350f04f5805964fa23b494" }
 impl-trait-for-tuples = "0.2"
 indexmap = "2.7.1"
 indicatif = "0.17.0-rc.11"
@@ -273,8 +270,8 @@ num-traits = "0.2.19"
 # 0.14 selects aws-lc-rs for request signing where 0.12 used ring.
 object_store = "0.14.1"
 once_cell = "1.20.2"
-# Read errors are classified by their OpenDAL kind; iceberg-rust pins 0.58.
-opendal = { version = "0.58", default-features = false }
+# Read errors are classified by their OpenDAL kind; iceberg-rust pins 0.59.
+opendal = { version = "0.59", default-features = false }
 ordered-float = { version = "4.2.0", features = ["serde"] }
 ouroboros = "0.18.4"
 # Applying a Delta deletion vector to a file that Databricks Photon wrote
@@ -282,14 +279,14 @@ ouroboros = "0.18.4"
 # supports from 59.3.2 on.
 # Tests: `masked_reader_skips_rows_inside_wide_miniblocks` and
 # `masked_reader_skips_rows_inside_bit_packed_wide_miniblocks`.
-# 59.3.3 fixes CVE-2026-125651.
-parquet = "59.3.3"
+# 59.3.3 and later fix CVE-2026-125651.
+parquet = "60.2.0"
 # The Parquet variant binary encoding, used to read and write Delta and
 # Iceberg VARIANT columns. Released from arrow-rs alongside `parquet`, and
 # sharing `arrow` with it, so keep the three on one point release.
-parquet-variant = "59"
-parquet-variant-compute = "59"
-parquet-variant-json = "59"
+parquet-variant = "60"
+parquet-variant-compute = "60"
+parquet-variant-json = "60"
 paste = "1.0.12"
 petgraph = "0.6.0"
 pg-client-config = "0.1.2"
@@ -337,7 +334,7 @@ rmp-serde = "1.3.0"
 rmpv = "1.3.0"
 # Pin `roaring` exactly because the crate only supports the current stable
 # Rust and may start requiring newer compiler features in patch releases.
-roaring = "=0.11.4"
+roaring = "=0.11.5"
 rstest = "0.15"
 s2-sdk = "0.31.10"
 # Make sure this is the same rustls version used by the `tonic` crate.
@@ -353,7 +350,7 @@ schema_registry_converter = { version = "4.2.0", default-features = false }
 semver = "1.0.27"
 serde = "1.0.213"
 serde_dynamo = { version = "4.3.0", features = ["aws-sdk-dynamodb+1"] }
-serde_arrow = { version = "0.15.0", features = ["arrow-59"] }
+serde_arrow = { version = "0.15.1", features = ["arrow-60"] }
 serde_bytes = "0.11.15"
 serde_json = { version = "1.0.132", features = ["arbitrary_precision"] }
 serde_json_path_to_error = "0.1.5"

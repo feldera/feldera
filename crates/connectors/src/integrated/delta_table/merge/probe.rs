@@ -25,11 +25,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result as AnyResult, anyhow};
-use arrow::array::{
-    Array, ArrayRef, AsArray, RecordBatch, TimestampMicrosecondArray, new_null_array,
-};
+use arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
 use arrow::compute::concat;
-use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use arrow::datatypes::DataType;
 use delta_kernel::expressions::Scalar;
 use deltalake::datafusion::common::Column;
 use deltalake::datafusion::physical_optimizer::pruning::PruningStatistics;
@@ -149,7 +147,8 @@ impl LogBounds {
                 let files = log.num_files();
                 (
                     usable(log.min_values(&column), files),
-                    usable(log.max_values(&column), files).map(|max| round_up_ms(&max)),
+                    // delta-rs raises a whole-millisecond timestamp max by 1 ms.
+                    usable(log.max_values(&column), files),
                 )
             };
             bounds.mins.push(min);
@@ -172,26 +171,6 @@ fn usable(array: Option<ArrayRef>, files: usize) -> Option<ArrayRef> {
     );
     // A different length can give a file the bound of a different file.
     (array.len() == files && !decimal).then_some(array)
-}
-
-/// Raise each whole-millisecond timestamp max by 1 ms, as `LogicalFileView::max_values`
-/// does. The log can cut a timestamp to ms, so the true max can be higher.
-fn round_up_ms(array: &ArrayRef) -> ArrayRef {
-    if !matches!(
-        array.data_type(),
-        DataType::Timestamp(TimeUnit::Microsecond, _)
-    ) {
-        return array.clone();
-    }
-    let raised: TimestampMicrosecondArray =
-        array.as_primitive::<TimestampMicrosecondType>().unary(|v| {
-            if v % 1_000 == 0 {
-                v.saturating_add(1_000)
-            } else {
-                v
-            }
-        });
-    Arc::new(raised.with_data_type(array.data_type().clone()))
 }
 
 /// The min or max of a ROW column for all files, read file by file.
@@ -1162,6 +1141,76 @@ mod test {
         assert_bounds_match(&table, &names, &mut usable, "after VACUUM");
         let table = deltalake::open_table(reopen(&table)).await.unwrap();
         assert_bounds_match(&table, &names, &mut usable, "after the final reopen");
+    }
+
+    /// A timestamp max is never below the file's real max, though the log cuts it to whole
+    /// milliseconds: a max too low skips the file, and the key ends up live twice.
+    #[tokio::test]
+    async fn timestamp_max_is_never_below_the_real_max() {
+        use arrow::array::{AsArray, TimestampMicrosecondArray};
+        use arrow::datatypes::TimestampMicrosecondType;
+        use deltalake::kernel::DataType as D;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let dir = TempDir::new().unwrap();
+        let mut table = CreateBuilder::new()
+            .with_location(dir.path().to_str().unwrap())
+            .with_columns(vec![StructField::new("ts", D::TIMESTAMP, true)])
+            .await
+            .unwrap();
+        let schema = table.snapshot().unwrap().snapshot().arrow_schema();
+        // One file after 1970 and one before, each 123 µs past a whole millisecond.
+        for max in [1_700_000_000_000_123i64, -50_000_000 + 123] {
+            let column = TimestampMicrosecondArray::from(vec![max - 1_000_000, max]);
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(column.with_timezone("UTC"))])
+                    .unwrap();
+            table = table.write(vec![batch]).await.unwrap();
+        }
+
+        let relation = Relation {
+            name: SqlIdentifier::new("k", false),
+            fields: vec![Field::new("ts".into(), ColumnType::bigint(true))],
+            materialized: false,
+            properties: Default::default(),
+            primary_key: None,
+        };
+        let encoder = KeyEncoder::new(&relation, &schema).unwrap();
+        let snapshot = table.snapshot().unwrap();
+        let candidates = candidates_from_log(snapshot, &encoder, true, |_| HashMap::new());
+        assert_eq!(candidates.len(), 2);
+        for (candidate, file) in candidates.iter().zip(snapshot.log_data().iter()) {
+            let data = std::fs::File::open(dir.path().join(file.path().as_ref())).unwrap();
+            let batch = ParquetRecordBatchReaderBuilder::try_new(data)
+                .unwrap()
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let real =
+                arrow::compute::max(batch.column(0).as_primitive::<TimestampMicrosecondType>())
+                    .unwrap();
+            // The log alone is too low, so the check below is not vacuous.
+            let stats: serde_json::Value = serde_json::from_str(&file.stats().unwrap()).unwrap();
+            let logged =
+                chrono::DateTime::parse_from_rfc3339(stats["maxValues"]["ts"].as_str().unwrap())
+                    .unwrap()
+                    .timestamp_micros();
+            assert!(
+                logged < real,
+                "{}: logged {logged}, real {real}",
+                file.path()
+            );
+
+            let bound = candidate.max_of(0).expect("ts has a max");
+            let bound = bound.as_primitive::<TimestampMicrosecondType>().value(0);
+            assert!(
+                bound >= real,
+                "{}: max {bound} below the real {real}",
+                file.path()
+            );
+        }
     }
 
     /// Make sure that the new and old bounds are equal. Record the columns that have bounds.

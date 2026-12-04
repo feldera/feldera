@@ -7980,7 +7980,7 @@ fn to_physical_type(data_type: &ArrowDataType) -> ArrowDataType {
                         .as_ref()
                         .clone()
                         .with_data_type(to_physical_type(field.data_type()))
-                        .with_metadata(Default::default()),
+                        .with_metadata(arrow::datatypes::Metadata::new()),
                 )
             };
             let entries = match entries.data_type() {
@@ -9486,9 +9486,9 @@ fn delta_table_deletion_vector_scan_without_blocking_pool_test() {
 /// A reader feature the kernel implements but delta-rs does not list must not
 /// make a table unreadable.
 ///
-/// Delta 3.x stamps `vacuumProtocolCheck` on ordinary tables, and delta-rs
-/// rejects any reader feature it does not list. The fork's `7f8bb445`
-/// downgrades that rejection to a warning.
+/// delta-rs rejects any reader feature it does not list, even one the kernel
+/// reads. `typeWidening` is such a feature; the fork patch downgrades the
+/// rejection to a warning.
 #[engine_test]
 pub fn snapshot_unlisted_reader_feature_test(engine: &dyn PipelineTestEngine) {
     run_async_on(2, async {
@@ -9520,7 +9520,7 @@ pub fn snapshot_unlisted_reader_feature_test(engine: &dyn PipelineTestEngine) {
 
         // Stamped last: delta-rs refuses to write through a protocol it cannot
         // read.
-        stamp_protocol_features(table_dir.path(), &["vacuumProtocolCheck"]);
+        stamp_protocol_features(table_dir.path(), &["typeWidening"]);
 
         let output_file = NamedTempFile::new().unwrap();
         let output_path = output_file.path().display().to_string();

@@ -8,7 +8,7 @@ use crate::integrated::delta_table::merge::flush::MergeWriter;
 use crate::integrated::delta_table::merge::metrics::MergeMetrics;
 use crate::integrated::delta_table::merge::startup;
 use crate::integrated::delta_table::merge::transient;
-use crate::integrated::delta_table::merge::{PostCommitHook, checkpoint_due};
+use crate::integrated::delta_table::merge::{PostCommitHook, checkpoint_due, checkpoint_written};
 use crate::integrated::delta_table::{WriteError, register_storage_handlers, table_error_text};
 use crate::transport::Step;
 use crate::{
@@ -32,6 +32,7 @@ use deltalake::logstore::ObjectStoreRef;
 use feldera_storage::tokio::TOKIO;
 
 use super::bounded_upload::bound_uploads;
+use deltalake::datafile::{DeltaWriterProperties, WriterStatsConfig};
 use deltalake::operations::create::CreateBuilder;
 use deltalake::operations::write::writer::{ArrowWriterOptions, DeltaWriter, WriterConfig};
 use deltalake::protocol::{DeltaOperation, SaveMode};
@@ -208,6 +209,24 @@ fn check_column_mapping(table: &DeltaTable) -> AnyResult<()> {
     }
 }
 
+/// Refuse `checkpointProtection`, as delta-rs did at every commit before 3039c2c5: our log cleanup ignores it.
+pub(super) fn check_checkpoint_protection(table: &DeltaTable) -> AnyResult<()> {
+    let protocol = table.snapshot()?.protocol().clone();
+    if protocol
+        .writer_features()
+        .into_iter()
+        .flatten()
+        .any(|f| f.to_string() == "checkpointProtection")
+    {
+        bail!(
+            "the existing Delta table enables the 'checkpointProtection' writer feature, which \
+             this connector does not support: its log cleanup could delete checkpoints that \
+             the feature protects. Write to a table without this feature."
+        );
+    }
+    Ok(())
+}
+
 struct DeltaTableWriterInner {
     endpoint_id: EndpointId,
     endpoint_name: String,
@@ -320,20 +339,20 @@ pub(super) fn bounded_writer_config(
         .set_compression(Compression::SNAPPY)
         .set_max_row_group_bytes(Some(MAX_ROW_GROUP_BYTES))
         .build();
-    // Serial encoding: delta-rs's parallel default ignores `max_row_group_bytes`
-    // and buffers the whole file, which removes backpressure from a slow store.
+    // Serial encoding: delta-rs's parallel writer buffered whole files and lost backpressure
+    // from a slow store; e1ae584e bounds its row groups, but it is not re-measured.
     let arrow_options = ArrowWriterOptions::new().with_enable_parallel_encoding(false);
     // delta-rs checks the file size once per slice; 8192-row slices overshoot by tens of MiB.
     const WRITE_BATCH_ROWS: usize = 1024;
     WriterConfig::new(
         schema,
         partition_columns,
-        Some(writer_properties),
-        Some(arrow_options),
-        Some(target_file_size),
-        Some(WRITE_BATCH_ROWS),
-        num_indexed_cols,
-        stats_columns,
+        DeltaWriterProperties::default()
+            .with_parquet_properties(writer_properties)
+            .with_arrow_options(arrow_options)
+            .with_target_file_size(Some(target_file_size))
+            .with_write_batch_size(WRITE_BATCH_ROWS)
+            .with_stats_config(WriterStatsConfig::new(num_indexed_cols, stats_columns)),
     )
 }
 
@@ -732,6 +751,33 @@ impl WriterTask {
             inner.config.display_uri(),
         );
 
+        // Overwrite replaces the protocol and removes every file, so check the table it replaces.
+        if save_mode == SaveMode::Overwrite {
+            let url = deltalake::table::builder::ensure_table_uri(&inner.config.uri)?;
+            let existing = open_with_retry(
+                &inner.endpoint_name,
+                &inner.config.uri,
+                inner.config.max_retries,
+                &inner.shutdown,
+                |e| permanent_open_error(e, save_mode),
+                || async {
+                    match deltalake::DeltaTableBuilder::from_url(url.clone())?
+                        .with_storage_options(storage_options.clone())
+                        .load()
+                        .await
+                    {
+                        Ok(table) => Ok(Some(table)),
+                        Err(DeltaTableError::NotATable(_)) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                },
+            )
+            .await?;
+            if let Some(existing) = existing {
+                check_checkpoint_protection(&existing)?;
+            }
+        }
+
         let delta_table = open_with_retry(
             &inner.endpoint_name,
             &inner.config.uri,
@@ -853,6 +899,7 @@ impl WriterTask {
             inner.config.variant_encoding,
         )?;
         check_column_mapping(delta_table)?;
+        check_checkpoint_protection(delta_table)?;
 
         info!(
             "delta_table {}: opened delta table '{}' (current table version {})",
@@ -923,6 +970,7 @@ impl WriterTask {
                     self.current_version()
                 ))
             })?;
+        check_checkpoint_protection(&self.delta_table)?;
 
         // An earlier attempt of this batch may have landed even though it
         // reported an error: the log PUT succeeded and then the post-commit
@@ -1002,8 +1050,19 @@ impl WriterTask {
         match post_commit.await {
             Ok(finalized) => {
                 self.delta_table.state = Some(finalized.snapshot);
-                if finalized.metrics.new_checkpoint_created {
+                let due = checkpoint_due(&self.delta_table, version);
+                if finalized.metrics.new_checkpoint_created
+                    || (due && checkpoint_written(&self.delta_table, version).await)
+                {
                     self.checkpoint_owed = None;
+                } else if due {
+                    // delta-rs only logs a failed checkpoint, so a due one that is missing failed.
+                    let message = checkpoint_failure_message(
+                        version,
+                        "the delta-rs warning logged with it has the cause",
+                    );
+                    warn!("delta_table {}: {message}", &self.inner.endpoint_name);
+                    self.checkpoint_owed = Some(message);
                 } else {
                     self.write_owed_checkpoint().await;
                 }
@@ -1849,6 +1908,7 @@ impl DeltaTableWriter {
                             // A reload can bring in an ALTER TABLE, but the writer's schema and key
                             // encoder are fixed at startup, so recheck what startup required.
                             check_column_mapping(&task.delta_table)
+                                .and_then(|()| check_checkpoint_protection(&task.delta_table))
                                 .and_then(|()| {
                                     merge.check_table(&task.delta_table, &inner.struct_fields)
                                 })
@@ -4451,6 +4511,63 @@ pub mod parallel {
         ));
     }
 
+    /// A due checkpoint that was written keeps the connector healthy when only the log
+    /// cleanup after it fails: delta-rs then reports no checkpoint.
+    #[test]
+    fn a_failed_log_cleanup_after_a_written_checkpoint_is_healthy() {
+        use crate::integrated::delta_table::merge::test::FlakyStore;
+
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let mut endpoint = make_endpoint(1, &table_uri, false);
+        feldera_storage::tokio::TOKIO.block_on(async {
+            deltalake::open_table(url::Url::from_file_path(&table_uri).unwrap())
+                .await
+                .unwrap()
+                .set_tbl_properties()
+                .with_properties(std::collections::HashMap::from([
+                    (
+                        "delta.logRetentionDuration".to_string(),
+                        "interval 0 seconds".to_string(),
+                    ),
+                    (
+                        "delta.enableExpiredLogCleanup".to_string(),
+                        "true".to_string(),
+                    ),
+                ]))
+                .await
+                .unwrap();
+        });
+        let due = checkpoint_due_after_next_commit(&table_uri);
+        let store = FlakyStore::new(0, 0);
+        let url = deltalake::table::builder::ensure_table_uri(&table_uri).unwrap();
+        endpoint.task.delta_table = feldera_storage::tokio::TOKIO.block_on(async {
+            deltalake::DeltaTableBuilder::from_url(url.clone())
+                .unwrap()
+                .with_storage_backend(store.clone(), url)
+                .load()
+                .await
+                .unwrap()
+        });
+        store.fail_deletes.store(1, Ordering::Relaxed);
+
+        feldera_storage::tokio::TOKIO
+            .block_on(endpoint.task.commit(&[], 0))
+            .unwrap();
+
+        assert_eq!(endpoint.task.delta_table.version(), Some(due));
+        assert_eq!(
+            store.injected.load(Ordering::Relaxed),
+            1,
+            "the log cleanup did not run into the injected failure"
+        );
+        assert_eq!(endpoint.task.checkpoint_owed, None);
+        assert!(matches!(
+            endpoint.task.health().status,
+            feldera_types::adapter_stats::ConnectorHealthStatus::Healthy
+        ));
+    }
+
     /// A post-commit hook that fails where no checkpoint is due, here on the
     /// read of the new version, leaves the connector healthy.
     #[test]
@@ -4569,6 +4686,29 @@ pub mod parallel {
             format!("{error:#}").contains("changed while the pipeline was running"),
             "unexpected error: {error:#}"
         );
+    }
+
+    /// Another writer that enables `checkpointProtection` stops merge mode at its next flush.
+    #[engine_test]
+    pub fn merge_stops_when_checkpoint_protection_is_enabled(engine: &dyn ConnectorTestEngine) {
+        let dir = TempDir::new().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut endpoint =
+            make_merge_endpoint_ex(uri, DeltaTableWriteMode::Append, 1 << 20, 3, key_relation());
+        encode_batch(&mut endpoint, &build_insert_batch(engine, &make_records(4)));
+
+        protect_checkpoints(uri);
+
+        endpoint.consumer().batch_start(1, OutputBatchType::Delta);
+        let error = endpoint
+            .encode(build_insert_batch(engine, &[make_record(10)]))
+            .expect_err("checkpointProtection must stop merge mode");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("changed while the pipeline was running"),
+            "{error}"
+        );
+        assert!(error.contains(CHECKPOINT_PROTECTION_REFUSAL), "{error}");
     }
 
     /// A change merge mode does not depend on must not stop it.
@@ -4895,6 +5035,170 @@ pub mod parallel {
             error.contains("columnMapping"),
             "the error must name column mapping, got: {error}"
         );
+    }
+
+    /// The start of the refusal that `check_checkpoint_protection` reports.
+    const CHECKPOINT_PROTECTION_REFUSAL: &str =
+        "the existing Delta table enables the 'checkpointProtection' writer feature";
+
+    /// Commit a protocol action that adds `checkpointProtection` to the table, as another
+    /// writer would, and return the table's version after it.
+    fn protect_checkpoints(table_uri: &str) -> u64 {
+        let log_dir = Path::new(table_uri).join("_delta_log");
+        let next = std::fs::read_dir(&log_dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension() == Some("json".as_ref()))
+            .count();
+        let first = std::fs::read_to_string(log_dir.join("00000000000000000000.json")).unwrap();
+        let mut protocol = first
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|action| action.get("protocol").is_some())
+            .unwrap();
+        protocol["protocol"]["writerFeatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("checkpointProtection"));
+        std::fs::write(
+            log_dir.join(format!("{next:020}.json")),
+            serde_json::to_string(&protocol).unwrap() + "\n",
+        )
+        .unwrap();
+        next as u64
+    }
+
+    #[cfg(test)]
+    fn table_version(table_uri: &str) -> u64 {
+        feldera_storage::tokio::TOKIO.block_on(async {
+            deltalake::open_table(url::Url::from_file_path(table_uri).unwrap())
+                .await
+                .unwrap()
+                .version()
+                .unwrap() as u64
+        })
+    }
+
+    /// Opening a `checkpointProtection` table fails in every mode, as every commit did before
+    /// delta-rs 3039c2c5, and `truncate` fails before it removes anything.
+    #[test]
+    fn opening_a_checkpoint_protected_table_is_refused() {
+        for mode in [DeltaTableWriteMode::Append, DeltaTableWriteMode::Truncate] {
+            let table_dir = TempDir::new().unwrap();
+            let table_uri = table_dir.path().display().to_string();
+            drop(make_endpoint(1, &table_uri, true));
+            let protected = protect_checkpoints(&table_uri);
+
+            let error = try_make_endpoint(1, &table_uri, true, mode.clone(), false, Some(0))
+                .err()
+                .unwrap_or_else(|| panic!("{mode:?} must refuse a checkpoint-protected table"))
+                .to_string();
+            assert!(
+                error.contains(CHECKPOINT_PROTECTION_REFUSAL),
+                "{mode:?}: {error}"
+            );
+            assert_eq!(
+                table_version(&table_uri),
+                protected,
+                "{mode:?} changed the table"
+            );
+        }
+    }
+
+    /// A commit fails once another writer enables `checkpointProtection` while the pipeline runs.
+    #[test]
+    fn commit_after_checkpoint_protection_is_enabled_is_refused() {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let mut endpoint = make_endpoint(1, &table_uri, false);
+        let protected = protect_checkpoints(&table_uri);
+
+        let error = feldera_storage::tokio::TOKIO
+            .block_on(endpoint.task.commit(&[], 0))
+            .expect_err("a commit to a checkpoint-protected table must fail")
+            .to_string();
+        assert!(error.contains(CHECKPOINT_PROTECTION_REFUSAL), "{error}");
+        assert_eq!(table_version(&table_uri), protected);
+    }
+
+    /// delta-rs now writes to an `inCommitTimestamp` table; each commit must carry a
+    /// timestamp that does not go back.
+    #[test]
+    fn commit_to_an_in_commit_timestamp_table_keeps_timestamps_ordered() {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let mut endpoint = make_endpoint(1, &table_uri, false);
+        let log_dir = Path::new(&table_uri).join("_delta_log");
+        let actions = |version: u64| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(log_dir.join(format!("{version:020}.json")))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let first = actions(0);
+        let mut protocol = first
+            .iter()
+            .find(|a| a.get("protocol").is_some())
+            .unwrap()
+            .clone();
+        let mut metadata = first
+            .iter()
+            .find(|a| a.get("metaData").is_some())
+            .unwrap()
+            .clone();
+        let writer = protocol["protocol"]["writerFeatures"]
+            .as_array_mut()
+            .unwrap();
+        writer.push(serde_json::json!("inCommitTimestamp"));
+        let enabled_at = table_version(&table_uri) + 1;
+        let enabled_ts: i64 = 1_700_000_000_000;
+        let config = &mut metadata["metaData"]["configuration"];
+        config["delta.enableInCommitTimestamps"] = "true".into();
+        config["delta.inCommitTimestampEnablementVersion"] = enabled_at.to_string().into();
+        config["delta.inCommitTimestampEnablementTimestamp"] = enabled_ts.to_string().into();
+        let info = serde_json::json!({"commitInfo": {"inCommitTimestamp": enabled_ts, "operation": "SET TBLPROPERTIES"}});
+        std::fs::write(
+            log_dir.join(format!("{enabled_at:020}.json")),
+            [info, protocol, metadata].map(|a| a.to_string()).join("\n") + "\n",
+        )
+        .unwrap();
+
+        feldera_storage::tokio::TOKIO
+            .block_on(endpoint.task.commit(&[], 0))
+            .unwrap();
+
+        let version = table_version(&table_uri);
+        assert_eq!(version, enabled_at + 1);
+        let info = actions(version)
+            .into_iter()
+            .find_map(|a| a.get("commitInfo").cloned())
+            .unwrap();
+        let ts = info["inCommitTimestamp"]
+            .as_i64()
+            .expect("commit has an inCommitTimestamp");
+        assert!(ts > enabled_ts, "{ts} <= {enabled_ts}");
+    }
+
+    /// The merge reclaim pass stops at a table that enables `checkpointProtection`.
+    #[test]
+    fn reclaim_refuses_a_checkpoint_protected_table() {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        drop(make_endpoint(1, &table_uri, true));
+        let protected = protect_checkpoints(&table_uri);
+
+        let error = feldera_storage::tokio::TOKIO
+            .block_on(async {
+                let mut table =
+                    deltalake::open_table(url::Url::from_file_path(&table_uri).unwrap())
+                        .await
+                        .unwrap();
+                super::super::merge::rewrite::reclaim_superseded_rows(&mut table, 1).await
+            })
+            .expect_err("reclaim must refuse a checkpoint-protected table")
+            .to_string();
+        assert!(error.contains(CHECKPOINT_PROTECTION_REFUSAL), "{error}");
+        assert_eq!(table_version(&table_uri), protected);
     }
 
     /// A batch bigger than `TARGET_FILE_SIZE` must land in more than one Parquet

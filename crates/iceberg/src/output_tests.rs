@@ -318,7 +318,7 @@ async fn every_sql_type_is_written_in_the_unit_of_its_iceberg_type() {
     }
     assert_eq!(column("c_uuid").as_fixed_size_binary().value(0), UUID);
     assert_eq!(
-        column("c_varbinary").as_binary::<i64>().value(0),
+        column("c_varbinary").as_binary::<i32>().value(0),
         [0, 1, 255]
     );
     let variant = column("c_variant");
