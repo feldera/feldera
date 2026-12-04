@@ -6,6 +6,7 @@ use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use feldera_types::checkpoint::{CheckpointDependencies, CheckpointMetadata, PSpineBatches};
 use feldera_types::config::{StorageBackendConfig, StorageConfig, StorageOptions};
@@ -459,47 +460,89 @@ pub fn commit_each(files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError>
     Ok(())
 }
 
+/// How many files a [PerFileCommitSet] collects before it makes them durable,
+/// by default.
+pub const COMMIT_GROUP_FILES: usize = 1024;
+
 /// A [CommitSet] for a backend that makes files durable one by one.
 ///
-/// The set keeps each file open until it makes the file durable. A file that
-/// nothing keeps open can lose a write error: the kernel records the error in
-/// the file's inode, and it can evict the inode, so that a later fsync reports
-/// success.
+/// The set keeps each file open until the file is durable. A file that nothing
+/// keeps open can lose a write error: the kernel records the error in the
+/// file's inode, and it can evict the inode, so that a later fsync reports
+/// success. To keep the number of open files bounded, the set makes its files
+/// durable each time it has a group of them.
 pub struct PerFileCommitSet {
     /// The files that are not durable yet.
     pending: Mutex<Vec<Arc<dyn FileCommitter>>>,
 
-    /// Makes the files durable.
+    /// The time spent making files durable. Making a group durable holds this
+    /// lock, so that groups are made durable one at a time: then the total is
+    /// the time that passed, not a sum of times that overlap.
+    sync_time: Mutex<Duration>,
+
+    /// How many files to collect before making them durable.
+    group_files: usize,
+
+    /// Makes a group of files durable.
     sync: SyncFiles,
 }
 
 impl PerFileCommitSet {
-    /// Returns an empty set that makes its files durable with `sync`.
+    /// Returns an empty set that makes its files durable with `sync`, in groups
+    /// of [COMMIT_GROUP_FILES].
     pub fn new(sync: SyncFiles) -> Self {
         Self {
             pending: Mutex::new(Vec::new()),
+            sync_time: Mutex::new(Duration::ZERO),
+            group_files: COMMIT_GROUP_FILES,
             sync,
         }
+    }
+
+    /// Returns this set with groups of `group_files` files.
+    pub fn with_group_files(mut self, group_files: usize) -> Self {
+        self.group_files = group_files;
+        self
     }
 
     /// Returns the number of files that are not durable yet.
     pub fn pending(&self) -> usize {
         self.pending.lock().unwrap().len()
     }
+
+    /// Makes `files` durable and adds the time that took to the total.
+    fn sync_group(&self, files: Vec<Arc<dyn FileCommitter>>) -> Result<(), StorageError> {
+        let mut sync_time = self.sync_time.lock().unwrap();
+        let start = Instant::now();
+        let result = (self.sync)(&files);
+        *sync_time += start.elapsed();
+        result
+    }
 }
 
 impl CommitSet for PerFileCommitSet {
     fn add(&self, file: Arc<dyn FileCommitter>) -> Result<(), StorageError> {
-        self.pending.lock().unwrap().push(file);
-        Ok(())
+        let group = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.push(file);
+            (pending.len() >= self.group_files).then(|| std::mem::take(&mut *pending))
+        };
+        match group {
+            Some(group) => self.sync_group(group),
+            None => Ok(()),
+        }
     }
 
     fn commit(&self) -> Result<(), StorageError> {
-        let files = std::mem::take(&mut *self.pending.lock().unwrap());
-        if files.is_empty() {
-            return Ok(());
+        let rest = std::mem::take(&mut *self.pending.lock().unwrap());
+        if !rest.is_empty() {
+            self.sync_group(rest)?;
         }
-        COMMIT_ALL_LATENCY_MICROSECONDS.record_callback(|| (self.sync)(&files))
+        let sync_time = std::mem::take(&mut *self.sync_time.lock().unwrap());
+        if !sync_time.is_zero() {
+            COMMIT_ALL_LATENCY_MICROSECONDS.record_duration(sync_time);
+        }
+        Ok(())
     }
 }
 
@@ -507,6 +550,7 @@ impl Debug for PerFileCommitSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PerFileCommitSet")
             .field("pending", &self.pending())
+            .field("group_files", &self.group_files)
             .finish()
     }
 }
@@ -550,4 +594,83 @@ pub enum StorageFileType {
 
     /// Something else.
     Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A file that counts its commits, or fails to commit.
+    #[derive(Debug)]
+    struct FakeFile {
+        path: StoragePath,
+        committed: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    impl FakeFile {
+        fn shared(committed: &Arc<AtomicUsize>, fail: bool) -> Arc<dyn FileCommitter> {
+            Arc::new(Self {
+                path: StoragePath::from("fake"),
+                committed: committed.clone(),
+                fail,
+            })
+        }
+    }
+
+    impl FileRw for FakeFile {
+        fn file_id(&self) -> FileId {
+            FileId::new()
+        }
+
+        fn path(&self) -> &StoragePath {
+            &self.path
+        }
+    }
+
+    impl FileCommitter for FakeFile {
+        fn commit(&self) -> Result<(), StorageError> {
+            if self.fail {
+                return Err(StorageError::stdio(ErrorKind::Other, "fsync", "fake"));
+            }
+            self.committed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Threads that share a [PerFileCommitSet] make every file durable once,
+    /// and the set never has a full group pending.
+    #[test]
+    fn per_file_commit_set_from_threads() {
+        const THREADS: usize = 8;
+        const FILES: usize = 1000;
+        let committed = Arc::new(AtomicUsize::new(0));
+        let set = Arc::new(PerFileCommitSet::new(commit_each).with_group_files(7));
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..FILES {
+                        set.add(FakeFile::shared(&committed, false)).unwrap();
+                        assert!(set.pending() < 7);
+                    }
+                });
+            }
+        });
+        set.commit().unwrap();
+        assert_eq!(committed.load(Ordering::Relaxed), THREADS * FILES);
+        assert_eq!(set.pending(), 0);
+    }
+
+    /// A failure to make a file durable is reported by [CommitSet::add] if the
+    /// file is in a full group, and otherwise by [CommitSet::commit].
+    #[test]
+    fn per_file_commit_set_reports_errors() {
+        let committed = Arc::new(AtomicUsize::new(0));
+        let set = PerFileCommitSet::new(commit_each).with_group_files(2);
+        set.add(FakeFile::shared(&committed, true)).unwrap();
+        assert!(set.add(FakeFile::shared(&committed, false)).is_err());
+        set.add(FakeFile::shared(&committed, true)).unwrap();
+        assert!(set.commit().is_err());
+    }
 }
