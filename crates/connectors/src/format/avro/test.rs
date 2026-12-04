@@ -763,6 +763,23 @@ pub fn schema_decode_limits(engine: &dyn ConnectorTestEngine) {
             "recursive type 'R' is not supported",
         ),
         (
+            r#"{"name": "d", "type": {"type": "record", "name": "M", "fields": [{"name": "m", "type": {"type": "map", "values": "M"}}]}}"#,
+            "recursive type 'M' is not supported",
+        ),
+        (
+            r#"{"name": "d", "type": {"type": "record", "name": "N", "namespace": "a.b", "fields": [{"name": "next", "type": ["null", "N"]}]}}"#,
+            "recursive type 'a.b.N' is not supported",
+        ),
+        // An empty namespace takes the enclosing one, in the decoder as in the check.
+        (
+            r#"{"name": "d", "type": {"type": "record", "name": "E", "namespace": "a", "fields": [{"name": "n", "type": {"type": "record", "name": "N", "namespace": "", "fields": [{"name": "next", "type": ["null", "N"]}]}}]}}"#,
+            "recursive type 'a.N' is not supported",
+        ),
+        (
+            r#"{"name": "f", "type": {"type": "fixed", "name": "F", "size": 536870913}}"#,
+            "fixed type 'F' has size 536870913",
+        ),
+        (
             r#"{"name": "f", "type": {"type": "fixed", "name": "F", "size": 1099511627776}}"#,
             "fixed type 'F' has size 1099511627776",
         ),
@@ -780,6 +797,18 @@ pub fn schema_decode_limits(engine: &dyn ConnectorTestEngine) {
             "expected '{expected_error}' in '{error}'"
         );
     }
+
+    // A `fixed` type of exactly the limit is accepted.
+    new_parser(schema(
+        r#"{"name": "f", "type": {"type": "fixed", "name": "F", "size": 536870912}}"#,
+    ))
+    .unwrap();
+
+    // Two records with the same name in different namespaces are different types.
+    new_parser(schema(
+        r#"{"name": "a", "type": {"type": "record", "name": "N", "namespace": "x", "fields": [{"name": "b", "type": {"type": "record", "name": "N", "namespace": "y", "fields": [{"name": "v", "type": "int"}]}}]}}"#,
+    ))
+    .unwrap();
 
     // A named type that appears twice, but not inside itself, is not recursive.
     new_parser(schema(
