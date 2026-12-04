@@ -45,6 +45,7 @@ fn create_indexed_writer(threads: usize, table_uri: &str) -> DeltaTableWriter {
         true,
         true,
         None,
+        Default::default(),
     )
     .unwrap()
 }
