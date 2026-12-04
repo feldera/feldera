@@ -1244,7 +1244,7 @@ impl Controller {
             endpoint_config,
             Some(endpoint),
             initial_statistics,
-            None,
+            Arc::default(),
         )
     }
 
@@ -9255,7 +9255,7 @@ impl ControllerInner {
             resume_info,
             distributed,
             sync,
-            Some(redactor),
+            redactor,
         )
     }
 
@@ -9386,7 +9386,7 @@ impl ControllerInner {
             resume_info,
             None,
             sync,
-            None,
+            Arc::default(),
         )
     }
 
@@ -9401,7 +9401,7 @@ impl ControllerInner {
         resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
         distributed: Option<DistributedInput>,
         sync: Option<FloorSync>,
-        redactor: Option<Arc<SecretRedactor>>,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
         let (seek, initial_statistics) = resume_info.unzip();
 
@@ -9414,7 +9414,6 @@ impl ControllerInner {
 
         debug!("Adding input endpoint '{endpoint_name}'; config: {endpoint_config:?}");
 
-        let redactor = redactor.unwrap_or_default();
         let resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
@@ -9702,7 +9701,7 @@ impl ControllerInner {
             endpoint_config,
             endpoint,
             initial_statistics,
-            Some(redactor),
+            redactor,
         )
     }
 
@@ -9789,9 +9788,8 @@ impl ControllerInner {
         endpoint_config: &OutputEndpointConfig,
         endpoint: Option<Box<dyn OutputEndpoint>>,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
-        redactor: Option<Arc<SecretRedactor>>,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
-        let redactor = redactor.unwrap_or_default();
         let resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
