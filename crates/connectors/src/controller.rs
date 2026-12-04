@@ -31,8 +31,9 @@ use crate::controller::sync::{
 };
 use crate::engine::{
     CheckpointCommitter, CircuitDriver, CircuitFactory, CircuitParams, EngineCircuit,
-    EngineRuntime, JournalMode, JsonProfileChunks, NextOutput, OpenStorageFn, OutputBatch,
-    OutputConnector, OutputSource, PipelineStorage, StepJournal, TransactionCommitMetadata,
+    EngineRuntime, JournalMode, JsonProfileChunks, NextOutput, OpenStorageFn, OpenTransaction,
+    OutputBatch, OutputConnector, OutputSource, PipelineStorage, StepJournal,
+    TransactionCommitMetadata,
 };
 use crate::panic::N_PANICS;
 use crate::server::metrics::{HistogramDiv, LabelStack, MetricsFormatter, MetricsWriter, Value};
@@ -3429,6 +3430,35 @@ fn non_materialized_replay_sources(
     need_backfill_persistent_ids
 }
 
+/// Resumes each input endpoint that an open transaction holds input of just after that input:
+/// at the position after it, which replaces the endpoint's position in the checkpoint that the
+/// controller starts from, with the records that the transaction holds added to the endpoint's
+/// statistics.
+///
+/// # Arguments
+///
+/// * `open` - The open transaction.
+/// * `input_metadata` - The position of each input endpoint, if the controller starts from a
+///   checkpoint.
+/// * `input_statistics` - The statistics of each input endpoint.
+fn resume_open_input(
+    open: &OpenTransaction,
+    input_metadata: &mut Option<HashMap<String, JsonValue>>,
+    input_statistics: &mut HashMap<String, CheckpointInputEndpointMetrics>,
+) {
+    for (name, input) in &open.inputs {
+        if let Some(position) = &input.position {
+            input_metadata
+                .get_or_insert_with(HashMap::new)
+                .insert(name.clone(), position.clone());
+        }
+        input_statistics
+            .entry(name.clone())
+            .or_default()
+            .circuit_input_records += input.records;
+    }
+}
+
 impl CircuitThread {
     /// Circuit thread function: holds the handle to the circuit, calls `step`
     /// on it whenever input data is available, pushes output batches
@@ -3635,6 +3665,72 @@ impl CircuitThread {
         // What the circuit rebuilds, if it is bootstrapping.
         let bootstrap_info = circuit.bootstrap_info();
 
+        // An engine that keeps the progress of its transactions may have resumed the
+        // transaction that was open at the stop, with the input that it holds of each input
+        // endpoint.  Each endpoint resumes after that input, and the transaction is the next
+        // one.  A transaction whose input had ended takes no more input, so it commits now,
+        // before the endpoints start.
+        let (mut input_metadata, mut input_statistics) = (input_metadata, input_statistics);
+        let (mut step, mut transaction_number, mut processed_records) =
+            (step, transaction_number, processed_records);
+        let mut initial_start_time = initial_start_time;
+        let mut resumed_input = BufferSize::empty();
+        let mut committed_state = None;
+        if let Some(open) = circuit.open_transaction() {
+            resume_open_input(&open, &mut input_metadata, &mut input_statistics);
+            if open.input_ended {
+                step += 1;
+                transaction_number += 1;
+                processed_records += open.records();
+                let started = *initial_start_time.get_or_insert_with(Utc::now);
+                let config = PipelineConfig {
+                    global: pipeline_config.global.clone(),
+                    multihost: pipeline_config.multihost.clone(),
+                    name: pipeline_config.name.clone(),
+                    given_name: pipeline_config.given_name.clone(),
+                    storage_config: pipeline_config.storage_config.clone(),
+                    secrets_dir: pipeline_config.secrets_dir.clone(),
+                    inputs: pipeline_config.inputs.clone(),
+                    outputs: pipeline_config.outputs.clone(),
+                    program_ir: None,
+                };
+                let state = Arc::new(Checkpoint {
+                    circuit: None,
+                    step,
+                    config,
+                    processed_records,
+                    transaction_number,
+                    initial_start_time: started,
+                    input_metadata: CheckpointOffsets(input_metadata.clone().unwrap_or_default()),
+                    input_statistics: input_statistics.clone(),
+                    output_statistics: output_statistics.clone(),
+                    input_distribution: input_distribution.clone(),
+                    output_assignment: layout.is_multihost().then(|| output_assignment.clone()),
+                    view_integrals,
+                    runtime_version: Some(runtime_version().to_string()),
+                });
+                let commit = circuit
+                    .takes_commit_state()
+                    .then(|| TransactionCommitMetadata {
+                        state: state.clone(),
+                        repeating_inputs: open
+                            .inputs
+                            .iter()
+                            .filter(|(_, input)| input.repeats)
+                            .map(|(name, _)| name.clone())
+                            .collect(),
+                        skipping_outputs: BTreeSet::new(),
+                    });
+                circuit.transaction(commit)?;
+                committed_state = Some(state);
+            } else {
+                resumed_input = BufferSize {
+                    records: open.records() as usize,
+                    bytes: 0,
+                };
+            }
+        }
+
         // Seek each input endpoint to its initial offset.
         //
         // If we're not restoring from a checkpoint, `input_metadata` will be empty so
@@ -3734,6 +3830,9 @@ impl CircuitThread {
             .feed_replay_early
             .store(feed_replay_early, Ordering::Release);
 
+        // The next step counts the input of the resumed transaction as processed.
+        controller.status.credit_input(resumed_input);
+
         let bootstrapping = circuit.bootstrap_in_progress();
 
         controller.status.set_bootstrap_in_progress(bootstrapping);
@@ -3819,7 +3918,7 @@ impl CircuitThread {
             running_checkpoint: None,
             covered_checkpoint_requests: 0,
             committing_state: None,
-            committed_state: None,
+            committed_state,
             running_checkpoint_sync: None,
             sync_checkpoint_requests: Vec::new(),
             step,

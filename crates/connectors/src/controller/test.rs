@@ -20,8 +20,8 @@ use crate::{
     },
     engine::{
         CheckpointCommitter, CircuitDriver, CircuitFactory, EngineCircuit, EngineMetrics,
-        EngineRuntime, JsonProfileChunks, NextOutput, OutputBatch, OutputConnector, OutputSource,
-        PipelineStorage, TransactionCommitMetadata,
+        EngineRuntime, JsonProfileChunks, NextOutput, OpenInput, OpenTransaction, OutputBatch,
+        OutputConnector, OutputSource, PipelineStorage, TransactionCommitMetadata,
     },
     format::{LineSplitter, SpongeSplitter},
     preprocess::{DecryptionPreprocessorFactory, PassthroughPreprocessorFactory},
@@ -2042,6 +2042,9 @@ struct RecordingDriver {
 
     /// Whether the driver refuses the state that it is handed.
     refuses: bool,
+
+    /// The open transaction that the driver reports.
+    open: Option<OpenTransaction>,
 }
 
 impl RecordingDriver {
@@ -2090,6 +2093,10 @@ impl CircuitDriver for RecordingDriver {
 
     fn takes_commit_state(&self) -> bool {
         self.takes_state
+    }
+
+    fn open_transaction(&self) -> Option<OpenTransaction> {
+        self.open.clone()
     }
 
     fn step(&mut self, max_wait: Duration) -> Result<bool, ControllerError> {
@@ -2288,6 +2295,7 @@ fn start_commit_state_test(
                     calls,
                     takes_state,
                     refuses,
+                    open: None,
                 }),
                 runtime,
                 catalog,
@@ -2308,6 +2316,214 @@ fn start_commit_state_test(
         )
         .unwrap();
     (controller, manual, calls)
+}
+
+/// The input file of the tests of an open transaction, with six records, and the position
+/// after the first three of them, as the file input reports it: the input that the open
+/// transaction holds.
+fn open_transaction_input() -> (NamedTempFile, serde_json::Value) {
+    let file = NamedTempFile::new().unwrap();
+    let lines: Vec<String> = (1..=6).map(|id| format!("{id},true,,foo\n")).collect();
+    file.as_file().write_all(lines.concat().as_bytes()).unwrap();
+    let held: usize = lines[..3].iter().map(String::len).sum();
+    (file, json!({ "offsets": { "start": 0, "end": held } }))
+}
+
+/// Starts a pipeline whose driver is a [`RecordingDriver`] that reports `open`, and whose
+/// input endpoint `file_in` reads the CSV file at `path`.
+///
+/// Returns the controller and the driver's calls.
+fn start_open_transaction_test(
+    engine: &dyn PipelineTestEngine,
+    open: OpenTransaction,
+    path: &Path,
+) -> (Controller, Arc<Mutex<Vec<DriverCall>>>) {
+    init_test_logger();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "min_batch_size_records": 1,
+        "clock_resolution_usecs": null,
+        "inputs": {
+            "file_in": {
+                "stream": "test_input1",
+                "transport": { "name": "file_input", "config": { "path": path } },
+                "format": { "name": "csv" }
+            }
+        }
+    }))
+    .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let recording: CircuitFactory = Box::new({
+        let calls = calls.clone();
+        move |params| {
+            let EngineCircuit {
+                driver,
+                runtime,
+                catalog,
+            } = factory(params)?;
+            Ok(EngineCircuit {
+                driver: Box::new(RecordingDriver {
+                    engine: driver,
+                    calls,
+                    takes_state: true,
+                    refuses: false,
+                    open: Some(open),
+                }),
+                runtime,
+                catalog,
+            })
+        }
+    });
+    let controller = Controller::with_test_config(
+        recording,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    controller.start();
+    (controller, calls)
+}
+
+/// The state of the first commit after which the input endpoint `file_in` of a test of an
+/// open transaction has read all of `file`.
+fn commit_after_the_file(
+    controller: &Controller,
+    calls: &Mutex<Vec<DriverCall>>,
+    file: &NamedTempFile,
+) -> TransactionCommitMetadata {
+    let end = std::fs::metadata(file.path()).unwrap().len();
+    commit_state_where(
+        controller,
+        calls,
+        "the input endpoint read its file",
+        |commit| {
+            commit
+                .state
+                .input_metadata
+                .0
+                .get("file_in")
+                .is_some_and(|seek| seek["offsets"]["end"] == end)
+        },
+    )
+}
+
+/// The position of an input endpoint that an open transaction holds input of replaces the
+/// endpoint's position in the checkpoint that the controller starts from, and the records of
+/// the transaction add to the endpoint's statistics. An endpoint of which the transaction
+/// holds no position keeps the checkpoint's.
+#[test]
+fn an_open_transaction_moves_its_inputs_past_the_checkpoint() {
+    let mut input_metadata = Some(HashMap::from([
+        ("a".to_string(), json!(1)),
+        ("b".to_string(), json!(2)),
+    ]));
+    let mut input_statistics = HashMap::from([(
+        "a".to_string(),
+        super::CheckpointInputEndpointMetrics {
+            circuit_input_records: 10,
+            ..super::CheckpointInputEndpointMetrics::default()
+        },
+    )]);
+    let input = |position, records| OpenInput {
+        position,
+        records,
+        repeats: false,
+    };
+    let open = OpenTransaction {
+        inputs: BTreeMap::from([
+            ("a".to_string(), input(Some(json!(5)), 3)),
+            ("b".to_string(), input(None, 2)),
+        ]),
+        input_ended: false,
+    };
+    super::resume_open_input(&open, &mut input_metadata, &mut input_statistics);
+    assert_eq!(
+        input_metadata,
+        Some(HashMap::from([
+            ("a".to_string(), json!(5)),
+            ("b".to_string(), json!(2)),
+        ]))
+    );
+    assert_eq!(input_statistics["a"].circuit_input_records, 13);
+    assert_eq!(input_statistics["b"].circuit_input_records, 2);
+}
+
+/// An engine resumed a transaction whose input had not ended: the input endpoint resumes after
+/// the input that the transaction holds, the controller's next transaction is the open one,
+/// and it counts that input as processed. The controller commits nothing at the start.
+#[engine_test]
+pub fn an_open_transaction_resumes_its_inputs_after_what_it_holds(engine: &dyn PipelineTestEngine) {
+    let (file, held) = open_transaction_input();
+    let input = OpenInput {
+        position: Some(held),
+        records: 3,
+        repeats: false,
+    };
+    let open = OpenTransaction {
+        inputs: BTreeMap::from([("file_in".to_string(), input)]),
+        input_ended: false,
+    };
+    let (controller, calls) = start_open_transaction_test(engine, open, file.path());
+    let commit = commit_after_the_file(&controller, &calls, &file);
+    // Three records that the transaction holds and three read after them; a reread of the
+    // file would count nine.
+    assert_eq!(commit.state.processed_records, 6);
+    // The first transaction is the open one, with the input that it holds.
+    let first = commit_states(&calls).remove(0);
+    assert_eq!(first.state.transaction_number, 1);
+    assert!(
+        first.state.processed_records >= 3,
+        "{}",
+        first.state.processed_records
+    );
+    controller.stop().unwrap();
+}
+
+/// An engine resumed a transaction whose input had ended: the controller commits it before its
+/// input endpoint starts, with the state that holds the transaction's input, and the endpoint
+/// then resumes after that input.
+#[engine_test]
+pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn PipelineTestEngine) {
+    let (file, held) = open_transaction_input();
+    let input = OpenInput {
+        position: Some(held.clone()),
+        records: 3,
+        repeats: true,
+    };
+    let open = OpenTransaction {
+        inputs: BTreeMap::from([("file_in".to_string(), input)]),
+        input_ended: true,
+    };
+    let (controller, calls) = start_open_transaction_test(engine, open, file.path());
+    {
+        let calls = calls.lock().unwrap();
+        let [DriverCall::Transaction(Some(resumed)), ..] = calls.as_slice() else {
+            panic!("the first call commits the open transaction: {calls:?}");
+        };
+        let state = &resumed.state;
+        assert_eq!(
+            (
+                state.step,
+                state.transaction_number,
+                state.processed_records
+            ),
+            (1, 1, 3)
+        );
+        assert_eq!(state.input_metadata.0.get("file_in"), Some(&held));
+        assert_eq!(state.input_statistics["file_in"].circuit_input_records, 3);
+        assert_eq!(state.config.program_ir, None);
+        assert_eq!(
+            resumed.repeating_inputs,
+            BTreeSet::from(["file_in".to_string()])
+        );
+    }
+    let commit = commit_after_the_file(&controller, &calls, &file);
+    assert_eq!(commit.state.processed_records, 6);
+    assert!(commit.state.transaction_number >= 2);
+    controller.stop().unwrap();
 }
 
 /// The configuration of the input endpoint [`COMMIT_STATE_INPUT`].

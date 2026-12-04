@@ -181,6 +181,15 @@ pub trait CircuitDriver {
         false
     }
 
+    /// The transaction that was open when an earlier process of the pipeline stopped, which
+    /// the engine resumed with the input that the earlier process had made durable; `None`
+    /// if the engine resumed no transaction. The controller asks once, when the circuit is
+    /// built, and resumes each input endpoint just after the input that the transaction holds
+    /// of it. The transaction is the controller's next one.
+    fn open_transaction(&self) -> Option<OpenTransaction> {
+        None
+    }
+
     /// Runs a step of the open transaction. Blocks until the engine makes progress or
     /// `max_wait` passes, and returns whether the transaction committed. An engine may
     /// ignore `max_wait` and block until its step ends.
@@ -276,6 +285,54 @@ pub trait CircuitDriver {
 
     /// Stops the circuit and waits for its threads.
     fn kill(self: Box<Self>) -> Result<(), ControllerError>;
+}
+
+/// The transaction that was open when an earlier process of a pipeline stopped, as an engine
+/// resumed it ([`CircuitDriver::open_transaction`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenTransaction {
+    /// What the transaction holds of the input of each input endpoint that wrote into it, by
+    /// the endpoint's name.
+    pub inputs: BTreeMap<String, OpenInput>,
+
+    /// Whether the transaction's input had ended: its commit had started. The transaction
+    /// takes no more input, so the controller commits it before its input endpoints start.
+    pub input_ended: bool,
+}
+
+impl OpenTransaction {
+    /// Returns the records that the transaction holds of all its input endpoints.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dbsp_connectors::engine::{OpenInput, OpenTransaction};
+    ///
+    /// let mut open = OpenTransaction::default();
+    /// open.inputs.insert("a".into(), OpenInput { records: 2, ..OpenInput::default() });
+    /// open.inputs.insert("b".into(), OpenInput { records: 3, ..OpenInput::default() });
+    /// assert_eq!(open.records(), 5);
+    /// ```
+    pub fn records(&self) -> u64 {
+        self.inputs.values().map(|input| input.records).sum()
+    }
+}
+
+/// What an open transaction holds of the input of one input endpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenInput {
+    /// The position that the endpoint resumes from, just after the last of its rows that the
+    /// transaction holds with a position, as the endpoint reported it (`Resume::Seek`);
+    /// `None` if the transaction holds none of its rows with a position.
+    pub position: Option<serde_json::Value>,
+
+    /// The records of the endpoint that the transaction holds.
+    pub records: u64,
+
+    /// Whether the transaction holds rows of the endpoint after its position, such as the
+    /// rows that the end of the transaction's input took. The endpoint reads them again from
+    /// its position, so they may repeat.
+    pub repeats: bool,
 }
 
 /// What the controller knows when the commit of a transaction starts, for a driver that stores
