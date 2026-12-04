@@ -129,6 +129,7 @@ const config: Config = {
     require.resolve("./src/clientModules/detect-os.ts"),
     require.resolve("./src/clientModules/redoc-follow-active-item.ts"),
     require.resolve("./src/clientModules/redoc-group-tooltips.ts"),
+    require.resolve("./src/clientModules/redoc-field-meta.ts"),
     // Brand fonts, self-hosted: DM Sans for text, Geist Mono for labels and code.
     require.resolve("@fontsource-variable/dm-sans/wght.css"),
     require.resolve("@fontsource-variable/geist-mono/wght.css"),
@@ -175,6 +176,15 @@ const config: Config = {
             colors: { text: { primary: "#605E5A" } }, // --color-surface-600
             sidebar: { backgroundColor: "#FAF9F6", textColor: "#3F3D3A" }, // --color-paper, --color-surface-700
             rightPanel: { backgroundColor: "#0F100E", textColor: "#E9E6DF" }, // --code-bg, --code-text
+            // Schema tables without tree lines, like the old per-endpoint pages.
+            schema: {
+              linesColor: "transparent",
+              defaultDetailsWidth: "60%",
+              typeNameColor: "#73716D", // --color-surface-500
+              requireLabelColor: "#73716D", // --color-surface-500
+              labelsTextSize: "0.75rem",
+            },
+            typography: { code: { color: "#3F3D3A", backgroundColor: "#ECECEA" } }, // --color-surface-700, --color-shell
           },
           options: {
             // The request body schema and the code samples already show the payload.
