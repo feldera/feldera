@@ -158,21 +158,29 @@ or its rows.
 | The server cannot write through this session. An example is a session that a pooler holds on the old primary after a failover (SQLSTATE `25006`). | Opens a new connection and writes the batch again. From the third attempt, waits before each attempt: 1 second, then 1 second more each time, to a maximum of 60 seconds. |
 | The server cancels a statement, cannot get a lock in time, has a deadlock or a serialization failure, has no disk space or memory, or reports a system error or an internal error (SQLSTATE `55P03` and classes `40`, `53`, `57`, `58`, `XX`). | The same. This also applies when the server answers and does not prepare the statements of the connector after a new connection. |
 | A worker fails to write the same batch in `max_retries` + 1 attempts. | Reports an error and drops the batch. Without `max_retries`, the connector writes the batch again until it succeeds. |
-| The server rejects the credentials, or the database does not exist. | Reports an error and drops the batch. |
-| The server rejects a statement, for example because of a constraint. | Reports an error and drops the batch. A new connection cannot correct this failure. |
+| The server rejects the login at pipeline start. Examples include invalid credentials, a missing database, or a role without access. | The pipeline fails to start and reports the cause. |
+| The server rejects the login after the pipeline starts. | The connector waits for access and reports itself as unhealthy with the cause. |
+| The server rejects a statement, for example because of a constraint. Or, after a new connection, the server does not prepare the statements of the connector for a cause that cannot go away, for example because the table changed. | Reports an error and drops the batch. A new connection cannot correct this failure. |
 
 The wait for a connection has no limit. A failed login or a failed `BEGIN`
 uses no attempt. After a transaction starts, a temporary failure during a write
 or commit uses one attempt. A temporary prepare error after a reconnect also
 uses one attempt if the server keeps the session open.
 
+If the server rejects a login, restore access for the role on the server. If
+the credentials changed, restart the pipeline. It reads its secrets at startup.
+After a restart, the pipeline writes the rows of the batch in progress again
+only if it resumes from a checkpoint or reads that input again. In `cdc` mode,
+it can then write the same batch twice. If a TLS certificate or key file
+changed or disappeared, restore the file.
+
 While a thread cannot write, the connector reports itself as unhealthy in its
 [status](/api/get-output-status), with the cause. When it drops a batch, it
 stays unhealthy and gives the error. It reports itself as healthy again when
 a batch commits.
 
-This section applies to a pipeline that runs. A pipeline that starts while the
-server or the pooler is not available fails at start.
+A pipeline that starts while the server or the pooler is unavailable fails at
+startup.
 
 Some of the server-side errors come back each time. Examples are a statement
 that is always slower than the statement timeout of the server, and a role

@@ -34,7 +34,10 @@ Source edition can be found on github.
 - The PostgreSQL output connector has a new option, `max_retries`. By
   default, the connector now writes a batch again until it succeeds, for each
   failure that can go away, and reports itself as unhealthy in the meantime.
-  Before, it dropped the batch after 10 attempts. A failure that comes back
+  Before, it dropped the batch after 10 attempts. This includes a login that
+  the server rejects after the pipeline started, for example after a password
+  change: the connector now waits for access, where before it dropped each
+  batch. A failure that comes back
   each time, such as a role that is configured as read-only, now stops the
   output of the connector until the cause is corrected. Its output buffer
   then fills, and the whole pipeline stops taking input, so its other output
