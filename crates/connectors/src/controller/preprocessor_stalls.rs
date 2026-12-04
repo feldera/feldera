@@ -250,8 +250,14 @@ mod test {
         .unwrap();
         let watchdog =
             PreprocessorWatchdog::new(&config.connector_config.preprocessor.as_ref().unwrap()[0]);
-        let endpoint =
-            InputEndpointStatus::new("test_input", config, None, None, Some(watchdog.clone()));
+        let endpoint = InputEndpointStatus::new(
+            "test_input",
+            config,
+            None,
+            None,
+            Some(watchdog.clone()),
+            Arc::default(),
+        );
         (watchdog, [(0, endpoint)].into())
     }
 

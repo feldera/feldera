@@ -9851,6 +9851,7 @@ fn test_external_controller_status_serialization() {
             None,
             None,
             None,
+            Arc::default(),
         );
         kafka_endpoint
             .metrics
@@ -9908,6 +9909,7 @@ fn test_external_controller_status_serialization() {
             None,
             None,
             None,
+            Arc::default(),
         );
         file_endpoint
             .metrics
@@ -9955,7 +9957,14 @@ fn test_external_controller_status_serialization() {
             }
         }))
         .unwrap();
-        status.add_output(&0, "http_output", &output_config, None, true);
+        status.add_output(
+            &0,
+            "http_output",
+            &output_config,
+            None,
+            true,
+            Arc::default(),
+        );
 
         // Set output metrics
         if let Some(output) = status.output_status().get(&0) {
@@ -10286,6 +10295,7 @@ fn test_custom_connector_metrics_prometheus_output() {
         None,
         None,
         None,
+        Arc::default(),
     );
     status.inputs.write().insert(0, endpoint);
 
@@ -10372,7 +10382,14 @@ fn test_custom_output_connector_metrics_prometheus_output() {
         "format": { "name": "json", "config": {} }
     }))
     .unwrap();
-    status.add_output(&0, "mock_output", &output_config, None, true);
+    status.add_output(
+        &0,
+        "mock_output",
+        &output_config,
+        None,
+        true,
+        Arc::default(),
+    );
     status.set_output_custom_metrics(0, Arc::new(MockMetrics));
 
     let mut writer = MetricsWriter::<PrometheusFormatter>::new();
@@ -10458,6 +10475,7 @@ fn test_custom_connector_metrics_prometheus_grouping() {
             None,
             None,
             None,
+            Arc::default(),
         );
         status.inputs.write().insert(id, endpoint);
         status.set_input_custom_metrics(id, Arc::new(MockMetrics));
@@ -11484,7 +11502,7 @@ mod queue_limit_tests {
             config["max_queued_bytes"] = json!(bytes);
         }
         let config: InputEndpointConfig = serde_json::from_value(config).unwrap();
-        InputEndpointStatus::new("test_endpoint", config, None, None, None)
+        InputEndpointStatus::new("test_endpoint", config, None, None, None, Arc::default())
     }
 
     fn make_status_with_endpoint(
@@ -12379,11 +12397,18 @@ fn test_output_progress_counter_waits_for_owed_output() {
 
     // A caught-up endpoint handles only future output, so it adopts the pipeline's
     // progress right away.
-    status.add_output(&0, "caught_up", &output_config, None, true);
+    status.add_output(&0, "caught_up", &output_config, None, true, Arc::default());
     assert_eq!(processed(0), RESTORED_RECORDS);
 
     // An endpoint still owed output starts from zero.
-    status.add_output(&1, "owed_output", &output_config, None, false);
+    status.add_output(
+        &1,
+        "owed_output",
+        &output_config,
+        None,
+        false,
+        Arc::default(),
+    );
     assert_eq!(processed(1), 0);
 
     // Starting behind must not drag `total_completed_records` backwards. The
@@ -12448,7 +12473,7 @@ fn test_one_oversized_output_batch_does_not_fill_the_queue() {
             "enable_output_buffer": buffered,
         }))
         .unwrap();
-        status.add_output(&id, name, &output_config, None, true);
+        status.add_output(&id, name, &output_config, None, true, Arc::default());
     }
 
     let parker = Parker::new();
@@ -12541,7 +12566,7 @@ fn test_output_dequeue_under_the_limit_wakes_the_circuit() {
             "enable_output_buffer": buffered,
         }))
         .unwrap();
-        status.add_output(&id, name, &output_config, None, true);
+        status.add_output(&id, name, &output_config, None, true, Arc::default());
     }
 
     let parker = Parker::new();
@@ -12615,8 +12640,8 @@ fn test_removing_a_lagging_output_endpoint_republishes_completion() {
 
     // Two `/egress` streams of the same view: one client reads, the other walks
     // away.
-    status.add_output(&0, "reader", &output_config, None, true);
-    status.add_output(&1, "abandoned", &output_config, None, true);
+    status.add_output(&0, "reader", &output_config, None, true, Arc::default());
+    status.add_output(&1, "abandoned", &output_config, None, true, Arc::default());
 
     // The circuit initiates and evaluates one step, and its output is queued for
     // both endpoints.
@@ -12712,7 +12737,7 @@ fn test_output_endpoint_reports_totals_at_the_checkpoint() {
 
     let status = test_controller_status("test_checkpoint_output_stats");
     let output_config = test_output_config();
-    status.add_output(&0, "out", &output_config, None, true);
+    status.add_output(&0, "out", &output_config, None, true, Arc::default());
 
     let parker = Parker::new();
     let unparker = parker.unparker().clone();
@@ -12788,7 +12813,7 @@ fn test_idle_output_endpoint_reports_at_once() {
 
     let status = test_controller_status("test_checkpoint_idle_endpoint");
     let output_config = test_output_config();
-    status.add_output(&0, "out", &output_config, None, true);
+    status.add_output(&0, "out", &output_config, None, true, Arc::default());
 
     let parker = Parker::new();
     let unparker = parker.unparker().clone();
@@ -12823,7 +12848,7 @@ fn test_removed_output_endpoint_reports_nothing() {
 
     let status = test_controller_status("test_checkpoint_removed_endpoint");
     let output_config = test_output_config();
-    status.add_output(&0, "out", &output_config, None, true);
+    status.add_output(&0, "out", &output_config, None, true, Arc::default());
 
     // The endpoint is still holding the batch when the checkpoint starts.
     status.enqueue_batch(0, RECORDS);
@@ -12858,7 +12883,7 @@ fn test_output_endpoint_reports_totals_under_concurrency() {
 
     for round in 0..ROUNDS {
         let status = Arc::new(test_controller_status("test_checkpoint_concurrency"));
-        status.add_output(&0, "out", &test_output_config(), None, true);
+        status.add_output(&0, "out", &test_output_config(), None, true, Arc::default());
 
         let (sender, receiver) = channel();
         // Stands in for the circuit thread. The thread that produces output is
@@ -13498,7 +13523,7 @@ fn test_removing_last_output_endpoint_mid_step_keeps_the_frontier() {
     let unparker = parker.unparker().clone();
 
     // A `/egress` stream is the only output endpoint of this pipeline.
-    status.add_output(&0, "egress", &output_config, None, true);
+    status.add_output(&0, "egress", &output_config, None, true, Arc::default());
 
     // Step 0: initiated, evaluated, and delivered by the endpoint.
     status
@@ -13554,7 +13579,7 @@ fn test_removing_last_output_endpoint_mid_transaction_keeps_the_frontier() {
     let status = test_controller_status("test_remove_last_output_mid_transaction");
     let output_config = test_output_config();
 
-    status.add_output(&0, "egress", &output_config, None, true);
+    status.add_output(&0, "egress", &output_config, None, true, Arc::default());
 
     // One step ingests 10 records inside an open transaction: processed by the
     // circuit, not committed, so nothing is published.
@@ -13623,7 +13648,7 @@ fn test_caught_up_output_endpoint_does_not_hold_back_the_frontier() {
     };
 
     // A configured connector that is slow to deliver.
-    status.add_output(&0, "slow", &output_config, None, true);
+    status.add_output(&0, "slow", &output_config, None, true, Arc::default());
 
     // The circuit commits one step, which the slow connector has not delivered.
     status
@@ -13640,7 +13665,7 @@ fn test_caught_up_output_endpoint_does_not_hold_back_the_frontier() {
     assert_eq!(status.global_metrics.total_completed_steps(), 0);
 
     // Someone opens an `/egress` stream on the same pipeline.
-    status.add_output(&1, "egress", &output_config, None, true);
+    status.add_output(&1, "egress", &output_config, None, true, Arc::default());
 
     // The slow connector delivers the step it owed.
     status.output_batch(0, Some(step), 10, &unparker);
@@ -13666,7 +13691,7 @@ fn test_committed_is_neither_the_processed_count_nor_the_frontier() {
     let output_config = test_output_config();
 
     // One step commits 10 records, and a connector that never delivers holds the frontier at 0.
-    status.add_output(&0, "lagging", &output_config, None, true);
+    status.add_output(&0, "lagging", &output_config, None, true, Arc::default());
     status
         .global_metrics
         .total_initiated_steps
@@ -13827,7 +13852,14 @@ fn controller_with_probe(
     .unwrap();
     controller.inner.status.inputs.write().insert(
         0,
-        super::stats::InputEndpointStatus::new("test_input", input_config, None, None, None),
+        super::stats::InputEndpointStatus::new(
+            "test_input",
+            input_config,
+            None,
+            None,
+            None,
+            Arc::default(),
+        ),
     );
     let probe = super::InputProbe {
         endpoint_id: 0,
@@ -14021,7 +14053,14 @@ pub fn a_synchronized_reader_pauses_on_held_records_and_resumes(engine: &dyn Pip
     .unwrap();
     controller.inner.status.inputs.write().insert(
         0,
-        super::stats::InputEndpointStatus::new("test_input", input_config, None, None, None),
+        super::stats::InputEndpointStatus::new(
+            "test_input",
+            input_config,
+            None,
+            None,
+            None,
+            Arc::default(),
+        ),
     );
     probe.sync = Some(super::FloorSync::Coordinated);
     let queue = Arc::new(InputQueue::new(Box::new(probe)).synchronized());
