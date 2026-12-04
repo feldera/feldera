@@ -55,11 +55,14 @@ curl -X POST \
   -d '{"set_extra_columns": {"batch_label": "2026-01-17-morning", "loaded_by": "nightly-job"}}'
 ```
 
-The command names a subset of `extra_columns`; a name outside that list is
-rejected, and the error lists the permitted names. Every row the connector
-writes from then on carries the values in effect at the time, until a later
-command changes them. A `null` value writes SQL NULL. The response echoes the
-values of every extra column set so far.
+The command can set any subset of `extra_columns`. If it names an unknown
+column, the error lists the permitted names. A `null` value writes SQL NULL.
+The response echoes the values of every extra column set so far.
+
+The connector reads the extra column values once when it starts encoding a
+batch. All writer threads use those values, even if they write or retry their
+part after another `set_extra_columns` command. The new values apply to
+batches that start encoding after the command.
 
 Values set this way are not part of the pipeline's checkpointed state, so a
 pipeline that restarts writes NULL into these columns until the command is
@@ -183,22 +186,23 @@ A [completion token](/connectors/completion-tokens) is `complete` also when
 the connector dropped a batch. Check the status of the connector to find a
 dropped batch.
 
-The threads of a connector wait for each other at the start and at the end
-of a batch, each with its transaction open. This has two consequences:
+Each writer thread commits as soon as it finishes its part of the batch.
+A batch with several writers has never been atomic. A reader can see part
+of the batch for longer when one thread finishes before the others.
 
-- Behind a connection pooler in transaction mode, each open transaction
-  holds a server connection of the pool. If the pool has fewer server
-  connections than the threads that use it, the threads that cannot get one
-  wait until the pooler stops them (in PgBouncer, after `query_wait_timeout`,
-  120 seconds by default), and then write their part again. This occurs on
-  each batch. Make sure that the pool size is at least the sum of `threads` of
-  all the connectors that use the pool.
-- If the table has a constraint other than the key of the view, such as a
-  second unique index, a foreign key, or a trigger, one thread can wait for a
-  row lock that another thread holds, while that thread waits for the end of
-  the batch. PostgreSQL does not detect this as a deadlock. Set
-  `lock_timeout` or `statement_timeout` for the role of the connector to stop
-  such a wait. Then the connector writes the part of the batch again.
+- With a pooler in transaction mode, a thread holds a server connection
+  from the start of its own transaction until it commits or rolls back.
+  A pool with fewer connections than writer threads can process a batch
+  as connections become free. With PgBouncer, size the pool so that each
+  waiting thread gets a connection before `query_wait_timeout` expires.
+  The connector uses named prepared statements. In transaction mode, set
+  PgBouncer's [`max_prepared_statements`](https://www.pgbouncer.org/config.html#max_prepared_statements)
+  to a value greater than zero.
+- If a constraint or trigger makes two threads lock the same row, the
+  thread that holds the lock can commit. The waiting thread can then
+  continue. Set `lock_timeout` to limit waits for other transactions that
+  hold locks for a long time. Set `statement_timeout` to limit the time
+  a statement can run.
 
 In CDC mode, when a commit fails because the connection drops, the connector
 cannot know whether PostgreSQL applied the commit. It writes the batch again,

@@ -31,6 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
+use tokio::sync::Semaphore;
 
 /// The table that most cases write: a column of each type that the Postgres output connector
 /// writes, with the index [`key_relation`] on `bigint_`.
@@ -1568,7 +1569,8 @@ fn terminate_batch_backends(client: &mut postgres::Client, table: &str) -> bool 
 /// Polls for up to eight seconds until it terminates a backend of the connector
 /// writing to `table` inside a batch transaction.
 fn poll_and_terminate_batch_backends(client: &mut postgres::Client, table: &str) -> bool {
-    for _ in 0..40_000 {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
         if terminate_batch_backends(client, table) {
             return true;
         }
@@ -1688,10 +1690,13 @@ fn pg_reconnect_test(engine: &dyn PipelineTestEngine, name: &str, threads: usize
 }
 
 /// What a [`FaultyPooler`] does to the sessions of the connector.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolerFault {
     /// Pass each message to the server.
     None,
+    /// A pool of one server connection in transaction mode: a transaction
+    /// holds the connection until it ends, and the next `START TRANSACTION`
+    /// waits for it.
+    OneServerConnection(Arc<Semaphore>),
     /// The pooler cannot log in to the server. It lets a client log in, and
     /// ends the session at the first message that needs a server. PgBouncer
     /// does this for `server_login_retry` seconds after a login to the server
@@ -1706,12 +1711,6 @@ enum PoolerFault {
     /// the idle-in-transaction timeout (SQLSTATE 25P03). This fault ends one
     /// session and then clears itself.
     SessionTimeout,
-    /// The pooler loses the server while the session with this number is
-    /// idle. The first session of the proxy has number 0. The pooler ends
-    /// that session at the start of its next transaction. After that, it lets
-    /// a client log in and fails each statement to prepare, as for
-    /// `ServerDown`.
-    IdleSessionDown(usize),
     /// The session that runs the next statement is on a server that became
     /// read-only, as the old primary is after a failover. The server rejects
     /// each statement of that session and the session stays open. This fault
@@ -1738,8 +1737,6 @@ enum PoolerFault {
 
 /// The state of one session of a [`FaultyPooler`].
 struct PoolerSession {
-    /// The number of the session, in the order of the logins.
-    number: usize,
     /// How many prepared statements the session has run (Bind messages).
     statements: usize,
     /// Set when `PoolerFault::ReadOnlySession` selects this session.
@@ -1752,6 +1749,8 @@ const POOLER_ERROR_FIELDS: [u8; 3] = *b"SCM";
 
 #[derive(Default)]
 struct PoolerCounts {
+    /// Transactions that the workers tried to start.
+    starts: AtomicUsize,
     /// Sessions ended at the start of a transaction.
     transactions: AtomicUsize,
     /// Sessions ended at a statement to prepare.
@@ -1806,12 +1805,12 @@ impl FaultyPooler {
 
         let (session_fault, session_counts) = (fault.clone(), counts.clone());
         std::thread::spawn(move || {
-            for (number, client) in listener.incoming().enumerate() {
+            for client in listener.incoming() {
                 let (Ok(client), Ok(server)) = (client, TcpStream::connect(&server)) else {
                     continue;
                 };
                 let (fault, counts) = (session_fault.clone(), session_counts.clone());
-                std::thread::spawn(move || Self::session(number, client, server, &fault, &counts));
+                std::thread::spawn(move || Self::session(client, server, &fault, &counts));
             }
         });
 
@@ -1830,7 +1829,6 @@ impl FaultyPooler {
     /// they come, and reads the messages of the client one by one, to fail the
     /// session at the message that the fault selects.
     fn session(
-        number: usize,
         mut client: TcpStream,
         mut server: TcpStream,
         fault: &Mutex<PoolerFault>,
@@ -1845,7 +1843,6 @@ impl FaultyPooler {
 
         // An error here is one of the two sides closing the session.
         let session = PoolerSession {
-            number,
             statements: 0,
             read_only: false,
         };
@@ -1888,6 +1885,8 @@ impl FaultyPooler {
             }
         }
 
+        let mut transaction_permit = None;
+
         // Each later message is a type, a length that includes itself, and a body.
         loop {
             let mut header = [0u8; 5];
@@ -1918,7 +1917,10 @@ impl FaultyPooler {
                 continue;
             }
 
-            if let Some(error) = Self::fail(header[0], &body, fault, counts, &mut session) {
+            let starts_transaction = header[0] == b'Q' && body.starts_with(b"START TRANSACTION");
+            if let Some(error) =
+                Self::fail(header[0], starts_transaction, fault, counts, &mut session)
+            {
                 // The session ends here, and the server rolls back what it held.
                 client.write_all(&Self::error_response(&error))?;
 
@@ -1949,8 +1951,22 @@ impl FaultyPooler {
                 return Ok(());
             }
 
+            if starts_transaction {
+                let slot = match &*fault.lock().unwrap() {
+                    PoolerFault::OneServerConnection(slot) => Some(slot.clone()),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    // Closing the semaphore lets a held START pass during test cleanup.
+                    transaction_permit = futures::executor::block_on(slot.acquire_owned()).ok();
+                }
+            }
+
             server.write_all(&header)?;
             server.write_all(&body)?;
+            if header[0] == b'Q' && matches!(body.as_slice(), b"COMMIT\0" | b"ROLLBACK\0") {
+                drop(transaction_permit.take());
+            }
         }
     }
 
@@ -2018,7 +2034,7 @@ impl FaultyPooler {
     /// selects the message. The error is a list of fields and their values.
     fn fail(
         message_type: u8,
-        body: &[u8],
+        starts_transaction: bool,
         fault: &Mutex<PoolerFault>,
         counts: &PoolerCounts,
         session: &mut PoolerSession,
@@ -2040,8 +2056,9 @@ impl FaultyPooler {
         if message_type == b'B' {
             session.statements += 1;
         }
-        // A simple query. The connector sends one to start a transaction.
-        let starts_transaction = message_type == b'Q' && body.starts_with(b"START TRANSACTION");
+        if starts_transaction {
+            counts.starts.fetch_add(1, Ordering::Relaxed);
+        }
 
         let mut fault = fault.lock().unwrap();
         match (&mut *fault, message_type) {
@@ -2076,19 +2093,12 @@ impl FaultyPooler {
             }
             _ => (),
         }
-        let (count, error) = match (*fault, message_type) {
+        let (count, error) = match (&*fault, message_type) {
             (PoolerFault::ServerDown, b'Q') if starts_transaction => {
                 (&counts.transactions, SERVER_DOWN)
             }
-            (PoolerFault::IdleSessionDown(number), b'Q')
-                if starts_transaction && number == session.number =>
-            {
-                (&counts.transactions, SERVER_DOWN)
-            }
             // Parse: the connector prepares its statements after it logs in.
-            (PoolerFault::ServerDown | PoolerFault::IdleSessionDown(_), b'P') => {
-                (&counts.prepares, SERVER_DOWN)
-            }
+            (PoolerFault::ServerDown, b'P') => (&counts.prepares, SERVER_DOWN),
             (PoolerFault::ServerCrash, b'B') if session.statements == 2 => {
                 *fault = PoolerFault::None;
                 (&counts.statements, SERVER_CRASH)
@@ -2281,8 +2291,15 @@ impl PoolerTest {
         wait(|| self.batch_processed(), 180_000)
             .expect("timeout: connector did not finish handling the input");
 
+        assert!(
+            self.saw_error(error, None),
+            "the connector did not see the error {error:?} of the pooler"
+        );
+        self.assert_committed_rows();
+    }
+
+    fn assert_committed_rows(self) {
         let (transmitted, _bytes) = pg_transmitted_totals(&self.controller);
-        let saw_pooler_error = self.saw_error(error, None);
         let fatal_error = {
             let status = self.controller.status();
             let outputs = status.output_status();
@@ -2293,14 +2310,6 @@ impl PoolerTest {
                 .fatal_error()
         };
         let _ = self.controller.stop();
-
-        // The pooler closes the session after its error. A connector that
-        // sees only the closed session retried before the fix too.
-        assert!(
-            saw_pooler_error,
-            "the connector did not see the error {error:?} of the pooler, so this \
-             test proves nothing"
-        );
 
         let records = self.records as u64;
         assert_eq!(
@@ -2360,6 +2369,7 @@ pub fn pooler_without_a_server_does_not_lose_the_batch(engine: &dyn PipelineTest
         test.saw_error("E08P01", Some("pg_batch_start")),
         "the connector did not report the transaction that the pooler did not start"
     );
+    assert!(test.saw_error("worker-thread-0", Some("pg_batch_start")));
 
     test.assert_batch_arrived("E08P01");
 }
@@ -2416,32 +2426,51 @@ pub fn fatal_server_error_does_not_lose_the_batch(engine: &dyn PipelineTestEngin
     test.assert_batch_arrived("E25P03");
 }
 
-/// A writer thread that has no rows in a batch does not fail the batch, and
-/// does not hold it, when the thread loses its session.
-///
-/// With two threads and one row, one thread writes the row and the other has
-/// nothing to write. The pooler ends the session of the thread with no rows
-/// and then fails each new login. That thread waited for a new connection
-/// with no limit, so the batch did not end, although the row was in the
-/// table.
+/// A writer thread that has no rows in a batch opens no transaction, so it
+/// holds no server connection of a pool.
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
-pub fn idle_worker_without_a_session_does_not_hold_the_batch(engine: &dyn PipelineTestEngine) {
+pub fn idle_worker_opens_no_transaction(engine: &dyn PipelineTestEngine) {
     let test = PoolerTest::with_threads(engine, "test_pg_pooler_idle_worker", 1, 2);
-
-    // The threads log in one after the other, so session 0 is the session of
-    // the first thread. The row is in the part of the second thread.
-    test.pooler.set_fault(PoolerFault::IdleSessionDown(0));
     test.controller.start();
 
     wait(|| test.batch_processed(), 60_000)
         .expect("timeout: the thread with no rows holds the batch");
     assert_eq!(
-        test.pooler.counts.transactions.load(Ordering::Relaxed),
+        test.pooler.counts.starts.load(Ordering::Relaxed),
         1,
-        "the pooler never ended the session of the idle thread, so this test proves nothing"
+        "only the worker with a row should start a transaction"
     );
+    test.assert_committed_rows();
+}
 
-    test.assert_batch_arrived("E08P01");
+/// Two writer threads behind a pool of one server connection finish the
+/// batch: no thread waits for the other while it holds a transaction.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn two_workers_share_one_server_connection(engine: &dyn PipelineTestEngine) {
+    let mut test = PoolerTest::with_threads(engine, "test_pg_one_server", 100, 2);
+    let slot = Arc::new(Semaphore::new(1));
+    test.pooler
+        .set_fault(PoolerFault::OneServerConnection(slot.clone()));
+    test.controller.start();
+
+    let processed = wait(|| test.batch_processed(), 30_000);
+    slot.close();
+    if processed.is_err() {
+        test.controller.stop().unwrap();
+        panic!("the workers did not finish the batch on one server connection in 30 seconds");
+    }
+
+    let writers: i64 = test
+        .table
+        .client
+        .query_one(
+            &format!("SELECT count(DISTINCT xmin::text) FROM {}", test.table.name),
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(writers, 2, "both workers must commit rows");
+    test.assert_committed_rows();
 }
 
 /// A session on a server that became read-only loses the transaction, not the
