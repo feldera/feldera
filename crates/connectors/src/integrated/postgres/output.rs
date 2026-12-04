@@ -40,22 +40,16 @@ use parking_lot::{Mutex, RwLock};
 use postgres::{Client, NoTls, Statement};
 use serde::Deserialize;
 
-/// Commands sent to all workers at once.
-#[derive(Clone, Copy)]
-enum BroadcastCommand {
-    BatchStart,
+/// Commands to a worker. The endpoint waits for a worker only at `BatchEnd`,
+/// so that no worker waits for another one while it holds a transaction.
+enum WorkerCommand {
+    /// Write the part of the batch. The worker opens its transaction here, if
+    /// the part has rows.
+    Encode(PendingBatch),
+    /// Commit the part, and reply with the result. Each worker replies once
+    /// for each batch.
     BatchEnd,
     Shutdown,
-}
-
-enum WorkerCommand {
-    Broadcast(BroadcastCommand),
-    Encode(Box<dyn SerKeyRange>),
-}
-
-enum WorkerResult {
-    Ok { num_bytes: usize, num_rows: usize },
-    Err(anyhow::Error),
 }
 
 /// Maximum length of the cause of a lost transaction in an error message.
@@ -212,10 +206,8 @@ impl Drop for CallGuard {
 /// reference count rather than a copy of the data.
 struct PendingBatch {
     range: Box<dyn SerKeyRange>,
-    /// The extra column values captured when the batch was first encoded.
-    /// Writing it again reuses them, so a rewrite produces the same rows even if
-    /// the configured values have changed since.
-    extra_columns: BTreeMap<String, Option<serde_json::Value>>,
+    /// All workers and retries use the values from the same encode call.
+    extra_columns: Arc<BTreeMap<String, Option<serde_json::Value>>>,
 }
 
 /// What has become of the transaction a worker is writing its batch into.
@@ -270,7 +262,6 @@ struct PostgresWorker {
     /// attempt to write a batch connects again.
     client: Option<postgres::Client>,
     config: PostgresWriterConfig,
-    extra_columns: Arc<RwLock<BTreeMap<String, Option<serde_json::Value>>>>,
     transaction: Option<postgres::Transaction<'static>>,
     prepared_statements: PreparedStatements,
     insert_buf: Vec<u8>,
@@ -364,7 +355,6 @@ impl PostgresWorker {
         endpoint_id: EndpointId,
         endpoint_name: &str,
         config: &PostgresWriterConfig,
-        extra_columns: Arc<RwLock<BTreeMap<String, Option<serde_json::Value>>>>,
         key_schema: &Relation,
         value_schema: &Relation,
         controller: Weak<ControllerInner>,
@@ -385,7 +375,6 @@ impl PostgresWorker {
             controller,
             table,
             config: config.clone(),
-            extra_columns,
             client: Some(client),
             transaction: None,
             prepared_statements,
@@ -802,28 +791,28 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// the start when the batch ends. `write_batch` opens the connection again
     /// if that is necessary. A transaction that did not open uses none of the
     /// attempts that `max_retries` allows.
-    ///
-    /// This does not wait and does not connect again. The endpoint waits for
-    /// the reply of each worker before it gives rows to any of them, so a wait
-    /// here holds the transactions that the other workers opened.
-    ///
-    /// Returns the failure, if there is one to report.
-    fn start_batch(&mut self) -> Option<anyhow::Error> {
-        let error = self.batch_start_inner().err()?;
+    fn start_batch(&mut self) {
+        let Err(error) = self.batch_start_inner() else {
+            return;
+        };
         self.transaction_state = TransactionState::Lost;
         self.lost_cause = Some(error.message());
 
-        // A pipeline that is stopping has no use for the transaction.
-        if self.shutting_down() {
-            tracing::warn!(
-                "controller is shutting down: abandoning the transaction that \
-                 worker-thread-{} could not start: {}",
-                self.health.worker,
-                error.inner()
+        if let Some(controller) = self.controller.upgrade()
+            && !controller.shutdown_token().is_cancelled()
+        {
+            controller.output_transport_error(
+                self.endpoint_id,
+                &self.endpoint_name,
+                false,
+                anyhow!(
+                    "worker-thread-{} failed to start Postgres transaction(s), the batch will be written again: {:#}",
+                    self.health.worker,
+                    error.inner()
+                ),
+                Some("pg_batch_start"),
             );
-            return None;
         }
-        Some(error.inner())
     }
 
     fn batch_start_inner(&mut self) -> Result<(), BackoffError> {
@@ -953,25 +942,9 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// set of rows. Duplicates are the lesser evil for an event log, and this
     /// connector does not claim to be fault tolerant either way.
     fn write_batch(&mut self) -> AnyResult<(usize, usize)> {
-        // A worker that got no rows of this batch has nothing to commit and
-        // nothing to write again. The other workers can have committed all
-        // the rows, so a lost session here is not a failure of the batch.
-        if !self.has_pending_rows() {
-            let lost_session = self
-                .transaction
-                .take()
-                .is_none_or(|txn| self.health.rollback(txn).is_err());
-            self.lost_cause = None;
-            // An empty worker needs a session only for a later batch.
-            if lost_session && let Err(e) = self.retry_connecting() {
-                tracing::warn!(
-                    "worker-thread-{} could not reconnect after an empty batch: {}",
-                    self.health.worker,
-                    e.error.inner()
-                );
-            }
+        let Some(pending) = self.pending_batch.take() else {
             return Ok((0, 0));
-        }
+        };
 
         // An attempt counts when its transaction started: `max_retries` limits
         // the attempts to write through a connection that opens. A start that
@@ -1051,7 +1024,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                     }
                     Err(e) => return Err(e.inner()),
                 }
-                self.encode_batch_again()?;
+                self.encode_batch_again(&pending)?;
             }
 
             match self.batch_end_inner() {
@@ -1085,25 +1058,9 @@ These statements were successfully prepared before reconnecting. Does the table 
         ))
     }
 
-    /// Whether the worker has rows of the current batch to write. A worker
-    /// can get no part of a batch, or a part that has no rows.
-    fn has_pending_rows(&self) -> bool {
-        // The worker counted its rows during encoding unless BEGIN failed.
-        if self.transaction.is_some() {
-            return self.batch_rows != 0;
-        }
-        self.pending_batch.as_ref().is_some_and(|pending| {
-            // A cursor that does not open is for the write to report.
-            pending
-                .range
-                .cursor()
-                .map_or(true, |cursor| cursor.key_valid())
-        })
-    }
-
     /// Encodes the retained batch again, into the transaction that
     /// [`Self::batch_start_inner`] opened.
-    fn encode_batch_again(&mut self) -> AnyResult<()> {
+    fn encode_batch_again(&mut self, pending: &PendingBatch) -> AnyResult<()> {
         // The buffers may hold a partly built payload from the failed attempt.
         // `batch_start_inner` resets the counts and the transaction state.
         self.insert_buf.clear();
@@ -1113,16 +1070,10 @@ These statements were successfully prepared before reconnecting. Does the table 
         self.upserts = 0;
         self.deletes = 0;
 
-        // A worker that was handed no partition of this batch has nothing to
-        // write again; its transaction is simply empty.
-        let Some(pending) = self.pending_batch.take() else {
-            return Ok(());
-        };
         let result = match pending.range.cursor() {
-            Ok(mut cursor) => self.encode_cursor(cursor.as_mut(), pending.extra_columns.clone()),
+            Ok(mut cursor) => self.encode_cursor(cursor.as_mut(), &pending.extra_columns),
             Err(e) => Err(e),
         };
-        self.pending_batch = Some(pending);
 
         // Encoding fails on serialization, which will fail the same way
         // however many times the batch is written again, or on reading the
@@ -1142,7 +1093,7 @@ These statements were successfully prepared before reconnecting. Does the table 
     fn encode_cursor(
         &mut self,
         cursor: &mut dyn SerCursor,
-        extra_columns: BTreeMap<String, Option<serde_json::Value>>,
+        extra_columns: &BTreeMap<String, Option<serde_json::Value>>,
     ) -> anyhow::Result<()> {
         while cursor.key_valid() {
             let op = match indexed_operation_type(self.view_name(), self.index_name(), cursor) {
@@ -1166,7 +1117,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                     IndexedOperationType::Insert => {
                         let mut buf = Vec::new();
                         cursor.serialize_val(&mut buf)?;
-                        self.serialize_extra_columns(&mut buf, &extra_columns)?;
+                        self.serialize_extra_columns(&mut buf, extra_columns)?;
 
                         if self.is_cdc() {
                             self.serialize_cdc_fields(op, &mut buf)?;
@@ -1178,7 +1129,7 @@ These statements were successfully prepared before reconnecting. Does the table 
 
                         if self.is_cdc() {
                             cursor.serialize_val(&mut buf)?;
-                            self.serialize_extra_columns(&mut buf, &extra_columns)?;
+                            self.serialize_extra_columns(&mut buf, extra_columns)?;
                             self.serialize_cdc_fields(op, &mut buf)?;
                         } else {
                             cursor.serialize_key(&mut buf)?;
@@ -1193,7 +1144,7 @@ These statements were successfully prepared before reconnecting. Does the table 
 
                         let mut buf: Vec<u8> = Vec::new();
                         cursor.serialize_val(&mut buf)?;
-                        self.serialize_extra_columns(&mut buf, &extra_columns)?;
+                        self.serialize_extra_columns(&mut buf, extra_columns)?;
                         if self.is_cdc() {
                             self.serialize_cdc_fields(op, &mut buf)?;
                         }
@@ -1268,73 +1219,57 @@ These statements were successfully prepared before reconnecting. Does the table 
 }
 
 impl PostgresWorker {
+    /// Opens the transaction and encodes the part of the batch into it. A part
+    /// with no rows opens no transaction. Keeps the part, so that
+    /// [`Self::write_batch`] can write it again.
+    fn encode(&mut self, pending: PendingBatch) -> AnyResult<()> {
+        // If the cursor fails to open, the encode error is the only report for this part.
+        let mut cursor = pending.range.cursor()?;
+        if !cursor.key_valid() {
+            return Ok(());
+        }
+
+        self.start_batch();
+        let result = if self.transaction_state == TransactionState::Lost {
+            Ok(())
+        } else {
+            self.encode_cursor(cursor.as_mut(), &pending.extra_columns)
+        };
+        drop(cursor);
+        self.pending_batch = Some(pending);
+        result
+    }
+
     fn run(
         mut self,
         cmd_rx: crossbeam::channel::Receiver<WorkerCommand>,
-        result_tx: crossbeam::channel::Sender<WorkerResult>,
+        result_tx: crossbeam::channel::Sender<AnyResult<(usize, usize)>>,
     ) {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
-                WorkerCommand::Broadcast(BroadcastCommand::BatchStart) => {
-                    let _ = result_tx.send(match self.start_batch() {
-                        None => WorkerResult::Ok {
-                            num_bytes: 0,
-                            num_rows: 0,
-                        },
-                        Some(e) => WorkerResult::Err(e),
-                    });
+                WorkerCommand::Encode(pending) => {
+                    if let Err(error) = self.encode(pending)
+                        && let Some(controller) = self.controller.upgrade()
+                        && !controller.shutdown_token().is_cancelled()
+                    {
+                        controller.encode_error(
+                            self.endpoint_id,
+                            &self.endpoint_name,
+                            anyhow!("worker-thread-{}: {error:#}", self.health.worker),
+                            Some("encoder_error"),
+                        );
+                    }
                 }
-                WorkerCommand::Encode(range) => {
-                    let extra_columns = self.extra_columns.read().clone();
-                    let result = if self.transaction_state == TransactionState::Lost {
-                        // The transaction did not start, so there is nothing to
-                        // encode into: `write_batch` encodes the batch when it
-                        // has a transaction.
-                        Ok(())
-                    } else {
-                        match range.cursor() {
-                            Ok(mut cursor) => {
-                                self.encode_cursor(cursor.as_mut(), extra_columns.clone())
-                            }
-                            Err(e) => Err(e),
-                        }
-                    };
-                    // Hold on to the batch: if the connection drops before the
-                    // transaction commits, `write_batch` encodes it again.
-                    self.pending_batch = Some(PendingBatch {
-                        range,
-                        extra_columns,
-                    });
-                    let _ = match result {
-                        Ok(()) => result_tx.send(WorkerResult::Ok {
-                            num_bytes: 0,
-                            num_rows: 0,
-                        }),
-                        Err(e) => result_tx.send(WorkerResult::Err(e)),
-                    };
-                }
-                WorkerCommand::Broadcast(BroadcastCommand::BatchEnd) => {
-                    let _ = match self.write_batch() {
-                        Ok((num_bytes, num_rows)) => result_tx.send(WorkerResult::Ok {
-                            num_bytes,
-                            num_rows,
-                        }),
-                        Err(e) => result_tx.send(WorkerResult::Err(e)),
-                    };
-                    // Release the batch, and with it the worker's reference to
-                    // the data the controller handed it.
-                    self.pending_batch = None;
-
-                    // The next batch borrows the client again behind a
-                    // transmute, so no transaction may outlive this one. Every
-                    // test that writes a batch checks this.
+                WorkerCommand::BatchEnd => {
+                    let result = self.write_batch();
                     debug_assert!(
                         self.transaction.is_none(),
                         "worker-thread-{} finished a batch with its transaction still open",
                         self.health.worker
                     );
+                    let _ = result_tx.send(result);
                 }
-                WorkerCommand::Broadcast(BroadcastCommand::Shutdown) => break,
+                WorkerCommand::Shutdown => break,
             }
         }
     }
@@ -1342,7 +1277,7 @@ impl PostgresWorker {
 
 struct WorkerHandle {
     cmd_tx: crossbeam::channel::Sender<WorkerCommand>,
-    result_rx: crossbeam::channel::Receiver<WorkerResult>,
+    result_rx: crossbeam::channel::Receiver<AnyResult<(usize, usize)>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1352,7 +1287,7 @@ impl WorkerHandle {
     fn reply(
         &self,
         health: &Mutex<EndpointHealth>,
-    ) -> Result<WorkerResult, crossbeam::channel::RecvTimeoutError> {
+    ) -> Result<AnyResult<(usize, usize)>, crossbeam::channel::RecvTimeoutError> {
         use crossbeam::channel::RecvTimeoutError;
         loop {
             match self.result_rx.recv_timeout(Duration::from_secs(1)) {
@@ -1455,9 +1390,7 @@ impl CommandHandler for PostgresOutputEndpointCommandHandler {
 impl Drop for PostgresOutputEndpoint {
     fn drop(&mut self) {
         for handle in &self.handles {
-            let _ = handle
-                .cmd_tx
-                .send(WorkerCommand::Broadcast(BroadcastCommand::Shutdown));
+            let _ = handle.cmd_tx.send(WorkerCommand::Shutdown);
         }
         for handle in &mut self.handles {
             if let Some(thread) = handle.thread.take() {
@@ -1559,7 +1492,6 @@ impl PostgresOutputEndpoint {
                 endpoint_id,
                 endpoint_name,
                 config,
-                extra_columns.clone(),
                 &key_schema,
                 value_schema,
                 controller.clone(),
@@ -1567,7 +1499,8 @@ impl PostgresOutputEndpoint {
             )
             .map_err(|e| ControllerError::output_transport_error(endpoint_name, true, e.inner()))?;
 
-            let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(1);
+            // Queue the whole batch so a worker can commit while another waits for a lock.
+            let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(3);
             let (result_tx, result_rx) = crossbeam::channel::bounded(1);
 
             let thread_name = format!("pg-output-{endpoint_name}-{i}");
@@ -1604,24 +1537,23 @@ impl PostgresOutputEndpoint {
         })
     }
 
-    /// Send `cmd` to every worker, wait for all replies, and accumulate byte/row counts.
-    fn broadcast_and_collect(&mut self, cmd: BroadcastCommand) -> Result<(), anyhow::Error> {
+    /// Sends `BatchEnd` to every worker, waits for all replies, and adds up
+    /// the bytes and rows that committed.
+    fn finish_batch(&mut self) -> AnyResult<()> {
         for handle in &self.handles {
-            let _ = handle.cmd_tx.send(WorkerCommand::Broadcast(cmd));
+            // A disconnected worker also fails the receive below.
+            let _ = handle.cmd_tx.send(WorkerCommand::BatchEnd);
         }
 
         let mut errors: Vec<anyhow::Error> = Vec::new();
 
         for handle in &self.handles {
             match handle.reply(&self.health) {
-                Ok(WorkerResult::Ok {
-                    num_bytes,
-                    num_rows,
-                }) => {
+                Ok(Ok((num_bytes, num_rows))) => {
                     self.num_bytes += num_bytes;
                     self.num_rows += num_rows;
                 }
-                Ok(WorkerResult::Err(e)) => {
+                Ok(Err(e)) => {
                     errors.push(e);
                 }
                 Err(_) => {
@@ -1659,38 +1591,6 @@ impl OutputConsumer for PostgresOutputEndpoint {
     fn batch_start(&mut self, _step: Step, _batch_type: OutputBatchType) {
         self.txn_start = std::time::Instant::now();
         self.records_written.store(0, Ordering::Relaxed);
-
-        match self.broadcast_and_collect(BroadcastCommand::BatchStart) {
-            Ok(()) => (),
-            Err(err) => {
-                let Some(controller) = self.controller.upgrade() else {
-                    tracing::warn!("controller is shutting down: aborting");
-                    return;
-                };
-                // A worker thread that ended cannot write the batch again.
-                let worker_ended = self
-                    .handles
-                    .iter()
-                    .any(|handle| handle.thread.as_ref().is_none_or(|t| t.is_finished()));
-                let error = if worker_ended {
-                    anyhow!("failed to start Postgres transaction(s): {err:#}")
-                } else {
-                    // Not fatal: the worker writes the batch again when the
-                    // batch ends, and reports there if it gives up.
-                    anyhow!(
-                        "failed to start Postgres transaction(s), the batch will be \
-                         written again: {err:#}"
-                    )
-                };
-                controller.output_transport_error(
-                    self.endpoint_id,
-                    &self.endpoint_name,
-                    worker_ended,
-                    error,
-                    Some("pg_batch_start"),
-                );
-            }
-        }
     }
 
     fn push_buffer(&mut self, _: &[u8], _: usize) {
@@ -1708,7 +1608,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
     }
 
     fn batch_end(&mut self) {
-        let result = self.broadcast_and_collect(BroadcastCommand::BatchEnd);
+        let result = self.finish_batch();
         // Reset progress on every batch_end, regardless of outcome: on success
         // the records have been committed; on failure the counter would
         // otherwise leak across batches.
@@ -1716,9 +1616,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
 
         // Report what committed even when a worker failed. Each worker commits
         // its own transaction, so a batch that failed in one worker still wrote
-        // the rows the others committed, and `broadcast_and_collect` accumulated
-        // only those. Taking the totals here, rather than on the success path
-        // alone, also keeps a failed batch from carrying them into the next one.
+        // the rows the others committed.
         let elapsed = self.txn_start.elapsed();
         let num_bytes = std::mem::take(&mut self.num_bytes);
         let num_rows = std::mem::take(&mut self.num_rows);
@@ -1766,49 +1664,25 @@ impl Encoder for PostgresOutputEndpoint {
     fn encode(&mut self, batch: Arc<dyn SerBatchReader>) -> anyhow::Result<()> {
         let num_workers = self.handles.len();
 
-        let mut workers_dispatched = 0;
-
-        // Split the batch into key ranges, at most one per worker.
-        for range in batch.split(num_workers, RecordFormat::Json(JsonFlavor::Postgres))? {
-            assert!(
-                workers_dispatched <= num_workers,
-                "unreachable: attempting to dispatch more workers than `num_workers` {num_workers}"
-            );
-
-            self.handles[workers_dispatched]
-                .cmd_tx
-                .send(WorkerCommand::Encode(range))
-                .map_err(|_| anyhow!("worker thread disconnected"))?;
-            workers_dispatched += 1;
-        }
-
-        // Wait for all dispatched workers to finish.
-        let mut errors: Vec<anyhow::Error> = Vec::new();
-        for i in 0..workers_dispatched {
-            match self.handles[i].reply(&self.health) {
-                Ok(WorkerResult::Ok { .. }) => {}
-                Ok(WorkerResult::Err(e)) => errors.push(e),
-                Err(_) => errors.push(anyhow!("worker thread disconnected")),
+        let ranges = batch.split(num_workers, RecordFormat::Json(JsonFlavor::Postgres))?;
+        assert!(ranges.len() <= num_workers);
+        let extra_columns = Arc::new(self.extra_columns.read().clone());
+        let mut failed_workers = Vec::new();
+        for (worker_idx, (handle, range)) in self.handles.iter().zip(ranges).enumerate() {
+            let command = WorkerCommand::Encode(PendingBatch {
+                range,
+                extra_columns: extra_columns.clone(),
+            });
+            if handle.cmd_tx.send(command).is_err() {
+                failed_workers.push(worker_idx);
             }
         }
-
-        if !errors.is_empty() {
-            let msg = errors
-                .iter()
-                .map(|e| format!("{e:#}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            // With one writer thread, which is the default, naming the count
-            // adds nothing to what the failure itself already says.
-            if errors.len() == 1 {
-                bail!("{msg}");
-            }
+        if !failed_workers.is_empty() {
             bail!(
-                "{} of the connector's writer threads failed: {msg}",
-                errors.len()
+                "PostgreSQL writer threads {failed_workers:?} disconnected before they received their parts \
+                 of the batch. Restart the pipeline to restore these threads."
             );
         }
-
         Ok(())
     }
 }
@@ -2196,18 +2070,18 @@ pub mod tests {
     pub mod parallel {
         use super::super::PostgresOutputEndpoint;
         use crate::{
-            catalog::SerBatchReader,
+            catalog::{RecordFormat, SerBatch, SerBatchReader, SerCursor, SerKeyRange},
             controller::EndpointId,
             format::Encoder,
             integrated::postgres::output::tests::{
                 TEST_TABLE, build_batch, id, key_relation, numbered_record, postgres_url, record,
                 value_relation, with_extra_columns,
             },
-            test::engine_test,
+            test::{engine_test, pipeline::PipelineTestEngine},
         };
         use chrono::NaiveDateTime;
         use feldera_adapterlib::{
-            test::ConnectorTestEngine,
+            test::{ConnectorTestEngine, wait},
             transport::{OutputBatchType, OutputEndpoint},
         };
         use feldera_types::{
@@ -2426,52 +2300,215 @@ pub mod tests {
         }
 
         /// A worker that cannot open a transaction while the pipeline is
-        /// stopping must answer the endpoint instead of retrying.
-        ///
-        /// It used to retry either way. `retry_connecting_with_backoff` returns
-        /// at once once the pipeline is stopping, so the retry loop spun on a
-        /// core, never went back to the command queue where the shutdown was
-        /// waiting, and never answered `batch_start`. The endpoint's `Drop`
-        /// joins its workers, so the pipeline hung rather than stopped.
+        /// stopping must end the batch instead of retrying.
         ///
         /// `Weak::new()` stands in for a controller that is gone, one of the two
         /// states `shutting_down` reports.
-        #[test]
-        #[serial_test::serial]
-        fn batch_start_gives_up_while_the_pipeline_is_stopping() {
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn batch_start_gives_up_while_the_pipeline_is_stopping(
+            engine: &dyn ConnectorTestEngine,
+        ) {
             let mut client = pg_client();
             setup_table(&mut client);
 
             let mut endpoint = make_endpoint(1);
 
-            // The worker connected while the endpoint was built. Drop that
-            // connection so the transaction it opens next fails. These tests are
-            // serial, so the only other backends on this database are its own.
-            let terminated: i64 = client
-                .query_one(
-                    "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) \
-                     FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
-                     AND datname = current_database()) t",
-                    &[],
+            // Wait for PostgreSQL to close the connection before the worker tries to use it.
+            let terminated = client
+                .query(
+                    "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+                     WHERE pid <> pg_backend_pid() AND datname = current_database()
+                     AND query LIKE $1",
+                    &[&format!("%{TEST_TABLE}%")],
                 )
-                .expect("failed to terminate the worker's backend")
-                .get(0);
-            assert!(terminated > 0, "found no backend to terminate");
+                .unwrap();
+            assert!(terminated.iter().any(|row| row.get::<_, bool>(0)));
 
-            // On a thread of its own, so that a regression fails this test
-            // rather than hanging the whole run.
+            let batch = build_insert_batch(engine, &make_records(1));
             let (returned_tx, returned) = crossbeam::channel::bounded(1);
             std::thread::spawn(move || {
-                endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+                encode_batch(&mut endpoint, &batch);
+                drop(endpoint);
                 let _ = returned_tx.send(());
             });
+            returned
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the worker did not stop after it lost its connection");
+            assert!(query_all(&mut client).is_empty());
+        }
 
-            assert!(
-                returned
-                    .recv_timeout(std::time::Duration::from_secs(20))
-                    .is_ok(),
-                "batch_start never returned after the worker lost its connection"
+        /// A writer thread that ended does not keep the parts of the other
+        /// threads from being sent.
+        #[engine_test(requires(PostgresRendering))]
+        pub fn encode_dispatches_past_disconnected_workers(engine: &dyn ConnectorTestEngine) {
+            use super::super::{WorkerCommand, WorkerHandle};
+            let (handles, mut receivers): (Vec<_>, Vec<_>) = (0..3)
+                .map(|_| {
+                    let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(3);
+                    let handle = WorkerHandle {
+                        cmd_tx,
+                        result_rx: crossbeam::channel::bounded(1).1,
+                        thread: None,
+                    };
+                    (handle, cmd_rx)
+                })
+                .unzip();
+            let second_worker = receivers.remove(1);
+            drop(receivers);
+            let mut endpoint = PostgresOutputEndpoint {
+                endpoint_id: EndpointId::default(),
+                endpoint_name: "test_endpoint".into(),
+                config: make_config_with_extra_columns(3, Vec::new()),
+                extra_columns: Default::default(),
+                controller: Weak::new(),
+                handles,
+                health: Arc::new(parking_lot::Mutex::new(super::super::EndpointHealth::new(
+                    3,
+                    super::super::SLOW_CALL_REPORT_AFTER,
+                    |_| {},
+                ))),
+                txn_start: std::time::Instant::now(),
+                num_bytes: 0,
+                num_rows: 0,
+                records_written: Default::default(),
+            };
+
+            let records = make_records(3);
+            let error = endpoint
+                .encode(build_insert_batch(engine, &records))
+                .unwrap_err();
+            let WorkerCommand::Encode(part) = second_worker
+                .try_recv()
+                .expect("worker 1 did not receive its part")
+            else {
+                panic!("worker 1 expected Encode");
+            };
+            let mut cursor = part.range.cursor().unwrap();
+            let mut value = Vec::new();
+            assert!(cursor.key_valid());
+            cursor.serialize_val(&mut value).unwrap();
+            assert_eq!(
+                id(&serde_json::from_slice(&value).unwrap()),
+                id(&records[1])
             );
+            assert!(error.to_string().contains("[0, 2]"), "{error}");
+        }
+
+        /// A part of a batch whose cursor does not open.
+        struct UnreadableRange;
+
+        impl SerKeyRange for UnreadableRange {
+            fn cursor(&self) -> anyhow::Result<Box<dyn SerCursor + Send + '_>> {
+                Err(anyhow::anyhow!("test cursor failed to open")
+                    .context("reading the first range"))
+            }
+        }
+
+        /// A batch of two parts whose first part cannot be read.
+        struct BatchWithUnreadableRange(Arc<dyn SerBatchReader>);
+
+        impl SerBatchReader for BatchWithUnreadableRange {
+            fn key_count(&self) -> usize {
+                self.0.key_count()
+            }
+
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+
+            fn cursor(
+                &self,
+                format: RecordFormat,
+            ) -> Result<Box<dyn SerCursor + Send + '_>, crate::ControllerError> {
+                self.0.cursor(format)
+            }
+
+            fn batches(&self) -> Vec<Arc<dyn SerBatch>> {
+                self.0.batches()
+            }
+
+            fn snapshot(&self) -> Arc<dyn SerBatchReader> {
+                Arc::new(Self(self.0.snapshot()))
+            }
+
+            fn split(
+                self: Arc<Self>,
+                num_ranges: usize,
+                format: RecordFormat,
+            ) -> anyhow::Result<Vec<Box<dyn SerKeyRange>>> {
+                let mut ranges = self.0.clone().split(num_ranges, format)?;
+                assert_eq!(ranges.len(), 2);
+                ranges[0] = Box::new(UnreadableRange);
+                Ok(ranges)
+            }
+        }
+
+        /// A worker reports the encode failure of its part itself, the batch
+        /// ends, and the other worker commits its part.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn worker_reports_cursor_error_and_other_worker_commits(
+            engine: &dyn PipelineTestEngine,
+        ) {
+            let mut client = pg_client();
+            setup_table(&mut client);
+            let (controller, _errors) = crate::integrated::postgres::test::pg::test_circuit(
+                engine,
+                serde_json::from_value(json!({"workers": 1})).unwrap(),
+            );
+            let config = make_config_with_extra_columns(2, Vec::new());
+            let endpoint_id = EndpointId::default();
+            let endpoint_name = "test_endpoint";
+            let endpoint_config = serde_json::from_value(json!({
+                "stream": "postgres_view",
+                "index": "postgres_idx",
+                "transport": {"name": "postgres_output", "config": config}
+            }))
+            .unwrap();
+            controller.status().add_output(
+                &endpoint_id,
+                endpoint_name,
+                &endpoint_config,
+                None,
+                true,
+            );
+            let mut endpoint = PostgresOutputEndpoint::new(
+                endpoint_id,
+                endpoint_name,
+                &config,
+                &Some(key_relation()),
+                &value_relation(),
+                controller.weak_inner(),
+                true,
+            )
+            .unwrap();
+
+            let records = make_records(2);
+            let batch: Arc<dyn SerBatchReader> = Arc::new(BatchWithUnreadableRange(
+                build_insert_batch(engine, &records),
+            ));
+            let (done_tx, done) = crossbeam::channel::bounded(1);
+            std::thread::spawn(move || {
+                encode_batch(&mut endpoint, &batch);
+                let _ = done_tx.send(());
+            });
+            done.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("batch_end did not return after the cursor failed to open");
+
+            let status = controller.status().output_status()[&endpoint_id].to_api_type(true);
+            controller.stop().unwrap();
+            let errors = status.encode_errors.unwrap();
+            assert_eq!(status.metrics.num_encode_errors, 1);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].tag.as_deref(), Some("encoder_error"));
+            assert!(
+                errors[0].message.contains(
+                    "worker-thread-0: reading the first range: test cursor failed to open"
+                ),
+                "{}",
+                errors[0].message
+            );
+            assert!(status.transport_errors.unwrap().is_empty());
+            assert_eq!(query_all(&mut client), records[1..]);
         }
 
         fn insert_test(engine: &dyn ConnectorTestEngine, threads: usize) {
@@ -2731,6 +2768,47 @@ pub mod tests {
                 msg.contains("extra_columns") && msg.contains("output view"),
                 "unexpected error: {err:?}"
             );
+        }
+
+        /// A batch uses the extra column values of the time when `encode` took
+        /// it, also when the worker writes it after a change of the values.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn queued_batch_keeps_extra_columns(engine: &dyn ConnectorTestEngine) {
+            let mut client = pg_client();
+            setup_table_with_extra_columns(&mut client);
+            let mut endpoint = make_endpoint_with_extra_columns(1, vec!["extra_column3".into()]);
+            let handler = endpoint.command_handler().unwrap();
+            handler
+                .command(json!({"set_extra_columns": {"extra_column3": 10}}))
+                .unwrap();
+            let batch = build_insert_batch(engine, &make_records(1));
+            endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+
+            // Hold the command until the column value changes.
+            let (hold, queued) = crossbeam::channel::bounded(1);
+            let worker = std::mem::replace(&mut endpoint.handles[0].cmd_tx, hold);
+            let (accepted, returned) = crossbeam::channel::bounded(1);
+            std::thread::spawn(move || {
+                endpoint.encode(batch).unwrap();
+                let _ = accepted.send(endpoint);
+            });
+            let mut endpoint = returned
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("encode did not return with the command in the queue");
+            handler
+                .command(json!({"set_extra_columns": {"extra_column3": 20}}))
+                .unwrap();
+            endpoint.handles[0].cmd_tx = worker;
+            endpoint.handles[0]
+                .cmd_tx
+                .send(queued.try_recv().unwrap())
+                .unwrap();
+            endpoint.consumer().batch_end();
+
+            let row = client
+                .query_one(&format!("SELECT extra_column3 FROM {TEST_TABLE}"), &[])
+                .unwrap();
+            assert_eq!(row.get::<_, i64>(0), 10);
         }
 
         #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
@@ -3170,6 +3248,70 @@ pub mod tests {
             controller.stop().unwrap();
         }
 
+        /// Two workers that lock the same row through a trigger must not hang
+        /// the batch: the worker that holds the lock commits without a wait
+        /// for the other one.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn workers_commit_with_a_shared_row_lock(engine: &dyn ConnectorTestEngine) {
+            let mut client = pg_client();
+            client.batch_execute("SET lock_timeout = '5s'").unwrap();
+            setup_table(&mut client);
+            client
+                .batch_execute(&format!(
+                    "DROP FUNCTION IF EXISTS test_pg_count_insert() CASCADE;
+                     DROP TABLE IF EXISTS test_pg_insert_count;
+                     CREATE TABLE test_pg_insert_count (n int NOT NULL);
+                     INSERT INTO test_pg_insert_count VALUES (0);
+                     CREATE FUNCTION test_pg_count_insert() RETURNS trigger
+                       LANGUAGE plpgsql SET lock_timeout = '30s' AS $$
+                       BEGIN
+                         UPDATE test_pg_insert_count SET n = n + 1;
+                         RETURN NEW;
+                       END; $$;
+                     CREATE TRIGGER count_insert AFTER INSERT ON {TEST_TABLE}
+                       FOR EACH ROW EXECUTE FUNCTION test_pg_count_insert()"
+                ))
+                .unwrap();
+
+            let records = make_records(20);
+            let batch = build_insert_batch(engine, &records);
+            let mut endpoint = make_endpoint_flush_every(2, 1);
+            let (done_tx, done) = crossbeam::channel::bounded(1);
+            std::thread::spawn(move || {
+                encode_batch(&mut endpoint, &batch);
+                let _ = done_tx.send(());
+            });
+            done.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the batch did not finish while both workers updated the counter");
+            client
+                .batch_execute("DROP FUNCTION test_pg_count_insert() CASCADE")
+                .unwrap();
+
+            assert_eq!(query_all(&mut client), records);
+            let count: i32 = client
+                .query_one("SELECT n FROM test_pg_insert_count", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(count as usize, records.len());
+            let writers: i64 = client
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM (SELECT xmin::text FROM {TEST_TABLE}
+                         GROUP BY xmin::text HAVING count(*) > 1) AS writers"
+                    ),
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            assert_eq!(
+                writers, 2,
+                "both workers must have flushed rows before commit"
+            );
+            client
+                .batch_execute("DROP TABLE test_pg_insert_count")
+                .unwrap();
+        }
+
         #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
         pub fn progress_counter_single_thread(engine: &dyn ConnectorTestEngine) {
             progress_basic(engine, 1);
@@ -3207,15 +3349,8 @@ pub mod tests {
 
             endpoint.consumer().batch_start(0, OutputBatchType::Delta);
             endpoint.encode(batch.clone()).unwrap();
-            // After encode, completed flushes are visible in the counter.
-            // With max_records_in_buffer=10 and 50 records, at least 4 flushes
-            // (40 records) have run; the trailing partial buffer is flushed
-            // during batch_end.
-            assert!(
-                records_written(&endpoint) >= 40,
-                "expected mid-batch progress, got {}",
-                records_written(&endpoint)
-            );
+            wait(|| records_written(&endpoint) >= 40, 20_000)
+                .expect("the worker did not flush 40 records before commit");
 
             endpoint.consumer().batch_end();
             assert_eq!(records_written(&endpoint), 0);
@@ -3235,7 +3370,6 @@ pub mod tests {
             endpoint.consumer().batch_start(0, OutputBatchType::Delta);
             assert_eq!(records_written(&endpoint), 0);
 
-            // Close out cleanly so the worker transaction doesn't leak.
             endpoint.consumer().batch_end();
         }
 
@@ -3277,12 +3411,10 @@ pub mod tests {
             endpoint.consumer().batch_start(0, OutputBatchType::Delta);
             endpoint.encode(batch.clone()).unwrap();
 
-            // After encode, completed flushes from all 4 workers are visible.
-            // We can't predict the exact number (depends on how the trailing
-            // partial buffer per worker shakes out), but it must be > 0 and
-            // <= 100.
+            // Each worker can keep at most five of the 100 records in its buffer.
+            wait(|| records_written(&endpoint) >= 80, 20_000)
+                .expect("the workers did not flush 80 records before commit");
             let mid = records_written(&endpoint);
-            assert!(mid > 0, "expected mid-batch progress, got 0");
             assert!(mid <= 100, "counter exceeds total records: {mid}");
 
             endpoint.consumer().batch_end();
@@ -3417,23 +3549,18 @@ mod health_tests {
         let thread = std::thread::spawn(move || {
             assert!(matches!(
                 commands.recv_timeout(Duration::from_secs(5)),
-                Ok(WorkerCommand::Broadcast(BroadcastCommand::BatchStart))
+                Ok(WorkerCommand::BatchEnd)
             ));
-            let call = worker.call("BEGIN");
+            let call = worker.call("COMMIT");
             let slow = events
                 .recv_timeout(Duration::from_secs(5))
                 .expect("no slow call report");
-            assert!(slow.unwrap().contains("PostgreSQL to answer (BEGIN)"));
+            assert!(slow.unwrap().contains("PostgreSQL to answer (COMMIT)"));
             drop(call);
             assert!(events.try_recv().unwrap().is_none());
-            result_tx
-                .send(WorkerResult::Ok {
-                    num_bytes: 0,
-                    num_rows: 0,
-                })
-                .unwrap();
+            result_tx.send(Ok((0, 0))).unwrap();
         });
-        let result = endpoint.broadcast_and_collect(BroadcastCommand::BatchStart);
+        let result = endpoint.finish_batch();
         thread.join().unwrap();
         result.unwrap();
     }
