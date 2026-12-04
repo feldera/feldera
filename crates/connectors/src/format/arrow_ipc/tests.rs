@@ -22,7 +22,7 @@ use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
 use serde_json::json;
 
-use super::{MAX_EXPANDED_ROWS, WEIGHT_COLUMN, expand_weights};
+use super::{MAX_EXPANDED_ROWS, WEIGHT_COLUMN};
 use crate::format::get_output_format;
 use crate::test::{encoder, parser, published_schema, relations, rows};
 
@@ -322,38 +322,49 @@ pub fn malformed_input_reports_what_is_wrong(engine: &dyn ConnectorTestEngine) {
     }
 }
 
-/// Returns a batch of `weights.len()` rows, column `x` numbered from 0, with `weights` as the
-/// weight column.
-fn weighted_batch(weights: Vec<i64>) -> RecordBatch {
-    let x = Arc::new(Int64Array::from_iter_values(0..weights.len() as i64)) as ArrayRef;
-    let weights = Arc::new(Int64Array::from(weights)) as ArrayRef;
-    RecordBatch::try_from_iter([("x", x), (WEIGHT_COLUMN, weights)]).unwrap()
-}
+/// Cases that call `expand_weights` directly. The module also builds with the `testing`
+/// feature, outside `cfg(test)`, where these cases do not exist.
+#[cfg(test)]
+mod expand {
+    use std::sync::Arc;
 
-/// A batch expands to up to [MAX_EXPANDED_ROWS] rows, or to its number of rows when that is
-/// larger. The case calls `expand_weights` directly: pushing that many rows through an engine
-/// is slow.
-#[test]
-fn weights_expand_up_to_the_limit() {
-    let max = MAX_EXPANDED_ROWS as i64;
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 
-    let (rows, polarities) = expand_weights(&weighted_batch(vec![max - 1, -1])).unwrap();
-    assert_eq!(rows.num_rows(), max as usize);
-    assert_eq!(polarities.iter().filter(|&&p| p).count(), max as usize - 1);
+    use super::super::{MAX_EXPANDED_ROWS, WEIGHT_COLUMN, expand_weights};
 
-    let (rows, _) = expand_weights(&weighted_batch(vec![1; max as usize + 1])).unwrap();
-    assert_eq!(rows.num_rows(), max as usize + 1);
+    /// Returns a batch of `weights.len()` rows, column `x` numbered from 0, with `weights` as the
+    /// weight column.
+    fn weighted_batch(weights: Vec<i64>) -> RecordBatch {
+        let x = Arc::new(Int64Array::from_iter_values(0..weights.len() as i64)) as ArrayRef;
+        let weights = Arc::new(Int64Array::from(weights)) as ArrayRef;
+        RecordBatch::try_from_iter([("x", x), (WEIGHT_COLUMN, weights)]).unwrap()
+    }
 
-    // The limit is then the number of rows: one more copy is refused.
-    let mut weights = vec![1; max as usize + 1];
-    weights[0] = 2;
-    let error = expand_weights(&weighted_batch(weights))
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(
-        error,
-        format!("the batch's weights expand to more than {} rows", max + 1)
-    );
+    /// A batch expands to up to [MAX_EXPANDED_ROWS] rows, or to its number of rows when that is
+    /// larger. The case calls `expand_weights` directly: pushing that many rows through an engine
+    /// is slow.
+    #[test]
+    fn weights_expand_up_to_the_limit() {
+        let max = MAX_EXPANDED_ROWS as i64;
+
+        let (rows, polarities) = expand_weights(&weighted_batch(vec![max - 1, -1])).unwrap();
+        assert_eq!(rows.num_rows(), max as usize);
+        assert_eq!(polarities.iter().filter(|&&p| p).count(), max as usize - 1);
+
+        let (rows, _) = expand_weights(&weighted_batch(vec![1; max as usize + 1])).unwrap();
+        assert_eq!(rows.num_rows(), max as usize + 1);
+
+        // The limit is then the number of rows: one more copy is refused.
+        let mut weights = vec![1; max as usize + 1];
+        weights[0] = 2;
+        let error = expand_weights(&weighted_batch(weights))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("the batch's weights expand to more than {} rows", max + 1)
+        );
+    }
 }
 
 /// The encoder refuses an index, and both directions accept options they do not know.
