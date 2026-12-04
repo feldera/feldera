@@ -28,6 +28,12 @@ Source edition can be found on github.
   in fields that the table does not use.  Before, a message for such a schema
   could stop the pipeline.
 
+- Connectors: the Kafka input and output connectors no longer accept the
+  librdkafka options that run a command or load code in the pipeline:
+  `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`,
+  `ssl.engine.id`, and `ssl.providers`.  A connector that sets one of them
+  fails with an error that names the option.
+
 - The PostgreSQL output connector has a new option, `max_retries`. By
   default, the connector now writes a batch again until it succeeds, for each
   failure that can go away, and reports itself as unhealthy in the meantime.

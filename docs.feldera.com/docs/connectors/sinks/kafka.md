@@ -22,6 +22,7 @@ reports, and the [metrics](#output-metrics) it exports.
 
 The connector passes additional options directly to [**librdkafka**](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).
 See [relevant options for producers](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).
+The connector does not accept the options that make librdkafka run a command or load code: `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`, `ssl.engine.id`, and `ssl.providers`.
 
 ### Fault tolerance options
 

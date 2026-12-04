@@ -678,6 +678,51 @@ fn buffered_bytes(statistics: &Statistics) -> u64 {
     bytes
 }
 
+/// The output endpoints refuse an option that runs a command or loads code,
+/// before they create a Kafka client.
+#[cfg(test)]
+mod forbidden_option_tests {
+    use super::{KafkaFtOutputEndpoint, KafkaOutputEndpoint};
+    use feldera_types::transport::kafka::{FORBIDDEN_KAFKA_OPTIONS, KafkaOutputConfig};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    fn config(options: serde_json::Value) -> KafkaOutputConfig {
+        let mut config = json!({"topic": "t", "bootstrap.servers": "127.0.0.1:1"});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_value(config).unwrap()
+    }
+
+    #[test]
+    fn output_endpoints_reject_forbidden_options() {
+        for option in FORBIDDEN_KAFKA_OPTIONS {
+            let error = KafkaOutputEndpoint::new(
+                config(json!({*option: "x"})),
+                "o",
+                CancellationToken::new(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{option} accepted"));
+            assert!(format!("{error:#}").contains(option), "{option}: {error:#}");
+
+            for options in [
+                json!({*option: "x"}),
+                json!({"fault_tolerance": {"producer_options": {*option: "x"}}}),
+                json!({"fault_tolerance": {"consumer_options": {*option: "x"}}}),
+            ] {
+                let error =
+                    KafkaFtOutputEndpoint::new(config(options), CancellationToken::new(), None)
+                        .err()
+                        .unwrap_or_else(|| panic!("{option} accepted"));
+                assert!(format!("{error:#}").contains(option), "{option}: {error:#}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod send_tests {
     use super::{MAX_POLLING_INTERVAL, kafka_send};
