@@ -1,6 +1,6 @@
 //! Helpers for working with Avro schemas.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use apache_avro::{
     Schema as AvroSchema,
@@ -41,6 +41,76 @@ pub fn schema_unwrap_optional(schema: &AvroSchema) -> (&AvroSchema, OptionalFiel
         _ => (schema, OptionalField::NonOptional),
     }
 }
+
+/// Check that the decoder can decode any datum of `avro_schema` with bounded
+/// resources: no named type contains itself, and no `fixed` type is larger
+/// than the allocation limit of `apache-avro`.
+///
+/// The decoder recurses once per level of nesting and allocates a `fixed`
+/// value at its declared size, so either one lets a small message crash the
+/// pipeline. The check covers every field, not only the fields of the table:
+/// the decoder decodes all of them.
+pub fn validate_decodable_schema(
+    avro_schema: &AvroSchema,
+    refs: &AvroSchemaRefs,
+) -> Result<(), String> {
+    fn check(
+        schema: &AvroSchema,
+        refs: &AvroSchemaRefs,
+        path: &mut Vec<Name>,
+        done: &mut HashSet<Name>,
+    ) -> Result<(), String> {
+        match schema {
+            AvroSchema::Ref { .. } => match resolve_ref(schema, refs) {
+                Ok(resolved) => check(resolved, refs, path, done),
+                // The decoder reports the unknown name.
+                Err(_) => Ok(()),
+            },
+            AvroSchema::Record(record) => {
+                let name = record.name.fully_qualified_name(&None);
+                if path.contains(&name) {
+                    return Err(format!(
+                        "recursive type '{}' is not supported",
+                        name.fullname(None)
+                    ));
+                }
+                if done.contains(&name) {
+                    return Ok(());
+                }
+                path.push(name);
+                for field in &record.fields {
+                    check(&field.schema, refs, path, done)?;
+                }
+                done.insert(path.pop().unwrap());
+                Ok(())
+            }
+            AvroSchema::Array(array) => check(&array.items, refs, path, done),
+            AvroSchema::Map(map) => check(&map.types, refs, path, done),
+            AvroSchema::Union(union) => union
+                .variants()
+                .iter()
+                .try_for_each(|variant| check(variant, refs, path, done)),
+            AvroSchema::Decimal(decimal) => check(&decimal.inner, refs, path, done),
+            AvroSchema::Fixed(fixed) => {
+                let limit = apache_avro::max_allocation_bytes(DEFAULT_MAX_ALLOCATION_BYTES);
+                if fixed.size > limit {
+                    return Err(format!(
+                        "fixed type '{}' has size {}, larger than the limit of {limit} bytes",
+                        fixed.name.fullname(None),
+                        fixed.size
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    check(avro_schema, refs, &mut Vec::new(), &mut HashSet::new())
+}
+
+/// The default of [apache_avro::max_allocation_bytes], which `apache-avro`
+/// does not export.
+const DEFAULT_MAX_ALLOCATION_BYTES: usize = 512 * 1024 * 1024;
 
 /// Find a field in a record schema.
 fn lookup_field<'a>(fields: &'a [RecordField], field: &'a Field) -> Option<&'a RecordField> {

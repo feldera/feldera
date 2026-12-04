@@ -724,6 +724,70 @@ pub fn cdc_field_config_errors(engine: &dyn ConnectorTestEngine) {
     }
 }
 
+/// A parser refuses a schema that the decoder cannot decode with bounded resources: a
+/// named type that contains itself, or a `fixed` type larger than the allocation limit.
+/// The check covers the fields that the table does not use, since the decoder decodes
+/// them too.
+#[engine_test]
+pub fn schema_decode_limits(engine: &dyn ConnectorTestEngine) {
+    let collection = engine
+        .input_collection(&id_relation(), &InputOptions::default())
+        .unwrap();
+    let schema = |extra: &str| {
+        format!(
+            r#"{{"type": "record", "name": "R", "fields": [{{"name": "id", "type": "long"}}, {extra}]}}"#
+        )
+    };
+    let new_parser = |schema: String| {
+        get_input_format("avro").unwrap().new_parser(
+            "test_endpoint",
+            &collection.input_handle(),
+            &serde_json::to_value(config(AvroUpdateFormat::Raw, &schema)).unwrap(),
+        )
+    };
+    for (extra, expected_error) in [
+        (
+            r#"{"name": "d", "type": {"type": "record", "name": "N", "fields": [{"name": "next", "type": "N"}]}}"#,
+            "recursive type 'N' is not supported",
+        ),
+        (
+            r#"{"name": "d", "type": {"type": "record", "name": "N", "fields": [{"name": "next", "type": ["null", "N"]}]}}"#,
+            "recursive type 'N' is not supported",
+        ),
+        (
+            r#"{"name": "d", "type": {"type": "record", "name": "A", "fields": [{"name": "b", "type": {"type": "array", "items": {"type": "record", "name": "B", "fields": [{"name": "a", "type": "A"}]}}}]}}"#,
+            "recursive type 'A' is not supported",
+        ),
+        (
+            r#"{"name": "r", "type": ["null", "R"]}"#,
+            "recursive type 'R' is not supported",
+        ),
+        (
+            r#"{"name": "f", "type": {"type": "fixed", "name": "F", "size": 1099511627776}}"#,
+            "fixed type 'F' has size 1099511627776",
+        ),
+        (
+            r#"{"name": "f", "type": {"type": "fixed", "name": "F", "size": 1099511627776, "logicalType": "decimal", "precision": 10, "scale": 2}}"#,
+            "fixed type 'F' has size 1099511627776",
+        ),
+    ] {
+        let error = match new_parser(schema(extra)) {
+            Ok(_) => panic!("the parser accepts the schema with {extra}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains(expected_error),
+            "expected '{expected_error}' in '{error}'"
+        );
+    }
+
+    // A named type that appears twice, but not inside itself, is not recursive.
+    new_parser(schema(
+        r#"{"name": "a", "type": {"type": "record", "name": "P", "fields": [{"name": "x", "type": {"type": "fixed", "name": "F", "size": 16}}]}}, {"name": "b", "type": "P"}, {"name": "c", "type": "F"}"#,
+    ))
+    .unwrap();
+}
+
 /// A nullable column that the Avro schema lacks is NULL.
 #[engine_test]
 pub fn extra_columns(engine: &dyn ConnectorTestEngine) {

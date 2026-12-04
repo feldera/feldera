@@ -27,6 +27,11 @@ Source edition can be found on github.
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
 
+- Connectors: the Avro input format refuses a schema with a recursive type (a
+  named type that contains itself) or a `fixed` type larger than 512 MiB, also
+  in fields that the table does not use.  Before, a message for such a schema
+  could stop the pipeline.
+
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
   pipeline now waits only when the queued records are in two or more batches.
