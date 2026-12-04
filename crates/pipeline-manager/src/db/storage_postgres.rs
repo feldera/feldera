@@ -849,6 +849,51 @@ impl Storage for StoragePostgres {
         Ok(extended_pipeline)
     }
 
+    async fn stage_program(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+        platform_version: &str,
+        program_code: &Option<String>,
+        udf_rust: &Option<String>,
+        udf_toml: &Option<String>,
+        program_config: &Option<serde_json::Value>,
+    ) -> Result<ExtendedPipelineDescr, DBError> {
+        let mut client = self.pool.get().await?;
+        let txn = transaction::begin(&mut client).await?;
+        operations::pipeline::stage_program(
+            &txn,
+            tenant_id,
+            pipeline_name,
+            &operations::pipeline::StagedProgramUpdates {
+                program_code,
+                udf_rust,
+                udf_toml,
+                program_config,
+            },
+            platform_version,
+        )
+        .await?;
+        let pipeline =
+            operations::pipeline::get_pipeline(&txn, tenant_id, pipeline_name, false).await?;
+        txn.commit().await?;
+        Ok(pipeline)
+    }
+
+    async fn discard_staged_program(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+    ) -> Result<ExtendedPipelineDescr, DBError> {
+        let mut client = self.pool.get().await?;
+        let txn = transaction::begin(&mut client).await?;
+        operations::pipeline::discard_staged_program(&txn, tenant_id, pipeline_name).await?;
+        let pipeline =
+            operations::pipeline::get_pipeline(&txn, tenant_id, pipeline_name, false).await?;
+        txn.commit().await?;
+        Ok(pipeline)
+    }
+
     async fn delete_pipeline(
         &self,
         tenant_id: TenantId,
@@ -1139,6 +1184,38 @@ impl Storage for StoragePostgres {
     ) -> Result<PipelineId, DBError> {
         let mut client = self.pool.get().await?;
         let txn = transaction::begin(&mut client).await?;
+        let pipeline_id = operations::pipeline::set_deployment_resources_desired_status(
+            &txn,
+            tenant_id,
+            pipeline_name,
+            ResourcesDesiredStatus::Provisioned,
+            Some(initial),
+            Some(bootstrap_config),
+            dismiss_error,
+        )
+        .await?;
+        txn.commit().await?;
+        Ok(pipeline_id)
+    }
+
+    async fn apply_staged_program_and_start(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+        staged_program_version: Version,
+        initial: RuntimeDesiredStatus,
+        bootstrap_config: BootstrapConfig,
+        dismiss_error: bool,
+    ) -> Result<PipelineId, DBError> {
+        let mut client = self.pool.get().await?;
+        let txn = transaction::begin(&mut client).await?;
+        operations::pipeline::apply_staged_program(
+            &txn,
+            tenant_id,
+            pipeline_name,
+            staged_program_version,
+        )
+        .await?;
         let pipeline_id = operations::pipeline::set_deployment_resources_desired_status(
             &txn,
             tenant_id,
@@ -1591,6 +1668,14 @@ impl Storage for StoragePostgres {
                 .await?;
             }
         }
+        operations::pipeline::reset_staged_compilations_for_worker(
+            &txn,
+            true,
+            platform_version,
+            worker_id,
+            total_workers,
+        )
+        .await?;
         txn.commit().await?;
         Ok(())
     }
@@ -1674,6 +1759,14 @@ impl Storage for StoragePostgres {
                 .await?;
             }
         }
+        operations::pipeline::reset_staged_compilations_for_worker(
+            &txn,
+            false,
+            platform_version,
+            worker_id,
+            total_workers,
+        )
+        .await?;
         txn.commit().await?;
         Ok(())
     }

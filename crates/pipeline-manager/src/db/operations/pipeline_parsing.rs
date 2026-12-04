@@ -4,8 +4,9 @@ use crate::db::types::monitor::{
 };
 use crate::db::types::pipeline::{
     ClientMetadata, ExtendedPipelineDescr, ExtendedPipelineDescrEventInfo,
-    ExtendedPipelineDescrMonitoring, PipelineId, parse_string_as_bootstrap_config,
-    parse_string_as_runtime_desired_status, parse_string_as_runtime_status,
+    ExtendedPipelineDescrMonitoring, PipelineId, StagedProgram, StagedProgramStatus,
+    parse_string_as_bootstrap_config, parse_string_as_runtime_desired_status,
+    parse_string_as_runtime_status,
 };
 use crate::db::types::program::{ProgramError, ProgramStatus};
 use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus};
@@ -37,7 +38,12 @@ pub const PIPELINE_COLUMNS_ALL: &str =
      p.deployment_resources_status, p.deployment_resources_status_details, p.deployment_resources_status_since,
      p.deployment_resources_desired_status, p.deployment_resources_desired_status_since,
      p.deployment_runtime_status, p.deployment_runtime_status_details, p.deployment_runtime_status_since,
-     p.deployment_runtime_desired_status, p.deployment_runtime_desired_status_since, p.bootstrap_policy
+     p.deployment_runtime_desired_status, p.deployment_runtime_desired_status_since, p.bootstrap_policy,
+     p.staged_program_code, p.staged_udf_rust, p.staged_udf_toml, p.staged_program_config,
+     p.staged_platform_version, p.staged_program_version, p.staged_program_status,
+     p.staged_program_status_since, p.staged_program_error, p.staged_program_info,
+     p.staged_program_binary_source_checksum, p.staged_program_binary_integrity_checksum,
+     p.staged_program_info_integrity_checksum, p.max_program_version
      ";
 
 /// Subset of pipeline columns needed to parse a row into an
@@ -51,7 +57,9 @@ pub const PIPELINE_COLUMNS_MONITORING: &str =
      p.deployment_resources_status, p.deployment_resources_status_since,
      p.deployment_resources_desired_status, p.deployment_resources_desired_status_since,
      p.deployment_runtime_status, p.deployment_runtime_status_details, p.deployment_runtime_status_since,
-     p.deployment_runtime_desired_status, p.deployment_runtime_desired_status_since, p.bootstrap_policy
+     p.deployment_runtime_desired_status, p.deployment_runtime_desired_status_since, p.bootstrap_policy,
+     p.staged_platform_version, p.staged_program_version, p.staged_program_status,
+     p.staged_program_status_since
      ";
 
 /// Minimal subset of pipeline columns used to parse a row into an
@@ -115,6 +123,8 @@ pub fn parse_pipeline_row_all(row: &Row) -> Result<ExtendedPipelineDescr, DBErro
         deployment_runtime_status_since: parse_from_row_deployment_runtime_status_since(row),
         deployment_runtime_desired_status: parse_from_row_deployment_runtime_desired_status(row)?,
         deployment_runtime_desired_status_since: parse_from_row_deployment_runtime_desired_status_since(row),
+        staged_program: parse_from_row_staged_program(row)?,
+        max_program_version: Version(row.get("max_program_version")),
     })
 }
 
@@ -154,6 +164,7 @@ pub fn parse_pipeline_row_monitoring(row: &Row) -> Result<ExtendedPipelineDescrM
         deployment_runtime_status_since: parse_from_row_deployment_runtime_status_since(row),
         deployment_runtime_desired_status: parse_from_row_deployment_runtime_desired_status(row)?,
         deployment_runtime_desired_status_since: parse_from_row_deployment_runtime_desired_status_since(row),
+        staged_program: parse_from_row_staged_program_status(row)?,
     })
 }
 
@@ -320,6 +331,47 @@ fn parse_from_row_program_binary_integrity_checksum(row: &Row) -> Option<String>
 
 fn parse_from_row_program_info_integrity_checksum(row: &Row) -> Option<String> {
     row.get("program_info_integrity_checksum")
+}
+
+/// Status of the staged program, if one is staged.
+fn parse_from_row_staged_program_status(row: &Row) -> Result<Option<StagedProgramStatus>, DBError> {
+    let Some(program_version) = row.get::<_, Option<i64>>("staged_program_version") else {
+        return Ok(None);
+    };
+    Ok(Some(StagedProgramStatus {
+        platform_version: row.get("staged_platform_version"),
+        program_version: Version(program_version),
+        program_status: row.get::<_, String>("staged_program_status").try_into()?,
+        program_status_since: row.get("staged_program_status_since"),
+    }))
+}
+
+/// The staged program, if one is staged.
+fn parse_from_row_staged_program(row: &Row) -> Result<Option<StagedProgram>, DBError> {
+    let Some(status) = parse_from_row_staged_program_status(row)? else {
+        return Ok(None);
+    };
+    let program_info = match row.get::<_, Option<String>>("staged_program_info") {
+        None => None,
+        Some(s) => Some(deserialize_json_value(&s)?),
+    };
+    Ok(Some(StagedProgram {
+        program_code: row.get("staged_program_code"),
+        udf_rust: row.get("staged_udf_rust"),
+        udf_toml: row.get("staged_udf_toml"),
+        program_config: deserialize_json_value(row.get("staged_program_config"))?,
+        platform_version: status.platform_version,
+        program_version: status.program_version,
+        program_status: status.program_status,
+        program_status_since: status.program_status_since,
+        program_error: deserialize_program_error_with_default(
+            &row.get::<_, String>("staged_program_error"),
+        ),
+        program_info,
+        program_binary_source_checksum: row.get("staged_program_binary_source_checksum"),
+        program_binary_integrity_checksum: row.get("staged_program_binary_integrity_checksum"),
+        program_info_integrity_checksum: row.get("staged_program_info_integrity_checksum"),
+    }))
 }
 
 fn parse_from_row_deployment_error(row: &Row) -> Result<Option<ErrorResponse>, DBError> {
@@ -584,6 +636,8 @@ mod tests {
     fn column_to_descriptor_fields(column: String) -> Vec<String> {
         match column.as_str() {
             "client_metadata" => vec!["description".to_string(), "tags".to_string()],
+            // The `staged_*` columns together populate the one `staged_program` field.
+            c if c.starts_with("staged_") => vec!["staged_program".to_string()],
             _ => vec![column],
         }
     }
@@ -593,6 +647,7 @@ mod tests {
         s.split(",")
             .map(|s| s.split(".").collect_vec()[1].trim().to_string())
             .flat_map(column_to_descriptor_fields)
+            .unique()
             .collect()
     }
 
@@ -634,6 +689,8 @@ mod tests {
 
         // Descriptor that should be the result of all fields
         let all_descr = serde_json::to_value(ExtendedPipelineDescr {
+            max_program_version: Version(0),
+            staged_program: None,
             id: PipelineId(Uuid::from_u128(1)),
             name: "".to_string(),
             description: Default::default(),
@@ -690,6 +747,7 @@ mod tests {
 
         // Descriptor that should be the result of monitoring fields
         let monitoring_descr = serde_json::to_value(ExtendedPipelineDescrMonitoring {
+            staged_program: None,
             id: PipelineId(Uuid::from_u128(1)),
             name: "".to_string(),
             description: Default::default(),

@@ -1227,6 +1227,8 @@ fn pipeline_record(pipeline: &ExtendedPipelineDescr) -> serde_json::Value {
         deployment_runtime_status_since,
         deployment_runtime_desired_status,
         deployment_runtime_desired_status_since,
+        staged_program,
+        max_program_version,
     } = pipeline;
     serde_json::json!({
         "id": id,
@@ -1268,6 +1270,8 @@ fn pipeline_record(pipeline: &ExtendedPipelineDescr) -> serde_json::Value {
         "deployment_runtime_status_since": deployment_runtime_status_since,
         "deployment_runtime_desired_status": deployment_runtime_desired_status,
         "deployment_runtime_desired_status_since": deployment_runtime_desired_status_since,
+        "staged_program": staged_program,
+        "max_program_version": max_program_version,
     })
 }
 

@@ -42,6 +42,10 @@ impl ExtendedPipelineDescrRunner {
         match self {
             ExtendedPipelineDescrRunner::Monitoring(pipeline) => pipeline.clone(),
             ExtendedPipelineDescrRunner::Complete(pipeline) => ExtendedPipelineDescrMonitoring {
+                staged_program: pipeline
+                    .staged_program
+                    .as_ref()
+                    .map(|staged| staged.status()),
                 id: pipeline.id,
                 name: pipeline.name.clone(),
                 description: pipeline.description.clone(),
@@ -449,6 +453,40 @@ pub(crate) trait Storage {
         program_config: &Option<serde_json::Value>,
     ) -> Result<ExtendedPipelineDescr, DBError>;
 
+    /// Stages a program that replaces the active program at the next start, in all deployment
+    /// statuses. A `None` field keeps the staged value, or the active value if no program is
+    /// staged.
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_program(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+        platform_version: &str,
+        program_code: &Option<String>,
+        udf_rust: &Option<String>,
+        udf_toml: &Option<String>,
+        program_config: &Option<serde_json::Value>,
+    ) -> Result<ExtendedPipelineDescr, DBError>;
+
+    /// Discards the staged program.
+    async fn discard_staged_program(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+    ) -> Result<ExtendedPipelineDescr, DBError>;
+
+    /// Makes the compiled staged program with this version the active program and sets the
+    /// desired status to `Provisioned`, in one transaction.
+    async fn apply_staged_program_and_start(
+        &self,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+        staged_program_version: Version,
+        initial: RuntimeDesiredStatus,
+        bootstrap_config: BootstrapConfig,
+        dismiss_error: bool,
+    ) -> Result<PipelineId, DBError>;
+
     /// Deletes an existing pipeline.
     async fn delete_pipeline(
         &self,
@@ -713,6 +751,8 @@ pub(crate) trait Storage {
 
     /// Retrieves the pipeline which is stopped, whose program status has been Pending
     /// for the longest, and is of the current platform version. Returns `None` if none is found.
+    /// If there is none, returns a staged program with that status, in the form of the active
+    /// program.
     async fn get_next_sql_compilation(
         &self,
         platform_version: &str,
@@ -739,6 +779,8 @@ pub(crate) trait Storage {
 
     /// Retrieves the pipeline which is stopped, whose program status has been SqlCompiled
     /// for the longest, and is of the current platform version. Returns `None` if none is found.
+    /// If there is none, returns a staged program with that status, in the form of the active
+    /// program.
     async fn get_next_rust_compilation(
         &self,
         platform_version: &str,
@@ -748,7 +790,8 @@ pub(crate) trait Storage {
 
     /// Counts pipelines with outstanding compilation work: stopped pipelines
     /// whose program status is `Pending`, `CompilingSql`, `SqlCompiled`, or
-    /// `CompilingRust`. The predicate must stay the union of the four worker
+    /// `CompilingRust`, and pipelines whose staged program has such a status.
+    /// The predicate must stay the union of the four worker
     /// queries; the full invariant is documented at
     /// `operations::pipeline::count_pipelines_needing_compilation`.
     async fn count_pipelines_needing_compilation(&self) -> Result<u64, DBError>;

@@ -341,6 +341,8 @@ pub struct CommonConfig {
     /// - `testing`
     /// - `rust_compiler_full_cleanup`: the Rust compiler fully cleans up the target directory if the
     ///   disk space usage is approaching its limit, and the one of the Gen-2 UDF workspace too.
+    /// - `staged_program`: Allows to compile a new program while the pipeline runs, and to make it
+    ///   active at the next start.
     #[arg(verbatim_doc_comment, long, env = "FELDERA_UNSTABLE_FEATURES")]
     pub unstable_features: Option<String>,
 

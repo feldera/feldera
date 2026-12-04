@@ -224,8 +224,8 @@ jobs:
           RUST_LOG: info
           RUST_BACKTRACE: 1
           FELDERA_ENABLE_HTTPS: true
-          # Needed by test_update_runtime.py
-          FELDERA_UNSTABLE_FEATURES: "testing"
+          # Needed by test_update_runtime.py and test_staged_program.py
+          FELDERA_UNSTABLE_FEATURES: "testing,staged_program"
           # Cap cargo parallelism inside the manager: each pipeline submit
           # triggers a Rust build, and pytest workers can submit concurrently.
           CARGO_BUILD_JOBS: ${{ vars.CI_RUNNER_CORES || 20 }}
