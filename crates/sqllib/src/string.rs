@@ -1164,6 +1164,9 @@ mod test {
     /// limit.
     fn samples() -> Vec<String> {
         let mut v: Vec<String> = (0..=INLINE_CAP + 8).map(|n| "x".repeat(n)).collect();
+        // A different byte at each position.
+        let digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+        v.extend((0..=INLINE_CAP + 8).map(|n| digits[..n].to_string()));
         v.extend(
             [
                 "",

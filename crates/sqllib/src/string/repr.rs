@@ -68,15 +68,31 @@ impl Inline {
     /// Returns `s` as an inline string, or `None` if `s` is too long.
     #[inline]
     pub(super) fn new(s: &str) -> Option<Self> {
-        if s.len() > INLINE_CAP {
+        let b = s.as_bytes();
+        let n = b.len();
+        if n > INLINE_CAP {
             return None;
         }
-        let mut buf = [0u8; INLINE_CAP];
-        buf[..s.len()].copy_from_slice(s.as_bytes());
-        // SAFETY: `s.len() <= INLINE_CAP`, and `InlineLen` has a variant for
-        // each value in `0..=INLINE_CAP`.
-        let len = unsafe { std::mem::transmute::<u8, InlineLen>(s.len() as u8) };
-        Some(Self { len, buf })
+        // Two overlapping loads in place of a `memcpy` call of variable length.
+        let text: u128 = if n >= 8 {
+            let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(b[n - 8..].try_into().unwrap());
+            lo as u128 | (hi as u128) << (8 * (n - 8))
+        } else if n >= 4 {
+            let lo = u32::from_le_bytes(b[..4].try_into().unwrap());
+            let hi = u32::from_le_bytes(b[n - 4..].try_into().unwrap());
+            lo as u128 | (hi as u128) << (8 * (n - 4))
+        } else if n > 0 {
+            b[0] as u128 | (b[n / 2] as u128) << (8 * (n / 2)) | (b[n - 1] as u128) << (8 * (n - 1))
+        } else {
+            0
+        };
+        let bytes = (n as u128 | text << 8).to_le_bytes();
+        // SAFETY: `Inline` is `repr(C)` and 16 bytes, so byte 0 is `len` and
+        // bytes 1.. are `buf`. Byte 0 is `n <= INLINE_CAP`, and `InlineLen`
+        // has a variant for each value in `0..=INLINE_CAP`. `buf[..n]` is
+        // `s`, which is valid UTF-8, and the other bytes are 0.
+        Some(unsafe { std::mem::transmute::<[u8; 16], Self>(bytes) })
     }
 
     /// Returns the concatenation of `strings`, which has length `len`, as an
