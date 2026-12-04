@@ -19,6 +19,8 @@ readme = { workspace = true }
 # Store a string of 15 bytes or less inline in `SqlString`, without a
 # reference count. The SQL statement `SET FELDERA_SMALL_STRING = true` enables it.
 small-string = []
+# For an A/B test only: on by default, so that the QA workloads use it.
+default = ["small-string"]
 
 [dependencies]
 arcstr = { workspace = true, features = ["serde"] }
