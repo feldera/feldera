@@ -118,6 +118,7 @@ export type {
   CheckpointSyncStatus,
   Chunk,
   CircuitInputWatermark,
+  ClickHouseReaderConfig,
   ClientMetadata,
   ClientOptions,
   ClockAdvanceData,

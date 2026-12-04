@@ -431,6 +431,68 @@ export type CircuitInputWatermark = {
 }
 
 /**
+ * ClickHouse input connector configuration.
+ *
+ * The connector reads a snapshot of a ClickHouse table once, with
+ * `SELECT ... FORMAT ArrowStream`, and then ends its input. To keep the
+ * table up to date after the snapshot, add a connector that reads the
+ * changes, such as Kafka, with `start_after` set to a label of this
+ * connector.
+ *
+ * The connector reads the columns of the Feldera table by name. The
+ * ClickHouse table can have more columns, which the connector ignores.
+ */
+export type ClickHouseReaderConfig = {
+  /**
+   * ClickHouse database that contains `table`.
+   */
+  database?: string
+  /**
+   * Optional row filter: a ClickHouse boolean expression for the `WHERE`
+   * clause of the query, e.g. `sold_date >= '2024-01-01'`.
+   */
+  filter?: string | null
+  /**
+   * Number of threads that convert the Arrow batches from ClickHouse into
+   * table rows. Defaults to `4`.
+   */
+  num_parsers?: number
+  /**
+   * Password of the ClickHouse user.
+   */
+  password?: string | null
+  /**
+   * ClickHouse [settings] for the query, for example
+   * `{"max_threads": "8"}`.
+   *
+   * [settings]: https://clickhouse.com/docs/operations/settings/settings
+   */
+  settings?: {
+    [key: string]: string
+  }
+  /**
+   * ClickHouse table to read.
+   */
+  table: string
+  /**
+   * Read the table in one [transaction], which commits after the last row,
+   * so that the views do not show partial results. Defaults to `false`.
+   *
+   * [transaction]: https://docs.feldera.com/pipelines/transactions
+   */
+  transaction?: boolean
+  /**
+   * URL of the ClickHouse HTTP interface, e.g. `http://localhost:8123`
+   * or `https://abc.clickhouse.cloud:8443`.
+   */
+  url: string
+  /**
+   * ClickHouse user.
+   */
+  user?: string
+}
+
+/**
  * Client-generated data stored alongside a pipeline.
  *
  * The fields are stored together as a single JSON object in the
@@ -7438,6 +7500,10 @@ export type TransportConfig =
   | {
       config: DynamoDbWriterConfig
       name: 'dynamodb_output'
+    }
+  | {
+      config: ClickHouseReaderConfig
+      name: 'clickhouse_input'
     }
   | {
       config: RedisOutputConfig
