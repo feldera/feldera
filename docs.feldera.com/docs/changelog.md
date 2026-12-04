@@ -38,12 +38,15 @@ Source edition can be found on github.
   the server rejects after the pipeline started, for example after a password
   change: the connector now waits for access, where before it dropped each
   batch. The connector also reports itself as unhealthy when a database call
-  has no answer and no error for 30 seconds. A failure that comes back
-  each time, such as a role that is configured as read-only, now stops the
-  output of the connector until the cause is corrected. Its output buffer
-  then fills, and the whole pipeline stops taking input, so its other output
-  connectors stop too. Set `max_retries` to `9` for the behavior of before.
-  See [connection loss and connection
+  has no answer and no error for 30 seconds. A failure that comes back each
+  time now stops the output of the connector until the cause is corrected.
+  Examples are a role that is configured as read-only, and one row that a
+  trigger or an extension rejects with an internal error (`XX000`). The
+  output buffer of the connector then fills, and the whole pipeline stops
+  taking input, so its other output connectors stop too. No checkpoint
+  completes in the meantime, and a suspend of the pipeline waits. Set
+  `max_retries` to `9` to drop a batch after 10 attempts, as before. See
+  [connection loss and connection
   poolers](/connectors/sinks/postgresql#connection-loss-and-connection-poolers).
 
 ## v0.394.0

@@ -166,6 +166,8 @@ The wait for a connection has no limit. A failed login or a failed `BEGIN`
 uses no attempt. After a transaction starts, a temporary failure during a write
 or commit uses one attempt. A temporary prepare error after a reconnect also
 uses one attempt if the server keeps the session open.
+After a long failure, the next attempt can come up to 60 seconds after the
+server is back because the wait between attempts grows to 60 seconds.
 
 If the server rejects a login, restore access for the role on the server. If
 the credentials changed, restart the pipeline. It reads its secrets at startup.
@@ -184,13 +186,15 @@ drops a batch, the status gives the error. A successful batch clears the error.
 A pipeline that starts while the server or the pooler is unavailable fails at
 startup.
 
-Some of the server-side errors come back each time. Examples are a statement
-that is always slower than the statement timeout of the server, and a role
-that is configured as read-only. Without `max_retries`, the connector then
-writes the batch again until the cause is corrected, and it writes no later
-batch in the meantime. Its output buffer then fills, and the pipeline stops
-taking input, so all the other output connectors of the pipeline stop too.
-Set `max_retries` to drop such a batch instead.
+Some errors recur on every attempt. A statement can exceed the server's
+statement timeout each time. A role can have read-only access. A trigger or
+an extension can reject one row with an internal error (SQLSTATE `XX000`).
+Without `max_retries`, that batch holds up all later batches until the cause
+clears. Once the output buffer fills, the pipeline stops taking input and its
+other outputs stop too. While the connector cannot write, no checkpoint
+completes and a request to suspend the pipeline waits. A checkpoint needs all
+output from before it to reach the sink. Set `max_retries` to limit the write
+attempts and drop the batch when it reaches the limit.
 
 With more than one thread, a failure drops the part of the batch that the
 failed thread had. The other threads commit their parts.
