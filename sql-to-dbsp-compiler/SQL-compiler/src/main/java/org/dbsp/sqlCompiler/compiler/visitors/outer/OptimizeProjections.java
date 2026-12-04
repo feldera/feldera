@@ -430,7 +430,8 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
             if (input.outputType().is(DBSPTypeZSet.class) &&
                     RemoveIdentityOperators.isIdentityFunction(value)) {
                 // deindex(mapindex) = nothing
-                this.map(operator, input.node().to(DBSPSimpleOperator.class));
+                // The input is in the new circuit already
+                this.map(operator.outputPort(), input, false);
                 return;
             }
             // deindex(mapindex(f)) = map(value of f)
