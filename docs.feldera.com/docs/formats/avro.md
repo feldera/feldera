@@ -71,6 +71,9 @@ connector is attached to:
   Conversely, the SQL table can contain **nullable** columns that are not present in the schema.  Such columns will
   be set to `NULL` during deserialization.
 
+* No type in the Avro schema, including in fields that the SQL table does not have, can be
+  recursive: a named type cannot contain itself.  A `fixed` type can be at most 512 MiB.
+
 A SQL column and a field in the Avro schema are compatible if the following conditions are satisfied:
 
 * If the Avro field is nullable, the SQL column is also nullable (however, a non-nullable

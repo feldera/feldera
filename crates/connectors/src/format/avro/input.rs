@@ -3,7 +3,7 @@ use crate::{
     catalog::{AvroStream, InputCollectionHandle},
     format::{
         Splitter, SpongeSplitter,
-        avro::schema::{schema_json, validate_struct_schema},
+        avro::schema::{schema_json, validate_decodable_schema, validate_struct_schema},
     },
 };
 use apache_avro::{
@@ -328,6 +328,10 @@ impl AvroParser {
             .iter()
             .map(|(name, schema)| (name.clone(), (*schema).clone()))
             .collect();
+
+        validate_decodable_schema(&schema, &refs).map_err(|e| {
+            ControllerError::schema_validation_error(&format!("error validating Avro schema: {e}"))
+        })?;
 
         let value_schema = self.value_schema(&schema)?.clone();
 
