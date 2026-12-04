@@ -4303,8 +4303,10 @@ export type OutputEndpointConfig = ConnectorConfig & {
  */
 export type OutputEndpointMetrics = {
   /**
-   * Number of records written so far while the connector is processing a
-   * batch of updates.  Resets to 0 after the batch is committed.
+   * Number of records written so far in the current output batch.
+   * The count resets to 0 after commit.
+   * The PostgreSQL connector subtracts the rows of each failed attempt.
+   * The count can be 0 while the batch is still in progress.
    *
    * `None` when the connector does not support batch-progress reporting.
    */

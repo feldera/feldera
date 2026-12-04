@@ -358,6 +358,7 @@ impl PostgresWorker {
             } else {
                 TransactionState::Rejected
             };
+            self.discard_attempt_counts();
 
             return Err(error);
         }
@@ -451,6 +452,20 @@ impl PostgresWorker {
         self.flush_upsert();
     }
 
+    /// Drops the counts of an attempt whose transaction did not commit, and
+    /// takes its rows out of the live count that the workers share.
+    fn discard_attempt_counts(&mut self) {
+        let rows = std::mem::take(&mut self.num_rows) as u64;
+        self.num_bytes = 0;
+        if rows != 0 {
+            // Saturate: the endpoint sets the live count to 0 at batch boundaries.
+            self.records_written
+                .update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                    total.saturating_sub(rows)
+                });
+        }
+    }
+
     /// Opens a new connection and prepares the statements on it.
     ///
     /// This replaces a session that still answers too. Such a session can be
@@ -467,8 +482,7 @@ impl PostgresWorker {
         // The transaction is lost, so drop what it had written from the
         // count. Release it before the client that it borrows goes away.
         self.transaction = None;
-        self.num_bytes = 0;
-        self.num_rows = 0;
+        self.discard_attempt_counts();
 
         // Close the old session before the new one logs in. The server or a
         // pooler can limit the connections of the role, and the old session
@@ -652,6 +666,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // the compiler, so it is on this function to keep two of them from
         // overlapping.
         self.transaction = None;
+        self.discard_attempt_counts();
 
         let client = self.client.as_mut().ok_or_else(|| {
             BackoffError::Temporary(anyhow!(
@@ -669,11 +684,6 @@ These statements were successfully prepared before reconnecting. Does the table 
         let transaction: postgres::Transaction<'static> = unsafe { std::mem::transmute(txn) };
         self.transaction = Some(transaction);
 
-        // Start counting afresh: whatever the previous transaction wrote was
-        // either reported at its commit or lost with it. Writing a batch again
-        // encodes it from the start, so its rows are counted from the start too.
-        self.num_bytes = 0;
-        self.num_rows = 0;
         self.batch_rows = 0;
         self.transaction_state = TransactionState::Open;
 
@@ -688,8 +698,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // report a retryable failure so that the batch is written again.
         if self.transaction_state == TransactionState::Lost {
             self.transaction = None;
-            self.num_bytes = 0;
-            self.num_rows = 0;
+            self.discard_attempt_counts();
             let cause = self.lost_cause.take();
             return Err(BackoffError::Temporary(anyhow!(
                 "the transaction was lost before the rows for table {:?} could be \
@@ -715,6 +724,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         // commit with `ROLLBACK` and no error, which would report the rows this
         // transaction wrote as written when they were all discarded.
         if self.transaction_state == TransactionState::Rejected {
+            self.discard_attempt_counts();
             let rollback = match transaction.rollback().map_err(LibraryError::wrap) {
                 Ok(()) => String::new(),
                 Err(e) => format!(" Rolling the transaction back also failed: {e}."),
@@ -729,7 +739,9 @@ These statements were successfully prepared before reconnecting. Does the table 
             )));
         }
 
-        transaction.commit()?;
+        transaction
+            .commit()
+            .inspect_err(|_| self.discard_attempt_counts())?;
 
         let num_bytes = std::mem::take(&mut self.num_bytes);
         let num_rows = std::mem::take(&mut self.num_rows);
@@ -905,6 +917,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             // the transaction just opened, so release it here rather than leave
             // the session idle in a transaction until the next batch starts.
             self.transaction = None;
+            self.discard_attempt_counts();
             return Err(BackoffError::Permanent(e));
         }
 
@@ -2839,6 +2852,117 @@ pub mod tests {
 
             endpoint.consumer().batch_end();
             assert_eq!(records_written(&endpoint), 0);
+        }
+
+        /// A writer that loses its transaction takes its rows out of the live
+        /// count at once, while another writer still waits for a lock.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn progress_counter_discards_lost_attempt_before_batch_end(
+            engine: &dyn ConnectorTestEngine,
+        ) {
+            use super::super::{JsonFlavor, RecordFormat, WorkerCommand};
+            use feldera_adapterlib::test::wait;
+
+            let mut client = pg_client();
+            setup_table(&mut client);
+            let mut endpoint = make_endpoint_flush_every(2, 1);
+            endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+            let mut lock = client.transaction().unwrap();
+            lock.execute(
+                &format!(
+                    r#"INSERT INTO "{TEST_TABLE}" (id, b, s) VALUES (1, true, ''), (4, true, '')"#
+                ),
+                &[],
+            )
+            .unwrap();
+
+            // Give each writer one successful statement before it waits on its second key.
+            for (handle, start) in endpoint.handles.iter().zip([0, 3]) {
+                let rows: Vec<_> = (start..start + 3).map(numbered_record).collect();
+                let batch = build_insert_batch(engine, &rows);
+                let range = batch
+                    .split(1, RecordFormat::Json(JsonFlavor::Postgres))
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                handle.cmd_tx.send(WorkerCommand::Encode(range)).unwrap();
+            }
+
+            let mut waiters = Vec::new();
+            wait(
+                || {
+                    waiters = lock
+                        .query(
+                            "SELECT pid FROM pg_locks WHERE NOT granted \
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                            &[],
+                        )
+                        .unwrap();
+                    waiters.len() == 2
+                },
+                60_000,
+            )
+            .expect("both writers must reach their locked keys");
+            assert_eq!(records_written(&endpoint), 2);
+            let pid: i32 = waiters[0].get(0);
+            let terminated: bool = lock
+                .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+                .unwrap()
+                .get(0);
+            assert!(terminated);
+
+            // Only the writer that lost its transaction can finish encoding.
+            crossbeam::channel::select! {
+                recv(endpoint.handles[0].result_rx) -> reply => reply.unwrap(),
+                recv(endpoint.handles[1].result_rx) -> reply => reply.unwrap(),
+                default(std::time::Duration::from_secs(60)) => panic!("the failed writer did not finish encoding"),
+            };
+            assert_eq!(records_written(&endpoint), 1);
+            lock.rollback().unwrap();
+        }
+
+        /// A writer removes its rows from the live count when PostgreSQL rejects a statement.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn progress_counter_discards_rejected_attempt_before_batch_end(
+            engine: &dyn ConnectorTestEngine,
+        ) {
+            use super::super::BroadcastCommand;
+            use std::time::Duration;
+
+            let mut client = pg_client();
+            client
+                .batch_execute("SET statement_timeout = '10s'")
+                .unwrap();
+            setup_table(&mut client);
+            // Each new row flushes the previous row. Row 2 flushes row 1 and triggers the check.
+            let batch = build_insert_batch(engine, &make_records(3));
+            client
+                .batch_execute(&format!(
+                    r#"ALTER TABLE "{TEST_TABLE}" ADD CONSTRAINT reject_id_one CHECK (id <> 1)"#
+                ))
+                .unwrap();
+
+            let (sender, receiver) = crossbeam::channel::bounded(1);
+            std::thread::spawn(move || {
+                let mut endpoint = make_endpoint_flush_every(1, 1);
+                endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+                endpoint.encode(batch).unwrap();
+                let live_count = records_written(&endpoint);
+                let result = endpoint.broadcast_and_collect(BroadcastCommand::BatchEnd);
+                drop(endpoint);
+                let _ = sender.send((live_count, result));
+            });
+
+            let reply = receiver.recv_timeout(Duration::from_secs(60));
+            client
+                .batch_execute(&format!(
+                    r#"ALTER TABLE "{TEST_TABLE}" DROP CONSTRAINT reject_id_one"#
+                ))
+                .unwrap();
+            let (live_count, result) = reply.expect("the writer did not finish the batch");
+            assert_eq!(live_count, 0);
+            let error = result.expect_err("the batch must fail after PostgreSQL rejects row 1");
+            assert!(error.to_string().contains("PostgreSQL rejected"), "{error}");
         }
 
         #[test]

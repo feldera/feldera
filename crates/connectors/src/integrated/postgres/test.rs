@@ -1375,6 +1375,128 @@ pub fn transmitted_records_excludes_rolled_back_rows(engine: &dyn PipelineTestEn
     );
 }
 
+/// Writes 100 rows with `threads` writers while a lock holds the last key,
+/// ends the session of the writer that waits for the lock one time, and
+/// returns the live count at the lock in the first and in the second attempt.
+fn progress_counts_before_and_after_retry(
+    engine: &dyn PipelineTestEngine,
+    threads: usize,
+    records_per_statement: usize,
+) -> [u64; 2] {
+    let url = postgres_url();
+    let name = unique_pg_name("test_pg_retry_progress");
+    let rows: Vec<_> = (0..100).map(default_record).collect();
+    let input = write_records_to_temp_file(&rows);
+    let mut config = pg_output_test_config(input.path(), &url, &name, threads, Some(rows.len()));
+    config.global.workers = 1;
+    let output = config.outputs.get_mut("test_output1").unwrap();
+    let feldera_types::config::TransportConfig::PostgresOutput(writer) =
+        &mut output.connector_config.transport
+    else {
+        unreachable!()
+    };
+    writer.max_records_in_buffer = Some(records_per_statement);
+
+    let mut table = TempPgTable::new(&name, url.clone(), true, &None);
+    let (controller, _errors) = test_circuit(engine, config);
+    let counter = controller
+        .status()
+        .output_status()
+        .values()
+        .next()
+        .unwrap()
+        .metrics
+        .batch_records_written
+        .clone()
+        .unwrap();
+    let mut lock = table.client.transaction().unwrap();
+    // Hold the last key so both attempts stop at the same statement.
+    lock.execute(&format!("INSERT INTO {name} (bigint_) VALUES (99)"), &[])
+        .unwrap();
+    controller.start();
+
+    let mut committed_rows = 0;
+    if threads == 2 {
+        let mut observer = pg_connect(&url, &None);
+        let count_rows = format!("SELECT count(*) FROM {name}");
+        // Only the other writer can commit while the last key is locked.
+        wait(
+            || {
+                committed_rows = observer
+                    .query_one(&count_rows, &[])
+                    .unwrap()
+                    .get::<_, i64>(0) as u64;
+                committed_rows > 0
+            },
+            60_000,
+        )
+        .expect("the other writer did not commit its rows");
+    }
+
+    let mut counts = [0; 2];
+    for (attempt, count) in counts.iter_mut().enumerate() {
+        let mut writer_pid = None;
+        wait(
+            || {
+                writer_pid = lock
+                    .query_opt(
+                        "SELECT pid FROM pg_locks WHERE NOT granted \
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                        &[],
+                    )
+                    .unwrap()
+                    .map(|row| row.get::<_, i32>(0));
+                writer_pid.is_some()
+            },
+            60_000,
+        )
+        .expect("writer did not reach the last key");
+        *count = counter.load(Ordering::Relaxed);
+        if attempt == 0 {
+            let terminated: bool = lock
+                .query_one(
+                    "SELECT pg_terminate_backend($1, 5000)",
+                    &[&writer_pid.unwrap()],
+                )
+                .unwrap()
+                .get(0);
+            assert!(terminated);
+        }
+    }
+
+    lock.rollback().unwrap();
+    wait(
+        || pg_transmitted_totals(&controller).0 == rows.len() as u64,
+        60_000,
+    )
+    .expect("writer did not commit the batch");
+    controller.stop().unwrap();
+    assert!(
+        counts[0] > committed_rows,
+        "the blocked writer counted no rows"
+    );
+    counts
+}
+
+/// The live count of the records that the current batch wrote must not keep
+/// the records of an attempt whose transaction was lost.
+///
+/// A lock on the last key stops each attempt after it wrote 90 of 100 rows.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn progress_counter_excludes_lost_attempt(engine: &dyn PipelineTestEngine) {
+    let counts = progress_counts_before_and_after_retry(engine, 1, 10);
+    assert_eq!(counts, [90, 90]);
+}
+
+/// With two writers, a new attempt of one writer takes only its own rows out
+/// of the live count, and keeps the rows of the other writer.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn progress_counter_keeps_other_writers_rows_on_retry(engine: &dyn PipelineTestEngine) {
+    let [first, retry] = progress_counts_before_and_after_retry(engine, 2, 1);
+    assert_eq!(first, 99);
+    assert_eq!(retry, first);
+}
+
 /// Records reported by the `... statement for N record(s)` context that the
 /// connector attaches to a failed statement.
 fn records_in_error(message: &str) -> Option<usize> {
