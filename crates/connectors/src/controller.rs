@@ -7895,6 +7895,14 @@ impl OutputBuffer {
         self.len() == 0
     }
 
+    /// Records counts that the endpoint has without the buffer, so that the
+    /// buffer cannot report older counts.
+    fn record_unbuffered(&mut self, processed_records: Option<ProcessedRecords>) {
+        if let Some(records) = processed_records {
+            self.buffered_processed_records = records;
+        }
+    }
+
     /// Insert `batch` into the buffer.
     ///
     /// `processed_records` is the number of records fully processed by the circuit
@@ -10266,6 +10274,8 @@ impl ControllerInner {
         controller: Arc<ControllerInner>,
     ) {
         let mut output_buffer = OutputBuffer::new(&endpoint_name);
+        // The buffer must not report older counts than the endpoint status.
+        output_buffer.record_unbuffered(controller.status.output_processed_records(&endpoint_id));
 
         loop {
             // This thread is an aux thread of the engine, which joins its aux
@@ -10406,6 +10416,7 @@ impl ControllerInner {
                         num_records,
                         &controller.circuit_thread_unparker,
                     );
+                    output_buffer.record_unbuffered(processed_records);
 
                     // Guard (no effect): fails to compile if `data` is moved
                     // earlier.  Free the batch after `output_batch`.
@@ -12186,6 +12197,33 @@ impl CheckpointThread {
         }
 
         Ok(self.checkpoint)
+    }
+}
+
+#[cfg(test)]
+mod output_buffer_tests {
+    use super::{OutputBuffer, ProcessedRecords};
+
+    #[test]
+    fn empty_delta_keeps_unbuffered_counts() {
+        let mut buffer = OutputBuffer::new("out");
+        let snapshot = ProcessedRecords {
+            total_processed_input_records: 17,
+            total_processed_steps: 3,
+        };
+        buffer.record_unbuffered(Some(snapshot));
+        buffer.record_unbuffered(None);
+        buffer.insert(None, 4, 2, None);
+
+        assert!(buffer.is_empty());
+        let counts = buffer.buffered_processed_records;
+        assert_eq!(
+            (
+                counts.total_processed_input_records,
+                counts.total_processed_steps
+            ),
+            (17, 3)
+        );
     }
 }
 
