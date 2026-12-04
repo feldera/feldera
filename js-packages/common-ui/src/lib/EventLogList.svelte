@@ -13,13 +13,16 @@
     unresolvedEvents,
     noIssues,
     onEventSelected,
-    selectedEvents = null
+    selectedEvents = null,
+    headerBackgroundClass = 'bg-white-dark'
   }: {
     previousEvents: Bucket[]
     unresolvedEvents: Bucket[]
     noIssues: Snippet
     onEventSelected?: (eventParts: Bucket) => void
     selectedEvents?: { tag: T; from: Date; to: Date } | null
+    /** Background of the sticky section headers: it must match the surface the list sits on. */
+    headerBackgroundClass?: string
   } = $props()
 
   let showUnresolved = $state(true)
@@ -167,7 +170,7 @@
   {@const iconColor = healthStatusColors(event.type).healthIcon}
   <button
     id={getEventId(event)}
-    class="flex flex-nowrap items-center gap-1 outline-none"
+    class="flex min-w-0 flex-nowrap items-center gap-1 outline-none"
     onclick={() => onEventSelected?.(event)}
   >
     <span class="text-[16px] {healthStatusIcon(event.type)} {iconColor} {iconClass}"></span>
@@ -184,7 +187,7 @@
     <span class="w-[180px] shrink-0 text-surface-600-400 sm:w-[210px]">
       {formatDateTimeRange(events.timestampFrom, events.timestampTo)}
     </span>
-    <div class="flex flex-col gap-4">
+    <div class="flex min-w-0 flex-col gap-4">
       {@render eventItem(events, iconClass)}
     </div>
   </div>
@@ -203,8 +206,8 @@
   </div>
 {/snippet}
 
-<div class="relative -mx-2 scrollbar h-full overflow-y-auto px-2">
-  <div bind:this={containerElement} class="absolute flex w-[calc(100%-12px)] flex-col gap-6 pb-2">
+<div class="relative -mx-2 scrollbar h-full overflow-y-auto px-2" data-testid="box-event-log-list">
+  <div bind:this={containerElement} class="absolute inset-x-2 flex flex-col gap-6 pb-2">
     {#if unresolvedEvents.length > 0}
       <div class="flex flex-col gap-2">
         <InlineDropdown bind:open={showUnresolved}>
@@ -222,7 +225,7 @@
               open,
               toggle,
               title,
-              'bg-white-dark sticky top-0 -mx-1 px-1 py-1 flex-1'
+              `${headerBackgroundClass} sticky top-0 -mx-1 px-1 py-1 flex-1`
             )}
           {/snippet}
           {#snippet content()}
@@ -238,7 +241,7 @@
 
     <div class="flex flex-col gap-2">
       {#if previousEvents.length}
-        <span class="bg-white-dark sticky top-0 -mx-1 px-1 py-1 text-base font-medium">
+        <span class="{headerBackgroundClass} sticky top-0 -mx-1 px-1 py-1 text-base font-medium">
           Previous incidents
         </span>
 
