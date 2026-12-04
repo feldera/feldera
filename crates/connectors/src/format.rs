@@ -1,4 +1,6 @@
-use crate::format::arrow_ipc::{ArrowIpcInputFormat, ArrowIpcOutputFormat};
+#[cfg(any(test, feature = "testing"))]
+use crate::format::arrow_ipc::ArrowIpcInputFormat;
+use crate::format::arrow_ipc::ArrowIpcOutputFormat;
 use crate::format::parquet::{ParquetInputFormat, ParquetOutputFormat};
 #[cfg(feature = "with-avro")]
 use avro::input::AvroInputFormat;
@@ -40,6 +42,9 @@ static INPUT_FORMATS: Lazy<BTreeMap<&'static str, Box<dyn InputFormat>>> = Lazy:
         #[cfg(feature = "with-avro")]
         ("avro", Box::new(AvroInputFormat) as Box<dyn InputFormat>),
         ("raw", Box::new(RawInputFormat) as Box<dyn InputFormat>),
+        // The parser serves tests only: a production pipeline must not take weighted rows
+        // from a client, since a small message can expand to many rows.
+        #[cfg(any(test, feature = "testing"))]
         (
             "arrow_ipc",
             Box::new(ArrowIpcInputFormat) as Box<dyn InputFormat>,
