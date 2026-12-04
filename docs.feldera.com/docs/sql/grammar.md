@@ -915,6 +915,15 @@ enable this option if you need partial updates.  The default is `OFF`.
 A change of this option can make the pipeline re-ingest its input data
 (see [Bootstrapping](/pipelines/modifying#bootstrapping)).
 
+`FELDERA_SMALL_STRING` if set to `ON`, the pipeline stores a string
+of 15 bytes or less inline, without a shared reference count.  This
+can decrease CPU and memory use when most strings are short (for
+example codes, flags, or short IDs) and joins copy them into many
+rows.  A longer string uses 16 bytes in place of 8, so a pipeline
+with mostly long strings can be slower and use more memory.  The
+default is `OFF`.  The storage format does not change, so a change
+of this option does not affect checkpoints.
+
 `FELDERA_WINDOW_SHARING_THRESHOLD` how windows formed by temporal
 filters share inputs.  Two temporal filters that share an input keep
 a single copy of the data.  This settings is the number of temporal
