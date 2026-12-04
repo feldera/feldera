@@ -60,13 +60,15 @@ macro_rules! log_with_level {
     info(
         title = "Feldera API",
         description = r#"
+## Introduction
+
 With Feldera, users create data pipelines out of SQL programs.
 A SQL program comprises tables and views, and includes as well the definition of
 input and output connectors for each respectively. A connector defines a data
 source or data sink to feed input data into tables or receive output data
 computed by the views respectively.
 
-## Pipeline
+### Pipeline
 
 The API is centered around the **pipeline**, which most importantly consists
 out of the SQL program, but also has accompanying metadata and configuration parameters
@@ -79,15 +81,15 @@ out of the SQL program, but also has accompanying metadata and configuration par
   compiled.
 * A pipeline cannot be updated while it is deployed.
 
-## Concurrency
+### Concurrency
 
 Each pipeline has a version, which is incremented each time its core fields are updated.
 The version is monotonically increasing. There is additionally a program version which covers
 only the program-related core fields, and is used by the compiler to discern when to recompile.
 
-## Client request handling
+### Client request handling
 
-### Request outcome expectations
+#### Request outcome expectations
 
 The outcome of a request is that it either fails (e.g., DNS lookup failed) without any response
 (no status code nor body), or it succeeds and gets back a response status code and body.
@@ -107,7 +109,7 @@ endpoint:
 As such, it is not guaranteed that the (4xx, 5xx) will have a Feldera error response JSON body
 in these latter cases.
 
-### Error handling and retrying
+#### Error handling and retrying
 
 The error type returned by the client should distinguish between the error responses generated
 by Feldera endpoints themselves (which have a Feldera error response body) and those that are
@@ -124,7 +126,7 @@ code: especially the status codes 408, 502, 503 and 504 should be considered as 
 Finer grained retry decisions should be made by taking into account the application-level
 `error_code` if the response body was indeed a Feldera error response body.
 
-## Feldera client errors (4xx)
+### Feldera client errors (4xx)
 
 _Client behavior:_ clients should generally return with an error when they get back a 4xx status
 code, as it usually means the request will likely not succeed even if it is sent again. Certain
@@ -145,7 +147,7 @@ leading to a temporary CONFLICT (409) error.
   - _Example:_ a pipeline named `example` already exists.
   - _Example:_ another transaction is already in process.
 
-## Feldera server errors (5xx)
+### Feldera server errors (5xx)
 
 - **INTERNAL SERVER ERROR (500)**: the server is unexpectedly unable to process the request
   (general).
@@ -161,7 +163,7 @@ leading to a temporary CONFLICT (409) error.
   - _Example:_ pausing a pipeline which is still provisioning.
   - _Client behavior:_ depending on the type of request, client may use a timed retry mechanism.
 
-## Feldera error response body
+### Feldera error response body
 
 When the Feldera API returns an HTTP error status code (4xx, 5xx), the body will contain the
 following JSON object:

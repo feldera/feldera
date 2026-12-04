@@ -31,6 +31,7 @@
   --color-surface-500: oklch(54.86% 0.006 80deg);
   --color-surface-600: oklch(48.19% 0.006 80deg);
   --color-surface-700: oklch(36% 0.006 80deg);
+  --color-success-800: oklch(51.44% 0.16 140.7deg); /* js-packages/feldera-theme/feldera-modern.css */
   --color-warning-900: oklch(57.91% 0.13 57.97deg);
   --color-error-700: oklch(54.92% 0.2 28.58deg);
 
@@ -1366,6 +1367,22 @@ blockquote {
   margin-bottom: 0;
 }
 
+/* The chevron of the Authorizations block, at the right edge of the card like the chevrons of the
+   response blocks. */
+.redoc-wrap div:has(> div > h5 + svg) {
+  position: relative;
+  padding-right: 40px;
+}
+
+/* Pinned to the title line, not centered: the card grows when the block opens. No transform here,
+   Redoc rotates the chevron with one. */
+.redoc-wrap div > h5 + svg {
+  position: absolute;
+  top: 13px;
+  right: 16px;
+  margin: 0;
+}
+
 .redoc-wrap div:has(> h5:first-child + table) > table {
   margin-bottom: 0;
 }
@@ -1420,11 +1437,6 @@ blockquote {
   border-bottom: none;
 }
 
-/* Redoc sets a line height of 1.7 on the description markdown. */
-.redoc-wrap td[kind="field"] + td p {
-  line-height: 1.4;
-}
-
 /* The "string · optional" line that redoc-field-meta.ts writes under the field name. In the rows
    that have it, hide Redoc's type line and "required" label, which it repeats. */
 .redoc-wrap td[kind="field"] > .field-meta {
@@ -1439,4 +1451,66 @@ blockquote {
 .redoc-wrap td[kind="field"]:has(> .field-meta) > div,
 .redoc-wrap td[kind="field"]:has(> .field-meta) + td > div > div:first-child {
   display: none;
+}
+
+/* Redoc always renders an "API docs by Redocly" notice in the sidebar and has no option to turn it
+   off. */
+.redoc-wrap .menu-content div:has(> a[href="https://redocly.com/redoc/"]) {
+  display: none;
+}
+
+/* Redoc's narrow layout (below its 50rem breakpoint, where the menu button shows): 8px side
+   padding instead of the 40px of the theme. The theme value applies at every width, so these
+   rules override it on Redoc's middle and right panels. The panels have generated class names;
+   the selectors find them by position: in the API info, in an endpoint, and in an intro or group
+   section (as the panel of the title row, or as the panel that holds the markdown). */
+@media (max-width: 50rem) {
+  .redoc-wrap .api-content > div:first-child > div > div,
+  .redoc-wrap [data-section-id^="operation/"] > div,
+  .redoc-wrap :is([data-section-id^="section/"], [data-section-id^="tag/"]) > div:has(> .redoc-markdown),
+  .redoc-wrap :is([data-section-id^="section/"], [data-section-id^="tag/"]) > div > div:not(.redoc-markdown) {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+}
+
+/* The menu button on narrow screens: as far from the right edge as Redoc places it from the
+   bottom (44px). Redoc renders it right after the sidebar. */
+.redoc-wrap .menu-content + div {
+  right: 44px;
+}
+
+/* Redoc renders its JSON samples in a <code> outside <pre>. Keep the inline code chip off it: its
+   border shows around the first and last lines, the braces. */
+.redoc-wrap .redoc-json > code {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: none;
+  font-weight: inherit;
+}
+
+/* The chevron of a response code block, at the right edge of the header like the chevron of the
+   Authorizations block. No transform here, Redoc rotates the chevron with one. */
+.redoc-wrap div:has(> button > strong) > button {
+  position: relative;
+  padding-right: 44px;
+}
+
+.redoc-wrap div:has(> button > strong) > button > svg {
+  position: absolute;
+  top: 10px;
+  right: 17px;
+  float: none;
+}
+
+/* The chevron of the server URL dropdown of an endpoint. Redoc points it down when closed and up
+   when open; point it right and down like the other chevrons. The dropdown after the button tells
+   its state. */
+.redoc-wrap button:has(> .http-verb):has(+ div[aria-hidden="true"]) > svg {
+  transform: rotateZ(-90deg);
+}
+
+.redoc-wrap button:has(> .http-verb):has(+ div[aria-hidden="false"]) > svg {
+  transform: rotateZ(0deg);
 }
