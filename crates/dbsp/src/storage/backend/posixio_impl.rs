@@ -1215,7 +1215,7 @@ inventory::submit! {
 
 #[cfg(test)]
 mod tests {
-    use feldera_storage::{StorageBackend, StoragePath};
+    use feldera_storage::{CommitSet, PerFileCommitSet, StorageBackend, StoragePath};
     use feldera_types::config::{FileBackendConfig, StorageCacheConfig, StorageSyncMode};
     use std::{path::Path, sync::Arc};
 
@@ -1226,7 +1226,8 @@ mod tests {
     use super::syncfs::{mount_is_exclusive, unescape_mountinfo};
     use super::{
         CONCURRENT_SYNCS, MUTABLE_EXTENSION, PosixBackend, SyncStrategy, SyncfsObstacle,
-        WRITE_BATCH_BYTES, append_to_path, commit_in_parallel, syncfs::has_own_filesystem,
+        WRITE_BATCH_BYTES, append_to_path, commit_in_parallel, sync_in_parallel,
+        syncfs::has_own_filesystem,
     };
     use super::{FileId, FileRw, StorageError};
     use feldera_storage::FileCommitter;
@@ -1541,6 +1542,58 @@ mod tests {
             .collect();
         files.push(CountingCommitter::arc(&commits, true));
         assert!(commit_in_parallel(&files).is_err());
+    }
+
+    /// The number of files under `dir` that this process has open.
+    ///
+    /// It reads this process's file descriptors, not a global counter, so tests
+    /// that run at the same time do not change it.
+    #[cfg(target_os = "linux")]
+    fn open_files_in(dir: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target.starts_with(dir))
+            .count()
+    }
+
+    /// With per-file sync, a checkpoint's set of files makes them durable in
+    /// groups, so that it keeps at most a group of them open (issue #8173), and
+    /// it keeps each file open until the file is durable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn per_file_commit_set_syncs_in_groups() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let storage = tmpdir.path().canonicalize().unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(PosixBackend::new(
+            &storage,
+            StorageCacheConfig::default(),
+            &FileBackendConfig {
+                sync_mode: Some(StorageSyncMode::PerFile),
+                ..Default::default()
+            },
+        ));
+
+        let files = PerFileCommitSet::new(sync_in_parallel).with_group_files(4);
+        let mut open = Vec::new();
+        for i in 0..10 {
+            let path = StoragePath::from(format!("file-{i}"));
+            let file = backend
+                .write(&path, FBuf::from_slice(&[i as u8; 512]))
+                .unwrap();
+            files.add(file).unwrap();
+            open.push(open_files_in(&storage));
+        }
+        assert_eq!(
+            open,
+            [1, 2, 3, 0, 1, 2, 3, 0, 1, 2],
+            "files open after each one was added"
+        );
+        assert_eq!(files.pending(), 2, "the last group is not durable yet");
+
+        files.commit().unwrap();
+        drop(files);
+        assert_eq!(open_files_in(&storage), 0);
     }
 
     fn create_posix_backend(path: &Path) -> Arc<dyn StorageBackend> {

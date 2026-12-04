@@ -13,8 +13,10 @@ pub static SYNC_LATENCY_MICROSECONDS: ExponentialHistogram = ExponentialHistogra
 ///
 /// One observation per checkpoint, whichever way the backend does it, so the
 /// strategies can be compared against each other. `CommitSet::commit` records
-/// it. Separate from [SYNC_LATENCY_MICROSECONDS], which times a single file:
-/// summing that one does not give this one, because the syncs it times overlap.
+/// it: with per-file sync, it includes the groups of files that the set made
+/// durable as they were added. Separate from [SYNC_LATENCY_MICROSECONDS], which
+/// times a single file: summing that one does not give this one, because the
+/// syncs it times overlap.
 pub static COMMIT_ALL_LATENCY_MICROSECONDS: ExponentialHistogram = ExponentialHistogram::new();
 
 /// Histogram of read block sizes, in bytes.
