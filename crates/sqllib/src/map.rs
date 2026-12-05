@@ -4,7 +4,7 @@ use crate::error::{SqlResult, SqlRuntimeError};
 use crate::{Array, ConcatSemigroup, Semigroup, Weight, some_function1, some_function2};
 use dbsp::utils::Tup2;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 pub type Map<K, V> = Arc<BTreeMap<K, V>>;
 
@@ -141,6 +141,22 @@ where
         None => Err(SqlRuntimeError::from_strng("")),
         Some(map) => map_map_safe__(map, f),
     }
+}
+
+/// Return a MAP key; log an error the first time a key is NULL, because
+/// NULL MAP keys are deprecated.
+#[doc(hidden)]
+pub fn check_map_keyN<K>(key: Option<K>) -> Option<K> {
+    if key.is_none() {
+        static LOGGED: Once = Once::new();
+        LOGGED.call_once(|| {
+            tracing::error!(
+                "A MAP received a NULL key. NULL MAP keys are deprecated, and a future release \
+                 will report a runtime error for them."
+            )
+        });
+    }
+    key
 }
 
 #[doc(hidden)]
@@ -333,3 +349,45 @@ where
 }
 
 some_function2!(map_concat [I: Ord + Clone, T: Clone], Map<I, T>, Map<I, T>, Map<I, T>);
+
+#[cfg(test)]
+mod tests {
+    use super::check_map_keyN;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    /// A subscriber that counts the error events
+    struct ErrorCounter(Arc<AtomicUsize>);
+
+    impl Subscriber for ErrorCounter {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() == Level::ERROR {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn null_map_key_logs_once() {
+        let errors = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::with_default(ErrorCounter(errors.clone()), || {
+            assert_eq!(check_map_keyN(Some(1)), Some(1));
+            assert_eq!(errors.load(Ordering::Relaxed), 0);
+            assert_eq!(check_map_keyN::<i32>(None), None);
+            assert_eq!(check_map_keyN::<i32>(None), None);
+        });
+        assert_eq!(errors.load(Ordering::Relaxed), 1);
+    }
+}

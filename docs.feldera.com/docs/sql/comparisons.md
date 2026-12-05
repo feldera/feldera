@@ -195,8 +195,8 @@ A `NULL` is smaller than any other value at the position where it
 occurs, whatever the `NULLS FIRST` or `NULLS LAST` clause of an
 enclosing `ORDER BY` says; that clause orders the rows, not the
 insides of a value.  For example, `ARRAY[NULL] < ARRAY[1]` is `true`.
-Map keys are never `NULL`, so this affects fields, array elements, and
-map values.
+This affects fields, array elements, map values, and
+[`NULL` map keys](map.md#null-map-keys), which are deprecated.
 
 `ORDER BY`, including the `ORDER BY` of a window, and `SORT_ARRAY`
 sort values in the same order, and `MIN`, `MAX`, `ARG_MIN`, `ARG_MAX`,
