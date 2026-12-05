@@ -2718,8 +2718,11 @@ impl InputEndpointStatus {
     }
 
     /// Combines the health that the connector reports with the preprocessor
-    /// stall information.
+    /// stall information.  A fatal error overrides both.
     pub fn health(&self) -> Option<ConnectorHealth> {
+        if let Some(fatal_error) = self.fatal_error() {
+            return Some(fatal_health(&fatal_error));
+        }
         // The stall is stored apart from `health`, so a late preprocessor call
         // does not overwrite the health that the connector reports.
         let health = self.health.lock().unwrap().clone();
@@ -3249,6 +3252,12 @@ pub(crate) fn stored_error_message(message: &str) -> String {
     bound_error_message(&secret_redactor().redact(message))
 }
 
+/// The health of an endpoint that has a fatal error: the connector does no
+/// more work, whatever health it reported before.
+fn fatal_health(fatal_error: &str) -> ConnectorHealth {
+    ConnectorHealth::unhealthy(&format!("Fatal error: {fatal_error}"))
+}
+
 /// Recent connector errors.
 ///
 /// Stores up to MAX_CONNECTOR_ERRORS most recent errors for each tag.
@@ -3446,8 +3455,16 @@ impl OutputEndpointStatus {
             } else {
                 None
             },
-            health: self.health.lock().unwrap().clone(),
+            health: self.health(),
             paused: self.is_paused_by_user(),
+        }
+    }
+
+    /// The health that the connector reports, unless a fatal error overrides it.
+    pub fn health(&self) -> Option<ConnectorHealth> {
+        match self.fatal_error() {
+            Some(fatal_error) => Some(fatal_health(&fatal_error)),
+            None => self.health.lock().unwrap().clone(),
         }
     }
 
@@ -3722,9 +3739,11 @@ impl OutputEndpointStatus {
 #[cfg(test)]
 mod test {
     use super::{
-        ConnectorError, ConnectorErrorList, ControllerStatus, GlobalControllerMetrics,
-        InputEndpointMetrics, InputEndpointStatus, MAX_CONNECTOR_ERROR_LEN, MAX_TRACKED_WATERMARKS,
-        StepResults, Watermark, WatermarkTracker, bound_error_message, secret_redactor,
+        ConnectorError, ConnectorErrorList, ConnectorHealth, ConnectorHealthStatus,
+        ControllerStatus, GlobalControllerMetrics, InputEndpointMetrics, InputEndpointStatus,
+        MAX_CONNECTOR_ERROR_LEN, MAX_TRACKED_WATERMARKS, OutputEndpointConfig,
+        OutputEndpointStatus, StepResults, Watermark, WatermarkTracker, bound_error_message,
+        secret_redactor,
     };
     use crate::format::BufferSize;
     use anyhow::anyhow;
@@ -3776,6 +3795,66 @@ mod test {
         // The records are in step 5, so the token completes only once
         // `total_completed_steps` reaches 6.
         assert_eq!(endpoint.completion_status(token), Some(6));
+    }
+
+    /// Asserts that `health` is unhealthy because of the fatal error "broken".
+    fn assert_fatal_health(health: Option<ConnectorHealth>) {
+        let health = health.unwrap();
+        assert!(matches!(health.status, ConnectorHealthStatus::Unhealthy));
+        assert_eq!(health.description.as_deref(), Some("Fatal error: broken"));
+    }
+
+    /// A fatal error makes an input endpoint unhealthy, and neither the
+    /// connector nor a preprocessor stall can change that.
+    #[test]
+    fn input_fatal_error_is_unhealthy() {
+        let config: InputEndpointConfig = serde_json::from_value(json!({
+            "stream": "test_input",
+            "transport": { "name": "file_input", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+        let endpoint = InputEndpointStatus::new("test_endpoint", config, None, None, None);
+        endpoint.update_health(ConnectorHealth::healthy());
+
+        // A non-fatal error does not change the health.
+        endpoint.transport_error(false, None, &anyhow!("transient"));
+        assert!(matches!(
+            endpoint.health().unwrap().status,
+            ConnectorHealthStatus::Healthy
+        ));
+
+        // The fatal error also overrides a preprocessor stall.
+        *endpoint.preprocessor_stall.lock().unwrap() = Some("stalled".to_string());
+        endpoint.transport_error(true, None, &anyhow!("broken"));
+        assert_fatal_health(endpoint.health());
+        endpoint.update_health(ConnectorHealth::healthy());
+        assert_fatal_health(endpoint.to_api_type(false).health);
+    }
+
+    /// A fatal error makes an output endpoint unhealthy, and the connector
+    /// cannot make it healthy again.
+    #[test]
+    fn output_fatal_error_is_unhealthy() {
+        let config: OutputEndpointConfig = serde_json::from_value(json!({
+            "stream": "test_output",
+            "transport": { "name": "file_output", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+        let endpoint =
+            OutputEndpointStatus::new("test_endpoint", &config, Default::default(), None);
+        endpoint.update_health(ConnectorHealth::healthy());
+
+        // A non-fatal error does not change the health.
+        endpoint.transport_error(false, None, &anyhow!("transient"));
+        assert!(matches!(
+            endpoint.health().unwrap().status,
+            ConnectorHealthStatus::Healthy
+        ));
+
+        endpoint.transport_error(true, None, &anyhow!("broken"));
+        assert_fatal_health(endpoint.health());
+        endpoint.update_health(ConnectorHealth::healthy());
+        assert_fatal_health(endpoint.to_api_type(false).health);
     }
 
     /// The latest batch gauges show the size of the last non-empty batch
