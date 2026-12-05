@@ -165,32 +165,49 @@ export const configSizeBytes = (
 }
 
 /**
- * A size setting of `resources`, read from the current name or from the
- * deprecated megabyte count a configuration stored before the size rename
- * still carries.
- *
- * @param resources - `runtimeConfig.resources`, in whichever spelling it holds.
- * @param name - The current name of the setting, such as `'memory_max'`.
- * @param legacyName - The deprecated name, such as `'memory_mb_max'`.
- * @returns The size in bytes, or undefined when it is unset or malformed.
+ * The size settings of `resources`, each with the deprecated name that held
+ * the same size as a count of megabytes.
  */
-export const resourceSizeBytes = (
-  resources: Record<string, unknown> | null | undefined,
-  name: string,
-  legacyName: string
-): number | undefined => {
-  // A bare number under either name is read in megabytes, as the pipeline
-  // reads it.
-  const current = resources?.[name]
-  if (current !== null && current !== undefined) {
-    return configSizeBytes(current as string | number, 'M')
-  }
-  return configSizeBytes(resources?.[legacyName] as string | number | null | undefined, 'M')
+const legacyResourceSizeNames = {
+  memory_min: 'memory_mb_min',
+  memory_max: 'memory_mb_max',
+  storage_min: 'storage_mb_min',
+  storage_max: 'storage_mb_max'
+} as const
+
+export type ResourceSizeSetting = keyof typeof legacyResourceSizeNames
+
+/**
+ * The size settings of `runtimeConfig.resources` under both names. A
+ * configuration stored before the size rename can hold a bare number under
+ * either name.
+ */
+export type ResourceSizes = {
+  [Name in ResourceSizeSetting | (typeof legacyResourceSizeNames)[ResourceSizeSetting]]?:
+    | string
+    | number
+    | null
 }
 
 /**
- * A per-host limit of `resources`, such as `memory_max` or `storage_max`,
- * multiplied by the number of hosts.
+ * A size setting of `resources`, read from the current name or else from the
+ * deprecated name.
+ *
+ * @param resources - `runtimeConfig.resources`, in whichever spelling it holds.
+ * @param setting - The current name of the setting, such as `'memory_max'`.
+ * @returns The size in bytes, or undefined when it is unset or malformed.
+ */
+export const resourceSizeBytes = (
+  resources: ResourceSizes | null | undefined,
+  setting: ResourceSizeSetting
+): number | undefined => {
+  // A bare number under either name is read in megabytes, as the pipeline
+  // reads it.
+  return configSizeBytes(resources?.[setting] ?? resources?.[legacyResourceSizeNames[setting]], 'M')
+}
+
+/**
+ * A per-host size limit of `resources`, multiplied by the number of hosts.
  *
  * Each host gets its own memory and storage. The coordinator of a multihost
  * pipeline reports the memory and storage use summed over all hosts, so a
@@ -198,19 +215,14 @@ export const resourceSizeBytes = (
  *
  * @param runtimeConfig - The pipeline's `runtimeConfig`. A missing or
  * non-positive `hosts` counts as one host.
- * @param name - The current name of the setting, such as `'storage_max'`.
- * @param legacyName - The deprecated name, such as `'storage_mb_max'`.
+ * @param setting - The per-host limit, `'memory_max'` or `'storage_max'`.
  * @returns The limit in bytes, or undefined when it is unset, zero or malformed.
  */
 export const multihostLimitBytes = (
-  runtimeConfig:
-    | { resources?: Record<string, unknown> | null; hosts?: number | null }
-    | null
-    | undefined,
-  name: string,
-  legacyName: string
+  runtimeConfig: { resources?: ResourceSizes | null; hosts?: number | null } | null | undefined,
+  setting: Extract<ResourceSizeSetting, `${string}_max`>
 ): number | undefined => {
-  const perHostBytes = resourceSizeBytes(runtimeConfig?.resources, name, legacyName)
+  const perHostBytes = resourceSizeBytes(runtimeConfig?.resources, setting)
   return perHostBytes ? perHostBytes * Math.max(runtimeConfig?.hosts ?? 1, 1) : undefined
 }
 
