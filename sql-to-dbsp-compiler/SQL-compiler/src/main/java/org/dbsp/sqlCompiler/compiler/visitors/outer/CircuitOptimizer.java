@@ -43,6 +43,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareIndexes;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareOutputIntegrators;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.LeftJoinChains;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.OptimizeNonNulls;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.merkle.MerkleHashes;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.RecursiveComponents;
@@ -167,6 +168,7 @@ public class CircuitOptimizer extends Passes {
         this.add(new OptimizeIncrementalVisitor(compiler));
         this.add(new RemoveIAfterD(compiler));
         this.add(new DeadCode(compiler, true));
+        this.add(new OptimizeNonNulls(compiler));
         this.add(new Simplify(compiler).circuitRewriter(true));
         this.add(new RemoveConstantFilters(compiler));
         // RemoveConstantFilters has just turned constant-false filters into empty constants
