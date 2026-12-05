@@ -566,23 +566,24 @@ read: nothing keeps that checkpoint's files. Each push can make another
 checkpoint expire, so with a small `gc_time_budget`, such as `0s`, a backlog
 shrinks only if a pass removes more than one checkpoint.
 
-Multihost pipelines have no garbage collection yet; see
-[Limitations](#limitations).
+In a multihost pipeline, each host collects its own checkpoints in this way;
+see [Multihost garbage collection](#multihost-garbage-collection).
 
 ## Multihost pipelines
 
 In a multihost pipeline, each host pod maintains its own subdirectory inside
-the shared bucket (`host0/`, `host1/`, …). LSM tree reference files are stored
-at the bucket root and shared across all hosts, since workers on different hosts
-may reference the same files.
+the shared bucket (`host0/`, `host1/`, …). The LSM tree reference files of all
+hosts are stored at the bucket root. Each file belongs to one host: its name has
+a new UUID in it, and a host refers only to the files that its own workers
+wrote.
 
 ### Remote layout
 
 ```
 storage-bucket/
 ├── owner.json                    # Pipeline that owns this checkpoint location
-├── w0-[UUID].feldera             # LSM tree reference file (shared across hosts)
-├── w1-[UUID].feldera             # LSM tree reference file (shared across hosts)
+├── w0-[UUID].feldera             # LSM tree reference file (of one host)
+├── w1-[UUID].feldera             # LSM tree reference file (of one host)
 ├── dependencies/                 # Per-checkpoint dependency manifests
 │   ├── [UUID-host0-ckpt1].json
 │   ├── [UUID-host1-ckpt1].json
@@ -610,12 +611,32 @@ The remote bucket must contain checkpoints written by a pipeline with the
 will cause the pipeline to fail.
 :::
 
+### Multihost garbage collection
+
+At the end of each push, each host removes its own old checkpoints. It uses
+the same retention settings (`retention_min_count` and `min_retention`) as a
+single-host pipeline, applied to the checkpoints in its own `host{N}/`
+directory. When a host removes a checkpoint, it also removes the files of that
+checkpoint at the bucket root: its manifest in `dependencies/`, and the
+`w*-[UUID].feldera` files that it refers to and that none of the checkpoints
+that the host keeps refer to. Because the hosts do not share these files, the
+bucket root does not grow without limit. The passes and the `gc_*` limits
+work as for a single-host pipeline.
+
+The older checkpoints that retention keeps are not yet useful for a restore,
+because a multihost pipeline can restore only from the latest checkpoint (see
+[Limitations](#limitations)).
+
+A restore uses the newest checkpoint that all hosts published. If a push failed
+on some hosts, this checkpoint can be older than the retention settings keep.
+Each host keeps its part of this checkpoint, and all of its newer checkpoints,
+whatever the retention settings are. If a host has not published a checkpoint
+yet, or the hosts have no checkpoint in common, no host removes checkpoints.
+
 ### Limitations
 
 - **`start_from_checkpoint` supports only `"latest"`** for multihost pipelines.
   Restoring from a specific checkpoint UUID is not supported.
-- **Garbage collection** for multihost pipelines is not yet implemented.
-  Checkpoints accumulate in the bucket until GC support is added.
 
 ## Buckets with server side encryption
 
