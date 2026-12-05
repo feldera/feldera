@@ -34,6 +34,12 @@ Source edition can be found on github.
   - The error now includes the cause that librdkafka reports, for example
     `SSL handshake failed`. Before, it said only `BrokerTransportFailure`.
 
+- Connectors: the Pub/Sub input connector authenticates with `credentials`
+  when they are set.  Before, it always used Application Default Credentials
+  (ADC) instead, so it failed to start where ADC were not configured, and
+  elsewhere authenticated as the ADC principal.  With `emulator` set, it now
+  ignores `credentials`.
+
 ## v0.397.0
 
 - Incompatible change (`VARIANT`, Rust UDFs): the setting
