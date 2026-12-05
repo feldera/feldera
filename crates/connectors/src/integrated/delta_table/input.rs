@@ -1292,6 +1292,23 @@ struct DeltaResumeInfo {
     /// others not at all, so the host fails instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_files: Option<SnapshotFiles>,
+
+    /// The catch-up window that the connector reads after `version` as a transaction of
+    /// its own, which it has not committed yet. A connector that opens at this position
+    /// continues the window's transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catchup: Option<CatchupWindow>,
+}
+
+/// A catch-up window that the connector reads as one transaction: the transaction's label,
+/// and the last table version of the window.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+struct CatchupWindow {
+    /// The label of the window's transaction.
+    label: Option<String>,
+
+    /// The last table version that the window reads.
+    target: i64,
 }
 
 impl DeltaResumeInfo {
@@ -1305,6 +1322,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: true,
             snapshot_files: None,
+            catchup: None,
         }
     }
 
@@ -1318,6 +1336,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: false,
             snapshot_files: None,
+            catchup: None,
         }
     }
 
@@ -1337,6 +1356,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: false,
             snapshot_files: None,
+            catchup: None,
         }
     }
 
@@ -1353,6 +1373,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: false,
             snapshot_files: None,
+            catchup: None,
         }
     }
 
@@ -1367,6 +1388,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: true,
             snapshot_files: None,
+            catchup: None,
         }
     }
 
@@ -1806,7 +1828,7 @@ impl DeltaTableInputEndpointInner {
 
         let resume_status = resume_info.unwrap_or_else(DeltaResumeInfo::initial);
 
-        Self {
+        let endpoint = Self {
             endpoint_name: endpoint_name.to_string(),
             schema,
             config,
@@ -1829,6 +1851,93 @@ impl DeltaTableInputEndpointInner {
             redactor,
             startup_choice: Mutex::new(None),
             started_snapshot_transaction: Mutex::new(None),
+        };
+        // In a statement of its own, so that the lock is released before the window is
+        // continued.
+        let window = endpoint
+            .last_checkpointable_status
+            .lock()
+            .unwrap()
+            .catchup
+            .clone();
+        if let Some(window) = window {
+            endpoint.continue_catchup_window(window);
+        }
+        endpoint
+    }
+
+    /// The position after table version `version` in follow mode. A version inside a catch-up
+    /// window leaves the window's transaction open, unless `commit_transaction`, and the
+    /// position then names the window.
+    fn follow_resume_info(&self, version: i64, commit_transaction: bool) -> DeltaResumeInfo {
+        let mut resume_info =
+            DeltaResumeInfo::follow_mode(version, self.config.end_version == Some(version));
+        if !commit_transaction {
+            resume_info.catchup = self.open_catchup_window();
+        }
+        resume_info
+    }
+
+    /// The catch-up window that the connector reads as a transaction of its own, if one is
+    /// open.
+    fn open_catchup_window(&self) -> Option<CatchupWindow> {
+        if self.config.transaction_mode != DeltaTableTransactionMode::Catchup {
+            return None;
+        }
+        let state = self.catchup_follow_state.lock().unwrap();
+        Some(CatchupWindow {
+            label: state.transaction.clone()?,
+            target: state.target?,
+        })
+    }
+
+    /// Continues the catch-up window that the connector was reading when the pipeline stopped,
+    /// with the window's target and label, if the pipeline resumed the window's transaction
+    /// with what the connector had read of it: the connector is the initiator of the
+    /// transaction again.
+    ///
+    /// A position can name a window whose transaction is not open: the pipeline restarted
+    /// from a checkpoint, or the transaction ended without the connector. The connector then
+    /// continues nothing, as in another transaction mode, and reads what follows its position
+    /// as it does after any restart. Its position names no window until it starts one.
+    ///
+    /// # Arguments
+    ///
+    /// * `window` - The window that the position of the connector names.
+    fn continue_catchup_window(&self, window: CatchupWindow) {
+        let continues = self.config.transaction_mode == DeltaTableTransactionMode::Catchup
+            && self.distributed.is_none()
+            && self.queue.resume_transaction(window.label.as_deref());
+        if !continues {
+            info!(
+                "delta_table {}: the catch-up transaction {:?} is not open; reading on without it",
+                &self.endpoint_name, window.label
+            );
+            self.last_checkpointable_status.lock().unwrap().catchup = None;
+            if let Some(status) = self.last_resume_status.lock().unwrap().as_mut() {
+                status.catchup = None;
+            }
+            return;
+        }
+        info!(
+            "delta_table {}: continuing the catch-up transaction {:?} up to table version {}",
+            &self.endpoint_name, window.label, window.target
+        );
+        {
+            let mut state = self.catchup_follow_state.lock().unwrap();
+            state.target = Some(window.target);
+            state.transaction = Some(window.label.clone());
+        }
+        self.metrics.set_catchup_target_version(window.target);
+        // Later windows take labels of their own.
+        if let Some(index) = window
+            .label
+            .as_deref()
+            .and_then(|label| label.strip_prefix("follow-"))
+            .and_then(|index| index.parse::<usize>().ok())
+        {
+            self.transaction_index
+                .fetch_max(index + 1, Ordering::AcqRel);
         }
     }
 
@@ -4327,16 +4436,11 @@ impl DeltaTableInputEndpointInner {
         }
 
         // Empty buffer to indicate checkpointable state.
+        let resume_info = self.follow_resume_info(new_version, commit_transaction);
         self.queue.push_entry(
-            InputQueueEntry::new_with_aux(
-                timestamp,
-                QueueEntry::ResumeInfo(Some(DeltaResumeInfo::follow_mode(
-                    new_version,
-                    self.config.end_version == Some(new_version),
-                ))),
-            )
-            // If we started a transaction while processing the log entry, commit it now.
-            .with_commit_transaction(commit_transaction),
+            InputQueueEntry::new_with_aux(timestamp, QueueEntry::ResumeInfo(Some(resume_info)))
+                // If we started a transaction while processing the log entry, commit it now.
+                .with_commit_transaction(commit_transaction),
             Vec::new(),
         );
 
@@ -7414,6 +7518,8 @@ mod object_store_routing_tests {
 
 #[cfg(any(test, feature = "testing"))]
 pub mod distributed_snapshot_tests {
+    #[cfg(test)]
+    use super::CatchupWindow;
     use super::{DeltaResumeInfo, DeltaTableInputEndpointInner, Polarity, QueueEntry};
     #[cfg(test)]
     use super::{SnapshotFiles, validate_distributed};
@@ -7685,6 +7791,99 @@ pub mod distributed_snapshot_tests {
                     .snapshot_started
             );
         }
+    }
+
+    /// A connector that opens at a position inside a catch-up window continues the window's
+    /// transaction at once, up to the window's target and under its label, if the pipeline
+    /// resumed that transaction, and a later window takes a label of its own. In a pipeline
+    /// that resumed no such transaction, as after a restart from a checkpoint, and in another
+    /// transaction mode, the position starts no transaction and names no window any more.
+    #[tokio::test]
+    async fn a_position_inside_a_catchup_window_continues_the_window() {
+        let window = CatchupWindow {
+            label: Some("follow-3".to_string()),
+            target: 9,
+        };
+        let resume_info = DeltaResumeInfo {
+            catchup: Some(window.clone()),
+            ..DeltaResumeInfo::follow_mode(5, false)
+        };
+        for (mode, resumed, continues) in [
+            ("catchup", true, true),
+            ("catchup", false, false),
+            ("always", true, false),
+            ("none", true, false),
+        ] {
+            let case = format!("{mode}, the pipeline resumed the transaction: {resumed}");
+            let config = json!({"uri": "/tmp/t", "mode": "follow", "transaction_mode": mode});
+            let consumer = MockInputConsumer::new();
+            consumer.state().resumes_transaction = resumed;
+            let endpoint = resumed_endpoint(
+                config,
+                None,
+                None,
+                consumer.clone(),
+                Some(resume_info.clone()),
+            );
+            assert_eq!(
+                consumer.state().transaction_in_progress,
+                continues,
+                "{case}"
+            );
+            assert_eq!(endpoint.catchup_target(), continues.then_some(9), "{case}");
+            let named = continues.then(|| window.clone());
+            assert_eq!(
+                endpoint.last_checkpointable_status.lock().unwrap().catchup,
+                named,
+                "{case}"
+            );
+            let reported = endpoint.last_resume_status.lock().unwrap().clone();
+            assert_eq!(reported.unwrap().catchup, named, "{case}");
+            if continues {
+                assert_eq!(
+                    endpoint.catchup_follow_start_transaction(),
+                    Some(Some("follow-3".to_string()))
+                );
+                endpoint.reset_catchup_follow_state();
+                assert_eq!(
+                    endpoint.catchup_follow_start_transaction(),
+                    Some(Some("follow-4".to_string()))
+                );
+            }
+        }
+    }
+
+    /// The position after a version inside a catch-up window names the window, and the
+    /// position after the version that commits the window, one outside a window, or one in
+    /// another transaction mode names none. A position without the window reads as before.
+    #[tokio::test]
+    async fn a_position_inside_a_catchup_window_names_the_window() {
+        for (mode, named) in [("catchup", true), ("always", false)] {
+            let config = json!({"uri": "/tmp/t", "mode": "follow", "transaction_mode": mode});
+            let endpoint = resumed_endpoint(config, None, None, MockInputConsumer::new(), None);
+            let window =
+                |version: i64, commit: bool| endpoint.follow_resume_info(version, commit).catchup;
+            assert_eq!(window(5, false), None, "{mode}");
+            endpoint.begin_catchup_window(9);
+            let label = endpoint.catchup_follow_start_transaction();
+            let expected = named.then(|| CatchupWindow {
+                label: label.clone().flatten(),
+                target: 9,
+            });
+            assert_eq!(window(6, false), expected, "{mode}");
+            assert_eq!(endpoint.follow_resume_info(6, false).version, Some(6));
+            assert_eq!(window(9, true), None, "{mode}");
+            endpoint.reset_catchup_follow_state();
+            assert_eq!(window(10, false), None, "{mode}");
+        }
+
+        let plain = DeltaResumeInfo::follow_mode(5, false);
+        let stored = serde_json::to_value(&plain).unwrap();
+        assert!(stored.get("catchup").is_none(), "{stored}");
+        assert_eq!(
+            serde_json::from_value::<DeltaResumeInfo>(stored).unwrap(),
+            plain
+        );
     }
 
     /// A read error in a distributed snapshot keeps the snapshot's
