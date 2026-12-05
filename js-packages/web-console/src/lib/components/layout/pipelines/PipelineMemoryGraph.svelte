@@ -60,9 +60,7 @@
   const yMax = $derived(valueMax !== 0 ? yMaxStep : 1024 * 2048)
   const yMin = 0
   // `m` is the sum over all hosts, so the limit line is the sum of the per-host limits.
-  const maxMemoryBytes = $derived(
-    multihostLimitBytes(pipeline.current.runtimeConfig, 'memory_max', 'memory_mb_max')
-  )
+  const maxMemoryBytes = $derived(multihostLimitBytes(pipeline.current.runtimeConfig, 'memory_max'))
 
   const primaryColor = getThemeColor('--color-chart-line').format('hex')
 

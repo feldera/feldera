@@ -53,7 +53,7 @@
   const yMin = 0
   // `s` is the sum over all hosts, so the limit line is the sum of the per-host limits.
   const maxStorageBytes = $derived(
-    multihostLimitBytes(pipeline.current.runtimeConfig, 'storage_max', 'storage_mb_max')
+    multihostLimitBytes(pipeline.current.runtimeConfig, 'storage_max')
   )
 
   const primaryColor = getThemeColor('--color-chart-line').format('hex')

@@ -158,7 +158,7 @@ describe('calcPipelineThroughput', () => {
 describe('multihostLimitBytes', () => {
   const GiB = 2 ** 30
   const storageLimit = (runtimeConfig: Parameters<typeof multihostLimitBytes>[0]) =>
-    multihostLimitBytes(runtimeConfig, 'storage_max', 'storage_mb_max')
+    multihostLimitBytes(runtimeConfig, 'storage_max')
 
   it.each([
     { hosts: 1, expected: 2 * GiB },
@@ -170,9 +170,7 @@ describe('multihostLimitBytes', () => {
 
   it('reads the limit setting it is given', () => {
     const resources = { memory_max: '1Gi', storage_max: '2Gi' }
-    expect(multihostLimitBytes({ resources, hosts: 3 }, 'memory_max', 'memory_mb_max')).toBe(
-      3 * GiB
-    )
+    expect(multihostLimitBytes({ resources, hosts: 3 }, 'memory_max')).toBe(3 * GiB)
     expect(storageLimit({ resources, hosts: 3 })).toBe(3 * 2 * GiB)
   })
 
@@ -235,14 +233,43 @@ describe('configSizeBytes', () => {
 
 describe('resourceSizeBytes', () => {
   it('prefers the current name and falls back to the deprecated megabyte count', () => {
-    expect(resourceSizeBytes({ memory_max: '16Gi' }, 'memory_max', 'memory_mb_max')).toBe(
-      16 * 2 ** 30
-    )
-    expect(resourceSizeBytes({ memory_mb_max: 16000 }, 'memory_max', 'memory_mb_max')).toBe(16e9)
+    expect(resourceSizeBytes({ memory_max: '16Gi' }, 'memory_max')).toBe(16 * 2 ** 30)
+    expect(resourceSizeBytes({ memory_mb_max: 16000 }, 'memory_max')).toBe(16e9)
     // A bare number under the current name counts megabytes too.
-    expect(resourceSizeBytes({ memory_max: 16000 }, 'memory_max', 'memory_mb_max')).toBe(16e9)
-    expect(resourceSizeBytes({}, 'memory_max', 'memory_mb_max')).toBeUndefined()
-    expect(resourceSizeBytes(undefined, 'memory_max', 'memory_mb_max')).toBeUndefined()
+    expect(resourceSizeBytes({ memory_max: 16000 }, 'memory_max')).toBe(16e9)
+    expect(resourceSizeBytes({}, 'memory_max')).toBeUndefined()
+    expect(resourceSizeBytes(undefined, 'memory_max')).toBeUndefined()
+  })
+
+  it('reads a malformed current value as unset, without the deprecated count', () => {
+    expect(
+      resourceSizeBytes({ memory_max: '16 apples', memory_mb_max: 16000 }, 'memory_max')
+    ).toBeUndefined()
+  })
+
+  it.each([
+    { setting: 'memory_min', legacy: 'memory_mb_min' },
+    { setting: 'memory_max', legacy: 'memory_mb_max' },
+    { setting: 'storage_min', legacy: 'storage_mb_min' },
+    { setting: 'storage_max', legacy: 'storage_mb_max' }
+  ] as const)('reads $setting from $legacy and from no other name', ({ setting, legacy }) => {
+    // Every size setting holds a different value, so a wrong name gives a wrong size
+    const legacyResources = {
+      memory_mb_min: 1,
+      memory_mb_max: 2,
+      storage_mb_min: 3,
+      storage_mb_max: 4
+    }
+    expect(resourceSizeBytes(legacyResources, setting)).toBe(legacyResources[legacy] * 1e6)
+  })
+
+  it('accepts only the size settings of `resources`', () => {
+    // @ts-expect-error A deprecated name is not a setting to read
+    expect(resourceSizeBytes({}, 'memory_mb_max')).toBeUndefined()
+    // @ts-expect-error `cpu_cores_max` is not a size
+    expect(resourceSizeBytes({}, 'cpu_cores_max')).toBeUndefined()
+    // @ts-expect-error A minimum is not a limit
+    expect(multihostLimitBytes({}, 'storage_min')).toBeUndefined()
   })
 })
 
