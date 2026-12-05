@@ -31,7 +31,7 @@ A Feldera pipeline processes data in several stages:
 
 ## Latency metrics
 
-A pipeline exposes key latency metrics through its [`/metrics`](/api/get-pipeline-metrics/)
+A pipeline exposes key latency metrics through its [`/metrics`](/api/#operation/get_pipeline_metrics)
 endpoint.  See complete list of metrics [here](/operations/metrics).
 
 ### Completion latency (`input_connector_completion_latency_seconds`)
@@ -72,7 +72,7 @@ end-to-end processing latency of your application.
 While this latency is not measured by the pipeline itself, the pipeline exposes
 metadata that helps the user to measure this latency. This per-connector metadata is only
 available for certain connector types,
-via the [`/stats`](/api/get-pipeline-stats)
+via the [`/stats`](/api/#operation/get_pipeline_stats)
 endpoint in the `.inputs[<connector_index>].completed_frontier` field.
 It describes the latest offset in the input data stream fully processed by the pipeline.
 It includes the following fields:

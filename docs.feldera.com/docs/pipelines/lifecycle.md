@@ -3,7 +3,7 @@
 A pipeline's lifecycle goes through several states as the control plane allocates compute and storage resources for it.
 This page is a reference guide that explains the underlying state machines, aimed at Feldera contributors and advanced users.
 
-The status of a pipeline, returned by the [status endpoint](/api/get-pipeline)
+The status of a pipeline, returned by the [status endpoint](/api/#operation/get_pipeline)
 consists of four related yet separate statuses:
 
 - **Resources status:** whether compute and storage resources are provisioned to run the pipeline.

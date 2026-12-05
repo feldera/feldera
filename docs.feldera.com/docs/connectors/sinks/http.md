@@ -8,7 +8,7 @@ Feldera supports receiving a stream of changes to a SQL table or view over HTTP.
 * It is the only output connector not created and managed by the user.
 
 * Usage is through a special
-  endpoint: [/v0/pipelines/:pipeline_name/egress/table_or_view_name?format=...](/api/subscribe-to-view)
+  endpoint: [/v0/pipelines/:pipeline_name/egress/table_or_view_name?format=...](/api/#operation/http_output)
 
 * Specify data output format using URL query parameters
   (e.g., `format=...`, and more depending on format).
@@ -59,7 +59,7 @@ A chunk without data either carries `processed_steps`, which says that the
 output of every step below that count has been sent, or is a keep-alive that
 the connector sends after three seconds without updates.  See
 [Waiting for output on an HTTP stream](/connectors/completion-tokens#waiting-for-output-on-an-http-stream)
-and the [`Chunk` type](/api/subscribe-to-view).
+and the [`Chunk` type](/api/#operation/http_output).
 
 ## Example usage
 
@@ -103,5 +103,5 @@ For more information, see:
 
 * [Tutorial section](/tutorials/basics/part2) on HTTP-based input and output.
 
-* [REST API documentation](/api/subscribe-to-view)
+* [REST API documentation](/api/#operation/http_output)
   for the `/egress` endpoint.

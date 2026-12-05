@@ -41,7 +41,7 @@ This group check applies to every principal, including platform owners: the memb
 
 A user acts in the tenants they hold a membership in, at the role the
 membership records. Memberships are granted through the
-[member-management API](/api/provision-tenant-member) and web console, and, by
+[member-management API](/api/#operation/add_tenant_user) and web console, and, by
 default (`authorization.provisionOnLogin: true`), also provisioned at login by
 one of three strategies:
 
@@ -72,7 +72,7 @@ directly, which needs no claim mapping at the identity provider; see
 One consequence for new multi-entry-claim users: a listed tenant that does not
 exist yet is not created by their login unless they select it with the
 `Feldera-Tenant` header, so create tenants up front with
-[`POST /v0/tenants`](/api/create-tenant).
+[`POST /v0/tenants`](/api/#operation/create_tenant).
 
 ### Turning login provisioning off
 
@@ -293,8 +293,8 @@ expect to change providers regularly**.
 
 Where the name does change, the old tenant keeps every pipeline and is no longer
 reachable by ordinary logins. Recover it the same way as above: an owner selects
-it with `Feldera-Tenant` (by name or UUID; [`GET /v0/tenants`](/api/list-tenants)
-lists both, and [`GET /v0/tenants/{tenant_id}`](/api/get-tenant) retrieves one by
+it with `Feldera-Tenant` (by name or UUID; [`GET /v0/tenants`](/api/#operation/list_tenants)
+lists both, and [`GET /v0/tenants/{tenant_id}`](/api/#operation/get_tenant) retrieves one by
 either selector) and
 moves what is needed, or gives it the name the new provider produces, with
 `displace_existing`, so the logins land back on it.
@@ -329,12 +329,12 @@ Feldera-managed memberships as follows:
 1. Upgrade Feldera. `provisionOnLogin` stays `true`; nothing changes at the
    identity provider yet.
 2. Audit existing memberships per tenant with
-   [`GET /v0/tenant/users`](/api/list-tenant-members): every past login left a
+   [`GET /v0/tenant/users`](/api/#operation/list_tenant_users): every past login left a
    membership row, including for users whose claim no longer names the tenant.
    Remove rows that should not confer access, because they do now.
 3. Populate the memberships you want: let every user log in once, or
    pre-provision them with
-   [`POST /v0/tenant/users`](/api/provision-tenant-member).
+   [`POST /v0/tenant/users`](/api/#operation/add_tenant_user).
 4. Verify per tenant that the member list matches the intended access.
 5. Confirm `authorization.owners` (or `ownerTrusts`) is set; the manager
    refuses to start without one in the next step.
@@ -350,7 +350,7 @@ preferred.
 
 A membership is keyed to an OIDC subject, which is rarely a string anyone
 recognizes. So that an administrator can tell members apart,
-[`GET /v0/tenant/users`](/api/list-tenant-members), the web console's member
+[`GET /v0/tenant/users`](/api/#operation/list_tenant_users), the web console's member
 list, and `fda member list` also report the name and email the identity
 provider holds:
 
@@ -470,7 +470,7 @@ A login's acting tenant comes from the user's memberships:
    which tenants exist.
 2. Without a header, a user with exactly one membership acts in it.
 3. Without a header, a user with several memberships is refused; the
-   [session endpoint](/api/get-session) still answers, listing the memberships
+   [session endpoint](/api/#operation/get_config_session) still answers, listing the memberships
    so a client can pick one (the Web Console shows a tenant picker).
 4. A user with no membership at all is denied, again except for the session
    endpoint, which answers with an empty membership list so a client can show

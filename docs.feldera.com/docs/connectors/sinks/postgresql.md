@@ -200,7 +200,7 @@ With more than one thread, a failure drops the part of the batch that the
 failed thread had. The other threads commit their parts.
 
 The connector reports each error that drops a batch in its
-[status](/api/get-output-status). The pipeline log also has the errors that
+[status](/api/#operation/get_pipeline_output_connector_status). The pipeline log also has the errors that
 the connector recovered from.
 
 A [completion token](/connectors/completion-tokens) is `complete` also when

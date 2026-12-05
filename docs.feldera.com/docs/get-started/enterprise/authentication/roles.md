@@ -8,7 +8,7 @@ sidebar_position: 2
 Feldera Enterprise governs access with role-based access control (RBAC). Every
 authenticated principal (a human via OIDC, or an API key) holds a role in the
 tenant it acts in, and each API route requires a minimum role. The minimum role
-for a route is shown on its endpoint in the [API reference](/api).
+for a route is shown on its endpoint in the [API reference](/api/).
 
 ## Roles
 
@@ -43,7 +43,7 @@ platform-wide and comes only from deploy-time configuration, as a user
   to log into it is admitted at the default role.
 - An `admin` or `owner` can pre-provision members and change member roles from the
   Admin page in the web console, or through the
-  [set-member-role API](/api/assign-member-role).
+  [set-member-role API](/api/#operation/put_tenant_user).
 - `owner` comes from `authorization.owners` or `authorization.ownerTrusts`; it is
   never assigned as a tenant membership and never granted through the API.
 - A federated token is matched against every trust registered for its issuer, and
@@ -55,7 +55,7 @@ platform-wide and comes only from deploy-time configuration, as a user
 
 ## Revoking access
 
-Removing a member ([`DELETE /v0/tenant/users/{user_id}`](/api/remove-tenant-member),
+Removing a member ([`DELETE /v0/tenant/users/{user_id}`](/api/#operation/delete_tenant_user),
 or the Admin page) deletes their membership. Whether that alone revokes access depends on
 `authorization.provisionOnLogin`:
 
@@ -123,7 +123,7 @@ most `admin`.
 
 An owner can pre-provision members and grant `admin` to the users who will
 manage each tenant, from the Admin page or through the
-[set-member-role API](/api/assign-member-role).
+[set-member-role API](/api/#operation/put_tenant_user).
 
 ## Default roles
 

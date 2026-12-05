@@ -472,7 +472,7 @@ guarantee.
 
 To ensure idempotent ingestion, we recommend defining [primary keys](/connectors/unique_keys).
 
-Retry activity is reflected in the connector’s [health status](https://docs.feldera.com/api/get-input-status/):
+Retry activity is reflected in the connector’s [health status](https://docs.feldera.com/api/#operation/get_pipeline_input_connector_status):
 it is marked **UNHEALTHY** while retrying failed operations.
 
 If the pipeline is stopped and restarted during a retry, the connector resumes from the last successfully
