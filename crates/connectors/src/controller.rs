@@ -3675,6 +3675,7 @@ impl CircuitThread {
             (step, transaction_number, processed_records);
         let mut initial_start_time = initial_start_time;
         let mut resumed_input = BufferSize::empty();
+        let mut resumed_initiators = BTreeSet::new();
         let mut committed_state = None;
         let open = circuit.open_transaction();
         if open.as_ref().is_some_and(|open| open.initiators.api) {
@@ -3739,6 +3740,9 @@ impl CircuitThread {
                     records: open.records() as usize,
                     bytes: 0,
                 };
+                // The transaction stays open, so each input endpoint that started it can
+                // continue it.
+                resumed_initiators = open.initiators.connectors.into_keys().collect();
             }
         }
 
@@ -3807,6 +3811,7 @@ impl CircuitThread {
             transaction_number,
             initial_start_time,
             &resume_info,
+            resumed_initiators,
             &output_statistics,
             modified_output_endpoints,
             bootstrapped_output_endpoints,
@@ -9508,6 +9513,12 @@ pub struct ControllerInner {
     // from the sync context by the circuit thread.
     transaction_info: Mutex<TransactionInfo>,
 
+    /// The input endpoints that started the transaction that the engine
+    /// resumed and that is still open ([CircuitDriver::open_transaction]),
+    /// until each asks to continue it ([InputConsumer::resume_transaction]).
+    /// Empty if the engine resumed no transaction.
+    resumed_initiators: Mutex<BTreeSet<String>>,
+
     /// Layout of the circuit's workers.
     layout: Layout,
 
@@ -9780,6 +9791,7 @@ impl ControllerInner {
         transaction_number: u64,
         initial_start_time: Option<DateTime<Utc>>,
         resume_info: &HashMap<String, (JsonValue, CheckpointInputEndpointMetrics)>,
+        resumed_initiators: BTreeSet<String>,
         output_statistics: &HashMap<String, CheckpointOutputEndpointMetrics>,
         modified_output_endpoints: HashSet<String>,
         bootstrapped_output_endpoints: HashSet<String>,
@@ -9849,6 +9861,7 @@ impl ControllerInner {
                     is_multihost,
                     transaction_sender,
                 )),
+                resumed_initiators: Mutex::new(resumed_initiators),
                 restoring: AtomicBool::new(config.global.fault_tolerance.is_enabled()),
                 transaction_number: AtomicU64::new(transaction_number),
                 step_receiver,
@@ -12455,6 +12468,23 @@ impl InputConsumer for InputProbe {
 
     fn start_transaction_on_all_hosts(&self, label: Option<&str>) {
         self.start_transaction_from_connector(label, true);
+    }
+
+    fn resume_transaction(&self, label: Option<&str>) -> bool {
+        // Only an engine that resumed a transaction which this endpoint
+        // started has it open.  A pipeline that restarts from a checkpoint
+        // has none, whatever the endpoint's position says.
+        let resumed = self
+            .controller
+            .resumed_initiators
+            .lock()
+            .unwrap()
+            .remove(&self.endpoint_name);
+        if !resumed {
+            return false;
+        }
+        self.start_transaction_from_connector(label, false);
+        self.transaction_in_progress.load(Ordering::Acquire)
     }
 
     fn open_transaction(&self) -> Option<Option<TransactionId>> {

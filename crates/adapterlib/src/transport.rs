@@ -995,6 +995,37 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         }
     }
 
+    /// Continues, after a restart, the transaction that the connector had started and not
+    /// committed, if the pipeline resumed it ([`InputConsumer::resume_transaction`]). Call it
+    /// while the controller opens the connector at a position inside such a transaction,
+    /// before the connector queues input.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - The label of the transaction.
+    ///
+    /// # Returns
+    ///
+    /// True if the connector continues the transaction: it stays open until a later entry
+    /// commits it, and a start entry before that does nothing. False, with nothing done, if
+    /// the pipeline resumed no such transaction or a transaction is in progress already: the
+    /// connector then starts a transaction when it next has input for one.
+    pub fn resume_transaction(&self, label: Option<&str>) -> bool {
+        if self
+            .transaction_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        if !self.consumer.resume_transaction(label) {
+            self.transaction_in_progress.store(false, Ordering::Release);
+            return false;
+        }
+        self.set_pending_boundary(PendingBoundary::Open);
+        true
+    }
+
     fn commit_transaction(&self) -> bool {
         if self
             .transaction_in_progress
@@ -1331,6 +1362,32 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// for a single-host pipeline.
     fn start_transaction_on_all_hosts(&self, label: Option<&str>) {
         self.start_transaction(label);
+    }
+
+    /// The connector asks to continue, after a restart, a transaction that it had started
+    /// and not committed: the controller opened the connector at a position inside it.
+    ///
+    /// Only the pipeline knows whether that transaction is still open. A position alone does
+    /// not say: a pipeline that restarts from a checkpoint has no open transaction, and a
+    /// transaction can end without its connector, for example when the connector fails. The
+    /// pipeline continues the transaction only if its engine resumed a transaction that the
+    /// connector had started. The connector is then an initiator of the transaction, as after
+    /// [`start_transaction`](Self::start_transaction), and must commit it with a matching
+    /// call to `commit_transaction`.
+    ///
+    /// The connector invokes this function while the controller opens it, before it queues
+    /// input ([`InputQueue::resume_transaction`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - The label of the transaction.
+    ///
+    /// # Returns
+    ///
+    /// True if the pipeline continues the transaction, and false, with nothing done, if it
+    /// resumed no such transaction. By default the pipeline resumes none.
+    fn resume_transaction(&self, _label: Option<&str>) -> bool {
+        false
     }
 
     /// The connector is committing a transaction started by a previous `start_transaction` call.
@@ -2320,6 +2377,12 @@ mod transaction_boundary_tests {
 
         /// The number of requests to start a transaction.
         starts: usize,
+
+        /// The number of requests to commit a transaction.
+        commits: usize,
+
+        /// True if the pipeline resumed a transaction that the connector had started.
+        resumed: bool,
     }
 
     /// A consumer that, like a host of a multihost pipeline, only records the
@@ -2339,6 +2402,10 @@ mod transaction_boundary_tests {
 
         fn starts(&self) -> usize {
             self.0.lock().unwrap().starts
+        }
+
+        fn commits(&self) -> usize {
+            self.0.lock().unwrap().commits
         }
     }
 
@@ -2367,8 +2434,16 @@ mod transaction_boundary_tests {
             self.0.lock().unwrap().on_all_hosts += 1;
             self.start_transaction(label);
         }
+        fn resume_transaction(&self, label: Option<&str>) -> bool {
+            let resumed = self.0.lock().unwrap().resumed;
+            if resumed {
+                self.start_transaction(label);
+            }
+            resumed
+        }
         fn commit_transaction(&self) {
             let mut state = self.0.lock().unwrap();
+            state.commits += 1;
             if state.immediate {
                 state.open = None;
             }
@@ -2532,6 +2607,60 @@ mod transaction_boundary_tests {
                 "{flush:?}"
             );
             assert_eq!(queue.len(), 1, "{flush:?}");
+        }
+    }
+
+    /// A connector that continues its transaction after a restart, in a
+    /// pipeline that resumed the transaction, is its initiator at once: a
+    /// second continuation and a start entry do nothing, and a later commit
+    /// entry commits the transaction.
+    #[test]
+    fn a_continued_transaction_commits_with_a_later_entry() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.0.lock().unwrap().immediate = true;
+            pipeline.0.lock().unwrap().resumed = true;
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            assert!(queue.resume_transaction(Some("window")), "{flush:?}");
+            assert!(!queue.resume_transaction(Some("window")), "{flush:?}");
+            queue.push_entry(
+                records(&pipeline, &[1]).with_start_transaction(Some(Some("window".into()))),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+
+            flush.flush(&queue);
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+            assert_eq!(pipeline.commits(), 1, "{flush:?}");
+            assert_eq!(pipeline.take_flushed(), [(1, true)], "{flush:?}");
+        }
+    }
+
+    /// A pipeline that resumed no transaction of the connector continues
+    /// none: the connector's request does nothing, and its next start entry
+    /// starts a transaction as usual.
+    #[test]
+    fn a_pipeline_that_resumed_no_transaction_continues_none() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.0.lock().unwrap().immediate = true;
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            assert!(!queue.resume_transaction(Some("window")), "{flush:?}");
+            assert_eq!(pipeline.starts(), 0, "{flush:?}");
+
+            queue.push_entry(records(&pipeline, &[1]), Vec::new());
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, false)], "{flush:?}");
+
+            queue.push_entry(
+                records(&pipeline, &[2]).with_start_transaction(Some(Some("window".into()))),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+            flush.flush(&queue);
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+            assert_eq!(pipeline.commits(), 1, "{flush:?}");
+            assert_eq!(pipeline.take_flushed(), [(2, true)], "{flush:?}");
         }
     }
 

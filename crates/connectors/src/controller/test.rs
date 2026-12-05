@@ -2328,6 +2328,9 @@ struct CommitStateTest {
 
     /// Whether the engine fails to record each join, for a runtime that records joins.
     refuses_joins: bool,
+
+    /// The transaction that the engine resumed, if any.
+    open: Option<OpenTransaction>,
 }
 
 impl CommitStateTest {
@@ -2341,6 +2344,7 @@ impl CommitStateTest {
             settings: json!({}),
             records_joins: false,
             refuses_joins: false,
+            open: None,
         }
     }
 }
@@ -2363,6 +2367,7 @@ fn start_commit_state_test(
         settings,
         records_joins,
         refuses_joins,
+        open,
     } = test;
     let mut config = json!({
         "name": "test",
@@ -2407,7 +2412,7 @@ fn start_commit_state_test(
                     calls,
                     takes_state,
                     refuses,
-                    open: None,
+                    open,
                 }),
                 runtime,
                 catalog,
@@ -2905,6 +2910,119 @@ pub fn a_join_that_the_engine_fails_to_record_fails(engine: &dyn PipelineTestEng
     )
     .expect("the transaction did not commit when the endpoint that started it committed");
     controller.stop().unwrap();
+}
+
+/// An input endpoint that opens at a position inside a transaction that it started before a
+/// restart continues it, if the engine resumed the transaction: the controller counts it as an
+/// initiator before it queues input, the transaction that starts next records it, and the
+/// transaction stays open until the endpoint commits it.
+#[engine_test]
+pub fn an_endpoint_that_opens_inside_its_transaction_continues_it(engine: &dyn PipelineTestEngine) {
+    let (controller, _manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest {
+            auto_transactions: false,
+            open: Some(OpenTransaction {
+                initiators: started_by_endpoint("transactional", "window"),
+                ..OpenTransaction::default()
+            }),
+            ..CommitStateTest::new()
+        },
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    let endpoint = TransactionalInputEndpoint::new();
+    let position = json!({ "transaction": "window" });
+    controller
+        .add_input_endpoint(
+            "transactional",
+            transactional_input_config(),
+            Box::new(endpoint.clone()),
+            Some((position, super::CheckpointInputEndpointMetrics::default())),
+        )
+        .unwrap();
+    let continued = started_by_endpoint("transactional", "window");
+    wait_for_call(
+        &controller,
+        &calls,
+        "the start of the transaction",
+        |call| call.initiators() == Some(&continued),
+    );
+
+    endpoint.push("1,true,,foo\n");
+    wait(
+        || {
+            controller.request_step();
+            controller.status().num_total_processed_records() == 1
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction did not take the record");
+    assert!(controller.inner.get_transaction_state().is_started());
+
+    endpoint.commit_transaction();
+    wait(
+        || {
+            controller.request_step();
+            controller.inner.get_transaction_state() == TransactionState::None
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction did not commit when the endpoint committed it");
+    controller.stop().unwrap();
+}
+
+/// An input endpoint that opens at a position inside a transaction continues none unless the
+/// engine resumed a transaction that the endpoint started. A pipeline that restarts from a
+/// checkpoint has no open transaction, and the transaction that an engine resumed can be
+/// another endpoint's. The endpoint then starts no transaction, and its input commits without
+/// a commit of the endpoint.
+#[engine_test]
+pub fn an_endpoint_continues_no_transaction_that_the_engine_did_not_resume(
+    engine: &dyn PipelineTestEngine,
+) {
+    let of_another_endpoint = OpenTransaction {
+        initiators: started_by_endpoint("another", "window"),
+        ..OpenTransaction::default()
+    };
+    for (takes_state, open) in [(false, None), (true, Some(of_another_endpoint))] {
+        let case = format!("the engine resumed {open:?}");
+        let (controller, _manual, calls) = start_commit_state_test(
+            engine,
+            CommitStateTest {
+                takes_state,
+                open,
+                ..CommitStateTest::new()
+            },
+            Box::new(|e, _| panic!("error: {e}")),
+        );
+        let endpoint = TransactionalInputEndpoint::new();
+        let position = json!({ "transaction": "window" });
+        controller
+            .add_input_endpoint(
+                "transactional",
+                transactional_input_config(),
+                Box::new(endpoint.clone()),
+                Some((position, super::CheckpointInputEndpointMetrics::default())),
+            )
+            .unwrap();
+
+        endpoint.push("1,true,,foo\n");
+        wait(
+            || {
+                controller.request_step();
+                controller.status().num_total_processed_records() == 1
+                    && controller.inner.get_transaction_state() == TransactionState::None
+            },
+            API_TRANSACTION_TIMEOUT_MS,
+        )
+        .unwrap_or_else(|_| panic!("the endpoint's input did not commit: {case}"));
+        let started_by_the_endpoint = calls.lock().unwrap().iter().any(|call| {
+            call.initiators()
+                .is_some_and(|initiators| initiators.connectors.contains_key("transactional"))
+        });
+        assert!(!started_by_the_endpoint, "{case}");
+        controller.stop().unwrap();
+    }
 }
 
 /// The configuration of the input endpoint [`COMMIT_STATE_INPUT`].
@@ -7007,12 +7125,18 @@ impl TransportInputEndpoint for TransactionalInputEndpoint {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         _schema: Relation,
-        _resume_info: Option<serde_json::Value>,
+        resume_info: Option<serde_json::Value>,
     ) -> anyhow::Result<Box<dyn InputReader>> {
-        *self.details.lock().unwrap() = Some(TransactionalInputEndpointDetails {
-            parser,
-            queue: InputQueue::new(consumer),
-        });
+        let queue = InputQueue::new(consumer);
+        // A position inside a transaction of the endpoint continues the transaction.
+        if let Some(label) = resume_info
+            .as_ref()
+            .and_then(|info| info.get("transaction"))
+            .and_then(|label| label.as_str())
+        {
+            queue.resume_transaction(Some(label));
+        }
+        *self.details.lock().unwrap() = Some(TransactionalInputEndpointDetails { parser, queue });
         Ok(Box::new(self.clone()))
     }
 }

@@ -327,7 +327,9 @@ pub struct OpenTransaction {
     /// that ran the transaction ([`CircuitDriver::start_transaction`],
     /// [`EngineRuntime::record_join`]). The controller drops a transaction that the API
     /// started ([`CircuitDriver::roll_back`]): the client that started it learns of the
-    /// restart when its commit fails, and runs the transaction again.
+    /// restart when its commit fails, and runs the transaction again. Only an input endpoint
+    /// that is named here can continue the transaction
+    /// ([`InputConsumer::resume_transaction`](feldera_adapterlib::transport::InputConsumer::resume_transaction)).
     pub initiators: Initiators,
 }
 

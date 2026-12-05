@@ -38,6 +38,12 @@ pub struct MockInputConsumerState {
 
     pub transaction_in_progress: bool,
 
+    /// True if the pipeline resumed a transaction that the endpoint had started,
+    /// so that the endpoint can continue it (see
+    /// `InputConsumer::resume_transaction`).  False by default, as in a
+    /// pipeline that restarts from a checkpoint.
+    pub resumes_transaction: bool,
+
     /// True if the transaction in progress is one that every host requests
     /// (see `InputConsumer::start_transaction_on_all_hosts`).
     pub transaction_on_all_hosts: bool,
@@ -87,6 +93,7 @@ impl MockInputConsumerState {
             health: Vec::new(),
             error_cb: None,
             transaction_in_progress: false,
+            resumes_transaction: false,
             transaction_on_all_hosts: false,
             open_transaction: None,
             custom_metrics: None,
@@ -228,6 +235,15 @@ impl InputConsumer for MockInputConsumer {
         let mut state = self.state();
         state.transaction_in_progress = true;
         state.transaction_on_all_hosts = true;
+    }
+
+    fn resume_transaction(&self, _label: Option<&str>) -> bool {
+        let mut state = self.state();
+        if state.resumes_transaction {
+            state.transaction_in_progress = true;
+            state.transaction_on_all_hosts = false;
+        }
+        state.resumes_transaction
     }
 
     fn commit_transaction(&self) {
