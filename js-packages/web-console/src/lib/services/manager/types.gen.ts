@@ -4477,6 +4477,17 @@ export type PatchPipeline = PatchClientMetadata & {
 }
 
 /**
+ * The program fields of a staged program (PATCH). A missing field keeps the staged value, or
+ * the active value if no program is staged.
+ */
+export type PatchStagedProgram = {
+  program_code?: string | null
+  program_config?: ProgramConfig | null
+  udf_rust?: string | null
+  udf_toml?: string | null
+}
+
+/**
  * Reasons why a pipeline does not support suspend and resume operations.
  */
 export type PermanentSuspendError =
@@ -4845,6 +4856,7 @@ export type PipelineInfo = ClientMetadata & {
   program_version: Version
   refresh_version: Version
   runtime_config: RuntimeConfig
+  staged_program?: StagedProgramInfo | null
   storage_status: StorageStatus
   storage_status_details?: StorageStatusDetails | null
   udf_rust: string
@@ -4917,6 +4929,7 @@ export type PipelineSelectedInfo = ClientMetadata & {
   program_version: Version
   refresh_version: Version
   runtime_config?: RuntimeConfig | null
+  staged_program?: StagedProgramInfo | null
   storage_status: StorageStatus
   storage_status_details?: StorageStatusDetails | null
   udf_rust?: string | null
@@ -6751,6 +6764,23 @@ export type SqlType =
   | 'NULL'
   | 'UUID'
   | 'VARIANT'
+
+/**
+ * A program that replaces the active program at the next start. It compiles while the pipeline
+ * continues to run the active program. The code, configuration and error fields are present
+ * only if the request selects all pipeline fields.
+ */
+export type StagedProgramInfo = {
+  platform_version: string
+  program_code?: string | null
+  program_config?: ProgramConfig | null
+  program_error?: ProgramError | null
+  program_status: ProgramStatus
+  program_status_since: string
+  program_version: Version
+  udf_rust?: string | null
+  udf_toml?: string | null
+}
 
 export type StartFromCheckpoint = 'latest' | string | null
 
@@ -9495,6 +9525,78 @@ export type StartSamplyProfileResponses = {
   202: unknown
 }
 
+export type DeleteStagedProgramData = {
+  body?: never
+  path: {
+    /**
+     * Unique pipeline name
+     */
+    pipeline_name: string
+  }
+  query?: never
+  url: '/v0/pipelines/{pipeline_name}/staged'
+}
+
+export type DeleteStagedProgramErrors = {
+  /**
+   * Pipeline with that name does not exist, or it has no staged program
+   */
+  404: ErrorResponse
+  500: ErrorResponse
+}
+
+export type DeleteStagedProgramError = DeleteStagedProgramErrors[keyof DeleteStagedProgramErrors]
+
+export type DeleteStagedProgramResponses = {
+  /**
+   * Staged program is discarded
+   */
+  200: PipelineInfo
+}
+
+export type DeleteStagedProgramResponse =
+  DeleteStagedProgramResponses[keyof DeleteStagedProgramResponses]
+
+export type PatchStagedProgramData = {
+  body: PatchStagedProgram
+  path: {
+    /**
+     * Unique pipeline name
+     */
+    pipeline_name: string
+  }
+  query?: never
+  url: '/v0/pipelines/{pipeline_name}/staged'
+}
+
+export type PatchStagedProgramErrors = {
+  /**
+   * Invalid program configuration, or Rust UDFs are not allowed
+   */
+  400: ErrorResponse
+  /**
+   * Pipeline with that name does not exist
+   */
+  404: ErrorResponse
+  /**
+   * The unstable feature `staged_program` is not enabled
+   */
+  405: ErrorResponse
+  500: ErrorResponse
+}
+
+export type PatchStagedProgramError = PatchStagedProgramErrors[keyof PatchStagedProgramErrors]
+
+export type PatchStagedProgramResponses = {
+  /**
+   * Program is staged
+   */
+  200: PipelineInfo
+}
+
+export type PatchStagedProgramResponse =
+  PatchStagedProgramResponses[keyof PatchStagedProgramResponses]
+
 export type PostPipelineStartData = {
   body?: never
   path: {
@@ -9523,6 +9625,13 @@ export type PostPipelineStartData = {
      */
     concurrent_bootstrap?: boolean
     dismiss_error?: boolean
+    /**
+     * Makes the staged program with this version the active program before the start
+     * (unstable feature `staged_program`). The pipeline must be stopped, and the staged
+     * program must have compilation status `success`. If the staged program has a different
+     * version, it changed after you read it, and the start fails.
+     */
+    staged_program_version?: number | null
   }
   url: '/v0/pipelines/{pipeline_name}/start'
 }
@@ -9533,9 +9642,17 @@ export type PostPipelineStartErrors = {
    */
   400: ErrorResponse
   /**
-   * Pipeline with that name does not exist
+   * Pipeline with that name does not exist, or `staged_program_version` is given and no program is staged
    */
   404: ErrorResponse
+  /**
+   * `staged_program_version` is given and the unstable feature `staged_program` is not enabled
+   */
+  405: ErrorResponse
+  /**
+   * The staged program has a different version than `staged_program_version`
+   */
+  409: ErrorResponse
   500: ErrorResponse
 }
 

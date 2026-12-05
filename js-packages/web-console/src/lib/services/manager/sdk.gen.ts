@@ -33,6 +33,9 @@ import type {
   DeletePipelineData,
   DeletePipelineErrors,
   DeletePipelineResponses,
+  DeleteStagedProgramData,
+  DeleteStagedProgramErrors,
+  DeleteStagedProgramResponses,
   DeleteTenantData,
   DeleteTenantErrors,
   DeleteTenantResponses,
@@ -158,6 +161,9 @@ import type {
   PatchPipelineData,
   PatchPipelineErrors,
   PatchPipelineResponses,
+  PatchStagedProgramData,
+  PatchStagedProgramErrors,
+  PatchStagedProgramResponses,
   PatchTenantData,
   PatchTenantErrors,
   PatchTenantResponses,
@@ -1647,6 +1653,63 @@ export const startSamplyProfile = <ThrowOnError extends boolean = true>(
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/v0/pipelines/{pipeline_name}/samply_profile',
     ...options
+  })
+
+/**
+ * Discard Staged Program
+ *
+ * Required role: `write` or higher.
+ *
+ * Discard the staged program. The active program does not change.
+ */
+export const deleteStagedProgram = <ThrowOnError extends boolean = true>(
+  options: Options<DeleteStagedProgramData, ThrowOnError>
+): RequestResult<DeleteStagedProgramResponses, DeleteStagedProgramErrors, ThrowOnError, 'data'> =>
+  (options.client ?? client).delete<
+    DeleteStagedProgramResponses,
+    DeleteStagedProgramErrors,
+    ThrowOnError,
+    'data'
+  >({
+    responseStyle: 'data',
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/v0/pipelines/{pipeline_name}/staged',
+    ...options
+  })
+
+/**
+ * Stage Program
+ *
+ * Required role: `write` or higher.
+ *
+ * Stage a program that replaces the active program at the next start. The staged program
+ * compiles while the pipeline continues to run the active program. Thus a restart with
+ * `/start?staged_program_version=N` does not wait for the compilation.
+ *
+ * This is an unstable feature. Enable it with the unstable feature `staged_program`.
+ *
+ * A missing field keeps the staged value, or the active value if no program is staged.
+ * If the result is equal to the active program and its platform version, the endpoint discards
+ * the staged program. Stage the active program to compile it for a new platform version.
+ * While a program is staged, a `PATCH` of the program fields of the pipeline fails.
+ */
+export const patchStagedProgram = <ThrowOnError extends boolean = true>(
+  options: Options<PatchStagedProgramData, ThrowOnError>
+): RequestResult<PatchStagedProgramResponses, PatchStagedProgramErrors, ThrowOnError, 'data'> =>
+  (options.client ?? client).patch<
+    PatchStagedProgramResponses,
+    PatchStagedProgramErrors,
+    ThrowOnError,
+    'data'
+  >({
+    responseStyle: 'data',
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/v0/pipelines/{pipeline_name}/staged',
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers
+    }
   })
 
 /**

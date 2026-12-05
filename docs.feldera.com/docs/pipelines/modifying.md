@@ -458,6 +458,58 @@ air-gapped environment (for example, behind a firewall) the download can fail an
 returns an error. The platform's default runtime is always available locally, needs no feature
 flag, and never triggers a download.
 
+### Compiling a new program before the restart
+
+By default, you stop the pipeline, change its program, and start it again. The pipeline is down
+while the new program compiles, which can take several minutes. A staged program removes this
+wait. A staged program is a new program that compiles while the pipeline continues to run its
+active program.
+
+This is an unstable feature. To enable it, add `staged_program` to the [`unstableFeatures` Helm
+value](/get-started/enterprise/helm-chart-reference#miscellaneous) (or to the
+`FELDERA_UNSTABLE_FEATURES` environment variable).
+
+1. Stage the new program. The body has the same program fields as a `PATCH` of the pipeline.
+   A missing field keeps its current value.
+
+   ```bash
+   curl -X PATCH http://localhost:8080/v0/pipelines/my-pipeline/staged \
+        -H 'Content-Type: application/json' \
+        -d '{"program_code": "CREATE TABLE t (x INT); CREATE MATERIALIZED VIEW v AS SELECT x FROM t;"}'
+   ```
+
+2. Get the pipeline and wait until `staged_program.program_status` is `Success`. Write down
+   `staged_program.program_version`. If the compilation fails, `staged_program.program_error`
+   (with `?selector=all`) shows the errors. Correct the program and stage it again.
+
+3. Stop the pipeline with `/stop`, and wait until its status is `Stopped`.
+
+4. Start the pipeline with the version from step 2. The staged program becomes the active
+   program, and the pipeline starts without a compilation.
+
+   ```bash
+   curl -X POST 'http://localhost:8080/v0/pipelines/my-pipeline/start?staged_program_version=5'
+   ```
+
+   If the staged program changed after step 2, the start fails with `StagedProgramVersionMismatch`
+   and the pipeline stays stopped. Go back to step 2.
+
+Bootstrapping applies to a staged program in the same way as to a program that you change with
+`PATCH`.
+
+While a program is staged, a `PATCH` or `PUT` that changes the program of the pipeline fails.
+To discard the staged program, use `DELETE /v0/pipelines/my-pipeline/staged`.
+
+If you upgrade the Feldera platform while the staged program compiles, it compiles again for the
+new platform version, and its version changes. If it compiled before the upgrade, it keeps the
+runtime that it compiled with, as an active program does. To compile it for the new platform
+version, stage it again. When the active program moves to a new platform version, for example
+with `/update_runtime`, the staged program also compiles again for that version.
+
+To compile a pipeline for a new platform version before you restart it, stage its active program
+without changes. The staged program then differs from the active program only in its platform
+version.
+
 ## WebConsole
 
 Bootstrapping is also supported via the WebConsole. The WebConsole always starts pipelines with `bootstrap_policy=await_approval`.
