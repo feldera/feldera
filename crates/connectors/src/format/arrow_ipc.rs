@@ -7,7 +7,8 @@
 //! stream for each step, so a file holds the streams one after another, and the parser reads
 //! every stream of a message.
 //!
-//! The format serves tests and is not documented for users.
+//! The format serves tests and is not documented for users. Only builds with `test` or the
+//! `testing` feature register its parser: a production pipeline does not take weighted rows.
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -41,6 +42,13 @@ pub mod tests;
 
 /// The column that carries the weight of each row of a stream.
 pub const WEIGHT_COLUMN: &str = "__feldera_weight";
+
+/// A batch expands to at most the larger of its number of rows and this number of rows.
+///
+/// The cap counts rows, not bytes: a wide row can still expand to much more memory than the
+/// batch. It only keeps a test with a wrong weight from using up memory. Production builds do
+/// not register the parser (see the module documentation).
+pub const MAX_EXPANDED_ROWS: u64 = 1 << 16;
 
 /// The format takes no options.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -174,15 +182,18 @@ fn expand_weights(batch: &RecordBatch) -> Result<(RecordBatch, Vec<bool>), Strin
     }
 
     // The rows are expanded in memory, so the total is capped before anything is allocated.
-    // The format serves tests; a cap is simpler than pushing weights into the table.
+    // The format serves tests; a cap is simpler than pushing weights into the table. The cap
+    // grows with the batch, so that a batch of weight-1 rows is never refused.
+    let limit = (batch.num_rows() as u64).max(MAX_EXPANDED_ROWS);
     let total_copies = weights
         .values()
         .iter()
         .try_fold(0u64, |total, weight| {
-            total.checked_add(weight.unsigned_abs())
+            total
+                .checked_add(weight.unsigned_abs())
+                .filter(|&total| total <= limit)
         })
-        .filter(|&total| total <= i32::MAX as u64)
-        .ok_or_else(|| format!("the batch's weights expand to more than {} rows", i32::MAX))?;
+        .ok_or_else(|| format!("the batch's weights expand to more than {limit} rows"))?;
     let mut indices = Vec::with_capacity(total_copies as usize);
     let mut polarities = Vec::with_capacity(total_copies as usize);
     for (row, &weight) in weights.values().iter().enumerate() {
