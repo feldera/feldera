@@ -202,7 +202,7 @@ The following table lists supported Delta Lake data types and corresponding Feld
 | `INT`                       | `INT`            |               |
 | `SMALLINT`                  | `SMALLINT`       |               |
 | `STRING`                    | `STRING`         |               |
-| `DECIMAL(P,S)`              | `DECIMAL(P,S)`   | The largest supported precision `P` is 28.|
+| `DECIMAL(P,S)`              | `DECIMAL(P,S)`   | The largest supported precision `P` is 38.|
 | `TIMESTAMP`                 | `TIMESTAMP WITH TIME ZONE` or `TIMESTAMP` | Timestamp values are truncated to the microsecond.  Read into a `TIMESTAMP` column, the time zone information gets discarded. |
 | `TIMESTAMP_NTZ`             | `TIMESTAMP`      | Timestamp values are truncated to the microsecond. |
 | `TINYINT`                   | `TINYINT`        |               |

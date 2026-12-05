@@ -144,7 +144,7 @@ The following table lists supported Iceberg data types and corresponding Feldera
 | `long`                      | `BIGINT`         |               |
 | `float`                     | `REAL`           |               |
 | `double`                    | `DOUBLE`         |               |
-| `decimal(P,S)`              | `DECIMAL(P, S)`  | The largest supported precision `P` is 28.|
+| `decimal(P,S)`              | `DECIMAL(P, S)`  | The largest supported precision `P` is 38.|
 | `date`                      | `DATE`           |               |
 | `time`                      | `TIME`           |               |
 | `timestamp`                 | `TIMESTAMP`      | Timestamp values are truncated to the microsecond.|
