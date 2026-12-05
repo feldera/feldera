@@ -1126,6 +1126,14 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         }
     }
 
+    /** For a MAP key with a nullable type, a call that returns the key and
+     * logs a deprecation error the first time a key is NULL */
+    public static DBSPExpression checkMapKey(CalciteObject node, DBSPExpression key) {
+        if (!key.getType().mayBeNull)
+            return key;
+        return new DBSPApplyExpression(node, "check_map_keyN", key.getType(), key);
+    }
+
     @Override
     public DBSPExpression visitCall(RexCall call) {
         CalciteObject node = CalciteObject.create(this.context, call);
@@ -2097,6 +2105,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         }
                     }
                 }
+                keys = Linq.map(keys, k -> checkMapKey(node, k));
                 return new DBSPMapExpression(map, keys, values);
             }
             case ITEM: {
