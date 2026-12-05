@@ -189,21 +189,30 @@ export const resourceSizeBytes = (
 }
 
 /**
- * Memory limit on a multi-host deployment, in bytes.
+ * A per-host limit of `resources`, such as `memory_max` or `storage_max`,
+ * multiplied by the number of hosts.
  *
- * `memory_max` is the individual host's limit, but the reported memory metric
- * is the sum of resident memory across all hosts in a multihost deployment.
- * To keep the limit line meaningful, multiply the per-host limit by the number of hosts.
+ * Each host gets its own memory and storage. The coordinator of a multihost
+ * pipeline reports the memory and storage use summed over all hosts, so a
+ * limit line on that sum must show the sum of the per-host limits.
  *
- * @param perHostMemoryBytes - Per-host limit `runtimeConfig.resources.memory_max`, in bytes.
- * @param hosts - Number of hosts `runtimeConfig.hosts`; treated as at least 1.
- * @returns The aggregate limit in bytes, or undefined when no limit is configured.
+ * @param runtimeConfig - The pipeline's `runtimeConfig`. A missing or
+ * non-positive `hosts` counts as one host.
+ * @param name - The current name of the setting, such as `'storage_max'`.
+ * @param legacyName - The deprecated name, such as `'storage_mb_max'`.
+ * @returns The limit in bytes, or undefined when it is unset, zero or malformed.
  */
-export const multihostMemoryLimitBytes = (
-  perHostMemoryBytes: number | null | undefined,
-  hosts: number | null | undefined
-): number | undefined =>
-  perHostMemoryBytes ? perHostMemoryBytes * Math.max(hosts ?? 1, 1) : undefined
+export const multihostLimitBytes = (
+  runtimeConfig:
+    | { resources?: Record<string, unknown> | null; hosts?: number | null }
+    | null
+    | undefined,
+  name: string,
+  legacyName: string
+): number | undefined => {
+  const perHostBytes = resourceSizeBytes(runtimeConfig?.resources, name, legacyName)
+  return perHostBytes ? perHostBytes * Math.max(runtimeConfig?.hosts ?? 1, 1) : undefined
+}
 
 /**
  * Throughput time series: records added between consecutive samples, stamped

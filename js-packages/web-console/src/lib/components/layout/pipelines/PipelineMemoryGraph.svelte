@@ -14,11 +14,7 @@
   import { CanvasRenderer } from 'echarts/renderers'
   import type { ECMouseEvent } from 'svelte-echarts'
   import { Chart } from 'svelte-echarts'
-  import {
-    multihostMemoryLimitBytes,
-    resourceSizeBytes,
-    timeSeriesAxisMax
-  } from '#lib/functions/pipelineMetrics.ts'
+  import { multihostLimitBytes, timeSeriesAxisMax } from '#lib/functions/pipelineMetrics.ts'
   import type { MemoryPressure } from '#lib/services/manager/index.ts'
   import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
   import type { TimeSeriesEntry } from '#lib/types/pipelineManager.ts'
@@ -63,14 +59,9 @@
   const yMaxStep = $derived(2 ** Math.ceil(Math.log2(valueMax * 1.25)))
   const yMax = $derived(valueMax !== 0 ? yMaxStep : 1024 * 2048)
   const yMin = 0
-  // The reported memory metric (`m`) is the sum across all hosts in a multihost
-  // deployment, while `memory_max` is the per-host limit. Scale the limit by
-  // the number of hosts.
+  // `m` is the sum over all hosts, so the limit line is the sum of the per-host limits.
   const maxMemoryBytes = $derived(
-    multihostMemoryLimitBytes(
-      resourceSizeBytes(pipeline.current.runtimeConfig?.resources, 'memory_max', 'memory_mb_max'),
-      pipeline.current.runtimeConfig?.hosts
-    )
+    multihostLimitBytes(pipeline.current.runtimeConfig, 'memory_max', 'memory_mb_max')
   )
 
   const primaryColor = getThemeColor('--color-chart-line').format('hex')
@@ -110,7 +101,7 @@
     ref.setOption({
       series: [
         {
-          markline: {
+          markLine: {
             data: maxMemoryBytes
               ? [{ yAxis: maxMemoryBytes, lineStyle: { color: 'red', cap: 'square' } }]
               : []
