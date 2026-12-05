@@ -51,6 +51,7 @@ import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.util.Utilities;
 
+import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -61,6 +62,8 @@ import java.util.Map;
 public class NonNullColumns extends CircuitVisitor {
     /** Key is a port, value is the abstract value of its rows */
     final Map<OutputPort, Value> rows = new HashMap<>();
+    /** Key is a closure of an operator, value is the abstract values of its parameters */
+    final Map<DBSPClosureExpression, List<Value>> parameters = new HashMap<>();
 
     public NonNullColumns(DBSPCompiler compiler) {
         super(compiler);
@@ -69,6 +72,7 @@ public class NonNullColumns extends CircuitVisitor {
     @Override
     public Token startVisit(IDBSPOuterNode node) {
         this.rows.clear();
+        this.parameters.clear();
         return super.startVisit(node);
     }
 
@@ -108,6 +112,12 @@ public class NonNullColumns extends CircuitVisitor {
         return tuple.fields().get(column.field()).nonNull();
     }
 
+    /** The abstract values of the parameters of {@code closure}, or null if the analysis did not interpret it. */
+    @Nullable
+    public List<Value> parameterValues(DBSPClosureExpression closure) {
+        return this.parameters.get(closure);
+    }
+
     /** Record the abstract value of the rows of an operator's output. */
     private void set(DBSPSimpleOperator operator, Value row) {
         OutputPort port = operator.outputPort();
@@ -132,12 +142,33 @@ public class NonNullColumns extends CircuitVisitor {
     }
 
     /** The analysis of the expressions of a closure, given the abstract values of its parameters. */
-    private NonNullExpressions expressions(DBSPClosureExpression closure, List<Value> parameters) {
+    static NonNullExpressions interpreter(DBSPCompiler compiler, DBSPClosureExpression closure, List<Value> parameters) {
         Utilities.enforce(closure.parameters.length == parameters.size());
         Map<DBSPParameter, Value> known = new HashMap<>();
         for (int i = 0; i < closure.parameters.length; i++)
             known.put(closure.parameters[i], parameters.get(i));
-        return new NonNullExpressions(this.compiler(), known);
+        return new NonNullExpressions(compiler, known);
+    }
+
+    /** The intersection of the abstract values of two lists of parameters, element by element. */
+    private static List<Value> intersect(List<Value> left, List<Value> right) {
+        Utilities.enforce(left.size() == right.size());
+        List<Value> result = new ArrayList<>();
+        for (int i = 0; i < left.size(); i++)
+            result.add(NonNullExpressions.intersect(left.get(i), right.get(i)));
+        return result;
+    }
+
+    /** Record the abstract values of the parameters of a closure of an operator. */
+    private void setParameters(DBSPClosureExpression closure, List<Value> parameters) {
+        // Operators that share a closure call it with the rows of all their inputs
+        this.parameters.merge(closure, parameters, NonNullColumns::intersect);
+    }
+
+    /** The analysis of the expressions of a closure of an operator, given the abstract values of its parameters. */
+    private NonNullExpressions expressions(DBSPClosureExpression closure, List<Value> parameters) {
+        this.setParameters(closure, parameters);
+        return interpreter(this.compiler(), closure, parameters);
     }
 
     /** The abstract value of a closure's result, given the abstract values of its parameters. */
@@ -247,14 +278,25 @@ public class NonNullColumns extends CircuitVisitor {
         this.aggregate(operator);
     }
 
-    @Override
-    public void postorder(DBSPAggregateLinearPostprocessOperator operator) {
+    /** A linear aggregate; its map function reads the value of each row of the first input. */
+    private void linearAggregate(DBSPSimpleOperator operator) {
+        OutputPort input = operator.inputs.get(0);
+        DBSPTypeIndexedZSet inputType = input.outputType().as(DBSPTypeIndexedZSet.class);
+        DBSPClosureExpression map = operator.functionAsClosure();
+        if (inputType != null && map != null && map.parameters.length == 1 &&
+                map.parameters[0].getType().derefIfNeeded().sameType(inputType.elementType))
+            this.setParameters(map, List.of(this.value(input)));
         this.aggregate(operator);
     }
 
     @Override
+    public void postorder(DBSPAggregateLinearPostprocessOperator operator) {
+        this.linearAggregate(operator);
+    }
+
+    @Override
     public void postorder(DBSPAggregateLinearPostprocessRetainKeysOperator operator) {
-        this.aggregate(operator);
+        this.linearAggregate(operator);
     }
 
     @Override

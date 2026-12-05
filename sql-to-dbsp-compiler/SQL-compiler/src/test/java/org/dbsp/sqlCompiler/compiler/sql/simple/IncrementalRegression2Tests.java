@@ -940,12 +940,14 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                   ARRAY(SELECT u.v FROM T u WHERE u.grp = t.id) AS children,
                   ARRAY(SELECT u.id, u.v FROM T u WHERE u.grp = t.id) AS pairs
                 FROM T t;""").withStringTrim();
-        // Validated on Postgres, with ROW(u.id, u.v) for pairs and ORDER BY u.v NULLS FIRST, u.id
+        // Validated on Postgres, with ROW(u.id, u.v) for pairs and ORDER BY u.v NULLS FIRST, u.id.
+        // The rows with grp 1 sort the same by id and by v, so the arrays do not depend on the order
+        // of the fields in the aggregated values.
         ccs.stepWeightOne("""
-                INSERT INTO T VALUES (1, NULL, 'a'), (2, 1, 'b'), (3, 1, 'c'), (4, 1, NULL), (5, 2, 'd'), (6, 3, 'e');""", """
+                INSERT INTO T VALUES (1, NULL, 'a'), (2, 1, NULL), (3, 1, 'b'), (4, 1, 'c'), (5, 2, 'd'), (6, 3, 'e');""", """
                  id | children      | pairs
                 -------------------------------------------------
-                 1  | {NULL, b, c}  | { {2, b}, {3, c}, {4,NULL} }
+                 1  | {NULL, b, c}  | { {2,NULL}, {3, b}, {4, c} }
                  2  | { d}          | { {5, d} }
                  3  | { e}          | { {6, e} }
                  4  | {}            | {}

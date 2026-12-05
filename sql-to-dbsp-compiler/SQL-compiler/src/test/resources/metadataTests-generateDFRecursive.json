@@ -363,7 +363,7 @@
             }]
         },
         "positions": [],
-        "persistent_id": "765e9fe060998c6f842fcb9c285ea427ae0ff112aed7cbaeeef62ae84e2fb07e"
+        "persistent_id": "6b95c12fbcf6f48ffe20f21c61362a684fd2b10b5704e9f634f2638891fe6f8f"
       },
       "s3": {
         "operation": "flat_map_index",
@@ -384,7 +384,7 @@
           {"start_line_number":19,"start_column":8,"end_line_number":19,"end_column":26},
           {"start_line_number":20,"start_column":11,"end_line_number":20,"end_column":21}
         ],
-        "persistent_id": "fa4bbdc31de443068dcbc26124ec83fafac045d945ad24ce95c2718e7f50e672"
+        "persistent_id": "50299bbeb8bf8bf96ae4b03b0e3ea3f66609ecfcb6eb0a5c8a4f5689c418c604"
       },
       "s4": {
         "operation": "flat_map_index",
@@ -403,7 +403,7 @@
           {"start_line_number":19,"start_column":8,"end_line_number":19,"end_column":26},
           {"start_line_number":20,"start_column":27,"end_line_number":20,"end_column":37}
         ],
-        "persistent_id": "f9234577437f0320131deee8f69cbb13a70c50d0b60d3ff5732529369d8da1eb"
+        "persistent_id": "f42dadaf646f6e23a64953b28967af742a91597a74eda4ee64b8c699a15ff70e"
       },
       "s5": {
         "operation": "delta0",
@@ -414,7 +414,7 @@
           "final": 10
         },
         "positions": [],
-        "persistent_id": "7ba83195b525f5db423c53fb225d7e4c520e32c6a4289b396ccd07dcb6538571"
+        "persistent_id": "ad8f63de98a3e73dc010b678a760e2d9e52fbc6a24e6e20ab70019da974e2107"
       },
       "s6": {
         "operation": "join",
@@ -430,7 +430,7 @@
           {"start_line_number":16,"start_column":9,"end_line_number":16,"end_column":33},
           {"start_line_number":19,"start_column":8,"end_line_number":19,"end_column":26}
         ],
-        "persistent_id": "7318a483c2d17528fca8e039dc1f825f8d246379dbd58d1e819dc970006b5617"
+        "persistent_id": "63f44d9e209e39198ee5c37cc4bb3ee11bbd4dc2130dfdf6988eb07f0128b43b"
       },
       "s7": {
         "operation": "sum",
@@ -442,7 +442,7 @@
           "final": 10
         },
         "positions": [],
-        "persistent_id": "314e915f020b446beef41270c3d43d08dd98856b2d20ada439fe2a9f656d8c61"
+        "persistent_id": "da600913eb17a7f9f183a7c17ed36485ba812f281fdf0041f561232c7a272ce5"
       }
     }, "s8": {
       "operation": "inspect",
@@ -456,7 +456,7 @@
       "positions": [
         {"start_line_number":4,"start_column":1,"end_line_number":21,"end_column":1}
       ],
-      "persistent_id": "e3490d309906851a3ec0995d3977f324b3c4db8e3b7b476cf6c2912b0c51cdbf"
+      "persistent_id": "adae3f2e2b389f69e7859eabaa8063beefacd90e97131f120c079f7e8b37fa63"
     }, "s9": {
       "operation": "incremental_constant",
       "inputs": [],
