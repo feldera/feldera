@@ -5,6 +5,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinIndexOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -49,9 +50,10 @@ public class ImplementJoins extends CircuitCloneVisitor {
             this.addOperator(diff);
             diffs.add(diff.outputPort());
         }
-        DBSPJoinIndexOperator join = new DBSPJoinIndexOperator(
+        DBSPSimpleOperator join = new DBSPJoinIndexOperator(
                 operator.getRelNode().intermediate(), operator.getOutputIndexedZSetType(), operator.getFunction(),
-                diffs.get(0), diffs.get(1), operator.balanced);
+                diffs.get(0), diffs.get(1), operator.balanced)
+                .copyAnnotations(operator);
         this.addOperator(join);
         DBSPIntegrateOperator integrator = new DBSPIntegrateOperator(operator.getRelNode(), join.outputPort());
         this.map(operator, integrator);

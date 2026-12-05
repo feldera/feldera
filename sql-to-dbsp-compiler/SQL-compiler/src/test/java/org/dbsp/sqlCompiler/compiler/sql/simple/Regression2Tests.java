@@ -6,6 +6,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperatorBase;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAggregateOperator;
@@ -1378,7 +1379,7 @@ public class Regression2Tests extends SqlIoTest {
             int joins = 0;
 
             @Override
-            public void postorder(DBSPStreamJoinOperator join) {
+            public void postorder(DBSPJoinBaseOperator join) {
                 String strat = join.annotations.get(JoinStrategy.class).toString();
                 this.joins++;
                 Assert.assertTrue(strat.equals("[Broadcast(t), Shard(s)]") || strat.equals("[Balance(u)]"));
