@@ -21,7 +21,7 @@
     noIssues: Snippet
     onEventSelected?: (eventParts: Bucket) => void
     selectedEvents?: { tag: T; from: Date; to: Date } | null
-    /** Background of the sticky section headers: it must match the surface the list sits on. */
+    /** Background of the sticky section headers. It must match the background behind the list. */
     headerBackgroundClass?: string
   } = $props()
 

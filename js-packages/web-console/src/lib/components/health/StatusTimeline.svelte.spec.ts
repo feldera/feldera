@@ -91,6 +91,8 @@ describe('StatusTimeline header', () => {
 
   it('shows the updated text after the status', async () => {
     renderTimeline({ updatedText: 'updated 10m ago' })
+    // The header shows the status chip two times: after the label and at the right end of the row.
+    // Thus the text of the page has "Operational" two times.
     await expect
       .element(document.body)
       .toHaveTextContent('Runner Operational Operational updated 10m ago')
